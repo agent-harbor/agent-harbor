@@ -25,8 +25,9 @@
 //! (`Request::ListCrossProcessHandlesForPid`) and for one handle on demand
 //! (`Request::ResolveUnknownHandle`) — see `super::hooks::resolve_unknown_handle_via_daemon`.
 //!
-//! * `DuplicateHandle` into another process announces the duplicate
-//!   (`super::hooks`' `DuplicateHandle` hook) — the kernel returns its value.
+//! * `DuplicateHandle` or `NtDuplicateObject` into another process announces
+//!   the duplicate (`super::hooks`' `NtDuplicateObject` hook, which both
+//!   reach) — the kernel returns its value.
 //! * Inheritance is announced by the `CreateProcess*` hooks
 //!   ([`announce_inherited_handles`]) while the child is still suspended, so
 //!   the child's first query sees them: every inheritable workspace handle,
@@ -52,9 +53,9 @@
 //! A process that has already connected does not otherwise learn that a
 //! handle was duplicated into it later. A session-wide counter in a small
 //! named section ([`announcement_generation`]) is incremented after every
-//! `DuplicateHandle` announcement; a process that meets a handle it does not
+//! duplication's announcement; a process that meets a handle it does not
 //! know re-reads its announcements when the counter has moved since it last
-//! read them. The announcement is acknowledged before `DuplicateHandle`
+//! read them. The announcement is acknowledged before the duplication call
 //! returns the value, so it is in place before the receiver can be told the
 //! value. When the section cannot be made, the shim falls back to the
 //! sparse re-query schedule (`super::revalidate_cross_process_handles_lazy`).

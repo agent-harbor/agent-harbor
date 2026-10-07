@@ -557,7 +557,7 @@ impl HandleMap {
     /// open's values are preserved).  Returns `true` if the fd_id
     /// was known (refcount was incremented), `false` if it wasn't
     /// (the caller should pass through without further bookkeeping
-    /// — see the `DuplicateHandle` hook's cross-process branch).
+    /// — see the `NtDuplicateObject` hook's cross-process branch).
     pub fn register_existing(&self, handle: HANDLE, fd_id: u64) -> bool {
         let by_fd_id = self.by_fd_id.read().expect("HandleMap by_fd_id RwLock poisoned");
         let state_arc = match by_fd_id.get(&fd_id) {
@@ -610,7 +610,7 @@ impl HandleMap {
 
     /// Look up the daemon-side fd_id for a HANDLE.  Cheaper than
     /// `lookup` because it skips the FdState mutex.  Used by the
-    /// `DuplicateHandle` hook.
+    /// `NtDuplicateObject` hook.
     pub fn lookup_fd_id(&self, handle: HANDLE) -> Option<u64> {
         let by_handle = self.by_handle.read().expect("HandleMap by_handle RwLock poisoned");
         by_handle.get(&(handle as usize)).copied()

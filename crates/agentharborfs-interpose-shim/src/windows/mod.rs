@@ -180,7 +180,7 @@ static INIT_ATTEMPTED_PID: AtomicU32 = AtomicU32::new(0);
 ///    sends `Request::ListCrossProcessHandlesForPid` and inspects
 ///    the response.  Non-empty list ⇒ pre-populate the local
 ///    HandleMap with each entry AND flip the flag to `true`.
-/// 2. Our own `DuplicateHandle` hook, after a successful cross-
+/// 2. Our own `NtDuplicateObject` hook, after a successful cross-
 ///    process announce, defensively sets the flag (defensive in
 ///    case some other shimmed process later dups BACK into us).
 ///

@@ -26,7 +26,7 @@ use std::sync::{Mutex, Once};
 use agentharborfs_proto::messages::{Request, Response};
 use once_cell::sync::Lazy;
 use windows_sys::Win32::Foundation::{
-    CloseHandle as win32_CloseHandle, HANDLE, INVALID_HANDLE_VALUE, SetLastError,
+    CloseHandle as win32_CloseHandle, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, SetLastError,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -3084,7 +3084,7 @@ stackable_hooks::hook! {
 ///   (`super::revalidate_cross_process_handles_lazy`).  The init-time
 ///   query sets the flag iff the daemon reports at least one
 ///   cross-process HANDLE for this PID; the cross-process branch of our
-///   own `DuplicateHandle` hook also flips it defensively after a
+///   own `NtDuplicateObject` hook also flips it defensively after a
 ///   successful announce.
 pub(super) fn resolve_unknown_handle_via_daemon(handle: HANDLE) -> bool {
     // Fix-3 (2026-05-31): break the bootstrap deadlock.  The init-time
@@ -3330,76 +3330,97 @@ pub(super) fn deferred_unlink_via_daemon(
     }
 }
 
-// ─── DuplicateHandle hook (M3.9) ────────────────────────────────────────────
+// ─── NtDuplicateObject hook (M3.9, M3.10) ───────────────────────────────────
 //
-// `DuplicateHandle` creates a second HANDLE that points at the same
-// kernel object as the source HANDLE.  For daemon-proxied file
-// HANDLEs we MUST mirror this in our HANDLE map so the duplicate is
-// also recognised as daemon-proxied (without this, the duplicate
-// looks like a non-daemon HANDLE and every handle-based hook would
-// pass through to the kernel for it).
+// Duplicating a HANDLE creates a second HANDLE on the same kernel object.
+// For daemon-proxied file HANDLEs the HANDLE map must follow it:
 //
-// Cross-process duplication of one of this process's workspace HANDLEs
-// (M3.10) is announced to the daemon, which the target process's shim
-// asks when it meets the HANDLE (`super::passed_handles`): the duplicate
-// then reports the object's identity, its workspace path, and completes
-// a delete-on-close, as the source's does.
+// * a duplicate made in this process is mirrored, so it too is recognised as
+//   daemon-proxied (without this, every handle-based hook would pass it
+//   through to the kernel) — M3.9;
+// * a duplicate made into another process (M3.10) is announced to the
+//   daemon, which the target process's shim asks when it meets the HANDLE
+//   (`super::passed_handles`): the duplicate then reports the object's
+//   identity, its workspace path, and completes a delete-on-close, as the
+//   source's does;
+// * `DUPLICATE_CLOSE_SOURCE` closes the source HANDLE inside the call,
+//   "regardless of any error status returned"
+//   (<https://learn.microsoft.com/windows/win32/api/handleapi/nf-handleapi-duplicatehandle>)
+//   — a close no `CloseHandle` / `NtClose` hook sees. Its map entry goes
+//   with it ([`account_for_duplicate`]): left behind, the next object the
+//   kernel gave that value was taken for the moved workspace HANDLE — it
+//   reported the workspace file's identity, and a rename through it renamed
+//   the workspace file.
 //
-// `DUPLICATE_CLOSE_SOURCE` closes the source HANDLE inside the call,
-// "regardless of any error status returned"
-// (<https://learn.microsoft.com/windows/win32/api/handleapi/nf-handleapi-duplicatehandle>)
-// — a close no `CloseHandle` / `NtClose` hook sees. Its map entry goes with
-// it ([`account_for_duplicate`]): left behind, the next object the kernel
-// gave that value was taken for the moved workspace HANDLE — it reported
-// the workspace file's identity, and a rename through it renamed the
-// workspace file.
+// **Why `NtDuplicateObject` and nothing above it.** Every duplication a
+// process makes reaches `ntdll!NtDuplicateObject`
+// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwduplicateobject>;
+// `ZwDuplicateObject` is the same user-mode stub). `kernelbase!DuplicateHandle`
+// is a thin wrapper: it replaces the `STD_INPUT_HANDLE` / `STD_OUTPUT_HANDLE`
+// / `STD_ERROR_HANDLE` pseudo-handles with the process parameters' standard
+// handles and calls `NtDuplicateObject` with `bInheritHandle` as
+// `OBJ_INHERIT` and the same options — its only call (disassembled on
+// Windows 11 26200, `KERNELBASE!_imp_NtDuplicateObject`). A program that
+// skips kernel32 (a Go or MSYS2 runtime, a direct `Nt*` caller) calls
+// `NtDuplicateObject` itself. So the bookkeeping is done here, once, and
+// there is deliberately no `DuplicateHandle` hook: the real `DuplicateHandle`
+// runs from `call_next!`, outside the hooks' re-entrancy guard, so its
+// `NtDuplicateObject` call is hooked too, and a hook at both layers would
+// account for every kernel32 duplication twice (two announcements, two
+// close-source drops). Until 2026-10-07 the hook was on `DuplicateHandle`
+// only, and a duplication through `NtDuplicateObject` left the map stale
+// (`issues/2026-10-06-a-handle-moved-away-with-ntduplicateobject-stays-in-the-shims-handle-map.md`).
 stackable_hooks::hook! {
-    unsafe fn DuplicateHandle(
-        hSourceProcessHandle: HANDLE,
-        hSourceHandle: HANDLE,
-        hTargetProcessHandle: HANDLE,
-        lpTargetHandle: *mut HANDLE,
-        dwDesiredAccess: u32,
-        bInheritHandle: i32,
-        dwOptions: u32
-    ) -> i32 => agentharborfs_DuplicateHandle {
-        let from_this_process = is_this_process(hSourceProcessHandle);
-        let into_this_process = is_this_process(hTargetProcessHandle);
+    unsafe fn NtDuplicateObject(
+        SourceProcessHandle: HANDLE,
+        SourceHandle: HANDLE,
+        TargetProcessHandle: HANDLE,
+        TargetHandle: *mut HANDLE,
+        DesiredAccess: u32,
+        HandleAttributes: u32,
+        Options: u32
+    ) -> NTSTATUS => agentharborfs_NtDuplicateObject {
+        let from_this_process = is_this_process(SourceProcessHandle);
+        // With no target process the call makes no duplicate: it only
+        // closes the source (`DUPLICATE_CLOSE_SOURCE`).
+        let has_target = !TargetProcessHandle.is_null();
+        let into_this_process = has_target && is_this_process(TargetProcessHandle);
         // What to announce for a cross-process duplicate, read before the
         // real call: `DUPLICATE_CLOSE_SOURCE` closes the source in it.
-        let passed = if from_this_process && !into_this_process {
-            super::passed_handles::passed_handle_for(hSourceHandle)
+        let passed = if from_this_process && has_target && !into_this_process {
+            super::passed_handles::passed_handle_for(SourceHandle)
         } else {
             None
         };
-        // Pass through to the real API first so the kernel does
-        // the actual duplication and writes the new HANDLE into
-        // `*lpTargetHandle`.
-        let rc = stackable_hooks::call_next!(
-            hSourceProcessHandle, hSourceHandle, hTargetProcessHandle,
-            lpTargetHandle, dwDesiredAccess, bInheritHandle, dwOptions
+        // Pass through to the real call first so the kernel does the
+        // actual duplication and writes the new HANDLE into
+        // `*TargetHandle`.
+        let status = stackable_hooks::call_next!(
+            SourceProcessHandle, SourceHandle, TargetProcessHandle,
+            TargetHandle, DesiredAccess, HandleAttributes, Options
         );
-        // The duplicate's value. `lpTargetHandle` may be NULL, which still
+        let duplicated = status >= 0 && has_target;
+        // The duplicate's value. `TargetHandle` may be NULL, which still
         // duplicates (and, with `DUPLICATE_CLOSE_SOURCE`, closes the source).
-        let new_handle = if rc != 0 && !lpTargetHandle.is_null() {
-            Some(unsafe { *lpTargetHandle })
+        let new_handle = if duplicated && !TargetHandle.is_null() {
+            Some(unsafe { *TargetHandle })
         } else {
             None
         };
         let completed_delete = account_for_duplicate(
-            hSourceHandle,
-            from_this_process && (dwOptions & DUPLICATE_CLOSE_SOURCE) != 0,
+            SourceHandle,
+            from_this_process && (Options & DUPLICATE_CLOSE_SOURCE) != 0,
             new_handle.filter(|_| from_this_process && into_this_process),
-            rc != 0,
+            duplicated,
         );
         if let Some(r) = completed_delete {
             // The source was the last HANDLE on an object marked
             // delete-on-close and no duplicate holds it: the kernel's close
             // completed the delete, as `CloseHandle`'s would have.
-            deferred_unlink_via_daemon("DuplicateHandle", &r.original_path, r.kind);
+            deferred_unlink_via_daemon("NtDuplicateObject", &r.original_path, r.kind);
         }
         let Some(new_handle) = new_handle else {
-            return rc;
+            return status;
         };
 
         if from_this_process && into_this_process {
@@ -3410,11 +3431,11 @@ stackable_hooks::hook! {
             // is a HANDLE the target's shim passes through, which is right.
             let target_pid = unsafe {
                 use windows_sys::Win32::System::Threading::GetProcessId;
-                GetProcessId(hTargetProcessHandle)
+                GetProcessId(TargetProcessHandle)
             };
             if target_pid == 0 {
                 log_hook_str(
-                    "DuplicateHandle",
+                    "NtDuplicateObject",
                     None,
                     None,
                     "DuplicateHandle[cross-process-pid-unknown]",
@@ -3432,7 +3453,7 @@ stackable_hooks::hook! {
                 super::KNOWN_CROSS_PROCESS_HANDLES_EXIST
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 log_hook_str(
-                    "DuplicateHandle",
+                    "NtDuplicateObject",
                     None,
                     None,
                     "DuplicateHandle[cross-process-announce]",
@@ -3442,7 +3463,7 @@ stackable_hooks::hook! {
                 // Daemon unreachable or error — the kernel already
                 // produced the duplicate; we just can't track it.
                 log_hook_str(
-                    "DuplicateHandle",
+                    "NtDuplicateObject",
                     None,
                     None,
                     "DuplicateHandle[cross-process-announce-failed]",
@@ -3451,23 +3472,23 @@ stackable_hooks::hook! {
             }
         } else if !into_this_process {
             log_hook_str(
-                "DuplicateHandle",
+                "NtDuplicateObject",
                 None,
                 None,
                 "DuplicateHandle[cross-process-non-daemon]",
                 Outcome::Ok,
             );
         }
-        rc
+        status
     }
 }
 
 /// `DUPLICATE_CLOSE_SOURCE` (`winnt.h`): the call closes the source handle.
 const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
 
-/// Bring the HANDLE map up to date after a `DuplicateHandle` call
-/// (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.2, § 5.8 "File
-/// identity"):
+/// Bring the HANDLE map up to date after a duplication (the
+/// `NtDuplicateObject` hook; `specs/Sandboxing/Local-Sandboxing-on-Windows.md`
+/// § 1.2, § 5.8 "File identity"):
 ///
 /// * `duplicate_here` — the duplicate's value, when it was made in this
 ///   process from a source in this process: a workspace source's entry is
@@ -3481,21 +3502,24 @@ const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
 ///
 /// Returns the dropped entry when the delete-on-close it carried is now
 /// complete: it was the object's last HANDLE here, it was marked
-/// delete-on-close, and the call failed (`succeeded = false`), so no
-/// duplicate holds the object open. After a successful call the duplicate
-/// holds it, and the delete completes when that is closed.
+/// delete-on-close, and no duplicate holds the object open
+/// (`duplicated = false`: the call failed, or it named no target process
+/// and only closed the source). When a duplicate was made it holds the
+/// object, and the delete completes when that is closed.
 pub(super) fn account_for_duplicate(
     source: HANDLE,
     closed_source: bool,
     duplicate_here: Option<HANDLE>,
-    succeeded: bool,
+    duplicated: bool,
 ) -> Option<super::handle_map::UnregisterResult> {
+    #[cfg(test)]
+    tests::DUPLICATIONS_ACCOUNTED.with(|n| n.set(n.get() + 1));
     let map = super::handle_map::get();
     if let Some(duplicate) = duplicate_here.filter(|&d| d != source) {
         if let Some(fd_id) = map.lookup_fd_id(source) {
             if map.register_existing(duplicate, fd_id) {
                 log_hook_str(
-                    "DuplicateHandle",
+                    "NtDuplicateObject",
                     None,
                     None,
                     "DuplicateHandle[mirror]",
@@ -3509,13 +3533,13 @@ pub(super) fn account_for_duplicate(
     }
     let dropped = map.unregister(source)?;
     log_hook_str(
-        "DuplicateHandle",
+        "NtDuplicateObject",
         Some(&dropped.original_path.to_string_lossy()),
         None,
         "DuplicateHandle[close-source]",
         Outcome::Ok,
     );
-    (!succeeded && dropped.was_last && dropped.pending_delete).then_some(dropped)
+    (!duplicated && dropped.was_last && dropped.pending_delete).then_some(dropped)
 }
 
 /// Whether `handle` is an open handle of this process.
@@ -3540,7 +3564,7 @@ fn is_this_process(process: HANDLE) -> bool {
 /// returns a sentinel constant (`(HANDLE)-1` on Win32) that
 /// designates "the current process" without paying the cost of a
 /// real OpenProcess.  We compare against it to gate the
-/// shim-side bookkeeping in the `DuplicateHandle` hook.
+/// shim-side bookkeeping in the `NtDuplicateObject` hook.
 fn current_process_pseudo_handle() -> HANDLE {
     -1i64 as usize as HANDLE
 }
@@ -3571,6 +3595,62 @@ mod tests {
 
     /// `DUPLICATE_SAME_ACCESS` (`winnt.h`).
     const DUPLICATE_SAME_ACCESS: u32 = 0x2;
+
+    thread_local! {
+        /// How many duplications [`account_for_duplicate`] has accounted
+        /// for on this thread (the hooks run on the caller's thread).
+        pub(super) static DUPLICATIONS_ACCOUNTED: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        #[link_name = "NtDuplicateObject"]
+        fn ntdll_NtDuplicateObject(
+            source_process: HANDLE,
+            source: HANDLE,
+            target_process: HANDLE,
+            target: *mut HANDLE,
+            access: u32,
+            attributes: u32,
+            options: u32,
+        ) -> NTSTATUS;
+    }
+
+    /// `ntdll!NtDuplicateObject` as a program that skips kernel32 calls it
+    /// — through this process's hook. Returns `DuplicateHandle`'s BOOL.
+    fn nt_duplicate(
+        source: HANDLE,
+        target_process: HANDLE,
+        target: *mut HANDLE,
+        options: u32,
+    ) -> i32 {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: `source` is a handle of this process; `target` is NULL or
+        // writable.
+        let status = unsafe {
+            ntdll_NtDuplicateObject(
+                GetCurrentProcess(),
+                source,
+                target_process,
+                target,
+                0,
+                0,
+                options,
+            )
+        };
+        i32::from(status >= 0)
+    }
+
+    /// A way to duplicate a handle of this process: `(source, target
+    /// process, target, options)`, returning `DuplicateHandle`'s BOOL.
+    type Duplicator = fn(HANDLE, HANDLE, *mut HANDLE, u32) -> i32;
+
+    /// The two ways a program duplicates a handle, each through the shim.
+    const DUPLICATORS: [(&str, Duplicator); 2] = [
+        ("DuplicateHandle", duplicate),
+        ("NtDuplicateObject", nt_duplicate),
+    ];
 
     /// A process to move handles into: `cmd.exe` waiting on `ping`, killed
     /// when dropped.
@@ -3603,11 +3683,19 @@ mod tests {
     }
 
     /// A workspace handle moved into another process with
-    /// `DUPLICATE_CLOSE_SOURCE` leaves no entry at its value, and an object
-    /// opened there later is not taken for it
-    /// (`issues/2026-10-06-a-handle-moved-away-with-duplicate-close-source-stays-in-the-shims-handle-map.md`).
+    /// `DUPLICATE_CLOSE_SOURCE` — through `DuplicateHandle` or directly
+    /// through `NtDuplicateObject` — leaves no entry at its value, and an
+    /// object opened there later is not taken for it
+    /// (`issues/2026-10-06-a-handle-moved-away-with-duplicate-close-source-stays-in-the-shims-handle-map.md`,
+    /// `issues/2026-10-06-a-handle-moved-away-with-ntduplicateobject-stays-in-the-shims-handle-map.md`).
     #[test]
     fn a_handle_moved_away_with_close_source_leaves_no_entry() {
+        for (api, move_with) in DUPLICATORS {
+            a_handle_moved_away_leaves_no_entry(api, move_with);
+        }
+    }
+
+    fn a_handle_moved_away_leaves_no_entry(api: &str, move_with: Duplicator) {
         use std::os::windows::io::IntoRawHandle;
         let receiver = Receiver::start();
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3623,16 +3711,16 @@ mod tests {
         );
         map.set_pending_delete(moved, true);
         let mut there: HANDLE = std::ptr::null_mut();
-        let ok = duplicate(
+        let ok = move_with(
             moved,
             receiver.process(),
             &mut there,
             DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE,
         );
-        assert_ne!(ok, 0, "DuplicateHandle");
+        assert_ne!(ok, 0, "{api}");
         assert!(
             map.lookup(moved).is_none(),
-            "the moved handle's entry outlived it"
+            "{api}: the moved handle's entry outlived it"
         );
         // The next open at the value is its own object.
         let mut others = Vec::new();
@@ -3644,7 +3732,7 @@ mod tests {
             if h == moved {
                 assert!(
                     map.lookup(moved).is_none(),
-                    "another object at the value is not a workspace handle"
+                    "{api}: another object at the value is not a workspace handle"
                 );
                 break;
             }
@@ -3655,10 +3743,17 @@ mod tests {
         }
     }
 
-    /// A move within the process keeps the entry, under the duplicate's
+    /// A move within the process — through `DuplicateHandle` or directly
+    /// through `NtDuplicateObject` — keeps the entry, under the duplicate's
     /// value, once.
     #[test]
     fn a_handle_moved_within_the_process_keeps_its_entry() {
+        for (api, move_with) in DUPLICATORS {
+            a_handle_moved_within_the_process_keeps_it(api, move_with);
+        }
+    }
+
+    fn a_handle_moved_within_the_process_keeps_it(api: &str, move_with: Duplicator) {
         use std::os::windows::io::IntoRawHandle;
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3675,23 +3770,110 @@ mod tests {
         let fd_id = map.lookup_fd_id(source).expect("registered");
         let mut moved: HANDLE = std::ptr::null_mut();
         // SAFETY: the pseudo-handle names this process.
-        let ok = duplicate(
+        let ok = move_with(
             source,
             unsafe { GetCurrentProcess() },
             &mut moved,
             DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE,
         );
-        assert_ne!(ok, 0, "DuplicateHandle");
-        let entry = map.lookup(moved).expect("the moved handle is still a workspace handle");
+        assert_ne!(ok, 0, "{api}");
+        let entry = map
+            .lookup(moved)
+            .unwrap_or_else(|| panic!("{api}: the moved handle is still a workspace handle"));
         assert_eq!(entry.original_path, OsString::from(r"C:\ws\same.txt"));
-        assert_eq!(map.refcount_of(fd_id), Some(1));
+        assert_eq!(map.refcount_of(fd_id), Some(1), "{api}");
         if moved != source {
-            assert!(map.lookup(source).is_none());
+            assert!(map.lookup(source).is_none(), "{api}");
         }
         let closed = map.unregister(moved).expect("registered");
         assert!(closed.was_last);
         // SAFETY: the handle the move produced.
         unsafe { win32_CloseHandle(moved) };
+    }
+
+    /// A copy made within the process — through `DuplicateHandle` or
+    /// directly through `NtDuplicateObject` — is mirrored onto its value, and
+    /// each duplication is accounted for exactly once: `DuplicateHandle`
+    /// lowers to `NtDuplicateObject`, so a hook at both layers would see a
+    /// kernel32 duplication twice.
+    #[test]
+    fn a_duplication_is_accounted_for_once_whichever_api_makes_it() {
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (api, copy_with) in DUPLICATORS {
+            let source = std::fs::File::create(dir.path().join(format!("{api}.txt")))
+                .expect("file")
+                .into_raw_handle() as HANDLE;
+            let map = super::super::handle_map::get();
+            map.register(
+                source,
+                OsString::from(format!(r"C:\ws\{api}.txt")),
+                super::super::handle_map::HandleKind::File,
+                0,
+            );
+            let fd_id = map.lookup_fd_id(source).expect("registered");
+            DUPLICATIONS_ACCOUNTED.with(|n| n.set(0));
+            let mut copy: HANDLE = std::ptr::null_mut();
+            // SAFETY: the pseudo-handle names this process.
+            let ok = copy_with(
+                source,
+                unsafe { GetCurrentProcess() },
+                &mut copy,
+                DUPLICATE_SAME_ACCESS,
+            );
+            assert_ne!(ok, 0, "{api}");
+            assert_eq!(
+                DUPLICATIONS_ACCOUNTED.with(std::cell::Cell::get),
+                1,
+                "{api}: one duplication, accounted for once"
+            );
+            assert_eq!(
+                map.lookup_fd_id(copy),
+                Some(fd_id),
+                "{api}: the copy is mirrored"
+            );
+            assert_eq!(map.refcount_of(fd_id), Some(2), "{api}");
+            for h in [source, copy] {
+                map.unregister(h);
+                // SAFETY: handles this test opened.
+                unsafe { win32_CloseHandle(h) };
+            }
+        }
+    }
+
+    /// `NtDuplicateObject` with no target process and
+    /// `DUPLICATE_CLOSE_SOURCE` makes no duplicate and closes the source — a
+    /// close no close hook sees: the source's entry goes with it.
+    #[test]
+    fn a_handle_closed_by_nt_duplicate_object_without_a_target_leaves_no_entry() {
+        use std::os::windows::io::IntoRawHandle;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let closed = std::fs::File::create(dir.path().join("closed.txt"))
+            .expect("file")
+            .into_raw_handle() as HANDLE;
+        let map = super::super::handle_map::get();
+        map.register(
+            closed,
+            OsString::from(r"C:\ws\closed.txt"),
+            super::super::handle_map::HandleKind::File,
+            0,
+        );
+        let ok = nt_duplicate(
+            closed,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            DUPLICATE_CLOSE_SOURCE,
+        );
+        assert_ne!(
+            ok, 0,
+            "NtDuplicateObject(no target, DUPLICATE_CLOSE_SOURCE)"
+        );
+        assert!(!handle_is_open(closed), "the kernel closed the source");
+        assert!(
+            map.lookup(closed).is_none(),
+            "the closed handle's entry outlived it"
+        );
     }
 
     /// What [`account_for_duplicate`] does with the source of a
@@ -3716,8 +3898,9 @@ mod tests {
         assert!(account_for_duplicate(gone, true, None, true).is_none());
         assert!(map.lookup(gone).is_none());
 
-        // The call failed, but closed the source: the last handle on an
-        // object marked delete-on-close is gone, so the delete is complete.
+        // The call made no duplicate (it failed, or named no target
+        // process) but closed the source: the last handle on an object
+        // marked delete-on-close is gone, so the delete is complete.
         map.register(
             gone_too,
             OsString::from(r"C:\ws\deleted.txt"),

@@ -3322,8 +3322,8 @@ fn e2e_windows_sandbox_interpose_deferred_delete_on_close() {
 /// then closes it, the parent then closes its own HANDLE.  The shim's
 /// M3.10 path is exercised at three points:
 ///
-///   1. Parent's `DuplicateHandle` hook detects the cross-process
-///      target and sends `Request::AnnounceCrossProcessHandle` to the
+///   1. Parent's `NtDuplicateObject` hook (which `DuplicateHandle`
+///      reaches) detects the cross-process target and sends `Request::AnnounceCrossProcessHandle` to the
 ///      daemon.
 ///   2. Child's `CloseHandle` (or `NtClose`) hook encounters an
 ///      unknown HANDLE and queries `Request::ResolveUnknownHandle`,
@@ -3428,8 +3428,8 @@ fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() 
     // Shim log signals.  These prove the M3.10 code path fired
     // end-to-end:
     //
-    //   - `hook=DuplicateHandle` + `DuplicateHandle[cross-process-announce]`
-    //     proves the parent's DuplicateHandle hook saw the cross-
+    //   - `hook=NtDuplicateObject` + `DuplicateHandle[cross-process-announce]`
+    //     proves the parent's duplication hook saw the cross-
     //     process target and announced to the daemon.
     //   - `CrossProcessHandle[resolved]` or `PassedHandle[adopted]`
     //     proves the child's shim took the HANDLE's metadata from the
@@ -3449,7 +3449,7 @@ fn e2e_windows_sandbox_interpose_cross_process_duplicate_handle_defers_unlink() 
     // DetourCreateProcessWithDllsW.
     assert!(
         stderr.contains("DuplicateHandle[cross-process-announce]"),
-        "M3.10: the parent's DuplicateHandle hook did NOT log the cross-process announce. \
+        "M3.10: the parent's NtDuplicateObject hook did NOT log the cross-process announce. \
          Either the hook isn't firing (Detours injection failed in the parent), or the \
          M3.10 announce code path is broken.  AGENTHARBORFS_INTERPOSE_LOG=1 is set.\n\
          stderr:\n{stderr}",
@@ -11109,12 +11109,16 @@ fn e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity() {
 }
 
 /// The files `drive_alias_probe handoff-move` works on, in its `<dir>`.
-const HANDOFF_MOVE_FILES: [&str; 7] = [
+const HANDOFF_MOVE_FILES: [&str; 11] = [
     "move.txt",
     "ntmove.txt",
     "pull.txt",
     "movedel.txt",
+    "ntmovedel.txt",
     "same.txt",
+    "ntsame.txt",
+    "copy.txt",
+    "ntcopy.txt",
     "reuse1.txt",
     "reuse2.txt",
 ];
@@ -11129,7 +11133,10 @@ const HANDOFF_MOVE_FILES: [&str; 7] = [
 /// afterwards the value names nothing, and a later open that receives it
 /// names only what that open opened. On the interpose transport (§ 5.8 map
 /// on) and the WinFsp transport a sandboxed process (`drive_alias_probe
-/// handoff-move`):
+/// handoff-move`), through `kernel32!DuplicateHandle` and — as a program
+/// that skips kernel32 does — directly through `ntdll!NtDuplicateObject`
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-zwduplicateobject>;
+/// the `NT*` cases):
 ///
 ///  * moves a workspace handle into a suspended child with
 ///    `DUPLICATE_CLOSE_SOURCE`: the child reads the owner's identity (the
@@ -11143,6 +11150,8 @@ const HANDOFF_MOVE_FILES: [&str; 7] = [
 ///    `issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md`);
 ///  * moves a handle within the process: the moved handle keeps the owner's
 ///    identity;
+///  * copies a handle within the process and closes the first handle: the
+///    copy keeps the owner's identity and final path;
 ///  * duplicates a workspace handle within the process and closes the first
 ///    handle, then opens another workspace file at the freed value: that
 ///    handle reports the other file's identity, and a rename through it
@@ -11155,6 +11164,11 @@ const HANDOFF_MOVE_FILES: [&str; 7] = [
 /// through it renamed the workspace file, and a file opened at the value of
 /// a closed duplicate's first handle was registered as the duplicate's file
 /// (`issues/2026-10-06-a-handle-moved-away-with-duplicate-close-source-stays-in-the-shims-handle-map.md`,
+/// closed by that commit). Until the `NtDuplicateObject` cases' commit the
+/// same moves through `NtDuplicateObject` did all of that, its child read the
+/// backstore copy's identity, and a copy made with it within the process read
+/// the backstore copy's identity: 24 violations on 9d939c3f7
+/// (`issues/2026-10-06-a-handle-moved-away-with-ntduplicateobject-stays-in-the-shims-handle-map.md`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
@@ -11193,10 +11207,13 @@ fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
     ]);
     let host_get = |key: &str| host.get(key).map(String::as_str).unwrap_or("<missing>");
     // The results that must match the host's.
-    const AS_ON_THE_HOST: [&str; 6] = [
+    const AS_ON_THE_HOST: [&str; 9] = [
         "MOVE_MV_RENAME",
         "MOVE_MV_AFTER",
+        "MOVE_NT_RENAME",
+        "MOVE_NT_AFTER",
         "MOVE_MD_SET",
+        "MOVE_NTMD_SET",
         "MOVE_RU_RENAME",
         "MOVE_RU_RENAMED",
         "MOVE_RU_ONE",
@@ -11255,11 +11272,18 @@ fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
         };
         for key in [
             "MOVE_MV_CHILD_DUP",
+            "MOVE_NT_CHILD_DUP",
             "MOVE_MD_CHILD_DUP",
+            "MOVE_NTMD_CHILD_DUP",
             "MOVE_SM_DUP",
+            "MOVE_NTSM_DUP",
+            "MOVE_CP_DUP",
+            "MOVE_NTCP_DUP",
             "MOVE_RU_DUP",
             "MOVE_MV_CHILD",
+            "MOVE_NT_CHILD",
             "MOVE_MD_CHILD",
+            "MOVE_NTMD_CHILD",
         ] {
             let want = if key.ends_with("_CHILD") {
                 "OK:exit=0"
@@ -11269,7 +11293,7 @@ fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
             expect(key, want, "expected");
         }
         // The value must have been reused, or the case proves nothing.
-        for case in ["MV", "RU"] {
+        for case in ["MV", "NT", "RU"] {
             expect(
                 &format!("MOVE_{case}_REUSED"),
                 "yes",
@@ -11277,30 +11301,46 @@ fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
             );
         }
         for class in HANDOFF_CLASSES {
-            let owner = get(&format!("MOVE_MV_OWNER_{class}")).to_string();
-            expect(
-                &format!("MOVE_MV_CHILD_{class}"),
-                &owner,
-                "the moved handle's owner reads",
-            );
-            let owner = get(&format!("MOVE_SM_OWNER_{class}")).to_string();
-            expect(
-                &format!("MOVE_SM_MOVED_{class}"),
-                &owner,
-                "the moved handle's owner reads",
-            );
             let own = get(&format!("MOVE_OTHER_{class}")).to_string();
-            expect(
-                &format!("MOVE_MV_REUSED_{class}"),
-                &own,
-                "win.ini reads, at any other value,",
-            );
-            if get("MOVE_SM_REUSED") == "yes" {
+            // Moved into a child, by kernel32 and by ntdll.
+            for case in ["MV", "NT"] {
+                let owner = get(&format!("MOVE_{case}_OWNER_{class}")).to_string();
                 expect(
-                    &format!("MOVE_SM_REUSED_{class}"),
+                    &format!("MOVE_{case}_CHILD_{class}"),
+                    &owner,
+                    "the moved handle's owner reads",
+                );
+                expect(
+                    &format!("MOVE_{case}_REUSED_{class}"),
                     &own,
                     "win.ini reads, at any other value,",
                 );
+            }
+            // Copied within the process, by kernel32 and by ntdll: the copy
+            // outlives the first handle and still names the owner's object.
+            for case in ["CP", "NTCP"] {
+                let owner = get(&format!("MOVE_{case}_OWNER_{class}")).to_string();
+                expect(
+                    &format!("MOVE_{case}_COPY_{class}"),
+                    &owner,
+                    "the copied handle's owner reads",
+                );
+            }
+            // Moved within the process, by kernel32 and by ntdll.
+            for case in ["SM", "NTSM"] {
+                let owner = get(&format!("MOVE_{case}_OWNER_{class}")).to_string();
+                expect(
+                    &format!("MOVE_{case}_MOVED_{class}"),
+                    &owner,
+                    "the moved handle's owner reads",
+                );
+                if get(&format!("MOVE_{case}_REUSED")) == "yes" {
+                    expect(
+                        &format!("MOVE_{case}_REUSED_{class}"),
+                        &own,
+                        "win.ini reads, at any other value,",
+                    );
+                }
             }
             let own = get(&format!("MOVE_RU_TWO_{class}")).to_string();
             expect(
@@ -11311,6 +11351,15 @@ fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
         }
         let own_path = get("MOVE_OTHER_PATH").to_string();
         expect("MOVE_MV_REUSED_PATH", &own_path, "win.ini's final path is");
+        expect("MOVE_NT_REUSED_PATH", &own_path, "win.ini's final path is");
+        for case in ["CP", "NTCP"] {
+            let owner_path = get(&format!("MOVE_{case}_OWNER_PATH")).to_string();
+            expect(
+                &format!("MOVE_{case}_COPY_PATH"),
+                &owner_path,
+                "the copied handle's owner's final path is",
+            );
+        }
         for key in AS_ON_THE_HOST {
             expect(key, host_get(key), "the host says");
         }
