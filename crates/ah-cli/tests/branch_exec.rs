@@ -597,6 +597,95 @@ fn branch_exec_list_shows_git_branch_name_and_path() {
     assert_eq!(field(row, "provider"), "git");
 }
 
+/// `ah branch rm --yes` — the cleanup command the agentic guide teaches —
+/// reclaims a git-worktree branch exactly as `ah branch delete` does.
+///
+/// A git worktree records its cleanup obligation in the branch's cleanup token,
+/// not in the resource-intent ledger (`specs/CLI/snapshot.md` § `list`). `rm`
+/// used to reap the ledger only, find nothing, print "No resources found",
+/// **retire the branch anyway** and exit 0 — leaving the worktree on disk with
+/// no `ah` command left that could reclaim it, because `delete` then refused a
+/// branch that "was already deleted"
+/// (`issues/2026-10-07-branch-rm-retires-a-worktree-branch-without-reclaiming-it.md`).
+#[test]
+fn branch_rm_reclaims_a_git_worktree_branch() {
+    let mut log = FailureLog::new(SUITE, "rm-reclaims-worktree");
+    let repo = create_temp_git_repo();
+    let name = unique_name("rm-reclaims");
+    let (json, guard) = create_git_branch(repo.path(), &name, &mut log);
+    let exec_path = PathBuf::from(field(&json, "exec_path"));
+    assert_eq!(
+        git_worktree_count(repo.path()),
+        2,
+        "premise: the branch added a worktree"
+    );
+
+    let removed = ah()
+        .args(["branch", "rm", "--yes", &guard.id])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run `ah branch rm --yes`");
+    log.output("branch rm --yes", &removed);
+    assert!(
+        removed.status.success(),
+        "`ah branch rm --yes` must reclaim a git-worktree branch: {}",
+        stderr_of(&removed)
+    );
+    assert!(
+        !stdout_of(&removed).contains("No resources found"),
+        "a branch whose worktree was there has a resource to report: {}",
+        stdout_of(&removed)
+    );
+    assert!(
+        !exec_path.exists(),
+        "the worktree directory {} must be gone",
+        exec_path.display()
+    );
+    assert_eq!(
+        git_worktree_count(repo.path()),
+        1,
+        "the worktree must be reclaimed"
+    );
+}
+
+/// A `rm` that was not confirmed removes nothing and **says so with its exit
+/// status**. Reading an answer from a closed stdin is a refusal, not a success:
+/// a script that ran `ah branch rm <id>` without `--yes` used to get
+/// "Cancelled." and exit 0, indistinguishable from a removal.
+#[test]
+fn branch_rm_without_confirmation_fails_and_removes_nothing() {
+    let mut log = FailureLog::new(SUITE, "rm-unconfirmed");
+    let repo = create_temp_git_repo();
+    let name = unique_name("rm-unconfirmed");
+    let (json, guard) = create_git_branch(repo.path(), &name, &mut log);
+    let exec_path = PathBuf::from(field(&json, "exec_path"));
+
+    let refused = ah()
+        .args(["branch", "rm", &guard.id])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run `ah branch rm`");
+    log.output("branch rm (unconfirmed)", &refused);
+    assert!(
+        !refused.status.success(),
+        "an unconfirmed rm must not exit 0: {}",
+        stdout_of(&refused)
+    );
+    assert!(
+        stderr_of(&refused).contains("--yes"),
+        "the refusal names the flag that confirms: {}",
+        stderr_of(&refused)
+    );
+    assert!(exec_path.exists(), "nothing was removed");
+    let still_there = run_ah(&["branch", "exec", &guard.id, "--", "true"]);
+    log.output("exec after refused rm", &still_there);
+    assert!(
+        still_there.status.success(),
+        "the branch is still live: {}",
+        stderr_of(&still_there)
+    );
+}
+
 /// Deleting a branch by **name** reclaims its worktree and retires the handle: a
 /// later `exec` says the branch was deleted rather than pointing at a directory
 /// that is gone.

@@ -463,8 +463,13 @@ their own while branches do not.
 
 ```sh
 ah branch list --json            # what you are holding
-ah branch rm <branch>            # release one
+ah branch delete <branch>        # release one: worktree, clone or subvolume, by id or --name
 ```
+
+`ah branch rm <branch>` does the same reclaim behind a `[y/N]` confirmation. From
+a shell with no terminal on stdin that prompt is answered with nothing, so an
+unconfirmed `rm` removes nothing and exits non-zero; pass `--yes`, or use
+`delete`, which needs no confirmation because the branch is already named.
 
 A long campaign that forks freely and never releases accumulates workspaces nobody
 will reclaim. Fork without hesitation; clean up on the way out.

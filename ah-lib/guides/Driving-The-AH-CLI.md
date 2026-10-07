@@ -448,8 +448,11 @@ mounts). Teardown is best-effort on exit and can be interrupted partway.
 
 - An interrupted teardown leaves its intent `terminating`, never falsely
   `terminated` — so it stays discoverable rather than leaking silently.
-- `ah branch resources` lists resource-owning branches; `ah branch rm <branch>`
-  reaps a branch's closure, children before parents.
+- `ah branch resources` lists resource-owning branches; `ah branch rm --yes <branch>`
+  (or `ah branch delete <branch>`, which takes no prompt) reaps a branch's
+  closure, children before parents — including a git worktree or Btrfs subvolume,
+  whose obligation is its cleanup token rather than a ledger row. Without `--yes`,
+  `rm` asks first, and an unconfirmed `rm` removes nothing and exits non-zero.
 - `ah gc zfs-snapshots` previews by default and honours a creation-age guard. An
   active lease protects a live worker's workspace even at `--min-age-hours 0`.
 - `ah review cleanup` / `cleanup-orphans` sweep reviewer workspaces and branches
