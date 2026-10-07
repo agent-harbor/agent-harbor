@@ -465,10 +465,13 @@ run failed, `ah session report <id>` already quotes the first error it recorded.
 
 ## Cleaning up
 
-Cheap is not free. A branch holds real disk, and sessions reach a terminal state on
-their own while branches do not.
+Cheap is not free. A branch holds real disk, and nothing releases it on its own.
+Neither does a session you started empty: it waits for its next prompt
+indefinitely and keeps its branch's workspace in use, so stop it before deleting
+the branch (a delete refused because the workspace "is busy" means exactly this).
 
 ```sh
+ah session stop <session>        # end a conversation you are finished with
 ah branch list --json            # what you are holding
 ah branch delete <branch>        # release one: worktree, clone or subvolume, by id or --name
 ```

@@ -2638,11 +2638,13 @@ async fn reclaim_local_branch(branch_ref: &str, json: bool) -> Result<()> {
         })?;
         if in_ledger {
             db.close().await;
-            return reap_ledger_branch(&branch_id, json).await.with_context(|| {
-                format!(
+            return reap_ledger_branch(&branch_id, json).await.map_err(|error| {
+                let hint =
+                    branch_in_use_hint(&error).map(|hint| format!(". {hint}")).unwrap_or_default();
+                error.context(format!(
                     "Failed to delete branch {branch_id}: its local resources were not \
-                     reclaimed, so the branch is still listed by `ah branch list`"
-                )
+                     reclaimed, so the branch is still listed by `ah branch list`{hint}"
+                ))
             });
         }
 
@@ -2664,6 +2666,30 @@ async fn reclaim_local_branch(branch_ref: &str, json: bool) -> Result<()> {
             None => bail!("{}", unknown_local_branch(&branch_id)),
         }
     }
+}
+
+/// What to do when a branch's workspace could not be destroyed because
+/// something still uses it.
+///
+/// The usual holder is a session started in the branch: an empty-started
+/// session waits for its next prompt indefinitely, keeping its clone mounted,
+/// and ZFS then refuses the destroy with "dataset is busy" (observed
+/// 2026-10-08). The raw cause names a dataset, not the session, so without this
+/// the user is left to work out what is holding it.
+fn branch_in_use_hint(error: &anyhow::Error) -> Option<&'static str> {
+    let chain = format!("{error:#}");
+    let busy = [
+        "dataset is busy",
+        "Device or resource busy",
+        "target is busy",
+    ]
+    .iter()
+    .any(|marker| chain.contains(marker));
+    busy.then_some(
+        "The branch's workspace is still in use, usually by a session started in \
+         it that is still live: find it with `ah session list`, stop it with \
+         `ah session stop <id>`, then delete the branch again",
+    )
 }
 
 /// The working copy this host recorded for a live branch, named by id or live
@@ -4130,5 +4156,27 @@ mod tests {
             "the activity clock must move forward: {before} -> {after}; log={}",
             log.display()
         );
+    }
+}
+
+#[cfg(test)]
+mod branch_in_use_hint_tests {
+    use super::branch_in_use_hint;
+
+    /// The refusal observed when deleting a branch whose session was still
+    /// live must say what to do; any other reclaim failure must not be
+    /// blamed on a session.
+    #[test]
+    fn a_busy_workspace_points_at_the_session_holding_it() {
+        let busy = anyhow::anyhow!(
+            "Failed to delete ZFS dataset tank/home-ah_branch_x: cannot destroy \
+             'tank/home-ah_branch_x': dataset is busy"
+        )
+        .context("Cleanup failed for token zfs:cow-v2:…");
+        let hint = branch_in_use_hint(&busy).expect("a busy dataset gets a hint");
+        assert!(hint.contains("ah session stop <id>"), "{hint}");
+
+        let other = anyhow::anyhow!("cannot destroy 'tank/home-ah_branch_x': permission denied");
+        assert_eq!(branch_in_use_hint(&other), None);
     }
 }
