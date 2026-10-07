@@ -1470,6 +1470,7 @@ async fn test_a_runs_session_stays_live_through_post_reviewer_phases() {
             phase: mid_merge.phase_name(),
             disposition: None,
             attempts: &[],
+            failure: None,
         },
     )
     .expect("record the live phase");
