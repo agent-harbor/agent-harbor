@@ -691,7 +691,6 @@ fn sandbox_with_path(h: &Harness, extra: &[&str], path: &str, script: &str) -> C
         .env("STACKABLE_HOOKS_LOG", "0")
         .env_remove("AH_SANDBOX_VIA_DAEMON")
         .args([
-            "agent",
             "sandbox",
             "--mode",
             "static",
