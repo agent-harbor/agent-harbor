@@ -94,7 +94,7 @@ It does **not** make interpose the faster Windows transport overall: every _path
 
 Hook Unicode and narrow forms (wide is primary in modern apps):
 
-- Opens/creation: `_wopen`, `_open`, `_sopen`, `_sopen_s`; `fopen`, `_wfopen`, `freopen`
+- Opens/creation: `_wopen`, `_open`, `_sopen`, `_sopen_s`; `fopen`, `_wfopen`, `freopen` — **not hooked by the interpose shim** (2026-10-07). Every C runtime open, static or dynamic, msvcrt.dll or UCRT, ends in the one `CreateFileW` the runtime builds from its flags (access, disposition, `FILE_ATTRIBUTE_READONLY` for a `pmode` without `_S_IWRITE`, `FILE_FLAG_DELETE_ON_CLOSE` for `_O_TEMPORARY`, inheritance), and does its own bookkeeping around it (`errno` / `_doserrno` from the Win32 error, text modes); the `CreateFileW` hook (section A) already serves it. A hook at this level has to reproduce all of that and record everything the daemon's reply carries; the msvcrt.dll `_open` / `_wopen` hooks the shim had did not, and were removed (`Local-Sandboxing-on-Windows.md` § 1.2, "C runtime opens").
 - Path ops: `_wrename`, `_rename`; `_wunlink`, `_unlink`; `_wmkdir`, `_mkdir`; `_wrmdir`, `_rmdir`
 - Stat & attrs: `_wstat`, `_stat`, `_wstat64`, `_stat64`, `_wstat64i32`, `_stat64i32`, `_fstat`, `_fstat64`
 - Mode/time: `_wchmod`, `_chmod`; `_wutime64`, `_utime64` (and 32-bit variants)

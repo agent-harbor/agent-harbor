@@ -13243,6 +13243,212 @@ fn e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host() {
     );
 }
 
+/// The C runtimes and open entry points `drive_alias_probe crt` calls.
+const CRT_RUNTIMES: [&str; 2] = ["MSVCRT", "UCRT"];
+const CRT_OPEN_ENTRIES: [&str; 8] = [
+    "OPEN", "WOPEN", "SOPEN", "WSOPEN", "SOPEN_S", "WSOPEN_S", "FOPEN", "WFOPEN",
+];
+
+/// **A workspace object opened through any C runtime entry point is the
+/// open the runtime makes outside the sandbox**
+/// (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.8 "File
+/// identity").
+///
+/// Programs open files through their C runtime as often as through
+/// `CreateFileW`: MinGW programs (Git for Windows among them) through
+/// msvcrt.dll, MSVC programs through the UCRT. On the interpose transport
+/// (§ 5.8 map on) and the WinFsp transport, `drive_alias_probe crt` opens an
+/// unmodified workspace file, a directory, a name under a missing directory
+/// and new files through msvcrt.dll's and the UCRT's `_open`, `_wopen`,
+/// `_sopen`, `_wsopen`, `_sopen_s`, `_wsopen_s`, `fopen` and `_wfopen`
+/// (msvcrt.dll loaded before the interpose shim initializes, as in a MinGW
+/// program). Required:
+///
+///  * every handle on the unmodified file reports the identity a
+///    `CreateFileW` handle on it reports in the same process — its host
+///    file's (§ 5.8 "File identity") — and the host's own run agrees;
+///  * everything else the probe reports matches the host's answers from an
+///    identical directory: whether each open succeeds, a failure's `errno`,
+///    `_doserrno` and last-error value, the last-error value an
+///    `OPEN_ALWAYS` success leaves, whether the handle is inheritable, and
+///    what is left of a new file once it is closed: one created with `pmode`
+///    `_S_IREAD` is read-only, one opened `_O_TEMPORARY` (`fopen`'s `D`) is
+///    gone, one opened `_O_SHORT_LIVED` (`T`) is `FILE_ATTRIBUTE_TEMPORARY`;
+///  * nothing the session creates reaches the host workspace.
+///
+/// Until this test's commit msvcrt.dll's `_open` and `_wopen` reached the
+/// daemon through a route of their own, which reported the backstore copy's
+/// identity, created read-only files writable, kept `_O_TEMPORARY` files and
+/// dropped `_O_SHORT_LIVED`, opened a directory, set neither `_doserrno` nor
+/// the last-error value, and gave a missing directory the wire-only errno
+/// `0x10002`
+/// (`issues/2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity.md`,
+/// closed by that commit).
+#[test]
+fn e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host() {
+    const TEST: &str = "a_crt_open_is_the_open_it_makes_on_the_host";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let seed = |dir: &std::path::Path| {
+        std::fs::create_dir_all(dir.join("sub")).expect("crt fixture dir");
+        std::fs::write(dir.join("one.txt"), "ONE").expect("seed one.txt");
+    };
+    // The host's answers, from an identical directory.
+    let host_scratch = tempfile::tempdir().expect("host scratch");
+    let host_dir = host_scratch.path().join("crt");
+    seed(&host_dir);
+    let host = host_probe_report(&["crt".as_ref(), "HOST".as_ref(), host_dir.as_os_str()]);
+    let mut violations: Vec<String> = Vec::new();
+    if host.get("HOST_MSVCRT_LOADED_AT_START").map(String::as_str) != Some("yes") {
+        violations.push(format!(
+            "(host) msvcrt.dll was not loaded at start: {:?}",
+            host.get("HOST_MSVCRT_LOADED_AT_START")
+        ));
+    }
+    // The host's own handles all name one file (a check of the probe).
+    let identity_keys = |key: &str| -> Vec<String> {
+        CRT_RUNTIMES
+            .iter()
+            .flat_map(|crt| {
+                CRT_OPEN_ENTRIES
+                    .iter()
+                    .map(move |entry| format!("{key}_{crt}_{entry}_READ_INFO"))
+            })
+            .collect()
+    };
+    let host_win32 = host.get("HOST_WIN32_INFO").cloned().unwrap_or_default();
+    for name in identity_keys("HOST") {
+        let got = host.get(&name).map(String::as_str).unwrap_or("<missing>");
+        if !got.starts_with("OK:") || got != host_win32 {
+            violations.push(format!(
+                "(host) {name}={got}, the CreateFileW handle's {host_win32}"
+            ));
+        }
+    }
+    // Every other key is compared with the sandbox's, by name.
+    let compared: Vec<(&String, &String)> = host
+        .iter()
+        .filter(|(k, _)| k.as_str() != "HOST_WIN32_INFO" && !k.ends_with("_READ_INFO"))
+        .collect();
+    if compared.len() < 100 {
+        violations.push(format!(
+            "(host) the probe reported only {} comparable keys",
+            compared.len()
+        ));
+    }
+
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let dir = workspace.path().join("crt");
+        seed(&dir);
+        let script = format!(
+            "{} crt WS {}; echo CRT_PROBE_DONE",
+            bash_single_quote(&path_for_bash(&probe)),
+            bash_single_quote(&dir.to_string_lossy()),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        if !output.stdout.contains("CRT_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        // The session's files are the branch's.
+        let mut on_host: Vec<String> = std::fs::read_dir(&dir)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        on_host.sort();
+        if on_host != ["one.txt", "sub"] {
+            violations.push(format!(
+                "({label}) the host workspace's crt directory holds {on_host:?} after the session"
+            ));
+        }
+        // The file's identity on the host, after the session: an unmodified
+        // workspace file reports its host file's (§ 5.8 "File identity").
+        let one = dir.join("one.txt");
+        let host_one = host_probe_report(&[
+            "identity".as_ref(),
+            "HOSTWS".as_ref(),
+            format!("ONE={}", one.display()).as_ref(),
+        ]);
+        let host_index = host_one.get("HOSTWS_ONE_INFO").cloned().unwrap_or_default();
+        let win32 = sandboxed.get("WS_WIN32_INFO").cloned().unwrap_or_default();
+        let mut lines = vec![format!(
+            "  WS_WIN32_INFO: sandbox={win32} host file={host_index}"
+        )];
+        if !win32.starts_with("OK:") || win32 != host_index {
+            violations.push(format!(
+                "({label}) WS_WIN32_INFO={win32}: the host file's identity is {host_index}"
+            ));
+        }
+        for name in identity_keys("WS") {
+            let got = sandboxed.get(&name).map(String::as_str).unwrap_or("<missing>");
+            lines.push(format!("  {name}: sandbox={got}"));
+            if got != host_index {
+                violations.push(format!(
+                    "({label}) {name}={got}: the CreateFileW handle reports {win32}, the host file is {host_index}"
+                ));
+            }
+        }
+        for (host_key, want) in &compared {
+            let name = format!("WS{}", host_key.trim_start_matches("HOST"));
+            let got = sandboxed.get(&name).map(String::as_str).unwrap_or("<missing>");
+            lines.push(format!("  {name}: host={want} sandbox={got}"));
+            if got != want.as_str() {
+                violations.push(format!(
+                    "({label}) {name}: the sandbox reports `{got}`, the host `{want}`"
+                ));
+            }
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
 /// One object [`e2e_windows_sandbox_files_report_and_keep_their_attributes`]
 /// looks at: its probe label and name, whether it is a directory, the
 /// attributes the fixture gives it (beyond `FILE_ATTRIBUTE_ARCHIVE`, which a

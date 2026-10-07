@@ -56,8 +56,9 @@ use windows_sys::Win32::Foundation::HANDLE;
 
 use super::error_map::{
     STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_DAEMON_UNREACHABLE,
-    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NO_MORE_FILES,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, posix_errno_to_ntstatus,
+    STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
+    STATUS_NO_MORE_FILES, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    posix_errno_to_ntstatus,
 };
 use super::handle_map::PendingDirEntry;
 use super::log::{Outcome, log_hook_str};
@@ -929,6 +930,21 @@ unsafe fn nt_fd_open_via_daemon(
     );
     match send_daemon_request(request) {
         Some(Ok(Response::FdOpenWindows(resp))) => {
+            if super::hooks::opens_a_directory_as_a_file(
+                &resp,
+                (create_options & FILE_NON_DIRECTORY_FILE) != 0,
+            ) {
+                super::hooks::release_forwarded_open(&resp);
+                log_hook_str(
+                    api,
+                    Some(raw_path),
+                    Some(abs_path),
+                    "FdOpen",
+                    Outcome::Error(STATUS_FILE_IS_A_DIRECTORY as u32),
+                );
+                write_iosb(iosb, STATUS_FILE_IS_A_DIRECTORY, 0);
+                return Some(STATUS_FILE_IS_A_DIRECTORY);
+            }
             let handle = resp.handle as usize as HANDLE;
             unsafe {
                 *file_handle = handle;
@@ -946,24 +962,17 @@ unsafe fn nt_fd_open_via_daemon(
             // HANDLE.  The daemon's `windows_fd_open` allocates the
             // dir stream when it detects the backstore path is a
             // directory; see `daemon.rs::windows_fd_open` step 6.
-            let kind = super::handle_map::kind_for_daemon_open(
-                (create_options & FILE_DIRECTORY_FILE) != 0,
-                resp.fd_id,
-            );
-            super::handle_map::get().register(
+            super::hooks::record_forwarded_open(
+                api,
                 handle,
-                std::ffi::OsString::from(abs_path),
-                kind,
-                resp.fd_id,
+                abs_path,
+                super::hooks::ForwardedOpen {
+                    directory_requested: (create_options & FILE_DIRECTORY_FILE) != 0,
+                    inherit,
+                    delete_on_close: (create_options & FILE_DELETE_ON_CLOSE) != 0,
+                },
+                &resp,
             );
-            // What the open's object reports beyond the handle: a link's
-            // reparse tag, a workspace object's identity (§ 5.8 "File
-            // identity"; `super::file_identity`).
-            super::handle_map::get().record_open_reply(handle, resp.reparse_tag, resp.file_index);
-            if (create_options & FILE_DELETE_ON_CLOSE) != 0 {
-                super::hooks::mark_delete_on_close(api, handle, abs_path);
-            }
-            super::hooks::honor_inheritance(handle, inherit);
             // What the open did, as the host reports it: the daemon says
             // whether it made the file (`nt_open_information`).
             write_iosb(

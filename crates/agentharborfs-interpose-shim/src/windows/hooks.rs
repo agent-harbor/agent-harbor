@@ -92,43 +92,24 @@ const O_RDWR: u32 = 2;
 const O_CREAT: u32 = 0o100; // 64
 const O_TRUNC: u32 = 0o1000; // 512
 const O_EXCL: u32 = 0o200; // 128
-const O_APPEND: u32 = 0o2000; // 1024
 /// `O_NOFOLLOW` in the daemon's (Linux-valued) flag space —
 /// `agentharborfs_core::platform::O_NOFOLLOW` on Windows.
 const O_NOFOLLOW: u32 = 0o0400000;
 /// `FILE_FLAG_OPEN_REPARSE_POINT` (`CreateFileW` `dwFlagsAndAttributes`).
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-// MSVCRT open flags.  These are the values used by MinGW/MSYS Git when it
-// calls msvcrt.dll's `_open` / `_wopen`; they are not the POSIX values the
-// AgentHarborFS daemon expects on the wire.
-const CRT_O_RDONLY: i32 = 0x0000;
-const CRT_O_WRONLY: i32 = 0x0001;
-const CRT_O_RDWR: i32 = 0x0002;
-const CRT_O_ACCMODE: i32 = 0x0003;
-const CRT_O_APPEND: i32 = 0x0008;
-const CRT_O_NOINHERIT: i32 = 0x0080;
-const CRT_O_CREAT: i32 = 0x0100;
-const CRT_O_TRUNC: i32 = 0x0200;
-const CRT_O_EXCL: i32 = 0x0400;
-const CRT_O_TEXT: i32 = 0x4000;
-const CRT_O_BINARY: i32 = 0x8000;
+/// `FILE_FLAG_BACKUP_SEMANTICS` (`CreateFileW` `dwFlagsAndAttributes`): the
+/// open may yield a directory.
+const FILE_FLAG_BACKUP_SEMANTICS_: u32 = 0x0200_0000;
 
 const CRT_EIO: u32 = 5;
 
-type COpenFn = unsafe extern "C" fn(*const u8, i32, i32) -> i32;
-type CWOpenFn = unsafe extern "C" fn(*const u16, i32, i32) -> i32;
 type CMkdirFn = unsafe extern "C" fn(*const u8) -> i32;
 type CWMkdirFn = unsafe extern "C" fn(*const u16) -> i32;
-type COpenOsfHandleFn = unsafe extern "C" fn(isize, i32) -> i32;
 type CSetErrnoFn = unsafe extern "C" fn(i32) -> i32;
 
 static MSVCRT_ATTACH_ONCE: Once = Once::new();
-static REAL_CRT_OPEN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static REAL_CRT_WOPEN: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static REAL_CRT_MKDIR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static REAL_CRT_WMKDIR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static CRT_OPEN_OSFHANDLE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static CRT_SET_ERRNO: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 // ─── Helper functions ────────────────────────────────────────────────────────
@@ -314,10 +295,24 @@ unsafe fn attach_detour(
 }
 
 /// Attach targeted CRT hooks for MSYS2/MinGW programs that call msvcrt.dll's
-/// file APIs directly.  Git's `index-pack` creates `tmp_pack_*` through
-/// `_open` / `_wopen`; `git clone` also creates `.git/refs` via
-/// `_mkdir` / `_wmkdir`.  Routing both surfaces keeps those entries in the
-/// daemon overlay metadata instead of writing invisible backstore state.
+/// file APIs directly: `git clone` creates `.git/refs` via `_mkdir` /
+/// `_wmkdir`, which this routes to the daemon so the directory is in the
+/// overlay's metadata and not only in the backstore.
+///
+/// The CRT's *opens* are deliberately not hooked here. Every C runtime open
+/// entry — msvcrt.dll's and the UCRT's `_open`, `_wopen`, `_sopen`,
+/// `_wsopen`, `_sopen_s`, `_wsopen_s`, `fopen`, `_wfopen` — ends in the one
+/// `CreateFileW` the runtime builds from its flags (the UCRT's
+/// `lowio/open.cpp`, `decode_options` and `create_file`, in the Windows SDK's
+/// `Source/<version>/ucrt` tree), and that call reaches the `CreateFile*` hooks
+/// and `fd_open_via_daemon` like any other. An open hook at this level has to
+/// rebuild that call — its access, disposition, the read-only attribute of a
+/// `pmode` without `_S_IWRITE`, inheritance — and everything the runtime does
+/// around it (`errno` and `_doserrno` from the open's Win32 error, the
+/// refusal of a directory, text modes), and record everything the open's
+/// reply carries; the msvcrt.dll `_open` / `_wopen` route this replaced did
+/// none of the first and left the identity out of the second
+/// (`Local-Sandboxing-on-Windows.md` § 5.8 "File identity").
 pub(crate) fn attach_msvcrt_hooks() {
     MSVCRT_ATTACH_ONCE.call_once(|| unsafe {
         let msvcrt = get_module_handle_w("msvcrt.dll");
@@ -325,24 +320,8 @@ pub(crate) fn attach_msvcrt_hooks() {
             return;
         }
 
-        CRT_OPEN_OSFHANDLE.store(
-            get_proc_address(msvcrt, b"_open_osfhandle\0"),
-            Ordering::Release,
-        );
         CRT_SET_ERRNO.store(get_proc_address(msvcrt, b"_set_errno\0"), Ordering::Release);
 
-        attach_detour(
-            "msvcrt!_wopen",
-            get_proc_address(msvcrt, b"_wopen\0"),
-            agentharborfs_msvcrt_wopen as *mut c_void,
-            &REAL_CRT_WOPEN,
-        );
-        attach_detour(
-            "msvcrt!_open",
-            get_proc_address(msvcrt, b"_open\0"),
-            agentharborfs_msvcrt_open as *mut c_void,
-            &REAL_CRT_OPEN,
-        );
         attach_detour(
             "msvcrt!_wmkdir",
             get_proc_address(msvcrt, b"_wmkdir\0"),
@@ -356,24 +335,6 @@ pub(crate) fn attach_msvcrt_hooks() {
             &REAL_CRT_MKDIR,
         );
     });
-}
-
-unsafe fn real_crt_open() -> Option<COpenFn> {
-    let ptr = REAL_CRT_OPEN.load(Ordering::Acquire);
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute::<*mut c_void, COpenFn>(ptr) })
-    }
-}
-
-unsafe fn real_crt_wopen() -> Option<CWOpenFn> {
-    let ptr = REAL_CRT_WOPEN.load(Ordering::Acquire);
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute::<*mut c_void, CWOpenFn>(ptr) })
-    }
 }
 
 unsafe fn real_crt_mkdir() -> Option<CMkdirFn> {
@@ -394,15 +355,6 @@ unsafe fn real_crt_wmkdir() -> Option<CWMkdirFn> {
     }
 }
 
-unsafe fn crt_open_osfhandle() -> Option<COpenOsfHandleFn> {
-    let ptr = CRT_OPEN_OSFHANDLE.load(Ordering::Acquire);
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute::<*mut c_void, COpenOsfHandleFn>(ptr) })
-    }
-}
-
 unsafe fn crt_set_errno_fn() -> Option<CSetErrnoFn> {
     let ptr = CRT_SET_ERRNO.load(Ordering::Acquire);
     if ptr.is_null() {
@@ -418,36 +370,103 @@ unsafe fn set_crt_errno(errno: u32) {
     }
 }
 
-fn crt_to_posix_flags(oflag: i32) -> u32 {
-    let access = match oflag & CRT_O_ACCMODE {
-        CRT_O_WRONLY => O_WRONLY,
-        CRT_O_RDWR => O_RDWR,
-        _ => O_RDONLY,
-    };
-
-    let mut out = access;
-    if (oflag & CRT_O_CREAT) != 0 {
-        out |= O_CREAT;
+/// Make a HANDLE the daemon forwarded for an open (`reply`) this process's
+/// open of the workspace object at `abs_path`: register it in the handle map
+/// (a directory handle when the open asked for a directory or the daemon
+/// gave it a directory stream; `kind_for_daemon_open`), record everything
+/// else the reply says about the object — a link's reparse tag, the identity
+/// the overlay gives it (§ 5.8 "File identity"; `super::file_identity`) —
+/// and give the handle what the open itself asked for: inheritability
+/// (`honor_inheritance`) and removal at its last close
+/// (`FILE_FLAG_DELETE_ON_CLOSE` / `FILE_DELETE_ON_CLOSE`;
+/// `mark_delete_on_close`), which the daemon's open of the object does not
+/// carry.
+///
+/// Every open the shim forwards goes through here — the `CreateFile*` hooks'
+/// `fd_open_via_daemon` and the `NtCreateFile` / `NtOpenFile` hooks'
+/// `nt_fd_open_via_daemon` — so what an open reports cannot depend on the
+/// API that made it. `reply` is destructured field by field: a field added to
+/// `FdOpenWindowsResponse` does not compile until it is handled here, or
+/// named as reported by each caller (`created`, which the Win32 and NT APIs
+/// report differently: `win32_open_last_error`, `nt_open_information`).
+pub(super) fn record_forwarded_open(
+    api: &'static str,
+    handle: HANDLE,
+    abs_path: &str,
+    open: ForwardedOpen,
+    reply: &agentharborfs_proto::messages::FdOpenWindowsResponse,
+) {
+    let ForwardedOpen {
+        directory_requested,
+        inherit,
+        delete_on_close,
+    } = open;
+    let agentharborfs_proto::messages::FdOpenWindowsResponse {
+        handle: _,
+        fd_id,
+        reparse_tag,
+        file_index,
+        created: _,
+    } = *reply;
+    let map = super::handle_map::get();
+    // M3.6 / M3.7: the handle-based hooks map the HANDLE back to the
+    // workspace path; a directory open's `fd_id` is the daemon's dir stream,
+    // which `NtQueryDirectoryFile` lists through.
+    map.register(
+        handle,
+        OsString::from(abs_path),
+        super::handle_map::kind_for_daemon_open(directory_requested, fd_id),
+        fd_id,
+    );
+    map.record_open_reply(handle, reparse_tag, file_index);
+    if delete_on_close {
+        mark_delete_on_close(api, handle, abs_path);
     }
-    if (oflag & CRT_O_TRUNC) != 0 {
-        out |= O_TRUNC;
-    }
-    if (oflag & CRT_O_EXCL) != 0 {
-        out |= O_EXCL;
-    }
-    if (oflag & CRT_O_APPEND) != 0 {
-        out |= O_APPEND;
-    }
-    out
+    honor_inheritance(handle, inherit);
 }
 
-fn crt_open_osfhandle_flags(oflag: i32) -> i32 {
-    (oflag & (CRT_O_ACCMODE | CRT_O_APPEND | CRT_O_NOINHERIT | CRT_O_TEXT | CRT_O_BINARY))
-        | match oflag & CRT_O_ACCMODE {
-            CRT_O_WRONLY => CRT_O_WRONLY,
-            CRT_O_RDWR => CRT_O_RDWR,
-            _ => CRT_O_RDONLY,
-        }
+/// Whether a forwarded open reached a directory although the caller asked for
+/// anything but one (`non_directory_required`: `NtCreateFile` /
+/// `NtOpenFile` with `FILE_NON_DIRECTORY_FILE`, which is what `CreateFileW`
+/// without `FILE_FLAG_BACKUP_SEMANTICS` asks for — and so what every C
+/// runtime open asks for). The file system refuses that open
+/// (`STATUS_FILE_IS_A_DIRECTORY`, which `CreateFileW` reports as
+/// `ERROR_ACCESS_DENIED` and a CRT open as `EACCES`;
+/// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntcreatefile>,
+/// "FILE_NON_DIRECTORY_FILE"); the daemon opens the object for the shim
+/// whatever it is, so the shim refuses it. A directory is what the daemon
+/// gave a directory stream (`fd_id`); a link opened as itself (its
+/// `reparse_tag`) is left to the link handling.
+pub(super) fn opens_a_directory_as_a_file(
+    reply: &agentharborfs_proto::messages::FdOpenWindowsResponse,
+    non_directory_required: bool,
+) -> bool {
+    non_directory_required && reply.fd_id != 0 && reply.reparse_tag == 0
+}
+
+/// Undo a forwarded open the shim refuses after the daemon made it: close
+/// the daemon's directory stream, if the open had one, and the handle.
+pub(super) fn release_forwarded_open(reply: &agentharborfs_proto::messages::FdOpenWindowsResponse) {
+    if reply.fd_id != 0 {
+        let _ = send_daemon_request(Request::dir_close(reply.fd_id));
+    }
+    // SAFETY: the daemon duplicated the handle into this process for this
+    // open; nothing else has seen it.
+    unsafe { win32_CloseHandle(reply.handle as usize as HANDLE) };
+}
+
+/// What an open forwarded to the daemon asked for that the daemon's own open
+/// of the object does not carry, for `record_forwarded_open` to apply to the
+/// handle.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ForwardedOpen {
+    /// The open asked for a directory (`FILE_DIRECTORY_FILE`).
+    pub(super) directory_requested: bool,
+    /// The handle is to be inheritable (`bInheritHandle`, `OBJ_INHERIT`).
+    pub(super) inherit: bool,
+    /// The object goes at the handle's last close
+    /// (`FILE_FLAG_DELETE_ON_CLOSE`, `FILE_DELETE_ON_CLOSE`).
+    pub(super) delete_on_close: bool,
 }
 
 /// Make a workspace HANDLE the daemon forwarded inheritable when the open
@@ -716,29 +735,37 @@ unsafe fn fd_open_via_daemon(
             log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Ok);
             // The daemon transferred ownership of the HANDLE into our process
             // via DuplicateHandle; cast back to HANDLE and return.
-            let handle = resp.handle as usize as HANDLE;
-            // M3.6: register the HANDLE so handle-based hooks
-            // (NtSetInformationFile, GetFileInformationByHandle, etc.)
-            // can map it back to the workspace path.  Only registered
-            // handles incur the daemon-routing indirection in those hooks.
-            // M3.7: also pass through the daemon-side fd_id (zero for
-            // file opens; non-zero for directory opens — `CreateFileW`
-            // on a directory path with FILE_FLAG_BACKUP_SEMANTICS hits
-            // this code path).
-            super::handle_map::get().register(
-                handle,
-                std::ffi::OsString::from(abs_path),
-                super::handle_map::kind_for_daemon_open(false, resp.fd_id),
-                resp.fd_id,
-            );
-            // What the open's object reports beyond the handle: a link's
-            // reparse tag, a workspace object's identity (§ 5.8 "File
-            // identity"; `super::file_identity`).
-            super::handle_map::get().record_open_reply(handle, resp.reparse_tag, resp.file_index);
-            if (flags_and_attributes & FILE_FLAG_DELETE_ON_CLOSE_) != 0 {
-                mark_delete_on_close(api, handle, abs_path);
+            // Without `FILE_FLAG_BACKUP_SEMANTICS` this is an open of a
+            // non-directory (`opens_a_directory_as_a_file`).
+            if opens_a_directory_as_a_file(
+                &resp,
+                (flags_and_attributes & FILE_FLAG_BACKUP_SEMANTICS_) == 0,
+            ) {
+                release_forwarded_open(&resp);
+                log_hook_str(
+                    api,
+                    Some(raw_path),
+                    Some(abs_path),
+                    "FdOpen",
+                    Outcome::Error(ERROR_ACCESS_DENIED),
+                );
+                set_last_error(ERROR_ACCESS_DENIED);
+                return FdOpenOutcome::Handle(INVALID_HANDLE_VALUE);
             }
-            honor_inheritance(handle, inherit);
+            let handle = resp.handle as usize as HANDLE;
+            // A `CreateFileW` of a directory (`FILE_FLAG_BACKUP_SEMANTICS`)
+            // is told by the daemon's dir stream (`fd_id`).
+            record_forwarded_open(
+                api,
+                handle,
+                abs_path,
+                ForwardedOpen {
+                    directory_requested: false,
+                    inherit,
+                    delete_on_close: (flags_and_attributes & FILE_FLAG_DELETE_ON_CLOSE_) != 0,
+                },
+                &resp,
+            );
             // What the open did, as the host reports it — last, so nothing
             // above can overwrite it.
             set_last_error(win32_open_last_error(creation_disposition, resp.created));
@@ -822,156 +849,6 @@ fn daemon_error_to_errno(response: &Response) -> u32 {
     }
 }
 
-/// Returns `Some(fd_or_minus_one)` when the CRT hook must report that
-/// result, or `None` when `fd_open` declined forwarding for this one file
-/// (`FORWARDING_UNAVAILABLE`) **and** the KBP mount is verifiably
-/// reachable — in which case the caller passes the call through to the
-/// real CRT `_open`, which resolves into the AgentHarborFS branch via the
-/// §5.8 device map.  See `super::kbp_fallback`.
-unsafe fn crt_fd_open_via_daemon(
-    api: &'static str,
-    raw_path: &str,
-    abs_path: &str,
-    oflag: i32,
-    pmode: i32,
-) -> Option<i32> {
-    let posix_flags = crt_to_posix_flags(oflag);
-    let mode = if (oflag & CRT_O_CREAT) != 0 {
-        (pmode as u32) & 0o7777
-    } else {
-        0o644
-    };
-    let request = Request::fd_open(abs_path.to_string(), posix_flags, mode);
-
-    match send_daemon_request(request) {
-        Some(Ok(Response::FdOpenWindows(resp))) => {
-            let handle = resp.handle as usize as HANDLE;
-            let Some(open_osfhandle) = (unsafe { crt_open_osfhandle() }) else {
-                unsafe {
-                    set_crt_errno(CRT_EIO);
-                    win32_CloseHandle(handle);
-                }
-                log_hook_str(
-                    api,
-                    Some(raw_path),
-                    Some(abs_path),
-                    "FdOpen",
-                    Outcome::Error(CRT_EIO),
-                );
-                return Some(-1);
-            };
-
-            let fd_flags = crt_open_osfhandle_flags(oflag);
-            let fd = unsafe { open_osfhandle(handle as isize, fd_flags) };
-            if fd < 0 {
-                unsafe {
-                    set_crt_errno(CRT_EIO);
-                    win32_CloseHandle(handle);
-                }
-                log_hook_str(
-                    api,
-                    Some(raw_path),
-                    Some(abs_path),
-                    "FdOpen",
-                    Outcome::Error(CRT_EIO),
-                );
-                return Some(-1);
-            }
-
-            super::handle_map::get().register(
-                handle,
-                std::ffi::OsString::from(abs_path),
-                super::handle_map::HandleKind::File,
-                resp.fd_id,
-            );
-            // The CRT opens inheritable unless `_O_NOINHERIT`
-            // (<https://learn.microsoft.com/cpp/c-runtime-library/reference/open-wopen>).
-            honor_inheritance(handle, (oflag & CRT_O_NOINHERIT) == 0);
-            log_hook_str(api, Some(raw_path), Some(abs_path), "FdOpen", Outcome::Ok);
-            Some(fd)
-        }
-        Some(Ok(ref resp @ Response::Error(_))) => {
-            // `FORWARDING_UNAVAILABLE`: per-file KBP fallback, gated on
-            // positive evidence that the device map is live.  See
-            // `super::kbp_fallback`.
-            if super::kbp_fallback::is_forwarding_declined(resp) {
-                if super::kbp_fallback::kbp_fallback_available() {
-                    log_hook_str(
-                        api,
-                        Some(raw_path),
-                        Some(abs_path),
-                        "KbpFallback",
-                        Outcome::Ok,
-                    );
-                    return None;
-                }
-                let errno = daemon_error_to_errno(resp);
-                unsafe { set_crt_errno(errno) };
-                log_hook_str(
-                    api,
-                    Some(raw_path),
-                    Some(abs_path),
-                    "KbpFallbackUnavailable",
-                    Outcome::Error(errno),
-                );
-                return Some(-1);
-            }
-            let errno = daemon_error_to_errno(resp);
-            unsafe { set_crt_errno(errno) };
-            log_hook_str(
-                api,
-                Some(raw_path),
-                Some(abs_path),
-                "FdOpen",
-                Outcome::Error(errno),
-            );
-            Some(-1)
-        }
-        Some(Ok(_)) => {
-            unsafe { set_crt_errno(CRT_EIO) };
-            log_hook_str(
-                api,
-                Some(raw_path),
-                Some(abs_path),
-                "FdOpen",
-                Outcome::Error(CRT_EIO),
-            );
-            Some(-1)
-        }
-        Some(Err(_)) | None => {
-            unsafe { set_crt_errno(CRT_EIO) };
-            log_hook_str(
-                api,
-                Some(raw_path),
-                Some(abs_path),
-                "FdOpen",
-                Outcome::Error(CRT_EIO),
-            );
-            Some(-1)
-        }
-    }
-}
-
-unsafe fn call_real_crt_open(lpFileName: *const u8, oflag: i32, pmode: i32) -> i32 {
-    match unsafe { real_crt_open() } {
-        Some(open) => unsafe { open(lpFileName, oflag, pmode) },
-        None => {
-            unsafe { set_crt_errno(CRT_EIO) };
-            -1
-        }
-    }
-}
-
-unsafe fn call_real_crt_wopen(lpFileName: *const u16, oflag: i32, pmode: i32) -> i32 {
-    match unsafe { real_crt_wopen() } {
-        Some(wopen) => unsafe { wopen(lpFileName, oflag, pmode) },
-        None => {
-            unsafe { set_crt_errno(CRT_EIO) };
-            -1
-        }
-    }
-}
-
 unsafe fn crt_mkdir_via_daemon(api: &'static str, raw_path: &str, abs_path: &str) -> i32 {
     let request = Request::mkdir(abs_path.to_string(), 0o755);
     match send_daemon_request(request) {
@@ -1036,32 +913,6 @@ unsafe fn call_real_crt_wmkdir(lpPathName: *const u16) -> i32 {
     }
 }
 
-unsafe fn msvcrt_open_impl(
-    api: &'static str,
-    raw_path: &str,
-    oflag: i32,
-    pmode: i32,
-) -> Option<i32> {
-    if should_skip_path(raw_path) {
-        log_hook_str(api, Some(raw_path), None, "skip", Outcome::Ok);
-        return None;
-    }
-
-    let abs_path = match workspace_path(raw_path) {
-        Some(p) => p,
-        None => {
-            log_hook_str(api, Some(raw_path), None, "passthrough", Outcome::Ok);
-            return None;
-        }
-    };
-
-    // `None` propagates two distinct meanings to the hook, both of which
-    // want the same action (pass through to the real CRT `_open`):
-    // "not our path" from the checks above, and "declined for this file,
-    // open it via the KBP mount" from `crt_fd_open_via_daemon`.
-    unsafe { crt_fd_open_via_daemon(api, raw_path, &abs_path, oflag, pmode) }
-}
-
 unsafe fn msvcrt_mkdir_impl(api: &'static str, raw_path: &str) -> Option<i32> {
     if should_skip_path(raw_path) {
         log_hook_str(api, Some(raw_path), None, "skip", Outcome::Ok);
@@ -1077,56 +928,6 @@ unsafe fn msvcrt_mkdir_impl(api: &'static str, raw_path: &str) -> Option<i32> {
     };
 
     Some(unsafe { crt_mkdir_via_daemon(api, raw_path, &abs_path) })
-}
-
-unsafe extern "C" fn agentharborfs_msvcrt_open(
-    lpFileName: *const u8,
-    oflag: i32,
-    pmode: i32,
-) -> i32 {
-    match std::panic::catch_unwind(|| unsafe {
-        if !stackable_hooks::detours_windows::hooks_enabled() || !stackable_hooks::hooks_allowed() {
-            return call_real_crt_open(lpFileName, oflag, pmode);
-        }
-
-        let Some(path) = ansi_to_string(lpFileName) else {
-            return call_real_crt_open(lpFileName, oflag, pmode);
-        };
-
-        let _guard = stackable_hooks::HookGuard::new();
-        match msvcrt_open_impl("msvcrt!_open", &path, oflag, pmode) {
-            Some(fd) => fd,
-            None => call_real_crt_open(lpFileName, oflag, pmode),
-        }
-    }) {
-        Ok(fd) => fd,
-        Err(_) => unsafe { call_real_crt_open(lpFileName, oflag, pmode) },
-    }
-}
-
-unsafe extern "C" fn agentharborfs_msvcrt_wopen(
-    lpFileName: *const u16,
-    oflag: i32,
-    pmode: i32,
-) -> i32 {
-    match std::panic::catch_unwind(|| unsafe {
-        if !stackable_hooks::detours_windows::hooks_enabled() || !stackable_hooks::hooks_allowed() {
-            return call_real_crt_wopen(lpFileName, oflag, pmode);
-        }
-
-        let Some(path) = wide_to_string(lpFileName) else {
-            return call_real_crt_wopen(lpFileName, oflag, pmode);
-        };
-
-        let _guard = stackable_hooks::HookGuard::new();
-        match msvcrt_open_impl("msvcrt!_wopen", &path, oflag, pmode) {
-            Some(fd) => fd,
-            None => call_real_crt_wopen(lpFileName, oflag, pmode),
-        }
-    }) {
-        Ok(fd) => fd,
-        Err(_) => unsafe { call_real_crt_wopen(lpFileName, oflag, pmode) },
-    }
 }
 
 unsafe extern "C" fn agentharborfs_msvcrt_mkdir(lpPathName: *const u8) -> i32 {
@@ -4317,31 +4118,130 @@ mod tests {
         );
     }
 
+    /// A forwarded open that reached a directory is refused when the open
+    /// asked for a non-directory (`opens_a_directory_as_a_file`): every C
+    /// runtime open of a workspace directory succeeded, where the host
+    /// refuses it `EACCES` / `ERROR_ACCESS_DENIED`
+    /// (`issues/2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity.md`).
     #[test]
-    fn crt_to_posix_flags_translates_msvcrt_create_exclusive() {
-        let flags = crt_to_posix_flags(CRT_O_RDWR | CRT_O_CREAT | CRT_O_EXCL | CRT_O_BINARY);
-        assert_eq!(flags & O_RDWR, O_RDWR);
-        assert_eq!(flags & O_CREAT, O_CREAT);
-        assert_eq!(flags & O_EXCL, O_EXCL);
-        assert_eq!(flags & O_TRUNC, 0);
+    fn a_directory_is_not_opened_as_a_file() {
+        let reply =
+            |fd_id: u64, reparse_tag: u32| agentharborfs_proto::messages::FdOpenWindowsResponse {
+                handle: 0,
+                fd_id,
+                reparse_tag,
+                file_index: 0,
+                created: false,
+            };
+        // A directory (the daemon gave it a dir stream) for an open that
+        // must not yield one: `CreateFileW` without backup semantics, every
+        // CRT open, `FILE_NON_DIRECTORY_FILE`.
+        assert!(opens_a_directory_as_a_file(&reply(7, 0), true));
+        // A directory for an open that may yield one.
+        assert!(!opens_a_directory_as_a_file(&reply(7, 0), false));
+        // A file.
+        assert!(!opens_a_directory_as_a_file(&reply(0, 0), true));
+        // A link opened as itself.
+        assert!(!opens_a_directory_as_a_file(&reply(7, 0xA000_0003), true));
     }
 
+    /// A forwarded open records everything its reply says, whichever API
+    /// made it (`record_forwarded_open`): the object's identity (§ 5.8 "File
+    /// identity"), a link's reparse tag, a directory's dir stream, and what
+    /// the open asked for of the handle: inheritability and removal at the
+    /// last close. msvcrt.dll's `_open` / `_wopen` reached the daemon through
+    /// a route of their own that recorded no identity and no delete-on-close
+    /// (`issues/2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity.md`).
     #[test]
-    fn crt_to_posix_flags_preserves_append_intent() {
-        let flags = crt_to_posix_flags(CRT_O_WRONLY | CRT_O_APPEND);
-        assert_eq!(flags & O_WRONLY, O_WRONLY);
-        assert_eq!(flags & O_APPEND, O_APPEND);
-    }
+    fn a_forwarded_open_records_everything_its_reply_says() {
+        use super::super::handle_map::HandleKind;
+        use std::os::windows::io::IntoRawHandle;
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let open = |name: &str| -> HANDLE {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"x").expect("write");
+            std::fs::File::open(&path).expect("open").into_raw_handle() as HANDLE
+        };
+        let inherit_of = |handle: HANDLE| {
+            let mut flags = 0u32;
+            // SAFETY: `handle` is live; `flags` is writable.
+            unsafe { GetHandleInformation(handle, &mut flags) };
+            flags & HANDLE_FLAG_INHERIT
+        };
+        let reply = |handle: HANDLE, fd_id: u64, reparse_tag: u32, file_index: u64| {
+            agentharborfs_proto::messages::FdOpenWindowsResponse {
+                handle: handle as usize as u64,
+                fd_id,
+                reparse_tag,
+                file_index,
+                created: false,
+            }
+        };
+        let open_as = |inherit: bool, delete_on_close: bool| ForwardedOpen {
+            directory_requested: false,
+            inherit,
+            delete_on_close,
+        };
+        let map = super::super::handle_map::get();
 
-    #[test]
-    fn crt_open_osfhandle_flags_strips_create_disposition_bits() {
-        let flags = crt_open_osfhandle_flags(
-            CRT_O_RDWR | CRT_O_CREAT | CRT_O_EXCL | CRT_O_TRUNC | CRT_O_BINARY,
+        // A file: its identity, inheritable as asked.
+        let file = open("file.txt");
+        let file_path = r"C:\ws\file.txt";
+        let index = 0x6000_0000_02b8_a306;
+        record_forwarded_open(
+            "test",
+            file,
+            file_path,
+            open_as(true, false),
+            &reply(file, 0, 0, index),
         );
-        assert_eq!(flags & CRT_O_RDWR, CRT_O_RDWR);
-        assert_eq!(flags & CRT_O_BINARY, CRT_O_BINARY);
-        assert_eq!(flags & CRT_O_CREAT, 0);
-        assert_eq!(flags & CRT_O_EXCL, 0);
-        assert_eq!(flags & CRT_O_TRUNC, 0);
+        let entry = map.lookup(file).expect("the file handle is registered");
+        assert_eq!(entry.original_path, std::ffi::OsString::from(file_path));
+        assert_eq!(entry.kind, HandleKind::File);
+        assert_eq!(map.file_index(file), index);
+        assert_eq!(inherit_of(file), HANDLE_FLAG_INHERIT);
+        assert_eq!(map.pending_delete(file), Some(false));
+
+        // A link opened as itself, not inheritable.
+        let link = open("link");
+        const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        let link_index = 0x8000_0000_0001;
+        record_forwarded_open(
+            "test",
+            link,
+            r"C:\ws\link",
+            open_as(false, false),
+            &reply(link, 0, IO_REPARSE_TAG_SYMLINK, link_index),
+        );
+        assert_eq!(map.reparse_tag(link), IO_REPARSE_TAG_SYMLINK);
+        assert_eq!(map.file_index(link), link_index);
+        assert_eq!(inherit_of(link), 0);
+
+        // A directory the daemon gave a dir stream, opened without
+        // `FILE_DIRECTORY_FILE` (`CreateFileW` with backup semantics), to go
+        // at its last close (`FILE_FLAG_DELETE_ON_CLOSE`, which a CRT
+        // `_O_TEMPORARY` open asks for).
+        let directory = open("dir-stand-in");
+        record_forwarded_open(
+            "test",
+            directory,
+            r"C:\ws\sub",
+            open_as(false, true),
+            &reply(directory, 7, 0, 9),
+        );
+        let entry = map.lookup(directory).expect("the directory handle is registered");
+        assert_eq!(entry.kind, HandleKind::Directory);
+        assert_eq!(entry.fd_id, 7);
+        assert_eq!(map.file_index(directory), 9);
+        assert_eq!(map.pending_delete(directory), Some(true));
+
+        // Nothing is removed: the handles leave the map before they close.
+        map.set_pending_delete(directory, false);
+        for handle in [file, link, directory] {
+            map.unregister(handle);
+            // SAFETY: closes the handles opened above.
+            unsafe { CloseHandle(handle) };
+        }
     }
 }

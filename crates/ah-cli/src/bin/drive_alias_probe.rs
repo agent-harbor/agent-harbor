@@ -77,6 +77,14 @@
 //!   `<volume serial>:<file index>`), `_ID128` (`FileIdInfo`:
 //!   `<volume serial>:<128-bit id>`) and `_INTERNAL`
 //!   (`FileInternalInformation`).
+//! * `crt <key> <dir>` — does every C runtime open entry (msvcrt.dll's and
+//!   the UCRT's `_open`, `_wopen`, `_sopen`, `_wsopen`, `_sopen_s`,
+//!   `_wsopen_s`, `fopen`, `_wfopen`) of the objects in `<dir>` report what
+//!   the same open reports outside the sandbox: the identity of its handle
+//!   (against a `CreateFileW` handle's), its inheritability, the last-error
+//!   value a success leaves, `errno` / `_doserrno` of a failure, and what
+//!   is left of a file it creates read-only, `_O_TEMPORARY` or
+//!   `_O_SHORT_LIVED` once it is closed. See `crt` for the keys.
 //! * `handoff <key> <path>` — does a process handed a handle on `path` by
 //!   another read the identity its owner reads (§ 5.8 "File identity")?
 //!   `<key>_OWNER_{INFO,ID128,INTERNAL}` for this process's handle, then
@@ -3961,6 +3969,456 @@ mod win {
         );
     }
 
+    // ─── crt: every C runtime open entry ────────────────────────────────
+
+    // Keeps msvcrt.dll a static import of this executable, so the loader
+    // maps it before the interpose shim initializes — as in a MinGW program
+    // built against msvcrt.dll, the case in which the shim used to attach
+    // its own msvcrt.dll `_open` / `_wopen` hooks. `__lconv_init` is
+    // exported by msvcrt.dll and not by the UCRT, so this import names
+    // nothing the UCRT import library this executable also links defines.
+    // It is never called.
+    #[link(name = "msvcrt", kind = "raw-dylib")]
+    unsafe extern "C" {
+        fn __lconv_init() -> i32;
+    }
+
+    /// `_O_*` open flags and `_S_*` permission bits (`fcntl.h`, `sys/stat.h`;
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/open-wopen>).
+    const CRT_O_RDONLY: i32 = 0x0000;
+    const CRT_O_WRONLY: i32 = 0x0001;
+    const CRT_O_NOINHERIT: i32 = 0x0080;
+    const CRT_O_CREAT: i32 = 0x0100;
+    const CRT_O_EXCL: i32 = 0x0400;
+    const CRT_O_BINARY: i32 = 0x8000;
+    const CRT_O_RDWR: i32 = 0x0002;
+    /// `_O_TEMPORARY`: delete the file when its last descriptor closes
+    /// (`FILE_FLAG_DELETE_ON_CLOSE`); `fopen`'s `D`.
+    const CRT_O_TEMPORARY: i32 = 0x0040;
+    /// `_O_SHORT_LIVED`: `FILE_ATTRIBUTE_TEMPORARY`; `fopen`'s `T`.
+    const CRT_O_SHORT_LIVED: i32 = 0x1000;
+    const CRT_S_IREAD: i32 = 0x0100;
+    const CRT_S_IWRITE: i32 = 0x0080;
+    /// `_SH_DENYNO` (`share.h`): what `_open` itself shares.
+    const CRT_SH_DENYNO: i32 = 0x40;
+    /// `_O_RDONLY | _O_BINARY`.
+    const CRT_O_RDONLY_BINARY: i32 = CRT_O_RDONLY | CRT_O_BINARY;
+
+    type CrtFile = *mut core::ffi::c_void;
+
+    /// One C runtime's open entry points, and what the probe reads back
+    /// through the same runtime (its `errno`, `_doserrno`, the handle under a
+    /// descriptor). Signatures:
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/open-wopen>,
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/sopen-wsopen>,
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/sopen-s-wsopen-s>,
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/fopen-wfopen>.
+    struct Crt {
+        open: unsafe extern "C" fn(*const u8, i32, ...) -> i32,
+        wopen: unsafe extern "C" fn(*const u16, i32, ...) -> i32,
+        sopen: unsafe extern "C" fn(*const u8, i32, i32, ...) -> i32,
+        wsopen: unsafe extern "C" fn(*const u16, i32, i32, ...) -> i32,
+        sopen_s: unsafe extern "C" fn(*mut i32, *const u8, i32, i32, i32) -> i32,
+        wsopen_s: unsafe extern "C" fn(*mut i32, *const u16, i32, i32, i32) -> i32,
+        fopen: unsafe extern "C" fn(*const u8, *const u8) -> CrtFile,
+        wfopen: unsafe extern "C" fn(*const u16, *const u16) -> CrtFile,
+        fileno: unsafe extern "C" fn(CrtFile) -> i32,
+        fclose: unsafe extern "C" fn(CrtFile) -> i32,
+        close: unsafe extern "C" fn(i32) -> i32,
+        get_osfhandle: unsafe extern "C" fn(i32) -> isize,
+        errno: unsafe extern "C" fn() -> *mut i32,
+        doserrno: unsafe extern "C" fn() -> *mut u32,
+    }
+
+    /// `proc` as the function-pointer type `F` of the field it fills.
+    ///
+    /// # Safety
+    ///
+    /// `F` must be the export's own signature.
+    unsafe fn crt_entry_as<F: Copy>(proc: unsafe extern "system" fn() -> isize) -> F {
+        assert_eq!(std::mem::size_of::<F>(), std::mem::size_of_val(&proc));
+        // SAFETY: both are function pointers of one size; the caller vouches
+        // for the signature.
+        unsafe { std::mem::transmute_copy(&proc) }
+    }
+
+    impl Crt {
+        /// The runtime in `dll` (loaded if it is not), or the name of the
+        /// first entry point it lacks.
+        fn load(dll: &str) -> Result<Self, String> {
+            use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+            let wide = to_wide(dll);
+            // SAFETY: `wide` is NUL-terminated.
+            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+            if module.is_null() {
+                return Err(format!("LoadLibraryW:{}", last_error()));
+            }
+            macro_rules! entry {
+                ($name:literal) => {{
+                    // SAFETY: `module` is loaded; the name is NUL-terminated.
+                    let proc = unsafe { GetProcAddress(module, concat!($name, "\0").as_ptr()) }
+                        .ok_or_else(|| $name.to_string())?;
+                    // SAFETY: the export has the signature of the field it
+                    // fills (the reference pages on `Crt`).
+                    unsafe { crt_entry_as(proc) }
+                }};
+            }
+            Ok(Self {
+                open: entry!("_open"),
+                wopen: entry!("_wopen"),
+                sopen: entry!("_sopen"),
+                wsopen: entry!("_wsopen"),
+                sopen_s: entry!("_sopen_s"),
+                wsopen_s: entry!("_wsopen_s"),
+                fopen: entry!("fopen"),
+                wfopen: entry!("_wfopen"),
+                fileno: entry!("_fileno"),
+                fclose: entry!("fclose"),
+                close: entry!("_close"),
+                get_osfhandle: entry!("_get_osfhandle"),
+                errno: entry!("_errno"),
+                doserrno: entry!("__doserrno"),
+            })
+        }
+    }
+
+    /// The open entry points `crt` calls, in each runtime.
+    const CRT_ENTRIES: [&str; 8] = [
+        "OPEN", "WOPEN", "SOPEN", "WSOPEN", "SOPEN_S", "WSOPEN_S", "FOPEN", "WFOPEN",
+    ];
+
+    /// What an entry point opened: a descriptor, or a stream.
+    enum CrtOpened {
+        Fd(i32),
+        Stream(CrtFile),
+    }
+
+    /// How an entry point failed: the runtime's `errno` and `_doserrno`, and
+    /// the thread's last-error value, right after the call.
+    struct CrtFailure {
+        errno: i32,
+        doserrno: u32,
+        last_error: u32,
+    }
+
+    impl std::fmt::Display for CrtFailure {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "errno={},doserrno={},lasterr={}",
+                self.errno, self.doserrno, self.last_error
+            )
+        }
+    }
+
+    /// Open `path` through `entry` of `crt` with the low-level `oflag` /
+    /// `pmode` (the descriptor entries) or the stream `mode` (`fopen`,
+    /// `_wfopen`). `errno`, `_doserrno` and the last-error value are cleared
+    /// first, so what a failure reports is this call's; a success returns the
+    /// last-error value it leaves.
+    fn crt_open(
+        crt: &Crt,
+        entry: &str,
+        path: &str,
+        oflag: i32,
+        pmode: i32,
+        mode: &str,
+    ) -> Result<(CrtOpened, u32), CrtFailure> {
+        let narrow = format!("{path}\0");
+        let wide = to_wide(path);
+        let narrow_mode = format!("{mode}\0");
+        let wide_mode = to_wide(mode);
+        let mut fd = -1i32;
+        // SAFETY: the runtime's own thread-local error slots.
+        unsafe {
+            *(crt.errno)() = 0;
+            *(crt.doserrno)() = 0;
+            SetLastError(0);
+        }
+        // SAFETY: every string is NUL-terminated and outlives the call; the
+        // signatures are the CRT's (see `Crt`).
+        let opened = unsafe {
+            match entry {
+                "OPEN" => Some(CrtOpened::Fd((crt.open)(narrow.as_ptr(), oflag, pmode))),
+                "WOPEN" => Some(CrtOpened::Fd((crt.wopen)(wide.as_ptr(), oflag, pmode))),
+                "SOPEN" => Some(CrtOpened::Fd((crt.sopen)(
+                    narrow.as_ptr(),
+                    oflag,
+                    CRT_SH_DENYNO,
+                    pmode,
+                ))),
+                "WSOPEN" => Some(CrtOpened::Fd((crt.wsopen)(
+                    wide.as_ptr(),
+                    oflag,
+                    CRT_SH_DENYNO,
+                    pmode,
+                ))),
+                "SOPEN_S" => {
+                    (crt.sopen_s)(&mut fd, narrow.as_ptr(), oflag, CRT_SH_DENYNO, pmode);
+                    Some(CrtOpened::Fd(fd))
+                }
+                "WSOPEN_S" => {
+                    (crt.wsopen_s)(&mut fd, wide.as_ptr(), oflag, CRT_SH_DENYNO, pmode);
+                    Some(CrtOpened::Fd(fd))
+                }
+                "FOPEN" => Some(CrtOpened::Stream((crt.fopen)(
+                    narrow.as_ptr(),
+                    narrow_mode.as_ptr(),
+                ))),
+                "WFOPEN" => Some(CrtOpened::Stream((crt.wfopen)(
+                    wide.as_ptr(),
+                    wide_mode.as_ptr(),
+                ))),
+                _ => None,
+            }
+        };
+        let last = last_error();
+        let failed = match &opened {
+            Some(CrtOpened::Fd(fd)) => *fd < 0,
+            Some(CrtOpened::Stream(file)) => file.is_null(),
+            None => true,
+        };
+        match opened {
+            Some(opened) if !failed => Ok((opened, last)),
+            // SAFETY: the runtime's own thread-local error slots.
+            _ => Err(unsafe {
+                CrtFailure {
+                    errno: *(crt.errno)(),
+                    doserrno: *(crt.doserrno)(),
+                    last_error: last,
+                }
+            }),
+        }
+    }
+
+    /// The handle under what `crt_open` opened.
+    fn crt_handle(crt: &Crt, opened: &CrtOpened) -> HANDLE {
+        // SAFETY: `opened` is a live descriptor or stream of `crt`.
+        unsafe {
+            let fd = match opened {
+                CrtOpened::Fd(fd) => *fd,
+                CrtOpened::Stream(file) => (crt.fileno)(*file),
+            };
+            (crt.get_osfhandle)(fd) as HANDLE
+        }
+    }
+
+    fn crt_close(crt: &Crt, opened: CrtOpened) {
+        // SAFETY: `opened` is a live descriptor or stream of `crt`, closed
+        // once.
+        unsafe {
+            match opened {
+                CrtOpened::Fd(fd) => {
+                    (crt.close)(fd);
+                }
+                CrtOpened::Stream(file) => {
+                    (crt.fclose)(file);
+                }
+            }
+        }
+    }
+
+    /// `GetHandleInformation`'s `HANDLE_FLAG_INHERIT` of `h`: `1` or `0`.
+    fn inherit_flag(h: HANDLE) -> Result<String, u32> {
+        let mut flags = 0u32;
+        // SAFETY: `h` is live and `flags` writable.
+        if unsafe { GetHandleInformation(h, &mut flags) } == 0 {
+            return Err(last_error());
+        }
+        Ok((flags & 1).to_string())
+    }
+
+    /// `crt <key> <dir>` — does every C runtime open of a workspace object
+    /// report what the same open reports outside the sandbox
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2, § 5.8 "File identity")?
+    /// `<dir>` holds `one.txt` and the directory `sub`. `<key>_WIN32_INFO` is
+    /// the identity a `CreateFileW` handle on `one.txt` reports; then, for
+    /// msvcrt.dll (`MSVCRT`) and the UCRT (`UCRT`) and each of their
+    /// [`CRT_ENTRIES`], keyed `<key>_<CRT>_<ENTRY>_<CASE>`:
+    ///
+    /// * `READ` — `one.txt` for reading: `_INFO`, the identity its handle
+    ///   reports, and `_INHERIT`, whether the handle is inheritable (a CRT
+    ///   opens inheritable unless told `_O_NOINHERIT` / `N`);
+    /// * `NOINHERIT` — the same with `_O_NOINHERIT` (`"rbN"`): `_INHERIT`;
+    /// * `CREAT_EXISTING` — `one.txt` with `_O_CREAT` (`"ab"`): `_LASTERR`,
+    ///   the last-error value the success leaves (the `ERROR_ALREADY_EXISTS`
+    ///   of the `OPEN_ALWAYS` `CreateFileW` the CRT makes);
+    /// * `EXCL_EXISTING` — `one.txt` with `_O_CREAT | _O_EXCL` (descriptor
+    ///   entries only: msvcrt.dll's `fopen` has no `x`);
+    /// * `MISSING_PATH` — `missing\none.txt`, under a directory that does not
+    ///   exist;
+    /// * `DIR` — the directory `sub`, which a CRT open refuses;
+    /// * `CREATE_RO` — a new file made with `_O_CREAT | _O_EXCL` and `pmode`
+    ///   `_S_IREAD` (descriptor entries only): `_AFTER`, its
+    ///   `FILE_ATTRIBUTE_*` bits after the close — read-only, as the CRT
+    ///   names it to `CreateFileW`;
+    /// * `TEMPORARY` — a new file made with `_O_TEMPORARY` (`"w+bD"`):
+    ///   `_AFTER` is `ERR:2`, the close removed it
+    ///   (`FILE_FLAG_DELETE_ON_CLOSE`);
+    /// * `SHORT_LIVED` — a new file made with `_O_SHORT_LIVED` (`"wbT"`):
+    ///   `_AFTER`, its attributes, `FILE_ATTRIBUTE_TEMPORARY` among them.
+    ///
+    /// `<key>_WIN32_DIR` and `<key>_NT_DIR` are the opens a CRT open of `sub`
+    /// becomes — `CreateFileW` without `FILE_FLAG_BACKUP_SEMANTICS`, and
+    /// `NtOpenFile` with `FILE_NON_DIRECTORY_FILE` (`FILE_READ_DATA`) — and
+    /// `<key>_NT_DIR_ANY` an `NtOpenFile` that names neither kind.
+    ///
+    /// Each case's own key is `OK` or `ERR:errno=<e>,doserrno=<d>,lasterr=<l>`
+    /// (the runtime's `errno` and `_doserrno` and the thread's last-error
+    /// value right after the call). `<key>_MSVCRT_LOADED_AT_START` says
+    /// whether msvcrt.dll was mapped before this function loaded anything.
+    fn crt(key: &str, dir: &str) {
+        let dir = dir.trim_end_matches('\\');
+        let one = format!(r"{dir}\one.txt");
+        // Use the import so the linker keeps it (it is never called).
+        std::hint::black_box(__lconv_init as unsafe extern "C" fn() -> i32);
+        let msvcrt_w = to_wide("msvcrt.dll");
+        // SAFETY: `msvcrt_w` is NUL-terminated.
+        let loaded = !unsafe {
+            windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(msvcrt_w.as_ptr())
+        }
+        .is_null();
+        println!(
+            "{key}_MSVCRT_LOADED_AT_START={}",
+            if loaded { "yes" } else { "no" }
+        );
+        print_result(
+            &format!("{key}_WIN32_INFO"),
+            open(&one, GENERIC_READ, OPEN_EXISTING).and_then(|h| {
+                let identity = identity_by_handle(h);
+                // SAFETY: closes the handle opened above.
+                unsafe { CloseHandle(h) };
+                identity
+            }),
+        );
+        // The opens a CRT open of the directory `sub` becomes: `CreateFileW`
+        // without `FILE_FLAG_BACKUP_SEMANTICS`, which is `NtCreateFile` with
+        // `FILE_NON_DIRECTORY_FILE` — refused for a directory
+        // (`STATUS_FILE_IS_A_DIRECTORY`, `ERROR_ACCESS_DENIED`) — and, for
+        // contrast, `NtOpenFile` saying neither.
+        let sub = format!(r"{dir}\sub");
+        print_result(
+            &format!("{key}_WIN32_DIR"),
+            open(&sub, GENERIC_READ, OPEN_EXISTING).map(|h| {
+                // SAFETY: closes the handle opened above.
+                unsafe { CloseHandle(h) };
+                String::new()
+            }),
+        );
+        print_nt(
+            &format!("{key}_NT_DIR"),
+            nt_open(&sub, MISSING_READ_ATTRIBUTES | 0x1, FILE_NON_DIRECTORY_FILE),
+        );
+        print_nt(
+            &format!("{key}_NT_DIR_ANY"),
+            nt_open(&sub, MISSING_READ_ATTRIBUTES, 0),
+        );
+        for (label, dll) in [("MSVCRT", "msvcrt.dll"), ("UCRT", "ucrtbase.dll")] {
+            let crt = match Crt::load(dll) {
+                Ok(crt) => crt,
+                Err(missing) => {
+                    println!("{key}_{label}=ERR:missing {missing}");
+                    continue;
+                }
+            };
+            for entry in CRT_ENTRIES {
+                let k = |case: &str| format!("{key}_{label}_{entry}_{case}");
+                let stream = entry.ends_with("FOPEN");
+                let rb = CRT_O_RDONLY_BINARY;
+                let create = CRT_O_WRONLY | CRT_O_CREAT | CRT_O_BINARY;
+                let read_write = CRT_S_IREAD | CRT_S_IWRITE;
+                // (case, path, oflag, pmode, stream mode if `fopen` has the case)
+                let cases: [(&str, String, i32, i32, Option<&str>); 9] = [
+                    ("READ", one.clone(), rb, 0, Some("rb")),
+                    (
+                        "NOINHERIT",
+                        one.clone(),
+                        rb | CRT_O_NOINHERIT,
+                        0,
+                        Some("rbN"),
+                    ),
+                    (
+                        "CREAT_EXISTING",
+                        one.clone(),
+                        create,
+                        read_write,
+                        Some("ab"),
+                    ),
+                    (
+                        "EXCL_EXISTING",
+                        one.clone(),
+                        create | CRT_O_EXCL,
+                        read_write,
+                        None,
+                    ),
+                    (
+                        "MISSING_PATH",
+                        format!(r"{dir}\missing\none.txt"),
+                        rb,
+                        0,
+                        Some("rb"),
+                    ),
+                    ("DIR", format!(r"{dir}\sub"), rb, 0, Some("rb")),
+                    (
+                        "CREATE_RO",
+                        format!(r"{dir}\ro-{label}-{entry}.txt"),
+                        create | CRT_O_EXCL,
+                        CRT_S_IREAD,
+                        None,
+                    ),
+                    (
+                        "TEMPORARY",
+                        format!(r"{dir}\tmp-{label}-{entry}.txt"),
+                        CRT_O_RDWR | CRT_O_CREAT | CRT_O_EXCL | CRT_O_BINARY | CRT_O_TEMPORARY,
+                        read_write,
+                        Some("w+bD"),
+                    ),
+                    (
+                        "SHORT_LIVED",
+                        format!(r"{dir}\sl-{label}-{entry}.txt"),
+                        create | CRT_O_EXCL | CRT_O_SHORT_LIVED,
+                        read_write,
+                        Some("wbT"),
+                    ),
+                ];
+                for (case, path, oflag, pmode, mode) in cases {
+                    let mode = match (stream, mode) {
+                        (true, Some(mode)) => mode,
+                        (true, None) => continue,
+                        (false, _) => "",
+                    };
+                    let (opened, last) = match crt_open(&crt, entry, &path, oflag, pmode, mode) {
+                        Ok(done) => done,
+                        Err(failure) => {
+                            println!("{}=ERR:{failure}", k(case));
+                            continue;
+                        }
+                    };
+                    println!("{}=OK", k(case));
+                    let h = crt_handle(&crt, &opened);
+                    match case {
+                        "READ" => {
+                            print_result(&k("READ_INFO"), identity_by_handle(h));
+                            print_result(&k("READ_INHERIT"), inherit_flag(h));
+                        }
+                        "NOINHERIT" => print_result(&k("NOINHERIT_INHERIT"), inherit_flag(h)),
+                        "CREAT_EXISTING" => println!("{}=OK:{last}", k("CREAT_EXISTING_LASTERR")),
+                        _ => {}
+                    }
+                    crt_close(&crt, opened);
+                    // What is left of the file once it is closed: its
+                    // attributes, or `ERR:2` when the close removed it.
+                    if matches!(case, "CREATE_RO" | "TEMPORARY" | "SHORT_LIVED") {
+                        print_result(
+                            &k(&format!("{case}_AFTER")),
+                            attributes(&path).map(|a| format!("{a:#x}")),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn require_guard() -> bool {
         if alias_guard_version().is_some() {
             true
@@ -4016,6 +4474,10 @@ mod win {
             }
             "identity" => {
                 identity(&arg(2), args.get(3..).unwrap_or_default());
+                std::process::ExitCode::SUCCESS
+            }
+            "crt" => {
+                crt(&arg(2), &arg(3));
                 std::process::ExitCode::SUCCESS
             }
             "handoff" => {
