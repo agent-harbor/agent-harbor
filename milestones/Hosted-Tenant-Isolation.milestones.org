@@ -718,15 +718,24 @@
       (Batch 9)
     - [ ] [[file:../issues/2026-10-04-vault-rows-outlive-the-deletion-of-their-user-or-organization.md][Vault rows outlive the deletion of their user or organization]]
       (Batch 9)
-    - [ ] [[file:../issues/2026-10-04-a-slower-org-deletion-runner-can-reopen-a-completed-job-and-audit-it-twice.md][A slower org-deletion runner can reopen a completed job and audit it twice]]
-      (found by the Batch 9 regression battery; pre-existing since Batch 13)
-    - [ ] [[file:../issues/2026-10-05-the-accrual-sweep-test-times-its-second-sweep-from-the-wrong-instant.md][The accrual sweep test times its second sweep from the wrong instant]]
-      (found by the Batch 9 review; a load-dependent test flake since Batch 10)
+    - [X] A slower org-deletion runner could reopen a completed job and audit it
+      twice (found by the Batch 9 regression battery; fixed in Batch R1: every
+      saga transition is a compare-and-set from the state the run acted on; the
+      issue file is deleted)
+    - [X] The accrual sweep test timed its second sweep from the wrong instant
+      (found by the Batch 9 review; fixed in Batch R1: the bound is the database
+      time since the first sweep's watermark; the issue file is deleted)
     - [X] Organization deletion blocked indefinitely on a lease-less executor
       row, with no operator path (Batch 10; fixed in Batch 13, M4: the issue
       file is deleted)
     - [ ] [[file:../issues/2026-10-04-managed-executor-auto-stop-has-no-production-caller.md][Managed-executor auto-stop has no production caller]]
       (Batch 10 review; re-recorded in Batch 13)
+    - [X] Platform PostgreSQL fixtures released their cluster-global roles only
+      when the test passed, so one failure surfaced in every later fixture as
+      "shared crypto executor role privileges or membership drifted" (seen in
+      the Batch 9 platform runs as tpwi_m2 and m14a failures; fixed in Batch
+      R1: the platform PostgreSQL test fixtures release through the
+      `HostedFixture` guard)
     - [ ] [[file:../issues/2026-10-05-hosted-session-creation-outside-tasks-has-no-placement-and-runs-on-the-server.md][Hosted session creation outside POST /tasks has no placement]]
       (found while fixing the O18 race in Batch R1)
 
