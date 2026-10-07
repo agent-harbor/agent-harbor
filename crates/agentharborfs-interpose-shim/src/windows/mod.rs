@@ -294,7 +294,6 @@ pub fn init() {
     // logs, which is exactly the distinction the escape census
     // (`bench/escape_census.py`) needs to attribute adapter traffic.
     log_device_map_bind_status();
-    hooks::attach_msvcrt_hooks();
     // Keep resume_hook's static items linked in by referencing them
     // from a live path.  The function itself is a no-op; without this
     // call the linker can dead-code-eliminate the module's ctors and

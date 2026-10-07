@@ -84,7 +84,18 @@
 //!   (against a `CreateFileW` handle's), its inheritability, the last-error
 //!   value a success leaves, `errno` / `_doserrno` of a failure, and what
 //!   is left of a file it creates read-only, `_O_TEMPORARY` or
-//!   `_O_SHORT_LIVED` once it is closed. See `crt` for the keys.
+//!   `_O_SHORT_LIVED` once it is closed; and does every directory and
+//!   file-management entry (`_mkdir`, `_rmdir`, `_unlink`, `remove`,
+//!   `rename`, `_chmod`, `_access`, the `stat` family, narrow and wide)
+//!   succeed or fail as there, with the same `errno` / `_doserrno` / last
+//!   error, and leave what it leaves there. See `crt` and `crt_manage` for
+//!   the keys.
+//! * `create2 <key> <dir>` — does a `CreateFile2` open do everything its
+//!   `CREATEFILE2_EXTENDED_PARAMETERS` ask (attributes of a new file, the
+//!   refusal of a hidden file replaced without naming it, delete-on-close,
+//!   backup semantics, inheritance, a template file, `dwSize`), as the same
+//!   `CreateFileW` open does and as both do outside the sandbox. See
+//!   `create2` for the keys.
 //! * `handoff <key> <path>` — does a process handed a handle on `path` by
 //!   another read the identity its owner reads (§ 5.8 "File identity")?
 //!   `<key>_OWNER_{INFO,ID128,INTERNAL}` for this process's handle, then
@@ -5400,6 +5411,9 @@ mod win {
     /// (the runtime's `errno` and `_doserrno` and the thread's last-error
     /// value right after the call). `<key>_MSVCRT_LOADED_AT_START` says
     /// whether msvcrt.dll was mapped before this function loaded anything.
+    ///
+    /// Each runtime's directory and file-management entries follow
+    /// ([`crt_manage`], keyed the same way).
     fn crt(key: &str, dir: &str) {
         let dir = dir.trim_end_matches('\\');
         let one = format!(r"{dir}\one.txt");
@@ -5549,6 +5563,727 @@ mod win {
                     }
                 }
             }
+            crt_manage(key, label, dll, dir);
+        }
+    }
+
+    // ─── crt: every C runtime directory and file-management entry ───────
+
+    /// `_A_RDONLY`-free `pmode` bits for `_chmod` (`sys/stat.h`).
+    const CRT_S_IREAD_WRITE: i32 = CRT_S_IREAD | CRT_S_IWRITE;
+    /// `_access` modes (`io.h`): existence, write permission.
+    const CRT_ACCESS_EXISTS: i32 = 0;
+    const CRT_ACCESS_WRITE: i32 = 2;
+
+    /// The shape of a C runtime directory or file-management entry point,
+    /// whose path is narrow (`const char *`) or wide (`const wchar_t *`).
+    /// Signatures:
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/mkdir-wmkdir>,
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/rmdir-wrmdir>,
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/unlink-wunlink>,
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/remove-wremove>,
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/rename-wrename>,
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/chmod-wchmod>,
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/access-waccess>,
+    /// <https://learn.microsoft.com/cpp/c-runtime-library/reference/stat-functions>.
+    #[derive(Clone, Copy)]
+    enum CrtFsKind {
+        /// `int f(path)`: `_mkdir`, `_rmdir`, `_unlink`, `remove`.
+        Path,
+        /// `int f(path, path)`: `rename`.
+        TwoPaths,
+        /// `int f(path, int)`: `_chmod`, `_access`.
+        PathInt,
+        /// `int f(path, struct _stat32 *)`, whose `st_size` is a 32-bit
+        /// `long` at offset 20.
+        Stat32,
+        /// `int f(path, struct __stat64 *)` or `struct _stat32i64 *`, laid
+        /// out alike up to `st_size`, an `__int64` at offset 24.
+        StatI64,
+    }
+
+    /// The management entries `crt` calls in each runtime, as
+    /// `(probe name, export in msvcrt.dll, export in the UCRT, wide?, kind)`.
+    /// The 32-bit `stat` is `_stat` / `_wstat` in msvcrt.dll and `_stat32` /
+    /// `_wstat32` in the UCRT (whose `_stat` is an inline header function),
+    /// and `_stati64` there `_stat32i64`.
+    const CRT_FS_ENTRIES: [(&str, &str, &str, bool, CrtFsKind); 20] = [
+        ("MKDIR", "_mkdir", "_mkdir", false, CrtFsKind::Path),
+        ("WMKDIR", "_wmkdir", "_wmkdir", true, CrtFsKind::Path),
+        ("RMDIR", "_rmdir", "_rmdir", false, CrtFsKind::Path),
+        ("WRMDIR", "_wrmdir", "_wrmdir", true, CrtFsKind::Path),
+        ("UNLINK", "_unlink", "_unlink", false, CrtFsKind::Path),
+        ("WUNLINK", "_wunlink", "_wunlink", true, CrtFsKind::Path),
+        ("REMOVE", "remove", "remove", false, CrtFsKind::Path),
+        ("WREMOVE", "_wremove", "_wremove", true, CrtFsKind::Path),
+        ("RENAME", "rename", "rename", false, CrtFsKind::TwoPaths),
+        ("WRENAME", "_wrename", "_wrename", true, CrtFsKind::TwoPaths),
+        ("CHMOD", "_chmod", "_chmod", false, CrtFsKind::PathInt),
+        ("WCHMOD", "_wchmod", "_wchmod", true, CrtFsKind::PathInt),
+        ("ACCESS", "_access", "_access", false, CrtFsKind::PathInt),
+        ("WACCESS", "_waccess", "_waccess", true, CrtFsKind::PathInt),
+        ("STAT32", "_stat", "_stat32", false, CrtFsKind::Stat32),
+        ("WSTAT32", "_wstat", "_wstat32", true, CrtFsKind::Stat32),
+        ("STAT64", "_stat64", "_stat64", false, CrtFsKind::StatI64),
+        ("WSTAT64", "_wstat64", "_wstat64", true, CrtFsKind::StatI64),
+        (
+            "STATI64",
+            "_stati64",
+            "_stat32i64",
+            false,
+            CrtFsKind::StatI64,
+        ),
+        (
+            "WSTATI64",
+            "_wstati64",
+            "_wstat32i64",
+            true,
+            CrtFsKind::StatI64,
+        ),
+    ];
+
+    /// The fixture every management entry works on, in a directory of its
+    /// own: `(name, directory?, content, attributes)`.
+    const CRT_FS_FIXTURE: [(&str, bool, &str, u32); 7] = [
+        ("file.txt", false, "FILE", 0),
+        ("ro.txt", false, "RO", 0x1),
+        ("a.txt", false, "A", 0),
+        ("b.txt", false, "BB", 0),
+        ("d", true, "", 0),
+        ("full", true, "", 0),
+        (r"full\x.txt", false, "X", 0),
+    ];
+
+    /// Every name a management entry may leave in its directory, reported
+    /// after its cases (`_FINAL_<NAME>`).
+    const CRT_FS_FINAL: [&str; 11] = [
+        "file.txt",
+        "ro.txt",
+        "a.txt",
+        "b.txt",
+        "d",
+        "full",
+        r"full\x.txt",
+        "new",
+        "moved.txt",
+        "d2",
+        "b-moved.txt",
+    ];
+
+    /// Make the fixture of [`CRT_FS_FIXTURE`] in `dir` through the Win32 API.
+    fn crt_fs_seed(dir: &str) -> Result<(), String> {
+        let make_dir = |path: &str| {
+            let wide = to_wide(path);
+            // SAFETY: `wide` is NUL-terminated.
+            if unsafe { CreateDirectoryW(wide.as_ptr(), std::ptr::null()) } == 0 {
+                Err(format!("CreateDirectoryW {path}: {}", last_error()))
+            } else {
+                Ok(())
+            }
+        };
+        make_dir(dir)?;
+        for (name, is_dir, content, attrs) in CRT_FS_FIXTURE {
+            let path = format!(r"{dir}\{name}");
+            if is_dir {
+                make_dir(&path)?;
+            } else {
+                write_file(&path, content.as_bytes()).map_err(|e| format!("write {path}: {e}"))?;
+            }
+            if attrs != 0 {
+                let wide = to_wide(&path);
+                // SAFETY: `wide` is NUL-terminated.
+                if unsafe {
+                    windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+                        wide.as_ptr(),
+                        attrs,
+                    )
+                } == 0
+                {
+                    return Err(format!("SetFileAttributesW {path}: {}", last_error()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `crt` for the directory and file-management entries of the runtime
+    /// `dll` (`label`), keyed `<key>_<label>_<ENTRY>_<CASE>`: each entry of
+    /// [`CRT_FS_ENTRIES`] works on a fresh [`CRT_FS_FIXTURE`] in
+    /// `<dir>\m-<label>-<ENTRY>` (`<key>_<label>_<ENTRY>_SEED` when making it
+    /// fails). A case's own key is `OK:lasterr=<l>` — the thread's
+    /// last-error value the success leaves; a `stat` adds the structure's
+    /// `st_mode`, `st_nlink` and `st_size` — or
+    /// `ERR:errno=<e>,doserrno=<d>,lasterr=<l>`. After an entry's cases,
+    /// `_FINAL_<NAME>` is every [`CRT_FS_FINAL`] name's `GetFileAttributesW`
+    /// (`ERR:2` when it is gone) and `_LIST` the directory's listing — what
+    /// the entry did, as the file system reports it.
+    ///
+    /// The cases (`E` the entry's directory):
+    /// * `mkdir`: `NEW` (`E\new`), `EXISTS` (`E\d`), `FILE` (`E\file.txt`),
+    ///   `MISSING_PARENT` (`E\missing\x`);
+    /// * `rmdir`: `EMPTY` (`E\d`), `NONEMPTY` (`E\full`), `FILE`, `MISSING`,
+    ///   `MISSING_PARENT`;
+    /// * `unlink`, `remove`: `FILE`, `RO` (read-only `E\ro.txt`), `DIR`
+    ///   (`E\d`), `MISSING`, `MISSING_PARENT`;
+    /// * `rename`: `ONTO_EXISTING` (`a.txt` → `b.txt`), `FILE` (`a.txt` →
+    ///   `moved.txt`), `DIR` (`d` → `d2`), `MISSING`, `TO_MISSING_PARENT`
+    ///   (`b.txt` → `missing\b.txt`), `RO` (the read-only `ro.txt` →
+    ///   `b-moved.txt`);
+    /// * `chmod`: `RO` (`file.txt` to `_S_IREAD`), `RW` (`ro.txt` to
+    ///   `_S_IREAD | _S_IWRITE`), `DIR` (`d` to `_S_IREAD`), `MISSING`;
+    /// * `access`: `FILE` and `FILE_W` (`file.txt`, modes 0 and 2), `RO_W`
+    ///   (`ro.txt`, mode 2), `DIR_W` (`d`, mode 2), `MISSING`,
+    ///   `MISSING_PARENT`;
+    /// * `stat`: `FILE`, `RO`, `DIR`, `DIR_SLASH` (`E\d\`), `MISSING`,
+    ///   `MISSING_PARENT`.
+    fn crt_manage(key: &str, label: &str, dll: &str, dir: &str) {
+        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
+        let wide_dll = to_wide(dll);
+        // SAFETY: `wide_dll` is NUL-terminated.
+        let module = unsafe { LoadLibraryW(wide_dll.as_ptr()) };
+        if module.is_null() {
+            println!("{key}_{label}_FS=ERR:LoadLibraryW:{}", last_error());
+            return;
+        }
+        // SAFETY: the runtime's own thread-local error slots, as `Crt` reads
+        // them.
+        let (errno_fn, doserrno_fn) = unsafe {
+            let errno = GetProcAddress(module, c"_errno".as_ptr().cast());
+            let doserrno = GetProcAddress(module, c"__doserrno".as_ptr().cast());
+            match (errno, doserrno) {
+                (Some(e), Some(d)) => (
+                    crt_entry_as::<unsafe extern "C" fn() -> *mut i32>(e),
+                    crt_entry_as::<unsafe extern "C" fn() -> *mut u32>(d),
+                ),
+                _ => {
+                    println!("{key}_{label}_FS=ERR:missing _errno");
+                    return;
+                }
+            }
+        };
+        for (entry, msvcrt_name, ucrt_name, wide, kind) in CRT_FS_ENTRIES {
+            let k = |case: &str| format!("{key}_{label}_{entry}_{case}");
+            let export = if label == "MSVCRT" {
+                msvcrt_name
+            } else {
+                ucrt_name
+            };
+            let export_z = format!("{export}\0");
+            // SAFETY: `export_z` is NUL-terminated.
+            let Some(proc) = (unsafe { GetProcAddress(module, export_z.as_ptr()) }) else {
+                println!("{}=ERR:missing {export}", k("FS"));
+                continue;
+            };
+            let e = format!(r"{dir}\m-{label}-{entry}");
+            if let Err(why) = crt_fs_seed(&e) {
+                println!("{}=ERR:{why}", k("SEED"));
+                continue;
+            }
+            let p = |name: &str| format!(r"{e}\{name}");
+            let family = entry.trim_start_matches('W');
+            // (case, path, second path, int argument)
+            let cases: Vec<(&str, String, String, i32)> = match family {
+                "MKDIR" => vec![
+                    ("NEW", p("new"), String::new(), 0),
+                    ("EXISTS", p("d"), String::new(), 0),
+                    ("FILE", p("file.txt"), String::new(), 0),
+                    ("MISSING_PARENT", p(r"missing\x"), String::new(), 0),
+                ],
+                "RMDIR" => vec![
+                    ("EMPTY", p("d"), String::new(), 0),
+                    ("NONEMPTY", p("full"), String::new(), 0),
+                    ("FILE", p("file.txt"), String::new(), 0),
+                    ("MISSING", p("nope"), String::new(), 0),
+                    ("MISSING_PARENT", p(r"missing\x"), String::new(), 0),
+                ],
+                "UNLINK" | "REMOVE" => vec![
+                    ("FILE", p("file.txt"), String::new(), 0),
+                    ("RO", p("ro.txt"), String::new(), 0),
+                    ("DIR", p("d"), String::new(), 0),
+                    ("MISSING", p("nope"), String::new(), 0),
+                    ("MISSING_PARENT", p(r"missing\x"), String::new(), 0),
+                ],
+                "RENAME" => vec![
+                    ("ONTO_EXISTING", p("a.txt"), p("b.txt"), 0),
+                    ("FILE", p("a.txt"), p("moved.txt"), 0),
+                    ("DIR", p("d"), p("d2"), 0),
+                    ("MISSING", p("nope"), p("nope2"), 0),
+                    ("TO_MISSING_PARENT", p("b.txt"), p(r"missing\b.txt"), 0),
+                    ("RO", p("ro.txt"), p("b-moved.txt"), 0),
+                ],
+                "CHMOD" => vec![
+                    ("RO", p("file.txt"), String::new(), CRT_S_IREAD),
+                    ("RW", p("ro.txt"), String::new(), CRT_S_IREAD_WRITE),
+                    ("DIR", p("d"), String::new(), CRT_S_IREAD),
+                    ("MISSING", p("nope"), String::new(), CRT_S_IREAD),
+                ],
+                "ACCESS" => vec![
+                    ("FILE", p("file.txt"), String::new(), CRT_ACCESS_EXISTS),
+                    ("FILE_W", p("file.txt"), String::new(), CRT_ACCESS_WRITE),
+                    ("RO_W", p("ro.txt"), String::new(), CRT_ACCESS_WRITE),
+                    ("DIR_W", p("d"), String::new(), CRT_ACCESS_WRITE),
+                    ("MISSING", p("nope"), String::new(), CRT_ACCESS_EXISTS),
+                    (
+                        "MISSING_PARENT",
+                        p(r"missing\x"),
+                        String::new(),
+                        CRT_ACCESS_EXISTS,
+                    ),
+                ],
+                _ => vec![
+                    ("FILE", p("file.txt"), String::new(), 0),
+                    ("RO", p("ro.txt"), String::new(), 0),
+                    ("DIR", p("d"), String::new(), 0),
+                    ("DIR_SLASH", format!(r"{e}\d\"), String::new(), 0),
+                    ("MISSING", p("nope"), String::new(), 0),
+                    ("MISSING_PARENT", p(r"missing\x"), String::new(), 0),
+                ],
+            };
+            for (case, path, other, int_arg) in cases {
+                println!(
+                    "{}={}",
+                    k(case),
+                    crt_fs_call(
+                        kind,
+                        proc,
+                        wide,
+                        &path,
+                        &other,
+                        int_arg,
+                        errno_fn,
+                        doserrno_fn
+                    )
+                );
+            }
+            for name in CRT_FS_FINAL {
+                // A key is `[A-Z0-9_]` (`drive_alias_results`).
+                let suffix: String = name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() {
+                            c.to_ascii_uppercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                print_result(
+                    &k(&format!("FINAL_{suffix}")),
+                    attributes(&p(name)).map(|a| format!("{a:#x}")),
+                );
+            }
+            print_result(&k("LIST"), list(&e).map(|names| names.join("|")));
+        }
+    }
+
+    /// What a `stat` entry fills: room for a `__stat64` (56 bytes) or a
+    /// `_stat32` (36), aligned as the former.
+    #[repr(C, align(8))]
+    struct CrtStatBuffer([u8; 64]);
+
+    /// Call the management entry `proc` (of `kind`, with a narrow or `wide`
+    /// path) on `path` (and `other`, `int_arg` where it takes them), with
+    /// `errno`, `_doserrno` and the last-error value cleared first; what
+    /// [`crt_manage`] reports.
+    #[allow(clippy::too_many_arguments)]
+    fn crt_fs_call(
+        kind: CrtFsKind,
+        proc: unsafe extern "system" fn() -> isize,
+        wide: bool,
+        path: &str,
+        other: &str,
+        int_arg: i32,
+        errno_fn: unsafe extern "C" fn() -> *mut i32,
+        doserrno_fn: unsafe extern "C" fn() -> *mut u32,
+    ) -> String {
+        type Ptr = *const core::ffi::c_void;
+        let narrow = format!("{path}\0");
+        let narrow_other = format!("{other}\0");
+        let wide_path = to_wide(path);
+        let wide_other = to_wide(other);
+        let (p1, p2): (Ptr, Ptr) = if wide {
+            (wide_path.as_ptr().cast(), wide_other.as_ptr().cast())
+        } else {
+            (narrow.as_ptr().cast(), narrow_other.as_ptr().cast())
+        };
+        let mut stat = CrtStatBuffer([0; 64]);
+        // SAFETY: the runtime's own thread-local error slots.
+        unsafe {
+            *errno_fn() = 0;
+            *doserrno_fn() = 0;
+            SetLastError(0);
+        }
+        // SAFETY: `proc` is the export of the signature its kind names
+        // (`CRT_FS_ENTRIES`); every string is NUL-terminated and outlives
+        // the call, and `stat` is large enough for either structure.
+        let rc = unsafe {
+            match kind {
+                CrtFsKind::Path => crt_entry_as::<unsafe extern "C" fn(Ptr) -> i32>(proc)(p1),
+                CrtFsKind::TwoPaths => {
+                    crt_entry_as::<unsafe extern "C" fn(Ptr, Ptr) -> i32>(proc)(p1, p2)
+                }
+                CrtFsKind::PathInt => {
+                    crt_entry_as::<unsafe extern "C" fn(Ptr, i32) -> i32>(proc)(p1, int_arg)
+                }
+                CrtFsKind::Stat32 | CrtFsKind::StatI64 => crt_entry_as::<
+                    unsafe extern "C" fn(Ptr, *mut CrtStatBuffer) -> i32,
+                >(proc)(p1, &mut stat),
+            }
+        };
+        let last = last_error();
+        if rc != 0 {
+            // SAFETY: the runtime's own thread-local error slots.
+            let (errno, doserrno) = unsafe { (*errno_fn(), *doserrno_fn()) };
+            return format!("ERR:errno={errno},doserrno={doserrno},lasterr={last}");
+        }
+        let bytes = &stat.0;
+        let size = match kind {
+            CrtFsKind::Stat32 => i64::from(i32::from_le_bytes([
+                bytes[20], bytes[21], bytes[22], bytes[23],
+            ])),
+            CrtFsKind::StatI64 => {
+                let mut size = [0u8; 8];
+                size.copy_from_slice(&bytes[24..32]);
+                i64::from_le_bytes(size)
+            }
+            _ => return format!("OK:lasterr={last}"),
+        };
+        // `st_mode` (`unsigned short`) at 6, `st_nlink` (`short`) at 8.
+        let mode = u16::from_le_bytes([bytes[6], bytes[7]]);
+        let nlink = i16::from_le_bytes([bytes[8], bytes[9]]);
+        format!("OK:lasterr={last},mode={mode:#o},nlink={nlink},size={size}")
+    }
+
+    // ─── create2: what CreateFile2's extended parameters ask for ────────
+
+    const FILE_ATTRIBUTE_READONLY_: u32 = 0x1;
+    const FILE_ATTRIBUTE_HIDDEN_: u32 = 0x2;
+    const FILE_ATTRIBUTE_SYSTEM_: u32 = 0x4;
+    const FILE_ATTRIBUTE_TEMPORARY_: u32 = 0x100;
+    const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED_: u32 = 0x2000;
+    const FILE_FLAG_WRITE_THROUGH_: u32 = 0x8000_0000;
+    /// `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`
+    /// (`dwSecurityQosFlags`, `CreateFileW`'s `dwFlagsAndAttributes`).
+    const SECURITY_SQOS_IDENTIFICATION: u32 = 0x0010_0000 | (1 << 16);
+
+    /// One [`create2`] case: the open it makes of the file `name`.
+    #[derive(Clone, Copy)]
+    struct Create2Case {
+        case: &'static str,
+        name: &'static str,
+        access: u32,
+        disposition: u32,
+        /// `CreateFileW`'s `dwFlagsAndAttributes`, which [`create2_open`]
+        /// splits into `CreateFile2`'s three fields.
+        flags: u32,
+        /// An inheritable `SECURITY_ATTRIBUTES`.
+        inherit: bool,
+        /// `hTemplateFile`.
+        template: HANDLE,
+        /// `dwSize`, when it is not the structure's own.
+        size: Option<u32>,
+    }
+
+    /// How [`create2`] opens: through `CreateFileW` (`W`), whose
+    /// `dwFlagsAndAttributes` carries attributes, flags and quality-of-service
+    /// bits together, or through `CreateFile2` (`F2`), whose
+    /// `CREATEFILE2_EXTENDED_PARAMETERS` carries them in `dwFileAttributes`,
+    /// `dwFileFlags` and `dwSecurityQosFlags`
+    /// (<https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfile2>,
+    /// <https://learn.microsoft.com/windows/win32/api/fileapi/ns-fileapi-createfile2_extended_parameters>).
+    fn create2_open(api: &str, path: &str, c: &Create2Case) -> Result<HANDLE, u32> {
+        let Create2Case {
+            access,
+            disposition,
+            flags: flags_and_attributes,
+            inherit,
+            template,
+            size,
+            ..
+        } = *c;
+        use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+        use windows_sys::Win32::Storage::FileSystem::{
+            CREATEFILE2_EXTENDED_PARAMETERS, CreateFile2,
+        };
+        let wide = to_wide(path);
+        let mut security = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 1,
+        };
+        let security_ptr: *mut SECURITY_ATTRIBUTES = if inherit {
+            &mut security
+        } else {
+            std::ptr::null_mut()
+        };
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        // SAFETY: sets the calling thread's last-error value.
+        unsafe { SetLastError(UNTOUCHED) };
+        // SAFETY: `wide` is NUL-terminated; every pointer is live for the
+        // call.
+        let h = unsafe {
+            if api == "W" {
+                CreateFileW(
+                    wide.as_ptr(),
+                    access,
+                    share,
+                    security_ptr,
+                    disposition,
+                    flags_and_attributes,
+                    template,
+                )
+            } else {
+                // Room past the structure, so a `dwSize` larger than it
+                // names memory the call may read.
+                #[repr(C)]
+                struct Padded {
+                    params: CREATEFILE2_EXTENDED_PARAMETERS,
+                    tail: [u64; 4],
+                }
+                let padded = Padded {
+                    params: CREATEFILE2_EXTENDED_PARAMETERS {
+                        dwSize: size.unwrap_or(
+                            std::mem::size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() as u32,
+                        ),
+                        dwFileAttributes: flags_and_attributes & 0xFFFF,
+                        dwFileFlags: flags_and_attributes & 0xFFF0_0000,
+                        dwSecurityQosFlags: flags_and_attributes & 0x000F_0000,
+                        lpSecurityAttributes: security_ptr,
+                        hTemplateFile: template,
+                    },
+                    tail: [0; 4],
+                };
+                CreateFile2(wide.as_ptr(), access, share, disposition, &padded.params)
+            }
+        };
+        if h == INVALID_HANDLE_VALUE {
+            Err(last_error())
+        } else {
+            Ok(h)
+        }
+    }
+
+    /// `create2 <key> <dir>` — does a `CreateFile2` open of a workspace object
+    /// do everything its `CREATEFILE2_EXTENDED_PARAMETERS` ask, as the same
+    /// `CreateFileW` open does and as both do outside the sandbox
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2, "File attributes")? For
+    /// `W` (`CreateFileW`) and `F2` (`CreateFile2`), keyed
+    /// `<key>_<API>_<CASE>`, on objects the probe makes in `<dir>`:
+    ///
+    /// * `NEW_RO`, `NEW_HS`, `NEW_TEMP`, `NEW_NCI` — a new file created
+    ///   read-only, hidden and system, temporary, not content-indexed;
+    /// * `OVER_HIDDEN` — `CREATE_ALWAYS` over a hidden file without naming it
+    ///   hidden (NTFS refuses it), `OVER_HIDDEN_NAMED` naming it;
+    /// * `MERGE` — `CREATE_ALWAYS` with `FILE_ATTRIBUTE_TEMPORARY` over a
+    ///   not-content-indexed file, `TRUNC_MERGE` the same with
+    ///   `TRUNCATE_EXISTING`;
+    /// * `DELETE_ON_CLOSE` — a new file with `FILE_FLAG_DELETE_ON_CLOSE`;
+    /// * `FLAGS` — a new file with `FILE_FLAG_WRITE_THROUGH` and the
+    ///   `SECURITY_SQOS_PRESENT` quality-of-service bits (which change
+    ///   nothing a file reports);
+    /// * `DIR` / `DIR_BACKUP` — the directory `d`, without and with
+    ///   `FILE_FLAG_BACKUP_SEMANTICS`;
+    /// * `INHERIT` — an existing file with an inheritable
+    ///   `SECURITY_ATTRIBUTES`: `_INHERIT`, the handle's inherit flag;
+    /// * `TEMPLATE` — a new file with `hTemplateFile` a handle on a hidden,
+    ///   read-only file and no attributes of its own: a new file takes the
+    ///   template's attributes;
+    /// * `SIZE0` (`F2` only) — `dwSize` 0, `SIZE_SHORT` 12 (up to
+    ///   `dwFileFlags`), `SIZE_LONG` 8 bytes more than the structure's.
+    ///
+    /// A case's own key is `OK:<last error>` or `ERR:<code>`; `_AFTER` is the
+    /// object's attributes once the handle is closed (`ERR:2` when the close
+    /// removed it).
+    fn create2(key: &str, dir: &str) {
+        let dir = dir.trim_end_matches('\\');
+        let rw = GENERIC_READ | GENERIC_WRITE;
+        for api in ["W", "F2"] {
+            let p = |name: &str| format!(r"{dir}\{api}-{name}");
+            let k = |case: &str| format!("{key}_{api}_{case}");
+            // The objects the cases open: hidden, not content-indexed and
+            // template files, and a directory.
+            let seed = (|| -> Result<(), String> {
+                for (name, attrs) in [
+                    ("hidden.txt", FILE_ATTRIBUTE_HIDDEN_),
+                    ("hidden-named.txt", FILE_ATTRIBUTE_HIDDEN_),
+                    ("nci.txt", FILE_ATTRIBUTE_NOT_CONTENT_INDEXED_),
+                    ("nci-trunc.txt", FILE_ATTRIBUTE_NOT_CONTENT_INDEXED_),
+                    ("plain.txt", 0),
+                    (
+                        "template.txt",
+                        FILE_ATTRIBUTE_HIDDEN_ | FILE_ATTRIBUTE_READONLY_,
+                    ),
+                ] {
+                    let path = p(name);
+                    write_file(&path, b"OLD").map_err(|e| format!("write {path}: {e}"))?;
+                    if attrs != 0 {
+                        let wide = to_wide(&path);
+                        // SAFETY: `wide` is NUL-terminated.
+                        if unsafe {
+                            windows_sys::Win32::Storage::FileSystem::SetFileAttributesW(
+                                wide.as_ptr(),
+                                attrs,
+                            )
+                        } == 0
+                        {
+                            return Err(format!("SetFileAttributesW {path}: {}", last_error()));
+                        }
+                    }
+                }
+                let d = to_wide(&p("d"));
+                // SAFETY: `d` is NUL-terminated.
+                if unsafe { CreateDirectoryW(d.as_ptr(), std::ptr::null()) } == 0 {
+                    return Err(format!("CreateDirectoryW: {}", last_error()));
+                }
+                Ok(())
+            })();
+            if let Err(why) = seed {
+                println!("{}=ERR:{why}", k("SEED"));
+                continue;
+            }
+            let template = open(&p("template.txt"), GENERIC_READ, OPEN_EXISTING);
+            let template_handle = *template.as_ref().unwrap_or(&std::ptr::null_mut());
+            let null = std::ptr::null_mut();
+            let case = |case, name, access, disposition, flags| Create2Case {
+                case,
+                name,
+                access,
+                disposition,
+                flags,
+                inherit: false,
+                template: null,
+                size: None,
+            };
+            let mut cases = vec![
+                case(
+                    "NEW_RO",
+                    "new-ro.txt",
+                    rw,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_READONLY_,
+                ),
+                case(
+                    "NEW_HS",
+                    "new-hs.txt",
+                    rw,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_HIDDEN_ | FILE_ATTRIBUTE_SYSTEM_,
+                ),
+                case(
+                    "NEW_TEMP",
+                    "new-temp.txt",
+                    rw,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_TEMPORARY_,
+                ),
+                case(
+                    "NEW_NCI",
+                    "new-nci.txt",
+                    rw,
+                    CREATE_NEW,
+                    FILE_ATTRIBUTE_NOT_CONTENT_INDEXED_,
+                ),
+                case(
+                    "OVER_HIDDEN",
+                    "hidden.txt",
+                    rw,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                ),
+                case(
+                    "OVER_HIDDEN_NAMED",
+                    "hidden-named.txt",
+                    rw,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_HIDDEN_,
+                ),
+                case(
+                    "MERGE",
+                    "nci.txt",
+                    rw,
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_TEMPORARY_,
+                ),
+                case(
+                    "TRUNC_MERGE",
+                    "nci-trunc.txt",
+                    rw,
+                    TRUNCATE_EXISTING,
+                    FILE_ATTRIBUTE_TEMPORARY_,
+                ),
+                case(
+                    "DELETE_ON_CLOSE",
+                    "doc.txt",
+                    rw | DELETE_,
+                    CREATE_NEW,
+                    FILE_FLAG_DELETE_ON_CLOSE_,
+                ),
+                case(
+                    "FLAGS",
+                    "flags.txt",
+                    rw,
+                    CREATE_NEW,
+                    FILE_FLAG_WRITE_THROUGH_ | SECURITY_SQOS_IDENTIFICATION,
+                ),
+                case("DIR", "d", GENERIC_READ, OPEN_EXISTING, 0),
+                case(
+                    "DIR_BACKUP",
+                    "d",
+                    GENERIC_READ,
+                    OPEN_EXISTING,
+                    FILE_FLAG_BACKUP_SEMANTICS_,
+                ),
+                Create2Case {
+                    inherit: true,
+                    ..case("INHERIT", "plain.txt", GENERIC_READ, OPEN_EXISTING, 0)
+                },
+                Create2Case {
+                    template: template_handle,
+                    ..case("TEMPLATE", "from-template.txt", rw, CREATE_NEW, 0)
+                },
+            ];
+            if api == "F2" {
+                // `dwSize` 0, 12 (up to `dwFileFlags`) and 8 bytes past the structure.
+                let own = std::mem::size_of::<
+                    windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS,
+                >() as u32;
+                for (name, file, size) in [
+                    ("SIZE0", "size0.txt", 0),
+                    ("SIZE_SHORT", "size12.txt", 12),
+                    ("SIZE_LONG", "size-long.txt", own + 8),
+                ] {
+                    cases.push(Create2Case {
+                        size: Some(size),
+                        ..case(name, file, rw, CREATE_NEW, FILE_ATTRIBUTE_HIDDEN_)
+                    });
+                }
+            }
+            if let Err(code) = template {
+                println!("{}=ERR:{code}", k("TEMPLATE_OPEN"));
+            }
+            for c in cases {
+                let case = c.case;
+                let path = p(c.name);
+                match create2_open(api, &path, &c) {
+                    Ok(h) => {
+                        println!("{}=OK:{}", k(case), last_error());
+                        if case == "INHERIT" {
+                            print_result(&k("INHERIT_INHERIT"), inherit_flag(h));
+                        }
+                        // SAFETY: closes the handle opened above.
+                        unsafe { CloseHandle(h) };
+                    }
+                    Err(code) => println!("{}=ERR:{code}", k(case)),
+                }
+                print_result(
+                    &k(&format!("{case}_AFTER")),
+                    attributes(&path).map(|a| format!("{a:#x}")),
+                );
+            }
+            if let Ok(h) = template {
+                // SAFETY: closes the template handle opened above.
+                unsafe { CloseHandle(h) };
+            }
         }
     }
 
@@ -5611,6 +6346,10 @@ mod win {
             }
             "crt" => {
                 crt(&arg(2), &arg(3));
+                std::process::ExitCode::SUCCESS
+            }
+            "create2" => {
+                create2(&arg(2), &arg(3));
                 std::process::ExitCode::SUCCESS
             }
             "handoff" => {

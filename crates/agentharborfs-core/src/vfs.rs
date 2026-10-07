@@ -1582,18 +1582,27 @@ impl FsCore {
     /// Give the backstore object an interposed open has just created at
     /// `upper` the attributes the open named (`attributes`, `NtCreateFile`'s
     /// `FileAttributes`; 0 names none), as the host's file system gives them
-    /// to a new object: the settable ones, and `FILE_ATTRIBUTE_ARCHIVE` for a
-    /// file, which a new file has — but a file's `FILE_ATTRIBUTE_READONLY`,
-    /// which would refuse the open that created it
-    /// ([`WindowsOpenTarget::created`]). Best-effort, like a copy-up's
-    /// ([`Self::copy_lower_attributes_to_upper`]). A no-op off Windows.
+    /// to a new object: the settable ones but `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED`,
+    /// which NTFS does not give an object at its creation (measured on the
+    /// host 2026-10-07, `NtCreateFile` and `CreateFileW` alike, file and
+    /// directory: named alone or with `FILE_ATTRIBUTE_HIDDEN`, it is not set;
+    /// only `SetFileAttributesW` / `FILE_BASIC_INFORMATION` set it), and
+    /// `FILE_ATTRIBUTE_ARCHIVE` for a file, which a new file has — but a
+    /// file's `FILE_ATTRIBUTE_READONLY`, which would refuse the open that
+    /// created it ([`WindowsOpenTarget::created`]). Best-effort, like a
+    /// copy-up's ([`Self::copy_lower_attributes_to_upper`]). A no-op off
+    /// Windows.
     fn give_new_object_attributes(upper: &Path, attributes: u32, is_dir: bool) {
         #[cfg(windows)]
         {
             use crate::win_host_object::{ATTRIBUTE_NORMAL, SETTABLE_ATTRIBUTES};
             const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
             const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
-            let mut named = attributes & SETTABLE_ATTRIBUTES & !ATTRIBUTE_NORMAL;
+            const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED: u32 = 0x2000;
+            let mut named = attributes
+                & SETTABLE_ATTRIBUTES
+                & !ATTRIBUTE_NORMAL
+                & !FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
             if !is_dir {
                 named &= !FILE_ATTRIBUTE_READONLY;
             }

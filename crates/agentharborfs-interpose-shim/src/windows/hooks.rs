@@ -13,15 +13,37 @@
 //!
 //! Paths outside the workspace are still passed through (the shim's job is
 //! to mediate the *workspace*, not to take over the entire process).
+//!
+//! # C runtime entries are not hooked
+//!
+//! No C runtime entry — msvcrt.dll's or the UCRT's opens (`_open`, `_wopen`,
+//! `_sopen{,_s}`, `_wsopen{,_s}`, `fopen`, `_wfopen`) or directory and
+//! file-management calls (`_mkdir`, `_wmkdir`, `_rmdir`, `_unlink`,
+//! `remove`, `rename`, `_chmod`, `_access`, the `stat` family, narrow and
+//! wide) — is hooked. Each ends in the Win32 or NT call the runtime makes
+//! from its arguments (`CreateFileW`, `CreateDirectoryW` / `CreateDirectoryA`,
+//! `RemoveDirectoryW`, `DeleteFileW`, `MoveFileExW`, `SetFileAttributesW`,
+//! `GetFileAttributesExW`, `FindFirstFileW`, and the `NtCreateFile` they
+//! become; the UCRT's sources in the Windows SDK, `lowio/open.cpp`,
+//! `filesystem/*.cpp`), which these hooks and `nt_hooks` serve, and the
+//! runtime then sets `errno` and `_doserrno` from that call's Win32 error
+//! itself (`__acrt_errno_map_os_error`;
+//! <https://learn.microsoft.com/cpp/c-runtime-library/errno-doserrno-sys-errlist-and-sys-nerr>).
+//! A hook at the runtime's level has to rebuild that call and that mapping;
+//! the msvcrt.dll `_open` / `_wopen` hooks the shim had did neither (removed
+//! 2026-10-07), and nor did its `_mkdir` / `_wmkdir` hooks, which reported
+//! the daemon's errno unmapped — a missing parent as the wire-only
+//! `PATH_NOT_FOUND_ERRNO` (65538) — and never set `_doserrno` (removed
+//! 2026-10-07; `Local-Sandboxing-on-Windows.md` § 1.2, "C runtime opens and
+//! file management").
 
 #![allow(non_snake_case)]
 #![allow(clippy::too_many_arguments)]
 #![allow(unused_doc_comments)]
 
-use std::ffi::{OsString, c_void};
+use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::Mutex;
 
 use agentharborfs_proto::messages::{Request, Response};
 use once_cell::sync::Lazy;
@@ -101,17 +123,6 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// open may yield a directory.
 const FILE_FLAG_BACKUP_SEMANTICS_: u32 = 0x0200_0000;
 
-const CRT_EIO: u32 = 5;
-
-type CMkdirFn = unsafe extern "C" fn(*const u8) -> i32;
-type CWMkdirFn = unsafe extern "C" fn(*const u16) -> i32;
-type CSetErrnoFn = unsafe extern "C" fn(i32) -> i32;
-
-static MSVCRT_ATTACH_ONCE: Once = Once::new();
-static REAL_CRT_MKDIR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static REAL_CRT_WMKDIR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-static CRT_SET_ERRNO: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
-
 // ─── Helper functions ────────────────────────────────────────────────────────
 
 /// Convert a null-terminated wide string pointer to a Rust `String`.
@@ -186,188 +197,6 @@ fn ansi_to_string(ptr: *const u8) -> Option<String> {
 
     let os_string = OsString::from_wide(&wide[..written as usize]);
     os_string.into_string().ok()
-}
-
-fn encode_wide_nul(s: &str) -> Vec<u16> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-}
-
-unsafe fn get_module_handle_w(module_name: &str) -> *mut c_void {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetModuleHandleW(lpModuleName: *const u16) -> *mut c_void;
-    }
-
-    let wide = encode_wide_nul(module_name);
-    unsafe { GetModuleHandleW(wide.as_ptr()) }
-}
-
-unsafe fn get_proc_address(module: *mut c_void, proc_name_nul: &'static [u8]) -> *mut c_void {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetProcAddress(hModule: *mut c_void, lpProcName: *const u8) -> *mut c_void;
-    }
-
-    if module.is_null() || proc_name_nul.last() != Some(&0) {
-        return std::ptr::null_mut();
-    }
-    unsafe { GetProcAddress(module, proc_name_nul.as_ptr()) }
-}
-
-unsafe fn attach_detour(
-    proc_name: &'static str,
-    proc_addr: *mut c_void,
-    detour: *mut c_void,
-    real_slot: &AtomicPtr<c_void>,
-) {
-    if proc_addr.is_null() {
-        return;
-    }
-
-    let mut target = proc_addr;
-    // The destination type is `windows::Win32::Foundation::HANDLE`, a
-    // `#[repr(transparent)]` newtype over `*mut c_void` that this crate does
-    // not import directly (it comes in transitively via `detours-rs`). We use
-    // `_` for the target and let inference resolve it from the
-    // `DetourUpdateThread` call below.
-    //
-    // SAFETY: The Detours API documents the pseudo-handle `-2` as
-    // "current thread" (identical to what `GetCurrentThread()` returns on
-    // Win32). `DetourUpdateThread` accepts that pseudo-handle by value
-    // rather than dereferencing it, so any HANDLE-shaped pointer with the
-    // bit pattern `usize::MAX - 1` is sound. On every Windows target `isize`
-    // is pointer-sized, matching `HANDLE`'s size and provenance requirements.
-    #[allow(clippy::missing_transmute_annotations)]
-    let current_thread = ::core::mem::transmute::<isize, _>(-2isize);
-    let begin_rc = unsafe { ::detours_rs::DetourTransactionBegin() };
-    if begin_rc != 0 {
-        log_hook_str(
-            proc_name,
-            None,
-            None,
-            "attach",
-            Outcome::Error(begin_rc as u32),
-        );
-        return;
-    }
-    let update_rc = unsafe { ::detours_rs::DetourUpdateThread(current_thread) };
-    if update_rc != 0 {
-        let _ = unsafe { ::detours_rs::DetourTransactionAbort() };
-        log_hook_str(
-            proc_name,
-            None,
-            None,
-            "attach",
-            Outcome::Error(update_rc as u32),
-        );
-        return;
-    }
-    let attach_rc = unsafe { ::detours_rs::DetourAttach(&mut target as *mut _, detour) };
-    if attach_rc != 0 {
-        let _ = unsafe { ::detours_rs::DetourTransactionAbort() };
-        log_hook_str(
-            proc_name,
-            None,
-            None,
-            "attach",
-            Outcome::Error(attach_rc as u32),
-        );
-        return;
-    }
-    let commit_rc = unsafe { ::detours_rs::DetourTransactionCommit() };
-    if commit_rc != 0 {
-        let _ = unsafe { ::detours_rs::DetourTransactionAbort() };
-        log_hook_str(
-            proc_name,
-            None,
-            None,
-            "attach",
-            Outcome::Error(commit_rc as u32),
-        );
-        return;
-    }
-
-    real_slot.store(target, Ordering::Release);
-    log_hook_str(proc_name, None, None, "attach", Outcome::Ok);
-}
-
-/// Attach targeted CRT hooks for MSYS2/MinGW programs that call msvcrt.dll's
-/// file APIs directly: `git clone` creates `.git/refs` via `_mkdir` /
-/// `_wmkdir`, which this routes to the daemon so the directory is in the
-/// overlay's metadata and not only in the backstore.
-///
-/// The CRT's *opens* are deliberately not hooked here. Every C runtime open
-/// entry — msvcrt.dll's and the UCRT's `_open`, `_wopen`, `_sopen`,
-/// `_wsopen`, `_sopen_s`, `_wsopen_s`, `fopen`, `_wfopen` — ends in the one
-/// `CreateFileW` the runtime builds from its flags (the UCRT's
-/// `lowio/open.cpp`, `decode_options` and `create_file`, in the Windows SDK's
-/// `Source/<version>/ucrt` tree), and that call reaches the `CreateFile*` hooks
-/// and `fd_open_via_daemon` like any other. An open hook at this level has to
-/// rebuild that call — its access, disposition, the read-only attribute of a
-/// `pmode` without `_S_IWRITE`, inheritance — and everything the runtime does
-/// around it (`errno` and `_doserrno` from the open's Win32 error, the
-/// refusal of a directory, text modes), and record everything the open's
-/// reply carries; the msvcrt.dll `_open` / `_wopen` route this replaced did
-/// none of the first and left the identity out of the second
-/// (`Local-Sandboxing-on-Windows.md` § 5.8 "File identity").
-pub(crate) fn attach_msvcrt_hooks() {
-    MSVCRT_ATTACH_ONCE.call_once(|| unsafe {
-        let msvcrt = get_module_handle_w("msvcrt.dll");
-        if msvcrt.is_null() {
-            return;
-        }
-
-        CRT_SET_ERRNO.store(get_proc_address(msvcrt, b"_set_errno\0"), Ordering::Release);
-
-        attach_detour(
-            "msvcrt!_wmkdir",
-            get_proc_address(msvcrt, b"_wmkdir\0"),
-            agentharborfs_msvcrt_wmkdir as *mut c_void,
-            &REAL_CRT_WMKDIR,
-        );
-        attach_detour(
-            "msvcrt!_mkdir",
-            get_proc_address(msvcrt, b"_mkdir\0"),
-            agentharborfs_msvcrt_mkdir as *mut c_void,
-            &REAL_CRT_MKDIR,
-        );
-    });
-}
-
-unsafe fn real_crt_mkdir() -> Option<CMkdirFn> {
-    let ptr = REAL_CRT_MKDIR.load(Ordering::Acquire);
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute::<*mut c_void, CMkdirFn>(ptr) })
-    }
-}
-
-unsafe fn real_crt_wmkdir() -> Option<CWMkdirFn> {
-    let ptr = REAL_CRT_WMKDIR.load(Ordering::Acquire);
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute::<*mut c_void, CWMkdirFn>(ptr) })
-    }
-}
-
-unsafe fn crt_set_errno_fn() -> Option<CSetErrnoFn> {
-    let ptr = CRT_SET_ERRNO.load(Ordering::Acquire);
-    if ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { std::mem::transmute::<*mut c_void, CSetErrnoFn>(ptr) })
-    }
-}
-
-unsafe fn set_crt_errno(errno: u32) {
-    if let Some(set_errno) = unsafe { crt_set_errno_fn() } {
-        let _ = unsafe { set_errno(errno as i32) };
-    }
 }
 
 /// Make a HANDLE the daemon forwarded for an open (`reply`) this process's
@@ -499,26 +328,71 @@ fn security_attributes_inherit(attributes: *const SECURITY_ATTRIBUTES) -> bool {
     !attributes.is_null() && unsafe { (*attributes).bInheritHandle } != 0
 }
 
-/// Whether `CreateFile2`'s `CREATEFILE2_EXTENDED_PARAMETERS` asks for an
-/// inheritable HANDLE: its `lpSecurityAttributes` (after `dwSize`,
-/// `dwFileAttributes`, `dwFileFlags` and `dwSecurityQosFlags`) does.
-/// <https://learn.microsoft.com/windows/win32/api/fileapi/ns-fileapi-createfile2_extended_parameters>
-fn create_file2_inherit(params: *const core::ffi::c_void) -> bool {
-    const SECURITY_ATTRIBUTES_AT: usize = 16;
+/// A `CreateFile2` call as the `CreateFileW` call it is: what its
+/// `CREATEFILE2_EXTENDED_PARAMETERS` carry in separate fields, `CreateFileW`
+/// takes as `dwFlagsAndAttributes` (`dwFileAttributes`, `dwFileFlags` and
+/// `dwSecurityQosFlags` together) and `lpSecurityAttributes`
+/// (<https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfile2>,
+/// <https://learn.microsoft.com/windows/win32/api/fileapi/ns-fileapi-createfile2_extended_parameters>).
+/// Both hooks hand the result to [`fd_open_via_daemon`], so a `CreateFile2`
+/// names the daemon everything the same `CreateFileW` names: the attributes
+/// a new file is created with and an overwrite merges (and which a hidden or
+/// system file must be named by to be replaced), delete-on-close, backup
+/// semantics, opening a link as itself, inheritance.
+///
+/// `hTemplateFile` is not carried, as it is not for `CreateFileW`: a new
+/// file does not take a template's attributes (measured on the host through
+/// both APIs: a file created with a template on a hidden, read-only file and
+/// no attributes of its own is `FILE_ATTRIBUTE_ARCHIVE`).
+///
+/// A `dwSize` smaller than the structure is refused with
+/// `ERROR_INVALID_PARAMETER`, as `CreateFile2` refuses it (measured on the
+/// host: `dwSize` 0 and 12 fail 87; a larger one is accepted). A null
+/// `pCreateExParams` asks for nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Win32OpenParameters {
+    /// `CreateFileW`'s `dwFlagsAndAttributes`.
+    flags_and_attributes: u32,
+    /// The handle is to be inheritable (`bInheritHandle`).
+    inherit: bool,
+}
+
+/// See [`Win32OpenParameters`].
+///
+/// # Safety
+///
+/// `params` is null or the caller's `CREATEFILE2_EXTENDED_PARAMETERS`, of at
+/// least the size its `dwSize` says.
+unsafe fn create_file2_parameters(
+    params: *const core::ffi::c_void,
+) -> Result<Win32OpenParameters, u32> {
+    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
     if params.is_null() {
-        return false;
+        return Ok(Win32OpenParameters {
+            flags_and_attributes: 0,
+            inherit: false,
+        });
     }
-    // SAFETY: `params` is the caller's structure, whose `dwSize` says how
-    // much of it there is.
-    unsafe {
-        let size = *(params as *const u32) as usize;
-        if size < SECURITY_ATTRIBUTES_AT + std::mem::size_of::<usize>() {
-            return false;
-        }
-        let attributes = *((params as *const u8).add(SECURITY_ATTRIBUTES_AT)
-            as *const *const SECURITY_ATTRIBUTES);
-        security_attributes_inherit(attributes)
+    let params = params as *const CREATEFILE2_EXTENDED_PARAMETERS;
+    // SAFETY: `dwSize` is the structure's first field, which any caller's
+    // structure has.
+    let size = unsafe { (*params).dwSize } as usize;
+    if size < std::mem::size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() {
+        return Err(ERROR_INVALID_PARAMETER);
     }
+    // SAFETY: `dwSize` says the whole structure is there.
+    let CREATEFILE2_EXTENDED_PARAMETERS {
+        dwSize: _,
+        dwFileAttributes,
+        dwFileFlags,
+        dwSecurityQosFlags,
+        lpSecurityAttributes,
+        hTemplateFile: _,
+    } = unsafe { *params };
+    Ok(Win32OpenParameters {
+        flags_and_attributes: dwFileAttributes | dwFileFlags | dwSecurityQosFlags,
+        inherit: security_attributes_inherit(lpSecurityAttributes),
+    })
 }
 
 /// Send a request to the AgentHarborFS daemon and return the response.
@@ -851,136 +725,6 @@ unsafe fn fd_open_via_daemon(
     }
 }
 
-fn daemon_error_to_errno(response: &Response) -> u32 {
-    match response {
-        Response::Error(err) => err.code.unwrap_or(CRT_EIO),
-        _ => CRT_EIO,
-    }
-}
-
-unsafe fn crt_mkdir_via_daemon(api: &'static str, raw_path: &str, abs_path: &str) -> i32 {
-    let request = Request::mkdir(abs_path.to_string(), 0o755);
-    match send_daemon_request(request) {
-        Some(Ok(Response::Mkdir(_))) => {
-            log_hook_str(api, Some(raw_path), Some(abs_path), "Mkdir", Outcome::Ok);
-            0
-        }
-        Some(Ok(ref resp @ Response::Error(_))) => {
-            let errno = daemon_error_to_errno(resp);
-            unsafe { set_crt_errno(errno) };
-            log_hook_str(
-                api,
-                Some(raw_path),
-                Some(abs_path),
-                "Mkdir",
-                Outcome::Error(errno),
-            );
-            -1
-        }
-        Some(Ok(_)) => {
-            unsafe { set_crt_errno(CRT_EIO) };
-            log_hook_str(
-                api,
-                Some(raw_path),
-                Some(abs_path),
-                "Mkdir",
-                Outcome::Error(CRT_EIO),
-            );
-            -1
-        }
-        Some(Err(_)) | None => {
-            unsafe { set_crt_errno(CRT_EIO) };
-            log_hook_str(
-                api,
-                Some(raw_path),
-                Some(abs_path),
-                "Mkdir",
-                Outcome::Error(CRT_EIO),
-            );
-            -1
-        }
-    }
-}
-
-unsafe fn call_real_crt_mkdir(lpPathName: *const u8) -> i32 {
-    match unsafe { real_crt_mkdir() } {
-        Some(mkdir) => unsafe { mkdir(lpPathName) },
-        None => {
-            unsafe { set_crt_errno(CRT_EIO) };
-            -1
-        }
-    }
-}
-
-unsafe fn call_real_crt_wmkdir(lpPathName: *const u16) -> i32 {
-    match unsafe { real_crt_wmkdir() } {
-        Some(wmkdir) => unsafe { wmkdir(lpPathName) },
-        None => {
-            unsafe { set_crt_errno(CRT_EIO) };
-            -1
-        }
-    }
-}
-
-unsafe fn msvcrt_mkdir_impl(api: &'static str, raw_path: &str) -> Option<i32> {
-    if should_skip_path(raw_path) {
-        log_hook_str(api, Some(raw_path), None, "skip", Outcome::Ok);
-        return None;
-    }
-
-    let abs_path = match workspace_path(raw_path) {
-        Some(p) => p,
-        None => {
-            log_hook_str(api, Some(raw_path), None, "passthrough", Outcome::Ok);
-            return None;
-        }
-    };
-
-    Some(unsafe { crt_mkdir_via_daemon(api, raw_path, &abs_path) })
-}
-
-unsafe extern "C" fn agentharborfs_msvcrt_mkdir(lpPathName: *const u8) -> i32 {
-    match std::panic::catch_unwind(|| unsafe {
-        if !stackable_hooks::detours_windows::hooks_enabled() || !stackable_hooks::hooks_allowed() {
-            return call_real_crt_mkdir(lpPathName);
-        }
-
-        let Some(path) = ansi_to_string(lpPathName) else {
-            return call_real_crt_mkdir(lpPathName);
-        };
-
-        let _guard = stackable_hooks::HookGuard::new();
-        match msvcrt_mkdir_impl("msvcrt!_mkdir", &path) {
-            Some(rc) => rc,
-            None => call_real_crt_mkdir(lpPathName),
-        }
-    }) {
-        Ok(rc) => rc,
-        Err(_) => unsafe { call_real_crt_mkdir(lpPathName) },
-    }
-}
-
-unsafe extern "C" fn agentharborfs_msvcrt_wmkdir(lpPathName: *const u16) -> i32 {
-    match std::panic::catch_unwind(|| unsafe {
-        if !stackable_hooks::detours_windows::hooks_enabled() || !stackable_hooks::hooks_allowed() {
-            return call_real_crt_wmkdir(lpPathName);
-        }
-
-        let Some(path) = wide_to_string(lpPathName) else {
-            return call_real_crt_wmkdir(lpPathName);
-        };
-
-        let _guard = stackable_hooks::HookGuard::new();
-        match msvcrt_mkdir_impl("msvcrt!_wmkdir", &path) {
-            Some(rc) => rc,
-            None => call_real_crt_wmkdir(lpPathName),
-        }
-    }) {
-        Ok(rc) => rc,
-        Err(_) => unsafe { call_real_crt_wmkdir(lpPathName) },
-    }
-}
-
 stackable_hooks::hook! {
     unsafe fn CreateFileW(
         lpFileName: *const u16,
@@ -1145,16 +889,19 @@ stackable_hooks::hook! {
             }
         };
 
-        // `CREATEFILE2_EXTENDED_PARAMETERS.dwFileFlags` (offset 8, after
-        // `dwSize` and `dwFileAttributes`) carries the `FILE_FLAG_*` bits.
-        let file_flags = if pCreateExParams.is_null() {
-            0
-        } else {
-            unsafe { *(pCreateExParams as *const u32).add(2) }
+        // Everything the extended parameters ask, as `CreateFileW` takes it
+        // (`create_file2_parameters`).
+        let open = match unsafe { create_file2_parameters(pCreateExParams) } {
+            Ok(open) => open,
+            Err(code) => {
+                log_hook_str("CreateFile2", Some(&path), Some(&abs_path), "FdOpen", Outcome::Error(code));
+                set_last_error(code);
+                return INVALID_HANDLE_VALUE;
+            }
         };
         match fd_open_via_daemon(
             "CreateFile2", &path, &abs_path, dwDesiredAccess, dwCreationDisposition,
-            file_flags, create_file2_inherit(pCreateExParams),
+            open.flags_and_attributes, open.inherit,
         ) {
             FdOpenOutcome::Handle(h) => h,
             FdOpenOutcome::Declined => stackable_hooks::call_next!(
@@ -3552,6 +3299,7 @@ fn current_process_pseudo_handle() -> HANDLE {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
 
     /// `DuplicateHandle` as a program calls it — through this process's
     /// hook, which the shim's constructors attach in the test binary too.
@@ -3942,33 +3690,97 @@ mod tests {
         attributes.bInheritHandle = 1;
         assert!(security_attributes_inherit(&attributes));
 
-        // CREATEFILE2_EXTENDED_PARAMETERS: four DWORDs, then
-        // lpSecurityAttributes and hTemplateFile.
-        #[repr(C)]
-        struct CreateFile2Parameters {
-            size: u32,
-            file_attributes: u32,
-            file_flags: u32,
-            security_qos_flags: u32,
-            security_attributes: *const SECURITY_ATTRIBUTES,
-            template: HANDLE,
-        }
-        let mut params = CreateFile2Parameters {
-            size: std::mem::size_of::<CreateFile2Parameters>() as u32,
-            file_attributes: 0,
-            file_flags: 0,
-            security_qos_flags: 0,
-            security_attributes: &attributes,
-            template: std::ptr::null_mut(),
+        // `CreateFile2` asks it in `CREATEFILE2_EXTENDED_PARAMETERS`.
+        let mut params = create_file2_extended_parameters(0, 0, &attributes);
+        let read = |p: &CREATEFILE2_EXTENDED_PARAMETERS| unsafe {
+            create_file2_parameters(p as *const _ as *const core::ffi::c_void)
         };
-        let as_ptr = |p: &CreateFile2Parameters| p as *const _ as *const core::ffi::c_void;
-        assert!(create_file2_inherit(as_ptr(&params)));
-        params.security_attributes = std::ptr::null();
-        assert!(!create_file2_inherit(as_ptr(&params)));
-        params.security_attributes = &attributes;
-        params.size = 16; // too short to hold lpSecurityAttributes
-        assert!(!create_file2_inherit(as_ptr(&params)));
-        assert!(!create_file2_inherit(std::ptr::null()));
+        assert_eq!(read(&params).map(|open| open.inherit), Ok(true));
+        params.lpSecurityAttributes = std::ptr::null_mut();
+        assert_eq!(read(&params).map(|open| open.inherit), Ok(false));
+        assert_eq!(
+            unsafe { create_file2_parameters(std::ptr::null()) }.map(|open| open.inherit),
+            Ok(false)
+        );
+    }
+
+    /// A `CREATEFILE2_EXTENDED_PARAMETERS` naming `file_attributes`,
+    /// `file_flags` and the security attributes `attributes`.
+    fn create_file2_extended_parameters(
+        file_attributes: u32,
+        file_flags: u32,
+        attributes: &SECURITY_ATTRIBUTES,
+    ) -> CREATEFILE2_EXTENDED_PARAMETERS {
+        CREATEFILE2_EXTENDED_PARAMETERS {
+            dwSize: std::mem::size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() as u32,
+            dwFileAttributes: file_attributes,
+            dwFileFlags: file_flags,
+            dwSecurityQosFlags: 0,
+            lpSecurityAttributes: attributes as *const _ as *mut _,
+            hTemplateFile: std::ptr::null_mut(),
+        }
+    }
+
+    /// A `CreateFile2` names the daemon what the same `CreateFileW` names
+    /// (`create_file2_parameters`): its `dwFileAttributes`, `dwFileFlags` and
+    /// `dwSecurityQosFlags` are `CreateFileW`'s `dwFlagsAndAttributes`. The
+    /// hook passed only `dwFileFlags`, so a file it created had none of the
+    /// attributes it asked for and a hidden file could not be replaced by a
+    /// `CreateFile2` naming it hidden
+    /// (`issues/2026-10-07-a-workspace-file-created-through-createfile2-loses-its-attributes.org`).
+    /// And a `dwSize` smaller than the structure fails
+    /// `ERROR_INVALID_PARAMETER`, as `CreateFile2` fails it.
+    #[test]
+    fn a_createfile2_open_names_what_the_same_createfilew_open_names() {
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x100;
+        const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+        const SECURITY_IDENTIFICATION: u32 = 1 << 16;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: 0,
+        };
+        let read = |p: &CREATEFILE2_EXTENDED_PARAMETERS| unsafe {
+            create_file2_parameters(p as *const _ as *const core::ffi::c_void)
+        };
+        let mut params = create_file2_extended_parameters(
+            FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY,
+            FILE_FLAG_DELETE_ON_CLOSE_ | FILE_FLAG_BACKUP_SEMANTICS_ | FILE_FLAG_OPEN_REPARSE_POINT,
+            &attributes,
+        );
+        params.dwSecurityQosFlags = SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION;
+        assert_eq!(
+            read(&params),
+            Ok(Win32OpenParameters {
+                flags_and_attributes: FILE_ATTRIBUTE_READONLY
+                    | FILE_ATTRIBUTE_HIDDEN
+                    | FILE_ATTRIBUTE_TEMPORARY
+                    | FILE_FLAG_DELETE_ON_CLOSE_
+                    | FILE_FLAG_BACKUP_SEMANTICS_
+                    | FILE_FLAG_OPEN_REPARSE_POINT
+                    | SECURITY_SQOS_PRESENT
+                    | SECURITY_IDENTIFICATION,
+                inherit: false,
+            })
+        );
+        // What the daemon is then asked: the attributes in the low 16 bits.
+        let open = read(&params).expect("a whole structure");
+        assert_eq!(
+            win32_windows_open(GENERIC_READ, CREATE_NEW, open.flags_and_attributes).file_attributes,
+            FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY
+        );
+        // A structure shorter than it is: refused as `CreateFile2` refuses
+        // it; a longer one is read.
+        for size in [
+            0,
+            12,
+            std::mem::size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() as u32 - 1,
+        ] {
+            params.dwSize = size;
+            assert_eq!(read(&params), Err(ERROR_INVALID_PARAMETER), "dwSize {size}");
+        }
     }
 
     /// A forwarded HANDLE is made inheritable exactly when the open asked.
