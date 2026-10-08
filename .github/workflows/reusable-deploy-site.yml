@@ -86,11 +86,13 @@ jobs:
     # into a job that only runs `yarn install`, a site build and an upload. The
     # flake already exposes `lean` (nix/devshell.nix:934), which is exactly
     # `allPackages` minus those three test-only sets, so it should cut the 27.5
-    # minutes to the substitution this job actually needs. Not changed here
-    # because two of the three required checks this file backs are currently
-    # GREEN, and that swap needs a CI run to confirm rather than a reviewer's
-    # trust; doing it in the same change that unblocks merging would put an
-    # unverified edit on the critical path.
+    # minutes to the substitution this job actually needs, and it IS taken now
+    # (see `devshell: lean` in Setup Nix below). It was held back for one round
+    # on the grounds that two of the three required checks here were green and
+    # the swap wanted a CI run rather than a reviewer's trust -- but 60 was then
+    # measured to be insufficient too, and that green was luck of the runner
+    # draw rather than evidence, so leaving `default` in place was protecting
+    # nothing. The budget stays at 60 as the backstop for a cold draw.
     timeout-minutes: 60
     outputs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
@@ -142,7 +144,20 @@ jobs:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          # `lean`, not `default`. This job runs `yarn install`, a site build
+          # and a Cloudflare upload; it never runs a test. `default` is
+          # `corePackages ++ terminalTestTools ++ videoToolsOverride ++
+          # guiTestTools` (nix/devshell.nix:432) and `lean` is `corePackages`
+          # alone (:934) -- so this drops terminal emulators, video recorders
+          # and GUI test tools, none of which this job can reach.
+          #
+          # Substituting `default` is what the budget above was losing to. Each
+          # deploy job draws its own runner, so warmth is per-runner luck: in
+          # run 37725990836 three of the four deploy jobs finished in 1m32s,
+          # 2m33s and 4m17s on warm runners while Deploy WebUI drew a cold one
+          # and spent 40 minutes here (10:05:45 -> 10:45:40) before dying at
+          # the 60-minute budget with the build itself needing only ~12.
+          devshell: lean
 
       - name: Install JS deps
         run: yarn install
