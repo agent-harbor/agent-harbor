@@ -498,7 +498,12 @@ jobs:
   build-electron-linux-x64:
     name: Build Electron Linux (x64)
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 120
+    # Same budget as build-linux: this job compiles the CLI twice (the glibc
+    # build, then the static-musl `.#ah-portable` it bundles instead), and after
+    # a version bump neither is in any cache. The 0.6.2 dry run spent 35 min on
+    # the first and 73 min on the second, and hit the old 120-minute limit
+    # four minutes into electron-builder.
+    timeout-minutes: 240
 
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
