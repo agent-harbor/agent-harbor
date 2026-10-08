@@ -887,7 +887,10 @@ jobs:
 
   webui:
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 30
+    # Warm persistent runners finish in 9-16 min; a cold ephemeral guest
+    # substitutes the devshell first and hit 30 min in "Build mock server"
+    # in three of four rounds on 2026-10-07/08.
+    timeout-minutes: 60
 
     steps:
       # See `commitlint` for why this job needs the private submodules.
