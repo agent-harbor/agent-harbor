@@ -1,4 +1,4 @@
-#+TITLE: Every Linux arm64 release build fails silently in Yarn's fetch step
+#+TITLE: Linux arm64 release builds fail in Yarn's fetch step; Windows arm64 links with coreutils link
 
 * Issue
   :PROPERTIES:
@@ -27,6 +27,23 @@
   failed its aarch64 portable and Docker arm64 jobs in the same recipe, so this
   predates the 0.6.2 changes. Every x64 and macOS job in the same run passes the
   same step.
+
+  The Windows arm64 installer job fails for a different, identified reason. In
+  release run 37760239994 (v0.6.2 @ ff3a5e314, runner `garm-jxsa0vr4ie3e`) the
+  recipe `build-cli-windows-arm64` cannot link the host build scripts of
+  `proc-macro2` and `quote`:
+
+  #+begin_src text
+  error: linking with `link.exe` failed: exit code: 1
+    = note: link: extra operand '...build_script_build-....rcgu.o'
+  #+end_src
+
+  "extra operand" is the usage error of coreutils `link`, not of MSVC's linker.
+  The job's own diagnostic step printed `/usr/bin/link.exe` for `which
+  link.exe`: the Git-for-Windows/MSYS `link` precedes the MSVC toolchain on
+  `PATH` inside `dev-exec`, so rustc invokes the wrong program. The x64 job
+  links the same crates on an equivalent runner, so the ordering problem is
+  specific to the arm64 cross-environment setup.
 
 * Expected
 
