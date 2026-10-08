@@ -112,7 +112,10 @@ jobs:
   build-linux:
     name: Build Linux packages
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 240
+    # After a version bump nothing is cached and the job builds every package
+    # format plus the Electron app: the 0.6.2 dry run (37703648951) ran out of
+    # its 240 minutes on the last Nix-bundled .deb, every earlier step green.
+    timeout-minutes: 360
 
     steps:
       # The `platform` workspace (required by `yarn install --immutable`, which the
@@ -498,7 +501,7 @@ jobs:
   build-electron-linux-x64:
     name: Build Electron Linux (x64)
     runs-on: [self-hosted, linux, x64]
-    # Same budget as build-linux: this job compiles the CLI twice (the glibc
+    # Same reasoning as build-linux: this job compiles the CLI twice (the glibc
     # build, then the static-musl `.#ah-portable` it bundles instead), and after
     # a version bump neither is in any cache. The 0.6.2 dry run spent 35 min on
     # the first and 73 min on the second, and hit the old 120-minute limit
