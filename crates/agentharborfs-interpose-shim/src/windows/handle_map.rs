@@ -234,6 +234,13 @@ pub struct FdState {
     /// `FindFirstFileW`/`FindNextFileW` caller, since `FindFirstFileW`
     /// sets `ReturnSingleEntry`.
     pub pending_dir_entries: Vec<PendingDirEntry>,
+    /// Whether a `NtQueryDirectoryFile(Ex)` has been answered on the
+    /// current scan of this directory stream. The query that starts a scan
+    /// and finds nothing reports `STATUS_NO_SUCH_FILE`, a later one
+    /// `STATUS_NO_MORE_FILES` (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile>,
+    /// "Return value"); a restarted scan starts again
+    /// ([`HandleMap::begin_dir_query`], [`HandleMap::restart_dir_scan`]).
+    pub dir_scan_started: bool,
     /// What the handle reports of the object it names that the object it
     /// is actually open on does not ([`OpenedObject`]): the reparse tag of a
     /// **link node itself** (opened with `FILE_FLAG_OPEN_REPARSE_POINT`; the
@@ -274,6 +281,9 @@ pub struct PendingDirEntry {
     pub file_index: u64,
     /// The object's `FILE_ATTRIBUTE_*` bits (`DirEntry::attributes`).
     pub attributes: u32,
+    /// What an open of the object reports of its size and times
+    /// (`DirEntry::windows`).
+    pub windows: Option<agentharborfs_proto::messages::WindowsMetadata>,
 }
 
 /// A read-only view of a `HandleEntry` reconstructed from the
@@ -473,6 +483,7 @@ impl HandleMap {
                 refcount: 1,
                 pending_delete: false,
                 pending_dir_entries: Vec::new(),
+                dir_scan_started: false,
                 object: OpenedObject::default(),
                 share: None,
             })),
@@ -586,6 +597,27 @@ impl HandleMap {
         if let Some(state_arc) = self.lookup_state(fd_id) {
             let mut state = state_arc.lock().expect("FdState mutex poisoned");
             state.pending_dir_entries = entries;
+        }
+    }
+
+    /// Note a directory query answered on `fd_id`'s stream, and say whether
+    /// it is the one that starts the scan ([`FdState::dir_scan_started`]).
+    /// `false` for an untracked `fd_id`.
+    pub fn begin_dir_query(&self, fd_id: u64) -> bool {
+        self.lookup_state(fd_id).is_some_and(|state_arc| {
+            let mut state = state_arc.lock().expect("FdState mutex poisoned");
+            !std::mem::replace(&mut state.dir_scan_started, true)
+        })
+    }
+
+    /// Start `fd_id`'s scan again (`RestartScan`): its next query is the
+    /// first of a scan, and nothing buffered from the abandoned one is
+    /// served.
+    pub fn restart_dir_scan(&self, fd_id: u64) {
+        if let Some(state_arc) = self.lookup_state(fd_id) {
+            let mut state = state_arc.lock().expect("FdState mutex poisoned");
+            state.dir_scan_started = false;
+            state.pending_dir_entries.clear();
         }
     }
 
@@ -848,6 +880,7 @@ impl HandleMap {
                     refcount: 1,
                     pending_delete,
                     pending_dir_entries: Vec::new(),
+                    dir_scan_started: false,
                     // The handle still names the same object: a restarted
                     // scan changes the daemon's stream, not the directory.
                     object,
@@ -1432,6 +1465,22 @@ mod tests {
     /// a `FindFirstFileW` / `FindNextFileW` walk over a workspace
     /// directory see every entry instead of only the first one.
     #[test]
+    fn the_first_directory_query_of_a_scan_is_told_from_the_later_ones() {
+        let map = HandleMap::new();
+        map.register(
+            fake_handle(0x2100),
+            OsString::from("C:/ws/d"),
+            HandleKind::Directory,
+            9,
+        );
+        assert!(map.begin_dir_query(9), "the first query starts the scan");
+        assert!(!map.begin_dir_query(9), "a second one continues it");
+        map.restart_dir_scan(9);
+        assert!(map.begin_dir_query(9), "a restarted scan starts again");
+        assert!(!map.begin_dir_query(42), "an untracked stream has no scan");
+    }
+
+    #[test]
     fn pending_dir_entries_round_trip_and_drain_once() {
         let map = HandleMap::new();
         let dir = fake_handle(0x2000);
@@ -1452,6 +1501,7 @@ mod tests {
                 link_kind: 0,
                 file_index: 0x6000_0000_0000_0001,
                 attributes: 0x22,
+                windows: None,
             },
             PendingDirEntry {
                 name_utf16: "sub".encode_utf16().collect(),
@@ -1460,6 +1510,7 @@ mod tests {
                 link_kind: 0,
                 file_index: 0x8000_0000_0002,
                 attributes: 0x10,
+                windows: None,
             },
         ];
         map.set_pending_dir_entries(7, surplus.clone());

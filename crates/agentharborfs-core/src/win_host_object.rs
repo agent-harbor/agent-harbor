@@ -71,6 +71,20 @@ impl HostObject {
     pub fn is_dir(&self) -> bool {
         self.attributes & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY != 0
     }
+
+    /// What an open of the object reports of it besides its identity
+    /// ([`crate::ObjectMetadata`]).
+    pub fn metadata(&self) -> crate::ObjectMetadata {
+        crate::ObjectMetadata {
+            attributes: self.attributes,
+            size: self.size,
+            allocation_size: self.allocation_size,
+            creation_time: self.creation_time,
+            last_access_time: self.last_access_time,
+            last_write_time: self.last_write_time,
+            change_time: self.change_time,
+        }
+    }
 }
 
 /// One entry of [`list_dir`].
@@ -78,11 +92,37 @@ impl HostObject {
 pub struct HostDirEntry {
     pub name: String,
     pub attributes: u32,
+    /// `EndOfFile`, as the directory's own listing reports it — which, on
+    /// NTFS, is what the directory entry last recorded, not necessarily
+    /// what an open of a file still being written reports now.
     pub size: u64,
+    /// `AllocationSize`, as the listing reports it.
+    pub allocation_size: u64,
+    /// The four times, as the listing reports them (`FILETIME`s).
+    pub creation_time: u64,
+    pub last_access_time: u64,
+    pub last_write_time: u64,
+    pub change_time: u64,
     /// The child's `FileId` — its file index.
     pub file_index: u64,
     /// The child's reparse tag when it is a reparse point, else 0.
     pub reparse_tag: u32,
+}
+
+impl HostDirEntry {
+    /// What the listing reports of the entry's object besides its identity
+    /// ([`crate::ObjectMetadata`]).
+    pub fn metadata(&self) -> crate::ObjectMetadata {
+        crate::ObjectMetadata {
+            attributes: self.attributes,
+            size: self.size,
+            allocation_size: self.allocation_size,
+            creation_time: self.creation_time,
+            last_access_time: self.last_access_time,
+            last_write_time: self.last_write_time,
+            change_time: self.change_time,
+        }
+    }
 }
 
 /// `FILE_INFORMATION_CLASS::FileAllInformation`.
@@ -311,6 +351,11 @@ pub fn list_dir(path: &Path) -> std::io::Result<Vec<HostDirEntry>> {
                     name,
                     attributes,
                     size: info.EndOfFile as u64,
+                    allocation_size: info.AllocationSize as u64,
+                    creation_time: info.CreationTime as u64,
+                    last_access_time: info.LastAccessTime as u64,
+                    last_write_time: info.LastWriteTime as u64,
+                    change_time: info.ChangeTime as u64,
                     file_index: info.FileId as u64,
                     reparse_tag: if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                         info.EaSize
@@ -370,6 +415,65 @@ pub fn set_attributes(path: &Path, attributes: u32) -> std::io::Result<()> {
             } else {
                 settable
             },
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The four times of an object, as `FILE_BASIC_INFORMATION` keeps them
+/// (`FILETIME`s): creation, last access, last write, change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Times {
+    pub creation: u64,
+    pub last_access: u64,
+    pub last_write: u64,
+    pub change: u64,
+}
+
+impl HostObject {
+    /// The object's four times.
+    pub fn times(&self) -> Times {
+        Times {
+            creation: self.creation_time,
+            last_access: self.last_access_time,
+            last_write: self.last_write_time,
+            change: self.change_time,
+        }
+    }
+}
+
+/// Give the host object at `path` itself (a final link not followed) the
+/// four `times` — one `FILE_BASIC_INFO` on a handle opened for
+/// `FILE_WRITE_ATTRIBUTES` only, so a read-only file or a directory takes
+/// them too; its attributes are left as they are (0 in the structure).
+/// <https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_basic_info>
+pub fn set_times(path: &Path, times: Times) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_WRITE_ATTRIBUTES, FileBasicInfo, SetFileInformationByHandle,
+    };
+    let handle = open(
+        path,
+        FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    let basic = FILE_BASIC_INFO {
+        CreationTime: times.creation as i64,
+        LastAccessTime: times.last_access as i64,
+        LastWriteTime: times.last_write as i64,
+        ChangeTime: times.change as i64,
+        FileAttributes: 0,
+    };
+    // SAFETY: `basic` is a live FILE_BASIC_INFO for the call; the handle is
+    // open for writing attributes.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle.0,
+            FileBasicInfo,
+            (&basic as *const FILE_BASIC_INFO).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
         )
     };
     if ok == 0 {

@@ -778,9 +778,11 @@ fn test_lstat_and_dir_entries_carry_windows_attributes() {
     let plain = Response::lstat(stat.clone()).as_ssz_bytes();
     let attributed = Response::lstat_with_attributes(stat.clone(), 0x2022).as_ssz_bytes();
     assert_eq!(attributed.len(), plain.len());
-    assert_eq!(attributed[..plain.len() - 4], plain[..plain.len() - 4]);
+    // The attributes follow `stat`, which keeps its bytes.
+    let stat_len = plain.len() - 4 - 4 - 1; // attributes, `windows`' offset, its `None`
+    assert_eq!(attributed[..stat_len], plain[..stat_len]);
     assert_eq!(
-        u32::from_le_bytes(attributed[plain.len() - 4..].try_into().unwrap()),
+        u32::from_le_bytes(attributed[stat_len..stat_len + 4].try_into().unwrap()),
         0x2022
     );
     match Response::from_ssz_bytes(&attributed).expect("round-trip") {
@@ -801,6 +803,68 @@ fn test_lstat_and_dir_entries_carry_windows_attributes() {
     let response = Response::dir_read(vec![entry.clone()]);
     match Response::from_ssz_bytes(&response.as_ssz_bytes()).expect("round-trip") {
         Response::DirRead(r) => assert_eq!(r.entries, vec![entry]),
+        other => panic!("expected DirRead, got {:?}", other),
+    }
+}
+
+/// `Local-Sandboxing-on-Windows.md` § 5.8 "File size and times": a path
+/// query and a directory entry carry what an open of the object reports of
+/// its size and times, or say they do not know it.
+#[test]
+fn test_lstat_and_dir_entries_carry_windows_metadata() {
+    use agentharborfs_proto::messages::WindowsMetadata;
+    let stat = agentharborfs_proto::messages::StatData {
+        st_dev: 1,
+        st_ino: 2,
+        st_mode: 0o100644,
+        st_nlink: 1,
+        st_uid: 0,
+        st_gid: 0,
+        st_rdev: 0,
+        st_size: 5,
+        st_blksize: 4096,
+        st_blocks: 1,
+        st_atime: 0,
+        st_atime_nsec: 0,
+        st_mtime: 0,
+        st_mtime_nsec: 0,
+        st_ctime: 0,
+        st_ctime_nsec: 0,
+    };
+    let windows = WindowsMetadata {
+        size: 9,
+        allocation_size: 16,
+        creation_time: 0x01dc_3700_0000_0001,
+        last_access_time: 0x01dc_3700_0000_0002,
+        last_write_time: 0x01dc_3700_0000_0003,
+        change_time: 0x01dc_3700_0000_0004,
+    };
+    for known in [None, Some(windows)] {
+        let response = Response::lstat_with_metadata(stat.clone(), 0x20, known);
+        match Response::from_ssz_bytes(&response.as_ssz_bytes()).expect("round-trip") {
+            Response::Lstat(r) => {
+                assert_eq!(r.stat, stat);
+                assert_eq!(r.file_attributes, 0x20);
+                assert_eq!(r.windows, known);
+            }
+            other => panic!("expected Lstat, got {:?}", other),
+        }
+    }
+    match Response::from_ssz_bytes(&Response::lstat(stat).as_ssz_bytes()).expect("round-trip") {
+        Response::Lstat(r) => assert_eq!(r.windows, None, "a plain lstat knows none"),
+        other => panic!("expected Lstat, got {:?}", other),
+    }
+
+    let plain = agentharborfs_proto::messages::DirEntry::file("h.txt".to_string());
+    assert_eq!(plain.windows, None);
+    let mut known = plain.clone();
+    known.windows = Some(windows);
+    let response = Response::dir_read(vec![plain, known]);
+    match Response::from_ssz_bytes(&response.as_ssz_bytes()).expect("round-trip") {
+        Response::DirRead(r) => {
+            assert_eq!(r.entries[0].windows, None);
+            assert_eq!(r.entries[1].windows, Some(windows));
+        }
         other => panic!("expected DirRead, got {:?}", other),
     }
 }

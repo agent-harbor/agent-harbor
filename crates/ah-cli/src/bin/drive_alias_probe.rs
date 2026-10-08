@@ -96,6 +96,16 @@
 //!   `os.stat` asks them first), with a buffer too short and a class they do
 //!   not take — and what the same classes report on a handle of the object.
 //!   `pending:<path>` reads it while a delete is pending. See `by_name`.
+//! * `meta <key> <dir>` — does every way a program reads an object's size,
+//!   allocation size and four times — the finds (`FindFirstFileW`,
+//!   `FindFirstFileExW` at both levels, `FindFirstFileA`), every
+//!   `NtQueryDirectoryFile` class that carries them and
+//!   `NtQueryDirectoryFileEx`, `GetFileAttributesExW`,
+//!   `NtQueryFullAttributesFile` — report what an open of it reports
+//!   (`FileBasicInfo`, `FileStandardInfo`), for a host file, files the
+//!   process truncates, extends, appends to, overwrites, creates and closes,
+//!   and creates and keeps open, a directory and a junction in `<dir>`? See
+//!   `meta` for the objects and keys.
 //! * `create2 <key> <dir>` — does a `CreateFile2` open do everything its
 //!   `CREATEFILE2_EXTENDED_PARAMETERS` ask (attributes of a new file, the
 //!   refusal of a hidden file replaced without naming it, delete-on-close,
@@ -6596,6 +6606,569 @@ mod win {
         }
     }
 
+    // ─── `meta`: an object's size, allocation size and times, every way a
+    // program reads them
+
+    /// What one class reports about an object: `None` for a field the class
+    /// does not carry. Times are `FILETIME`s.
+    #[derive(Default)]
+    struct Reported {
+        size: Option<u64>,
+        allocation: Option<u64>,
+        creation: Option<u64>,
+        access: Option<u64>,
+        write: Option<u64>,
+        change: Option<u64>,
+    }
+
+    impl std::fmt::Display for Reported {
+        /// `<size>/<allocation>/<creation>/<access>/<write>/<change>`, each
+        /// in decimal, `-` for a field the class does not carry.
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let fields = [
+                self.size,
+                self.allocation,
+                self.creation,
+                self.access,
+                self.write,
+                self.change,
+            ];
+            let text: Vec<String> = fields
+                .iter()
+                .map(|v| v.map_or_else(|| "-".to_string(), |v| v.to_string()))
+                .collect();
+            write!(f, "{}", text.join("/"))
+        }
+    }
+
+    /// The objects `meta` reports on, by key and name in its directory: an
+    /// untouched host file, files the session truncates, extends (past the
+    /// next cluster), appends to, overwrites (`CREATE_ALWAYS`), creates and
+    /// closes, and creates and keeps open while it asks; a directory; a
+    /// junction.
+    const META_OBJECTS: [(&str, &str); 9] = [
+        ("HOST", "host.txt"),
+        ("TRUNC", "trunc.txt"),
+        ("EXT", "ext.txt"),
+        ("APP", "app.txt"),
+        ("OVER", "over.txt"),
+        ("CLOSED", "closed.txt"),
+        ("OPEN", "open.txt"),
+        ("SUB", "sub"),
+        ("JN", "jn"),
+    ];
+
+    /// The `NtQueryDirectoryFile` classes `meta` lists with, and the offset
+    /// of each one's `FileName`; every one of them has the times, the
+    /// `EndOfFile` and the `AllocationSize` at the same offsets (8, 16, 24,
+    /// 32, 40, 48) and `FileNameLength` at 60
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile>).
+    const META_DIR_CLASSES: [(&str, u32, usize); 7] = [
+        ("DIR1", 1, 64),    // FileDirectoryInformation
+        ("DIR2", 2, 68),    // FileFullDirectoryInformation
+        ("DIR3", 3, 94),    // FileBothDirectoryInformation
+        ("DIR37", 37, 104), // FileIdBothDirectoryInformation
+        ("DIR38", 38, 80),  // FileIdFullDirectoryInformation
+        ("DIR60", 60, 88),  // FileIdExtdDirectoryInformation
+        ("DIR63", 63, 114), // FileIdExtdBothDirectoryInformation
+    ];
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryDirectoryFile(
+            file_handle: HANDLE,
+            event: HANDLE,
+            apc_routine: *mut core::ffi::c_void,
+            apc_context: *mut core::ffi::c_void,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut core::ffi::c_void,
+            length: u32,
+            file_information_class: u32,
+            return_single_entry: u8,
+            file_name: *mut UnicodeString,
+            restart_scan: u8,
+        ) -> i32;
+        fn NtQueryDirectoryFileEx(
+            file_handle: HANDLE,
+            event: HANDLE,
+            apc_routine: *mut core::ffi::c_void,
+            apc_context: *mut core::ffi::c_void,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut core::ffi::c_void,
+            length: u32,
+            file_information_class: u32,
+            query_flags: u32,
+            file_name: *mut UnicodeString,
+        ) -> i32;
+        fn NtQueryFullAttributesFile(
+            object_attributes: *mut ObjectAttributes,
+            network_open_information: *mut core::ffi::c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn FindFirstFileExW(
+            name: *const u16,
+            info_level: i32,
+            find_data: *mut WIN32_FIND_DATAW,
+            search_op: i32,
+            search_filter: *const core::ffi::c_void,
+            additional_flags: u32,
+        ) -> HANDLE;
+        fn FindFirstFileA(name: *const u8, find_data: *mut core::ffi::c_void) -> HANDLE;
+    }
+
+    /// What a `WIN32_FIND_DATA{W,A}` (whose leading fields are the same)
+    /// reports: the size and three times, no allocation size or change time.
+    fn reported_by_find_data(bytes: &[u8]) -> Reported {
+        Reported {
+            size: Some((u64::from(u32_at(bytes, 28)) << 32) | u64::from(u32_at(bytes, 32))),
+            creation: Some(u64_at(bytes, 4)),
+            access: Some(u64_at(bytes, 12)),
+            write: Some(u64_at(bytes, 20)),
+            ..Reported::default()
+        }
+    }
+
+    /// `FindFirstFileExW(path, level, flags)`: the find data of the one
+    /// entry it returns.
+    fn meta_find_w(path: &str, level: i32, flags: u32) -> Result<Reported, u32> {
+        let wide = to_wide(path);
+        // SAFETY: an all-zero WIN32_FIND_DATAW is a valid output buffer.
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        // SAFETY: `wide` is NUL-terminated; `data` is writable.
+        let h = unsafe {
+            FindFirstFileExW(wide.as_ptr(), level, &mut data, 0, std::ptr::null(), flags)
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        // SAFETY: closes the find handle opened above.
+        unsafe { FindClose(h) };
+        // SAFETY: plain bytes of the structure.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&data as *const WIN32_FIND_DATAW).cast::<u8>(),
+                std::mem::size_of::<WIN32_FIND_DATAW>(),
+            )
+        };
+        Ok(reported_by_find_data(bytes))
+    }
+
+    /// `FindFirstFileA(path)` — the narrow find, which KernelBase answers
+    /// with `NtQueryDirectoryFileEx` rather than through the wide entry.
+    fn meta_find_a(path: &str) -> Result<Reported, u32> {
+        let narrow: Vec<u8> = path.bytes().chain(std::iter::once(0)).collect();
+        // WIN32_FIND_DATAA is 320 bytes; the fields read are the wide one's.
+        let mut data = [0u64; 48];
+        // SAFETY: `narrow` is NUL-terminated; `data` is writable for 384 bytes.
+        let h = unsafe { FindFirstFileA(narrow.as_ptr(), data.as_mut_ptr().cast()) };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        // SAFETY: closes the find handle opened above.
+        unsafe { FindClose(h) };
+        // SAFETY: plain bytes of the `u64` storage.
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), 384) };
+        Ok(reported_by_find_data(bytes))
+    }
+
+    /// One `NtQueryDirectoryFile` (or, with `ex`, `NtQueryDirectoryFileEx`)
+    /// of `path`'s directory for `path`'s name, in `class`, restarting the
+    /// scan and returning a single entry: what the entry reports. A failed
+    /// query is its `NTSTATUS`.
+    fn meta_dir_query(path: &str, class: u32, name_at: usize, ex: bool) -> Result<Reported, u32> {
+        let (dir, name) = path.rsplit_once('\\').ok_or(87u32)?;
+        let dir = if dir.ends_with(':') {
+            format!(r"{dir}\")
+        } else {
+            dir.to_string()
+        };
+        with_handle(
+            &dir,
+            FILE_LIST_DIRECTORY_ | SYNCHRONIZE_,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+            |h| {
+                let mut pattern: Vec<u16> = name.encode_utf16().collect();
+                let mut pattern_us = UnicodeString {
+                    length: (pattern.len() * 2) as u16,
+                    maximum_length: (pattern.len() * 2) as u16,
+                    buffer: pattern.as_mut_ptr(),
+                };
+                let mut buf = vec![0u64; 512];
+                let mut iosb = IoStatusBlock {
+                    status: 0,
+                    information: 0,
+                };
+                // SAFETY: every pointer is live for the call; the handle is
+                // synchronous, so the call completes before it returns.
+                let status = unsafe {
+                    if ex {
+                        // SL_RESTART_SCAN | SL_RETURN_SINGLE_ENTRY.
+                        NtQueryDirectoryFileEx(
+                            h,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            &mut iosb,
+                            buf.as_mut_ptr().cast(),
+                            (buf.len() * 8) as u32,
+                            class,
+                            0x1 | 0x2,
+                            &mut pattern_us,
+                        )
+                    } else {
+                        NtQueryDirectoryFile(
+                            h,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            &mut iosb,
+                            buf.as_mut_ptr().cast(),
+                            (buf.len() * 8) as u32,
+                            class,
+                            1,
+                            &mut pattern_us,
+                            1,
+                        )
+                    }
+                };
+                if status < 0 {
+                    return Err(status as u32);
+                }
+                // SAFETY: plain bytes of the `u64` storage.
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len() * 8) };
+                let listed = utf16_at(bytes, name_at, u32_at(bytes, 60) as usize);
+                if !listed.eq_ignore_ascii_case(name) {
+                    // A name the query did not ask for: report it, so the
+                    // comparison shows it rather than its numbers.
+                    return Err(0xFFFF_FFFF);
+                }
+                Ok(Reported {
+                    size: Some(u64_at(bytes, 40)),
+                    allocation: Some(u64_at(bytes, 48)),
+                    creation: Some(u64_at(bytes, 8)),
+                    access: Some(u64_at(bytes, 16)),
+                    write: Some(u64_at(bytes, 24)),
+                    change: Some(u64_at(bytes, 32)),
+                })
+            },
+        )
+    }
+
+    /// `GetFileAttributesExW(path, GetFileExInfoStandard)`.
+    fn meta_attributes_ex(path: &str) -> Result<Reported, u32> {
+        let wide = to_wide(path);
+        // WIN32_FILE_ATTRIBUTE_DATA: attributes, three FILETIMEs, size high
+        // and low — 36 bytes.
+        let mut data = [0u32; 9];
+        // SAFETY: `wide` is NUL-terminated; `data` is writable for 36 bytes.
+        let ok = unsafe { GetFileAttributesExW(wide.as_ptr(), 0, data.as_mut_ptr().cast()) };
+        if ok == 0 {
+            return Err(last_error());
+        }
+        // SAFETY: plain bytes of the `u32` storage.
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), 36) };
+        Ok(reported_by_find_data(bytes))
+    }
+
+    /// `NtQueryFullAttributesFile(path)`: its `FILE_NETWORK_OPEN_INFORMATION`.
+    fn meta_nt_full(path: &str) -> Result<Reported, u32> {
+        let mut info = [0u64; 7];
+        nt_call(path, |object| {
+            // SAFETY: `object` is live for the call; `info` is writable for
+            // the 56 bytes of FILE_NETWORK_OPEN_INFORMATION.
+            unsafe { NtQueryFullAttributesFile(object, info.as_mut_ptr().cast()) }
+        })
+        .map_err(|status| u32::from_str_radix(status.trim_start_matches("0x"), 16).unwrap_or(1))?;
+        Ok(Reported {
+            size: Some(info[5]),
+            allocation: Some(info[4]),
+            creation: Some(info[0]),
+            access: Some(info[1]),
+            write: Some(info[2]),
+            change: Some(info[3]),
+        })
+    }
+
+    /// An open of `path` itself (a link not followed) for its attributes,
+    /// and `FileBasicInfo` and `FileStandardInfo` on it — what an open
+    /// reports.
+    fn meta_handle(path: &str) -> Result<Reported, u32> {
+        with_handle(
+            path,
+            FILE_READ_ATTRIBUTES_ | SYNCHRONIZE_,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_ | FILE_FLAG_OPEN_REPARSE_POINT_,
+            |h| {
+                // FILE_BASIC_INFO: four times and the attributes (40 bytes);
+                // FILE_STANDARD_INFO: allocation size, end of file, links,
+                // delete pending, directory (24 bytes).
+                let mut basic = [0u64; 5];
+                let mut standard = [0u64; 3];
+                // SAFETY: each buffer is writable for its byte length.
+                let ok = unsafe {
+                    GetFileInformationByHandleEx(
+                        h,
+                        FILE_BASIC_INFO_CLASS,
+                        basic.as_mut_ptr().cast(),
+                        40,
+                    ) != 0
+                        && GetFileInformationByHandleEx(
+                            h,
+                            1, // FileStandardInfo
+                            standard.as_mut_ptr().cast(),
+                            24,
+                        ) != 0
+                };
+                if !ok {
+                    return Err(last_error());
+                }
+                Ok(Reported {
+                    size: Some(standard[1]),
+                    allocation: Some(standard[0]),
+                    creation: Some(basic[0]),
+                    access: Some(basic[1]),
+                    write: Some(basic[2]),
+                    change: Some(basic[3]),
+                })
+            },
+        )
+    }
+
+    /// Every way `meta` reads one object, keyed `<key>_<class>`: the finds
+    /// (`FIND` `FindFirstFileW`, `FINDBASIC` `FindFirstFileExW`
+    /// `FindExInfoBasic`, `FINDLARGE` with `FIND_FIRST_EX_LARGE_FETCH`,
+    /// `FINDA` the narrow `FindFirstFileA`), the directory queries of each
+    /// class in [`META_DIR_CLASSES`] and `DIREX37`
+    /// (`NtQueryDirectoryFileEx`, `FileIdBothDirectoryInformation`), the
+    /// by-name queries (`ATTREX` `GetFileAttributesExW`, `NTFULL`
+    /// `NtQueryFullAttributesFile`) — all before anything opens the object —
+    /// and then `HANDLE`, what an open of it reports.
+    fn meta_object(key: &str, path: &str) {
+        let k = |class: &str| format!("{key}_{class}");
+        print_result(&k("FIND"), meta_find_w(path, 0, 0));
+        print_result(&k("FINDBASIC"), meta_find_w(path, 1, 0));
+        print_result(&k("FINDLARGE"), meta_find_w(path, 0, 2));
+        print_result(&k("FINDA"), meta_find_a(path));
+        for (label, class, name_at) in META_DIR_CLASSES {
+            print_result(&k(label), meta_dir_query(path, class, name_at, false));
+        }
+        print_result(&k("DIREX37"), meta_dir_query(path, 37, 104, true));
+        print_result(&k("ATTREX"), meta_attributes_ex(path));
+        print_result(&k("NTFULL"), meta_nt_full(path));
+        print_result(&k("HANDLE"), meta_handle(path));
+    }
+
+    /// `meta <key> <dir>`: the session's changes to the files of `dir` (see
+    /// [`META_OBJECTS`]; `<key>_DO_<obj>` says whether each worked), then
+    /// every way a program reads the size, allocation size and four times
+    /// of each object ([`meta_object`]) as `<key>_<obj>_<class>`, and once
+    /// more — after every object has been opened — as `<key>2_<obj>_<class>`.
+    /// `open.txt` stays open, written, until both passes are done.
+    fn meta(key: &str, dir: &str) {
+        const FILE_APPEND_DATA: u32 = 0x4;
+        const CREATE_NEW: u32 = 1;
+        const FILE_END_OF_FILE_INFO_CLASS: u32 = 6;
+        let path = |name: &str| format!(r"{dir}\{name}");
+        let set_end = |name: &str, end: u64| {
+            with_handle(&path(name), GENERIC_WRITE, OPEN_EXISTING, 0, |h| {
+                // SAFETY: `end` is readable for the 8 bytes of FILE_END_OF_FILE_INFO.
+                bool_result(unsafe {
+                    SetFileInformationByHandle(
+                        h,
+                        FILE_END_OF_FILE_INFO_CLASS,
+                        (&end as *const u64).cast(),
+                        8,
+                    )
+                })
+            })
+        };
+        let write_with = |name: &str, access: u32, disposition: u32, data: &[u8]| {
+            let h = open_with(&path(name), access, disposition, FILE_ATTRIBUTE_NORMAL)?;
+            let mut written = 0u32;
+            // SAFETY: `data` is readable for its length; `h` is open for writing.
+            let ok = unsafe {
+                WriteFile(
+                    h,
+                    data.as_ptr(),
+                    data.len() as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            let result = if ok == 0 { Err(last_error()) } else { Ok(h) };
+            if result.is_err() {
+                // SAFETY: closes the handle opened above.
+                unsafe { CloseHandle(h) };
+            }
+            result
+        };
+        let close = |r: Result<HANDLE, u32>| {
+            r.map(|h| {
+                // SAFETY: closes the handle opened above.
+                unsafe { CloseHandle(h) };
+                String::new()
+            })
+        };
+        print_result(&format!("{key}_DO_TRUNC"), set_end("trunc.txt", 2));
+        print_result(&format!("{key}_DO_EXT"), set_end("ext.txt", 70_000));
+        print_result(
+            &format!("{key}_DO_APP"),
+            close(write_with(
+                "app.txt",
+                FILE_APPEND_DATA,
+                OPEN_EXISTING,
+                b"+app",
+            )),
+        );
+        print_result(
+            &format!("{key}_DO_OVER"),
+            close(write_with("over.txt", GENERIC_WRITE, CREATE_ALWAYS, b"ov")),
+        );
+        print_result(
+            &format!("{key}_DO_CLOSED"),
+            close(write_with("closed.txt", GENERIC_WRITE, CREATE_NEW, b"new!")),
+        );
+        let open = write_with("open.txt", GENERIC_WRITE, CREATE_NEW, b"open");
+        print_result(&format!("{key}_DO_OPEN"), open.map(|_| String::new()));
+        for pass in [key.to_string(), format!("{key}2")] {
+            for (label, name) in META_OBJECTS {
+                meta_object(&format!("{pass}_{label}"), &path(name));
+            }
+        }
+        if let Ok(h) = open {
+            // SAFETY: closes the handle opened above.
+            unsafe { CloseHandle(h) };
+        }
+        meta_finds(key, dir);
+    }
+
+    /// `FindFirstFileExA(path, level)`: `Ok` (the handle closed again) or
+    /// the last-error value.
+    fn find_first_a(path: &str, level: i32) -> Result<String, u32> {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn FindFirstFileExA(
+                name: *const u8,
+                info_level: i32,
+                find_data: *mut core::ffi::c_void,
+                search_op: i32,
+                search_filter: *const core::ffi::c_void,
+                additional_flags: u32,
+            ) -> HANDLE;
+        }
+        let narrow: Vec<u8> = path.bytes().chain(std::iter::once(0)).collect();
+        let mut data = [0u64; 48];
+        // SAFETY: `narrow` is NUL-terminated; `data` is writable for the
+        // 320 bytes of a WIN32_FIND_DATAA.
+        let h = unsafe {
+            FindFirstFileExA(
+                narrow.as_ptr(),
+                level,
+                data.as_mut_ptr().cast(),
+                0,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(last_error());
+        }
+        // SAFETY: closes the find handle opened above.
+        unsafe { FindClose(h) };
+        Ok(String::new())
+    }
+
+    /// The `NTSTATUS`es of two `NtQueryDirectoryFile` calls on one handle of
+    /// `dir` with the search pattern `pattern`, joined with `,`: the first
+    /// starts the scan, the second continues it.
+    fn nt_query_twice(dir: &str, pattern: &str) -> Result<String, u32> {
+        with_handle(
+            dir,
+            FILE_LIST_DIRECTORY_ | SYNCHRONIZE_,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS_,
+            |h| {
+                let mut statuses = Vec::new();
+                for _ in 0..2 {
+                    let mut name: Vec<u16> = pattern.encode_utf16().collect();
+                    let mut name_us = UnicodeString {
+                        length: (name.len() * 2) as u16,
+                        maximum_length: (name.len() * 2) as u16,
+                        buffer: name.as_mut_ptr(),
+                    };
+                    let mut buf = vec![0u64; 512];
+                    let mut iosb = IoStatusBlock {
+                        status: 0,
+                        information: 0,
+                    };
+                    // SAFETY: every pointer is live for the call; the
+                    // handle is synchronous.
+                    let status = unsafe {
+                        NtQueryDirectoryFile(
+                            h,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            &mut iosb,
+                            buf.as_mut_ptr().cast(),
+                            (buf.len() * 8) as u32,
+                            37, // FileIdBothDirectoryInformation
+                            0,
+                            &mut name_us,
+                            0,
+                        )
+                    };
+                    statuses.push(format!("{:#010x}", status as u32));
+                }
+                Ok(statuses.join(","))
+            },
+        )
+    }
+
+    /// How a find of a name `dir` does not hold, and of a directory spelled
+    /// with a trailing separator, fails — the wide finds (which the
+    /// interpose shim answers itself), the narrow ones (which reach the
+    /// directory query) and the directory query itself:
+    /// `<key>_NONE_{FIND,FINDEX,FINDA,FINDEXA_BASIC,NTQ}` for
+    /// `<dir>\nope.txt`, `<key>_SLASH_{FIND,FINDEX,FINDA}` for `<dir>\sub\`
+    /// and `<key>_SLASH_MISSING_{FIND,FINDA}` for `<dir>\nodir\`.
+    fn meta_finds(key: &str, dir: &str) {
+        let none = format!(r"{dir}\nope.txt");
+        let k = |what: &str| format!("{key}_{what}");
+        print_result(
+            &k("NONE_FIND"),
+            meta_find_w(&none, 0, 0).map(|r| r.to_string()),
+        );
+        print_result(
+            &k("NONE_FINDEX"),
+            meta_find_w(&none, 1, 2).map(|r| r.to_string()),
+        );
+        print_result(&k("NONE_FINDA"), find_first_a(&none, 0));
+        print_result(&k("NONE_FINDEXA_BASIC"), find_first_a(&none, 1));
+        print_result(&k("NONE_NTQ"), nt_query_twice(dir, "nope.txt"));
+        let slash = format!(r"{dir}\sub\");
+        print_result(
+            &k("SLASH_FIND"),
+            meta_find_w(&slash, 0, 0).map(|r| r.to_string()),
+        );
+        print_result(
+            &k("SLASH_FINDEX"),
+            meta_find_w(&slash, 1, 0).map(|r| r.to_string()),
+        );
+        print_result(&k("SLASH_FINDA"), find_first_a(&slash, 0));
+        let missing = format!(r"{dir}\nodir\");
+        print_result(
+            &k("SLASH_MISSING_FIND"),
+            meta_find_w(&missing, 0, 0).map(|r| r.to_string()),
+        );
+        print_result(&k("SLASH_MISSING_FINDA"), find_first_a(&missing, 0));
+    }
+
     fn require_guard() -> bool {
         if alias_guard_version().is_some() {
             true
@@ -6659,6 +7232,10 @@ mod win {
             }
             "crt" => {
                 crt(&arg(2), &arg(3));
+                std::process::ExitCode::SUCCESS
+            }
+            "meta" => {
+                meta(&arg(2), &arg(3));
                 std::process::ExitCode::SUCCESS
             }
             "create2" => {

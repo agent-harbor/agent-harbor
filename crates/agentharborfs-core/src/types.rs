@@ -956,6 +956,45 @@ pub struct LowerIdentity {
     pub links: u32,
 }
 
+/// What a Windows open of an object reports of it besides its identity —
+/// its `FILE_ATTRIBUTE_*` bits, size, allocation size and four times, the
+/// fields of `FILE_NETWORK_OPEN_INFORMATION`
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/wdm/ns-wdm-_file_network_open_information>)
+/// — and so what every listing and by-name query of the object reports
+/// (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 1.2, § 5.8 "File
+/// size and times"). A workspace object keeps all of it where it keeps its
+/// data: on its copy in the session backstore once it has one, else on the
+/// lower object ([`FsCore::object_metadata_in_branch`](crate::FsCore::object_metadata_in_branch)).
+/// Times are `FILETIME`s (100 ns since 1601-01-01 UTC).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObjectMetadata {
+    pub attributes: u32,
+    /// `EndOfFile`.
+    pub size: u64,
+    /// `AllocationSize`.
+    pub allocation_size: u64,
+    pub creation_time: u64,
+    pub last_access_time: u64,
+    pub last_write_time: u64,
+    pub change_time: u64,
+}
+
+impl From<ObjectMetadata> for agentharborfs_proto::messages::WindowsMetadata {
+    /// The wire form a daemon reply carries
+    /// (`LstatResponse::windows`, `DirEntry::windows`); the attributes
+    /// travel in a field of their own.
+    fn from(m: ObjectMetadata) -> Self {
+        Self {
+            size: m.size,
+            allocation_size: m.allocation_size,
+            creation_time: m.creation_time,
+            last_access_time: m.last_access_time,
+            last_write_time: m.last_write_time,
+            change_time: m.change_time,
+        }
+    }
+}
+
 /// What a name in the lower layer is to a path walk
 /// ([`LowerFs::lookup`]): a final link is not followed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1043,13 +1082,24 @@ pub trait LowerFs: Send + Sync {
         self.stat(abs_path).map(|_| None)
     }
 
-    /// The Windows `FILE_ATTRIBUTE_*` bits of the entries of the directory
-    /// at `abs_dir`, by name, from one listing; empty where the platform has
-    /// none.
-    fn file_attributes_in(
+    /// What a Windows open of the object at `abs_path` reports of it, a
+    /// final link not followed ([`ObjectMetadata`]): `Ok(None)` when it
+    /// exists but the platform keeps no such record (everywhere but
+    /// Windows), `FsError::NotFound` when it does not exist.
+    fn metadata(
+        &self,
+        abs_path: &std::path::Path,
+    ) -> crate::error::FsResult<Option<ObjectMetadata>> {
+        self.stat(abs_path).map(|_| None)
+    }
+
+    /// [`Self::metadata`] of the entries of the directory at `abs_dir`, by
+    /// name, from one listing — what the host's own listing of it reports;
+    /// empty where the platform keeps none.
+    fn metadata_in(
         &self,
         abs_dir: &std::path::Path,
-    ) -> crate::error::FsResult<Vec<(String, u32)>> {
+    ) -> crate::error::FsResult<Vec<(String, ObjectMetadata)>> {
         let _ = abs_dir;
         Ok(Vec::new())
     }

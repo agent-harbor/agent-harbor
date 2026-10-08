@@ -5008,3 +5008,65 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   mapping, which `EEXIST` for a collision depends on.
 - **What it costs.** One copy of a host-cache file on its first
   write-capable open in a session, which is what § 5.2 row 2 specifies.
+
+### 2026-10-08 — Listings and by-name queries report what an open reports: one record per object
+
+- **Measured.** With the new `drive_alias_probe meta` and
+  `e2e_windows_sandbox_listings_report_what_an_open_reports` on `agents`
+  d3e7c9e99, both transports alike (2392 violations): a workspace directory
+  listing (`FindFirstFile*`, every `NtQueryDirectoryFile{,Ex}` class)
+  reported each entry's size from the overlay's node — `0` for a file the
+  session created or wrote through its forwarded handle, which writes the
+  backstore copy and never the node, the lower file's for one it truncated or
+  extended — the allocation size equal to the size, and every time `0`. A
+  by-name query (`GetFileAttributesExW`, `NtQueryFullAttributesFile`)
+  reported the lower file's size for a copied-up file
+  (`overlay_workspace_size_if_passthrough` reads the lower layer when the
+  node has no streams), a 4 KiB-rounded allocation, and the node's times.
+  Two more differences sat behind them: the copy-up an open makes gave the
+  copy the time of the copy-up, so an untouched file's first open reported
+  new times; and an append-only open (`FILE_APPEND_DATA` alone) was given a
+  `GENERIC_WRITE` handle on the copy, so the append overwrote the start of
+  the file. And the first `NtQueryDirectoryFile` of a scan that matched
+  nothing answered `STATUS_NO_MORE_FILES` (so `FindFirstFileA` failed 18, not
+  2), and `FindFirstFileW` of `<dir>\` listed the directory (agent-harbor-pm
+  issues of 2026-10-07).
+- **The rule.** An object's attributes, size, allocation size and four times
+  are one record (`agentharborfs_core::ObjectMetadata`), kept where its data
+  is: the host object until the session copies it up, its backstore copy
+  afterwards. `FsCore::object_metadata_in_branch` /
+  `interposed_object_metadata` read it for a by-name query (one handle, one
+  `FileAllInformation`), `child_metadata_in_branch` /
+  `listing_object_metadata` for a listing (one enumeration of the copy's
+  directory and one of the lower directory, as the attributes already did);
+  the attribute functions are now projections of it. It travels as
+  `LstatResponse::windows` / `DirEntry::windows` (`WindowsMetadata`,
+  appended), and the shim fills every reply from it
+  (`windows/object_metadata.rs`). A link node's record is its own times,
+  which the placeholder an open of the link itself is served on is given at
+  every such open (a WinFsp run showed a junction whose change time moved
+  after its placeholder was made: listing and handle disagreed). A host
+  link copied up keeps the host link's four times: the node took `std`'s
+  metadata, whose "ctime" on Windows is the creation time. The
+  copy-up gives the copy the lower object's times and keeps the parent copy's
+  (`keeping_parent_times`); the daemon opens an append-only open's copy
+  append-only.
+- **Proof.** The e2e test passes on both transports with the change, and
+  `e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host` with the
+  `stat` known gaps for written files and missing names removed. Unit tests
+  that fail without the change: `FsCore` `tests/windows_metadata.rs` (written
+  and created files, copy-up times, a copied directory's times), the shim's
+  `object_metadata::tests`, `write_dir_entries_to_buffer_reports_what_an_open_reports`,
+  `an_empty_query_that_starts_a_scan_is_no_such_file`,
+  `a_find_pattern_ending_in_a_separator_has_no_name`, the daemon's
+  `append_only_tests`, the proto's
+  `test_lstat_and_dir_entries_carry_windows_metadata`.
+- **What it costs.** A by-name query of a workspace object opens one handle
+  for `FileAllInformation` instead of `GetFileAttributesW` (same count); a
+  listing reads nothing more (the enumerations it already made carry the
+  sizes and times); a copy-up sets the copy's times and restores its
+  parent's (two `FILE_BASIC_INFO` sets). Not benchmarked.
+- **Not done.** A copy's allocation size is the backstore's: a block clone allocates whole
+  clusters, so it can change when an open first copies an object up — and on
+  ReFS the clone rounds the host file's own allocation up too (8 → 4096 for a
+  5-byte file, measured by `tests/windows_metadata.rs`).

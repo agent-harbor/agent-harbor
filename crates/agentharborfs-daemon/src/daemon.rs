@@ -2129,15 +2129,16 @@ impl AgentHarborFsDaemon {
                 core.readdir_all(&pid, handle_id)
                     .map(|entries| entries.into_iter().map(|entry| (entry, None)).collect())
             };
-            // Every Windows listing class reports each entry's attributes
-            // (`FindFirstFileW`, every `FILE_*_DIR_INFORMATION`), so a
-            // Windows daemon always gives them: the object's own, as a path
-            // query of it reports them (`Local-Sandboxing-on-Windows.md`
-            // § 1.2; `FsCore::listing_file_attributes`).
+            // Every Windows listing class reports each entry's attributes,
+            // size, allocation size and times (`FindFirstFileW`, every
+            // `FILE_*_DIR_INFORMATION`), so a Windows daemon always gives
+            // them: the object's own, as a listing of where it keeps them
+            // reports them (`Local-Sandboxing-on-Windows.md` § 1.2, § 5.8
+            // "File size and times"; `FsCore::listing_object_metadata`).
             listing.map(|entries| {
-                let attributes = if cfg!(windows) {
+                let metadata = if cfg!(windows) {
                     let names: Vec<&str> = entries.iter().map(|(e, _)| e.name.as_str()).collect();
-                    core.listing_file_attributes(&pid, handle_id, &names).unwrap_or_default()
+                    core.listing_object_metadata(&pid, handle_id, &names).unwrap_or_default()
                 } else {
                     Vec::new()
                 };
@@ -2145,7 +2146,7 @@ impl AgentHarborFsDaemon {
                     .into_iter()
                     .enumerate()
                     .map(|(i, (entry, identity))| {
-                        (entry, identity, attributes.get(i).copied().flatten())
+                        (entry, identity, metadata.get(i).copied().flatten())
                     })
                     .collect::<Vec<_>>()
             })
@@ -2159,7 +2160,7 @@ impl AgentHarborFsDaemon {
                 );
                 let proto_entries: Vec<DirEntry> = entries
                     .into_iter()
-                    .map(|(entry, identity, attributes)| DirEntry {
+                    .map(|(entry, identity, metadata)| DirEntry {
                         name: entry.name.into_bytes(),
                         kind: if entry.is_dir {
                             1 // directory
@@ -2175,7 +2176,8 @@ impl AgentHarborFsDaemon {
                         link_kind: entry.link_kind.map_or(0, |kind| kind.wire_code()),
                         file_index: identity
                             .map_or(0, agentharborfs_core::ObjectIdentity::file_index),
-                        attributes: attributes.unwrap_or(0),
+                        attributes: metadata.map_or(0, |m| m.attributes),
+                        windows: metadata.map(Into::into),
                     })
                     .collect();
                 Ok(proto_entries)
@@ -3466,22 +3468,25 @@ pub fn handle_fs_request(
     let core = daemon.lock().unwrap();
     let core = core.core();
 
-    // Decode a UTF-8 path argument or return a typed EINVAL error.
-    fn decode_path(bytes: &[u8]) -> Result<PathBuf, Response> {
-        match std::str::from_utf8(bytes) {
-            Ok(s) => Ok(PathBuf::from(s)),
-            Err(_) => Err(Response::fs(FsResponse::error(
-                "invalid UTF-8 in path".to_string(),
-                Some(libc_einval()),
-            ))),
-        }
+    // Decode a UTF-8 path argument; `None` is answered with
+    // `invalid_path` (a typed EINVAL error). Not a `Result<_, Response>`:
+    // a `Response` is too large an error to return by value
+    // (`clippy::result_large_err`).
+    fn decode_path(bytes: &[u8]) -> Option<PathBuf> {
+        std::str::from_utf8(bytes).ok().map(PathBuf::from)
+    }
+    fn invalid_path() -> Response {
+        Response::fs(FsResponse::error(
+            "invalid UTF-8 in path".to_string(),
+            Some(libc_einval()),
+        ))
     }
 
     match request {
         FsRequest::Open(req) => {
             let path = match decode_path(&req.path) {
-                Ok(p) => p,
-                Err(resp) => return resp,
+                Some(p) => p,
+                None => return invalid_path(),
             };
             // O_TRUNC handling (SSH-Remote-Sessions M2, Gap A): convey the
             // shim's truncate intent.  `FsCore::open` records `truncate` in the
@@ -3523,8 +3528,8 @@ pub fn handle_fs_request(
         }
         FsRequest::Create(req) => {
             let path = match decode_path(&req.path) {
-                Ok(p) => p,
-                Err(resp) => return resp,
+                Some(p) => p,
+                None => return invalid_path(),
             };
             let opts = OpenOptions {
                 read: req.read,
@@ -3588,8 +3593,8 @@ pub fn handle_fs_request(
         }
         FsRequest::GetAttr(req) => {
             let path = match decode_path(&req.path) {
-                Ok(p) => p,
-                Err(resp) => return resp,
+                Some(p) => p,
+                None => return invalid_path(),
             };
             match core.lock().unwrap().getattr(&pid, &path) {
                 Ok(attrs) => {
@@ -3603,8 +3608,8 @@ pub fn handle_fs_request(
         }
         FsRequest::Mkdir(req) => {
             let path = match decode_path(&req.path) {
-                Ok(p) => p,
-                Err(resp) => return resp,
+                Some(p) => p,
+                None => return invalid_path(),
             };
             match core.lock().unwrap().mkdir(&pid, &path, 0o755) {
                 Ok(()) => Response::fs(FsResponse::ok()),
@@ -3616,8 +3621,8 @@ pub fn handle_fs_request(
         }
         FsRequest::Unlink(req) => {
             let path = match decode_path(&req.path) {
-                Ok(p) => p,
-                Err(resp) => return resp,
+                Some(p) => p,
+                None => return invalid_path(),
             };
             match core.lock().unwrap().unlink(&pid, &path) {
                 Ok(()) => Response::fs(FsResponse::ok()),
@@ -3629,8 +3634,8 @@ pub fn handle_fs_request(
         }
         FsRequest::ReadDir(req) => {
             let path = match decode_path(&req.path) {
-                Ok(p) => p,
-                Err(resp) => return resp,
+                Some(p) => p,
+                None => return invalid_path(),
             };
             match core.lock().unwrap().readdir_plus_raw(&pid, &path) {
                 Ok(raw_entries) => {
@@ -4510,16 +4515,15 @@ pub fn handle_client_connection_with_options(
                                 let result = {
                                     let daemon_guard = daemon.lock().unwrap();
                                     let core = daemon_guard.core.lock().unwrap();
-                                    // On Windows, with what a path query of
-                                    // the object reports as its attributes
-                                    // (`Local-Sandboxing-on-Windows.md`
-                                    // § 1.2); 0 where there are none.
+                                    // On Windows, with what an open of the
+                                    // object reports of it — attributes,
+                                    // size, times (`Local-Sandboxing-on-
+                                    // Windows.md` § 1.2, § 5.8 "File size and
+                                    // times"); none where there are none.
                                     let looked_up = if cfg!(windows) {
-                                        core.lstat_with_file_attributes(&pid, path.as_ref()).map(
-                                            |(stat, attributes)| (stat, attributes.unwrap_or(0)),
-                                        )
+                                        core.lstat_with_object_metadata(&pid, path.as_ref())
                                     } else {
-                                        core.lstat(&pid, path.as_ref()).map(|stat| (stat, 0))
+                                        core.lstat(&pid, path.as_ref()).map(|stat| (stat, None))
                                     };
                                     looked_up.map_err(|e| {
                                         let errno =
@@ -4528,9 +4532,12 @@ pub fn handle_client_connection_with_options(
                                     })
                                 };
                                 match result {
-                                    Ok((stat_data, attributes)) => {
-                                        let response =
-                                            Response::lstat_with_attributes(stat_data, attributes);
+                                    Ok((stat_data, metadata)) => {
+                                        let response = Response::lstat_with_metadata(
+                                            stat_data,
+                                            metadata.map_or(0, |m| m.attributes),
+                                            metadata.map(Into::into),
+                                        );
                                         send_response(&mut stream, &response);
                                     }
                                     Err((e, errno)) => {
@@ -6811,6 +6818,15 @@ pub(crate) fn windows_fd_open(
         if write && !truncate && !windows_open_writes_data(open.desired_access) {
             desired_access = (desired_access & !GENERIC_WRITE_W) | METADATA_WRITE_ACCESS;
         }
+        // An open that may only append is asked of the copy as that: a
+        // handle with `FILE_APPEND_DATA` and no `FILE_WRITE_DATA` writes at
+        // the end of the file whatever offset a write names, which
+        // `GENERIC_WRITE` would not — the session's appends overwrote the
+        // start of the file until 2026-10-08 (`e2e_windows_sandbox_listings_report_what_an_open_reports`,
+        // cells `*_APP_*`).
+        if write && !truncate && windows_open_only_appends(open.desired_access) {
+            desired_access = (desired_access & !GENERIC_WRITE_W) | APPEND_ONLY_ACCESS;
+        }
     }
     let share_mode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let creation_disposition = if create && excl {
@@ -7056,6 +7072,25 @@ fn windows_open_writes_data(desired_access: u32) -> bool {
     desired_access & DATA_WRITE != 0
 }
 
+/// `FILE_GENERIC_WRITE` without `FILE_WRITE_DATA`: what an append-only open
+/// of the copy asks for (`READ_CONTROL | SYNCHRONIZE | FILE_WRITE_ATTRIBUTES
+/// | FILE_WRITE_EA | FILE_APPEND_DATA`), so its writes land at the end of
+/// the file ("If only the FILE_APPEND_DATA ... flag is set, the caller can
+/// write only to the end of the file", <https://learn.microsoft.com/windows/win32/fileio/file-access-rights-constants>).
+#[cfg(windows)]
+const APPEND_ONLY_ACCESS: u32 = 0x0012_0114;
+
+/// Whether an `NtCreateFile` `DesiredAccess` may append to an object's data
+/// but not write it anywhere else: `FILE_APPEND_DATA` without
+/// `FILE_WRITE_DATA`, `GENERIC_WRITE`, `GENERIC_ALL` or `MAXIMUM_ALLOWED`.
+#[cfg(windows)]
+fn windows_open_only_appends(desired_access: u32) -> bool {
+    const FILE_WRITE_DATA: u32 = 0x0002;
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    const ANY_WRITE: u32 = FILE_WRITE_DATA | NT_GENERIC_WRITE | 0x1000_0000 | 0x0200_0000;
+    desired_access & FILE_APPEND_DATA != 0 && desired_access & ANY_WRITE == 0
+}
+
 /// The `FILE_ATTRIBUTE_*` bits of `attributes` a caller may set
 /// (`FILE_ATTRIBUTE_VALID_SET_FLAGS`), without `FILE_ATTRIBUTE_NORMAL`,
 /// which says "none": `0` when the open names none.
@@ -7109,6 +7144,38 @@ pub(crate) fn open_created(
 }
 
 // ─── Whether an open made its object ────────────────────────────────────────
+
+#[cfg(all(test, windows))]
+mod append_only_tests {
+    use super::{APPEND_ONLY_ACCESS, windows_open_only_appends};
+
+    /// An append-only open (`FILE_APPEND_DATA`, what `fopen(..., "a")` and
+    /// PowerShell's `Add-Content` ask for) is told from every open that may
+    /// write anywhere in the file; the copy is then opened without
+    /// `FILE_WRITE_DATA`, so a write lands at the end of the file, as on the
+    /// host. Until 2026-10-08 every write open of the copy was
+    /// `GENERIC_WRITE`, and an append overwrote the start of the file.
+    #[test]
+    fn an_append_only_open_is_told_from_one_that_writes_anywhere() {
+        const FILE_WRITE_DATA: u32 = 0x2;
+        const FILE_APPEND_DATA: u32 = 0x4;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        assert!(windows_open_only_appends(FILE_APPEND_DATA | SYNCHRONIZE));
+        assert!(windows_open_only_appends(APPEND_ONLY_ACCESS));
+        for anywhere in [
+            FILE_WRITE_DATA | FILE_APPEND_DATA,
+            0x4000_0000,                    // GENERIC_WRITE
+            0x1000_0000 | FILE_APPEND_DATA, // GENERIC_ALL
+            0x0200_0000,                    // MAXIMUM_ALLOWED
+            0x0012_0116,                    // FILE_GENERIC_WRITE
+            0x8000_0000,                    // GENERIC_READ: no write at all
+        ] {
+            assert!(!windows_open_only_appends(anywhere), "{anywhere:#x}");
+        }
+        assert_eq!(APPEND_ONLY_ACCESS & FILE_WRITE_DATA, 0);
+        assert_ne!(APPEND_ONLY_ACCESS & FILE_APPEND_DATA, 0);
+    }
+}
 
 #[cfg(all(test, windows))]
 mod open_created_tests {

@@ -14499,26 +14499,10 @@ fn e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host() {
 /// counts it as a violation once it matches the host again, so the fix that
 /// closes the issue removes its rule here.
 fn crt_known_gap(rest: &str) -> Option<&'static str> {
-    const LISTING_SIZE: &str = "agent-harbor-pm issues/2026-10-07-a-workspace-directory-listing-reports-a-file-the-session-wrote-as-empty.md";
-    const NO_MORE_FILES: &str = "agent-harbor-pm issues/2026-10-07-a-narrow-find-of-a-missing-workspace-name-reports-no-more-files.md";
-    let (runtime, rest) = rest.split_once('_')?;
-    let (entry, case) = rest.split_once('_')?;
-    // msvcrt.dll's `stat` family answers from a find of the path. The wide
-    // entries answer as the host since the shim serves the query by name
-    // (7a9c6706c): their `FILE`, `RO` and `DIR_SLASH` cells match.
-    if runtime == "MSVCRT"
-        && matches!(
-            entry,
-            "STAT32" | "WSTAT32" | "STAT64" | "WSTAT64" | "STATI64" | "WSTATI64"
-        )
-    {
-        let wide = entry.starts_with('W');
-        return match case {
-            "FILE" | "RO" if !wide => Some(LISTING_SIZE),
-            "MISSING" => Some(NO_MORE_FILES),
-            _ => None,
-        };
-    }
+    // Every cell matches the host since the rename (aab5cb9cc), the query by
+    // name (7a9c6706c) and the listing-metadata fixes; a new gap adds its
+    // rule here, naming its issue.
+    let _ = rest;
     None
 }
 
@@ -16335,6 +16319,312 @@ fn rename_matrix_against_the_host(test: &str, outside: bool) {
     assert!(
         violations.is_empty(),
         "{test}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
+/// The objects `drive_alias_probe meta` reports on (its `META_OBJECTS`).
+const META_LABELS: [&str; 9] = [
+    "HOST", "TRUNC", "EXT", "APP", "OVER", "CLOSED", "OPEN", "SUB", "JN",
+];
+
+/// The classes `drive_alias_probe meta` reads each object through, the open
+/// (`HANDLE`) last.
+const META_CLASSES: [&str; 15] = [
+    "FIND",
+    "FINDBASIC",
+    "FINDLARGE",
+    "FINDA",
+    "DIR1",
+    "DIR2",
+    "DIR3",
+    "DIR37",
+    "DIR38",
+    "DIR60",
+    "DIR63",
+    "DIREX37",
+    "ATTREX",
+    "NTFULL",
+    "HANDLE",
+];
+
+/// The fields of a `drive_alias_probe meta` answer, in order.
+const META_FIELDS: [&str; 6] = [
+    "size",
+    "allocation",
+    "creation",
+    "access",
+    "write",
+    "change",
+];
+
+/// The fields of a `drive_alias_probe meta` answer (`OK:<a>/<b>/…`, `-`
+/// for a field the class does not carry); `None` for a failed call.
+fn meta_fields(answer: &str) -> Option<Vec<Option<u64>>> {
+    let fields = answer.strip_prefix("OK:")?;
+    Some(fields.split('/').map(|f| f.parse().ok()).collect())
+}
+
+/// Seed the directory `drive_alias_probe meta` works in: the files it
+/// changes, with their first content, a directory and a junction to it.
+fn meta_fixture_dir(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir.join("sub")).expect("sub");
+    std::fs::write(dir.join("sub").join("inner.txt"), b"INNER").expect("inner");
+    for (name, content) in [
+        ("host.txt", "HOST1"),
+        ("trunc.txt", "TRUNCATED"),
+        ("ext.txt", "EXT"),
+        ("app.txt", "APP12"),
+        ("over.txt", "OVERWRITE"),
+    ] {
+        std::fs::write(dir.join(name), content).expect("seed file");
+    }
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let mut mklink = Command::new(PathBuf::from(system_root).join("System32").join("cmd.exe"));
+    mklink.args(["/c", "mklink", "/J"]).arg(dir.join("jn")).arg(dir.join("sub"));
+    let output = bounded_command::output_bounded(mklink);
+    assert!(
+        dir.join("jn").join("inner.txt").exists(),
+        "mklink /J failed: {} {}",
+        output.stdout,
+        output.stderr
+    );
+}
+
+/// The differences between what the sandbox and the host report for one
+/// object read through one class (`<pass>_<obj>_<class>`), each answer with
+/// its open's: the outcome and the size exactly, and the allocation size and
+/// each time by whether it agrees with what the open of the same object
+/// reports. The times of two different files cannot be equal, nor the
+/// allocations of a file and its copy in the session backstore (a block
+/// clone may allocate differently), but whether a class reports what an open
+/// reports is a property of the file system the sandbox must share (an NTFS
+/// or ReFS listing reports a file still being written as its directory
+/// entry last recorded it, for one); and a value the host reports as
+/// non-zero is never 0 in the sandbox.
+///
+/// Where the host's listing lags its own open (a file still being written),
+/// the sandbox may report either the host's lagging size or what its own
+/// open reports: when the file system brings a directory entry up to date is
+/// its own business, and the sandbox's copy has had other handles opened
+/// and closed on it. With `copied_by_the_open`, the object is listed before
+/// the open that copies it up into the backstore: the allocation of the copy
+/// is the backstore's (a block clone allocates whole clusters), so the
+/// listing's allocation is not compared with the open's — a known difference
+/// (`Local-Sandboxing-on-Windows.md` § 5.8 "File size and times").
+fn meta_cell_violations(
+    name: &str,
+    host: (&str, &str),
+    sandbox: (&str, &str),
+    copied_by_the_open: bool,
+) -> Vec<String> {
+    let (host_answer, host_open) = host;
+    let (got, got_open) = sandbox;
+    let (Some(want), Some(have)) = (meta_fields(host_answer), meta_fields(got)) else {
+        return if host_answer == got {
+            Vec::new()
+        } else {
+            vec![format!(
+                "{name}: the sandbox reports `{got}`, the host `{host_answer}`"
+            )]
+        };
+    };
+    let want_open = meta_fields(host_open).unwrap_or_default();
+    let have_open = meta_fields(got_open).unwrap_or_default();
+    let mut out = Vec::new();
+    for (i, field) in META_FIELDS.iter().enumerate() {
+        let w = want.get(i).copied().flatten();
+        let h = have.get(i).copied().flatten();
+        let host_open_value = want_open.get(i).copied().flatten();
+        let sandbox_open_value = have_open.get(i).copied().flatten();
+        if i == 0 {
+            let lags = w != host_open_value && h == sandbox_open_value;
+            if w != h && !lags {
+                out.push(format!(
+                    "{name} {field}: the sandbox reports {h:?}, the host {w:?}"
+                ));
+            }
+            continue;
+        }
+        if i == 1 && copied_by_the_open {
+            if h.is_some() != w.is_some() || (h == Some(0) && w != Some(0)) {
+                out.push(format!(
+                    "{name} {field}: the sandbox reports {h:?}, the host {w:?}"
+                ));
+            }
+            continue;
+        }
+        let host_agrees = w.is_some() && w == want_open.get(i).copied().flatten();
+        let sandbox_agrees = h.is_some() && h == have_open.get(i).copied().flatten();
+        let zeroed = h == Some(0) && w != Some(0);
+        if w.is_some() != h.is_some() || host_agrees != sandbox_agrees || zeroed {
+            out.push(format!(
+                "{name} {field}: the sandbox reports {h:?} (its open {:?}), the host {w:?} (its open {:?})",
+                have_open.get(i).copied().flatten(),
+                want_open.get(i).copied().flatten(),
+            ));
+        }
+    }
+    out
+}
+
+/// **Every listing and by-name query of a workspace object reports the size,
+/// allocation size and times an open of it reports, as on the host**
+/// (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.8 "File size
+/// and times").
+///
+/// On the interpose transport (§ 5.8 map on) and the WinFsp transport,
+/// `drive_alias_probe meta` makes the session's changes to a workspace
+/// directory — truncates, extends, appends to and overwrites host files,
+/// creates a file and closes it, creates one and keeps it open — then reads
+/// the size, the allocation size and the four times of each object (and of
+/// an untouched host file, a directory and a junction) through every route a
+/// program takes: `FindFirstFileW`, `FindFirstFileExW` (`FindExInfoBasic`,
+/// `FIND_FIRST_EX_LARGE_FETCH`), the narrow `FindFirstFileA`, each
+/// `NtQueryDirectoryFile` class that carries them and
+/// `NtQueryDirectoryFileEx`, `GetFileAttributesExW` and
+/// `NtQueryFullAttributesFile`, and then an open (`FileBasicInfo`,
+/// `FileStandardInfo`) — once before anything opened the objects and once
+/// after. Required: every answer is the host's from an identical directory
+/// treated the same way — sizes and allocation sizes exactly, times by
+/// whether they agree with the open's ([`meta_cell_violations`]) — and so
+/// are the failures of a find of a missing name (`ERROR_FILE_NOT_FOUND`,
+/// and `STATUS_NO_SUCH_FILE` for the query that starts a scan) and of a
+/// directory spelled with a trailing separator; and the host workspace is
+/// untouched.
+#[test]
+fn e2e_windows_sandbox_listings_report_what_an_open_reports() {
+    const TEST: &str = "listings_report_what_an_open_reports";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    // The host's answers, from an identical directory.
+    let host_scratch = tempfile::tempdir().expect("host scratch");
+    let host_dir = host_scratch.path().join("meta");
+    meta_fixture_dir(&host_dir);
+    let host = host_probe_report(&["meta".as_ref(), "HOST".as_ref(), host_dir.as_os_str()]);
+    let mut violations: Vec<String> = Vec::new();
+    let expected_keys = 2 * META_LABELS.len() * META_CLASSES.len();
+    if host.len() < expected_keys {
+        violations.push(format!(
+            "(host) the probe reported {} keys, fewer than the {expected_keys} cells",
+            host.len()
+        ));
+    }
+
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let dir = workspace.path().join("meta");
+        meta_fixture_dir(&dir);
+        let seeded: Vec<(&str, u64)> = ["host.txt", "trunc.txt", "ext.txt", "app.txt", "over.txt"]
+            .into_iter()
+            .map(|n| {
+                let len = std::fs::metadata(dir.join(n)).map_or(u64::MAX, |m| m.len());
+                (n, len)
+            })
+            .collect();
+        let script = format!(
+            "{} meta WS {}; echo META_PROBE_DONE",
+            bash_single_quote(&path_for_bash(&probe)),
+            bash_single_quote(&dir.to_string_lossy()),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        if !output.stdout.contains("META_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        let mut lines = Vec::new();
+        for (host_key, want) in &host {
+            let name = format!("WS{}", host_key.trim_start_matches("HOST"));
+            let got = sandboxed.get(&name).map(String::as_str).unwrap_or("<missing>");
+            lines.push(format!("  {name}: host={want} sandbox={got}"));
+            // A class's answer is judged with its object's open's.
+            let open_key = host_key
+                .rsplit_once('_')
+                .filter(|(_, class)| META_CLASSES.contains(class))
+                .map(|(prefix, _)| format!("{prefix}_HANDLE"));
+            match open_key {
+                Some(host_open) => {
+                    let ws_open = format!("WS{}", host_open.trim_start_matches("HOST"));
+                    let host_open = host.get(&host_open).map(String::as_str).unwrap_or("");
+                    let ws_open = sandboxed.get(&ws_open).map(String::as_str).unwrap_or("");
+                    // `HOST`, untouched, is first copied up by its own open
+                    // in the first pass.
+                    let copied_by_the_open = host_key.starts_with("HOST_HOST_");
+                    violations.extend(
+                        meta_cell_violations(
+                            &name,
+                            (want, host_open),
+                            (got, ws_open),
+                            copied_by_the_open,
+                        )
+                        .into_iter()
+                        .map(|v| format!("({label}) {v}")),
+                    );
+                }
+                None if got != want.as_str() => violations.push(format!(
+                    "({label}) {name}: the sandbox reports `{got}`, the host `{want}`"
+                )),
+                None => {}
+            }
+        }
+        // Isolation: the host workspace keeps its files as they were.
+        for (name, len) in &seeded {
+            let now = std::fs::metadata(dir.join(name)).map_or(u64::MAX, |m| m.len());
+            if now != *len {
+                violations.push(format!(
+                    "({label}) the host workspace's {name} is {now} bytes after the session, was {len}"
+                ));
+            }
+        }
+        for name in ["closed.txt", "open.txt"] {
+            if dir.join(name).exists() {
+                violations.push(format!(
+                    "({label}) the session's {name} reached the host workspace"
+                ));
+            }
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
         violations.len(),
         violations.join("\n"),
         contexts.join("\n")

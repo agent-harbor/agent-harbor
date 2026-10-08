@@ -1437,6 +1437,34 @@ pub struct LstatResponse {
     /// does not know them; the caller then reports what `stat`'s file type
     /// implies. Appended at the END so `stat` keeps its wire offset.
     pub file_attributes: u32,
+    /// The object's size, allocation size and four times as a Windows open
+    /// of it reports them ([`WindowsMetadata`]; `FsCore::interposed_object_metadata`),
+    /// which `stat`'s POSIX times cannot carry (it has no creation time) and
+    /// its size does not track for an object the session writes through a
+    /// forwarded handle. `None` where the platform has none or the daemon
+    /// does not know them. Appended at the END.
+    pub windows: Option<WindowsMetadata>,
+}
+
+/// What a Windows open of an object reports of its size and times
+/// (`FileStandardInformation`, `FileBasicInformation`) — and so what every
+/// listing and by-name query of it must report
+/// (`Local-Sandboxing-on-Windows.md` § 1.2, § 5.8 "File size and times"):
+/// `FILE_NETWORK_OPEN_INFORMATION` without the attributes, which travel in
+/// a field of their own ([`LstatResponse::file_attributes`],
+/// [`DirEntry::attributes`]). Times are `FILETIME`s (100 ns since
+/// 1601-01-01 UTC), as the file system keeps them.
+/// <https://learn.microsoft.com/windows-hardware/drivers/ddi/wdm/ns-wdm-_file_network_open_information>
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+pub struct WindowsMetadata {
+    /// `EndOfFile`.
+    pub size: u64,
+    /// `AllocationSize`.
+    pub allocation_size: u64,
+    pub creation_time: u64,
+    pub last_access_time: u64,
+    pub last_write_time: u64,
+    pub change_time: u64,
 }
 
 /// Fstat request payload
@@ -2210,6 +2238,13 @@ pub struct DirEntry {
     /// the caller then lists what `kind` and `link_kind` imply.  Appended at
     /// the END.
     pub attributes: u32,
+    /// The size, allocation size and times of the object the entry names,
+    /// as an open of it reports them ([`WindowsMetadata`];
+    /// `FsCore::listing_object_metadata`) — what every Windows listing class
+    /// reports for the entry. `None` where the platform has none or the
+    /// daemon does not know them; `len` is then the size. Appended at the
+    /// END.
+    pub windows: Option<WindowsMetadata>,
 }
 
 /// Empty struct for queries without parameters
@@ -3666,9 +3701,20 @@ impl Response {
     /// [`Self::lstat`] with the object's Windows attributes
     /// ([`LstatResponse::file_attributes`]).
     pub fn lstat_with_attributes(stat: StatData, file_attributes: u32) -> Self {
+        Self::lstat_with_metadata(stat, file_attributes, None)
+    }
+
+    /// [`Self::lstat_with_attributes`] with what a Windows open of the
+    /// object reports of its size and times ([`LstatResponse::windows`]).
+    pub fn lstat_with_metadata(
+        stat: StatData,
+        file_attributes: u32,
+        windows: Option<WindowsMetadata>,
+    ) -> Self {
         Self::Lstat(LstatResponse {
             stat,
             file_attributes,
+            windows,
         })
     }
 
@@ -4099,6 +4145,7 @@ impl DirEntry {
             link_kind: 0,
             file_index: 0,
             attributes: 0,
+            windows: None,
         }
     }
 

@@ -491,16 +491,6 @@ fn win32_open_failure(creation_disposition: u32, code: u32) -> u32 {
     }
 }
 
-/// Convert a Unix epoch timestamp to a Windows FILETIME (low, high).
-fn unix_to_filetime(secs: u64, nsec: u32) -> (u32, u32) {
-    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
-    let intervals = secs
-        .saturating_mul(10_000_000)
-        .saturating_add(nsec as u64 / 100)
-        .saturating_add(EPOCH_DIFF);
-    (intervals as u32, (intervals >> 32) as u32)
-}
-
 fn set_last_error(code: u32) {
     unsafe { SetLastError(code) };
 }
@@ -954,17 +944,16 @@ stackable_hooks::hook! {
                     return 0;
                 }
 
-                let mut stat = stat_resp.stat;
+                let stat = &stat_resp.stat;
                 let file_attributes =
-                    super::links::file_attributes_for(&stat, &abs_path, stat_resp.file_attributes);
-                if super::links::stat_is_link(&stat) {
-                    stat.st_size = 0; // a link has no data of its own
-                }
-                let stat = &stat;
-
-                let (ft_create_low, ft_create_high) = unix_to_filetime(stat.st_ctime, stat.st_ctime_nsec);
-                let (ft_access_low, ft_access_high) = unix_to_filetime(stat.st_atime, stat.st_atime_nsec);
-                let (ft_write_low, ft_write_high) = unix_to_filetime(stat.st_mtime, stat.st_mtime_nsec);
+                    super::links::file_attributes_for(stat, &abs_path, stat_resp.file_attributes);
+                // What an open of the object reports (§ 5.8 "File size and
+                // times"; `object_metadata`), a link no size of its own.
+                let reported = super::object_metadata::queried(stat, stat_resp.windows);
+                use super::object_metadata::filetime_halves;
+                let (ft_create_low, ft_create_high) = filetime_halves(reported.creation_time);
+                let (ft_access_low, ft_access_high) = filetime_halves(reported.last_access_time);
+                let (ft_write_low, ft_write_high) = filetime_halves(reported.last_write_time);
 
                 let attr_data = lpFileInformation as *mut WIN32_FILE_ATTRIBUTE_DATA;
                 unsafe {
@@ -975,8 +964,8 @@ stackable_hooks::hook! {
                     (*attr_data).ftLastAccessTime.dwHighDateTime = ft_access_high;
                     (*attr_data).ftLastWriteTime.dwLowDateTime = ft_write_low;
                     (*attr_data).ftLastWriteTime.dwHighDateTime = ft_write_high;
-                    (*attr_data).nFileSizeHigh = (stat.st_size >> 32) as u32;
-                    (*attr_data).nFileSizeLow = stat.st_size as u32;
+                    (*attr_data).nFileSizeHigh = (reported.size >> 32) as u32;
+                    (*attr_data).nFileSizeLow = reported.size as u32;
                 }
                 log_hook_str("GetFileAttributesExW", Some(&raw_path), Some(&log_path), "Stat", Outcome::Ok);
                 1 // TRUE
@@ -2093,6 +2082,10 @@ struct FindEntry {
     /// `DirEntry::attributes`: the object's own `FILE_ATTRIBUTE_*` bits,
     /// `0` when the daemon does not know them.
     attributes: u32,
+    /// `DirEntry::windows`: what an open of the object reports of its size
+    /// and times, `None` when the daemon does not know it
+    /// (`super::object_metadata`).
+    windows: Option<agentharborfs_proto::messages::WindowsMetadata>,
 }
 
 struct DirIterState {
@@ -2125,12 +2118,11 @@ static DIR_ITERATORS: Lazy<Mutex<std::collections::HashMap<u64, Box<DirIterState
 /// without a follow-up `stat`, and many do. Directories report 0, matching
 /// NTFS.
 ///
-/// The timestamps are still zeroed, which is a known remaining gap rather
-/// than a choice: the daemon `DirEntry` wire format carries `name`, `kind`
-/// and `len` only, so there is nothing to put in them without a protocol
-/// change. `NtQueryDirectoryFile` -- the other hooked enumeration family --
-/// does carry sizes through (see `nt_hooks.rs`), and Cygwin/MSYS tools reach
-/// sizes via `stat`, which is why this gap went unnoticed.
+/// The size and the three times are what an open of the object reports, as
+/// the daemon listed them (`DirEntry::windows`, `super::object_metadata`;
+/// `Local-Sandboxing-on-Windows.md` § 5.8 "File size and times"). Until
+/// 2026-10-07 they came from the overlay's node — size 0 for a file the
+/// session wrote through its forwarded handle — and the times were 0.
 fn write_find_data(data: *mut WIN32_FIND_DATAW, entry: &FindEntry) {
     unsafe {
         let name = entry.name.as_str();
@@ -2141,14 +2133,19 @@ fn write_find_data(data: *mut WIN32_FIND_DATAW, entry: &FindEntry) {
         let (attrs, reparse_tag) =
             super::links::listing_attributes(is_dir, entry.link_kind, entry.attributes);
         (*data).dwFileAttributes = attrs;
-        (*data).ftCreationTime = std::mem::zeroed();
-        (*data).ftLastAccessTime = std::mem::zeroed();
-        (*data).ftLastWriteTime = std::mem::zeroed();
-        let size = if is_dir || entry.link_kind != 0 {
-            0
-        } else {
-            entry.len
+        let reported =
+            super::object_metadata::listed(is_dir, entry.link_kind, entry.len, entry.windows);
+        let filetime = |time: u64| {
+            let (low, high) = super::object_metadata::filetime_halves(time);
+            windows_sys::Win32::Foundation::FILETIME {
+                dwLowDateTime: low,
+                dwHighDateTime: high,
+            }
         };
+        (*data).ftCreationTime = filetime(reported.creation_time);
+        (*data).ftLastAccessTime = filetime(reported.last_access_time);
+        (*data).ftLastWriteTime = filetime(reported.last_write_time);
+        let size = reported.size;
         (*data).nFileSizeHigh = (size >> 32) as u32;
         (*data).nFileSizeLow = (size & 0xFFFF_FFFF) as u32;
         (*data).dwReserved0 = reparse_tag;
@@ -2203,6 +2200,13 @@ fn split_find_search_pattern(path: &str) -> FindSearchPattern {
     }
 
     FindSearchPattern { dir_path, mask }
+}
+
+/// Whether the `FindFirstFile*` search path `path` has no final component
+/// to match — it ends in a separator — so the find fails as on the host
+/// (see `find_first_via_daemon`).
+fn find_pattern_has_no_name(path: &str) -> bool {
+    path.ends_with(['\\', '/'])
 }
 
 fn matches_find_mask(name: &str, mask: &str) -> bool {
@@ -2280,6 +2284,7 @@ unsafe fn dir_iter_read(daemon_handle: u64) -> Result<Vec<FindEntry>, u32> {
                     len: e.len,
                     link_kind: e.link_kind,
                     attributes: e.attributes,
+                    windows: e.windows,
                 })
                 .collect();
             Ok(entries)
@@ -2395,6 +2400,29 @@ unsafe fn find_first_via_daemon(
         }
     };
 
+    // A search pattern with no final component — a name spelled with a
+    // trailing separator — matches nothing: `FindFirstFileW` documents that
+    // `lpFileName` must not end in one
+    // (<https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-findfirstfilew>).
+    // The host opens the directory first, so a missing one fails as above
+    // (`ERROR_PATH_NOT_FOUND`), and an existing one `ERROR_FILE_NOT_FOUND`
+    // without listing anything (measured on NTFS;
+    // `e2e_windows_sandbox_listings_report_what_an_open_reports`, cells
+    // `*_SLASH_*`). `split_find_search_pattern` reads it as the mask `*`,
+    // which listed the directory until 2026-10-07.
+    if find_pattern_has_no_name(&path) {
+        log_hook_str(
+            api,
+            Some(&raw_path_for_log),
+            Some(&log_path),
+            "DirRead",
+            Outcome::Error(ERROR_FILE_NOT_FOUND),
+        );
+        dir_iter_close(daemon_handle);
+        set_last_error(ERROR_FILE_NOT_FOUND);
+        return Some(INVALID_HANDLE_VALUE);
+    }
+
     let mut entries = match dir_iter_read_matching(daemon_handle, &pattern.mask) {
         Ok(e) => e,
         Err(code) => {
@@ -2428,6 +2456,7 @@ unsafe fn find_first_via_daemon(
                 len: 0,
                 link_kind: 0,
                 attributes: 0,
+                windows: None,
             },
             FindEntry {
                 name: "..".to_string(),
@@ -2435,6 +2464,7 @@ unsafe fn find_first_via_daemon(
                 len: 0,
                 link_kind: 0,
                 attributes: 0,
+                windows: None,
             },
         ];
         with_dot_entries.extend(entries);
@@ -3982,6 +4012,20 @@ mod tests {
         );
     }
 
+    /// `FindFirstFileW` of a directory spelled with a trailing separator
+    /// fails `ERROR_FILE_NOT_FOUND` on the host; the shim listed the
+    /// directory (`.` first) until 2026-10-07, because
+    /// `split_find_search_pattern` reads the empty final component as `*`.
+    #[test]
+    fn a_find_pattern_ending_in_a_separator_has_no_name() {
+        for path in [r"D:\repo\x\", "D:/repo/x/", r"D:\"] {
+            assert!(find_pattern_has_no_name(path), "{path}");
+        }
+        for path in [r"D:\repo\x", r"D:\repo\x\*", r"D:\repo\x\a.txt"] {
+            assert!(!find_pattern_has_no_name(path), "{path}");
+        }
+    }
+
     #[test]
     fn split_find_search_pattern_preserves_drive_root() {
         let pattern = split_find_search_pattern(r"D:\*");
@@ -4051,6 +4095,7 @@ mod tests {
             len: SIZE,
             link_kind: 0,
             attributes: 0,
+            windows: None,
         };
         let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
         write_find_data(&mut data as *mut WIN32_FIND_DATAW, &entry);
@@ -4081,6 +4126,7 @@ mod tests {
             len: 4096,
             link_kind: 0,
             attributes: 0,
+            windows: None,
         };
         let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
         write_find_data(&mut data as *mut WIN32_FIND_DATAW, &entry);
@@ -4105,6 +4151,7 @@ mod tests {
             len: 40,
             link_kind: LINK_KIND_JUNCTION,
             attributes: 0,
+            windows: None,
         };
         write_find_data(&mut data as *mut WIN32_FIND_DATAW, &junction);
         assert_eq!(data.dwFileAttributes, 0x410);
@@ -4117,6 +4164,7 @@ mod tests {
             len: 9,
             link_kind: LINK_KIND_SYMLINK,
             attributes: 0,
+            windows: None,
         };
         write_find_data(&mut data as *mut WIN32_FIND_DATAW, &symfile);
         assert_eq!(data.dwFileAttributes, 0x420);
@@ -4132,6 +4180,7 @@ mod tests {
                 len: 0,
                 link_kind: 0,
                 attributes: 0,
+                windows: None,
             },
             FindEntry {
                 name: "pure".to_string(),
@@ -4139,6 +4188,7 @@ mod tests {
                 len: 0,
                 link_kind: 0,
                 attributes: 0,
+                windows: None,
             },
             FindEntry {
                 name: "stdlib.nimble".to_string(),
@@ -4146,6 +4196,7 @@ mod tests {
                 len: 1234,
                 link_kind: 0,
                 attributes: 0,
+                windows: None,
             },
         ];
         assert_eq!(
@@ -4156,6 +4207,7 @@ mod tests {
                 len: 1234,
                 link_kind: 0,
                 attributes: 0,
+                windows: None,
             }]
         );
     }

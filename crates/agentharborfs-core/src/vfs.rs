@@ -60,12 +60,52 @@ use crate::{
     WindowsOpenTarget,
 };
 
-use crate::{Backstore, LowerFs, ObjectIdentity};
+use crate::{Backstore, LowerFs, ObjectIdentity, ObjectMetadata};
 #[cfg(feature = "events")]
 use crate::{EventKind, EventSink, SubscriptionId};
 
 // Import proto types for interpose operations
 use agentharborfs_proto::messages::{StatData, StatfsData, TimespecData};
+
+/// POSIX seconds and nanoseconds since 1970 as a `FILETIME` (100 ns since
+/// 1601-01-01 UTC); 0 before 1601.
+fn unix_to_filetime(secs: i64, nsec: u32) -> u64 {
+    /// 100 ns intervals from 1601-01-01 to 1970-01-01.
+    const EPOCH_DIFF: i64 = 116_444_736_000_000_000;
+    secs.saturating_mul(10_000_000)
+        .saturating_add(i64::from(nsec / 100))
+        .saturating_add(EPOCH_DIFF)
+        .max(0) as u64
+}
+
+/// The four times of an [`ObjectMetadata`] record as a node keeps them;
+/// `None` when one is before 1970.
+fn file_times_of(m: &ObjectMetadata) -> Option<FileTimes> {
+    let (atime, atime_nsec) = filetime_to_unix(m.last_access_time)?;
+    let (mtime, mtime_nsec) = filetime_to_unix(m.last_write_time)?;
+    let (ctime, ctime_nsec) = filetime_to_unix(m.change_time)?;
+    let (birthtime, birthtime_nsec) = filetime_to_unix(m.creation_time)?;
+    let secs = |s: u64| i64::try_from(s).ok();
+    Some(FileTimes {
+        atime: secs(atime)?,
+        atime_nsec,
+        mtime: secs(mtime)?,
+        mtime_nsec,
+        ctime: secs(ctime)?,
+        ctime_nsec,
+        birthtime: secs(birthtime)?,
+        birthtime_nsec,
+    })
+}
+
+/// A `FILETIME` (100 ns since 1601-01-01 UTC) as POSIX seconds and
+/// nanoseconds since 1970; `None` for one before 1970.
+fn filetime_to_unix(time: u64) -> Option<(u64, u32)> {
+    /// 100 ns intervals from 1601-01-01 to 1970-01-01.
+    const EPOCH_DIFF: u64 = 116_444_736_000_000_000;
+    let since = time.checked_sub(EPOCH_DIFF)?;
+    Some((since / 10_000_000, (since % 10_000_000) as u32 * 100))
+}
 
 /// The most links one path may cross before resolution gives up with
 /// `FsError::TooManySymlinks` — also how a link cycle ends.  Windows allows
@@ -1737,19 +1777,25 @@ impl FsCore {
     }
 
     /// Give the backstore copy of the lower-layer object at `vfs_path` that
-    /// object's Windows attributes (`Local-Sandboxing-on-Windows.md` § 1.2):
-    /// a copy-up keeps a read-only, hidden, system, not-content-indexed or
-    /// temporary file what it was, as it keeps its data.
+    /// object's Windows attributes and four times
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2, § 5.8 "File attributes",
+    /// "File size and times"): a copy-up keeps a read-only, hidden, system,
+    /// not-content-indexed or temporary file what it was, as it keeps its
+    /// data — and keeps its times, which the copy is otherwise made with
+    /// anew, so an object the session has only read reports, once an open
+    /// has copied it up, the times it reported before and the host reports.
     ///
     /// In interpose mode the copy **is** where the branch keeps the object's
     /// attributes, as it keeps its data and times: the forwarded handle is
     /// on it, so `GetFileInformationByHandle` and `SetFileAttributesW` read
     /// and set them there and the file system enforces them (a read-only
     /// copy refuses a write open and a delete), and
-    /// [`Self::interposed_file_attributes`] reads them back for path queries
-    /// and listings. Best-effort: a copy whose attributes cannot be set keeps
-    /// the ones it was made with. A no-op off Windows and outside interpose
-    /// mode, where no copy is a host file of its own.
+    /// [`Self::interposed_object_metadata`] and
+    /// [`Self::listing_object_metadata`] read them back for by-name queries
+    /// and listings. The times are set last: setting the attributes changes
+    /// the change time. Best-effort: a copy whose attributes or times cannot
+    /// be set keeps the ones it was made with. A no-op off Windows and
+    /// outside interpose mode, where no copy is a host file of its own.
     fn copy_lower_attributes_to_upper(&self, vfs_path: &Path) {
         #[cfg(windows)]
         {
@@ -1759,18 +1805,64 @@ impl FsCore {
             let Some(lower) = self
                 .lower_fs
                 .as_deref()
-                .and_then(|lower_fs| lower_fs.file_attributes(vfs_path).ok().flatten())
+                .and_then(|lower_fs| lower_fs.metadata(vfs_path).ok().flatten())
             else {
                 return;
             };
             if let Some(upper) = self.backstore_path_for_vfs_path(vfs_path) {
-                if let Err(error) = crate::win_host_object::set_attributes(&upper, lower) {
-                    debug!(?upper, lower, %error, "copy-up: could not give the copy its attributes");
+                if let Err(error) = crate::win_host_object::set_attributes(&upper, lower.attributes)
+                {
+                    debug!(?upper, lower.attributes, %error, "copy-up: could not give the copy its attributes");
+                }
+                let times = crate::win_host_object::Times {
+                    creation: lower.creation_time,
+                    last_access: lower.last_access_time,
+                    last_write: lower.last_write_time,
+                    change: lower.change_time,
+                };
+                if let Err(error) = crate::win_host_object::set_times(&upper, times) {
+                    debug!(?upper, %error, "copy-up: could not give the copy its times");
                 }
             }
         }
         #[cfg(not(windows))]
         let _ = vfs_path;
+    }
+
+    /// Run `copy_up`, which makes the backstore object at `upper` (and any
+    /// directory above it that is missing), and keep the times of the
+    /// nearest directory above `upper` that was already there as they were:
+    /// a copy-up is not a change the session made, and on the host the
+    /// directory was not touched — but adding an entry to a directory sets
+    /// its last write and change times (§ 5.8 "File size and times"). The
+    /// directories the copy-up makes are given the lower directories' times
+    /// when they are registered ([`Self::copy_lower_attributes_to_upper`]).
+    /// Off Windows and outside interpose mode, `copy_up` alone.
+    fn keeping_parent_times<T>(&self, upper: &Path, copy_up: impl FnOnce() -> T) -> T {
+        #[cfg(windows)]
+        {
+            if !self.config.interpose.enabled {
+                return copy_up();
+            }
+            let parent = upper.ancestors().skip(1).find(|dir| dir.is_dir());
+            let saved = parent.and_then(|dir| {
+                crate::win_host_object::query(dir)
+                    .ok()
+                    .map(|object| (dir.to_path_buf(), object.times()))
+            });
+            let result = copy_up();
+            if let Some((dir, times)) = saved {
+                if let Err(error) = crate::win_host_object::set_times(&dir, times) {
+                    debug!(?dir, %error, "copy-up: could not keep the directory's times");
+                }
+            }
+            result
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = upper;
+            copy_up()
+        }
     }
 
     /// Give the backstore object an interposed open has just created at
@@ -2262,12 +2354,23 @@ impl FsCore {
         if attrs.is_symlink {
             if let Ok(crate::LowerObject::Link { target, kind }) = lower_fs.lookup(path) {
                 let link_id = self.create_symlink_node(target, kind)?;
+                // The link's own four times, as the host keeps them: its
+                // record has the change time `std`'s metadata lacks (its
+                // "ctime" is the creation time on Windows), and the node is
+                // where a link's times are kept from now on
+                // (`link_node_metadata`; § 5.8 "File size and times").
+                let times = lower_fs
+                    .metadata(path)
+                    .ok()
+                    .flatten()
+                    .and_then(|m| file_times_of(&m))
+                    .unwrap_or(attrs.times);
                 {
                     let mut nodes = self.nodes.lock().unwrap();
                     if let Some(node) = nodes.get_mut(&link_id) {
                         node.uid = effective_uid;
                         node.gid = effective_gid;
-                        node.times = attrs.times;
+                        node.times = times;
                         node.stable_ino = Some(stable_ino);
                         node.host_identity = host_identity;
                     }
@@ -4569,75 +4672,163 @@ impl FsCore {
             .collect()
     }
 
-    /// The Windows `FILE_ATTRIBUTE_*` bits of the workspace object `path`
-    /// names in `branch` (a path of the branch, as
-    /// [`Self::object_identity_in_branch`] takes it), as the host reports an
-    /// object's own (`Local-Sandboxing-on-Windows.md` § 1.2): a lower-layer
-    /// object nothing in the session has copied up reports the host
-    /// object's; an object of the branch reports its copy's in the backstore,
-    /// where an interposed copy-up put the host object's
-    /// ([`Self::copy_lower_attributes_to_upper`]), an interposed create the
-    /// open's, and where the session's own changes are made — through the
-    /// forwarded handle, on that copy. The branch root is the workspace
-    /// directory the program reaches it as, and reports that directory's.
+    /// What a Windows open of the workspace object `path` names in `branch`
+    /// reports of it besides its identity — its `FILE_ATTRIBUTE_*` bits,
+    /// size, allocation size and four times ([`ObjectMetadata`]) — and so
+    /// what every by-name query of it reports (`Local-Sandboxing-on-Windows.md`
+    /// § 1.2, § 5.8 "File attributes", "File size and times"). `path` is a
+    /// path of the branch, as [`Self::object_identity_in_branch`] takes it.
     ///
-    /// `None` when the platform has no such attributes (everywhere but
+    /// One record per object, kept where the object keeps its data: a
+    /// lower-layer object nothing in the session has copied up reports the
+    /// host object's; an object of the branch reports its copy's in the
+    /// backstore, which the session's forwarded handle is on — so a write,
+    /// truncation or time change made through that handle, which the
+    /// overlay's node never sees, is what the next query reports. The
+    /// interposed copy-up gave the copy the host object's attributes
+    /// ([`Self::copy_lower_attributes_to_upper`]), an interposed create the
+    /// open's. The branch root is the workspace directory the program
+    /// reaches it as, and reports that directory's.
+    ///
+    /// `None` when the platform keeps no such record (everywhere but
     /// Windows), for an object with no copy of its own (outside interpose
-    /// mode, or a link node — whose attributes are the link's), and for a
-    /// name that does not exist; the caller then reports what the object's
-    /// kind implies.
+    /// mode, or a link node — whose record is the link's), and for a name
+    /// that does not exist; the caller then reports what the object's kind
+    /// and its `stat` imply.
+    pub fn object_metadata_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> Option<ObjectMetadata> {
+        let user_opt = self.user_for_process(pid);
+        let is_root = path.components().all(|c| matches!(c, std::path::Component::RootDir));
+        match self.resolve_path_impl(branch, path, user_opt) {
+            Ok(_) if is_root => self.lower_fs.as_ref()?.metadata(path).ok().flatten(),
+            Ok((node_id, _)) => match self.link_node_metadata(node_id) {
+                Some(link) => Some(ObjectMetadata {
+                    attributes: self.upper_metadata(path).map_or(0, |m| m.attributes),
+                    ..link
+                }),
+                None => self.upper_metadata(path),
+            },
+            Err(FsError::NotFound) => {
+                if !self.lower_visible_in_branch(branch, path) {
+                    return None;
+                }
+                self.lower_fs.as_ref()?.metadata(path).ok().flatten()
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// The record of a link node of the branch ([`ObjectMetadata`]): the
+    /// link's own times — a host link's, copied up with it, or those of the
+    /// link the session made — and no size of its own; its attributes are
+    /// the caller's to fill in (0 here). A link node's copy in the backstore
+    /// is only the empty placeholder an open of the link itself is served on
+    /// ([`Self::fd_open_windows_resolve_target`]), which is given these
+    /// times at every open of the link (`give_placeholder_the_links_times`).
+    /// `None` for a node that is no link, and off Windows.
+    fn link_node_metadata(&self, node_id: NodeId) -> Option<ObjectMetadata> {
+        if !cfg!(windows) {
+            return None;
+        }
+        let nodes = self.nodes.lock().unwrap();
+        let node = nodes.get(&node_id)?;
+        if !matches!(node.kind, NodeKind::Symlink { .. }) {
+            return None;
+        }
+        let t = node.times;
+        Some(ObjectMetadata {
+            attributes: 0,
+            size: 0,
+            allocation_size: 0,
+            creation_time: unix_to_filetime(t.birthtime, t.birthtime_nsec),
+            last_access_time: unix_to_filetime(t.atime, t.atime_nsec),
+            last_write_time: unix_to_filetime(t.mtime, t.mtime_nsec),
+            change_time: unix_to_filetime(t.ctime, t.ctime_nsec),
+        })
+    }
+
+    /// Give the placeholder at `upper` that an open of the link node
+    /// `node_id` itself is served on the link's times
+    /// ([`Self::link_node_metadata`]), so the handle reports what a listing
+    /// and a by-name query of the link report. Called at every open of the
+    /// link itself. Best-effort; off Windows a no-op.
+    fn give_placeholder_the_links_times(&self, upper: &Path, node_id: NodeId) {
+        #[cfg(windows)]
+        if let Some(link) = self.link_node_metadata(node_id) {
+            let times = crate::win_host_object::Times {
+                creation: link.creation_time,
+                last_access: link.last_access_time,
+                last_write: link.last_write_time,
+                change: link.change_time,
+            };
+            if let Err(error) = crate::win_host_object::set_times(upper, times) {
+                debug!(?upper, %error, "could not give a link's placeholder its times");
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (upper, node_id);
+    }
+
+    /// The Windows `FILE_ATTRIBUTE_*` bits of the workspace object `path`
+    /// names in `branch`: those of [`Self::object_metadata_in_branch`].
     pub fn file_attributes_in_branch(
         &self,
         branch: BranchId,
         pid: &PID,
         path: &Path,
     ) -> Option<u32> {
-        let user_opt = self.user_for_process(pid);
-        let is_root = path.components().all(|c| matches!(c, std::path::Component::RootDir));
-        match self.resolve_path_impl(branch, path, user_opt) {
-            Ok(_) if is_root => self.lower_fs.as_ref()?.file_attributes(path).ok().flatten(),
-            Ok(_) => self.upper_file_attributes(path),
-            Err(FsError::NotFound) => {
-                if !self.lower_visible_in_branch(branch, path) {
-                    return None;
-                }
-                self.lower_fs.as_ref()?.file_attributes(path).ok().flatten()
-            }
-            Err(_) => None,
-        }
+        self.object_metadata_in_branch(branch, pid, path).map(|m| m.attributes)
     }
 
-    /// [`Self::file_attributes_in_branch`] for each of `names` in the
-    /// directory `dir`, in order, from at most two listings — the
-    /// directory's copy in the backstore for the entries of the branch, the
-    /// lower directory for the others — not from one query per entry.
-    pub fn child_file_attributes_in_branch(
+    /// [`Self::object_metadata_in_branch`] for each of `names` in the
+    /// directory `dir`, in order, as a listing of `dir` reports them: from
+    /// at most two listings — the directory's copy in the backstore for the
+    /// entries of the branch, the lower directory for the others — not from
+    /// one query per entry. A listing is the file system's own answer, so an
+    /// entry reports what the host's listing of the same object would: on
+    /// NTFS, a file still being written as its directory entry last
+    /// recorded it.
+    pub fn child_metadata_in_branch(
         &self,
         branch: BranchId,
         pid: &PID,
         dir: &Path,
         names: &[&str],
-    ) -> Vec<Option<u32>> {
+    ) -> Vec<Option<ObjectMetadata>> {
         let user_opt = self.user_for_process(pid);
         let cs = self.case_sensitivity();
-        let listing_of = |entries: Vec<(String, u32)>| -> HashMap<String, u32> {
-            entries
-                .into_iter()
-                .map(|(name, attributes)| (crate::casefold::fold_key(&name, cs), attributes))
-                .collect()
-        };
-        let mut upper: Option<HashMap<String, u32>> = None;
-        let mut lower: Option<HashMap<String, u32>> = None;
+        let listing_of =
+            |entries: Vec<(String, ObjectMetadata)>| -> HashMap<String, ObjectMetadata> {
+                entries
+                    .into_iter()
+                    .map(|(name, metadata)| (crate::casefold::fold_key(&name, cs), metadata))
+                    .collect()
+            };
+        let mut upper: Option<HashMap<String, ObjectMetadata>> = None;
+        let mut lower: Option<HashMap<String, ObjectMetadata>> = None;
         names
             .iter()
             .map(|name| {
                 let path = dir.join(name);
                 let key = crate::casefold::fold_key(name, cs);
                 match self.resolve_path_impl(branch, &path, user_opt.clone()) {
-                    Ok(_) => upper
-                        .get_or_insert_with(|| listing_of(self.upper_dir_file_attributes(dir)))
-                        .get(&key)
-                        .copied(),
+                    Ok((node_id, _)) => {
+                        let listed = upper
+                            .get_or_insert_with(|| listing_of(self.upper_dir_metadata(dir)))
+                            .get(&key)
+                            .copied();
+                        match self.link_node_metadata(node_id) {
+                            Some(link) => Some(ObjectMetadata {
+                                attributes: listed.map_or(0, |m| m.attributes),
+                                ..link
+                            }),
+                            None => listed,
+                        }
+                    }
                     Err(FsError::NotFound) => {
                         if !self.lower_visible_in_branch(branch, &path) {
                             return None;
@@ -4645,7 +4836,7 @@ impl FsCore {
                         let lower_fs = self.lower_fs.as_ref()?;
                         lower
                             .get_or_insert_with(|| {
-                                listing_of(lower_fs.file_attributes_in(dir).unwrap_or_default())
+                                listing_of(lower_fs.metadata_in(dir).unwrap_or_default())
                             })
                             .get(&key)
                             .copied()
@@ -4656,17 +4847,17 @@ impl FsCore {
             .collect()
     }
 
-    /// The attributes of the backstore copy of the branch object at
-    /// `vfs_path` ([`Self::file_attributes_in_branch`]); `None` outside
-    /// interpose mode, off Windows, or when the object has no copy.
-    fn upper_file_attributes(&self, vfs_path: &Path) -> Option<u32> {
+    /// What an open of the backstore copy of the branch object at
+    /// `vfs_path` reports ([`Self::object_metadata_in_branch`]); `None`
+    /// outside interpose mode, off Windows, or when the object has no copy.
+    fn upper_metadata(&self, vfs_path: &Path) -> Option<ObjectMetadata> {
         #[cfg(windows)]
         {
             if !self.config.interpose.enabled {
                 return None;
             }
             let upper = self.backstore_path_for_vfs_path(vfs_path)?;
-            crate::win_host_object::attributes(&upper).ok()
+            crate::win_host_object::query(&upper).ok().map(|object| object.metadata())
         }
         #[cfg(not(windows))]
         {
@@ -4675,10 +4866,10 @@ impl FsCore {
         }
     }
 
-    /// The attributes of the entries of the backstore copy of the branch
-    /// directory `vfs_dir`, from one listing; empty where
-    /// [`Self::upper_file_attributes`] has none.
-    fn upper_dir_file_attributes(&self, vfs_dir: &Path) -> Vec<(String, u32)> {
+    /// What a listing of the backstore copy of the branch directory
+    /// `vfs_dir` reports of its entries, from one listing; empty where
+    /// [`Self::upper_metadata`] has none.
+    fn upper_dir_metadata(&self, vfs_dir: &Path) -> Vec<(String, ObjectMetadata)> {
         #[cfg(windows)]
         {
             if !self.config.interpose.enabled {
@@ -4688,7 +4879,15 @@ impl FsCore {
                 return Vec::new();
             };
             crate::win_host_object::list_dir(&upper)
-                .map(|entries| entries.into_iter().map(|e| (e.name, e.attributes)).collect())
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .map(|e| {
+                            let metadata = e.metadata();
+                            (e.name, metadata)
+                        })
+                        .collect()
+                })
                 .unwrap_or_default()
         }
         #[cfg(not(windows))]
@@ -4698,29 +4897,41 @@ impl FsCore {
         }
     }
 
-    /// The Windows `FILE_ATTRIBUTE_*` bits of the object an interposed
-    /// process names `path` (a host path; links of the branch followed but
-    /// a final one, as [`Self::lstat`] takes it) — what its path queries
-    /// (`GetFileAttributesW`, `NtQueryAttributesFile`) report. A workspace
-    /// object's are [`Self::file_attributes_in_branch`]; an object outside
-    /// the workspace is the host's own and reports the host's (an
-    /// overlay-backed cache entry its copy's once it has one). `None` as
-    /// there, and for a blacklisted path.
-    pub fn interposed_file_attributes(&self, pid: &PID, path: &Path) -> Option<u32> {
+    /// What a Windows open of the object an interposed process names
+    /// `path` reports of it ([`ObjectMetadata`]; `path` a host path, links
+    /// of the branch followed but a final one, as [`Self::lstat`] takes it)
+    /// — what its by-name queries (`GetFileAttributes{,Ex}W`,
+    /// `NtQuery{,Full}AttributesFile`) report; `NtQueryInformationByName`
+    /// reads the same host object ([`Self::queried_by_name`]).
+    /// A workspace object's is [`Self::object_metadata_in_branch`]; an
+    /// object outside the workspace is the host's own and reports the
+    /// host's (an overlay-backed cache entry its copy's once it has one).
+    /// `None` as there, and for a blacklisted path.
+    pub fn interposed_object_metadata(&self, pid: &PID, path: &Path) -> Option<ObjectMetadata> {
         let expanded = self.expand_links_for(pid, path, false).ok()?;
-        self.interposed_file_attributes_expanded(pid, &expanded)
+        self.interposed_object_metadata_expanded(pid, &expanded)
     }
 
-    /// The body of [`Self::interposed_file_attributes`], on a path whose
+    /// The Windows `FILE_ATTRIBUTE_*` bits of the object an interposed
+    /// process names `path`: those of [`Self::interposed_object_metadata`].
+    pub fn interposed_file_attributes(&self, pid: &PID, path: &Path) -> Option<u32> {
+        self.interposed_object_metadata(pid, path).map(|m| m.attributes)
+    }
+
+    /// The body of [`Self::interposed_object_metadata`], on a path whose
     /// branch links but a final one are already followed.
-    fn interposed_file_attributes_expanded(&self, pid: &PID, expanded: &Path) -> Option<u32> {
+    fn interposed_object_metadata_expanded(
+        &self,
+        pid: &PID,
+        expanded: &Path,
+    ) -> Option<ObjectMetadata> {
         let branch = self.branch_for_process(pid);
         if self.config.interpose.enabled {
             match self.classify_path(branch, expanded) {
                 PathCategory::Blacklisted => return None,
                 PathCategory::Workspace => {}
                 PathCategory::OverlayBackedCache => {
-                    return self.host_file_attributes(
+                    return self.host_object_metadata(
                         &self
                             .interpose_upper_path(expanded)
                             .ok()
@@ -4730,12 +4941,12 @@ impl FsCore {
                     );
                 }
                 PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
-                    return self.host_file_attributes(expanded);
+                    return self.host_object_metadata(expanded);
                 }
             }
         }
         let vfs_path = self.effective_vfs_path(expanded).ok()?;
-        self.file_attributes_in_branch(branch, pid, &vfs_path)
+        self.object_metadata_in_branch(branch, pid, &vfs_path)
     }
 
     /// What a query of the object an interposed process names `path` **by
@@ -4831,11 +5042,12 @@ impl FsCore {
         })
     }
 
-    /// `GetFileAttributesW` of the host object at `path`; `None` off Windows.
-    fn host_file_attributes(&self, path: &Path) -> Option<u32> {
+    /// What an open of the host object at `path` reports; `None` off
+    /// Windows.
+    fn host_object_metadata(&self, path: &Path) -> Option<ObjectMetadata> {
         #[cfg(windows)]
         {
-            crate::win_host_object::attributes(path).ok()
+            crate::win_host_object::query(path).ok().map(|object| object.metadata())
         }
         #[cfg(not(windows))]
         {
@@ -4844,16 +5056,16 @@ impl FsCore {
         }
     }
 
-    /// The attributes of the objects the entries of the directory handle
-    /// `handle_id` name ([`Self::child_file_attributes_in_branch`]), for
+    /// What a listing reports of the objects the entries of the directory
+    /// handle `handle_id` name ([`Self::child_metadata_in_branch`]), for
     /// `names` — the entries a listing of it returned — in order; `None`
     /// for each entry of a listing outside the workspace.
-    pub fn listing_file_attributes(
+    pub fn listing_object_metadata(
         &self,
         pid: &PID,
         handle_id: HandleId,
         names: &[&str],
-    ) -> FsResult<Vec<Option<u32>>> {
+    ) -> FsResult<Vec<Option<ObjectMetadata>>> {
         let listed = {
             let handles = self.handles.lock().unwrap();
             match &handles.get(&handle_id).ok_or(FsError::InvalidArgument)?.kind {
@@ -4863,10 +5075,25 @@ impl FsCore {
         };
         Ok(match listed {
             Some((branch, dir)) if !names.is_empty() => {
-                self.child_file_attributes_in_branch(branch, pid, &dir, names)
+                self.child_metadata_in_branch(branch, pid, &dir, names)
             }
             _ => vec![None; names.len()],
         })
+    }
+
+    /// The attributes of the objects the entries of the directory handle
+    /// `handle_id` name: those of [`Self::listing_object_metadata`].
+    pub fn listing_file_attributes(
+        &self,
+        pid: &PID,
+        handle_id: HandleId,
+        names: &[&str],
+    ) -> FsResult<Vec<Option<u32>>> {
+        Ok(self
+            .listing_object_metadata(pid, handle_id, names)?
+            .into_iter()
+            .map(|m| m.map(|m| m.attributes))
+            .collect())
     }
 
     /// A node's [`ObjectIdentity`]: the host object it was copied up from,
@@ -9791,12 +10018,23 @@ impl FsCore {
                     // placeholder of the link's type — never a reparse
                     // point, so the kernel has nothing to follow — and the
                     // caller reports it as the link (`reparse_tag`).
-                    ensure_parent(&upper_path)?;
-                    if kind.is_directory() {
-                        std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
-                    } else if std::fs::symlink_metadata(&upper_path).is_err() {
-                        std::fs::File::create(&upper_path).map_err(FsError::Io)?;
+                    if std::fs::symlink_metadata(&upper_path).is_err() {
+                        self.keeping_parent_times(&upper_path, || {
+                            ensure_parent(&upper_path)?;
+                            if kind.is_directory() {
+                                std::fs::create_dir_all(&upper_path).map_err(FsError::Io)
+                            } else {
+                                std::fs::File::create(&upper_path).map(drop).map_err(FsError::Io)
+                            }
+                        })?;
                     }
+                    // Every time, not only when the placeholder is made: the
+                    // node is where the link's times are kept, and they can
+                    // change after the placeholder was (a link copied up
+                    // with its host link's times, a link the session set
+                    // times on), so the handle reports what a listing and a
+                    // query by name of the link report now.
+                    self.give_placeholder_the_links_times(&upper_path, node_id);
                     return Ok((upper_path, Some(false)));
                 }
                 if is_dir {
@@ -9897,8 +10135,10 @@ impl FsCore {
                         // initially empty; readdir merges upper +
                         // lower minus whiteouts at enumeration time.
                         if attrs.is_dir {
-                            ensure_parent(&upper_path)?;
-                            std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+                            self.keeping_parent_times(&upper_path, || {
+                                ensure_parent(&upper_path)?;
+                                std::fs::create_dir_all(&upper_path).map_err(FsError::Io)
+                            })?;
                             let _ =
                                 self.register_lower_copyup_node(&pid_struct, path, vfs_rel, &attrs);
                             return Ok((upper_path, Some(false)));
@@ -9911,12 +10151,14 @@ impl FsCore {
                             .ok_or(FsError::InvalidArgument)?;
                         let lower_path =
                             lower_root.join(vfs_rel.strip_prefix("/").unwrap_or(vfs_rel));
-                        ensure_parent(&upper_path)?;
                         // The specified copy-up ladder — clone, then
                         // bounded copy, then decline.  Replaces a bare
                         // size gate that returned `Unsupported` (→ EIO)
                         // and never consulted reflink at all.
-                        self.fd_open_copy_up(&lower_path, &upper_path, attrs.len, true)?;
+                        self.keeping_parent_times(&upper_path, || {
+                            ensure_parent(&upper_path)?;
+                            self.fd_open_copy_up(&lower_path, &upper_path, attrs.len, true)
+                        })?;
                         // Register the new upper node so subsequent
                         // resolve_path() calls see it as an upper entry
                         // rather than re-copying from lower.  We do this
@@ -13732,21 +13974,56 @@ impl FsCore {
         self.lstat_expanded(pid, &expanded)
     }
 
-    /// [`Self::lstat`] with the object's Windows attributes
-    /// ([`Self::interposed_file_attributes`]), from one walk of the path —
-    /// what an interposed path query (`GetFileAttributesW`,
-    /// `NtQueryAttributesFile`) reports.
+    /// [`Self::lstat`] with what a Windows open of the object reports of
+    /// it ([`Self::interposed_object_metadata`]: attributes, size,
+    /// allocation size, times), from one walk of the path — what an
+    /// interposed by-name query (`GetFileAttributes{,Ex}W`,
+    /// `NtQuery{,Full}AttributesFile`) reports.
+    pub fn lstat_with_object_metadata(
+        &self,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<(StatData, Option<ObjectMetadata>)> {
+        let expanded = self.expand_links_for(pid, path, false)?;
+        let mut stat = self.lstat_expanded(pid, &expanded)?;
+        let metadata = self.interposed_object_metadata_expanded(pid, &expanded);
+        // One record: the POSIX answer says what the open says too. The
+        // overlay's node does not see a write through the forwarded handle
+        // (the size it reported was the lower file's, or 0).
+        if let Some(m) = metadata {
+            let kind = stat.st_mode & 0o170000;
+            if kind != 0o040000 && kind != 0o120000 {
+                stat.st_size = m.size;
+                stat.st_blocks = m.allocation_size.div_ceil(512);
+            }
+            for (time, (secs, nsec)) in [
+                (
+                    m.last_access_time,
+                    (&mut stat.st_atime, &mut stat.st_atime_nsec),
+                ),
+                (
+                    m.last_write_time,
+                    (&mut stat.st_mtime, &mut stat.st_mtime_nsec),
+                ),
+                (m.change_time, (&mut stat.st_ctime, &mut stat.st_ctime_nsec)),
+            ] {
+                if let Some(since_epoch) = filetime_to_unix(time) {
+                    (*secs, *nsec) = since_epoch;
+                }
+            }
+        }
+        Ok((stat, metadata))
+    }
+
+    /// [`Self::lstat`] with the object's Windows attributes: those of
+    /// [`Self::lstat_with_object_metadata`].
     pub fn lstat_with_file_attributes(
         &self,
         pid: &PID,
         path: &Path,
     ) -> FsResult<(StatData, Option<u32>)> {
-        let expanded = self.expand_links_for(pid, path, false)?;
-        let stat = self.lstat_expanded(pid, &expanded)?;
-        Ok((
-            stat,
-            self.interposed_file_attributes_expanded(pid, &expanded),
-        ))
+        self.lstat_with_object_metadata(pid, path)
+            .map(|(stat, metadata)| (stat, metadata.map(|m| m.attributes)))
     }
 
     /// The body of [`Self::lstat`], on a path whose branch links but a final

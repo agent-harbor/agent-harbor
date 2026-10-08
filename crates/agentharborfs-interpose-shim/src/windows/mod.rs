@@ -33,6 +33,7 @@ pub mod kbp_fallback;
 pub mod links;
 pub mod log;
 pub mod nt_hooks;
+pub mod object_metadata;
 pub mod passed_handles;
 pub mod process_arch;
 pub mod process_hooks;

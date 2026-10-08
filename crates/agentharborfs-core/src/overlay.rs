@@ -291,9 +291,24 @@ impl LowerFs for HostLowerFs {
     }
 
     #[cfg(windows)]
-    fn file_attributes_in(&self, abs_dir: &Path) -> FsResult<Vec<(String, u32)>> {
+    fn metadata(&self, abs_path: &Path) -> FsResult<Option<crate::ObjectMetadata>> {
+        crate::win_host_object::query(&self.to_host_path(abs_path))
+            .map(|object| Some(object.metadata()))
+            .map_err(host_error)
+    }
+
+    #[cfg(windows)]
+    fn metadata_in(&self, abs_dir: &Path) -> FsResult<Vec<(String, crate::ObjectMetadata)>> {
         crate::win_host_object::list_dir(&self.to_host_path(abs_dir))
-            .map(|entries| entries.into_iter().map(|e| (e.name, e.attributes)).collect())
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|e| {
+                        let metadata = e.metadata();
+                        (e.name, metadata)
+                    })
+                    .collect()
+            })
             .map_err(host_error)
     }
 

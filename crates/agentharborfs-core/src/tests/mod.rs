@@ -67,6 +67,12 @@ mod windows_by_name;
 #[cfg(windows)]
 mod windows_rename;
 
+/// The size, allocation size and times of workspace objects in interpose
+/// mode: what an open of the object reports, from where it keeps its data
+/// (§ 5.8 "File size and times").
+#[cfg(windows)]
+mod windows_metadata;
+
 fn test_core() -> FsCore {
     let config = FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,

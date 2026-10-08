@@ -59,8 +59,8 @@ use windows_sys::Win32::Foundation::HANDLE;
 use super::error_map::{
     STATUS_ACCESS_DENIED, STATUS_BUFFER_OVERFLOW, STATUS_DAEMON_UNREACHABLE,
     STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
-    STATUS_NO_MORE_FILES, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
-    posix_errno_to_ntstatus,
+    STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_COLLISION, STATUS_SUCCESS,
+    STATUS_UNSUCCESSFUL, posix_errno_to_ntstatus,
 };
 use super::handle_map::PendingDirEntry;
 use super::log::{Outcome, log_hook_str};
@@ -1429,10 +1429,12 @@ stackable_hooks::hook! {
 }
 
 /// Shared core for the two attribute-query hooks. Returns
-/// `(NTSTATUS, Option<(StatData, attributes)>)` — on success the stat
-/// snapshot and the object's attributes as the daemon reports them
-/// (`LstatResponse::file_attributes`) are in the second element; on error
-/// the second element is None and the NTSTATUS carries the failure code.
+/// `(NTSTATUS, Option<(StatData, attributes, metadata)>)` — on success the
+/// stat snapshot, the object's attributes and what an open of it reports of
+/// its size and times, as the daemon reports them
+/// (`LstatResponse::file_attributes`, `LstatResponse::windows`), are in the
+/// second element; on error the second element is None and the NTSTATUS
+/// carries the failure code.
 ///
 /// Emits a structured log line under the calling API's name; the caller
 /// is responsible only for filling the result struct (`FILE_BASIC_INFORMATION`
@@ -1443,7 +1445,11 @@ unsafe fn nt_query_attrs_via_daemon(
     abs_path: &str,
 ) -> (
     NTSTATUS,
-    Option<(agentharborfs_proto::messages::StatData, u32)>,
+    Option<(
+        agentharborfs_proto::messages::StatData,
+        u32,
+        Option<agentharborfs_proto::messages::WindowsMetadata>,
+    )>,
 ) {
     // `lstat`: like NTFS, the attribute queries describe a link itself, not
     // its target (Windows-Sandbox-Transparency M2).
@@ -1453,7 +1459,7 @@ unsafe fn nt_query_attrs_via_daemon(
             log_hook_str(api, Some(raw_path), Some(abs_path), "Stat", Outcome::Ok);
             (
                 STATUS_SUCCESS,
-                Some((stat_resp.stat, stat_resp.file_attributes)),
+                Some((stat_resp.stat, stat_resp.file_attributes, stat_resp.windows)),
             )
         }
         Some(Ok(ref resp @ Response::Error(_))) => {
@@ -1490,16 +1496,17 @@ unsafe fn nt_query_attrs_via_daemon(
     }
 }
 
-/// Populate a `FILE_BASIC_INFORMATION` from a daemon `StatData`.
+/// Populate a `FILE_BASIC_INFORMATION` with what an open of the object
+/// reports (`super::object_metadata::queried`).
 fn fill_basic_info(
     out: &mut FILE_BASIC_INFORMATION,
-    stat: &agentharborfs_proto::messages::StatData,
+    reported: &agentharborfs_proto::messages::WindowsMetadata,
     file_attributes: u32,
 ) {
-    out.CreationTime = unix_to_filetime_64(stat.st_ctime, stat.st_ctime_nsec);
-    out.LastAccessTime = unix_to_filetime_64(stat.st_atime, stat.st_atime_nsec);
-    out.LastWriteTime = unix_to_filetime_64(stat.st_mtime, stat.st_mtime_nsec);
-    out.ChangeTime = unix_to_filetime_64(stat.st_ctime, stat.st_ctime_nsec);
+    out.CreationTime = reported.creation_time as i64;
+    out.LastAccessTime = reported.last_access_time as i64;
+    out.LastWriteTime = reported.last_write_time as i64;
+    out.ChangeTime = reported.change_time as i64;
     out.FileAttributes = file_attributes;
 }
 
@@ -1548,9 +1555,10 @@ stackable_hooks::hook! {
         }
 
         let (status, maybe_stat) = nt_query_attrs_via_daemon("NtQueryAttributesFile", &raw_path, &abs_path);
-        if let Some((stat, reported)) = maybe_stat {
-            let file_attributes = super::links::file_attributes_for(&stat, &abs_path, reported);
-            unsafe { fill_basic_info(&mut *FileInformation, &stat, file_attributes); }
+        if let Some((stat, attributes, windows)) = maybe_stat {
+            let file_attributes = super::links::file_attributes_for(&stat, &abs_path, attributes);
+            let reported = super::object_metadata::queried(&stat, windows);
+            unsafe { fill_basic_info(&mut *FileInformation, &reported, file_attributes); }
             STATUS_SUCCESS
         } else {
             status
@@ -1601,24 +1609,19 @@ stackable_hooks::hook! {
         }
 
         let (status, maybe_stat) = nt_query_attrs_via_daemon("NtQueryFullAttributesFile", &raw_path, &abs_path);
-        if let Some((mut stat, reported)) = maybe_stat {
-            let file_attributes = super::links::file_attributes_for(&stat, &abs_path, reported);
-            if super::links::stat_is_link(&stat) {
-                stat.st_size = 0; // a link has no data of its own
-            }
+        if let Some((stat, attributes, windows)) = maybe_stat {
+            let file_attributes = super::links::file_attributes_for(&stat, &abs_path, attributes);
+            // What an open of the object reports, a link no size of its
+            // own (§ 5.8 "File size and times"; `object_metadata`).
+            let reported = super::object_metadata::queried(&stat, windows);
             unsafe {
                 let out = &mut *FileInformation;
-                out.CreationTime = unix_to_filetime_64(stat.st_ctime, stat.st_ctime_nsec);
-                out.LastAccessTime = unix_to_filetime_64(stat.st_atime, stat.st_atime_nsec);
-                out.LastWriteTime = unix_to_filetime_64(stat.st_mtime, stat.st_mtime_nsec);
-                out.ChangeTime = unix_to_filetime_64(stat.st_ctime, stat.st_ctime_nsec);
-                out.EndOfFile = stat.st_size as i64;
-                // Allocation size — round up to the daemon-reported block
-                // size, defaulting to a 4 KiB granularity when the daemon
-                // doesn't carry one.
-                let blksize = if stat.st_blksize == 0 { 4096 } else { stat.st_blksize as u64 };
-                let blocks_needed = stat.st_size.div_ceil(blksize);
-                out.AllocationSize = (blocks_needed * blksize) as i64;
+                out.CreationTime = reported.creation_time as i64;
+                out.LastAccessTime = reported.last_access_time as i64;
+                out.LastWriteTime = reported.last_write_time as i64;
+                out.ChangeTime = reported.change_time as i64;
+                out.EndOfFile = reported.size as i64;
+                out.AllocationSize = reported.allocation_size as i64;
                 out.FileAttributes = file_attributes;
             }
             STATUS_SUCCESS
@@ -2612,6 +2615,11 @@ pub(crate) struct DirEntryView {
     /// which the entry is listed with (`links::listing_attributes`); `0`
     /// when the daemon does not know them.
     pub attributes: u32,
+    /// What an open of the object reports of its size and times
+    /// (`DirEntry::windows`), which the entry is listed with
+    /// (`super::object_metadata::listed`); `None` when the daemon does not
+    /// know it.
+    pub windows: Option<agentharborfs_proto::messages::WindowsMetadata>,
 }
 
 impl From<PendingDirEntry> for DirEntryView {
@@ -2623,6 +2631,7 @@ impl From<PendingDirEntry> for DirEntryView {
             link_kind: e.link_kind,
             file_index: e.file_index,
             attributes: e.attributes,
+            windows: e.windows,
         }
     }
 }
@@ -2636,6 +2645,7 @@ impl From<&DirEntryView> for PendingDirEntry {
             link_kind: e.link_kind,
             file_index: e.file_index,
             attributes: e.attributes,
+            windows: e.windows,
         }
     }
 }
@@ -2719,17 +2729,35 @@ pub(crate) unsafe fn write_one_entry(
     // `FILE_ATTRIBUTE_REPARSE_POINT` (see `links::listing_attributes`).
     let (attrs, ea_size) =
         super::links::listing_attributes(entry.is_dir, entry.link_kind, entry.attributes);
-    let end_of_file = if entry.is_dir || entry.link_kind != 0 {
-        0
-    } else {
-        entry.len as i64
-    };
-    let allocation_size = end_of_file;
+    // Size, allocation size and times: what an open of the object reports
+    // (`Local-Sandboxing-on-Windows.md` § 5.8 "File size and times";
+    // `super::object_metadata`). Until 2026-10-07 the size was the overlay
+    // node's — 0 for a file the session wrote through its forwarded handle —
+    // the allocation size the size, and the times 0.
+    let reported =
+        super::object_metadata::listed(entry.is_dir, entry.link_kind, entry.len, entry.windows);
+    let end_of_file = reported.size as i64;
+    let allocation_size = reported.allocation_size as i64;
 
-    // Zero the header first so unused fields (timestamps we don't
-    // synthesize, AllocationSize on a 0-sized stub, ShortName, etc.)
-    // are deterministic.
+    // Zero the header first so unused fields (ShortName, etc.) are
+    // deterministic.
     unsafe { std::ptr::write_bytes(entry_ptr, 0, name_offset) };
+    // Every class but `FileNamesInformation` has the four times at the same
+    // offsets (8, 16, 24, 32), right after `NextEntryOffset` / `FileIndex`
+    // (ntifs.h `FILE_*_DIR_INFORMATION`).
+    if class != dir_info_class::FILE_NAMES_INFORMATION {
+        for (at, time) in [
+            (8, reported.creation_time),
+            (16, reported.last_access_time),
+            (24, reported.last_write_time),
+            (32, reported.change_time),
+        ] {
+            // SAFETY: the header (`name_offset` > 40 bytes for these
+            // classes) was checked to fit above; unaligned writes, as the
+            // caller's buffer need not be 8-aligned.
+            unsafe { std::ptr::write_unaligned(entry_ptr.add(at).cast::<i64>(), time as i64) };
+        }
+    }
 
     use dir_info_class::*;
     match class {
@@ -3063,6 +3091,7 @@ unsafe fn drain_daemon_dir_entries(fd_id: u64) -> Result<Vec<DirEntryView>, NTST
                         link_kind: e.link_kind,
                         file_index: e.file_index,
                         attributes: e.attributes,
+                        windows: e.windows,
                     });
                 }
             }
@@ -3127,6 +3156,29 @@ fn matches_name_mask(name: &str, mask: &str) -> bool {
         }
     }
     rec(name.as_bytes(), mask.as_bytes())
+}
+
+/// What a directory query that yields no entry answers: the query that
+/// starts a scan, `STATUS_NO_SUCH_FILE` — no name matches the search
+/// pattern — and a later one `STATUS_NO_MORE_FILES`, the scan is drained
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntquerydirectoryfile>,
+/// "Return value"). `FindFirstFile{A,ExA}` reports the first as
+/// `ERROR_FILE_NOT_FOUND`; answering it `STATUS_NO_MORE_FILES` made a find of
+/// a missing workspace name `ERROR_NO_MORE_FILES` (until 2026-10-07).
+///
+/// The shim's listings carry no `.` / `..` entries, which NTFS lists in
+/// every directory but a volume root: a first query whose pattern matches
+/// one of them (`*`, no pattern) found an entry on the host, so it keeps
+/// `STATUS_NO_MORE_FILES` rather than claiming the host would have found
+/// nothing.
+fn empty_query_status(first_query: bool, mask: Option<&str>) -> NTSTATUS {
+    let matches_dot_entries =
+        |mask: &str| matches_name_mask(".", mask) || matches_name_mask("..", mask);
+    if first_query && !mask.is_none_or(matches_dot_entries) {
+        STATUS_NO_SUCH_FILE
+    } else {
+        STATUS_NO_MORE_FILES
+    }
 }
 
 /// Restart the daemon-side directory stream by closing + reopening it.
@@ -3251,7 +3303,7 @@ unsafe fn nt_query_directory_via_daemon(
                 // before its own first entry.  Clear explicitly so the
                 // invariant does not depend on the daemon's id
                 // allocation.
-                super::handle_map::get().set_pending_dir_entries(active_fd_id, Vec::new());
+                super::handle_map::get().restart_dir_scan(active_fd_id);
             }
             Err(status) => {
                 log_hook_str(
@@ -3284,6 +3336,10 @@ unsafe fn nt_query_directory_via_daemon(
         write_iosb(iosb, STATUS_INVALID_PARAMETER, 0);
         return NtQueryDirOutcome::Handled(STATUS_INVALID_PARAMETER);
     }
+
+    // Whether this query starts the scan: one that finds nothing answers
+    // differently from a later one (`empty_query_status`).
+    let first_query = super::handle_map::get().begin_dir_query(active_fd_id);
 
     // Serve anything a previous partial fill left over BEFORE asking
     // the daemon for more — see `fill_buffer_and_retain_surplus` for why
@@ -3351,15 +3407,16 @@ unsafe fn nt_query_directory_via_daemon(
     }
 
     if entries.is_empty() {
+        let status = empty_query_status(first_query, file_name_mask.as_deref());
         log_hook_str(
             api,
             None,
             Some(&original_path),
             "DirRead[no-more]",
-            Outcome::Ok,
+            Outcome::Error(status as u32),
         );
-        write_iosb(iosb, STATUS_NO_MORE_FILES, 0);
-        return NtQueryDirOutcome::Handled(STATUS_NO_MORE_FILES);
+        write_iosb(iosb, status, 0);
+        return NtQueryDirOutcome::Handled(status);
     }
 
     // Format into the caller's buffer (validated above).
@@ -4807,6 +4864,7 @@ mod tests {
             link_kind: 0,
             file_index: 0,
             attributes: 0,
+            windows: None,
         }
     }
 
@@ -5263,6 +5321,85 @@ mod tests {
 
         assert_eq!(end_of_file_at(&buf, 0), 1_048_576);
         assert_eq!(allocation_size_at(&buf, 0), 1_048_576);
+    }
+
+    /// § 5.8 "File size and times": every class that carries them lists an
+    /// entry with the size, allocation size and four times an open of the
+    /// object reports (`DirEntry::windows`) — not the overlay's `len`, which
+    /// is 0 for a file the session wrote through its forwarded handle, and
+    /// not the 0 times every listing reported until 2026-10-07.
+    #[test]
+    fn write_dir_entries_to_buffer_reports_what_an_open_reports() {
+        use agentharborfs_proto::messages::WindowsMetadata;
+        let record = WindowsMetadata {
+            size: 9,
+            allocation_size: 16,
+            creation_time: 0x01dc_3700_0000_0001,
+            last_access_time: 0x01dc_3700_0000_0002,
+            last_write_time: 0x01dc_3700_0000_0003,
+            change_time: 0x01dc_3700_0000_0004,
+        };
+        let entries = vec![DirEntryView {
+            windows: Some(record),
+            ..fake_entry_with_len("written.txt", false, 0)
+        }];
+        use dir_info_class::*;
+        for class in [
+            FILE_DIRECTORY_INFORMATION,
+            FILE_FULL_DIRECTORY_INFORMATION,
+            FILE_BOTH_DIRECTORY_INFORMATION,
+            FILE_ID_BOTH_DIRECTORY_INFORMATION,
+            FILE_ID_FULL_DIRECTORY_INFORMATION,
+            FILE_ID_EXTD_DIRECTORY_INFORMATION,
+            FILE_ID_EXTD_BOTH_DIRECTORY_INFORMATION,
+        ] {
+            let mut buf = vec![0u8; 1024];
+            unsafe {
+                write_dir_entries_to_buffer(buf.as_mut_ptr(), buf.len(), &entries, class, false)
+            }
+            .expect("write should succeed");
+            let at =
+                |offset: usize| i64::from_le_bytes(buf[offset..offset + 8].try_into().unwrap());
+            assert_eq!(
+                [at(8), at(16), at(24), at(32)],
+                [
+                    record.creation_time as i64,
+                    record.last_access_time as i64,
+                    record.last_write_time as i64,
+                    record.change_time as i64,
+                ],
+                "class {class}: the four times"
+            );
+            assert_eq!(
+                (at(40), at(48)),
+                (9, 16),
+                "class {class}: EndOfFile, AllocationSize"
+            );
+        }
+    }
+
+    /// A query that starts a scan and finds nothing is `STATUS_NO_SUCH_FILE`
+    /// (`FindFirstFileA` of a missing name: `ERROR_FILE_NOT_FOUND`), a later
+    /// one `STATUS_NO_MORE_FILES`; a pattern NTFS would have matched with
+    /// `.` / `..`, which the shim does not list, keeps the latter.
+    #[test]
+    fn an_empty_query_that_starts_a_scan_is_no_such_file() {
+        assert_eq!(
+            empty_query_status(true, Some("nope.txt")),
+            STATUS_NO_SUCH_FILE
+        );
+        assert_eq!(empty_query_status(true, Some("*.rs")), STATUS_NO_SUCH_FILE);
+        assert_eq!(
+            empty_query_status(false, Some("nope.txt")),
+            STATUS_NO_MORE_FILES
+        );
+        for dot_matching in [None, Some("*"), Some("*.*"), Some(".*"), Some("")] {
+            assert_eq!(
+                empty_query_status(true, dot_matching),
+                STATUS_NO_MORE_FILES,
+                "{dot_matching:?}"
+            );
+        }
     }
 
     #[test]
