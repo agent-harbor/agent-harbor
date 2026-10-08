@@ -588,6 +588,63 @@ pub enum LinkKind {
     Junction,
 }
 
+/// What a rename may do to an object that already has its new name.
+///
+/// A POSIX `rename(2)` replaces it — a file with a file, an empty directory
+/// with a directory. A Windows rename replaces it only when the caller asks,
+/// and then by NTFS's rules (`Local-Sandboxing-on-Windows.md` § 1.2; the
+/// `FILE_RENAME_INFORMATION_EX` flags,
+/// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information>),
+/// as measured on the host (`rename_probe`, 2026-10-07):
+///
+/// * without `replace_if_exists`, any existing object is a collision
+///   ([`crate::FsError::AlreadyExists`]: `ERROR_ALREADY_EXISTS`,
+///   `STATUS_OBJECT_NAME_COLLISION`) — a directory, a read-only, open or
+///   delete-pending file alike;
+/// * with it and without `posix_semantics`, a file or a directory replaces a
+///   *file*, but not a directory, a read-only file (unless
+///   `ignore_readonly_attribute`) or a file that is open
+///   ([`crate::FsError::AccessDenied`]);
+/// * with POSIX semantics a file replaces a file — an open one too, which
+///   its opens keep reading, unless one of them does not share delete
+///   ([`crate::FsError::Busy`]: `STATUS_SHARING_VIOLATION`) — but not a
+///   directory ([`crate::FsError::IsADirectory`]: `STATUS_FILE_IS_A_DIRECTORY`)
+///   nor a read-only file; a directory replaces only an empty directory
+///   ([`crate::FsError::NotADirectory`] for a file,
+///   [`crate::FsError::DirectoryNotEmpty`] for a directory that is not).
+///
+/// A case-only rename of an object (`a.txt` → `A.TXT`) replaces nothing,
+/// whatever the flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RenameReplace {
+    /// POSIX `rename(2)`.
+    #[default]
+    Posix,
+    /// A Windows rename with these `FILE_RENAME_*` flags.
+    Windows {
+        /// `FILE_RENAME_REPLACE_IF_EXISTS` / `MOVEFILE_REPLACE_EXISTING` /
+        /// `ReplaceIfExists`.
+        replace_if_exists: bool,
+        /// `FILE_RENAME_POSIX_SEMANTICS`.
+        posix_semantics: bool,
+        /// `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`.
+        ignore_readonly_attribute: bool,
+    },
+}
+
+impl RenameReplace {
+    /// The Windows rename `flags` (`FILE_RENAME_*`, as
+    /// `agentharborfs_proto::messages::WindowsRename` carries them) ask for.
+    pub fn windows(flags: u32) -> Self {
+        use agentharborfs_proto::messages::WindowsRename as W;
+        RenameReplace::Windows {
+            replace_if_exists: flags & W::REPLACE_IF_EXISTS != 0,
+            posix_semantics: flags & W::POSIX_SEMANTICS != 0,
+            ignore_readonly_attribute: flags & W::IGNORE_READONLY_ATTRIBUTE != 0,
+        }
+    }
+}
+
 impl LinkKind {
     /// Is the link a directory to the Win32 layer
     /// (`FILE_ATTRIBUTE_DIRECTORY` alongside `FILE_ATTRIBUTE_REPARSE_POINT`)?

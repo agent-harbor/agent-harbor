@@ -1508,13 +1508,69 @@ impl AgentHarborFsDaemon {
             let name = std::ffi::OsString::from(String::from_utf8_lossy(name).into_owned());
             self.shared_opens.delete_pending_at(&name, scope)
         })?;
+        // A Windows rename onto a delete-pending name (from one that is not)
+        // is judged as a rename onto an existing object first.
+        let errno = match request {
+            Request::Rename((_, r)) if pending == r.new_path.as_slice() => match r.windows {
+                Some(windows) => self.rename_onto_delete_pending_errno(pid, &r.old_path, windows),
+                None => agentharborfs_proto::DELETE_PENDING_ERRNO,
+            },
+            _ => agentharborfs_proto::DELETE_PENDING_ERRNO,
+        };
         Some(Response::error(
             format!(
                 "{}: a delete is pending on the object",
                 String::from_utf8_lossy(pending)
             ),
-            Some(agentharborfs_proto::DELETE_PENDING_ERRNO),
+            Some(errno),
         ))
+    }
+
+    /// What the workspace's file system answers a Windows rename (`windows`)
+    /// of `old_path` onto a name with a delete pending, as measured on the
+    /// host (`rename_probe`, `DPF`; `agentharborfs_core::RenameReplace`). NTFS:
+    /// a collision (`STATUS_OBJECT_NAME_COLLISION`) for one that neither
+    /// replaces nor has POSIX semantics, `STATUS_DELETE_PENDING` for every
+    /// other. ReFS: a collision for one that may not replace,
+    /// `STATUS_ACCESS_DENIED` for one that may, and with POSIX semantics
+    /// `STATUS_DELETE_PENDING` for a file and `STATUS_NOT_A_DIRECTORY` for a
+    /// directory, which replaces only a directory.
+    #[cfg(windows)]
+    fn rename_onto_delete_pending_errno(
+        &self,
+        pid: u32,
+        old_path: &[u8],
+        windows: agentharborfs_proto::messages::WindowsRename,
+    ) -> u32 {
+        use agentharborfs_core::error::FsError;
+        use agentharborfs_core::platform::{S_IFDIR, S_IFMT};
+        let refs = self.core.lock().unwrap().lower_volume_is_refs();
+        if !refs {
+            return if windows.replace_if_exists() || windows.posix_semantics() {
+                agentharborfs_proto::DELETE_PENDING_ERRNO
+            } else {
+                fs_error_to_errno(&FsError::AlreadyExists)
+            };
+        }
+        if !windows.replace_if_exists() {
+            return fs_error_to_errno(&FsError::AlreadyExists);
+        }
+        if !windows.posix_semantics() {
+            return fs_error_to_errno(&FsError::AccessDenied);
+        }
+        let old = std::path::PathBuf::from(String::from_utf8_lossy(old_path).into_owned());
+        let source_is_dir = self.registered_pid(pid).is_some_and(|registered| {
+            self.core
+                .lock()
+                .unwrap()
+                .lstat(&registered, &old)
+                .is_ok_and(|stat| stat.st_mode & S_IFMT == S_IFDIR)
+        });
+        if source_is_dir {
+            fs_error_to_errno(&FsError::NotADirectory)
+        } else {
+            agentharborfs_proto::DELETE_PENDING_ERRNO
+        }
     }
 
     /// Process `pid` closed its last HANDLE of the shared open `share_id`,
@@ -5313,21 +5369,33 @@ pub fn handle_client_connection_with_options(
                                     break 'dispatch;
                                 }
 
+                                // A Windows rename replaces only as the caller
+                                // asked, by NTFS's rules; a POSIX one as
+                                // rename(2) does.
+                                let how = rename_req
+                                    .windows
+                                    .map_or(agentharborfs_core::RenameReplace::Posix, |w| {
+                                        agentharborfs_core::RenameReplace::windows(w.flags)
+                                    });
                                 let result = {
                                     let daemon_guard = daemon.lock().unwrap();
                                     let core = daemon_guard.core.lock().unwrap();
-                                    core.rename(&pid, old_path.as_ref(), new_path.as_ref()).map_err(
-                                        |e| {
-                                            let errno = rename_error_to_errno(
-                                                &core,
-                                                &pid,
-                                                &e,
-                                                old_path.as_ref(),
-                                                new_path.as_ref(),
-                                            );
-                                            (e, errno)
-                                        },
+                                    core.rename_with(
+                                        &pid,
+                                        old_path.as_ref(),
+                                        new_path.as_ref(),
+                                        how,
                                     )
+                                    .map_err(|e| {
+                                        let errno = rename_error_to_errno(
+                                            &core,
+                                            &pid,
+                                            &e,
+                                            old_path.as_ref(),
+                                            new_path.as_ref(),
+                                        );
+                                        (e, errno)
+                                    })
                                 };
                                 match result {
                                     Ok(()) => {

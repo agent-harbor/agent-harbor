@@ -833,6 +833,42 @@ fn test_fd_open_carries_the_windows_open_on_request() {
     }
 }
 
+/// A Windows rename carries whether it may replace an existing name, an
+/// open file and a read-only file (`FILE_RENAME_INFORMATION_EX` flags); a
+/// POSIX rename carries none of it, and replaces as `rename(2)` does.
+#[test]
+fn test_rename_carries_the_windows_rename_on_request() {
+    use agentharborfs_proto::messages::WindowsRename;
+    let all = WindowsRename::with_flags(
+        WindowsRename::REPLACE_IF_EXISTS
+            | WindowsRename::POSIX_SEMANTICS
+            | WindowsRename::IGNORE_READONLY_ATTRIBUTE,
+    );
+    assert!(all.replace_if_exists() && all.posix_semantics() && all.ignore_readonly_attribute());
+    let none = WindowsRename::default();
+    assert!(!none.replace_if_exists() && !none.posix_semantics());
+    for (request, want) in [
+        (Request::rename("C:/w/a".into(), "C:/w/b".into()), None),
+        (
+            Request::rename_windows("C:/w/a".into(), "C:/w/b".into(), none),
+            Some(none),
+        ),
+        (
+            Request::rename_windows("C:/w/a".into(), "C:/w/b".into(), all),
+            Some(all),
+        ),
+    ] {
+        match Request::from_ssz_bytes(&request.as_ssz_bytes()).expect("round-trip") {
+            Request::Rename((_, r)) => {
+                assert_eq!(r.old_path, b"C:/w/a");
+                assert_eq!(r.new_path, b"C:/w/b");
+                assert_eq!(r.windows, want);
+            }
+            other => panic!("expected Rename, got {:?}", other),
+        }
+    }
+}
+
 /// Wire-format pins for a delete pending read by name (2026-10-07,
 /// `Local-Sandboxing-on-Windows.md` § 5.8 "A delete pending"): `ShareOpen`
 /// is appended after `SetSharedDelete` in both unions, `SetSharedDelete`

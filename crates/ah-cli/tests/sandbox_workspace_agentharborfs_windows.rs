@@ -11885,15 +11885,20 @@ fn delete_pending_cases() -> Vec<(String, String, bool, bool)> {
 /// left once every handle is closed, are compared with a host run of the
 /// probe on identical objects; the host workspace is unchanged.
 ///
-/// Two gaps of their own are left out of the comparison, and reported in
-/// the context: the cases where another open holds the object when the
-/// open that marked it is closed (`*_OTHER_OPEN`: the session completes the
+/// A gap of its own is left out of the comparison, and reported in the
+/// context: the cases where another open holds the object when the open
+/// that marked it is closed (`*_OTHER_OPEN`: the session completes the
 /// delete at that close —
-/// `issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.org`),
-/// and `MOVE_TO`, a `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, which
-/// the host refuses `ERROR_ALREADY_EXISTS` for any existing name and the
-/// session lets replace a file
-/// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`).
+/// `issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.org`).
+/// `MOVE_TO`, a `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, which the
+/// host refuses `ERROR_ALREADY_EXISTS` for any existing name, is compared
+/// since the session renames replacing only as asked (2026-10-08,
+/// [`e2e_windows_sandbox_a_rename_replaces_only_as_on_the_host`]). A
+/// directory renamed through the handle that holds its delete is refused
+/// `ERROR_ACCESS_DENIED` in the session, as ReFS refuses it, where NTFS says
+/// `ERROR_FILE_NOT_FOUND`; on an NTFS host that cell is reported in the
+/// context (agent-harbor-pm
+/// `issues/2026-10-08-a-delete-pending-directory-renamed-through-its-handle-is-refused-where-ntfs-says-not-found.md`).
 ///
 /// Until this test's commit every by-name read reported a delete-pending
 /// object present, a create or a replacing rename onto its name took it, a
@@ -12010,8 +12015,16 @@ fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() 
             ));
         }
         for (key, want) in &host_keys {
-            // The two gaps of their own (see the doc comment).
-            if key.contains("_OTHER_OPEN_") || key.ends_with("_MOVE_TO") {
+            // The gaps of their own (see the doc comment).
+            if key.contains("_OTHER_OPEN_") {
+                continue;
+            }
+            const DELETE_PENDING_RENAME: &str = "agent-harbor-pm issues/2026-10-08-a-delete-pending-directory-renamed-through-its-handle-is-refused-where-ntfs-says-not-found.md";
+            if key.as_str() == "DP_D_SELF_RENAME_HELD" && want.as_str() == "ERR:2" {
+                contexts.push(format!(
+                    "({label}) {key}={:?}: the host (NTFS) says ERR:2, a known gap: {DELETE_PENDING_RENAME}",
+                    sandboxed.get(*key)
+                ));
                 continue;
             }
             let got = sandboxed.get(*key).map(String::as_str).unwrap_or("<missing>");
@@ -14486,30 +14499,23 @@ fn e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host() {
 /// counts it as a violation once it matches the host again, so the fix that
 /// closes the issue removes its rule here.
 fn crt_known_gap(rest: &str) -> Option<&'static str> {
-    const RENAME_REPLACES: &str =
-        "issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org";
     const LISTING_SIZE: &str = "agent-harbor-pm issues/2026-10-07-a-workspace-directory-listing-reports-a-file-the-session-wrote-as-empty.md";
     const NO_MORE_FILES: &str = "agent-harbor-pm issues/2026-10-07-a-narrow-find-of-a-missing-workspace-name-reports-no-more-files.md";
-    const TRAILING_SEPARATOR: &str = "agent-harbor-pm issues/2026-10-07-findfirstfilew-of-a-workspace-directory-with-a-trailing-separator-lists-it.md";
     let (runtime, rest) = rest.split_once('_')?;
     let (entry, case) = rest.split_once('_')?;
-    // A rename onto `b.txt` replaces it; the next case's source is then gone.
-    if matches!(entry, "RENAME" | "WRENAME")
-        && matches!(case, "ONTO_EXISTING" | "FILE" | "FINAL_MOVED_TXT" | "LIST")
-    {
-        return Some(RENAME_REPLACES);
-    }
-    // msvcrt.dll's `stat` family answers from a find of the path.
+    // msvcrt.dll's `stat` family answers from a find of the path. The wide
+    // entries answer as the host since the shim serves the query by name
+    // (7a9c6706c): their `FILE`, `RO` and `DIR_SLASH` cells match.
     if runtime == "MSVCRT"
         && matches!(
             entry,
             "STAT32" | "WSTAT32" | "STAT64" | "WSTAT64" | "STATI64" | "WSTATI64"
         )
     {
+        let wide = entry.starts_with('W');
         return match case {
-            "FILE" | "RO" => Some(LISTING_SIZE),
+            "FILE" | "RO" if !wide => Some(LISTING_SIZE),
             "MISSING" => Some(NO_MORE_FILES),
-            "DIR_SLASH" if entry.starts_with('W') => Some(TRAILING_SEPARATOR),
             _ => None,
         };
     }
@@ -15839,6 +15845,496 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
     assert!(
         violations.is_empty(),
         "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
+/// The pm issue a rename cell of `rename_probe` that does not yet behave as
+/// on the host is recorded in, for class `class` (`WS`, `WSB`, `CARVE`) and
+/// the cell `rest` (`<API>_<SRC>_<TGT>[_<what>]`); `None` for every cell that
+/// must.
+fn rename_known_gap(class: &str, rest: &str) -> Option<&'static str> {
+    const SHARE_MODES: &str = "agent-harbor-pm issues/2026-10-08-a-workspace-open-that-does-not-share-delete-does-not-stop-a-posix-rename-replacing-it.md";
+    const CARVE_OUT: &str = "agent-harbor-pm issues/2026-10-08-a-rename-in-a-carve-out-is-judged-by-the-winfsp-volume-not-by-the-host.md";
+    const FIND_SPELLING: &str = "agent-harbor-pm issues/2026-10-08-findfirstfilew-of-a-workspace-name-spelled-in-another-case-reports-that-spelling.md";
+    let mut parts = rest.splitn(4, '_');
+    let (api, _src, target) = (parts.next()?, parts.next()?, parts.next()?);
+    match class {
+        // What an empty carve-out directory holds is read by listing it.
+        "CARVE" if target == "EDIR" && rest.ends_with("_DST") => Some(EMPTY_DIR_OUTSIDE),
+        // The spelling a name is stored with is read with `FindFirstFileW`
+        // of the name spelled in another case.
+        "WS" | "WSB" if target == "OCASE" && rest.ends_with("_DST") => Some(FIND_SPELLING),
+        "WS" | "WSB" if matches!(api, "SFIXRP" | "NTXRP") && target == "OPENX" => Some(SHARE_MODES),
+        "CARVE" if api.starts_with("SFIX") || api.starts_with("NTX") => Some(CARVE_OUT),
+        "CARVE" if target == "DPF" => Some(CARVE_OUT),
+        "CARVE"
+            if matches!(api, "MFX0" | "MFXC" | "MF" | "MFP0" | "SFI0" | "NT0")
+                && matches!(target, "OPEN" | "OPENX") =>
+        {
+            Some(CARVE_OUT)
+        }
+        "CARVE" if api == "NTR" && target == "ROF" => Some(CARVE_OUT),
+        _ => None,
+    }
+}
+
+/// Every file under `dir` (relative path, `/`-separated) and its content,
+/// and every directory (`<path>/`): what is on the host there.
+fn tree_snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(next) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(dir)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if path.is_dir() {
+                out.insert(format!("{rel}/"), String::new());
+                stack.push(path);
+            } else {
+                out.insert(rel, std::fs::read_to_string(&path).unwrap_or_default());
+            }
+        }
+    }
+    out
+}
+
+/// Clear the read-only attribute of everything `rename_probe seed` made
+/// read-only under `dir`, so the temporary directory can be removed.
+fn clear_read_only(dir: &std::path::Path) {
+    for rel in tree_snapshot(dir).into_keys() {
+        let path = dir.join(rel.trim_end_matches('/'));
+        if let Ok(meta) = std::fs::metadata(&path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                let _ = std::fs::set_permissions(&path, perms);
+            }
+        }
+    }
+}
+
+/// The pm issue an empty directory outside the workspace (a carve-out, a
+/// read-only directory) is recorded in: it lists as not found.
+const EMPTY_DIR_OUTSIDE: &str = "agent-harbor-pm issues/2026-10-08-an-empty-directory-outside-the-workspace-lists-as-not-found.md";
+
+/// Whether `sandbox` differs from `want` only as [`EMPTY_DIR_OUTSIDE`]
+/// records: an empty directory read as `D{ERR:2}` where the host reads
+/// `D{}`.
+fn empty_dir_gap(sandbox: &str, want: &str) -> bool {
+    match (sandbox.strip_suffix("|D{ERR:2}"), want.strip_suffix("|D{}")) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Whether a rename result is a refusal of a change the class may not make.
+fn rename_refused(result: &str) -> bool {
+    matches!(
+        result,
+        "ERR:5" | "ERR:open:5" | "ERR:hold:5" | "ERR:0xc0000022"
+    )
+}
+
+/// The entries of a [`tree_snapshot`] of a workspace that are its own: not
+/// git's, nor the sandbox's scoped temporary directory.
+fn workspace_entries(
+    tree: std::collections::BTreeMap<String, String>,
+) -> std::collections::BTreeMap<String, String> {
+    tree.into_iter()
+        .filter(|(k, _)| !k.starts_with(".git/") && !k.starts_with(".ah-tmp"))
+        .collect()
+}
+
+/// **A rename replaces an existing name only when the caller asks, and then
+/// by NTFS's rules, as on the host** (`Local-Sandboxing-on-Windows.md`
+/// § 1.2 transparency; `MoveFileExW`,
+/// <https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-movefileexw>;
+/// `FILE_RENAME_INFORMATION{,_EX}`,
+/// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information>).
+///
+/// `rename_probe run` renames with every API and flag combination —
+/// `MoveFileExW` (no flags, `MOVEFILE_REPLACE_EXISTING`,
+/// `MOVEFILE_COPY_ALLOWED` as the C runtime's `rename` passes), `MoveFileW`,
+/// `MoveFileWithProgressW`, `SetFileInformationByHandle(FileRenameInfo{,Ex})`
+/// and `NtSetInformationFile(FileRenameInformation{,Ex})` with and without
+/// replace, POSIX semantics and ignore-read-only — a file and a directory
+/// holding a file onto a missing name, a file, a read-only file, an empty
+/// and a non-empty directory, a delete-pending file, a file held open with
+/// and without `FILE_SHARE_DELETE`, its own name in another case and another
+/// file's name in another case; and reports each result, what an open of
+/// the target held across the rename reads, and what both names hold before
+/// and after. On the interpose transport (§ 5.8 map on) and the WinFsp
+/// transport, in a workspace directory seeded on the host (`WS`) and one the
+/// session made (`WSB`), and in a `--mount-rw` carve-out (`CARVE`), every
+/// answer is the host's for identical objects but the cells
+/// [`rename_known_gap`] names; in a read-only directory (`RO`) every rename
+/// is refused and changes nothing. A move between the workspace and a
+/// read-only directory (`XWR`, `XRW`) writes to the read-only directory and
+/// is refused; one between the workspace and a carve-out (`XWC`, `XCW`) is
+/// refused today (agent-harbor-pm
+/// `issues/2026-10-08-a-move-between-the-workspace-and-a-carve-out-is-refused.md`):
+/// each must either do what the host does or be refused and change nothing.
+/// The host workspace and the read-only directory are unchanged afterwards.
+/// This test runs the workspace classes;
+/// [`e2e_windows_sandbox_a_rename_outside_the_workspace_replaces_only_as_on_the_host`]
+/// the others.
+///
+/// Measured before the fix, on `agents` @ e8fa7e428 (both transports alike):
+/// 469 of the 1152 cells of each workspace class differed from the host —
+/// every rename that may not replace replaced a file, a directory replaced
+/// an empty directory, a replacing rename replaced a read-only and an open
+/// file, a file onto a directory's name failed `ERROR_ACCESS_DENIED` where
+/// the host collides, a directory onto a file failed `ERROR_DIRECTORY`
+/// (267), and a case-only rename left a file unreadable
+/// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`,
+/// closed by this test's commit).
+#[test]
+fn e2e_windows_sandbox_a_rename_replaces_only_as_on_the_host() {
+    rename_matrix_against_the_host("a_rename_replaces_only_as_on_the_host", false);
+}
+
+/// [`e2e_windows_sandbox_a_rename_replaces_only_as_on_the_host`] in a
+/// `--mount-rw` carve-out (`CARVE`) and a read-only directory (`RO`), and for
+/// moves between the workspace and each (`XWC`, `XCW`, `XWR`, `XRW`); a test
+/// of its own so that each stays within the suite's per-test budget.
+#[test]
+fn e2e_windows_sandbox_a_rename_outside_the_workspace_replaces_only_as_on_the_host() {
+    rename_matrix_against_the_host(
+        "a_rename_outside_the_workspace_replaces_only_as_on_the_host",
+        true,
+    );
+}
+
+/// The body of the two rename-matrix tests: the workspace classes (`WS`,
+/// `WSB`), or with `outside` the carve-out, read-only and cross classes.
+fn rename_matrix_against_the_host(test: &str, outside: bool) {
+    const CROSS: [&str; 4] = ["XWC", "XCW", "XWR", "XRW"];
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(test, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_rename_probe"));
+    assert!(
+        probe.exists(),
+        "rename_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let run_probe = |args: &[&std::ffi::OsStr]| -> std::collections::BTreeMap<String, String> {
+        let mut cmd = Command::new(&probe);
+        cmd.args(args);
+        drive_alias_results(&bounded_command::output_bounded(cmd).stdout)
+    };
+    let seed = |src: &std::path::Path, dst: &std::path::Path, set: &str| {
+        let seeded = run_probe(&[
+            "seed".as_ref(),
+            src.as_os_str(),
+            dst.as_os_str(),
+            set.as_ref(),
+        ]);
+        assert_eq!(
+            seeded.get("SEED").map(String::as_str),
+            Some("OK"),
+            "rename_probe seed {} {} {set}",
+            src.display(),
+            dst.display()
+        );
+    };
+
+    // The host's answers, on identical objects: the full set in one
+    // directory, the cross set between two.
+    let host_root = tempfile::tempdir().expect("host scratch");
+    let host_ws = host_root.path().join("ws");
+    std::fs::create_dir_all(&host_ws).expect("host ws");
+    seed(&host_ws, &host_ws, "full");
+    let mut host = run_probe(&[
+        "run".as_ref(),
+        "WS".as_ref(),
+        host_ws.as_os_str(),
+        host_ws.as_os_str(),
+        "full".as_ref(),
+    ]);
+    for key in CROSS.iter().filter(|_| outside) {
+        let (a, b) = (
+            host_root.path().join(key).join("a"),
+            host_root.path().join(key).join("b"),
+        );
+        std::fs::create_dir_all(&a).expect("cross a");
+        std::fs::create_dir_all(&b).expect("cross b");
+        seed(&a, &b, "cross");
+        host.extend(run_probe(&[
+            "run".as_ref(),
+            key.as_ref(),
+            a.as_os_str(),
+            b.as_os_str(),
+            "cross".as_ref(),
+        ]));
+    }
+    clear_read_only(host_root.path());
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    // The host run did what the cells say, or the comparison proves nothing.
+    for (key, want) in [
+        ("WS_MFX0_F_FILE", "ERR:183"),
+        ("WS_MFXR_F_FILE", "OK"),
+        ("WS_MFXR_F_EDIR", "ERR:5"),
+        ("WS_MFXR_F_ROF", "ERR:5"),
+        ("WS_MFXR_F_OPEN", "ERR:5"),
+        ("WS_NTXRP_F_OPEN", "OK"),
+        ("WS_MF_F_CASE", "OK"),
+        ("XWC_MFX0_F_MISS", "OK"),
+    ] {
+        if key.starts_with('X') && !outside {
+            continue;
+        }
+        let got = host.get(key).map(String::as_str);
+        if got != Some(want) {
+            violations.push(format!(
+                "(host) {key}={got:?}: the host should answer {want}"
+            ));
+        }
+    }
+
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let carveout = tempfile::tempdir().expect("carve-out");
+        let readonly = tempfile::tempdir().expect("read-only dir");
+        let (ws_m, ws_b, carve_m, ro_m) = (
+            workspace.path().join("m"),
+            workspace.path().join("b"),
+            carveout.path().join("m"),
+            readonly.path().join("m"),
+        );
+        let seeded: Vec<&PathBuf> = if outside {
+            vec![&carve_m, &ro_m]
+        } else {
+            vec![&ws_m]
+        };
+        for dir in seeded {
+            std::fs::create_dir_all(dir).expect("class dir");
+            seed(dir, dir, "full");
+        }
+        // (key, source directory, target directory) of each cross set.
+        let cross: [(&str, PathBuf, PathBuf); 4] = [
+            (
+                "XWC",
+                workspace.path().join("xwc"),
+                carveout.path().join("xwc"),
+            ),
+            (
+                "XCW",
+                carveout.path().join("xcw"),
+                workspace.path().join("xcw"),
+            ),
+            (
+                "XWR",
+                workspace.path().join("xwr"),
+                readonly.path().join("xwr"),
+            ),
+            (
+                "XRW",
+                readonly.path().join("xrw"),
+                workspace.path().join("xrw"),
+            ),
+        ];
+        for (_, src, dst) in cross.iter().filter(|_| outside) {
+            std::fs::create_dir_all(src).expect("cross src");
+            std::fs::create_dir_all(dst).expect("cross dst");
+            seed(src, dst, "cross");
+        }
+        let ws_before = workspace_entries(tree_snapshot(workspace.path()));
+        let ro_before = tree_snapshot(readonly.path());
+
+        let q = |p: &std::path::Path| bash_single_quote(&p.to_string_lossy());
+        let mut script = format!("P={}; ", bash_single_quote(&path_for_bash(&probe)));
+        if outside {
+            script.push_str(&format!(
+                "\"$P\" run CARVE {c} {c} full; \"$P\" run RO {r} {r} full; ",
+                c = q(&carve_m),
+                r = q(&ro_m),
+            ));
+        } else {
+            script.push_str(&format!(
+                "\"$P\" run WS {m} {m} full; mkdir -p {b}; \"$P\" seed {bw} {bw} full; \
+                 \"$P\" run WSB {bw} {bw} full; ",
+                m = q(&ws_m),
+                b = bash_single_quote(&path_for_bash(&ws_b)),
+                bw = q(&ws_b),
+            ));
+        }
+        for (key, src, dst) in cross.iter().filter(|_| outside) {
+            script.push_str(&format!("\"$P\" run {key} {} {} cross; ", q(src), q(dst)));
+        }
+        script.push_str("echo RENAME_PROBE_DONE");
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .arg("--mount-rw")
+            .arg(carveout.path())
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{test}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sandboxed = drive_alias_results(&output.stdout);
+        if !output.stdout.contains("RENAME_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        if !outside && sandboxed.get("SEED").map(String::as_str) != Some("OK") {
+            violations.push(format!(
+                "({label}) the session could not seed its own directory: {:?}",
+                sandboxed.get("SEED")
+            ));
+        }
+        let got = |key: &str| sandboxed.get(key).map(String::as_str).unwrap_or("<missing>");
+        let mut lines = Vec::new();
+        let mut gaps = 0usize;
+        for (host_key, want) in &host {
+            let Some(rest) = host_key.strip_prefix("WS_") else {
+                continue;
+            };
+            // The workspace (seeded on the host, and made in the session)
+            // and the carve-out answer as the host does.
+            let classes: &[&str] = if outside { &["CARVE"] } else { &["WS", "WSB"] };
+            for &class in classes {
+                let key = format!("{class}_{rest}");
+                let sandbox = got(&key);
+                if sandbox == want {
+                    continue;
+                }
+                if let Some(issue) = rename_known_gap(class, rest) {
+                    gaps += 1;
+                    lines.push(format!(
+                        "  {key}: host={want} sandbox={sandbox} (known gap: {issue})"
+                    ));
+                    continue;
+                }
+                lines.push(format!("  {key}: host={want} sandbox={sandbox}"));
+                violations.push(format!(
+                    "({label}) {key}: the sandbox reports `{sandbox}`, the host `{want}`"
+                ));
+            }
+            if !outside {
+                continue;
+            }
+            // The read-only directory reads as the host does and refuses
+            // every rename, which changes nothing.
+            let key = format!("RO_{rest}");
+            let sandbox = got(&key);
+            let fine = if rest.contains("_BEFORE_") || rest.ends_with("_HELD") {
+                sandbox == want || empty_dir_gap(sandbox, want)
+            } else if let Some(case) = rest.strip_suffix("_SRC") {
+                sandbox == got(&format!("RO_{case}_BEFORE_SRC"))
+            } else if let Some(case) = rest.strip_suffix("_DST") {
+                sandbox == got(&format!("RO_{case}_BEFORE_DST"))
+            } else {
+                rename_refused(sandbox)
+            };
+            if !fine {
+                violations.push(format!(
+                    "({label}) {key}: the read-only directory reports `{sandbox}` (host \
+                     `{want}`): a rename there must be refused and change nothing"
+                ));
+            }
+        }
+        // A move between two classes does what the host does, or is refused
+        // and changes nothing.
+        for (host_key, want) in &host {
+            let Some((class, rest)) = host_key.split_once('_') else {
+                continue;
+            };
+            if !outside || !CROSS.contains(&class) {
+                continue;
+            }
+            if rest.contains("_BEFORE_") {
+                if got(host_key) != want && !empty_dir_gap(got(host_key), want) {
+                    violations.push(format!(
+                        "({label}) {host_key}: the sandbox reads `{}`, the host `{want}`",
+                        got(host_key)
+                    ));
+                }
+                continue;
+            }
+            if rest.ends_with("_SRC") || rest.ends_with("_DST") || rest.ends_with("_HELD") {
+                continue;
+            }
+            let sandbox = got(host_key);
+            // A refusal, whatever its code: the moves the host makes are
+            // refused today (see the doc comment).
+            let refused = sandbox.starts_with("ERR:") && sandbox != want;
+            if refused {
+                gaps += 1;
+            } else if sandbox != want {
+                violations.push(format!(
+                    "({label}) {host_key}: the sandbox reports `{sandbox}`, the host `{want}`"
+                ));
+            }
+            for what in ["SRC", "DST"] {
+                let key = format!("{host_key}_{what}");
+                let expected = if refused {
+                    got(&format!("{host_key}_BEFORE_{what}"))
+                } else {
+                    host.get(&key).map(String::as_str).unwrap_or("<missing>")
+                };
+                if got(&key) != expected && !empty_dir_gap(got(&key), expected) {
+                    violations.push(format!(
+                        "({label}) {key}: `{}` after the move, expected `{expected}`",
+                        got(&key)
+                    ));
+                }
+            }
+        }
+        // Isolation: the host workspace and the read-only directory are as
+        // they were; nothing the session made reached the host.
+        let ws_after = workspace_entries(tree_snapshot(workspace.path()));
+        if ws_after != ws_before {
+            violations.push(format!(
+                "({label}) the session changed the host workspace ({} entries before, {} after)",
+                ws_before.len(),
+                ws_after.len()
+            ));
+        }
+        if tree_snapshot(readonly.path()) != ro_before {
+            violations.push(format!(
+                "({label}) the session changed the read-only directory"
+            ));
+        }
+        for dir in [workspace.path(), carveout.path(), readonly.path()] {
+            clear_read_only(dir);
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}, {gaps} known-gap cell(s)\n{}",
+            output.status_code,
+            capture.display(),
+            lines.join("\n")
+        ));
+    }
+    diag(&format!("[{test}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{test}: {} violation(s):\n{}\n\n{}",
         violations.len(),
         violations.join("\n"),
         contexts.join("\n")

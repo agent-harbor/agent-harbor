@@ -53,7 +53,7 @@
 #![allow(clippy::too_many_arguments)]
 #![allow(unused_doc_comments)]
 
-use agentharborfs_proto::messages::{Request, Response};
+use agentharborfs_proto::messages::{Request, Response, WindowsRename};
 use windows_sys::Win32::Foundation::HANDLE;
 
 use super::error_map::{
@@ -1934,6 +1934,48 @@ pub(crate) unsafe fn extract_rename_target(
     os.into_string().ok()
 }
 
+/// The Windows rename a `FILE_RENAME_INFORMATION` buffer asks for: its
+/// `ReplaceIfExists` (a `BOOLEAN` at offset 0) for `FileRenameInformation`,
+/// or its `Flags` (a `ULONG` at offset 0) for `FileRenameInformationEx`, of
+/// which the daemon judges `FILE_RENAME_REPLACE_IF_EXISTS`,
+/// `FILE_RENAME_POSIX_SEMANTICS` and `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information>).
+/// The Win32 `FILE_RENAME_INFO` of `FileRenameInfo` / `FileRenameInfoEx` has
+/// the same layout. A buffer too short for the field asks for nothing.
+///
+/// Safety: `buf` is NULL or points to at least `length` readable bytes.
+pub(crate) unsafe fn rename_info_request(
+    buf: *const core::ffi::c_void,
+    length: u32,
+    ex: bool,
+) -> WindowsRename {
+    const KNOWN: u32 = WindowsRename::REPLACE_IF_EXISTS
+        | WindowsRename::POSIX_SEMANTICS
+        | WindowsRename::IGNORE_READONLY_ATTRIBUTE;
+    if buf.is_null() {
+        return WindowsRename::default();
+    }
+    if ex {
+        if length < 4 {
+            return WindowsRename::default();
+        }
+        // SAFETY: the caller's buffer holds at least 4 bytes.
+        let flags = unsafe { std::ptr::read_unaligned(buf as *const u32) };
+        WindowsRename::with_flags(flags & KNOWN)
+    } else {
+        if length < 1 {
+            return WindowsRename::default();
+        }
+        // SAFETY: the caller's buffer holds at least 1 byte.
+        let replace = unsafe { *(buf as *const u8) } != 0;
+        WindowsRename::with_flags(if replace {
+            WindowsRename::REPLACE_IF_EXISTS
+        } else {
+            0
+        })
+    }
+}
+
 stackable_hooks::hook! {
     unsafe fn NtSetInformationFile(
         FileHandle: HANDLE,
@@ -2009,7 +2051,15 @@ stackable_hooks::hook! {
                         return STATUS_ACCESS_DENIED;
                     }
                 };
-                let request = Request::rename(original_path.clone(), new_abs.clone());
+                let windows = unsafe {
+                    rename_info_request(
+                        FileInformation,
+                        Length,
+                        cls == file_info_class::FILE_RENAME_INFORMATION_EX,
+                    )
+                };
+                let request =
+                    Request::rename_windows(original_path.clone(), new_abs.clone(), windows);
                 match send_daemon_request(request) {
                     Some(Ok(Response::Rename(_))) => {
                         // Update the HANDLE map's stored path so subsequent
@@ -4123,6 +4173,48 @@ stackable_hooks::hook! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rename buffer asks the daemon for what its first field says:
+    /// `ReplaceIfExists` (a BOOLEAN) for `FileRenameInformation` /
+    /// `FileRenameInfo`, the known `FILE_RENAME_*` flags (a ULONG) for the
+    /// `Ex` classes; a buffer too short for it, or none, asks for nothing.
+    /// Until 2026-10-07 every handle rename was sent as a replacing one
+    /// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`).
+    #[test]
+    fn a_rename_buffer_asks_for_the_replace_its_caller_set() {
+        let ask = |bytes: &[u8], ex: bool| {
+            // SAFETY: the buffer holds `bytes.len()` readable bytes.
+            unsafe { rename_info_request(bytes.as_ptr().cast(), bytes.len() as u32, ex) }
+        };
+        let mut buf = [0u8; 24];
+        assert!(!ask(&buf, false).replace_if_exists());
+        buf[0] = 1;
+        assert_eq!(
+            ask(&buf, false),
+            WindowsRename::with_flags(WindowsRename::REPLACE_IF_EXISTS)
+        );
+        // Ex: REPLACE | POSIX | IGNORE_READONLY, and bits the daemon does
+        // not judge (SUPPRESS_PIN_STATE_INHERITANCE, 0x4) dropped.
+        buf[0..4].copy_from_slice(&(0x1u32 | 0x2 | 0x4 | 0x40).to_le_bytes());
+        assert_eq!(
+            ask(&buf, true),
+            WindowsRename::with_flags(
+                WindowsRename::REPLACE_IF_EXISTS
+                    | WindowsRename::POSIX_SEMANTICS
+                    | WindowsRename::IGNORE_READONLY_ATTRIBUTE
+            )
+        );
+        buf[0..4].copy_from_slice(&0x2u32.to_le_bytes());
+        let posix_only = ask(&buf, true);
+        assert!(posix_only.posix_semantics() && !posix_only.replace_if_exists());
+        assert_eq!(ask(&buf[..3], true), WindowsRename::default());
+        assert_eq!(ask(&[], false), WindowsRename::default());
+        // SAFETY: a NULL buffer is not read.
+        assert_eq!(
+            unsafe { rename_info_request(std::ptr::null(), 24, true) },
+            WindowsRename::default()
+        );
+    }
 
     #[test]
     fn an_nt_open_asks_for_an_inheritable_handle_with_obj_inherit() {

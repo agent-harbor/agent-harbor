@@ -56,7 +56,8 @@ use crate::{
     AgentHarborFsSnapshotIdentifier, AgentHarborFsSnapshotMetadata, Attributes, BackstoreInfo,
     BranchId, BranchInfo, ContentId, DirEntry, FallocateMode, FileMode, FileTimes, FsConfig,
     FsStats, HandleId, LinkKind, LockKind, LockRange, MissingComponent, OpenOptions, QueriedByName,
-    ShareMode, SnapshotId, SnapshotInfoData, SpecialNodeKind, StreamSpec, WindowsOpenTarget,
+    RenameReplace, ShareMode, SnapshotId, SnapshotInfoData, SpecialNodeKind, StreamSpec,
+    WindowsOpenTarget,
 };
 
 use crate::{Backstore, LowerFs, ObjectIdentity};
@@ -1238,6 +1239,199 @@ impl FsCore {
             (false, true) => Err(FsError::IsADirectory),
             _ => Ok(()),
         }
+    }
+
+    /// Whether a Windows rename of an object (a directory when `src_is_dir`)
+    /// may take the name `target.path` from what is there, by NTFS's rules
+    /// ([`RenameReplace`]): nothing there, or a case-only rename, is not
+    /// asked about. What is there is the branch's node, else the lower
+    /// layer's object the branch still shows. The open state of a file is
+    /// [`Self::check_windows_rename_target_open`]'s.
+    fn check_windows_rename_target<F: FnOnce() -> Option<u32>>(
+        &self,
+        src_is_dir: bool,
+        target: WindowsRenameTarget<'_, F>,
+        how: RenameReplace,
+    ) -> FsResult<()> {
+        const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
+        let RenameReplace::Windows {
+            replace_if_exists,
+            posix_semantics,
+            ignore_readonly_attribute,
+        } = how
+        else {
+            return Ok(());
+        };
+        let (is_dir, children) = match target.node {
+            Some(node) => match &node.kind {
+                NodeKind::Directory { children } => (true, Some(children)),
+                // A directory link is a directory to Win32.
+                NodeKind::Symlink { kind, .. } => (kind.is_directory(), None),
+                _ => (false, None),
+            },
+            None => match self.lower_stat_in_branch(target.branch, target.path) {
+                Ok(attrs) => (attrs.is_dir, None),
+                Err(_) => return Ok(()),
+            },
+        };
+        if !replace_if_exists {
+            return Err(FsError::AlreadyExists);
+        }
+        let attributes = target.attributes;
+        let read_only = move || {
+            !is_dir
+                && !ignore_readonly_attribute
+                && attributes().is_some_and(|a| a & FILE_ATTRIBUTE_READONLY != 0)
+        };
+        if !posix_semantics {
+            // A file or a directory replaces a file, and nothing else.
+            if is_dir || read_only() {
+                return Err(FsError::AccessDenied);
+            }
+            return Ok(());
+        }
+        if src_is_dir {
+            if !is_dir {
+                return Err(FsError::NotADirectory);
+            }
+            if self.branch_directory_has_entries(target.branch, target.path, children)? {
+                return Err(FsError::DirectoryNotEmpty);
+            }
+            return Ok(());
+        }
+        if is_dir {
+            return Err(FsError::IsADirectory);
+        }
+        if read_only() {
+            return Err(FsError::AccessDenied);
+        }
+        Ok(())
+    }
+
+    /// Whether a Windows rename may replace the branch file `node` at `new`
+    /// while it is open: on NTFS a replacing rename onto an open file fails
+    /// `STATUS_ACCESS_DENIED`, and one with POSIX semantics replaces it — its
+    /// opens keep the replaced file — unless one of them does not share
+    /// delete (`STATUS_SHARING_VIOLATION`). In an interpose session every
+    /// open of a branch file is an open of its copy in the backstore, so the
+    /// copy's open state is the file's ([`crate::win_host_object::open_state`]).
+    #[cfg(windows)]
+    fn check_windows_rename_target_open(
+        &self,
+        new: &Path,
+        node: Option<&Node>,
+        how: RenameReplace,
+    ) -> FsResult<()> {
+        use crate::win_host_object::OpenState;
+        let RenameReplace::Windows {
+            posix_semantics, ..
+        } = how
+        else {
+            return Ok(());
+        };
+        if !self.config.interpose.enabled
+            || !matches!(node.map(|n| &n.kind), Some(NodeKind::File { .. }))
+        {
+            return Ok(());
+        }
+        let Some(upper) = self.interpose_upper_path(new)? else {
+            return Ok(());
+        };
+        match crate::win_host_object::open_state(&upper) {
+            OpenState::Closed => Ok(()),
+            OpenState::SharesDelete if posix_semantics => Ok(()),
+            OpenState::SharesDelete => Err(FsError::AccessDenied),
+            OpenState::DeniesDelete if posix_semantics => Err(FsError::Busy),
+            OpenState::DeniesDelete => Err(FsError::AccessDenied),
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn check_windows_rename_target_open(
+        &self,
+        _new: &Path,
+        _node: Option<&Node>,
+        _how: RenameReplace,
+    ) -> FsResult<()> {
+        Ok(())
+    }
+
+    /// Rename the backstore copy `old_upper` to `new_upper` in one call that
+    /// replaces what is there — with POSIX semantics, so a copy a sandboxed
+    /// process holds open is replaced as the host replaces an open file
+    /// (the open keeps reading the replaced one), except where a directory
+    /// replaces a file, which NTFS refuses with them — and that renames a
+    /// copy whose name only changes case. `false` when it could not, and the
+    /// caller falls back to removing and renaming.
+    #[cfg(windows)]
+    fn rename_backstore_copy(old_upper: &Path, new_upper: &Path) -> bool {
+        let src_is_dir = fs::symlink_metadata(old_upper).is_ok_and(|m| m.is_dir());
+        let dst_is_file = fs::symlink_metadata(new_upper).is_ok_and(|m| !m.is_dir());
+        let posix = !(src_is_dir && dst_is_file);
+        match crate::win_host_object::rename_replacing(old_upper, new_upper, posix) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::debug!(
+                    "replacing rename of backstore copy {:?} to {:?} failed: {}",
+                    old_upper,
+                    new_upper,
+                    e
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether the volume of the lower layer (the host workspace) is ReFS.
+    /// Where NTFS and ReFS answer a rename differently — a case-only rename
+    /// with POSIX semantics and no replace, a rename onto a delete-pending
+    /// name — the session answers as the workspace's own file system does
+    /// (measured with `rename_probe` on both, 2026-10-08). Every other file
+    /// system is answered as NTFS; one query per volume.
+    pub fn lower_volume_is_refs(&self) -> bool {
+        #[cfg(windows)]
+        {
+            use std::collections::HashMap as StdHashMap;
+            use std::sync::OnceLock;
+            static CACHE: OnceLock<Mutex<StdHashMap<PathBuf, bool>>> = OnceLock::new();
+            let Some(root) = self.config.overlay.lower_root.as_ref() else {
+                return false;
+            };
+            let cache = CACHE.get_or_init(|| Mutex::new(StdHashMap::new()));
+            if let Some(&refs) = cache.lock().unwrap().get(root) {
+                return refs;
+            }
+            let refs = crate::reflink::windows_volume_is_refs(root);
+            cache.lock().unwrap().insert(root.clone(), refs);
+            refs
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    /// Whether a case-only Windows rename (`how`) of an object is refused:
+    /// NTFS answers one with POSIX semantics and without
+    /// `FILE_RENAME_REPLACE_IF_EXISTS` as a collision with the object itself
+    /// (`STATUS_OBJECT_NAME_COLLISION`); ReFS, and every other combination
+    /// on both, renames it.
+    fn case_only_windows_rename_collides(&self, how: RenameReplace) -> bool {
+        matches!(
+            how,
+            RenameReplace::Windows {
+                replace_if_exists: false,
+                posix_semantics: true,
+                ..
+            }
+        ) && !self.lower_volume_is_refs()
+    }
+
+    /// Whether two backstore paths name one object: on Windows, whose
+    /// backstore compares names without case, two spellings of one path.
+    fn backstore_names_one_object(a: &Path, b: &Path) -> bool {
+        cfg!(windows)
+            && crate::casefold::names_equal_ignore_case(&a.to_string_lossy(), &b.to_string_lossy())
     }
 
     /// A directory the branch renamed to `path` holds what it held, and
@@ -14632,8 +14826,22 @@ impl FsCore {
         byte == b'/' || (cfg!(windows) && byte == b'\\')
     }
 
-    /// Rename a node from old path to new path. Fails if destination exists.
+    /// Rename a node from old path to new path, replacing an object at the
+    /// new path as POSIX `rename(2)` does ([`RenameReplace::Posix`]).
     pub fn rename(&self, pid: &PID, old: &Path, new: &Path) -> FsResult<()> {
+        self.rename_with(pid, old, new, RenameReplace::Posix)
+    }
+
+    /// Rename a node from old path to new path, replacing an object at the
+    /// new path only as `how` allows ([`RenameReplace`]): a Windows rename
+    /// replaces only when asked, and then by NTFS's rules.
+    pub fn rename_with(
+        &self,
+        pid: &PID,
+        old: &Path,
+        new: &Path,
+        how: RenameReplace,
+    ) -> FsResult<()> {
         // Links in the branch are followed before classification (M2).
         let (old_expanded, new_expanded) = (
             self.expand_links_for(pid, old, false)?,
@@ -14726,7 +14934,21 @@ impl FsCore {
 
         let branch = self.branch_for_process(pid);
         let src_is_dir = matches!(src_node.kind, NodeKind::Directory { .. });
-        if let Some(dest_node) = &dest_node {
+        if let RenameReplace::Windows { .. } = how {
+            if case_only_rename && self.case_only_windows_rename_collides(how) {
+                return Err(FsError::AlreadyExists);
+            }
+            if !case_only_rename {
+                let lookup = WindowsRenameTarget {
+                    branch,
+                    path: new,
+                    node: dest_node.as_ref(),
+                    attributes: || self.interposed_file_attributes(pid, new),
+                };
+                self.check_windows_rename_target(src_is_dir, lookup, how)?;
+                self.check_windows_rename_target_open(new, dest_node.as_ref(), how)?;
+            }
+        } else if let Some(dest_node) = &dest_node {
             match (&src_node.kind, &dest_node.kind) {
                 (NodeKind::Directory { .. }, NodeKind::Directory { children }) => {
                     // Empty in the branch's merged view, as `rmdir` judges
@@ -14813,28 +15035,43 @@ impl FsCore {
                     if let Some(parent) = new_upper.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
+                    // On Windows the copy is renamed as the session's rename
+                    // was judged: in one call that replaces what is at the
+                    // new name — an open file too, which its opens keep
+                    // reading, as on the host — and keeps the object when
+                    // only the case of its name changes.
+                    #[cfg(windows)]
+                    let renamed = Self::rename_backstore_copy(&old_upper, &new_upper);
+                    #[cfg(not(windows))]
+                    let renamed = false;
                     // Windows std::fs::rename does not replace an existing
                     // destination.  POSIX rename does, and Git's lockfile
                     // protocol relies on `config.lock -> config` replacing
                     // the previous config atomically enough for later opens
-                    // to see the new path.
-                    if old_upper != new_upper {
-                        if let Err(e) = Self::remove_existing_backstore_entry(&new_upper) {
+                    // to see the new path. A case-only rename names the
+                    // source itself at `new_upper` on a case-insensitive
+                    // backstore, which must not be removed.
+                    if !renamed {
+                        if old_upper != new_upper
+                            && !Self::backstore_names_one_object(&old_upper, &new_upper)
+                        {
+                            if let Err(e) = Self::remove_existing_backstore_entry(&new_upper) {
+                                tracing::warn!(
+                                    "Failed to remove destination backstore file before rename {:?}: {}",
+                                    new_upper,
+                                    e
+                                );
+                            }
+                        }
+                        // Rename the physical file
+                        if let Err(e) = std::fs::rename(&old_upper, &new_upper) {
                             tracing::warn!(
-                                "Failed to remove destination backstore file before rename {:?}: {}",
+                                "Failed to rename backstore file from {:?} to {:?}: {}",
+                                old_upper,
                                 new_upper,
                                 e
                             );
                         }
-                    }
-                    // Rename the physical file
-                    if let Err(e) = std::fs::rename(&old_upper, &new_upper) {
-                        tracing::warn!(
-                            "Failed to rename backstore file from {:?} to {:?}: {}",
-                            old_upper,
-                            new_upper,
-                            e
-                        );
                     }
                 }
             }
@@ -15607,6 +15844,19 @@ impl FsCore {
         old: &Path,
         new: &Path,
     ) -> FsResult<()> {
+        self.rename_in_branch_with(branch, pid, old, new, RenameReplace::Posix)
+    }
+
+    /// [`Self::rename_in_branch`], replacing an object at `new` only as `how`
+    /// allows ([`RenameReplace`]).
+    pub fn rename_in_branch_with(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        old: &Path,
+        new: &Path,
+        how: RenameReplace,
+    ) -> FsResult<()> {
         let user_opt = self.user_for_process(pid);
         let (old_node_id, old_parent_info) =
             self.resolve_path_impl(branch, old, user_opt.clone())?;
@@ -15630,12 +15880,42 @@ impl FsCore {
             Some(NodeKind::Directory { .. })
         );
 
+        // A Windows rename replaces only as NTFS would; a case-only rename
+        // of the object replaces nothing.
+        if let RenameReplace::Windows { .. } = how {
+            let case_only = old_parent_id == new_parent_id
+                && old_name != new_name
+                && crate::casefold::names_equal(&old_name, new_name, self.case_sensitivity());
+            if case_only && self.case_only_windows_rename_collides(how) {
+                return Err(FsError::AlreadyExists);
+            }
+            if !case_only {
+                let dest_node = match self.resolve_path_impl(branch, new, user_opt.clone()) {
+                    Ok((id, _)) if id == old_node_id => return Ok(()),
+                    Ok((id, _)) => Some(self.get_node_clone(id)?),
+                    Err(FsError::NotFound) => None,
+                    Err(e) => return Err(e),
+                };
+                let target = WindowsRenameTarget {
+                    branch,
+                    path: new,
+                    node: dest_node.as_ref(),
+                    attributes: || self.file_attributes_in_branch(branch, pid, new),
+                };
+                self.check_windows_rename_target(old_is_dir, target, how)?;
+            }
+        }
+
         // Check if destination exists, and if so, validate type
         // compatibility before letting `move_child_atomically` perform an
         // atomic swap.  Empty-directory-replaces-empty-directory is OK; a
         // destination directory that is not empty in the branch's merged
-        // view is `Busy`.
-        match self.resolve_path_impl(branch, new, user_opt) {
+        // view is `Busy`.  A Windows rename was judged above.
+        let posix_target = match how {
+            RenameReplace::Posix => self.resolve_path_impl(branch, new, user_opt),
+            RenameReplace::Windows { .. } => Err(FsError::InvalidArgument),
+        };
+        match posix_target {
             Ok((new_node_id, _)) => {
                 let children = {
                     let nodes = self.nodes.lock().unwrap();
@@ -16527,6 +16807,16 @@ enum TimestampIntent {
     Now,
     Specific,
     Omit,
+}
+
+/// The object a Windows rename finds at its new name, as
+/// [`FsCore::check_windows_rename_target`] asks about it: the branch's node
+/// there, if any, and how to read its `FILE_ATTRIBUTE_*` bits.
+struct WindowsRenameTarget<'a, F: FnOnce() -> Option<u32>> {
+    branch: BranchId,
+    path: &'a Path,
+    node: Option<&'a Node>,
+    attributes: F,
 }
 
 #[cfg(test)]

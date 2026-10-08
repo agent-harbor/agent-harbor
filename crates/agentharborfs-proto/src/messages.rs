@@ -1643,6 +1643,54 @@ pub struct FstatfsResponse {
 pub struct RenameRequest {
     pub old_path: Vec<u8>,
     pub new_path: Vec<u8>,
+    /// The Windows rename this request carries out, when it is one
+    /// ([`WindowsRename`]): whether the caller let it replace an existing
+    /// name, which a POSIX `rename(2)` always does. `None` for a POSIX
+    /// rename. Appended at the END so the earlier fields keep their wire
+    /// offsets.
+    pub windows: Option<WindowsRename>,
+}
+
+/// What a Windows caller asked a rename for (`Local-Sandboxing-on-Windows.md`
+/// § 1.2): the `FILE_RENAME_INFORMATION_EX` flags it amounts to
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information>).
+/// `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` and
+/// `FILE_RENAME_INFORMATION::ReplaceIfExists` are
+/// [`WindowsRename::REPLACE_IF_EXISTS`]; `MoveFileW`, `MoveFileExW` without
+/// it, and a `ReplaceIfExists` of `FALSE` are no flags at all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Encode, Decode)]
+pub struct WindowsRename {
+    /// `FILE_RENAME_*` flags.
+    pub flags: u32,
+}
+
+impl WindowsRename {
+    /// `FILE_RENAME_REPLACE_IF_EXISTS`: replace an existing file.
+    pub const REPLACE_IF_EXISTS: u32 = 0x1;
+    /// `FILE_RENAME_POSIX_SEMANTICS`: replace a file that is open.
+    pub const POSIX_SEMANTICS: u32 = 0x2;
+    /// `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`: replace a read-only file.
+    pub const IGNORE_READONLY_ATTRIBUTE: u32 = 0x40;
+
+    /// A rename with `flags`.
+    pub const fn with_flags(flags: u32) -> Self {
+        Self { flags }
+    }
+
+    /// Whether it may replace an existing name.
+    pub const fn replace_if_exists(self) -> bool {
+        self.flags & Self::REPLACE_IF_EXISTS != 0
+    }
+
+    /// Whether it may replace an open file.
+    pub const fn posix_semantics(self) -> bool {
+        self.flags & Self::POSIX_SEMANTICS != 0
+    }
+
+    /// Whether it may replace a read-only file.
+    pub const fn ignore_readonly_attribute(self) -> bool {
+        self.flags & Self::IGNORE_READONLY_ATTRIBUTE != 0
+    }
 }
 
 /// Rename response payload (empty on success)
@@ -3106,6 +3154,20 @@ impl Request {
             RenameRequest {
                 old_path: old_path.into_bytes(),
                 new_path: new_path.into_bytes(),
+                windows: None,
+            },
+        ))
+    }
+
+    /// A Windows rename of `old_path` to `new_path` that replaces an
+    /// existing name only as `windows` says ([`WindowsRename`]).
+    pub fn rename_windows(old_path: String, new_path: String, windows: WindowsRename) -> Self {
+        Self::Rename((
+            b"1".to_vec(),
+            RenameRequest {
+                old_path: old_path.into_bytes(),
+                new_path: new_path.into_bytes(),
+                windows: Some(windows),
             },
         ))
     }

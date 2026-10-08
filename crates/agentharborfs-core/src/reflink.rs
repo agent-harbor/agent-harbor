@@ -855,7 +855,7 @@ fn volume_root_for_path(p: &Path) -> Option<PathBuf> {
 /// `supports_reflink_cached` to short-circuit the probe on non-ReFS
 /// volumes (the overwhelmingly common case on Windows boxes).
 #[cfg(target_os = "windows")]
-fn windows_volume_is_refs(path: &Path) -> bool {
+pub(crate) fn windows_volume_is_refs(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "kernel32")]

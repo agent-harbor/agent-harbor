@@ -45,7 +45,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::sync::Mutex;
 
-use agentharborfs_proto::messages::{Request, Response};
+use agentharborfs_proto::messages::{Request, Response, WindowsRename};
 use once_cell::sync::Lazy;
 use windows_sys::Win32::Foundation::{
     CloseHandle as win32_CloseHandle, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, SetLastError,
@@ -1389,13 +1389,31 @@ stackable_hooks::hook! {
     }
 }
 
-/// Shared rename implementation for `MoveFile{Ex,W,WithProgress}W`.
-/// `api` is the structured-log label for the calling hook
-/// (e.g. `"MoveFileExW"`).
+/// `MOVEFILE_REPLACE_EXISTING` (`winbase.h`).
+const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+
+/// The Windows rename a `MoveFile*` call with `flags` asks for: one that
+/// replaces an existing name only with `MOVEFILE_REPLACE_EXISTING`
+/// (<https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-movefileexw>).
+/// The other flags — copying across volumes, a delayed or write-through
+/// move — do not change what a rename within the workspace does.
+pub(super) fn move_file_rename(flags: u32) -> WindowsRename {
+    WindowsRename::with_flags(if flags & MOVEFILE_REPLACE_EXISTING != 0 {
+        WindowsRename::REPLACE_IF_EXISTS
+    } else {
+        0
+    })
+}
+
+/// Shared rename implementation for `MoveFile{Ex,W,WithProgress}W` and
+/// `ReplaceFileW`. `api` is the structured-log label for the calling hook
+/// (e.g. `"MoveFileExW"`); `windows` says whether the rename may replace an
+/// existing name, which the daemon judges as NTFS does.
 unsafe fn rename_via_daemon(
     api: &'static str,
     old_w: *const u16,
     new_w: *const u16,
+    windows: WindowsRename,
 ) -> Option<i32> {
     let old_path = wide_to_string(old_w)?;
     let new_path = wide_to_string(new_w)?;
@@ -1411,7 +1429,7 @@ unsafe fn rename_via_daemon(
 
     let raw_combined = format!("{} -> {}", old_path, new_path);
     let resolved_combined = format!("{} -> {}", old_abs, new_abs);
-    let request = Request::rename(old_abs, new_abs);
+    let request = Request::rename_windows(old_abs, new_abs, windows);
     Some(match send_daemon_request(request) {
         Some(Ok(Response::Rename(_))) => {
             log_hook_str(
@@ -1455,8 +1473,12 @@ stackable_hooks::hook! {
         lpNewFileName: *const u16,
         dwFlags: u32
     ) -> i32 => agentharborfs_MoveFileExW {
-        let _ = dwFlags; // MOVEFILE_REPLACE_EXISTING / etc — daemon's rename already replaces
-        match rename_via_daemon("MoveFileExW", lpExistingFileName, lpNewFileName) {
+        match rename_via_daemon(
+            "MoveFileExW",
+            lpExistingFileName,
+            lpNewFileName,
+            move_file_rename(dwFlags),
+        ) {
             Some(r) => r,
             None => stackable_hooks::call_next!(lpExistingFileName, lpNewFileName, dwFlags),
         }
@@ -1468,7 +1490,8 @@ stackable_hooks::hook! {
         lpExistingFileName: *const u16,
         lpNewFileName: *const u16
     ) -> i32 => agentharborfs_MoveFileW {
-        match rename_via_daemon("MoveFileW", lpExistingFileName, lpNewFileName) {
+        // `MoveFileW` never replaces an existing name.
+        match rename_via_daemon("MoveFileW", lpExistingFileName, lpNewFileName, move_file_rename(0)) {
             Some(r) => r,
             None => stackable_hooks::call_next!(lpExistingFileName, lpNewFileName),
         }
@@ -1483,8 +1506,13 @@ stackable_hooks::hook! {
         lpData: *const core::ffi::c_void,
         dwFlags: u32
     ) -> i32 => agentharborfs_MoveFileWithProgressW {
-        let _ = (lpProgressRoutine, lpData, dwFlags);
-        match rename_via_daemon("MoveFileWithProgressW", lpExistingFileName, lpNewFileName) {
+        let _ = (lpProgressRoutine, lpData);
+        match rename_via_daemon(
+            "MoveFileWithProgressW",
+            lpExistingFileName,
+            lpNewFileName,
+            move_file_rename(dwFlags),
+        ) {
             Some(r) => r,
             None => stackable_hooks::call_next!(
                 lpExistingFileName, lpNewFileName, lpProgressRoutine, lpData, dwFlags
@@ -1507,7 +1535,13 @@ stackable_hooks::hook! {
         // The backup-file step is best-effort and we skip it for now (it
         // doesn't affect the isolation property — any backup file requested
         // is *also* a workspace path and would route through the shim).
-        match rename_via_daemon("ReplaceFileW", lpReplacementFileName, lpReplacedFileName) {
+        // `ReplaceFileW` replaces the file it names, which must exist.
+        match rename_via_daemon(
+            "ReplaceFileW",
+            lpReplacementFileName,
+            lpReplacedFileName,
+            move_file_rename(MOVEFILE_REPLACE_EXISTING),
+        ) {
             Some(r) => r,
             None => stackable_hooks::call_next!(
                 lpReplacedFileName, lpReplacementFileName, lpBackupFileName,
@@ -3300,6 +3334,28 @@ fn current_process_pseudo_handle() -> HANDLE {
 mod tests {
     use super::*;
     use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+
+    /// A `MoveFile*` call may replace an existing name only with
+    /// `MOVEFILE_REPLACE_EXISTING`; the C runtime's `rename`
+    /// (`MOVEFILE_COPY_ALLOWED`) and `MoveFileW` (no flags) may not. Until
+    /// 2026-10-07 the hooks dropped the flags and every move replaced
+    /// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`).
+    #[test]
+    fn a_move_replaces_only_with_movefile_replace_existing() {
+        const MOVEFILE_COPY_ALLOWED: u32 = 0x2;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        for flags in [0, MOVEFILE_COPY_ALLOWED, MOVEFILE_WRITE_THROUGH] {
+            assert!(!move_file_rename(flags).replace_if_exists(), "{flags:#x}");
+        }
+        for flags in [
+            MOVEFILE_REPLACE_EXISTING,
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH,
+        ] {
+            let rename = move_file_rename(flags);
+            assert!(rename.replace_if_exists(), "{flags:#x}");
+            assert!(!rename.posix_semantics(), "{flags:#x}");
+        }
+    }
 
     /// `DuplicateHandle` as a program calls it — through this process's
     /// hook, which the shim's constructors attach in the test binary too.

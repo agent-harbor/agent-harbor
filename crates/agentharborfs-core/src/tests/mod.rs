@@ -62,6 +62,11 @@ mod windows_attributes;
 #[cfg(windows)]
 mod windows_by_name;
 
+/// A Windows rename replaces an existing name only when asked, and then by
+/// NTFS's rules (`RenameReplace`).
+#[cfg(windows)]
+mod windows_rename;
+
 fn test_core() -> FsCore {
     let config = FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,

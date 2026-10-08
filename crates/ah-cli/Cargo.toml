@@ -213,6 +213,16 @@ path = "src/bin/workspace_link_probe.rs"
 name = "drive_alias_probe"
 path = "src/bin/drive_alias_probe.rs"
 
+# Windows-only test helper used by
+# `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs::
+#  e2e_windows_sandbox_a_rename_replaces_only_as_on_the_host`. Renames with
+# every rename API and flag combination onto every kind of existing name and
+# reports the result and what each name holds afterwards
+# (Local-Sandboxing-on-Windows.md § 1.2).
+[[bin]]
+name = "rename_probe"
+path = "src/bin/rename_probe.rs"
+
 # Windows-only test helper implementing the T4 "Interpose zero-overhead"
 # acceptance workload from
 # `specs/AgentHarborFS/AgentHarborFS-Core-Testing.md`:15 —

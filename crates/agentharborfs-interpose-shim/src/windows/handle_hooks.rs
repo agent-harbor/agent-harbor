@@ -249,7 +249,13 @@ stackable_hooks::hook! {
                         return 0;
                     }
                 };
-                let request = Request::rename(original_path.clone(), new_abs.clone());
+                // `ReplaceIfExists`: the rename replaces an existing name only
+                // when asked, as the daemon judges by NTFS's rules.
+                let windows = unsafe {
+                    super::nt_hooks::rename_info_request(lpFileInformation, dwBufferSize, false)
+                };
+                let request =
+                    Request::rename_windows(original_path.clone(), new_abs.clone(), windows);
                 match send_daemon_request(request) {
                     Some(Ok(Response::Rename(_))) => {
                         // Preserve the entry's fd_id / refcount /

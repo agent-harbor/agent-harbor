@@ -611,3 +611,65 @@ fn test_a_process_that_exits_holding_a_disposition_completes_its_delete() {
         None
     );
 }
+
+/// A Windows rename onto a delete-pending name is judged as the workspace's
+/// file system judges it (measured on the host, `rename_probe`'s `DPF`
+/// cases). The fixture has no lower layer, so it is judged as NTFS judges
+/// it: one that neither replaces nor has POSIX semantics collides (`EEXIST`:
+/// `ERROR_ALREADY_EXISTS`, `STATUS_OBJECT_NAME_COLLISION`), every other is
+/// `STATUS_DELETE_PENDING`. A rename from it, and a POSIX rename onto it,
+/// stay delete-pending
+/// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`).
+#[test]
+fn test_a_windows_rename_onto_a_delete_pending_name_is_judged_as_the_file_system_judges_it() {
+    use agentharborfs_proto::DELETE_PENDING_ERRNO;
+    use agentharborfs_proto::messages::WindowsRename;
+    const EEXIST: u32 = 17;
+    let mut d = daemon_with_directory("/pend", UNWATCHABLE_OWNER);
+    assert!(!d.core().lock().unwrap().lower_volume_is_refs());
+    let registered = d.registered_pid(UNWATCHABLE_OWNER).expect("registered");
+    d.core()
+        .lock()
+        .unwrap()
+        .mkdir(&registered, std::path::Path::new("/srcdir"), 0o755)
+        .expect("mkdir");
+    let hold = 29 | (1 << 62);
+    let id = d.share_open(UNWATCHABLE_OWNER, "/pend".into(), 1, hold, true);
+    assert_ne!(id, 0);
+    let onto = |from: &str, flags: u32| {
+        Request::rename_windows(
+            from.to_string(),
+            "/PEND".to_string(),
+            WindowsRename::with_flags(flags),
+        )
+    };
+    let r = WindowsRename::REPLACE_IF_EXISTS;
+    let p = WindowsRename::POSIX_SEMANTICS;
+    for (request, want) in [
+        (onto("/file.txt", 0), EEXIST),
+        (onto("/srcdir", 0), EEXIST),
+        (onto("/file.txt", p), DELETE_PENDING_ERRNO),
+        (onto("/file.txt", r), DELETE_PENDING_ERRNO),
+        (onto("/file.txt", r | p), DELETE_PENDING_ERRNO),
+        (onto("/srcdir", r | p), DELETE_PENDING_ERRNO),
+        (
+            Request::rename("/file.txt".to_string(), "/pend".to_string()),
+            DELETE_PENDING_ERRNO,
+        ),
+        (
+            Request::rename_windows(
+                "/pend".to_string(),
+                "/elsewhere".to_string(),
+                WindowsRename::default(),
+            ),
+            DELETE_PENDING_ERRNO,
+        ),
+    ] {
+        assert_eq!(
+            refused(&d, UNWATCHABLE_OWNER, &request),
+            Some(want),
+            "{request:?}"
+        );
+    }
+    assert!(d.release_shared_open(UNWATCHABLE_OWNER, id, hold, None));
+}

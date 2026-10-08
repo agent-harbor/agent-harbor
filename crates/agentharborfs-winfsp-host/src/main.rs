@@ -4220,7 +4220,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         _context: &Self::FileContext,
         file_name: &U16CStr,
         new_file_name: &U16CStr,
-        _replace_if_exists: bool,
+        replace_if_exists: bool,
     ) -> WinFspResult<()> {
         let _t = op_counters::timed(op_counters::Op::Rename);
         op_counters::record(op_counters::Op::Rename);
@@ -4236,6 +4236,19 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         self.deny_if_readonly_write(&old_resolved)?;
         self.deny_if_readonly_write(&new_resolved)?;
 
+        // WinFsp hands the file system `FileRenameInformation`'s
+        // `ReplaceIfExists` and leaves it to decide whether an existing
+        // name may be replaced (the FSD itself refuses an open target): a
+        // session rename replaces only as NTFS would
+        // (`agentharborfs_core::RenameReplace`; `Local-Sandboxing-on-Windows.md`
+        // § 1.2). The volume does not take `FileRenameInformationEx`, so no
+        // POSIX semantics reach it.
+        let how = agentharborfs_core::RenameReplace::Windows {
+            replace_if_exists,
+            posix_semantics: false,
+            ignore_readonly_attribute: false,
+        };
+
         match (
             resolve_winfsp_path(&old_path, |id| self.branch_prefix_components(id)),
             resolve_winfsp_path(&new_path, |id| self.branch_prefix_components(id)),
@@ -4246,13 +4259,13 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             ) if old_branch == new_branch => {
                 let pid = self.get_client_pid();
                 self.core
-                    .rename_in_branch(old_branch, &pid, &old_rel, &new_rel)
+                    .rename_in_branch_with(old_branch, &pid, &old_rel, &new_rel, how)
                     .map_err(AgentHarborFsWinFsp::map_fs_error)
             }
             (ResolvedPath::WorkspacePath(old_ws), ResolvedPath::WorkspacePath(new_ws)) => {
                 let pid = self.get_client_pid();
                 self.core
-                    .rename(&pid, &old_ws, &new_ws)
+                    .rename_with(&pid, &old_ws, &new_ws, how)
                     .map_err(AgentHarborFsWinFsp::map_fs_error)
             }
             // Spec §5.2 row 4: both ends inside `--mount-rw` carve-outs —
@@ -4269,7 +4282,17 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let new_host = self
                     .passthrough_host_path(new_branch, &new_rel)
                     .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
-                std::fs::rename(&old_host, &new_host).map_err(|e| Self::passthrough_io_error(&e))
+                // The host renames, replacing only as the caller asked and
+                // then by its own rules (a directory, a read-only or an open
+                // file is not replaced), and its NTSTATUS is the answer.
+                win_host_object::rename_as_host(&old_host, &new_host, replace_if_exists).map_err(
+                    |e| match e {
+                        win_host_object::HostRenameError::Open(e) => Self::passthrough_io_error(&e),
+                        win_host_object::HostRenameError::Status(status) => {
+                            FspError::NTSTATUS(status)
+                        }
+                    },
+                )
             }
             _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
         }

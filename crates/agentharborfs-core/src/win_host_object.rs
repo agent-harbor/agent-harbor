@@ -146,13 +146,23 @@ fn wide(path: &Path) -> Vec<u16> {
 /// `std::fs::symlink_metadata` does: no data access, every share mode, so
 /// the open never conflicts with the object's other users.
 fn open(path: &Path, access: u32, flags: u32) -> std::io::Result<Handle> {
+    open_sharing(
+        path,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        flags,
+    )
+}
+
+/// Open `path` for `access`, sharing `share`.
+fn open_sharing(path: &Path, access: u32, share: u32, flags: u32) -> std::io::Result<Handle> {
     let name = wide(path);
     // SAFETY: `name` is NUL-terminated and outlives the call.
     let handle = unsafe {
         CreateFileW(
             name.as_ptr(),
             access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            share,
             std::ptr::null(),
             OPEN_EXISTING,
             flags,
@@ -579,6 +589,165 @@ pub fn link(path: &Path) -> std::io::Result<Option<(String, crate::LinkKind)>> {
     };
     let is_dir = attributes(path)? & FILE_ATTRIBUTE_DIRECTORY != 0;
     Ok(crate::LinkKind::of_reparse_tag(tag, is_dir).map(|kind| (target, kind)))
+}
+
+/// Whether anyone holds the host file at `path` open, as a rename that
+/// replaces it judges it ([`open_state`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenState {
+    /// Not open for its data (or not there).
+    Closed,
+    /// Open, and every open shares delete (`FILE_SHARE_DELETE`).
+    SharesDelete,
+    /// Open by one that does not share delete.
+    DeniesDelete,
+}
+
+/// `ERROR_SHARING_VIOLATION`.
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+/// Whether the host file at `path` is open, told by what an open of it is
+/// refused: an open for its data that shares nothing conflicts with every
+/// open of its data, and an open for `DELETE` that shares everything with
+/// every open that does not share delete
+/// (<https://learn.microsoft.com/windows/win32/fileio/creating-and-opening-files>).
+/// An open for its attributes only is not seen, as it does not take part in
+/// sharing. A file that cannot be opened for another reason (not there, a
+/// read-only file refusing `DELETE`) reads as not open, or as sharing delete.
+pub fn open_state(path: &Path) -> OpenState {
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_DATA;
+    const DELETE: u32 = 0x0001_0000;
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+    match open_sharing(path, FILE_READ_DATA | SYNCHRONIZE, 0, flags) {
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {}
+        _ => return OpenState::Closed,
+    }
+    match open(path, DELETE | SYNCHRONIZE, flags) {
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => OpenState::DeniesDelete,
+        _ => OpenState::SharesDelete,
+    }
+}
+
+/// Rename the host object at `from` to `to` (both absolute) in one call that
+/// replaces an object at `to` — a read-only file too, and, with `posix`, an
+/// open file, which its opens keep reading — and that changes only the case
+/// of a name when `to` is another spelling of `from`:
+/// `SetFileInformationByHandle(FileRenameInfoEx)` with
+/// `FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`
+/// (and `FILE_RENAME_POSIX_SEMANTICS`) on a `DELETE` open of `from`
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information>).
+/// NTFS refuses POSIX semantics where a directory replaces a file.
+pub fn rename_replacing(from: &Path, to: &Path, posix: bool) -> std::io::Result<()> {
+    const DELETE: u32 = 0x0001_0000;
+    /// `FileRenameInfoEx` (`FILE_INFO_BY_HANDLE_CLASS`).
+    const FILE_RENAME_INFO_EX: i32 = 22;
+    const FILE_RENAME_REPLACE_IF_EXISTS: u32 = 0x1;
+    const FILE_RENAME_POSIX_SEMANTICS: u32 = 0x2;
+    const FILE_RENAME_IGNORE_READONLY_ATTRIBUTE: u32 = 0x40;
+    let handle = open(
+        from,
+        DELETE | SYNCHRONIZE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )?;
+    let mut flags = FILE_RENAME_REPLACE_IF_EXISTS | FILE_RENAME_IGNORE_READONLY_ATTRIBUTE;
+    if posix {
+        flags |= FILE_RENAME_POSIX_SEMANTICS;
+    }
+    // FILE_RENAME_INFO (x64): Flags @0, RootDirectory @8 (NULL),
+    // FileNameLength @16 (bytes), FileName @20.
+    let name: Vec<u16> = to.as_os_str().encode_wide().collect();
+    let mut buf = vec![0u8; (20 + name.len() * 2 + 2).max(24)];
+    buf[0..4].copy_from_slice(&flags.to_le_bytes());
+    buf[16..20].copy_from_slice(&((name.len() * 2) as u32).to_le_bytes());
+    for (i, unit) in name.iter().enumerate() {
+        buf[20 + i * 2..22 + i * 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    // SAFETY: `handle` is live and `buf` is a FILE_RENAME_INFO of its length.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
+            handle.0,
+            FILE_RENAME_INFO_EX,
+            buf.as_ptr().cast(),
+            buf.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Why [`rename_as_host`] failed: the open of the object, or the rename's
+/// own `NTSTATUS`, which the caller reports unchanged.
+#[derive(Debug)]
+pub enum HostRenameError {
+    /// `CreateFileW` of the source for `DELETE` failed.
+    Open(std::io::Error),
+    /// `NtSetInformationFile(FileRenameInformation)` failed with this status.
+    Status(i32),
+}
+
+/// Rename the host object at `from` to `to` (both absolute) as a program's
+/// `FileRenameInformation` does on the host — replacing an object at `to`
+/// only when `replace_if_exists`, and then by the host file system's own
+/// rules: `NtSetInformationFile(FileRenameInformation)` on a `DELETE` open of
+/// `from` (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information>).
+/// What a passthrough of a writable carve-out does for a sandboxed rename
+/// (`Local-Sandboxing-on-Windows.md` § 5.2 row 4): the host decides, and its
+/// `NTSTATUS` is the answer.
+pub fn rename_as_host(
+    from: &Path,
+    to: &Path,
+    replace_if_exists: bool,
+) -> Result<(), HostRenameError> {
+    const DELETE: u32 = 0x0001_0000;
+    /// `FileRenameInformation` (`FILE_INFORMATION_CLASS`).
+    const FILE_RENAME_INFORMATION: u32 = 10;
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSetInformationFile(
+            file_handle: HANDLE,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *const core::ffi::c_void,
+            length: u32,
+            file_information_class: u32,
+        ) -> i32;
+    }
+    let handle = open(
+        from,
+        DELETE | SYNCHRONIZE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    )
+    .map_err(HostRenameError::Open)?;
+    // FILE_RENAME_INFORMATION (x64): ReplaceIfExists @0, RootDirectory @8
+    // (NULL), FileNameLength @16 (bytes), FileName @20 — an NT path.
+    let mut nt_name: Vec<u16> = r"\??\".encode_utf16().collect();
+    nt_name.extend(to.as_os_str().encode_wide());
+    let mut buf = vec![0u8; (20 + nt_name.len() * 2 + 2).max(24)];
+    buf[0] = u8::from(replace_if_exists);
+    buf[16..20].copy_from_slice(&((nt_name.len() * 2) as u32).to_le_bytes());
+    for (i, unit) in nt_name.iter().enumerate() {
+        buf[20 + i * 2..22 + i * 2].copy_from_slice(&unit.to_le_bytes());
+    }
+    let mut iosb = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: `handle` is live and `buf` is a FILE_RENAME_INFORMATION of
+    // its length.
+    let status = unsafe {
+        NtSetInformationFile(
+            handle.0,
+            &mut iosb,
+            buf.as_ptr().cast(),
+            buf.len() as u32,
+            FILE_RENAME_INFORMATION,
+        )
+    };
+    if status < 0 {
+        return Err(HostRenameError::Status(status));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
