@@ -562,9 +562,9 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =1a449c38611bc2ed1f0f644a90d40dfdeefba8c6=.
-      (2026-10-08: moved with the 0.6.2 release, whose platform lock refresh is
-      =1a449c3=; the lock and the three contract oracles moved with it.)
+      reviewed platform commit =61059a4367e4460af6c86f10ca9af82eddf2aa08=.
+      (2026-10-08: moved with the 0.6.3 release, whose platform lock refresh is
+      =61059a4=; the lock and the three contract oracles moved with it.)
       (2026-10-06: the platform gitlink had moved to =19af239f= through the
       M20–M22 pin bumps while =flake.lock= and the identity oracles still
       named =c6b74433=, so the Nix build compiled ah-rest-server against the
@@ -638,7 +638,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-iCleY/zKFY/PYsBkEAR+TFb6mfn/2Ob6gbYiHJFXBY0== with lastModified =1791405640=.
+      reviewed platform lock NAR =sha256-jqrsl46LMTeD20hw70k6KdqFdzPklZrCGQl3FIIJaQM== with lastModified =1791482504=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).
