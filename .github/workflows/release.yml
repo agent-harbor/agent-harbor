@@ -1888,7 +1888,13 @@ jobs:
     name: Build and upload package repositories
     needs:
       [build-linux, build-electron-linux-x64, build-electron-linux-arm64, verify-electron-linux]
-    if: ${{ !inputs.dry_run }}
+    # The arm64 Electron packages are best-effort (see the publish job): build
+    # the repositories from whatever architectures built.
+    if: >-
+      ${{ always() && !inputs.dry_run
+      && needs.build-linux.result == 'success'
+      && needs.build-electron-linux-x64.result == 'success'
+      && needs.verify-electron-linux.result == 'success' }}
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 60
 
@@ -1925,6 +1931,7 @@ jobs:
           path: dist/packages/
 
       - name: Download Electron Linux arm64 packages
+        if: needs.build-electron-linux-arm64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: electron-linux-arm64
@@ -2204,21 +2211,27 @@ jobs:
         generate-install-script,
       ]
     # Use always() so this job evaluates its explicit success checks regardless of
-    # individual job conclusions. All platforms are required: we do not publish
-    # unless Linux, macOS (incl. its Homebrew staging) AND Windows all succeed.
+    # individual job conclusions. Linux x64, macOS (incl. its Homebrew staging)
+    # and Windows x64 are required.
+    #
+    # The arm64 builds (Linux portable, Electron, Docker; Windows) are
+    # best-effort: every Linux arm64 job fails in Yarn's fetch step during the
+    # WebUI build, silently and within seconds (the 0.6.1 run and the 0.6.2 dry
+    # run 37703648951 alike), and arm64 runners come only from m3's legacy pool.
+    # Their artifacts are published when they build and simply absent when they
+    # do not. Restore them to the required set once
+    # issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org
+    # is fixed.
     if: >-
       always()
       && !inputs.dry_run
       && startsWith(github.ref, 'refs/tags/v')
       && needs.build-linux.result == 'success'
-      && needs.build-portable-linux-aarch64.result == 'success'
       && needs.build-electron-linux-x64.result == 'success'
-      && needs.build-electron-linux-arm64.result == 'success'
       && needs.build-and-upload-repos.result == 'success'
       && needs.build-macos.result == 'success'
       && needs.stage-homebrew-tap-release-assets.result == 'success'
       && needs.build-windows-x64.result == 'success'
-      && needs.build-windows-arm64.result == 'success'
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 120
     permissions:
@@ -2240,6 +2253,7 @@ jobs:
           path: dist/
 
       - name: Download Electron Linux arm64 artifacts
+        if: needs.build-electron-linux-arm64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: electron-linux-arm64
@@ -2286,6 +2300,7 @@ jobs:
           path: dist/
 
       - name: Download portable Linux binaries (aarch64)
+        if: needs.build-portable-linux-aarch64.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: portable-linux-aarch64

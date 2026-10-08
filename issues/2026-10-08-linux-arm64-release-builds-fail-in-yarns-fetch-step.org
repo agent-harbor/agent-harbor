@@ -1,0 +1,54 @@
+#+TITLE: Every Linux arm64 release build fails silently in Yarn's fetch step
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-08
+  :observed_in: agent-harbor @ 7bf9c12f5
+  :area: `.github/workflows/release.yml` (build-portable-linux-aarch64, build-electron-linux-arm64, build-docker-arm64); `just build-webui-csr-embed`
+  :END:
+
+* Observed
+
+  In release dry run 37703648951 (agents @ 7bf9c12f5) all three Linux arm64 jobs
+  failed the same way, on ephemeral `eph-linux-arm64` runners from m3's pool
+  (`garm-uibypnbzpfld`, `garm-nqcruqyntqv8`): Yarn 4.13.0 reaches its fetch step
+  and the job ends about ten seconds later with exit code 1 and no error output
+  at all.
+
+  #+begin_src text
+  ➤ YN0000: ┌ Fetch step
+  error: Recipe `build-webui-csr-embed` failed on line 6369 with exit code 1
+  ##[error]Process completed with exit code 1.
+  #+end_src
+
+  The Electron arm64 job fails identically in its "Install dependencies" step,
+  which runs the same `yarn install`. The failed 0.6.1 release run (36580286624)
+  failed its aarch64 portable and Docker arm64 jobs in the same recipe, so this
+  predates the 0.6.2 changes. Every x64 and macOS job in the same run passes the
+  same step.
+
+* Expected
+
+  `.github/workflows/release.yml`'s own header lists the Linux arm64 portable
+  tarball, the arm64 Electron packages and the arm64 Docker image among the
+  release's outputs, and the publish job required all of them. They should
+  build.
+
+* Evidence
+
+  Job logs of runs 37703648951 and 36580286624, steps "Build WebUI CSR assets
+  for embedding", "Build WebUI CSR assets + Docker image" and "Install
+  dependencies". The cause is not established: Yarn printed nothing, and the
+  runners are ephemeral, so there was nothing left to inspect. The next step is
+  to reproduce on an `eph-linux-arm64` runner or any aarch64 host: run the
+  recipe's `yarn install` by hand, check its exit status and stderr directly,
+  and keep the runner alive long enough to look at Yarn's cache and network
+  state afterwards.
+
+* Consequence
+
+  Until this is fixed the arm64 artifacts are best-effort: the publish job no
+  longer requires them (see the comment on its `if:`), so 0.6.2 is released
+  without Linux arm64 and Windows arm64 artifacts. Restore them to the required
+  set when this is closed.
