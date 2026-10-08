@@ -255,6 +255,11 @@ members = [
   "crates/ah-test-paths",
   "crates/ah-test-scenarios",
   "crates/ah-tier1",
+  # RFC 6962 transparency log, shared by the native root of trust (TPWI M23)
+  # and the platform's SDK release verifier (TPWI M13). It is a PARENT crate
+  # because the dependency direction is platform -> parent; `ah-platform-api`
+  # re-exports it so both sides verify against one implementation.
+  "crates/ah-transparency-log",
   # "crates/ah-tui-test", # Temporarily disabled - needs updates for new TUI architecture
   "crates/ah-tui",
   "crates/ah-tui-multiplexer",
@@ -518,6 +523,7 @@ ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-paths = { path = "./crates/ah-test-paths" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 ah-tier1 = { path = "./crates/ah-tier1" }
+ah-transparency-log = { path = "./crates/ah-transparency-log" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
 ah-tui = { path = "./crates/ah-tui" }
 ah-tui-multiplexer = { path = "./crates/ah-tui-multiplexer" }

@@ -24,7 +24,26 @@ ah-vault-crypto = { workspace = true }
 # second implementation: an inclusion proof this crate verified against a root
 # M13's log did not produce would be a transparency claim with two sources of
 # truth. See `src/log.rs`.
-ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
+#
+# This named the commercial platform API crate until the dependency inversion
+# moved the log down into the parent workspace. The workspace rule is that the
+# dependency runs `platform` -> main repo only, and this crate is in the main
+# repo, so the log it shares with M13 had to live here rather than there. The
+# platform crate now re-exports this one, so BOTH sides still verify against a
+# single implementation and the "two sources of truth" hazard above is still
+# exactly what depending on it (rather than reimplementing) avoids.
+#
+# Deliberately spelled WITHOUT the platform crate's name AND without the
+# relative path that reaches it, because this crate must not appear in either
+# violation sweep. The sweep in circulation greps for the crate NAME over
+# `crates/*/Cargo.toml`; the sound replacement greps for the relative-path
+# prefix that a cross-repo dependency has to spell. Prose quoting either one
+# here would be reported as a dependency edge that does not exist -- which is
+# how the first draft of this comment reintroduced the false positive the
+# path-based gate was adopted to remove. Both spellings live in the ledger
+# (`platform/specs/Third-Party-Web-Integration.milestones.org`, M24's edge
+# entry), which is prose and not a manifest, so neither gate reads it.
+ah-transparency-log = { workspace = true }
 
 # The release entry a log leaf is taken over, and the on-disk pin policy.
 serde = { workspace = true, features = ["derive"] }

@@ -2594,7 +2594,7 @@ name = "ah-native-root"
 version = "0.6.4"
 dependencies = [
  "ah-native-root",
- "ah-platform-api",
+ "ah-transparency-log",
  "ah-vault",
  "ah-vault-crypto",
  "serde",
@@ -2680,6 +2680,7 @@ dependencies = [
  "ah-billing",
  "ah-config-types",
  "ah-local-db",
+ "ah-transparency-log",
  "ah-vault-sync",
  "async-trait",
  "axum 0.7.9",
@@ -3583,6 +3584,13 @@ dependencies = [
  "tokio",
  "tray-icon",
  "x11rb",
+]
+
+[[package]]
+name = "ah-transparency-log"
+version = "0.6.4"
+dependencies = [
+ "sha2 0.10.9",
 ]
 
 [[package]]

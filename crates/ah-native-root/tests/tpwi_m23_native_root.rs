@@ -36,7 +36,7 @@ use ah_native_root::policy::{
 };
 use ah_native_root::test_support::{NativeRootFixture, fixture_hash, fixture_seed};
 use ah_native_root::verifier::{GateRefusal, PinnedVerifier, UpdateProposal, UpgradeConsent};
-use ah_platform_api::third_party::sdk::transparency::{MerkleTree, NodeHash};
+use ah_transparency_log::{MerkleTree, NodeHash};
 use ah_vault::unlock::client_root::ClientRoot;
 use ah_vault::unlock::device_secret::{
     DeviceSecretRequest, LocalDeviceSecretSource, release_local_device_secret,
@@ -1838,10 +1838,10 @@ fn the_inclusion_proof_is_m13s_implementation() {
 
     // M13's own verifier, called directly on the same leaf and proof the record
     // carries, agrees with the record verifying.
-    let leaf = ah_platform_api::third_party::sdk::transparency::leaf_hash(&entry.canonical_bytes());
+    let leaf = ah_transparency_log::leaf_hash(&entry.canonical_bytes());
     let proof: Vec<NodeHash> = publisher.tree.inclusion_proof(index).expect("index in range");
     assert_eq!(
-        ah_platform_api::third_party::sdk::transparency::verify_inclusion(
+        ah_transparency_log::verify_inclusion(
             &leaf,
             index,
             publisher.tree.len(),
@@ -1852,10 +1852,7 @@ fn the_inclusion_proof_is_m13s_implementation() {
         "M13's verifier must accept the proof M13's tree produced"
     );
     assert_eq!(
-        ah_platform_api::third_party::sdk::transparency::inclusion_proof_len(
-            index,
-            publisher.tree.len()
-        ),
+        ah_transparency_log::inclusion_proof_len(index, publisher.tree.len()),
         Some(proof.len()),
         "and the proof length must be the one M13's rule computes"
     );

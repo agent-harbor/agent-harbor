@@ -10,7 +10,7 @@
 //!
 //! The Merkle tree, the inclusion proof, the consistency proof and their
 //! verifiers are **M13's**
-//! ([`ah_platform_api::third_party::sdk::transparency`]), and this module
+//! ([`ah_transparency_log`], which `ah-platform-api` re-exports), and this module
 //! depends on them rather than reimplementing them. That is a correctness
 //! decision, not a tidiness one: two implementations of a transparency log are
 //! two sources of truth about what the log contains, and the second one is the
@@ -48,7 +48,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use ah_platform_api::third_party::sdk::transparency::{
+use ah_transparency_log::{
     MAX_TREE_SIZE, NodeHash, ProofRefusal, leaf_hash, verify_consistency, verify_inclusion,
 };
 
@@ -57,19 +57,23 @@ use ah_platform_api::third_party::sdk::transparency::{
 /// # Why a re-export rather than a dependency each dependent adds
 ///
 /// A dependent that needs to *build* a log — this crate's own integration tests,
-/// and `ah-iwa-executor`'s release fixtures — otherwise has to name
-/// `ah-platform-api` itself, which would be a second parent→`platform/` edge.
-/// The workspace rule is that the dependency runs `platform` → main repo only;
-/// this crate's existing edge is a known violation owned by a dedicated
-/// inversion, and the cheapest thing a milestone built on top of it can do is
-/// **not add a second one**. One re-export site is also one site for that
-/// inversion to re-point.
+/// and `ah-iwa-executor`'s release fixtures — otherwise has to name the log
+/// crate itself. Concentrating it here left **one** site to re-point when the
+/// dependency inversion ran, and that is exactly what happened: this line read
+/// `ah_platform_api::third_party::sdk::transparency::MerkleTree` while the log
+/// still lived in `platform/`, and re-pointing it to `ah_transparency_log` moved
+/// every dependent with it without touching any of them.
+///
+/// The rule that forced the move is that the dependency runs `platform` → main
+/// repo only. This crate is in the main repo, so the log it shares with M13
+/// could not stay on the far side of that edge; it is now a parent crate and
+/// `ah-platform-api` re-exports it.
 ///
 /// Behind `test-support` because a *client* verifies proofs
 /// ([`verify_release_in_log`]) and never builds a tree; only a publisher or a
 /// fixture does.
 #[cfg(any(test, feature = "test-support"))]
-pub use ah_platform_api::third_party::sdk::transparency::MerkleTree;
+pub use ah_transparency_log::MerkleTree;
 
 /// The largest release-log entry the verifier will look at, in bytes.
 ///
@@ -368,7 +372,7 @@ pub fn verify_release_in_log(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use ah_platform_api::third_party::sdk::transparency::MerkleTree;
+    use ah_transparency_log::MerkleTree;
 
     /// A publisher's log, so fixtures build records the same way a real
     /// publisher would: append the canonical entry bytes, then emit the two
