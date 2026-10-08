@@ -2270,7 +2270,7 @@ dependencies = [
 
 [[package]]
 name = "ah-iwa-executor"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "ah-iwa-executor",
  "ah-native-root",
@@ -2606,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "ah-native-root-gate-probe"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "ah-native-root",
  "ah-vault",
