@@ -52,6 +52,25 @@ use ah_platform_api::third_party::sdk::transparency::{
     MAX_TREE_SIZE, NodeHash, ProofRefusal, leaf_hash, verify_consistency, verify_inclusion,
 };
 
+/// The append-only log a publisher operates, re-exported through **this** door.
+///
+/// # Why a re-export rather than a dependency each dependent adds
+///
+/// A dependent that needs to *build* a log — this crate's own integration tests,
+/// and `ah-iwa-executor`'s release fixtures — otherwise has to name
+/// `ah-platform-api` itself, which would be a second parent→`platform/` edge.
+/// The workspace rule is that the dependency runs `platform` → main repo only;
+/// this crate's existing edge is a known violation owned by a dedicated
+/// inversion, and the cheapest thing a milestone built on top of it can do is
+/// **not add a second one**. One re-export site is also one site for that
+/// inversion to re-point.
+///
+/// Behind `test-support` because a *client* verifies proofs
+/// ([`verify_release_in_log`]) and never builds a tree; only a publisher or a
+/// fixture does.
+#[cfg(any(test, feature = "test-support"))]
+pub use ah_platform_api::third_party::sdk::transparency::MerkleTree;
+
 /// The largest release-log entry the verifier will look at, in bytes.
 ///
 /// A release entry is a few hundred bytes. The bound exists because the record

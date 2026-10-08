@@ -33,8 +33,28 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { version = "1.8.2", features = ["zeroize_derive"] }
 
-# A regular dependency, not a dev-dependency, because `src/test_support.rs` is
-# always compiled: the integration tests in `tests/` need the same fixture store
-# the unit tests use, and a second copy of a fixture that installs artifacts and
-# measures them is a second instrument nobody calibrated.
+# OPTIONAL, and only the `test-support` feature turns it on. M23 shipped this as
+# a regular dependency because `src/test_support.rs` was always compiled; M24
+# (residual 8) puts the module behind a feature, so the dependency follows it.
+tempfile = { workspace = true, optional = true }
+
+[features]
+# The fixture surface: `test_support`, `StoreRoot::for_fixture` and
+# `FixturePinStore`. OFF by default, which is the whole point — see
+# `src/test_support.rs` and M24's `t_the_native_root_fixture_is_not_in_a_default_build`.
+#
+# The property is the ABSENCE, from a default build, of any `pub` route from a
+# caller-chosen string to an `ExternalMeasurement`. Gating `test_support` alone
+# would not deliver it: `StoreRoot::for_fixture` plus three lines of `mkdir`
+# reaches the same place, so the constructor that *stamps* a measurement as a
+# fixture is gated too, and with it the only producer of a fixture-provenance
+# policy.
+test-support = ["dep:tempfile"]
+
+[dev-dependencies]
+# A self dev-dependency, so every test target of this package (unit tests,
+# `tests/`) compiles the lib with `test-support` on while `ah` and every other
+# dependent gets the default build. This is the mechanism that makes the feature
+# gate observable from a *build* rather than from a runtime stamp.
+ah-native-root = { path = ".", features = ["test-support"] }
 tempfile = { workspace = true }

@@ -29,22 +29,31 @@
 //! measurement with a real policy or a real measurement with a fixture policy.
 //! So the waiver cannot be used to admit a real artifact.
 //!
-//! # This module is `pub` and compiled unconditionally — say so, do not imply otherwise
+//! # This module is NOT in a default build (M24, closing M23 residual 8)
 //!
-//! `lib.rs` declares `pub mod test_support;` with no `#[cfg(test)]` and no
-//! feature gate, for the reason above, and `tempfile` is a regular dependency
-//! to match. The consequence is that [`NativeRootFixture::measure`] — a `pub`
-//! function taking a **caller-chosen** hash string and returning an
-//! [`crate::measurement::ExternalMeasurement`] — ships in the `ah` binary.
+//! M23 declared `pub mod test_support;` with no `#[cfg(test)]` and no feature
+//! gate, so [`NativeRootFixture::measure`] — a `pub` function taking a
+//! **caller-chosen** hash string and returning an
+//! [`crate::measurement::ExternalMeasurement`] — shipped in the `ah` binary,
+//! and `tempfile` was a regular dependency to match.
 //!
-//! That does **not** defeat the milestone: every measurement it produces is
-//! stamped [`crate::measurement::ExternalMeasurement::is_fixture`], a flag the
-//! measurement cannot choose, and three separate sites refuse a fixture/real
-//! mismatch. But it does mean the crate's claim that a measurement cannot be
-//! forged is type-level only for [`crate::measurement::SelfReportedHash`]; for an
-//! arbitrary string it is three deletable checks. See
-//! [`crate::measurement::ExternalMeasurement`] for the full statement, and M23
-//! residual 8 for the fix (a `test-support` feature).
+//! M24 puts the module behind a `test-support` feature with `tempfile`
+//! optional. Gating this module **alone** would not have delivered the
+//! property, because [`crate::measurement::StoreRoot::for_fixture`] plus three
+//! lines of `mkdir` reaches the same place — so the constructor that *stamps* a
+//! measurement as a fixture is gated too, and with it
+//! [`crate::policy::FixturePinStore`], the only producer of a
+//! fixture-provenance policy. In the build that ships as `ah` there is
+//! therefore no `pub` route at all from a string to an
+//! `ExternalMeasurement`, and the containment is structural rather than three
+//! deletable runtime cross-checks.
+//!
+//! Asserted from a **build** rather than from a run, because no runtime
+//! assertion can express the absence of a symbol:
+//! `crates/ah-native-root/tests/tpwi_m24_fixture_gating.rs` drives `cargo` twice
+//! over `crates/ah-native-root-gate-probe/src/main.rs` with the feature as the
+//! one variable, asserts the failure **names** `test_support`, and runs the
+//! feature-enabled binary so the positive control shows the route exists there.
 
 use std::fs;
 use std::path::PathBuf;

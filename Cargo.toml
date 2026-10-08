@@ -135,6 +135,11 @@ members = [
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
   "crates/ah-image-credential-guard",
   "crates/ah-ipc",
+  # TPWI M24: `browser_iwa_operator_private` — the Signed Web Bundle format, the
+  # `isolated-app://` origin derived from the signing key, content-addressed
+  # distribution, and the downgrade-resistance chain that must complete before
+  # any DEK or credential material is released.
+  "crates/ah-iwa-executor",
   "crates/ah-lib-loader",
   "crates/ah-local-db",
   "crates/ah-logging",
@@ -183,6 +188,7 @@ members = [
   # transparency-log inclusion, the old-verifier-gates-the-upgrade rule, and the
   # `local_device_secret` M9's two-factor derivation requires).
   "crates/ah-native-root",
+  "crates/ah-native-root-gate-probe",
   # Notification routing (persistent inbox + typed response state machine)
   "crates/ah-notification-routing",
   # Pure org-context RBAC resolver (.ah/org/org.toml → grants/roles)
@@ -455,6 +461,7 @@ ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
 ah-ipc = { path = "./crates/ah-ipc" }
+ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }

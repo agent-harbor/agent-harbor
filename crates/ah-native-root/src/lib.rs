@@ -94,32 +94,50 @@
 //!   or `install/install-nix.sh` operation. The constraint is therefore
 //!   expressed as the *only* route to a pin write
 //!   ([`verifier::PinWriteAuthorization`], which
-//!   [`policy::PinPolicyStore::commit`] takes by value), not as a modification
-//!   to an updater that does not exist.
+//!   [`policy::PinPolicyStore::commit`] and
+//!   [`installer::OutOfBandPinChannel::publish`] both take by value), not as a
+//!   modification to an updater that does not exist. M24 closes the half of
+//!   this that was reachable: [`installer`] is the write path M23 declined to
+//!   build, and it publishes to a location the publishing process cannot
+//!   subsequently rewrite.
 //! * **A Rust type is not a boundary against code in the same binary.** If the
 //!   replacement *is* the AH binary it can decline to call any of this. The
 //!   external measurement is what makes that useless rather than the types; see
 //!   [`verifier`]'s closing section.
-//! * **[`test_support`] is `pub` and compiled unconditionally**, so
-//!   `NativeRootFixture::measure(&self, hash: &str) -> ExternalMeasurement` is
-//!   a `pub` route from a caller-chosen hash string into the measurement type.
-//!   The `SelfReportedHash` non-convertibility above is a type; *arbitrary
-//!   string* → `ExternalMeasurement` is only **contained**, by the `is_fixture`
-//!   stamp plus three deletable runtime cross-checks. Exposure is nil in
-//!   practice — see [`measurement::ExternalMeasurement`] — but the two claims
-//!   are different and only one is structural. M23 residual 8 is to put the
-//!   module behind a `test-support` feature.
+//! ### Closed by M24 (was QUALIFIED in M23)
+//!
+//! * **The fixture surface is no longer in a default build** (M23 residual 8).
+//!   M23 compiled `test_support` unconditionally, so
+//!   `NativeRootFixture::measure(&self, hash: &str) -> ExternalMeasurement` was
+//!   a `pub` route from a caller-chosen hash string into the measurement type,
+//!   contained only by the `is_fixture` stamp plus three deletable runtime
+//!   cross-checks. M24 puts `test_support`, `StoreRoot::for_fixture` and
+//!   `policy::FixturePinStore` behind a `test-support` feature with `tempfile`
+//!   optional, so in the build that ships as `ah` **no value of
+//!   `ExternalMeasurement` with `is_fixture() == true` can be constructed at
+//!   all** and the containment is structural rather than enforced by three
+//!   `if`s. Gating `test_support` alone would *not* have delivered that, because
+//!   `StoreRoot::for_fixture` plus three lines of `mkdir` reaches the same
+//!   place; that is why the constructor that stamps a measurement is gated too.
+//!   Asserted from a build, by
+//!   `t_the_native_root_fixture_is_not_in_a_default_build`.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod device_secret;
+pub mod installer;
 pub mod launch;
 pub mod log;
 pub mod measurement;
 pub mod policy;
-pub mod test_support;
 pub mod verifier;
+
+/// Fixtures for driving the gate. **Not in a default build** — see
+/// [`crate::measurement::ExternalMeasurement`] and M24's
+/// `t_the_native_root_fixture_is_not_in_a_default_build`.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 
 /// Whether this process can change what is at `path`, answered by **attempting
 /// it** rather than by reasoning about permissions.

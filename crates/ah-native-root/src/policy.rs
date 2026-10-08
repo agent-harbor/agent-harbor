@@ -303,6 +303,31 @@ pub enum PolicyRefusal {
         /// Where it was.
         provenance: StoreProvenance,
     },
+    /// The out-of-band channel would publish the new pin somewhere this process
+    /// could rewrite afterwards.
+    ///
+    /// Raised by [`crate::installer::PinInstaller::install`] **before** the
+    /// upgrade chain runs, so a refusal here has published nothing. A new pin
+    /// at a deployment-writable location is not a pin, so publishing one and
+    /// then complaining would be the "refusal after a side effect" defect.
+    #[error(
+        "the out-of-band pin channel ({channel}) would publish to a location this process can \
+         rewrite, so the new pin would not be a pin: {detail}"
+    )]
+    ChannelDestinationIsDeploymentWritable {
+        /// The channel.
+        channel: String,
+        /// Why its destination is not resistant.
+        detail: String,
+    },
+    /// The out-of-band channel failed to publish.
+    #[error("the out-of-band pin channel ({channel}) could not publish the new pin: {detail}")]
+    ChannelFailed {
+        /// The channel.
+        channel: String,
+        /// What went wrong.
+        detail: String,
+    },
 }
 
 /// A policy together with the provenance it was loaded from.
@@ -465,12 +490,21 @@ impl PinPolicyStore for ExternalFilePinStore {
 /// It is also the **counting** store: [`Self::commit_count`] is how a fixture
 /// proves a refusal did not already install a new pin. A verdict alone cannot
 /// distinguish "refused before writing" from "wrote, then refused".
+///
+/// # Not in a default build (M24, closing M23 residual 8)
+///
+/// The only producer of a [`LoadedPolicy`] whose provenance is
+/// [`StoreProvenance::Fixture`], so gating it behind `test-support` means a
+/// default build has no fixture-provenance policy either — the other half of
+/// the pair [`crate::verifier::PinnedVerifier::load`] cross-checks.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct FixturePinStore {
     policy: std::sync::Mutex<PinnedPolicy>,
     commits: std::sync::atomic::AtomicUsize,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl FixturePinStore {
     /// A store holding `policy`.
     pub fn new(policy: PinnedPolicy) -> Self {
@@ -487,6 +521,7 @@ impl FixturePinStore {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl PinPolicyStore for FixturePinStore {
     fn provenance(&self) -> StoreProvenance {
         StoreProvenance::Fixture

@@ -1,0 +1,51 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# cspell:ignore dalek forgeable swbn
+
+[package]
+name = "ah-iwa-executor"
+description = "TPWI M24 (browser_iwa_operator_private): the verifiable-client browser executor. The Signed Web Bundle format and its Ed25519 integrity block implemented from the specification, the isolated-app:// origin derived from the signing key, content-addressed distribution keyed on sha256(canonical .swbn bytes), the downgrade-resistance chain that must complete before any DEK or credential material is released, and the normative equivalence bar any non-IWA verifier has to meet."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The reference monitor. M23's native verifier IS the externally-pinned monitor
+# this milestone's deliverable 4 requires, so it is a dependency rather than a
+# second implementation: a monitor this crate built would be on AH's release
+# path, which is the one thing the deliverable forbids. The transparency-log
+# inclusion check comes through the same door (M23 reusing M13's RFC 6962).
+ah-native-root = { workspace = true }
+
+# `verify_strict`, because plain `verify` accepts small-order keys and malleable
+# encodings -- and the bundle ID is derived FROM the public key, so a
+# small-order key would be an origin with a forgeable signature.
+ed25519-dalek = { version = "2.2", default-features = false, features = [
+  "std",
+  "zeroize",
+] }
+
+# SHA-256 for the measurement and the CID, SHA-512 for the integrity block's
+# data-to-be-signed. Both arbitrated against published vectors in `digest.rs`
+# rather than against this crate's own output.
+sha2 = { workspace = true }
+
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+
+[features]
+# The release fixtures. OFF by default, the same treatment `ah-native-root`'s
+# `test_support` gets and for the same reason: a fixture that can mint a release
+# is a `pub` route to the thing the chain exists to gate.
+test-support = ["ah-native-root/test-support"]
+
+[dev-dependencies]
+# A self dev-dependency, so every test target of this package compiles the lib
+# with `test-support` on while any other dependent gets the default build. This
+# is the mechanism that makes the gate observable from a *build*.
+ah-iwa-executor = { path = ".", features = ["test-support"] }
+ah-native-root = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }

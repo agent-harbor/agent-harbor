@@ -285,6 +285,16 @@ impl StoreRoot {
     /// [`crate::verifier::PinnedVerifier`] refuses a fixture measurement unless
     /// it was itself loaded from a fixture policy — so waiving the check cannot
     /// be used to admit a real artifact.
+    ///
+    /// # Not in a default build (M24, closing M23 residual 8)
+    ///
+    /// This is the **only** producer of a `StoreRoot` with `fixture == true`,
+    /// and therefore the only route to an [`ExternalMeasurement`] whose
+    /// [`ExternalMeasurement::is_fixture`] is `true`. Behind the `test-support`
+    /// feature it is absent from the build that ships as `ah`, which is what
+    /// turns "a fixture measurement is refused by three runtime cross-checks"
+    /// into "a fixture measurement cannot be constructed".
+    #[cfg(any(test, feature = "test-support"))]
     pub fn for_fixture(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),

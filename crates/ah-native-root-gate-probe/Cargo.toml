@@ -1,0 +1,50 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-native-root-gate-probe"
+description = "TPWI M24 (closing M23 residual 8): a dependent crate whose only job is to NAME `ah_native_root::test_support::NativeRootFixture`, so a build can answer whether that fixture is in a default build of `ah-native-root`. The property under test is the ABSENCE of a `pub fn` taking a caller-chosen hash string and returning an `ExternalMeasurement`, which no runtime assertion can express."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# DEFAULT features, deliberately. The whole probe is the question "does a
+# default-feature dependent see `test_support`?", so this line must not carry a
+# feature list -- `with-test-support` below is the one variable the test changes.
+ah-native-root = { workspace = true }
+
+# Only the launch probe needs these, and only when it is built. Optional so the
+# compile-fail probe above stays a two-crate question: a dependency failing to
+# resolve would be a build failure for a reason that is not the feature gate.
+ah-vault = { workspace = true, optional = true }
+
+[features]
+# Name the fixture. Separate from `with-test-support` so that the DEFAULT build
+# of this crate is green (it names nothing) and the workspace's own gates are
+# unaffected, while the test can turn naming on and the feature off/on
+# independently. Without this, a crate that fails to build by default would turn
+# every `cargo check --workspace` red and the gate would be reported as a defect
+# rather than as the property it is.
+name-the-fixture = []
+# The one variable. Forwards `ah-native-root/test-support`.
+with-test-support = ["ah-native-root/test-support"]
+# M23 residual 1's probe: a binary that can be put into the Nix store and
+# therefore CAN be the pinned artifact, which a cargo test binary cannot.
+launch-probe = ["dep:ah-vault"]
+
+# `required-features` keeps the binaries out of a default build *and* out of
+# `cargo check --all-targets`, so the compile-fail case is reachable only when a
+# test asks for it.
+[[bin]]
+name = "ah-native-root-gate-probe"
+path = "src/main.rs"
+required-features = ["name-the-fixture"]
+
+[[bin]]
+name = "ah-native-root-launch-probe"
+path = "src/bin/launch_probe.rs"
+required-features = ["launch-probe"]
