@@ -412,6 +412,18 @@ pub async fn start_platform_bound(
         // Where the REST listener binds. Loopback for single-machine suites;
         // `0.0.0.0` when a second machine has to reach it.
         .env("AH_REST_HOST", &bind.bind_host)
+        // The fleet QUIC server's certificate must be valid for the name the
+        // client actually dials. `build_server_tls_from_shared_issuer_inner`
+        // gives it `localhost`, `127.0.0.1`, `10.0.2.2` and the hostname, and it
+        // adds the `--fleet-listen` host EXCEPT when that host is `0.0.0.0` or
+        // `::` — which is exactly this bind. Without this the advertised LAN
+        // address has no SAN, the client's rustls `ServerName` check fails, and
+        // the CLIENT aborts the handshake; the server then logs
+        // `Failed to establish fleet connection error=aborted by peer` from its
+        // accept loop, which reads like a server-side rejection and is not one.
+        // `AH_FLEET_SERVER_EXTRA_SANS` is the documented escape hatch for dev
+        // wildcard binds, so the harness uses it rather than inventing one.
+        .env("AH_FLEET_SERVER_EXTRA_SANS", &bind.advertise_host)
         .env("AH_PREWARM_ENABLED", "false")
         .env_remove("AH_PLATFORM_BOT_TOKEN")
         .env_remove("AH_PLATFORM_BOT_TOKEN_FILE")
@@ -715,6 +727,9 @@ pub struct UserHost {
     pub invocations: PathBuf,
     /// The REST API key to present, when the server required one.
     api_key: Option<String>,
+    /// Working directory for `ah` invocations, when the command must not run in
+    /// the developer's own checkout.
+    workspace: Option<PathBuf>,
 }
 
 impl UserHost {
@@ -786,6 +801,7 @@ impl UserHost {
             shim,
             invocations,
             api_key: None,
+            workspace: None,
         })
     }
 
@@ -799,8 +815,21 @@ impl UserHost {
         self
     }
 
+    /// Run `ah` from `dir` rather than from the test's own working directory.
+    ///
+    /// `ah task create` operates on the repository it is invoked in, so without
+    /// this the walk would create branches and worktrees in the developer's
+    /// checkout — a test that edits the repository it is testing.
+    pub fn with_workspace(mut self, dir: PathBuf) -> Self {
+        self.workspace = Some(dir);
+        self
+    }
+
     pub fn command(&self) -> Command {
         let mut cmd = Command::new(&self.shim);
+        if let Some(dir) = &self.workspace {
+            cmd.current_dir(dir);
+        }
         if let Some(key) = &self.api_key {
             cmd.env("AH_API_KEY", key);
         }

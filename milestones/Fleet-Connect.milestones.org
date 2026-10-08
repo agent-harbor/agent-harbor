@@ -2717,42 +2717,89 @@
          It now sits beside the test log.
 
       *** Where it stops, precisely
-      Everything up to the fleet channel works, and the walk now proves each
-      step separately rather than inferring from one distant failure:
+      Nine steps pass. The walk establishes, on two real machines:
 
-      - `ah login` spawns host A's per-user daemon (observed: `A daemon pid=…`).
-        No explicit spawn is needed or wanted; login returns only after
-        `ensure_daemon_running` has a live control connection.
-      - That daemon writes an enrollment row carrying the right address:
-        `fleet_url: Some("https://192.168.100.160:54626")`,
-        `identity_provider: Spiffe`. So the mint succeeded and the daemon knows
-        what to dial — the advertised LAN address reached it intact.
-      - The server minted a self-enrollment bootstrap capability
-        (`executor_self_enrolled executor_id=byo-…`) against an authenticated
-        bearer-JWT request.
+      | hosts are distinct machines                  | different platform ids  |
+      | A signs in                                   | over the LAN            |
+      | A's daemon recorded the fleet URL            | `fleet_url: Some(…)`    |
+      | B signs in                                   | cross-built Linux `ah`  |
+      | *both machines joined one fleet*             | two gateway rows        |
+      | B's recorder saw the login                   | the negative is backed  |
+      | *B never enrolled by hand*                   | signing in was enough   |
+      | each machine holds exactly one gateway       | distinct ids            |
+      | A creates a task                             | real task surface       |
 
-      And then, repeating until the deadline:
+      The two emphasised rows are M13's central claim, and they now hold against
+      a real second operating system rather than a second `AH_HOME`.
+
+      The one remaining failure is a REQUIREMENT GAP, not a defect:
+
+        STEP FAILED: the task landed on B
+
+      M13 asks to "start a task on machine B from machine A". `ah task create`
+      has no way to name an executor. What it offers is `--fleet <NAME>`, a fleet
+      CONFIGURATION name, and `--remote user@host`, which is plain SSH and
+      bypasses the fleet entirely — so it would prove nothing about this
+      composition. Host selection is expressed server-side as `required_hosts` on
+      a fleet configuration (`ah-rest-api-contract/src/fleet.rs`,
+      `ah-rest-server/src/fleet_assignment.rs`).
+
+      So finishing M13 needs one of: the walk builds a fleet configuration naming
+      B and passes it with `--fleet`, or the task surface grows a way to say
+      "this task, that machine". The assertion is deliberately left failing
+      rather than softened to "a task was created somewhere" — that would report
+      M13 green without the second machine ever being involved, which is the one
+      outcome this gate exists to prevent.
+
+      *** What the fleet handshake needed, and why it looked like something else
+      The unlock was one environment variable, and the misreading cost several
+      runs, so both are recorded.
+
+      The daemon dialled the fleet URL and the server logged, repeatedly:
 
         WARN ah_cli::agent::access_point: Failed to establish fleet connection
              error=aborted by peer
 
-      with ZERO `redeem`/`svid` lines anywhere in the server's tracing. So the
-      bootstrap capability is never redeemed into an SVID, the daemon brings no
-      client identity to an mTLS handshake, the peer aborts, no
-      `executor_gateways` row is ever written, and step 2 cannot pass. Steps 3-7
-      are unreached.
+      That line is emitted by the SERVER's accept loop, so "aborted by peer"
+      means the CLIENT hung up — it is not the server rejecting an identity. The
+      earlier reading had it backwards and built an SVID theory on top; the
+      absent `redeem`/`svid` activity was a CONSEQUENCE of a handshake that never
+      completed, not its cause.
 
-      What this is NOT: an address problem. The enrollment row carries the LAN
-      fleet URL correctly, and the listener authenticates by SPIFFE URI SAN
-      rather than hostname, so there is no name to mismatch. It is an identity
-      gap — the handshake has no SVID to present.
+      The cause: `build_server_tls_from_shared_issuer_inner` gives the fleet
+      server's leaf cert SANs for `localhost`, `127.0.0.1`, `10.0.2.2` and the
+      hostname, plus the `--fleet-listen` host — *except* when that host is
+      `0.0.0.0` or `::`, which it skips. A wildcard bind advertised at a LAN
+      address therefore has no SAN for the name the client dials, rustls fails
+      the `ServerName` check, and the client aborts.
 
-      The open question for whoever picks this up: why is redemption never
-      attempted here when the same daemon code path redeems and claims a gateway
-      in M2's loopback suite? The difference between the two runs is the bind
-      (`0.0.0.0` + advertised LAN address, with `AH_API_KEY`/`AH_JWT_SECRET` set)
-      and nothing else in the daemon's configuration. That is a product question
-      in the M1/M2 enrollment path, not a harness one.
+      The product already provides for this: `AH_FLEET_SERVER_EXTRA_SANS` exists
+      for dev wildcard binds. Setting it to the advertised host makes both
+      machines claim their gateway (`claimed executor-gateway ownership`, twice)
+      and takes the walk from 190 seconds of timeouts to 20 seconds of work.
+
+      *** What the non-interactive task surface requires
+      Found one refusal at a time, none of them documented together anywhere:
+
+      - `--prompt <TEXT>`, not `--message`; `ah task` has no `--executor`.
+      - BRANCH is POSITIONAL (`ah task create --prompt <TEXT> [BRANCH]`), and
+        `--branch` is rejected as an unexpected argument.
+      - Non-interactive creation refuses without a branch when the cwd is not
+        already an agent task branch.
+      - It refuses again without `--push-to-remote <true|false>` or `--yes`.
+      - The default snapshot provider is `AgentHarborFs` with an isolated working
+        copy, which on a host without an approved macFUSE/FSKit extension yields
+        a copy git cannot write refs into ("unable to create directory for
+        `.git/logs/refs/heads/<uuid>`"). The walk passes `--fs-snapshots disable`:
+        which provider is available is a host property covered by its own
+        milestones, and letting it decide M13 would make this gate flaky for an
+        unrelated reason.
+
+      The walk also runs host A's `ah` in a throwaway git repository under its
+      temp root. `ah task create` acts on the repository it is invoked in, and
+      the test's own working directory is the developer's checkout — without the
+      scratch workspace the gate would create branches and worktrees in the
+      repository it is testing.
 
   *** What it took to get the guest that far
       Recorded because every one of these was a real obstacle and none of

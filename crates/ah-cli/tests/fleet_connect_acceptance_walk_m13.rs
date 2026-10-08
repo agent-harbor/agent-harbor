@@ -145,8 +145,49 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     // the bind is non-loopback — `ah server start` refuses to expose an
     // unauthenticated REST listener off loopback, which is a real difference
     // between one machine and two and the first thing this walk found.
+    // A throwaway git repository for host A's `ah` invocations. `ah task create`
+    // acts on the repo it runs in, and the test's own working directory is the
+    // developer's checkout — so without this the walk would create branches and
+    // worktrees in the repository it is testing.
+    let workspace = root.join("workspace-a");
+    std::fs::create_dir_all(&workspace).context("create host A's scratch workspace")?;
+    for args in [
+        vec!["init", "-q"],
+        vec!["config", "user.email", "walk@example.invalid"],
+        vec!["config", "user.name", "M13 Walk"],
+    ] {
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&workspace)
+            .output()
+            .with_context(|| format!("git {args:?} in the scratch workspace"))?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?} failed in the scratch workspace"
+        );
+    }
+    std::fs::write(
+        workspace.join("README.md"),
+        "walk
+",
+    )
+    .context("seed the workspace")?;
+    for args in [vec!["add", "-A"], vec!["commit", "-qm", "seed"]] {
+        let out = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&workspace)
+            .output()
+            .with_context(|| format!("git {args:?} in the scratch workspace"))?;
+        anyhow::ensure!(
+            out.status.success(),
+            "git {args:?} failed in the scratch workspace"
+        );
+    }
+
     let host_a = LocalHost::new(
-        harness::UserHost::new(&root)?.with_api_key(platform.api_key.clone()),
+        harness::UserHost::new(&root)?
+            .with_api_key(platform.api_key.clone())
+            .with_workspace(workspace.clone()),
         "A",
     );
     let host_b = RemoteHost::prepare(remote_config, "B")?.with_api_key(platform.api_key.clone());
@@ -306,25 +347,72 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     // ---------------------------------------------------------------------
     // 3. Start a task on machine B, from machine A
     // ---------------------------------------------------------------------
-    // `b_executor` was established above, by difference against the gateways A
-    // held before B signed in.
+    // The real surface is `ah task create --prompt`, not the `ah task
+    // --executor` this walk first guessed at (that flag does not exist; the
+    // error was `unexpected argument '--executor' found`).
     let task = host_a.run_ah(
         &[
             "task",
-            "--executor",
-            &b_executor,
-            "--message",
+            "create",
+            "--prompt",
             "walk",
+            // Non-interactive creation refuses without a branch when the cwd is
+            // not already an agent task branch: "Non-interactive mode requires
+            // --branch when not on an agent task branch".
             "--non-interactive",
+            "--json",
+            // Snapshots off. The default picks `AgentHarborFs` with an isolated
+            // working copy, which on a host without an approved macFUSE/FSKit
+            // extension produces a copy git cannot write refs into:
+            //   Failed to create branch '<uuid>' from 'fleet-connect-m13-walk':
+            //   unable to create directory for '.git/logs/refs/heads/<uuid>':
+            //   No such file or directory
+            // The subject of this walk is the fleet composition; which snapshot
+            // provider is available is a property of the host and is covered by
+            // its own milestones, so letting it decide whether M13 passes would
+            // make the gate flaky for an unrelated reason.
+            "--fs-snapshots",
+            "disable",
+            // Non-interactive creation also refuses without an explicit answer
+            // here ("Non-interactive mode requires --push-to-remote <true|false>
+            // or --yes"). `false`: the scratch workspace has no remote, and
+            // pushing is not part of what this walk establishes.
+            "--push-to-remote",
+            "false",
+            // BRANCH is POSITIONAL: `ah task create --prompt <TEXT> [BRANCH]`.
+            // Passing it as `--branch` fails with `unexpected argument`.
+            "fleet-connect-m13-walk",
         ],
         &mut log,
     )?;
     step!(
         log,
-        "A starts a task on B",
+        "A creates a task",
         task.success(),
-        "starting a task on B from A failed: {}",
+        "creating a task on A failed: {}",
         task.stderr
+    );
+
+    // And it has to land on B, which is the part M13 actually asks for ("start a
+    // task on machine B from machine A"). There is no per-task flag for this:
+    // `ah task create` exposes `--fleet <NAME>` (a fleet CONFIGURATION name) and
+    // `--remote user@host` (plain SSH, which bypasses the fleet entirely and so
+    // would prove nothing about this composition). Host selection is expressed
+    // server-side as `required_hosts` on a fleet configuration
+    // (`ah-rest-api-contract/src/fleet.rs`).
+    //
+    // So this assertion is expected to FAIL until the walk builds a fleet
+    // configuration naming B and passes it with `--fleet`, or the surface grows
+    // a way to say "this task, that machine". It is deliberately left failing
+    // rather than softened: the gate's job is to stay red while a requirement is
+    // unmet, and an assertion weakened to "a task was created somewhere" would
+    // report M13 green without ever involving the second machine.
+    step!(
+        log,
+        "the task landed on B",
+        task.stdout.contains(&b_executor),
+        "M13 requires the task to run on machine B (executor {b_executor}), but          `ah task create` has no way to name an executor — only `--fleet <NAME>`          (a configuration) or `--remote user@host` (SSH, not the fleet). Targeting          has to go through a fleet configuration's `required_hosts`. Task output: {}",
+        task.stdout
     );
 
     // ---------------------------------------------------------------------
