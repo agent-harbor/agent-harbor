@@ -5947,6 +5947,176 @@ fn read_census_quiesced(path: &std::path::Path, test_name: &str) -> Census {
     }
 }
 
+/// How many times [`coherent_counters_and_census`] re-reads the pair before
+/// it gives up on the mount ever settling.
+///
+/// Each attempt is itself bounded by the two quiescence readers' deadlines,
+/// so this caps the total wait rather than adding a new open-ended one.  The
+/// traffic it waits out is a handful of operations from host processes
+/// reacting to the workload's process creations (see the function); every
+/// 2026-10-08 run that needed a retry needed exactly one.  Ten attempts that
+/// each see new operations mean the mount is not settling at all, which is
+/// reported.
+const COHERENT_READ_ATTEMPTS: usize = 10;
+
+/// Read the aggregate counters and the escape census as **one cut**: a pair
+/// that describes the same set of completed adapter callbacks.
+///
+/// The census-versus-aggregate identity compares two files written by two
+/// publishers on two cadences (100 ms and ≥ 1 s,
+/// `crates/agentharborfs-winfsp-host/src/op_counters.rs`).  Quiescing each
+/// file on its own proves each is internally settled, not that they settled
+/// at the same moment: reading the counters, then the census a second or
+/// more later, lets any operation that lands in between appear in the
+/// census only.  Such operations exist after the sandbox child has exited,
+/// because the mount stays visible to host processes that react to the
+/// workload's process creations: every census on this host carries rows
+/// from `svchost.exe` and `MsMpEng.exe` naming the `.exe` images the
+/// workload ran.  On 2026-10-08 the identity failed by 740 vs 738
+/// `get_security_by_name` and 770 vs 767 `get_file_info`, census ahead each
+/// time, while the counters and census files the host left behind agreed
+/// exactly (740 = 740, 770 = 770) — the two reads had simply straddled late
+/// operations.
+///
+/// So the census read is bracketed by two counters reads: if the counters
+/// are identical before and after it, no callback completed in between, and
+/// the census — rendered after the first counters read — describes the same
+/// cut.  This does not assume the identity it is used to check: a callback
+/// that bumped the census without its aggregate counter (or the reverse)
+/// still makes the pair disagree, and that is still a failure.  If the
+/// counters moved, the bracket's closing read becomes the next attempt's
+/// opening read.
+///
+/// The two readers are parameters so the protocol can be unit-tested on a
+/// scripted sequence of snapshots (see
+/// `coherent_counters_and_census_waits_out_operations_between_the_two_reads`).
+fn coherent_counters_and_census(
+    mut read_counters: impl FnMut() -> OpCounterSnapshot,
+    mut read_census: impl FnMut() -> Census,
+    test_name: &str,
+) -> (OpCounterSnapshot, Census) {
+    let mut before = read_counters();
+    for attempt in 1..=COHERENT_READ_ATTEMPTS {
+        let census = read_census();
+        let after = read_counters();
+        if after.counters == before.counters {
+            return (after, census);
+        }
+        let moved: Vec<String> = after
+            .counters
+            .iter()
+            .filter(|(key, value)| before.counters.get(*key) != Some(*value))
+            .map(|(key, value)| {
+                format!(
+                    "{key} {}→{value}",
+                    before.counters.get(key).copied().unwrap_or(0)
+                )
+            })
+            .collect();
+        diag(&format!(
+            "[{test_name}] adapter operations landed while the census was being read \
+             (attempt {attempt}/{COHERENT_READ_ATTEMPTS}); re-reading so the two describe one \
+             cut: {}",
+            moved.join(", ")
+        ));
+        before = after;
+    }
+    panic!(
+        "{test_name}: the WinFsp mount served new operations across each of \
+         {COHERENT_READ_ATTEMPTS} consecutive census reads after the sandbox child exited, so \
+         no coherent counters/census pair could be taken.  Something is still driving the \
+         mount.  Last counters:\n{}",
+        before.raw
+    );
+}
+
+/// Scripted snapshots for the [`coherent_counters_and_census`] unit tests:
+/// one counter and one census total, the shape of the 2026-10-08 failure.
+fn scripted_counters(seq: u64, get_security_by_name: u64) -> OpCounterSnapshot {
+    OpCounterSnapshot {
+        seq,
+        counters: [("get_security_by_name".to_string(), get_security_by_name)].into(),
+        raw: format!("seq={seq}\nget_security_by_name={get_security_by_name}\n"),
+    }
+}
+
+fn scripted_census(seq: u64, get_security_by_name: u64) -> Census {
+    Census {
+        seq,
+        dropped_ops: 0,
+        dropped_paths: 0,
+        totals: [("get_security_by_name".to_string(), get_security_by_name)].into(),
+        processes: Default::default(),
+        rows: Vec::new(),
+        raw: format!(
+            "census_seq={seq}\ncensus_total_get_security_by_name={get_security_by_name}\n"
+        ),
+    }
+}
+
+/// Feed `coherent_counters_and_census` from fixed sequences, failing loudly
+/// if it reads more snapshots than the scenario provides.
+fn run_scripted_coherent_read(
+    counters: Vec<OpCounterSnapshot>,
+    census: Vec<Census>,
+) -> (OpCounterSnapshot, Census) {
+    let mut counters = counters.into_iter();
+    let mut census = census.into_iter();
+    coherent_counters_and_census(
+        || counters.next().expect("read more counters snapshots than the scenario has"),
+        || census.next().expect("read more census snapshots than the scenario has"),
+        "coherent_counters_and_census unit",
+    )
+}
+
+/// The 2026-10-08 failure, scripted: the counters settle at 738, two late
+/// operations land, and the census is rendered after them at 740.  Read
+/// once each, that pair is 738 vs 740 and the identity reports a census
+/// defect that does not exist.  The bracket must see the counters move and
+/// re-read until both sides describe the same cut.
+#[test]
+fn coherent_counters_and_census_waits_out_operations_between_the_two_reads() {
+    let (counters, census) = run_scripted_coherent_read(
+        vec![
+            scripted_counters(1, 738),
+            scripted_counters(2, 740),
+            scripted_counters(3, 740),
+        ],
+        vec![scripted_census(1, 740), scripted_census(2, 740)],
+    );
+    assert_eq!(counters.get("get_security_by_name"), 740);
+    assert_eq!(census.totals["get_security_by_name"], 740);
+}
+
+/// The bracket must not launder a real defect: when the counters are still
+/// between the two reads and the census disagrees with them, the census
+/// recorded operations its aggregate counter did not (or the reverse), and
+/// the pair is returned as is for the identity check to fail on.
+#[test]
+fn coherent_counters_and_census_returns_a_settled_disagreement_unchanged() {
+    let (counters, census) = run_scripted_coherent_read(
+        vec![scripted_counters(1, 738), scripted_counters(2, 738)],
+        vec![scripted_census(1, 740)],
+    );
+    assert_eq!(counters.get("get_security_by_name"), 738);
+    assert_eq!(census.totals["get_security_by_name"], 740);
+}
+
+/// A mount that keeps serving operations across every attempt yields no
+/// coherent pair, and that is reported rather than a pair from a moving
+/// target.
+#[test]
+#[should_panic(expected = "no coherent counters/census pair could be taken")]
+fn coherent_counters_and_census_gives_up_on_a_mount_that_never_settles() {
+    let counters = (0..=COHERENT_READ_ATTEMPTS as u64)
+        .map(|n| scripted_counters(n + 1, 700 + n))
+        .collect();
+    let census = (0..COHERENT_READ_ATTEMPTS as u64)
+        .map(|n| scripted_census(n + 1, 700 + n))
+        .collect();
+    run_scripted_coherent_read(counters, census);
+}
+
 /// Reduce a path to a **drive-relative, lower-cased, backslash** spelling
 /// so the adapter's virtual paths and the shim's Win32 paths become
 /// comparable.
@@ -6566,8 +6736,11 @@ fn e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified() {
     );
     let capture = write_sandbox_capture_log(TEST, &stdout, &stderr);
 
-    let counters = read_op_counters_quiesced(&counters_path, TEST);
-    let census = read_census_quiesced(&census_path, TEST);
+    let (counters, census) = coherent_counters_and_census(
+        || read_op_counters_quiesced(&counters_path, TEST),
+        || read_census_quiesced(&census_path, TEST),
+        TEST,
+    );
     let shim = harvest_shim_logs(&log_dir);
 
     // ── Assertion group 2: non-vacuity, before anything is concluded ───

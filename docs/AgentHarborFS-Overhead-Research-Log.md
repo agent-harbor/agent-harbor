@@ -5070,3 +5070,47 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   clusters, so it can change when an open first copies an object up — and on
   ReFS the clone rounds the host file's own allocation up too (8 → 4096 for a
   5-byte file, measured by `tests/windows_metadata.rs`).
+
+### 2026-10-08 — The census identity is checked on one cut of both files
+
+- **Measured.** `e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified`
+  failed intermittently on `agents` (1 of 3 runs of one build; two other
+  agents' full-binary runs) with the census a few operations _ahead_ of the
+  aggregate counters: 740 vs 738 `get_security_by_name`, 770 vs 767
+  `get_file_info`. In all four retained failures the counters and census
+  files the host left behind agree exactly, for every censused op.
+- **Cause: the test, not the accounting.** The two files come from two
+  publishers on two cadences (100 ms and ≥ 1 s). The test quiesced each on its
+  own — counters first, census a second or more later — which proves each
+  settled, not that both describe the same moment. The mount stays visible to
+  host processes after the sandbox child exits, and every census on this host
+  carries rows from `svchost.exe` and `MsMpEng.exe` naming the `.exe` images
+  the workload ran; operations landing between the two reads appear in the
+  census only. Which late operations those were is inferred (the census has
+  no timestamps); that the files agree once settled is measured. Not
+  attributable to the recent shim changes: the product's two increments sit
+  side by side and the settled files agree.
+- **Fix.** `coherent_counters_and_census` reads the counters, the census, and
+  the counters again, and accepts the pair only when the counters did not
+  move, retrying at most 10 times. It does not assume the identity it feeds:
+  a callback that bumps one side without the other still fails the check.
+  Unit tests (`coherent_counters_and_census_*`) script the failure's sequence,
+  a settled disagreement (returned unchanged) and a mount that never settles.
+- **Proof.** One build, `nextest --stress-count 6` each way. With the
+  bracket bypassed (the old single read of each file): 5 of 6 iterations fail
+  the identity (733/729, 733/731, 782/771 `get_file_info`, 730/728, 733/731).
+  With it: the bracket fired in 4 of 6 iterations, each time on 2–4 late
+  `get_security_by_name` operations, all `*_overlay` (served out of the
+  branch, e.g. the compiled probe), and the identity held in every iteration
+  that ran; the sixth failed earlier, on an unrelated defect — the test's own
+  host could not mount `Z:` (`STATUS_OBJECT_NAME_COLLISION`) and
+  `WinFspHost::start_with_args` reported ready on another host's control
+  file (agent-harbor-pm
+  `issues/2026-10-08-a-dedicated-winfsp-host-reports-ready-when-another-host-owns-its-drive-letter.md`).
+  The scripted unit test fails the same way with the bracket bypassed
+  (738 vs 740).
+- **New hazard 30. Two separately quiesced files are not one snapshot.** Any
+  identity between the op counters and the census — in a test, or
+  `bench/escape_census.py --counters` over files from a host that was killed
+  between publications — needs both sides from one cut. Hazard 11 is the same
+  race at the baseline.
