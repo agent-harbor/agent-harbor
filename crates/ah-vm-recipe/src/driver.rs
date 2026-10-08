@@ -4042,7 +4042,7 @@ tags = ["latest"]
         let recorder = root.join("record-watchdog.sh");
         write(
             &recorder,
-            "#!/bin/sh\nout=\"$1\"\nshift\nprintf '%s\\n' \"$@\" > \"$out\"\n",
+            "#!/bin/sh\nout=\"$1\"\nshift\nprintf '%s\\n' \"$@\" > \"$out.tmp\" && mv \"$out.tmp\" \"$out\"\n",
         );
         #[cfg(unix)]
         {
@@ -4211,7 +4211,7 @@ tags = ["latest"]
         let recorder = root.join("record-watchdog.sh");
         write(
             &recorder,
-            "#!/bin/sh\nout=\"$1\"\nshift\nprintf '%s\\n' \"$@\" > \"$out\"\n",
+            "#!/bin/sh\nout=\"$1\"\nshift\nprintf '%s\\n' \"$@\" > \"$out.tmp\" && mv \"$out.tmp\" \"$out\"\n",
         );
         #[cfg(unix)]
         {
