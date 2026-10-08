@@ -149,9 +149,12 @@
 //!   disposition held by this process, by a child it was passed to, read
 //!   from this process or another; cancelled; a `FILE_FLAG_DELETE_ON_CLOSE`
 //!   open, alone or closed while another open holds the object; a
-//!   disposition set through one open while another holds it. See
+//!   disposition (with POSIX semantics or not) set through one open while
+//!   another holds it — in this process, in a child, through a handle
+//!   passed to a child; cancelled through the other open. See
 //!   `delete_pending` for the names and keys; the child halves are
-//!   `hold-handle` and `pending-reads <k> <path> <spare> <F|D> <0|1>`.
+//!   `hold-handle`, `keep-open`, `mark-close` and
+//!   `pending-reads <k> <path> <spare> <F|D> <0|1|2>`.
 //! * `replace <key> <path> <CREATE_ALWAYS|TRUNCATE_EXISTING|SUPERSEDE>
 //!   <attributes-hex> <payload>` — replace the existing file `path` with an
 //!   overwriting disposition and the given `FILE_ATTRIBUTE_*` bits, write
@@ -3580,9 +3583,47 @@ mod win {
         /// disposition is set through another open, which is closed. This
         /// process reads while the ordinary open holds it.
         DispOtherOpen,
+        /// The same with POSIX semantics
+        /// (`FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`): the name goes when the
+        /// marking open's handle is closed, while the ordinary open still
+        /// holds the object.
+        DispPosixOtherOpen,
+        /// A child holds an ordinary open of the object (`keep-open`); this
+        /// process opens it `FILE_FLAG_DELETE_ON_CLOSE`, closes that handle
+        /// and reads while the child holds it.
+        OnCloseKeptByChild,
+        /// The same with a delete disposition set through this process's
+        /// open.
+        DispKeptByChild,
+        /// This process holds an ordinary open; a child (`mark-close`) opens
+        /// the object `FILE_FLAG_DELETE_ON_CLOSE`, closes it and exits. This
+        /// process reads while it holds its open.
+        OnCloseSetByChild,
+        /// The same with a delete disposition set in the child.
+        DispSetByChild,
+        /// This process holds an ordinary open; it opens the object
+        /// `FILE_FLAG_DELETE_ON_CLOSE`, duplicates that handle into a child,
+        /// closes its own, and the child closes the duplicate. This process
+        /// reads while it holds the ordinary open.
+        OnClosePassedOtherOpen,
+        /// The same with a delete disposition set before the duplication.
+        DispPassedOtherOpen,
+        /// An ordinary open is duplicated into a child (created suspended)
+        /// and this process's handle of it closed; this process then opens
+        /// the object `FILE_FLAG_DELETE_ON_CLOSE` and closes that handle. It
+        /// reads while only the child holds the ordinary open.
+        OnCloseKeeperPassed,
+        /// The same with a delete disposition set through this process's
+        /// second open.
+        DispKeeperPassed,
+        /// An ordinary open with `DELETE` access is made first; a delete
+        /// disposition is set through another open, which is closed, and
+        /// then cancelled through the ordinary open. This process reads
+        /// while the ordinary open holds it.
+        DispKeeperCancelled,
     }
 
-    const PENDING_CASES: [(&str, PendingCase); 8] = [
+    const PENDING_CASES: [(&str, PendingCase); 18] = [
         ("SELF", PendingCase::SelfHeld),
         ("OTHER", PendingCase::Other),
         ("PASSED", PendingCase::Passed),
@@ -3591,7 +3632,138 @@ mod win {
         ("ON_CLOSE", PendingCase::OnClose),
         ("ON_CLOSE_OTHER_OPEN", PendingCase::OnCloseOtherOpen),
         ("DISP_OTHER_OPEN", PendingCase::DispOtherOpen),
+        ("DISP_POSIX_OTHER_OPEN", PendingCase::DispPosixOtherOpen),
+        ("ON_CLOSE_KEPT_BY_CHILD", PendingCase::OnCloseKeptByChild),
+        ("DISP_KEPT_BY_CHILD", PendingCase::DispKeptByChild),
+        ("ON_CLOSE_SET_BY_CHILD", PendingCase::OnCloseSetByChild),
+        ("DISP_SET_BY_CHILD", PendingCase::DispSetByChild),
+        (
+            "ON_CLOSE_PASSED_OTHER_OPEN",
+            PendingCase::OnClosePassedOtherOpen,
+        ),
+        ("DISP_PASSED_OTHER_OPEN", PendingCase::DispPassedOtherOpen),
+        ("ON_CLOSE_KEEPER_PASSED", PendingCase::OnCloseKeeperPassed),
+        ("DISP_KEEPER_PASSED", PendingCase::DispKeeperPassed),
+        ("DISP_KEEPER_CANCELLED", PendingCase::DispKeeperCancelled),
     ];
+
+    /// What a case leaves at the name while it is read, as NTFS leaves it,
+    /// and so which reads [`pending_reads`] may make there.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PendingState {
+        /// An ordinary object: the reads that would change it are left out.
+        Present,
+        /// A delete is pending: every read, the ones that would remove or
+        /// replace an ordinary object too, as the object must survive them.
+        Pending,
+        /// The name is gone (a POSIX-semantics delete whose marking open is
+        /// closed): only the reads that make nothing.
+        Gone,
+    }
+
+    impl PendingState {
+        /// The `pending-reads` argument naming it.
+        fn arg(self) -> u8 {
+            match self {
+                PendingState::Present => 0,
+                PendingState::Pending => 1,
+                PendingState::Gone => 2,
+            }
+        }
+
+        /// The state a `pending-reads` argument names.
+        fn from_arg(arg: &str) -> Self {
+            match arg {
+                "1" => PendingState::Pending,
+                "2" => PendingState::Gone,
+                _ => PendingState::Present,
+            }
+        }
+    }
+
+    impl PendingCase {
+        /// Whether the marking open is `FILE_FLAG_DELETE_ON_CLOSE` (otherwise
+        /// a delete disposition is set through it).
+        fn on_close(self) -> bool {
+            matches!(
+                self,
+                PendingCase::OnClose
+                    | PendingCase::OnCloseOtherOpen
+                    | PendingCase::OnCloseKeptByChild
+                    | PendingCase::OnCloseSetByChild
+                    | PendingCase::OnClosePassedOtherOpen
+                    | PendingCase::OnCloseKeeperPassed
+            )
+        }
+
+        /// Whether this process makes an ordinary open of the object first
+        /// and holds it ("the keeper") while the names are read.
+        fn keeps_locally(self) -> bool {
+            matches!(
+                self,
+                PendingCase::OnCloseOtherOpen
+                    | PendingCase::DispOtherOpen
+                    | PendingCase::DispPosixOtherOpen
+                    | PendingCase::OnCloseSetByChild
+                    | PendingCase::DispSetByChild
+                    | PendingCase::OnClosePassedOtherOpen
+                    | PendingCase::DispPassedOtherOpen
+                    | PendingCase::OnCloseKeeperPassed
+                    | PendingCase::DispKeeperPassed
+                    | PendingCase::DispKeeperCancelled
+            )
+        }
+
+        /// Whether the marking open is made in a child (`mark-close`).
+        fn set_by_child(self) -> bool {
+            matches!(
+                self,
+                PendingCase::OnCloseSetByChild | PendingCase::DispSetByChild
+            )
+        }
+
+        /// Whether a child holds an ordinary open of its own while the names
+        /// are read (`keep-open`).
+        fn kept_by_child(self) -> bool {
+            matches!(
+                self,
+                PendingCase::OnCloseKeptByChild | PendingCase::DispKeptByChild
+            )
+        }
+
+        /// Whether the keeper is duplicated into a suspended child and this
+        /// process's handle of it closed before the object is marked.
+        fn keeper_passed(self) -> bool {
+            matches!(
+                self,
+                PendingCase::OnCloseKeeperPassed | PendingCase::DispKeeperPassed
+            )
+        }
+
+        /// Whether the marking handle is duplicated into a child, which
+        /// closes it, while the keeper holds the object.
+        fn marking_passed(self) -> bool {
+            matches!(
+                self,
+                PendingCase::OnClosePassedOtherOpen | PendingCase::DispPassedOtherOpen
+            )
+        }
+
+        /// What NTFS leaves at the name while the case reads it (measured on
+        /// the host): a delete-on-close open alone and a cancelled delete
+        /// leave an ordinary object; a POSIX-semantics delete whose marking
+        /// open is closed leaves no name; every other case a delete-pending
+        /// object.
+        fn state(self) -> PendingState {
+            match self {
+                PendingCase::Cancelled
+                | PendingCase::OnClose
+                | PendingCase::DispKeeperCancelled => PendingState::Present,
+                PendingCase::DispPosixOtherOpen => PendingState::Gone,
+                _ => PendingState::Pending,
+            }
+        }
+    }
 
     /// The name `delete-pending` works on for one case: `object` `F` (a file,
     /// `dp-f-<how>.txt`) or `D` (an empty directory, `dp-d-<how>`).
@@ -3614,23 +3786,31 @@ mod win {
     /// directory until its last handle closes, and an open of it fails
     /// `STATUS_DELETE_PENDING` (`ERROR_ACCESS_DENIED` from Win32;
     /// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information>).
+    /// The delete belongs to the object, not to the open that asked for it:
+    /// marked through one open while another holds the object — in this
+    /// process or another, a passed handle or not — it is pending until the
+    /// last open's last handle is closed, unless it has POSIX semantics
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>).
     /// For each `<object>` — `F`, the file `dp-f-<how>.txt`, and `D`, the
     /// empty directory `dp-d-<how>`, both in `<dir>` and made by the caller
     /// (see [`delete_pending_name`]), as is `<dir>\dp-spare.txt` — and each
     /// [`PENDING_CASES`] entry `<how>`, keyed `<key>_<object>_<how>`:
     ///
-    /// * `_SET` — the open that marks it (and the disposition, when set),
+    /// * `_KEEP` — the keeper's open (only when it fails, or the child's),
+    ///   `_SET` the open that marks it (and the disposition, when set),
     ///   `_PASS` the duplication into the holder, `_HOLDER` the holder's exit,
-    ///   `_READER` the reading child's exit;
+    ///   `_READER` the reading child's exit, `_MARKER` the marking child's,
+    ///   `_KEEPER` the keeping child's, `_CANCEL` the keeper's cancel;
     /// * the reads, made while the object is held ([`pending_reads`] lists
-    ///   them);
+    ///   them; [`PendingCase::state`] says which are made);
     /// * `_RENAME_HELD` (`SELF` only) — a rename through the holding handle
     ///   to `<name>.renamed`;
     /// * `_AFTER` — the name's presence once every handle is closed, and
     ///   `_AFTER_RENAMED` that of `<name>.renamed`.
     ///
-    /// The child halves are `hold-handle <k> - close` and
-    /// `pending-reads <k> <path> <spare> <F|D> <0|1>`.
+    /// The child halves are `hold-handle <k> - close`, `keep-open <k> <path>
+    /// <event>`, `mark-close <k> <path> <doc|disp>` and
+    /// `pending-reads <k> <path> <spare> <F|D> <0|1|2>`.
     fn delete_pending(key: &str, dir: &str) {
         let exe = match std::env::current_exe() {
             Ok(exe) => exe.to_string_lossy().into_owned(),
@@ -3661,6 +3841,162 @@ mod win {
         )
     }
 
+    /// `FILE_INFO_BY_HANDLE_CLASS` `FileDispositionInfoEx`.
+    const FILE_DISPOSITION_INFO_EX_CLASS: u32 = 21;
+    /// `FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`.
+    const DISPOSITION_DELETE_POSIX: u32 = 0x1 | 0x2;
+
+    /// `FileDispositionInfoEx` with `FILE_DISPOSITION_FLAG_DELETE |
+    /// FILE_DISPOSITION_FLAG_POSIX_SEMANTICS` on `h`
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>).
+    fn set_posix_delete_disposition(h: HANDLE) -> Result<String, u32> {
+        // SAFETY: `h` is a handle value; the buffer is one ULONG of flags.
+        bool_result(unsafe {
+            SetFileInformationByHandle(
+                h,
+                FILE_DISPOSITION_INFO_EX_CLASS,
+                (&DISPOSITION_DELETE_POSIX as *const u32).cast(),
+                4,
+            )
+        })
+    }
+
+    /// Open `path` to mark it for deletion — `FILE_FLAG_DELETE_ON_CLOSE`
+    /// (`on_close`), or a delete disposition set through the open (with
+    /// POSIX semantics when `posix`) — printing `<k>_SET`; the open's
+    /// handle, or `None` when it failed (reported).
+    fn open_marked(k: &str, path: &str, on_close: bool, posix: bool) -> Option<HANDLE> {
+        let access = GENERIC_READ | FILE_READ_ATTRIBUTES_ | DELETE_ACCESS_;
+        let extra = if on_close {
+            FILE_FLAG_DELETE_ON_CLOSE_
+        } else {
+            0
+        };
+        let h = match open_object(path, access, extra) {
+            Ok(h) => h,
+            Err(code) => {
+                println!("{k}_SET=ERR:{code}");
+                return None;
+            }
+        };
+        if on_close {
+            println!("{k}_SET=OK");
+            return Some(h);
+        }
+        let set = if posix {
+            set_posix_delete_disposition(h)
+        } else {
+            set_delete_disposition(h, true)
+        };
+        let failed = set.is_err();
+        print_result(&format!("{k}_SET"), set);
+        if failed {
+            close_all(&[h]);
+            return None;
+        }
+        Some(h)
+    }
+
+    /// The process and thread of a child that holds an ordinary open of the
+    /// object (`keep-open`), and the write end of its stdin, whose close
+    /// tells it to close its open and exit.
+    struct ChildKeeper {
+        child: (HANDLE, HANDLE),
+        stdin_write: HANDLE,
+    }
+
+    /// Start `keep-open <k> <path> <event>` and wait until it holds its open
+    /// of `path`.
+    fn start_child_keeper(exe: &str, k: &str, path: &str) -> Result<ChildKeeper, u32> {
+        let inheritable = SecurityAttributes {
+            length: std::mem::size_of::<SecurityAttributes>() as u32,
+            security_descriptor: std::ptr::null_mut(),
+            inherit_handle: 1,
+        };
+        let (stdin_read, stdin_write) = anonymous_pipe(&inheritable)?;
+        // SAFETY: the child must not inherit this process's end.
+        unsafe { SetHandleInformation(stdin_write, HANDLE_FLAG_INHERIT_, 0) };
+        // SAFETY: `inheritable` outlives the call; an unnamed, manual-reset,
+        // initially unset event.
+        let event = unsafe { CreateEventW(&inheritable, 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            let code = last_error();
+            close_all(&[stdin_read, stdin_write]);
+            return Err(code);
+        }
+        // SAFETY: `GetStdHandle` only reads this process's parameters.
+        let (stdout, stderr) = unsafe {
+            (
+                GetStdHandle(STD_OUTPUT_HANDLE_),
+                GetStdHandle(STD_ERROR_HANDLE_),
+            )
+        };
+        let spawned = spawn_probe_child(
+            exe,
+            &format!("keep-open {k}_KEEPER \"{path}\" {}", event as usize),
+            [stdin_read, stdout, stderr],
+            0,
+        );
+        close_all(&[stdin_read]);
+        let child = match spawned {
+            Ok(child) => child,
+            Err(code) => {
+                close_all(&[stdin_write, event]);
+                return Err(code);
+            }
+        };
+        // SAFETY: `event` and the child's process handle are live.
+        let ready = unsafe { WaitForSingleObject(event, 120_000) } == WAIT_OBJECT_0;
+        close_all(&[event]);
+        let keeper = ChildKeeper { child, stdin_write };
+        if !ready {
+            finish_child_keeper(k, keeper);
+            return Err(1460); // ERROR_TIMEOUT
+        }
+        Ok(keeper)
+    }
+
+    /// Tell a [`ChildKeeper`] to close its open, and wait for it to exit;
+    /// `<k>_KEEPER_EXIT` is its exit.
+    fn finish_child_keeper(k: &str, keeper: ChildKeeper) {
+        close_all(&[keeper.stdin_write]);
+        print_result(
+            &format!("{k}_KEEPER_EXIT"),
+            wait_child(keeper.child, |_| Ok(())).map(|code| format!("exit={code}")),
+        );
+    }
+
+    /// `keep-open <k> <path> <event>` — the child half of the `delete-pending`
+    /// cases a child keeps: make an ordinary open of `path` (`<k>`, reported
+    /// only when it fails), set the inherited event whose value is `<event>`,
+    /// and hold the open until stdin ends.
+    fn keep_open(k: &str, path: &str, event: &str) {
+        let held = open_object(path, GENERIC_READ | FILE_READ_ATTRIBUTES_, 0);
+        if let Err(code) = held {
+            println!("{k}=ERR:{code}");
+        }
+        if let Ok(event) = event.parse::<usize>() {
+            // SAFETY: the event this process inherited; setting another
+            // handle's value only fails.
+            unsafe { SetEvent(event as HANDLE) };
+        }
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        if let Ok(h) = held {
+            close_all(&[h]);
+        }
+    }
+
+    /// `mark-close <k> <path> <doc|disp>` — the child half of the
+    /// `delete-pending` cases a child marks: open `path`
+    /// `FILE_FLAG_DELETE_ON_CLOSE` (`doc`) or set a delete disposition
+    /// through the open (`disp`), `<k>_SET`, and close it.
+    fn mark_close(k: &str, path: &str, how: &str) {
+        if let Some(h) = open_marked(k, path, how == "doc", false) {
+            close_all(&[h]);
+        }
+    }
+
     /// One case of [`delete_pending`].
     fn delete_pending_case(
         exe: &str,
@@ -3671,14 +4007,16 @@ mod win {
         case: PendingCase,
     ) {
         let object = if is_dir { "D" } else { "F" };
-        let access = GENERIC_READ | FILE_READ_ATTRIBUTES_ | DELETE_ACCESS_;
-        // The ordinary open the `*_OTHER_OPEN` cases hold while they read.
+        // The ordinary open the cases with another open hold while they
+        // read (or pass to a holder first).
         let mut keeper: Option<HANDLE> = None;
-        if matches!(
-            case,
-            PendingCase::OnCloseOtherOpen | PendingCase::DispOtherOpen
-        ) {
-            match open_object(path, GENERIC_READ | FILE_READ_ATTRIBUTES_, 0) {
+        if case.keeps_locally() {
+            let access = if case == PendingCase::DispKeeperCancelled {
+                GENERIC_READ | FILE_READ_ATTRIBUTES_ | DELETE_ACCESS_
+            } else {
+                GENERIC_READ | FILE_READ_ATTRIBUTES_
+            };
+            match open_object(path, access, 0) {
                 Ok(h) => keeper = Some(h),
                 Err(code) => {
                     println!("{k}_KEEP=ERR:{code}");
@@ -3686,64 +4024,100 @@ mod win {
                 }
             }
         }
-        let on_close = matches!(case, PendingCase::OnClose | PendingCase::OnCloseOtherOpen);
-        let h = match open_object(
-            path,
-            access,
-            if on_close {
-                FILE_FLAG_DELETE_ON_CLOSE_
-            } else {
-                0
-            },
-        ) {
-            Ok(h) => h,
-            Err(code) => {
-                println!("{k}_SET=ERR:{code}");
-                close_all(keeper.as_slice());
-                return;
-            }
-        };
-        if on_close {
-            println!("{k}_SET=OK");
-        } else {
-            let set = set_delete_disposition(h, true);
-            let failed = set.is_err();
-            print_result(&format!("{k}_SET"), set);
-            if failed {
+        // The keeper passed to a suspended child, which holds it alone.
+        let mut keeper_holder: Option<(HANDLE, HANDLE)> = None;
+        if case.keeper_passed() {
+            if let Some(h) = keeper.take() {
+                match pass_to_holder(exe, &format!("{k}_KEEPER"), h) {
+                    Ok(child) => keeper_holder = Some(child),
+                    Err(code) => println!("{k}_KEEPER_HOLDER=ERR:{code}"),
+                }
                 close_all(&[h]);
-                close_all(keeper.as_slice());
-                return;
             }
+        }
+        let child_keeper = if case.kept_by_child() {
+            match start_child_keeper(exe, k, path) {
+                Ok(keeper) => Some(keeper),
+                Err(code) => {
+                    println!("{k}_KEEPER=ERR:{code}");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        let state = case.state();
+        let mut owner: Option<HANDLE> = None;
+        let mut holder: Option<(HANDLE, HANDLE)> = None;
+        if case.set_by_child() {
+            let how = if case.on_close() { "doc" } else { "disp" };
+            let args = format!("mark-close {k} \"{path}\" {how}");
+            // SAFETY: `GetStdHandle` only reads this process's parameters.
+            let (stdout, stderr) = unsafe {
+                (
+                    GetStdHandle(STD_OUTPUT_HANDLE_),
+                    GetStdHandle(STD_ERROR_HANDLE_),
+                )
+            };
+            let marker = spawn_probe_child(exe, &args, [std::ptr::null_mut(), stdout, stderr], 0);
+            print_result(
+                &format!("{k}_MARKER"),
+                marker
+                    .and_then(|child| wait_child(child, |_| Ok(())))
+                    .map(|code| format!("exit={code}")),
+            );
+        } else {
+            let posix = case == PendingCase::DispPosixOtherOpen;
+            let Some(h) = open_marked(k, path, case.on_close(), posix) else {
+                close_all(keeper.as_slice());
+                if let Some(child) = keeper_holder {
+                    finish_child(&format!("{k}_KEEPER_HOLDER"), Ok(child));
+                }
+                if let Some(child_keeper) = child_keeper {
+                    finish_child_keeper(k, child_keeper);
+                }
+                return;
+            };
+            owner = Some(h);
         }
         if case == PendingCase::Cancelled {
-            print_result(&format!("{k}_CANCEL"), set_delete_disposition(h, false));
-        }
-        // A delete is pending only where NTFS says so; the calls that would
-        // remove or replace the object are made only then, so a case where
-        // the object is in plain view is not changed by its own reads.
-        let pending = !matches!(case, PendingCase::Cancelled | PendingCase::OnClose);
-        let mut holder: Option<(HANDLE, HANDLE)> = None;
-        let mut owner_open = true;
-        if matches!(case, PendingCase::Passed | PendingCase::PassedOther) {
-            match pass_to_holder(exe, k, h) {
-                Ok(child) => holder = Some(child),
-                Err(code) => println!("{k}_HOLDER=ERR:{code}"),
+            if let Some(h) = owner {
+                print_result(&format!("{k}_CANCEL"), set_delete_disposition(h, false));
             }
-            close_all(&[h]);
-            owner_open = false;
         }
-        if matches!(
-            case,
-            PendingCase::OnCloseOtherOpen | PendingCase::DispOtherOpen
-        ) {
-            // The marking open goes; the ordinary one holds the object.
-            close_all(&[h]);
-            owner_open = false;
+        if matches!(case, PendingCase::Passed | PendingCase::PassedOther) {
+            if let Some(h) = owner.take() {
+                match pass_to_holder(exe, k, h) {
+                    Ok(child) => holder = Some(child),
+                    Err(code) => println!("{k}_HOLDER=ERR:{code}"),
+                }
+                close_all(&[h]);
+            }
+        }
+        if case.marking_passed() {
+            // The marking open is held by the child alone, which closes it:
+            // that open's last handle goes while the keeper holds the object.
+            if let Some(h) = owner.take() {
+                let passed = pass_to_holder(exe, k, h);
+                close_all(&[h]);
+                finish_child(&format!("{k}_HOLDER"), passed);
+            }
+        }
+        if case.keeps_locally() || case.kept_by_child() || case.keeper_passed() {
+            // The marking open goes; another open holds the object.
+            if let Some(h) = owner.take() {
+                close_all(&[h]);
+            }
+        }
+        if case == PendingCase::DispKeeperCancelled {
+            if let Some(h) = keeper {
+                print_result(&format!("{k}_CANCEL"), set_delete_disposition(h, false));
+            }
         }
         if matches!(case, PendingCase::Other | PendingCase::PassedOther) {
             let args = format!(
                 "pending-reads {k} \"{path}\" \"{spare}\" {object} {}",
-                u8::from(pending)
+                state.arg()
             );
             // SAFETY: `GetStdHandle` only reads this process's parameters.
             let (stdout, stderr) = unsafe {
@@ -3760,21 +4134,27 @@ mod win {
                     .map(|code| format!("exit={code}")),
             );
         } else {
-            pending_reads(k, path, spare, is_dir, pending);
+            pending_reads(k, path, spare, is_dir, state);
         }
         // A rename through the handle that holds the delete: the name the
         // object goes from at the last close is the one it has then.
         let renamed = format!("{path}.renamed");
         if case == PendingCase::SelfHeld {
-            print_result(&format!("{k}_RENAME_HELD"), rename_by_handle(h, &renamed));
+            if let Some(h) = owner {
+                print_result(&format!("{k}_RENAME_HELD"), rename_by_handle(h, &renamed));
+            }
         }
-        if owner_open {
-            close_all(&[h]);
-        }
+        close_all(owner.as_slice());
         if let Some(child) = holder {
             finish_child(&format!("{k}_HOLDER"), Ok(child));
         }
         close_all(keeper.as_slice());
+        if let Some(child) = keeper_holder {
+            finish_child(&format!("{k}_KEEPER_HOLDER"), Ok(child));
+        }
+        if let Some(child_keeper) = child_keeper {
+            finish_child_keeper(k, child_keeper);
+        }
         println!("{k}_AFTER={}", presence(path));
         if case == PendingCase::SelfHeld {
             println!("{k}_AFTER_RENAMED={}", presence(&renamed));
@@ -3841,34 +4221,41 @@ mod win {
         })
     }
 
-    /// `pending-reads <k> <path> <spare> <F|D> <0|1>` — every path-based call
-    /// on `path`, a file (`F`) or a directory (`D`), keyed `<k>_<CALL>`:
+    /// `pending-reads <k> <path> <spare> <F|D> <0|1|2>` — every path-based
+    /// call on `path`, a file (`F`) or a directory (`D`), keyed
+    /// `<k>_<CALL>`, as far as the [`PendingState`] the last argument names
+    /// (`0` present, `1` pending, `2` gone; [`PendingState::arg`]) allows:
     ///
     /// * `ATTRS` (`GetFileAttributesW`), `ATTRS_EX` (`GetFileAttributesExW`),
     ///   `NT_ATTRS` (`NtQueryAttributesFile`);
     /// * `OPEN` (`CreateFileW` `OPEN_EXISTING`, backup semantics),
     ///   `NT_OPEN` (`NtOpenFile`), `OPEN_ALWAYS` (`CreateFileW`
-    ///   `OPEN_ALWAYS`, backup semantics);
+    ///   `OPEN_ALWAYS`, backup semantics; not when gone);
     /// * `FIND` (`FindFirstFileW` of `<path>`), `LISTED` / `NT_LISTED` —
     ///   whether a `FindFirstFileW` / `FileIdBothDirectoryInfo` listing of
     ///   its directory names it;
     /// * `CREATE_NEW` (`CreateFileW` `CREATE_NEW` for a file,
     ///   `CreateDirectoryW` for a directory), which fails on any object
-    ///   there;
+    ///   there (not when gone);
     /// * `MOVE_FROM` (`MoveFileExW` of `<path>` to `<path>.moved-from`,
     ///   moved back when it succeeds);
     /// * for a directory, `IN_LIST` (the names `FindFirstFileW` of
     ///   `<path>\*` lists), `IN_ATTRS` and `IN_CREATE` — `GetFileAttributesW`
-    ///   and `CreateFileW` `CREATE_NEW` of `<path>\x.txt` (undone);
+    ///   and `CreateFileW` `CREATE_NEW` of `<path>\x.txt` (undone; not when
+    ///   gone);
     /// * `MOVE_TO` — `MoveFileExW` of a new file `<path>.spare` to `<path>`
     ///   without `MOVEFILE_REPLACE_EXISTING`, which fails on any object
     ///   there; the last of the reads that leave the object alone on the
-    ///   host, as a call that wrongly replaces it cannot be undone;
-    /// * with `1` (a delete is pending, so the object must survive them),
-    ///   `MOVE_TO_REPLACE` (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`)
-    ///   and `REMOVE` (`DeleteFileW`, `RemoveDirectoryW`).
-    fn pending_reads(k: &str, path: &str, spare: &str, is_dir: bool, destructive: bool) {
+    ///   host, as a call that wrongly replaces it cannot be undone (not when
+    ///   gone);
+    /// * when pending (the object must survive them), `MOVE_TO_REPLACE`
+    ///   (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING`) and `REMOVE`
+    ///   (`DeleteFileW`, `RemoveDirectoryW`).
+    fn pending_reads(k: &str, path: &str, spare: &str, is_dir: bool, state: PendingState) {
         let key = |call: &str| format!("{k}_{call}");
+        // A name that is gone stays gone: the calls that would make an object
+        // there are left out.
+        let gone = state == PendingState::Gone;
         let wide = to_wide(path);
         print_result(&key("ATTRS"), attributes(path).map(|_| String::new()));
         // WIN32_FILE_ATTRIBUTE_DATA (GetFileExInfoStandard) is 36 bytes.
@@ -3891,31 +4278,35 @@ mod win {
         });
         print_result(&key("OPEN"), opened);
         print_nt(&key("NT_OPEN"), nt_open(path, MISSING_READ_ATTRIBUTES, 0));
-        let always = open_with(
-            path,
-            FILE_READ_ATTRIBUTES_,
-            OPEN_ALWAYS,
-            FILE_FLAG_BACKUP_SEMANTICS_,
-        )
-        .map(|h| {
-            close_all(&[h]);
-            String::new()
-        });
-        print_result(&key("OPEN_ALWAYS"), always);
+        if !gone {
+            let always = open_with(
+                path,
+                FILE_READ_ATTRIBUTES_,
+                OPEN_ALWAYS,
+                FILE_FLAG_BACKUP_SEMANTICS_,
+            )
+            .map(|h| {
+                close_all(&[h]);
+                String::new()
+            });
+            print_result(&key("OPEN_ALWAYS"), always);
+        }
         print_result(&key("FIND"), find_first(path));
         let (dir, name) = path.rsplit_once('\\').unwrap_or((".", path));
         print_result(&key("LISTED"), listed(list(dir), name));
         print_result(&key("NT_LISTED"), listed(list_nt(dir), name));
-        let created = if is_dir {
-            // SAFETY: `wide` is NUL-terminated; no security attributes.
-            bool_result(unsafe { CreateDirectoryW(wide.as_ptr(), std::ptr::null()) })
-        } else {
-            open_with(path, GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL).map(|h| {
-                close_all(&[h]);
-                String::new()
-            })
-        };
-        print_result(&key("CREATE_NEW"), created);
+        if !gone {
+            let created = if is_dir {
+                // SAFETY: `wide` is NUL-terminated; no security attributes.
+                bool_result(unsafe { CreateDirectoryW(wide.as_ptr(), std::ptr::null()) })
+            } else {
+                open_with(path, GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL).map(|h| {
+                    close_all(&[h]);
+                    String::new()
+                })
+            };
+            print_result(&key("CREATE_NEW"), created);
+        }
         let aside = to_wide(&format!("{path}.moved-from"));
         // SAFETY: both names are NUL-terminated.
         let moved_from = bool_result(unsafe { MoveFileExW(wide.as_ptr(), aside.as_ptr(), 0) });
@@ -3928,15 +4319,20 @@ mod win {
             print_result(&key("IN_LIST"), list(path).map(|names| names.join(",")));
             let inner = format!(r"{path}\x.txt");
             print_result(&key("IN_ATTRS"), attributes(&inner).map(|_| String::new()));
-            let made =
-                open_with(&inner, GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL).map(|h| {
-                    close_all(&[h]);
-                    let inner_w = to_wide(&inner);
-                    // SAFETY: `inner_w` is NUL-terminated.
-                    unsafe { DeleteFileW(inner_w.as_ptr()) };
-                    String::new()
-                });
-            print_result(&key("IN_CREATE"), made);
+            if !gone {
+                let made =
+                    open_with(&inner, GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL).map(|h| {
+                        close_all(&[h]);
+                        let inner_w = to_wide(&inner);
+                        // SAFETY: `inner_w` is NUL-terminated.
+                        unsafe { DeleteFileW(inner_w.as_ptr()) };
+                        String::new()
+                    });
+                print_result(&key("IN_CREATE"), made);
+            }
+        }
+        if gone {
+            return;
         }
         let fresh = format!("{path}.spare");
         let fresh_w = to_wide(&fresh);
@@ -3948,7 +4344,7 @@ mod win {
         unsafe { DeleteFileW(fresh_w.as_ptr()) };
         print_result(&key("MOVE_TO"), moved_to);
         let spare_w = to_wide(spare);
-        if destructive {
+        if state == PendingState::Pending {
             // SAFETY: both names are NUL-terminated.
             let replaced =
                 unsafe { MoveFileExW(spare_w.as_ptr(), wide.as_ptr(), MOVEFILE_REPLACE_EXISTING_) };
@@ -7331,7 +7727,21 @@ mod win {
                 std::process::ExitCode::SUCCESS
             }
             "pending-reads" => {
-                pending_reads(&arg(2), &arg(3), &arg(4), arg(5) == "D", arg(6) == "1");
+                pending_reads(
+                    &arg(2),
+                    &arg(3),
+                    &arg(4),
+                    arg(5) == "D",
+                    PendingState::from_arg(&arg(6)),
+                );
+                std::process::ExitCode::SUCCESS
+            }
+            "keep-open" => {
+                keep_open(&arg(2), &arg(3), &arg(4));
+                std::process::ExitCode::SUCCESS
+            }
+            "mark-close" => {
+                mark_close(&arg(2), &arg(3), &arg(4));
                 std::process::ExitCode::SUCCESS
             }
             "handle-identity" => {

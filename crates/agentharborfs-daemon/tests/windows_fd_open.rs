@@ -1706,3 +1706,136 @@ fn test_daemon_windows_paths_listings_and_opens_report_and_keep_attributes() {
         set_host_attributes(&ws(name), attr::NORMAL);
     }
 }
+
+// ── A delete belongs to the object, not to the open (§ 5.8) ──────────────
+
+/// The error code of a failed reply, or `None` for a successful one.
+fn reply_errno(response: &Response) -> Option<u32> {
+    match response {
+        Response::Error(e) => Some(e.code.unwrap_or(0)),
+        _ => None,
+    }
+}
+
+/// An object marked for deletion through one open whose last handle is
+/// closed while another open of it still holds it stays, delete-pending —
+/// every open of its name fails `STATUS_DELETE_PENDING` — until that open's
+/// last handle is closed too, and is gone then: NTFS keeps the delete of the
+/// object, not of the open
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information>).
+/// The test makes the calls the shim makes for a program that opens a
+/// workspace file or directory twice and marks it through the second open —
+/// `FILE_FLAG_DELETE_ON_CLOSE` (the close sends `Request::Remove`) or a
+/// delete disposition (`Request::ShareOpen`, the disposition passed on to the
+/// open's handle, the close's `Request::ReleaseSharedOpen`) — and reads the
+/// name while the first open holds the object. Until 2026-10-08 the
+/// delete-on-close object was removed at the marking open's close, and the
+/// disposition's removal failed on the delete-pending copy and was lost: the
+/// name stayed after the last close
+/// (`issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.org`).
+#[test]
+fn test_daemon_windows_a_delete_waits_for_every_open_of_the_object() {
+    use agentharborfs_proto::DELETE_PENDING_ERRNO;
+    const TEST: &str = "test_daemon_windows_a_delete_waits_for_every_open_of_the_object";
+    const ENOENT: u32 = 2;
+    let Some(daemon_bin) = try_daemon_binary() else {
+        skip(TEST, "agentharborfs-daemon binary not found");
+        return;
+    };
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    let cases = [
+        ("doc.txt", false),
+        ("disp.txt", true),
+        ("docdir", false),
+        ("dispdir", true),
+    ];
+    for (name, _) in cases {
+        if name.ends_with(".txt") {
+            std::fs::write(lower.path().join(name), name).expect("seed file");
+        } else {
+            std::fs::create_dir(lower.path().join(name)).expect("seed directory");
+        }
+    }
+    let Some((_daemon, pipe_path)) = start_daemon(&daemon_bin, lower.path(), backstore.path())
+    else {
+        skip(TEST, "agentharborfs-daemon failed to start");
+        return;
+    };
+    let mut stream = match connect_and_handshake(&pipe_path) {
+        Ok(s) => s,
+        Err(e) => {
+            skip(TEST, &format!("handshake failed: {e}"));
+            return;
+        }
+    };
+    let open = |stream: &mut SyncNamedPipeStream, path: &str, flags: u32| -> u64 {
+        match send_fd_open(stream, path, flags, 0o644).expect("FdOpen round-trip") {
+            Response::FdOpenWindows(reply) => reply.handle,
+            other => panic!("expected FdOpenWindows for {path}, got {other:?}"),
+        }
+    };
+    let close = |handle: u64| {
+        // SAFETY: a HANDLE the daemon duplicated into this process.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(handle as _) };
+    };
+    let lstat = |stream: &mut SyncNamedPipeStream, path: &str| -> Option<u32> {
+        reply_errno(&send_request(stream, &Request::lstat(path.to_string())).expect("Lstat"))
+    };
+    for (index, (name, disposition)) in cases.into_iter().enumerate() {
+        let path = lower.path().join(name).to_string_lossy().into_owned();
+        let kind = u8::from(!name.ends_with(".txt"));
+        let keeper = open(&mut stream, &path, o::O_RDONLY);
+        let marker = open(&mut stream, &path, o::O_RDWR);
+        if disposition {
+            let hold = (index as u64 + 1) | (1 << 62);
+            let share_id = match send_request(
+                &mut stream,
+                &Request::share_open(path.clone().into_bytes(), kind, hold, true),
+            )
+            .expect("ShareOpen")
+            {
+                Response::ShareOpen(shared) => shared.share_id,
+                other => panic!("expected ShareOpen for {name}, got {other:?}"),
+            };
+            // The disposition the program set goes on to the open's handle.
+            let delete: u8 = 1;
+            // SAFETY: `marker` is live; the buffer is one BOOLEAN.
+            let ok = unsafe {
+                windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
+                    marker as _,
+                    windows_sys::Win32::Storage::FileSystem::FileDispositionInfo,
+                    (&delete as *const u8).cast(),
+                    1,
+                )
+            };
+            assert_ne!(ok, 0, "{name}: {}", std::io::Error::last_os_error());
+            close(marker);
+            let released = send_request(
+                &mut stream,
+                &Request::release_shared_open(share_id, hold, path.clone().into_bytes()),
+            )
+            .expect("ReleaseSharedOpen");
+            assert!(
+                matches!(released, Response::ReleaseSharedOpen(_)),
+                "{name}: {released:?}"
+            );
+        } else {
+            close(marker);
+            let removed =
+                send_request(&mut stream, &Request::remove(path.clone())).expect("Remove");
+            assert_eq!(reply_errno(&removed), None, "{name}: {removed:?}");
+        }
+        assert_eq!(
+            lstat(&mut stream, &path),
+            Some(DELETE_PENDING_ERRNO),
+            "{name}: delete-pending while the first open holds it"
+        );
+        close(keeper);
+        assert_eq!(
+            lstat(&mut stream, &path),
+            Some(ENOENT),
+            "{name}: gone once the last handle of any open is closed"
+        );
+    }
+}

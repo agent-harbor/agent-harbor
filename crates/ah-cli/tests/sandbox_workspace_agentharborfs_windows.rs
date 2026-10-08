@@ -11826,34 +11826,69 @@ fn e2e_windows_sandbox_a_delete_pending_on_a_passed_handle_completes_at_its_last
     );
 }
 
+/// What NTFS leaves at a `drive_alias_probe delete-pending` case's name while
+/// the probe reads it (its `PendingState`), as `GetFileAttributesW` reports it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PendingAtRead {
+    /// An ordinary object (`OK`).
+    Present,
+    /// A delete-pending object (`ERROR_ACCESS_DENIED`, from
+    /// `STATUS_DELETE_PENDING`).
+    Pending,
+    /// No name (`ERROR_FILE_NOT_FOUND`): a POSIX-semantics delete whose
+    /// marking open is closed.
+    Gone,
+}
+
+impl PendingAtRead {
+    /// What `GetFileAttributesW` of the name reports in that state.
+    fn attrs(self) -> &'static str {
+        match self {
+            PendingAtRead::Present => "OK",
+            PendingAtRead::Pending => "ERR:5",
+            PendingAtRead::Gone => "ERR:2",
+        }
+    }
+}
+
 /// How `drive_alias_probe delete-pending` puts a delete on an object and who
-/// reads it (its `PENDING_CASES`), and whether a delete is pending on the
-/// host while the object is read.
-const DELETE_PENDING_CASES: [(&str, bool); 8] = [
-    ("SELF", true),
-    ("OTHER", true),
-    ("PASSED", true),
-    ("PASSED_OTHER", true),
-    ("CANCELLED", false),
-    ("ON_CLOSE", false),
-    ("ON_CLOSE_OTHER_OPEN", true),
-    ("DISP_OTHER_OPEN", true),
+/// reads it (its `PENDING_CASES`), and what is at the name on the host while
+/// the object is read.
+const DELETE_PENDING_CASES: [(&str, PendingAtRead); 18] = [
+    ("SELF", PendingAtRead::Pending),
+    ("OTHER", PendingAtRead::Pending),
+    ("PASSED", PendingAtRead::Pending),
+    ("PASSED_OTHER", PendingAtRead::Pending),
+    ("CANCELLED", PendingAtRead::Present),
+    ("ON_CLOSE", PendingAtRead::Present),
+    ("ON_CLOSE_OTHER_OPEN", PendingAtRead::Pending),
+    ("DISP_OTHER_OPEN", PendingAtRead::Pending),
+    ("DISP_POSIX_OTHER_OPEN", PendingAtRead::Gone),
+    ("ON_CLOSE_KEPT_BY_CHILD", PendingAtRead::Pending),
+    ("DISP_KEPT_BY_CHILD", PendingAtRead::Pending),
+    ("ON_CLOSE_SET_BY_CHILD", PendingAtRead::Pending),
+    ("DISP_SET_BY_CHILD", PendingAtRead::Pending),
+    ("ON_CLOSE_PASSED_OTHER_OPEN", PendingAtRead::Pending),
+    ("DISP_PASSED_OTHER_OPEN", PendingAtRead::Pending),
+    ("ON_CLOSE_KEEPER_PASSED", PendingAtRead::Pending),
+    ("DISP_KEEPER_PASSED", PendingAtRead::Pending),
+    ("DISP_KEEPER_CANCELLED", PendingAtRead::Present),
 ];
 
-/// Every `(case key, name, is a directory, pending)` `drive_alias_probe
-/// delete-pending` runs, with the name it works on in its `<dir>` (its
-/// `delete_pending_name`).
-fn delete_pending_cases() -> Vec<(String, String, bool, bool)> {
+/// Every `(case key, name, is a directory, state at the read)`
+/// `drive_alias_probe delete-pending` runs, with the name it works on in its
+/// `<dir>` (its `delete_pending_name`).
+fn delete_pending_cases() -> Vec<(String, String, bool, PendingAtRead)> {
     let mut cases = Vec::new();
     for object in ["F", "D"] {
-        for (how, pending) in DELETE_PENDING_CASES {
+        for (how, state) in DELETE_PENDING_CASES {
             let stem = format!("dp-{object}-{how}").to_ascii_lowercase().replace('_', "-");
             let name = if object == "F" {
                 format!("{stem}.txt")
             } else {
                 stem
             };
-            cases.push((format!("DP_{object}_{how}"), name, object == "D", pending));
+            cases.push((format!("DP_{object}_{how}"), name, object == "D", state));
         }
     }
     cases
@@ -11881,15 +11916,19 @@ fn delete_pending_cases() -> Vec<(String, String, bool, bool)> {
 /// and from a third process), after the disposition is cancelled, through a
 /// `FILE_FLAG_DELETE_ON_CLOSE` open (pending only once that open is closed
 /// while another holds the object), and through a disposition set on one
-/// open while another holds the object. Every answer, and which names are
-/// left once every handle is closed, are compared with a host run of the
-/// probe on identical objects; the host workspace is unchanged.
+/// open while another holds the object. The delete belongs to the object,
+/// not to the open that asked for it: marked through one open — by
+/// `FILE_FLAG_DELETE_ON_CLOSE` or a disposition — and that open closed while
+/// another open holds the object, it is pending until the other open is
+/// closed too, whether the other open is in this process, in a child, or
+/// passed to a child that alone holds it, and whether the marking open is
+/// this process's, a child's, or passed to a child that closes it; a
+/// disposition with POSIX semantics takes the name at the marking open's
+/// close, and one cancelled through the other open leaves an ordinary
+/// object. Every answer, and which names are left once every handle is
+/// closed, are compared with a host run of the probe on identical objects;
+/// the host workspace is unchanged.
 ///
-/// A gap of its own is left out of the comparison, and reported in the
-/// context: the cases where another open holds the object when the open
-/// that marked it is closed (`*_OTHER_OPEN`: the session completes the
-/// delete at that close —
-/// `issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.org`).
 /// `MOVE_TO`, a `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`, which the
 /// host refuses `ERROR_ALREADY_EXISTS` for any existing name, is compared
 /// since the session renames replacing only as asked (2026-10-08,
@@ -11906,7 +11945,14 @@ fn delete_pending_cases() -> Vec<(String, String, bool, bool)> {
 /// delete-pending directory failed `ERROR_IO_DEVICE` — 82 of the 290 results
 /// compared differed on each transport at 918608689
 /// (`issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`,
-/// closed by that commit).
+/// closed by that commit). Until 2026-10-08 a delete marked through one open
+/// completed at that open's last close (`FILE_FLAG_DELETE_ON_CLOSE`: the name
+/// went while another open held the object) or was lost (a disposition: the
+/// name read as present, and stayed once every handle was closed) — 235 of
+/// the 651 results compared differed on each transport at 0429f1e5b, all in
+/// the 20 cases another open holds
+/// (`issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.org`,
+/// closed by that change).
 #[test]
 fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() {
     const TEST: &str = "a_delete_pending_workspace_object_reads_as_on_the_host";
@@ -11957,11 +12003,11 @@ fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() 
     ));
     // The host run itself must have done what each case says, or the
     // comparison proves nothing: a pending object reads as delete-pending,
-    // any other as present, and every handle closed leaves a deleted one
-    // gone.
-    for (case, _, _, pending) in &cases {
+    // a name a POSIX-semantics delete took as not found, any other as
+    // present, and every handle closed leaves a deleted one gone.
+    for (case, _, _, state) in &cases {
         let attrs = host.get(&format!("{case}_ATTRS")).map(String::as_str);
-        let want = if *pending { Some("ERR:5") } else { Some("OK") };
+        let want = Some(state.attrs());
         if attrs != want {
             violations.push(format!(
                 "(host) {case}_ATTRS={attrs:?}: the host run should read {want:?}"
@@ -12015,10 +12061,6 @@ fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() 
             ));
         }
         for (key, want) in &host_keys {
-            // The gaps of their own (see the doc comment).
-            if key.contains("_OTHER_OPEN_") {
-                continue;
-            }
             const DELETE_PENDING_RENAME: &str = "agent-harbor-pm issues/2026-10-08-a-delete-pending-directory-renamed-through-its-handle-is-refused-where-ntfs-says-not-found.md";
             if key.as_str() == "DP_D_SELF_RENAME_HELD" && want.as_str() == "ERR:2" {
                 contexts.push(format!(

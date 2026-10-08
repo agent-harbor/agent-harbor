@@ -266,6 +266,19 @@ use crate::macos::kqueue::SInt32;
 const COMPONENT: &str = "agentharborfs-daemon";
 
 /// Helper function to get PID for client operations (avoids nested locking issues)
+/// What [`AgentHarborFsDaemon::delete_at_last_close`] did with a delete due
+/// at an open's last close.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseDelete {
+    /// The object is removed from the session.
+    Removed,
+    /// Another open of the object still holds it: the name reads as
+    /// delete-pending, and the delete completes once that open's last handle
+    /// is closed.
+    Deferred,
+}
+
 fn get_client_pid_helper(daemon: &Arc<Mutex<AgentHarborFsDaemon>>, client_pid: u32) -> PID {
     let daemon_guard = daemon.lock().unwrap();
     daemon_guard.registered_pid(client_pid).unwrap_or_else(|| PID::new(client_pid))
@@ -1391,6 +1404,12 @@ impl AgentHarborFsDaemon {
     /// the host, where the object goes as the kernel closes the exited
     /// process's last HANDLE. Costs one atomic load when no shared open
     /// carries a pending delete.
+    ///
+    /// Then the deferred deletes whose object the kernel has deleted since —
+    /// another open's last handle closed, which no request tells the daemon
+    /// — are completed, and those a handle cancelled dropped
+    /// ([`AgentHarborFsDaemon::delete_at_last_close`]): one
+    /// `NtQueryAttributesFile` per deferred delete.
     #[cfg(windows)]
     pub fn sweep_exited_share_holders(&mut self) {
         let exited: Vec<u32> = self
@@ -1402,6 +1421,14 @@ impl AgentHarborFsDaemon {
         for pid in exited {
             self.end_share_holds_of(pid);
         }
+        self.settle_deferred_deletes();
+    }
+
+    /// The deletes waiting for another open of their object (tests and
+    /// diagnostics; [`AgentHarborFsDaemon::delete_at_last_close`]).
+    #[cfg(windows)]
+    pub fn deferred_deletes(&self) -> Vec<crate::shared_opens::DeferredDelete> {
+        self.shared_opens.deferred().to_vec()
     }
 
     /// Record that process `source_pid` passed a HANDLE of a workspace open
@@ -1623,31 +1650,29 @@ impl AgentHarborFsDaemon {
         self.shared_opens.get(share_id).cloned()
     }
 
-    /// Complete a shared open's delete: remove its path from the session as
-    /// the process that held it last sees it — or, when that process never
-    /// connected (it held a passed HANDLE it never used), as the process
-    /// that first passed it on does; every process of a session sees the
-    /// session's branch — `unlink`, and `rmdir` for a
-    /// directory, which keeps a directory that is not empty, as NTFS keeps a
-    /// delete-on-close directory that is not empty at its last close. The
-    /// same removal `Request::Remove` makes for the last close of an open no
-    /// other process held. Returns whether it removed the object.
+    /// The session process a completed delete is made as: the one whose
+    /// hold ended last — or, when that process never connected (it held a
+    /// passed HANDLE it never used), the one that first passed the open on;
+    /// every process of a session sees the session's branch.
+    #[cfg(windows)]
+    fn completing_pid(&self, done: &crate::shared_opens::CompletedDelete) -> PID {
+        self.registered_pid(done.pid)
+            .or_else(|| self.registered_pid(done.origin_pid))
+            .unwrap_or_else(|| PID::new(done.origin_pid))
+    }
+
+    /// Complete a shared open's delete as the process that held it last sees
+    /// the session ([`AgentHarborFsDaemon::completing_pid`]) — the delete
+    /// `Request::Remove` completes for the last close of an open no other
+    /// process held ([`AgentHarborFsDaemon::delete_at_last_close`]). Returns
+    /// whether it removed the object now: `false` too when another open of
+    /// the object still holds it, and the delete waits for that.
     #[cfg(windows)]
     fn complete_shared_delete(&mut self, done: &crate::shared_opens::CompletedDelete) -> bool {
-        let pid = self
-            .registered_pid(done.pid)
-            .or_else(|| self.registered_pid(done.origin_pid))
-            .unwrap_or_else(|| PID::new(done.origin_pid));
+        let pid = self.completing_pid(done);
         let path = done.path.to_string_lossy().into_owned();
-        let core = self.core.lock().unwrap();
-        let result = match core.unlink(&pid, path.as_ref()) {
-            Err(agentharborfs_core::error::FsError::IsADirectory) => {
-                core.rmdir(&pid, path.as_ref())
-            }
-            other => other,
-        };
-        match result {
-            Ok(()) => {
+        match self.delete_at_last_close(&pid, done.clone()) {
+            Ok(CloseDelete::Removed) => {
                 debug!(
                     component = COMPONENT,
                     pid = done.pid,
@@ -1655,6 +1680,15 @@ impl AgentHarborFsDaemon {
                     "completed the delete of a shared open at its last hold"
                 );
                 true
+            }
+            Ok(CloseDelete::Deferred) => {
+                debug!(
+                    component = COMPONENT,
+                    pid = done.pid,
+                    path = %path,
+                    "the delete of a shared open waits for another open of the object"
+                );
+                false
             }
             Err(e) => {
                 debug!(
@@ -1665,6 +1699,136 @@ impl AgentHarborFsDaemon {
                     "the delete of a shared open did not remove it"
                 );
                 false
+            }
+        }
+    }
+
+    /// Complete a delete that is due because the open that carried it closed
+    /// its last handle — the last hold of a shared open, or
+    /// (`Request::Remove`) an open no other process held — as `pid` sees the
+    /// session.
+    ///
+    /// NTFS keeps the delete of the object, not of the open: while another
+    /// open of it holds a handle — in this process or another, passed or not
+    /// — the object stays, delete-pending, and goes when the last handle of
+    /// any open is closed; a `FILE_FLAG_DELETE_ON_CLOSE` open makes it so at
+    /// its own last close, and a POSIX-semantics disposition takes the name
+    /// at once (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>,
+    /// `crate::shared_opens`, "A delete belongs to the object, not to the
+    /// open"). The daemon does not count opens, but the kernel counts the
+    /// handles of the host object every open of it is served on
+    /// (`FsCore::host_object_of`): that object is marked for deletion as
+    /// NTFS marks it (`win_host_object::mark_for_delete`; a delete
+    /// disposition the open set has reached it already, and a directory is
+    /// marked only when the session may remove it — `FsCore::check_rmdir`,
+    /// as a delete-on-close directory that is not empty stays). When the
+    /// kernel deletes it at once, no other handle held it, and the object is
+    /// removed from the session now — `unlink`, and `rmdir` for a directory.
+    /// While a handle still holds it the delete is deferred
+    /// ([`crate::shared_opens::SharedOpens::defer`]): the name reads as
+    /// delete-pending, and [`AgentHarborFsDaemon::sweep_exited_share_holders`]
+    /// completes it once the kernel has deleted the object.
+    #[cfg(windows)]
+    pub fn delete_at_last_close(
+        &mut self,
+        pid: &PID,
+        done: crate::shared_opens::CompletedDelete,
+    ) -> agentharborfs_core::error::FsResult<CloseDelete> {
+        if let Some(object) = self.mark_object_for_delete(pid, &done.path) {
+            let scope = self.core.lock().unwrap().branch_for_pid(pid).0;
+            self.shared_opens.defer(crate::shared_opens::DeferredDelete {
+                done,
+                object,
+                scope,
+            });
+            return Ok(CloseDelete::Deferred);
+        }
+        self.remove_in_session(pid, &done.path).map(|()| CloseDelete::Removed)
+    }
+
+    /// Mark the host object `path`'s opens are served on for deletion, as
+    /// NTFS marks an object at a delete-on-close open's last close
+    /// ([`AgentHarborFsDaemon::delete_at_last_close`]): the object when
+    /// another handle still holds it, so the session's delete must wait, or
+    /// `None` when it is to be removed now — the kernel deleted it, there
+    /// is no such object (outside an interpose session, a name the session
+    /// has not copied up), or it could not be marked, and the removal then
+    /// judges it as before.
+    #[cfg(windows)]
+    fn mark_object_for_delete(&self, pid: &PID, path: &std::ffi::OsStr) -> Option<PathBuf> {
+        use agentharborfs_core::win_host_object::{DeleteState, delete_state, mark_for_delete};
+        let path = Path::new(path);
+        let object = self.core.lock().unwrap().host_object_of(pid, path)?;
+        match delete_state(&object) {
+            // The kernel deleted it as the open's last handle closed.
+            DeleteState::Gone => return None,
+            // A delete disposition the open set reached the object, and
+            // another handle still holds it (a directory's was judged when
+            // it was set).
+            DeleteState::Pending => return Some(object),
+            DeleteState::Present => {}
+        }
+        // A directory goes only when the session may remove it.
+        if std::fs::symlink_metadata(&object).is_ok_and(|meta| meta.is_dir())
+            && self.core.lock().unwrap().check_rmdir(pid, path).is_err()
+        {
+            return None;
+        }
+        match mark_for_delete(&object) {
+            Ok(DeleteState::Pending) => Some(object),
+            Ok(DeleteState::Gone | DeleteState::Present) => None,
+            Err(error) => {
+                debug!(
+                    component = COMPONENT,
+                    path = %path.display(),
+                    object = %object.display(),
+                    %error,
+                    "could not mark the object of a completed delete for deletion"
+                );
+                None
+            }
+        }
+    }
+
+    /// Remove `path` from the session as `pid` sees it: `unlink`, and `rmdir`
+    /// for a directory, which keeps a directory that is not empty, as NTFS
+    /// keeps a delete-on-close directory that is not empty at its last
+    /// close.
+    #[cfg(windows)]
+    fn remove_in_session(
+        &self,
+        pid: &PID,
+        path: &std::ffi::OsStr,
+    ) -> agentharborfs_core::error::FsResult<()> {
+        let path = Path::new(path);
+        let core = self.core.lock().unwrap();
+        match core.unlink(pid, path) {
+            Err(agentharborfs_core::error::FsError::IsADirectory) => core.rmdir(pid, path),
+            other => other,
+        }
+    }
+
+    /// Complete the deferred deletes whose object the kernel has deleted
+    /// since — its last handle closed, in whichever process held it — and
+    /// drop those a handle cancelled ([`crate::shared_opens::SharedOpens::settle_deferred`]).
+    #[cfg(windows)]
+    fn settle_deferred_deletes(&mut self) {
+        use crate::shared_opens::DeferredState;
+        use agentharborfs_core::win_host_object::{DeleteState, delete_state};
+        let done = self.shared_opens.settle_deferred(|object| match delete_state(object) {
+            DeleteState::Pending => DeferredState::Pending,
+            DeleteState::Gone => DeferredState::Gone,
+            DeleteState::Present => DeferredState::Present,
+        });
+        for done in done {
+            let pid = self.completing_pid(&done);
+            if let Err(error) = self.remove_in_session(&pid, &done.path) {
+                debug!(
+                    component = COMPONENT,
+                    path = %done.path.to_string_lossy(),
+                    %error,
+                    "a deferred delete did not remove the object"
+                );
             }
         }
     }
@@ -4991,7 +5155,35 @@ pub fn handle_client_connection_with_options(
                             Request::Remove((_version, remove_req)) => {
                                 let pid = get_client_pid_helper(&daemon, client_pid);
                                 let path = String::from_utf8_lossy(&remove_req.path).to_string();
+                                // The Windows shim asks this only at the last
+                                // close of an open marked for deletion that no
+                                // other process held: the delete waits for
+                                // another open of the object that still holds
+                                // it, as NTFS's does
+                                // (`AgentHarborFsDaemon::delete_at_last_close`).
+                                #[cfg(windows)]
+                                let result = {
+                                    let mut daemon_guard = daemon.lock().unwrap();
+                                    let done = crate::shared_opens::CompletedDelete {
+                                        path: path.clone().into(),
+                                        // Not sent, and not needed: the
+                                        // removal tells a directory itself.
+                                        kind: 0,
+                                        pid: client_pid,
+                                        origin_pid: client_pid,
+                                    };
+                                    daemon_guard
+                                        .delete_at_last_close(&pid, done)
+                                        .map(|_| ())
+                                        .map_err(|e| {
+                                            let core = daemon_guard.core.lock().unwrap();
+                                            let errno =
+                                                path_error_to_errno(&core, &pid, &e, path.as_ref());
+                                            (e, errno)
+                                        })
+                                };
                                 // POSIX remove(): unlink for files, rmdir for directories
+                                #[cfg(not(windows))]
                                 let result = {
                                     let daemon_guard = daemon.lock().unwrap();
                                     let core = daemon_guard.core.lock().unwrap();

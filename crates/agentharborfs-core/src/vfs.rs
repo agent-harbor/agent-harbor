@@ -1386,6 +1386,32 @@ impl FsCore {
         }
     }
 
+    /// The host object a sandboxed process's open of `path` is an open of, in
+    /// an interpose session (`pid`'s view; links of the branch followed, the
+    /// final one not): for a workspace object, its copy in the backstore —
+    /// every open of a workspace object is served on a handle on that copy
+    /// (`Local-Sandboxing-on-Windows.md` § 5.8 "File identity"), so the
+    /// kernel's handles on it are the object's opens, in every process — and
+    /// for a writable carve-out the host object itself. `None` for any other
+    /// path, or outside an interpose session.
+    ///
+    /// The kernel then answers for the object what the overlay cannot know:
+    /// whether a handle of any open of it is still held. A delete completed
+    /// at one open's last close waits on it
+    /// ([`crate::win_host_object::mark_for_delete`]).
+    #[cfg(windows)]
+    pub fn host_object_of(&self, pid: &PID, path: &Path) -> Option<PathBuf> {
+        if !self.config.interpose.enabled {
+            return None;
+        }
+        let expanded = self.expand_links_for(pid, path, false).ok()?;
+        match self.classify_path(self.branch_for_process(pid), &expanded) {
+            PathCategory::Workspace => self.interpose_upper_path(&expanded).ok().flatten(),
+            PathCategory::WritableCarveout => Some(expanded),
+            _ => None,
+        }
+    }
+
     #[cfg(not(windows))]
     fn check_windows_rename_target_open(
         &self,

@@ -166,6 +166,11 @@ unsafe extern "system" {
     /// So a failed query surfaces as the Win32 error the caller would see
     /// from the kernel32 equivalent.
     fn RtlNtStatusToDosError(status: i32) -> u32;
+    /// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryattributesfile>
+    fn NtQueryAttributesFile(
+        object_attributes: *const ObjectAttributes,
+        file_information: *mut core::ffi::c_void,
+    ) -> i32;
 }
 
 /// A handle closed on drop.
@@ -732,6 +737,115 @@ pub fn open_state(path: &Path) -> OpenState {
     }
 }
 
+/// Where the delete of the host object at a name stands, as an open of the
+/// name tells it: NTFS keeps a file or directory whose delete is pending in
+/// its directory until the object's last handle is closed, and fails every
+/// open of it `STATUS_DELETE_PENDING`; once the last handle is closed the
+/// name is gone (`STATUS_OBJECT_NAME_NOT_FOUND`)
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information>).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteState {
+    /// An ordinary object is at the name (or the name could not be judged).
+    Present,
+    /// The object at the name has a delete pending: some handle still holds
+    /// it.
+    Pending,
+    /// Nothing is at the name.
+    Gone,
+}
+
+/// `STATUS_DELETE_PENDING`.
+const STATUS_DELETE_PENDING: i32 = 0xC000_0056_u32 as i32;
+/// `STATUS_OBJECT_NAME_NOT_FOUND`.
+const STATUS_OBJECT_NAME_NOT_FOUND: i32 = 0xC000_0034_u32 as i32;
+/// `STATUS_OBJECT_PATH_NOT_FOUND`.
+const STATUS_OBJECT_PATH_NOT_FOUND: i32 = 0xC000_003A_u32 as i32;
+
+/// The [`DeleteState`] of the host object at `path` (absolute; a final link
+/// is not followed): one `NtQueryAttributesFile`, which opens the name the
+/// way every open does and so answers `STATUS_DELETE_PENDING` for an object
+/// with a delete pending — the status Win32 flattens into
+/// `ERROR_ACCESS_DENIED`, which is why this asks the NT call. Any other
+/// failure reads as [`DeleteState::Present`]: the object cannot be judged
+/// gone.
+/// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryattributesfile>
+pub fn delete_state(path: &Path) -> DeleteState {
+    let name = nt_name_of(path);
+    let Ok(bytes) = u16::try_from(name.len() * 2) else {
+        return DeleteState::Present;
+    };
+    let name_us = UnicodeString {
+        length: bytes,
+        maximum_length: bytes,
+        buffer: name.as_ptr(),
+    };
+    let object = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: std::ptr::null_mut(),
+        object_name: &name_us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null(),
+        security_quality_of_service: std::ptr::null(),
+    };
+    // FILE_BASIC_INFORMATION is 40 bytes; `u64` storage keeps it aligned.
+    let mut basic = [0u64; 5];
+    // SAFETY: every pointer is live for the call; `basic` holds the reply.
+    let status = unsafe { NtQueryAttributesFile(&object, basic.as_mut_ptr().cast()) };
+    match status {
+        s if s >= 0 => DeleteState::Present,
+        STATUS_DELETE_PENDING => DeleteState::Pending,
+        STATUS_OBJECT_NAME_NOT_FOUND | STATUS_OBJECT_PATH_NOT_FOUND => DeleteState::Gone,
+        _ => DeleteState::Present,
+    }
+}
+
+/// Mark the host object at `path` (absolute; a final link is not followed)
+/// for deletion as NTFS marks a `FILE_FLAG_DELETE_ON_CLOSE` open's object at
+/// that open's last close: delete-pending, gone when the last handle of any
+/// open of it is closed — a delete disposition (`FileDispositionInfo`, not
+/// POSIX semantics) set through a `DELETE` open made for this and closed at
+/// once (<https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_disposition_info>,
+/// <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-createfilew>).
+/// Returns the [`DeleteState`] that leaves: [`DeleteState::Gone`] when no
+/// other handle held it, [`DeleteState::Pending`] while one does — also
+/// when its delete was pending already, which refuses the open. A failure
+/// to mark it — a read-only file, a non-empty directory, an open that does
+/// not share delete — is returned, and nothing is marked.
+pub fn mark_for_delete(path: &Path) -> std::io::Result<DeleteState> {
+    use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
+    const DELETE: u32 = 0x0001_0000;
+    /// `FileDispositionInfo` (`FILE_INFO_BY_HANDLE_CLASS`).
+    const FILE_DISPOSITION_INFO: i32 = 4;
+    let handle = match open(
+        path,
+        DELETE | SYNCHRONIZE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    ) {
+        Ok(handle) => handle,
+        Err(e) => {
+            return match delete_state(path) {
+                DeleteState::Present => Err(e),
+                state => Ok(state),
+            };
+        }
+    };
+    let delete: u8 = 1;
+    // SAFETY: `handle` is live; the buffer is one BOOLEAN.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            handle.0,
+            FILE_DISPOSITION_INFO,
+            (&delete as *const u8).cast(),
+            1,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    drop(handle);
+    Ok(delete_state(path))
+}
+
 /// Rename the host object at `from` to `to` (both absolute) in one call that
 /// replaces an object at `to` — a read-only file too, and, with `posix`, an
 /// open file, which its opens keep reading — and that changes only the case
@@ -1007,5 +1121,120 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
         let err = list_dir(&dir.path().join("missing")).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// An ordinary open of `path` sharing everything, with `access`.
+    fn hold(path: &Path, access: u32) -> Handle {
+        open(path, access | SYNCHRONIZE, FILE_FLAG_BACKUP_SEMANTICS).expect("hold the object")
+    }
+
+    /// Mark `path` for deletion through `handle` (`FileDispositionInfo`),
+    /// or cancel it.
+    fn set_disposition(handle: &Handle, delete: bool) {
+        let flag = u8::from(delete);
+        // SAFETY: `handle` is live; the buffer is one BOOLEAN.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
+                handle.0,
+                4,
+                (&flag as *const u8).cast(),
+                1,
+            )
+        };
+        assert_ne!(
+            ok,
+            0,
+            "FileDispositionInfo: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    /// NTFS keeps the delete of the object, not of an open: marked while
+    /// another handle holds it — a file or an empty directory — it is
+    /// delete-pending until that handle is closed, and then gone; marked
+    /// while nothing else holds it, it is gone at once; and a missing name
+    /// reads as gone
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information>).
+    #[test]
+    fn a_marked_object_is_gone_when_its_last_handle_of_any_open_closes() {
+        const DELETE: u32 = 0x0001_0000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("f.txt");
+        let sub = dir.path().join("d");
+        let alone = dir.path().join("alone.txt");
+        std::fs::write(&file, b"F").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(&alone, b"A").unwrap();
+        assert_eq!(delete_state(&dir.path().join("missing")), DeleteState::Gone);
+        assert_eq!(
+            delete_state(&dir.path().join("missing").join("below")),
+            DeleteState::Gone
+        );
+        assert_eq!(
+            mark_for_delete(&dir.path().join("missing")).unwrap(),
+            DeleteState::Gone
+        );
+
+        assert_eq!(delete_state(&alone), DeleteState::Present);
+        assert_eq!(mark_for_delete(&alone).unwrap(), DeleteState::Gone);
+        assert!(!alone.exists());
+
+        for path in [&file, &sub] {
+            let keeper = hold(path, FILE_READ_ATTRIBUTES);
+            assert_eq!(
+                mark_for_delete(path).unwrap(),
+                DeleteState::Pending,
+                "{}",
+                path.display()
+            );
+            assert_eq!(delete_state(path), DeleteState::Pending);
+            // Marked again (a disposition already reached it): still pending.
+            assert_eq!(mark_for_delete(path).unwrap(), DeleteState::Pending);
+            drop(keeper);
+            assert_eq!(delete_state(path), DeleteState::Gone, "{}", path.display());
+        }
+
+        // A delete a handle set and still holds reads as pending; once that
+        // handle is the only one and closes, the object is gone.
+        let held = dir.path().join("held.txt");
+        std::fs::write(&held, b"H").unwrap();
+        let marker = hold(&held, DELETE);
+        set_disposition(&marker, true);
+        assert_eq!(mark_for_delete(&held).unwrap(), DeleteState::Pending);
+        drop(marker);
+        assert_eq!(delete_state(&held), DeleteState::Gone);
+    }
+
+    /// A delete a handle cancels leaves an ordinary object; one that cannot
+    /// be set — a read-only file, a directory that is not empty — is
+    /// refused, and marks nothing.
+    #[test]
+    fn a_cancelled_or_refused_mark_leaves_the_object() {
+        const DELETE: u32 = 0x0001_0000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("c.txt");
+        std::fs::write(&file, b"C").unwrap();
+        let keeper = hold(&file, DELETE);
+        assert_eq!(mark_for_delete(&file).unwrap(), DeleteState::Pending);
+        set_disposition(&keeper, false);
+        assert_eq!(delete_state(&file), DeleteState::Present);
+        drop(keeper);
+        assert!(file.exists(), "a cancelled delete deletes nothing");
+
+        let read_only = dir.path().join("ro.txt");
+        std::fs::write(&read_only, b"R").unwrap();
+        let mut permissions = std::fs::metadata(&read_only).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&read_only, permissions).unwrap();
+        assert!(mark_for_delete(&read_only).is_err());
+        assert_eq!(delete_state(&read_only), DeleteState::Present);
+        // FILE_ATTRIBUTE_NORMAL: writable again, so the directory can go.
+        set_attributes(&read_only, 0x80).unwrap();
+
+        let full = dir.path().join("full");
+        std::fs::create_dir(&full).unwrap();
+        std::fs::write(full.join("x.txt"), b"X").unwrap();
+        assert!(mark_for_delete(&full).is_err());
+        assert_eq!(delete_state(&full), DeleteState::Present);
     }
 }

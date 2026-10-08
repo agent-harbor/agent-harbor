@@ -52,9 +52,32 @@
 //! object delete-pending only when the open that asked for it is cleaned
 //! up — its last handle closed — and that is when a shared open's delete
 //! completes ([`SharedOpen::disposition`]).
+//!
+//! # A delete belongs to the object, not to the open
+//!
+//! An open is not the only one an object may have: a program can open it
+//! twice — in one process or in two, neither handle passed — mark it through
+//! one open and close that open while the other still holds the object. On
+//! NTFS the object then stays, delete-pending, until the last handle of any
+//! open of it is closed; a `FILE_FLAG_DELETE_ON_CLOSE` open makes it so at
+//! its own last close; only a POSIX-semantics delete
+//! (`FILE_DISPOSITION_FLAG_POSIX_SEMANTICS`) takes the name at once
+//! (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>).
+//! The daemon counts the holds of one open, not the opens of an object, but
+//! every open of a workspace object is an open of one host object — its copy
+//! in the backstore — whose handles the kernel counts across every open and
+//! process. So when an open's delete is due the object is marked for
+//! deletion there, as NTFS marks it
+//! (`agentharborfs_core::win_host_object::mark_for_delete`), and while the
+//! kernel still has it the delete is a [`DeferredDelete`]: the name reads as
+//! delete-pending, and the delete completes in the session once the kernel
+//! has deleted the object ([`SharedOpens::settle_deferred`], before the
+//! daemon serves any request while one is deferred) — or is dropped when a
+//! handle cancelled it.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One process's hold on a [`SharedOpen`]: the process, and the key its
@@ -104,10 +127,41 @@ pub struct CompletedDelete {
     pub origin_pid: u32,
 }
 
+/// A delete due at an open's last close whose object another open still
+/// holds (module docs, "A delete belongs to the object, not to the open"):
+/// the object is marked for deletion in the kernel, and the session's delete
+/// waits for the kernel's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeferredDelete {
+    /// The delete to complete once the kernel has deleted the object.
+    pub done: CompletedDelete,
+    /// The host object every open of it is an open of
+    /// (`agentharborfs_core::FsCore::host_object_of`).
+    pub object: PathBuf,
+    /// The view of the session the name reads as delete-pending in
+    /// ([`SharedOpen::scope`]); `0` when unknown.
+    pub scope: u64,
+}
+
+/// What the kernel says of a [`DeferredDelete`]'s object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeferredState {
+    /// A handle still holds it: the delete stays pending.
+    Pending,
+    /// The last handle is closed and the object deleted: the session's
+    /// delete completes.
+    Gone,
+    /// It is there and no longer delete-pending — a handle cancelled the
+    /// delete (`DeleteFile = FALSE`): nothing is deleted.
+    Present,
+}
+
 /// How many shared opens, across every [`SharedOpens`] in this process,
-/// carry a pending delete while held: lets the per-request sweep for
-/// holders that exited without closing ([`SharedOpens::pending_holder_pids`])
-/// cost one atomic load when there is nothing to complete — the common case.
+/// carry a pending delete while held — and how many deletes are deferred
+/// ([`DeferredDelete`]): lets the per-request sweep for holders that exited
+/// without closing ([`SharedOpens::pending_holder_pids`]) and for deferred
+/// deletes the kernel has completed ([`SharedOpens::settle_deferred`]) cost
+/// one atomic load when there is nothing to complete — the common case.
 static PENDING_SHARED_DELETES: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether any shared open in this process carries a pending delete.
@@ -124,6 +178,8 @@ pub struct SharedOpens {
     next_id: u64,
     /// This instance's share of [`PENDING_SHARED_DELETES`].
     pending: usize,
+    /// Deletes waiting for the kernel to delete their object.
+    deferred: Vec<DeferredDelete>,
 }
 
 impl Drop for SharedOpens {
@@ -249,18 +305,61 @@ impl SharedOpens {
             return false;
         }
         let key = name_key(path);
-        self.opens.values().any(|open| {
-            if !(open.delete_pending
-                && open.disposition
-                && !open.holds.is_empty()
-                && (open.scope == 0 || scope == 0 || open.scope == scope))
-            {
-                return false;
-            }
-            let pending = name_key(&open.path);
+        let names = |pending: &std::ffi::OsStr| {
+            let pending = name_key(pending);
             key == pending
                 || key.strip_prefix(pending.as_str()).is_some_and(|rest| rest.starts_with('\\'))
-        })
+        };
+        let in_view = |of: u64| of == 0 || scope == 0 || of == scope;
+        self.opens.values().any(|open| {
+            open.delete_pending
+                && open.disposition
+                && !open.holds.is_empty()
+                && in_view(open.scope)
+                && names(&open.path)
+        }) || self
+            .deferred
+            .iter()
+            .any(|deferred| in_view(deferred.scope) && names(&deferred.done.path))
+    }
+
+    /// Keep `deferred` until the kernel has deleted its object: its name
+    /// reads as delete-pending ([`SharedOpens::delete_pending_at`]) until
+    /// [`SharedOpens::settle_deferred`] finds the object gone or kept.
+    pub fn defer(&mut self, deferred: DeferredDelete) {
+        self.deferred.push(deferred);
+        self.count_pending(1);
+    }
+
+    /// The deletes deferred now (tests and diagnostics).
+    pub fn deferred(&self) -> &[DeferredDelete] {
+        &self.deferred
+    }
+
+    /// Ask the kernel (`state`) about each deferred delete's object: the
+    /// deletes whose object is gone are returned, to complete in the
+    /// session; one whose object is no longer delete-pending (a cancel) is
+    /// dropped; the rest stay deferred.
+    pub fn settle_deferred(
+        &mut self,
+        mut state: impl FnMut(&std::path::Path) -> DeferredState,
+    ) -> Vec<CompletedDelete> {
+        let mut done = Vec::new();
+        let mut settled = 0;
+        self.deferred.retain(|deferred| match state(&deferred.object) {
+            DeferredState::Pending => true,
+            DeferredState::Gone => {
+                done.push(deferred.done.clone());
+                settled += 1;
+                false
+            }
+            DeferredState::Present => {
+                settled += 1;
+                false
+            }
+        });
+        self.uncount_pending(settled);
+        done
     }
 
     fn add_hold(&mut self, id: u64, hold: Hold) {
@@ -675,5 +774,76 @@ mod tests {
         // A pass naming an open the daemon no longer has starts a new one.
         let (id, _) = shared.pass(7, OWNER, "C:\\ws\\i.txt".into(), 0, true, CHILD);
         assert!(shared.get(id).is_some());
+    }
+
+    fn deferred(path: &str, scope: u64) -> DeferredDelete {
+        DeferredDelete {
+            done: CompletedDelete {
+                path: path.into(),
+                kind: 0,
+                pid: OWNER.pid,
+                origin_pid: OWNER.pid,
+            },
+            object: PathBuf::from(r"C:\backstore\ws")
+                .join(path.rsplit('\\').next().unwrap_or(path)),
+            scope,
+        }
+    }
+
+    #[test]
+    fn a_deferred_delete_reads_as_delete_pending_until_the_kernel_deletes_the_object() {
+        let mut shared = SharedOpens::new();
+        let pending = |shared: &SharedOpens, path: &str, scope: u64| {
+            shared.delete_pending_at(std::ffi::OsStr::new(path), scope)
+        };
+        shared.defer(deferred(r"C:\ws\Kept", 5));
+        assert_eq!(shared.pending, 1);
+        assert!(any_pending_shared_delete());
+        // The name, however it is spelled, and every name inside it; not a
+        // sibling, nor another view.
+        for path in [r"C:\ws\Kept", r"c:\WS\kept\", r"C:\ws\kept\x.txt"] {
+            assert!(pending(&shared, path, 5), "{path}");
+        }
+        for (path, scope) in [(r"C:\ws\kept2", 5), (r"C:\ws\kept", 6)] {
+            assert!(!pending(&shared, path, scope), "{path} in {scope}");
+        }
+        // While a handle holds the object nothing completes.
+        let mut asked = Vec::new();
+        let done = shared.settle_deferred(|object| {
+            asked.push(object.to_path_buf());
+            DeferredState::Pending
+        });
+        assert!(done.is_empty());
+        assert_eq!(asked, vec![PathBuf::from(r"C:\backstore\ws\Kept")]);
+        assert!(pending(&shared, r"C:\ws\kept", 5));
+        // The kernel deleted it: the session's delete completes, once.
+        let done = shared.settle_deferred(|_| DeferredState::Gone);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].path, OsString::from(r"C:\ws\Kept"));
+        assert!(!pending(&shared, r"C:\ws\kept", 5));
+        assert!(shared.settle_deferred(|_| DeferredState::Gone).is_empty());
+        assert_eq!(shared.pending, 0);
+        assert!(shared.deferred().is_empty());
+    }
+
+    #[test]
+    fn a_deferred_delete_a_handle_cancelled_completes_nothing() {
+        let mut shared = SharedOpens::new();
+        shared.defer(deferred(r"C:\ws\a.txt", 0));
+        shared.defer(deferred(r"C:\ws\b.txt", 0));
+        // `a.txt`'s delete was cancelled through another handle; `b.txt` is
+        // still held.
+        let done = shared.settle_deferred(|object| {
+            if object.ends_with("a.txt") {
+                DeferredState::Present
+            } else {
+                DeferredState::Pending
+            }
+        });
+        assert!(done.is_empty(), "a cancelled delete deletes nothing");
+        assert!(!shared.delete_pending_at(std::ffi::OsStr::new(r"C:\ws\a.txt"), 3));
+        assert!(shared.delete_pending_at(std::ffi::OsStr::new(r"C:\ws\b.txt"), 3));
+        assert_eq!(shared.pending, 1);
+        assert_eq!(shared.deferred().len(), 1);
     }
 }
