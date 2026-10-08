@@ -240,6 +240,18 @@ activation-store-e2e = { max-threads = 1 }
 # metadata work. Run them one at a time so a saturated workspace does not turn
 # a deterministic cache-identity contract into a scheduler timeout.
 vm-starting-point-contract = { max-threads = 1 }
+# Every `agent_harbor_recipe` test that asks a question of the PRODUCTION Nix
+# flake: the NixOS base configurations and the SC28 Layer-2 devcontainer image.
+# Each one spawns its own single-threaded `nix` process that imports nixpkgs,
+# ingests the flake source and evaluates the whole module system before the
+# first assertion runs, so the family's members are not independent work — they
+# are N copies of the same multi-gigabyte evaluation competing for the same
+# cores, page cache and Nix store. Admitting them one at a time makes each
+# member's wall time a property of the member instead of a property of how many
+# siblings the scheduler happened to start beside it, which is what the four
+# simultaneous 60s timeouts on `f725a32f8` actually measured. Queueing happens
+# before process start, so the wait does not count against the per-test budget.
+production-nix-evaluation = { max-threads = 1 }
 # Live devcontainer image-launch tests build images and run nested Agent Harbor
 # servers through one host Docker/Podman daemon. Serializing the binary avoids
 # concurrent image builds and container lifecycle calls overwhelming the shared
@@ -304,6 +316,93 @@ test-group = 'shared-pgcrypto-authority'
 filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)'
 threads-required = "num-test-threads"
 slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
+
+[[profile.default.overrides]]
+# The production-flake Nix evaluation family in `agent_harbor_recipe`.
+#
+# Seven tests, every one of them a `nix eval`/`nix build` against the real
+# production flake: the two `ah-linux-nixos-base-*` NixOS configurations and the
+# SC28 Layer-2 devcontainer image. They read as cheap JSON assertions, but the
+# assertion is the last 1% — before it, each test's `nix` child imports nixpkgs,
+# ingests this repository as a flake source and evaluates a complete NixOS
+# module system or `dockerTools` image. They inherited the 30s x 2 = 60s default,
+# which was sized for ordinary unit tests and had never been measured against
+# this work.
+#
+# On `f725a32f8` FOUR of them timed out at 60.0s in the same full run:
+# `nixos_aarch64_base_embeds_aarch64_remote_session_daemon`,
+# `nixos_layer2_devcontainer_exposes_python3_before_devshell_bootstrap`,
+# `nixos_layer2_devcontainer_provisions_restricted_privileged_home` and
+# `nixos_layer2_qemu_exposes_python3_before_devshell_bootstrap`. All four were
+# marked SLOW within the same second and killed within 60ms of each other, which
+# is the signature of four copies of the same evaluation started together rather
+# than of four independently slow tests.
+#
+# Measured, 24-core Linux host, 1-minute load average 100-120 (this box is shared
+# with CI runners), warm Nix store and eval cache, 2026-10-08:
+#
+#   * `just test-rust-package-focused ah-vm-recipe --test agent_harbor_recipe`
+#     restricted to the four, i.e. `--profile single` at one test thread:
+#       nixos_layer2_devcontainer_provisions_restricted_privileged_home  48.53s
+#       nixos_layer2_devcontainer_exposes_python3_before_devshell_bootstrap 42.59s
+#       nixos_aarch64_base_embeds_aarch64_remote_session_daemon          37.83s
+#       nixos_layer2_qemu_exposes_python3_before_devshell_bootstrap       34.78s
+#     => 4 passed in 163.77s. SERIALIZED AND WARM, the slowest member already
+#        uses 81% of the 60s budget. There is no quiet moment at which that fits.
+#
+#   * The one-time cost, measured on the raw `nix` command outside the harness:
+#     the first whole-flake evaluation in a run (`nix eval` of the aarch64 NixOS
+#     toplevel drvPath) took 60s at load 92; the identical command immediately
+#     afterwards took 26s. So whichever member runs first pays ~34s of flake
+#     ingestion that its siblings then reuse — a cost that belongs to the run,
+#     not to the test that happens to be scheduled first.
+#
+# Hence both halves of this entry. `production-nix-evaluation` bounds the WORK:
+# at most one production-flake evaluation at a time, so a member's cost stops
+# scaling with the number of siblings beside it and the measurement above is the
+# figure the budget has to clear. 60s x 5 = 300s then clears it: ~3.6x the 83s
+# worst case (48.53s warm + the ~34s first-evaluation ingestion) and ~6x the
+# slowest warm measurement, while still terminating a wedged `nix` process in
+# five minutes — one sixth of the 1800s the archive build above it already gets,
+# which is the correct relationship given that build is the heavier work.
+#
+# The selector is a name pattern, not a hand-kept list of the four that failed.
+# Every protected override in this area is an exact test name, which is exactly
+# why this family had to be rediscovered one timeout at a time; the lib-test
+# override further down already states the cure. It therefore also picks up the
+# three members that happen to fit today
+# (`nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget`, which keeps
+# its own larger budget and all-worker reservation from the entry above because
+# nextest resolves each setting from the first matching override, plus
+# `nixos_qemu_base_evaluates_enrollment_daemon_runtime_path` and
+# `nixos_qemu_base_handles_acpi_powerdown`, which finish in seconds off the
+# flake eval cache and lose nothing but a later hang report).
+#
+# Placed after the two protected reservations and before the Layer-4 entry so
+# the asserted first-match order in `nextest_resource_config_tests` holds. The
+# archive build therefore still resolves its own 1800s budget and all-worker
+# reservation from the entry above and takes only `test-group` from here, which
+# is what nextest's per-setting first-match resolution gives: putting this entry
+# FIRST would silently cut that cold build to 300s.
+#
+# Verified by mutation on 2026-10-08: with `period` set to 3s here,
+# `just test-rust-package-focused ah-vm-recipe --test agent_harbor_recipe
+# nixos_layer2_qemu_exposes_python3_before_devshell_bootstrap` reported
+# `TIMEOUT [15.008s]`, i.e. 3s x 5 — so this entry really is what governs the
+# family, including under `--profile single`.
+#
+# `[profile.single]` gets no mirror, for the same reason the Layer-4 entry below
+# gives: nextest resolves the selected profile's overrides first and then falls
+# through to the default profile's, so this entry already governs the family
+# under `--profile single` (which is what every `just test-rust-*` recipe
+# passes). It runs at one test thread anyway, which makes the group redundant
+# there, and 300s replacing that profile's 600s default is a tightening the
+# measurements above clear six times over. The archive build keeps its own 1800s
+# because `[[profile.single.overrides]]` declares it explicitly, and a
+# selected-profile override resolves before this one.
+filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(/^nixos_/)'
+test-group = 'production-nix-evaluation'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # The `ah-vm-recipe` LIB tests that capture an isolated Git snapshot.
