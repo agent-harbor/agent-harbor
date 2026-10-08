@@ -1815,6 +1815,14 @@ fn validate_generated_repository(source: &RepositorySource, generated_path: &Pat
         "generated index differs from captured index for {}",
         source.relative_path.display()
     );
+    let generated_resolve_undo =
+        git_output(generated_path, &["ls-files", "--resolve-undo", "-z"])?.stdout;
+    validate_nul_stream(&generated_resolve_undo, "git ls-files --resolve-undo")?;
+    ensure!(
+        generated_resolve_undo.is_empty(),
+        "generated repository retained resolve-undo index state for {}",
+        source.relative_path.display()
+    );
     git_output(generated_path, &["fsck", "--full", "--no-reflogs"])?;
     Ok(())
 }
@@ -2095,12 +2103,15 @@ fn validate_index_flags(
         "fsmonitor-valid",
         Some(safe_fsmonitor_hook),
     )?;
-    let resolve_undo = git_output(repo, &["ls-files", "--resolve-undo", "-z"])?.stdout;
-    validate_nul_stream(&resolve_undo, "git ls-files --resolve-undo")?;
-    ensure!(
-        resolve_undo.is_empty(),
-        "resolve-undo index state is unsupported; commit or clear conflict-resolution metadata before VM transfer"
-    );
+    // Resolve-undo (REUC) state is deliberately NOT rejected here. It is an
+    // optional index extension recording the pre-image stages of paths whose
+    // conflicts were already resolved, it is never reported by
+    // `git ls-files --stage`, and the carrier rebuilds the generated index from
+    // that stage-0 listing alone, so it cannot reach the snapshot. The conflict
+    // state that genuinely would is an unmerged entry, which
+    // `parse_index_entries` rejects by stage. `validate_generated_repository`
+    // asserts the generated index carries no resolve-undo state, which proves
+    // the exclusion instead of assuming it.
     let diff_args = [
         "diff",
         "--cached",
@@ -3523,7 +3534,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unmerged_and_resolve_undo_index_state() {
+    fn rejects_unmerged_index_state_and_strips_resolve_undo_metadata() {
         let mut log = TestLog::create("rejects-conflict-index-state");
         let fixture = tempfile::Builder::new()
             .prefix("ah-source-snapshot-conflict-index-")
@@ -3558,12 +3569,33 @@ mod tests {
             "fixture did not retain resolve-undo metadata; full log: {}",
             log.path().display()
         );
-        let resolve_undo_error = build_isolated_git_snapshot(&workspace)
-            .expect_err("resolve-undo metadata must fail closed");
-        log.record(format!("resolve-undo rejection: {resolve_undo_error:#}"));
+        // Resolving the conflict leaves REUC behind in the host index, and no
+        // Git command commits or clears it, so refusing it would strand every
+        // operator who has ever resolved a merge. It is index bookkeeping that
+        // `git ls-files --stage` never reports, so the carrier simply does not
+        // carry it: the snapshot succeeds and the generated index is clean.
+        let snapshot = build_isolated_git_snapshot(&workspace)
+            .expect("resolve-undo metadata must not block a snapshot");
+        let generated = snapshot.workspace_path();
+        let generated_resolve_undo =
+            run_git(&mut log, generated, &["ls-files", "--resolve-undo", "-z"]);
         assert!(
-            format!("{resolve_undo_error:#}").contains("resolve-undo"),
-            "unexpected resolve-undo error: {resolve_undo_error:#}; full log: {}",
+            generated_resolve_undo.stdout.is_empty(),
+            "generated index retained resolve-undo metadata: {:?}; full log: {}",
+            String::from_utf8_lossy(&generated_resolve_undo.stdout),
+            log.path().display()
+        );
+        assert_eq!(
+            fs::read(generated.join("conflict.txt")).expect("read generated resolution"),
+            b"resolved\n",
+            "the resolved worktree bytes must survive the snapshot; full log: {}",
+            log.path().display()
+        );
+        let host_resolve_undo =
+            run_git(&mut log, &workspace, &["ls-files", "--resolve-undo", "-z"]);
+        assert!(
+            !host_resolve_undo.stdout.is_empty(),
+            "snapshotting must not mutate the host resolve-undo state; full log: {}",
             log.path().display()
         );
     }
