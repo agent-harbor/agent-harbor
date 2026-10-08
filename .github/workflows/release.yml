@@ -1475,6 +1475,10 @@ jobs:
   build-windows-x64:
     name: Build Windows installers (x64)
     runs-on: eph-win-x64-release
+    # Without this the job gets GitHub's default 360 minutes, and the 0.6.2 dry
+    # run (37703648951) used all of them on an uncached build: 2h40 for
+    # `yarn install` alone, then 3h in the NSIS/MSI build when it was cut off.
+    timeout-minutes: 720
     # Surface the Azure signing endpoint as a job-level env var so the
     # post-build signing step can gate on it. Secrets cannot be referenced
     # from a step's own `if:` against its own `env:` block.
