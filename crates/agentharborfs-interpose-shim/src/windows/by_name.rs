@@ -34,6 +34,13 @@
 //! for a link, the link's attributes and reparse tag; and reports a
 //! directory as case-insensitive, as every lookup in the session is.
 //!
+//! The same answer serves a **handle** whose volume declines these classes
+//! — one the AgentHarborFS volume serves for a carve-out's or another host
+//! object on a redirected drive, whose WinFsp driver implements none of them
+//! ([`handle_class_by_name`], `nt_hooks::answer_declined_class_by_name`; § 1.2
+//! "The same classes on a handle"): on the host a handle's reply and the
+//! query by name's are the same bytes.
+//!
 //! Layouts (`winnt.h`, SDK 10.0.26100): `FILE_STAT_INFORMATION`,
 //! `FILE_STAT_LX_INFORMATION`, `FILE_CASE_SENSITIVE_INFORMATION`,
 //! `FILE_STAT_BASIC_INFORMATION`.
@@ -63,6 +70,49 @@ pub(crate) fn reply_size(class: u32) -> Option<usize> {
     }
 }
 
+/// `FILE_INFORMATION_CLASS::FileIdInformation`: `FILE_ID_INFORMATION
+/// { ULONGLONG VolumeSerialNumber; FILE_ID_128 FileId; }`
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_id_information>).
+pub(crate) const FILE_ID_INFORMATION: u32 = 59;
+/// The size of a `FILE_ID_INFORMATION`.
+const FILE_ID_INFORMATION_SIZE: usize = 24;
+
+/// For a query of `class` on a handle whose volume declines it — a handle the
+/// AgentHarborFS volume serves for a redirected drive: a carve-out's object, a
+/// host object beside the workspace; the WinFsp driver implements none of
+/// these classes — the class of the query **by name** of the handle's object
+/// that holds its answer, and the size of the handle's reply. On the host the
+/// two queries answer with the same bytes (measured on Windows 11 26200:
+/// `EffectiveAccess` is the caller's access to the object, not the handle's
+/// granted access), so a stat class is its own; `FileIdInformation` is the
+/// volume serial number and `FileId128` that `FileStatBasicInformation`
+/// carries. `None` for every other class.
+pub(crate) fn handle_class_by_name(class: u32) -> Option<(u32, usize)> {
+    match class {
+        FILE_ID_INFORMATION => Some((FILE_STAT_BASIC_INFORMATION, FILE_ID_INFORMATION_SIZE)),
+        _ => reply_size(class).map(|size| (class, size)),
+    }
+}
+
+/// The reply of a handle query of `class` from `by_name`, the reply of the
+/// query by name [`handle_class_by_name`] names for it.
+pub(crate) fn handle_reply_from_by_name(class: u32, by_name: &[u8]) -> Vec<u8> {
+    match class {
+        FILE_ID_INFORMATION => {
+            let mut out = vec![0u8; FILE_ID_INFORMATION_SIZE];
+            if let (Some(serial), Some(id)) = (
+                by_name.get(VOLUME_SERIAL..VOLUME_SERIAL_END),
+                by_name.get(FILE_ID_128..FILE_ID_128 + 16),
+            ) {
+                out[..8].copy_from_slice(serial);
+                out[8..].copy_from_slice(id);
+            }
+            out
+        }
+        _ => by_name.to_vec(),
+    }
+}
+
 // Offsets shared by the three stat layouts: they agree through
 // `NumberOfLinks`.
 const FILE_ID: usize = 0;
@@ -83,6 +133,8 @@ const LX_FLAGS: usize = 72;
 /// `Reserved`, `VolumeSerialNumber` (a `LARGE_INTEGER`) — what describes
 /// the volume, not the object.
 const DEVICE_TYPE: usize = 68;
+/// `FILE_STAT_BASIC_INFORMATION::VolumeSerialNumber`.
+const VOLUME_SERIAL: usize = 80;
 const VOLUME_SERIAL_END: usize = 88;
 /// `FILE_STAT_BASIC_INFORMATION::FileId128`.
 const FILE_ID_128: usize = 88;
@@ -279,6 +331,41 @@ mod tests {
         for class in [0u32, 4, 5, 18, 34, 35, 59, 69, 72, 76, 78] {
             assert_eq!(reply_size(class), None, "class {class}");
         }
+    }
+
+    /// A handle's stat class is answered by the same class by name; its
+    /// `FileIdInformation` by the basic class's serial and 128-bit id; no
+    /// other class is answered by name.
+    #[test]
+    fn a_declined_handle_class_is_read_from_the_query_by_name_that_holds_it() {
+        assert_eq!(handle_class_by_name(68), Some((68, 72)));
+        assert_eq!(handle_class_by_name(70), Some((70, 96)));
+        assert_eq!(handle_class_by_name(71), Some((71, 4)));
+        assert_eq!(handle_class_by_name(77), Some((77, 104)));
+        assert_eq!(handle_class_by_name(59), Some((77, 24)));
+        // Basic, Standard, Internal, All, AttributeTag, NetworkOpen,
+        // Normalized name: the WinFsp volume answers them itself.
+        for class in [4u32, 5, 6, 18, 34, 35, 48] {
+            assert_eq!(handle_class_by_name(class), None, "class {class}");
+        }
+    }
+
+    #[test]
+    fn file_id_information_is_the_basic_classs_serial_and_128_bit_id() {
+        let basic = host_basic();
+        let id = handle_reply_from_by_name(FILE_ID_INFORMATION, &basic);
+        assert_eq!(id.len(), 24);
+        assert_eq!(u64_at(&id, 0), 0x108e_1fd6_8e1f_b368, "VolumeSerialNumber");
+        assert_eq!(u64_at(&id, 8), 0xAAAA, "FileId low");
+        assert_eq!(u64_at(&id, 16), 0xBBBB, "FileId high");
+        // A stat class is the reply by name itself.
+        assert_eq!(handle_reply_from_by_name(77, &basic), basic);
+        // A reply too short to hold the fields gives no identity rather than
+        // a partial one.
+        assert_eq!(
+            handle_reply_from_by_name(FILE_ID_INFORMATION, &basic[..90]),
+            vec![0u8; 24]
+        );
     }
 
     /// An object with a host object behind it reports the host's every field

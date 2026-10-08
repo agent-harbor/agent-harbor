@@ -69,7 +69,9 @@ const STATUS_INVALID_DEVICE_REQUEST: NTSTATUS = 0xC000_0010_u32 as i32;
 /// not implement, where the host volume may well answer it. Anything else
 /// (an invalid handle, a buffer the I/O manager rejects, access denied) is
 /// about the call, not the volume, and is the caller's answer as it stands.
-fn serving_volume_declined(status: NTSTATUS) -> bool {
+/// So for a file information class too (`NtQueryInformationFile`): the WinFsp
+/// driver answers one it does not implement `STATUS_INVALID_PARAMETER`.
+pub(crate) fn serving_volume_declined(status: NTSTATUS) -> bool {
     matches!(
         status,
         STATUS_INVALID_DEVICE_REQUEST
@@ -102,12 +104,40 @@ fn branch_view_of_target(target: &str) -> Option<String> {
     parent.eq_ignore_ascii_case("branches").then(|| format!(r"\branches\{view}"))
 }
 
+/// What follows the first place `name` contains `components` (which starts
+/// with a separator) as whole path components, ASCII case-insensitively:
+/// `""` when they end the name, else the rest from its separator on.
+fn after_components<'a>(name: &'a str, components: &str) -> Option<&'a str> {
+    // ASCII lowercasing keeps every byte where it was, so an offset into the
+    // lowercased name is one into `name`.
+    let (n, c) = (name.to_ascii_lowercase(), components.to_ascii_lowercase());
+    n.match_indices(&c)
+        .map(|(at, _)| at + c.len())
+        .find(|end| matches!(n.as_bytes().get(*end), None | Some(b'\\')))
+        .map(|end| &name[end..])
+}
+
 /// Does `name` contain `components` (which starts with a separator) as whole
 /// path components, ASCII case-insensitively?
 fn contains_components(name: &str, components: &str) -> bool {
-    let (n, c) = (name.to_ascii_lowercase(), components.to_ascii_lowercase());
-    n.match_indices(&c)
-        .any(|(at, _)| matches!(n.as_bytes().get(at + c.len()), None | Some(b'\\')))
+    after_components(name, components).is_some()
+}
+
+/// The drive-letter path of an object the AgentHarborFS volume serves for a
+/// redirected letter: `<L>:\<rest>` for a name (a handle's full NT name) that
+/// passes through the letter's branch view, `…\branches\<id>[@<L>]\<rest>`
+/// ([`branch_view_of_target`]) — each path under a view is that path on the
+/// letter (§ 5.8 "Every redirected drive is served as itself"). `None` for any
+/// other name: a host volume's, a forwarded handle's on the backstore, a
+/// pipe's. Pure.
+fn path_through_branch_view(name: &str, views: &[(String, char)]) -> Option<String> {
+    views.iter().filter(|(view, _)| !view.is_empty()).find_map(|(view, letter)| {
+        let rest = after_components(name, view)?;
+        Some(format!(
+            "{letter}:{}",
+            if rest.is_empty() { "\\" } else { rest }
+        ))
+    })
 }
 
 /// The redirected drive letter an object named `name` (a handle's full NT
@@ -295,6 +325,21 @@ fn redirected_letter_of_handle(
     let hosts: Vec<(String, char)> =
         identities.iter().map(|i| (i.nt_form.clone(), i.drive_letter)).collect();
     letter_of_object_name(&name, &redirected_branch_views(identities), &hosts)
+}
+
+/// The drive-letter path of the object `handle` is open on, when the
+/// AgentHarborFS volume serves it for a drive the § 5.8 map redirects — a
+/// carve-out's object, a host object beside the workspace: anything an open
+/// reached through the map rather than as a forwarded handle
+/// ([`path_through_branch_view`]). `None` for every other handle, whose name
+/// is not asked for unless it is on a disk volume ([`is_on_disk_volume`]).
+pub(crate) fn branch_view_path_of_handle(handle: HANDLE) -> Option<String> {
+    let identities = super::redirected_drive_identities();
+    if identities.is_empty() || !is_on_disk_volume(handle, 0, &[], -1) {
+        return None;
+    }
+    let name = super::nt_hooks::query_handle_nt_name(handle)?;
+    path_through_branch_view(&name, &redirected_branch_views(identities))
 }
 
 /// One `NtQueryVolumeInformationFile` answer: status, bytes returned, the
@@ -569,6 +614,60 @@ mod tests {
             None,
             "another branch whose id merely starts the same"
         );
+    }
+
+    #[test]
+    fn an_object_under_a_branch_view_is_that_path_on_the_views_letter() {
+        let v = views();
+        assert_eq!(
+            path_through_branch_view(
+                r"\Device\Volume{aa}\branches\0000000000000007\Users\u\carve\c.txt",
+                &v
+            )
+            .as_deref(),
+            Some(r"D:\Users\u\carve\c.txt")
+        );
+        assert_eq!(
+            path_through_branch_view(
+                r"\Device\Volume{aa}\branches\0000000000000007@C\Tools\x",
+                &v
+            )
+            .as_deref(),
+            Some(r"C:\Tools\x"),
+            "the `@C` view is C:, not the workspace's drive"
+        );
+        assert_eq!(
+            path_through_branch_view(r"\Device\Volume{aa}\branches\0000000000000007", &v)
+                .as_deref(),
+            Some(r"D:\"),
+            "the view's root is the drive's root"
+        );
+        assert_eq!(
+            path_through_branch_view(
+                r"\DEVICE\VOLUME{AA}\Branches\0000000000000007@c\Mixed\Case.TXT",
+                &v
+            )
+            .as_deref(),
+            Some(r"C:\Mixed\Case.TXT"),
+            "the view compares case-insensitively; the rest keeps its spelling"
+        );
+        assert_eq!(
+            path_through_branch_view(r"\Device\HarddiskVolume5\m\branches\0000000000000007\a", &v)
+                .as_deref(),
+            Some(r"D:\a"),
+            "a volume mounted on a directory carries the host's name in front"
+        );
+        // Not under a view: a host volume, another branch, a pipe.
+        for name in [
+            r"\Device\HarddiskVolume5\Users\u\carve\c.txt",
+            r"\Device\Volume{aa}\branches\00000000000000078\x",
+            r"\Device\Volume{aa}\branches\0000000000000008\x",
+            r"\Device\NamedPipe\x",
+        ] {
+            assert_eq!(path_through_branch_view(name, &v), None, "{name}");
+        }
+        let empty = vec![(String::new(), 'Z')];
+        assert_eq!(path_through_branch_view(r"\x", &empty), None);
     }
 
     #[test]

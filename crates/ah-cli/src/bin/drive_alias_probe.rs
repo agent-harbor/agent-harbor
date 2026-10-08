@@ -6485,13 +6485,54 @@ mod win {
         }
     }
 
+    /// `NtQueryInformationFile` of the identity classes on `h`:
+    /// `FileInternalInformation` (6) — `OK:index=<hex>/<information>` — or
+    /// `FileIdInformation` (59) — `OK:serial=<hex>,id128=<hex>/<information>`,
+    /// the 128-bit id high half first as `by_name_fields` prints it — or
+    /// `ERR:<NTSTATUS>`
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_id_information>).
+    fn handle_identity_class(h: HANDLE, class: u32) -> String {
+        let length = if class == 59 { 24 } else { 8 };
+        let mut buf = vec![0xCDu8; length];
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        // SAFETY: `buf` is writable for `length` bytes, `iosb` for the call.
+        let status = unsafe {
+            NtQueryInformationFile(h, &mut iosb, buf.as_mut_ptr().cast(), length as u32, class)
+        };
+        if status < 0 {
+            format!("ERR:{:#010x}", status as u32)
+        } else if class == 59 {
+            format!(
+                "OK:serial={:x},id128={:016x}{:016x}/{}",
+                u64_at(&buf, 0),
+                u64_at(&buf, 16),
+                u64_at(&buf, 8),
+                iosb.information
+            )
+        } else {
+            format!("OK:index={:x}/{}", u64_at(&buf, 0), iosb.information)
+        }
+    }
+
     /// `FILE_OPEN_REPARSE_POINT` (`NtOpenFile` `OpenOptions`).
     const FILE_OPEN_REPARSE_POINT_OPTION: u32 = 0x0020_0000;
+    /// `FILE_READ_EA`: what `FileStatLxInformation` needs besides
+    /// `FILE_READ_ATTRIBUTES` (the host refuses it `STATUS_ACCESS_DENIED`
+    /// on a handle without it).
+    const FILE_READ_EA_ACCESS: u32 = 0x8;
 
     /// Open `path` itself (a link as the link, a directory too) for
     /// `FILE_READ_ATTRIBUTES` — what a query on a handle needs — through
     /// `NtOpenFile`, as `NtQueryInformationByName` names it.
     fn nt_open_itself(path: &str) -> Result<HANDLE, String> {
+        nt_open_itself_for(path, FILE_READ_ATTRIBUTES_)
+    }
+
+    /// [`nt_open_itself`] for `access` (with `SYNCHRONIZE`).
+    fn nt_open_itself_for(path: &str, access: u32) -> Result<HANDLE, String> {
         let mut handle: HANDLE = std::ptr::null_mut();
         nt_call(path, |object| {
             let mut iosb = IoStatusBlock {
@@ -6502,7 +6543,7 @@ mod win {
             unsafe {
                 NtOpenFile(
                     &mut handle,
-                    FILE_READ_ATTRIBUTES_ | SYNCHRONIZE_,
+                    access | SYNCHRONIZE_,
                     object,
                     &mut iosb,
                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -6533,7 +6574,12 @@ mod win {
     ///   does not take;
     /// * `H_<C>` — `NtQueryInformationFile` on a handle `NtOpenFile` opened
     ///   on the object itself for `FILE_READ_ATTRIBUTES` (`H_OPEN` the open
-    ///   when it fails).
+    ///   when it fails), and on it `H_INTERNAL` (`FileInternalInformation`)
+    ///   and `H_ID` (`FileIdInformation`), the object's identity in the
+    ///   classes that are not stat classes;
+    /// * `HX_STATLX` — `FileStatLxInformation` on a handle opened for
+    ///   `FILE_READ_ATTRIBUTES | FILE_READ_EA`, which that class needs
+    ///   (`HX_OPEN` the open when it fails).
     ///
     /// Every query by name is made before any object is opened: in the
     /// sandbox an open copies a workspace object up, after which its
@@ -6594,10 +6640,20 @@ mod win {
                             handle_by_class(h, class, size)
                         );
                     }
+                    println!("{}={}", k(label, "H_INTERNAL"), handle_identity_class(h, 6));
+                    println!("{}={}", k(label, "H_ID"), handle_identity_class(h, 59));
                     // SAFETY: closes the handle opened above.
                     unsafe { NtClose(h) };
                 }
                 Err(status) => println!("{}=ERR:{status}", k(label, "H_OPEN")),
+            }
+            match nt_open_itself_for(path, FILE_READ_ATTRIBUTES_ | FILE_READ_EA_ACCESS) {
+                Ok(h) => {
+                    println!("{}={}", k(label, "HX_STATLX"), handle_by_class(h, 70, 96));
+                    // SAFETY: closes the handle opened above.
+                    unsafe { NtClose(h) };
+                }
+                Err(status) => println!("{}=ERR:{status}", k(label, "HX_OPEN")),
             }
         }
         for h in holders {

@@ -15297,14 +15297,35 @@ print("PY_DONE=OK")
 /// The probe's by-name labels whose object the session leaves as the host
 /// has it, and where it is (relative to the workspace fixture directory,
 /// or `CARVE:` / `RO:` for the carve-out and the read-only directory).
-const BY_NAME_UNCHANGED: [(&str, &str); 7] = [
+const BY_NAME_UNCHANGED: [(&str, &str); 9] = [
     ("FILE", "host.txt"),
     ("DIR", "sub"),
     ("HL", "hl-a.txt"),
     ("J", "linked"),
     ("RO", "ro.txt"),
     ("CF", "CARVE:c.txt"),
+    ("CD", "CARVE:cd"),
     ("RF", "RO:r.txt"),
+    ("RD", "RO:rd"),
+];
+
+/// The [`BY_NAME_UNCHANGED`] labels of host objects the session passes
+/// through — in the carve-out and in the read-only directory — which every
+/// open reaches through the § 5.8 map on the AgentHarborFS volume.
+const BY_NAME_PASSTHROUGH: [&str; 4] = ["CF", "CD", "RF", "RD"];
+
+/// What the probe asks of a handle on each object, beyond a query by name:
+/// the stat classes (`H_<class>`), `FileStatLxInformation` on a handle that
+/// may read it (`HX_STATLX`), and the identity classes `FileIdInformation`
+/// (`H_ID`) and `FileInternalInformation` (`H_INTERNAL`).
+const BY_NAME_HANDLE_KEYS: [&str; 7] = [
+    "H_STAT",
+    "H_STATLX",
+    "H_CASE",
+    "H_BASIC",
+    "HX_STATLX",
+    "H_ID",
+    "H_INTERNAL",
 ];
 
 /// The classes the probe reports for each label, and the checks a query
@@ -15325,9 +15346,13 @@ const BY_NAME_CLASS_KEYS: [&str; 4] = ["STAT", "STATLX", "CASE", "BASIC"];
 ///
 ///  * workspace objects the session has not changed — a file, a directory,
 ///    a hard-link name, a junction made on the host, a read-only file — and
-///    a file in a writable carve-out and in a read-only directory: every
-///    answer must be the host's, field for field (a workspace object's
-///    `FileId128` is its index zero-extended, § 5.8);
+///    a file and a directory in a writable carve-out and in a read-only
+///    directory: every answer must be the host's, field for field (a
+///    workspace object's `FileId128` is its index zero-extended, § 5.8);
+///  * a handle on each of those carve-out and read-only-directory objects:
+///    the stat classes, `FileStatLxInformation` on a handle opened with and
+///    without `FILE_READ_EA`, `FileIdInformation` and
+///    `FileInternalInformation` must answer as the host's handle does;
 ///  * a name that is not there, a name below a missing directory and a file
 ///    the session deleted: the host's "not found" answers, name and path
 ///    told apart; a file with a delete pending: the host's
@@ -15352,6 +15377,16 @@ const BY_NAME_CLASS_KEYS: [&str; 4] = ["STAT", "STATLX", "CASE", "BASIC"];
 /// a file the session created raised `FileNotFoundError`: 80 of the 130
 /// by-name cells compared differed on each transport (agent-harbor-pm
 /// `issues/2026-10-07-getfileinformationbyname-of-a-workspace-file-fails-not-found.md`,
+/// closed by that commit).
+///
+/// Until the handle checks' commit a handle on a carve-out's or a read-only
+/// directory's object — served by the AgentHarborFS volume behind the § 5.8
+/// map, whose WinFsp driver implements none of these classes — failed
+/// `FileStatInformation`, `FileStatBasicInformation`,
+/// `FileCaseSensitiveInformation`, `FileStatLxInformation` (with
+/// `FILE_READ_EA`) and `FileIdInformation` `STATUS_INVALID_PARAMETER` where
+/// the host answers: 20 of the 28 handle cells per transport (agent-harbor-pm
+/// `issues/2026-10-08-a-handle-on-a-carve-out-file-fails-the-stat-information-classes.md`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
@@ -15436,7 +15471,9 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
         junction(&ws.join("linked"), &ws.join("sub"));
         set_host_attributes(&ws.join("ro.txt"), 0x21);
         std::fs::write(carveout.path().join("c.txt"), b"CARVE").expect("carve");
+        std::fs::create_dir(carveout.path().join("cd")).expect("carve dir");
         std::fs::write(readonly.path().join("r.txt"), b"READONLY").expect("ro");
+        std::fs::create_dir(readonly.path().join("rd")).expect("ro dir");
         let where_is = |rel: &str| -> PathBuf {
             if let Some(rest) = rel.strip_prefix("CARVE:") {
                 carveout.path().join(rest)
@@ -15571,7 +15608,7 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
 
         // 1. Unchanged objects: the host's answer, field for field.
         for (l, _) in BY_NAME_UNCHANGED {
-            let workspace_object = !matches!(l, "CF" | "RF");
+            let workspace_object = !BY_NAME_PASSTHROUGH.contains(&l);
             for class in BY_NAME_CLASS_KEYS {
                 for via in ["NT", "W"] {
                     let key = format!("{l}_{via}_{class}");
@@ -15607,6 +15644,24 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
                 let key = format!("{l}_{check}");
                 let (s, h) = (got(&format!("SB_{key}")), want(&format!("HOST_{key}")));
                 if s != h {
+                    violations.push(format!(
+                        "({label}) {key}: the sandbox reports `{s}`, the host `{h}`"
+                    ));
+                }
+            }
+        }
+
+        // 1b. A handle on a passed-through host object — a carve-out's, a
+        //     read-only directory's, which the AgentHarborFS volume serves:
+        //     every class the host's answer, field for field, its status
+        //     where the host refuses (`FileStatLxInformation` without
+        //     `FILE_READ_EA`).
+        for l in BY_NAME_PASSTHROUGH {
+            for class in BY_NAME_HANDLE_KEYS {
+                let key = format!("{l}_{class}");
+                let (s, h) = (got(&format!("SB_{key}")), want(&format!("HOST_{key}")));
+                let host_answered = h.starts_with("OK:") || class == "H_STATLX";
+                if !host_answered || s != h {
                     violations.push(format!(
                         "({label}) {key}: the sandbox reports `{s}`, the host `{h}`"
                     ));

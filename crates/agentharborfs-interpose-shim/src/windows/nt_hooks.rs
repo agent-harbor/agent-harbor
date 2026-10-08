@@ -1642,14 +1642,15 @@ const STATUS_ACCESS_VIOLATION: NTSTATUS = 0xC000_0005_u32 as i32;
 /// information class `class` (whose reply is `out.len()` bytes): the daemon
 /// looks it up as a path query does and gives the host's answer for the
 /// host object behind it (`Request::StatByName`), and the overlay's
-/// identity, attributes and link tag go into it (`super::by_name`).
+/// identity, attributes and link tag go into it (`super::by_name`). `api`
+/// names the hook asking, for the log.
 fn query_by_name_via_daemon(
+    api: &'static str,
     raw_path: &str,
     abs_path: &str,
     class: u32,
     out: &mut [u8],
 ) -> NTSTATUS {
-    const API: &str = "NtQueryInformationByName";
     let request = Request::stat_by_name(abs_path.to_string(), class, out.len() as u32);
     match send_daemon_request(request) {
         Some(Ok(Response::StatByName(answer))) => {
@@ -1678,7 +1679,7 @@ fn query_by_name_via_daemon(
                 out,
             );
             log_hook_str(
-                API,
+                api,
                 Some(raw_path),
                 Some(abs_path),
                 "StatByName",
@@ -1689,7 +1690,7 @@ fn query_by_name_via_daemon(
         Some(Ok(ref resp @ Response::Error(_))) => {
             let status = daemon_error_to_ntstatus(resp);
             log_hook_str(
-                API,
+                api,
                 Some(raw_path),
                 Some(abs_path),
                 "StatByName",
@@ -1699,7 +1700,7 @@ fn query_by_name_via_daemon(
         }
         Some(Ok(_)) => {
             log_hook_str(
-                API,
+                api,
                 Some(raw_path),
                 Some(abs_path),
                 "StatByName",
@@ -1709,7 +1710,7 @@ fn query_by_name_via_daemon(
         }
         Some(Err(_)) | None => {
             log_hook_str(
-                API,
+                api,
                 Some(raw_path),
                 Some(abs_path),
                 "StatByName",
@@ -1718,6 +1719,76 @@ fn query_by_name_via_daemon(
             STATUS_DAEMON_UNREACHABLE
         }
     }
+}
+
+/// Answer a query of `class` on `handle` that the volume serving the handle
+/// declined (`status`), when the AgentHarborFS volume serves it for a drive
+/// the § 5.8 map redirects: a carve-out's object, a host object beside the
+/// workspace — anything an open reached through the map rather than as a
+/// forwarded handle (`super::volume_info::branch_view_path_of_handle`). The
+/// WinFsp driver implements none of `FileStatInformation`,
+/// `FileStatLxInformation`, `FileCaseSensitiveInformation`,
+/// `FileStatBasicInformation` and `FileIdInformation` and answers each
+/// `STATUS_INVALID_PARAMETER`, where the host answers them (agent-harbor-pm
+/// `issues/2026-10-08-a-handle-on-a-carve-out-file-fails-the-stat-information-classes.md`).
+/// The answer is the query **by name** of the handle's object
+/// (`super::by_name::handle_class_by_name`): the daemon, outside the map,
+/// asks the host for it and the overlay's rules go into it, as for
+/// `NtQueryInformationByName` — on the host the two queries answer with the
+/// same bytes.
+///
+/// The I/O manager has already done the call's own checks — the class's
+/// access (`FileStatLxInformation` needs `FILE_READ_EA`) and its minimum
+/// buffer — so only a declining status is answered. Anything the daemon
+/// cannot answer (an object whose name is gone: a delete is pending, it was
+/// renamed on the host) keeps the volume's status.
+///
+/// # Safety
+/// `iosb` and `info` (`length` bytes) are the caller's, as the kernel took them.
+unsafe fn answer_declined_class_by_name(
+    handle: HANDLE,
+    iosb: *mut IO_STATUS_BLOCK,
+    info: *mut core::ffi::c_void,
+    length: u32,
+    class: u32,
+    status: NTSTATUS,
+) -> NTSTATUS {
+    const API: &str = "NtQueryInformationFile";
+    let Some((by_name_class, size)) = super::by_name::handle_class_by_name(class) else {
+        return status;
+    };
+    if !super::volume_info::serving_volume_declined(status)
+        || info.is_null()
+        || iosb.is_null()
+        || (length as usize) < size
+    {
+        return status;
+    }
+    let Some(path) = super::volume_info::branch_view_path_of_handle(handle) else {
+        return status;
+    };
+    // The workspace's own objects are the overlay's (a handle the volume
+    // serves for one is rare: the shim forwards their opens); every other
+    // path is a host object, named past the links on its way as a query by
+    // name of it is.
+    let Some(abs_path) =
+        super::workspace_absolute(&path).or_else(|| super::canonicalize_for_daemon(&path))
+    else {
+        return status;
+    };
+    let mut by_name = vec![0u8; super::by_name::reply_size(by_name_class).unwrap_or(size)];
+    if query_by_name_via_daemon(API, &path, &abs_path, by_name_class, &mut by_name) < 0 {
+        return status;
+    }
+    let reply = super::by_name::handle_reply_from_by_name(class, &by_name);
+    let returned = reply.len().min(size);
+    // SAFETY: the caller's buffer is `length >= size` bytes and its
+    // IO_STATUS_BLOCK the caller's, both as the kernel accepted them.
+    unsafe {
+        std::ptr::copy_nonoverlapping(reply.as_ptr(), info as *mut u8, returned);
+        write_iosb(iosb, STATUS_SUCCESS, returned);
+    }
+    STATUS_SUCCESS
 }
 
 // `NtQueryInformationByName`: a metadata query of a path, with no handle
@@ -1807,7 +1878,7 @@ stackable_hooks::hook! {
         }
 
         let mut reply = vec![0u8; size];
-        let status = query_by_name_via_daemon(&raw_path, &abs_path, FileInformationClass, &mut reply);
+        let status = query_by_name_via_daemon("NtQueryInformationByName", &raw_path, &abs_path, FileInformationClass, &mut reply);
         if status >= 0 {
             // SAFETY: the caller's buffer is `Length >= size` bytes, and the
             // IO_STATUS_BLOCK is the caller's.
@@ -2357,6 +2428,24 @@ stackable_hooks::hook! {
                 );
             }
         }
+        // A handle the AgentHarborFS volume serves for a redirected drive (a
+        // carve-out's object): a stat or 128-bit identity class it declines
+        // is answered by name, as the host answers it.
+        let status = if was_daemon_handle {
+            status
+        } else {
+            // SAFETY: the caller's arguments, as the kernel just took them.
+            unsafe {
+                answer_declined_class_by_name(
+                    FileHandle,
+                    IoStatusBlock,
+                    FileInformation,
+                    Length,
+                    FileInformationClass,
+                    status,
+                )
+            }
+        };
         // A daemon handle IS a backstore object, so the name classes would
         // answer with the backstore's name (`GetFileInformationByHandleEx`
         // `FileNameInfo` / `FileNormalizedNameInfo` land here too). Rewrite
