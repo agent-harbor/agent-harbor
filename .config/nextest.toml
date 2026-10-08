@@ -311,11 +311,54 @@ test-group = 'shared-pgcrypto-authority'
 [[profile.default.overrides]]
 # Building the shipped NixOS Layer-2 archive cold compiles the complete AH
 # closure before streaming a multi-gigabyte gzip/tar image for structural
-# inspection. Reserve the runner so unrelated tests cannot starve that build,
-# and retain a bounded 30-minute deadline for a genuinely stalled Nix build.
+# inspection. Reserve the runner so unrelated tests cannot starve that build.
+#
+# The 30-minute deadline this entry used to carry was sized for a Nix store
+# HIT, not for the build the comment above describes. Measured end to end on
+# 2026-10-08, 24-core Linux host, 1-minute load average 70-150 (shared with CI
+# runners), cold for the working tree's source:
+#
+#   * `nix build --accept-flake-config --no-link
+#     .#packages.x86_64-linux.ah-devcontainer-nixos-base` — 6463s (107.7
+#     minutes), almost all of it inside `agent-harbor-cli-0.1.0.drv`, i.e. a
+#     from-scratch release build of the Agent Harbor Rust closure. Output:
+#     19632350555 bytes (19.6 GB).
+#   * Indexing that archive the way the test does (one gzip+tar pass over
+#     19.6 GB, quiet host at load 22) — 265s.
+#   => 6728s of real work against an 1800s budget. The run on `f725a32f8` did
+#      not stall and was not starved: it holds every nextest worker already.
+#      It spent its 30 minutes compiling, was killed mid-build, and threw the
+#      result away. A budget below the work does not save that time; it only
+#      stops it from producing a verdict.
+#   * The whole test, end to end, same day, same host but starting at load ~70
+#     and finishing at load ~5, cold for the same source:
+#     `just test-rust-package-focused ah-vm-recipe --test agent_harbor_recipe
+#     nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget` — 1 passed,
+#     2573.507s. So the test is healthy; it only ever needed a budget it fits.
+#     The 2573s-to-6728s spread across one day on one machine is contention, and
+#     it is why the budget is derived with a margin rather than snugged to the
+#     cheapest run anyone happens to observe.
+#
+# 300s x 30 = 9000s clears the 6728s measurement by 34% — the same 5/4 margin
+# the Layer-4 entry below derives, applied to a measurement with the same cold/
+# warm spread — and still kills a genuinely wedged Nix build in 2.5 hours
+# rather than never. Re-measure as the closure grows; this figure is only as
+# good as the host conditions recorded with it.
+#
+# THE REAL FIX IS NOT THIS, and it is not in this file. 6463s of that 6728s is
+# a release build that did not need to happen: `rustWorkspaceSource` in
+# `nix/packages.nix` maps every entry of `workspace.members` into the
+# derivation's `src` in full, so editing a test-only file of a crate the `ah`
+# binary does not depend on — `crates/cargo-test-catalog/tests/*.rs`, say —
+# changes `agent-harbor-cli-0.1.0.drv` and forces the whole compile. With a
+# store hit the test needs only the 265s index pass and fits the old budget six
+# times over, so narrowing that fileset is what would make this test cheap on a
+# normal development run. That is a change to production packaging whose every
+# verification cycle costs another ~108 minutes, so it is recorded here rather
+# than smuggled in beside a timeout.
 filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)'
 threads-required = "num-test-threads"
-slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
+slow-timeout = { period = "300s", terminate-after = 30, grace-period = "30s" }
 
 [[profile.default.overrides]]
 # The production-flake Nix evaluation family in `agent_harbor_recipe`.
@@ -1278,9 +1321,12 @@ test-group = 'shared-pgcrypto-authority'
 
 [[profile.single.overrides]]
 # Keep focused cold-build verification bounded without inheriting the generic
-# ten-minute single-test ceiling.
+# ten-minute single-test ceiling. Kept in lockstep with the default-profile
+# entry's measured budget: a focused run is the one most likely to be cold, so
+# the profile that exists for cold-build verification must not be the stricter
+# of the two.
 filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)'
-slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
+slow-timeout = { period = "300s", terminate-after = 30, grace-period = "30s" }
 
 [[profile.single.overrides]]
 filter = 'package(agentharborfs) & test(/case_[2345]_/)'

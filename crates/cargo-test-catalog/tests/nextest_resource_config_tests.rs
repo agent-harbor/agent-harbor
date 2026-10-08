@@ -50,6 +50,33 @@ const PRODUCTION_LAYER4_BUDGET_TEST: &str =
     "vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget";
 const PRODUCTION_LAYER4_BUDGET_SELECTOR: &str = "package(=ah-cli) & binary(=ah_cli) & test(=vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget)";
 const PRODUCTION_LAYER2_BUDGET_SELECTOR: &str = "package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)";
+/// Slowest recorded wall time of the shipped Layer-2 archive build, rounded UP
+/// to whole seconds from the 6463s observation documented beside the override in
+/// `.config/nextest.toml` (`nix build` of
+/// `.#packages.x86_64-linux.ah-devcontainer-nixos-base` on a 24-core Linux host
+/// at 1-minute load average 70-150, cold for the working tree's source), plus
+/// the 265s the test then spends indexing the 19.6 GB result.
+///
+/// Derived rather than pinned, for the reason `PRODUCTION_LAYER4_MIN_BUDGET_MARGIN`
+/// records: this check used to assert the literal pair `(300, 1_800)`, and that
+/// 1800s was sized for a Nix store HIT while the work is a from-scratch release
+/// build of the whole Rust closure. A guard that pins a number cannot tell the
+/// difference between a budget that fits its work and one that does not.
+const PRODUCTION_LAYER2_SLOWEST_OBSERVED_SECS: u64 = 6_728;
+/// The build half of the figure above, asserted against the raw text of
+/// `.config/nextest.toml` so a re-measurement cannot update the documented
+/// observation and silently leave this file's copy behind.
+const PRODUCTION_LAYER2_SLOWEST_BUILD_MARKER: &str = "6463s";
+/// The index-pass half, asserted the same way. Both halves are checked because
+/// the budget has to cover the build AND the 19.6 GB gzip pass that follows it;
+/// recording only the larger one would make the sum unverifiable.
+const PRODUCTION_LAYER2_INDEX_PASS_MARKER: &str = "265s";
+/// Minimum ratio of termination budget to slowest observation, as
+/// (numerator, denominator). The same 5/4 the Layer-4 entry requires, and for
+/// the same reason: the measurement swings by orders of magnitude between a
+/// store hit and a cold closure build, so a budget that merely matches the
+/// slowest observation is a flake waiting to happen.
+const PRODUCTION_LAYER2_MIN_BUDGET_MARGIN: (u64, u64) = (5, 4);
 /// Every `agent_harbor_recipe` test that evaluates the production Nix flake.
 ///
 /// Deliberately a name PATTERN, unlike the three exact selectors above it. Those
@@ -1531,10 +1558,64 @@ fn e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout()
         3,
         "the production Layer-2 timeout must contain only period, termination count, and grace period; {context}"
     );
+    let (_, layer2_declared_budget) =
+        nextest_slow_timeout_budget(layer2_timeout).unwrap_or_else(|| {
+            panic!(
+                "the production Layer-2 timeout must state a parseable `period` and an \
+                 integer `terminate-after`; {context}"
+            )
+        });
+    let (layer2_margin_numerator, layer2_margin_denominator) = PRODUCTION_LAYER2_MIN_BUDGET_MARGIN;
+    let minimum_layer2_budget = (PRODUCTION_LAYER2_SLOWEST_OBSERVED_SECS * layer2_margin_numerator)
+        .div_ceil(layer2_margin_denominator);
+    assert!(
+        layer2_declared_budget >= minimum_layer2_budget,
+        "the production Layer-2 termination budget is {layer2_declared_budget}s, but the \
+         slowest recorded archive build plus its index pass is \
+         {PRODUCTION_LAYER2_SLOWEST_OBSERVED_SECS}s and the budget must clear it by at least \
+         {layer2_margin_numerator}/{layer2_margin_denominator}, i.e. {minimum_layer2_budget}s. \
+         This test does not stall and is not starved -- it already reserves every nextest \
+         worker -- so a budget below the work only stops a completed build from producing a \
+         verdict. Either raise `slow-timeout` on the Layer-2 override in \
+         `.config/nextest.toml`, or -- if the build genuinely got cheaper, for instance \
+         because `rustWorkspaceSource` in `nix/packages.nix` stopped pulling unrelated \
+         workspace members into the release derivation -- re-measure it, record the new \
+         figures WITH their host conditions in that file's comment block, and update \
+         PRODUCTION_LAYER2_SLOWEST_OBSERVED_SECS, PRODUCTION_LAYER2_SLOWEST_BUILD_MARKER and \
+         PRODUCTION_LAYER2_INDEX_PASS_MARKER here to match; {context}"
+    );
+    for marker in [
+        PRODUCTION_LAYER2_SLOWEST_BUILD_MARKER,
+        PRODUCTION_LAYER2_INDEX_PASS_MARKER,
+    ] {
+        assert!(
+            config_text.contains(marker),
+            "the Layer-2 measurement {marker} this guard derives its floor from is no longer \
+             recorded in `.config/nextest.toml`. Do not simply delete it: the budget has no \
+             justification without the measurement it came from; {context}"
+        );
+    }
+    let layer2_marker_secs = [
+        PRODUCTION_LAYER2_SLOWEST_BUILD_MARKER,
+        PRODUCTION_LAYER2_INDEX_PASS_MARKER,
+    ]
+    .iter()
+    .map(|marker| {
+        marker.trim_end_matches('s').parse::<f64>().unwrap_or_else(|err| {
+            panic_with_log(
+                &format!("the Layer-2 marker {marker:?} must be a duration literal: {err}"),
+                &log,
+            )
+        })
+    })
+    .sum::<f64>();
     assert_eq!(
-        nextest_slow_timeout_budget(layer2_timeout),
-        Some((300, 1_800)),
-        "the production Layer-2 archive build must retain its 30-minute budget; {context}"
+        PRODUCTION_LAYER2_SLOWEST_OBSERVED_SECS,
+        layer2_marker_secs.ceil() as u64,
+        "PRODUCTION_LAYER2_SLOWEST_OBSERVED_SECS must be the SUM of \
+         {PRODUCTION_LAYER2_SLOWEST_BUILD_MARKER} and \
+         {PRODUCTION_LAYER2_INDEX_PASS_MARKER}, rounded UP, so the derived floor can never be \
+         laxer than the measurements it came from; {context}"
     );
     // The Layer-4 ceiling is derived here rather than pinned beside the floor
     // above, because the Layer-2 archive build is what the Layer-4 evaluation
@@ -1838,15 +1919,16 @@ fn e2e_production_nix_evaluation_family_is_serialized_with_a_derived_budget() {
     );
     // The load-bearing half of the ordering. The family pattern MATCHES the
     // archive build, so if it came first its 300s would resolve before the
-    // archive's own 1800s and silently cut a 30-minute cold closure build down
-    // to five minutes. Keeping it after means the archive still resolves its own
+    // archive's own measured budget and silently cut a nearly two-hour cold
+    // closure build down to five minutes. Keeping it after means the archive
+    // still resolves its own
     // `slow-timeout` and `threads-required` and only picks up the group.
     assert!(
         layer2_index < family_index,
         "the exact Layer-2 archive reservation (index {layer2_index}) must precede the family \
          override (index {family_index}). The family pattern matches the archive test too, so \
-         reversing them does not error -- it silently replaces the archive's 1800s cold-build \
-         budget with the family's smaller one; {context}"
+         reversing them does not error -- it silently replaces the archive's measured \
+         cold-build budget with the family's much smaller one; {context}"
     );
     let layer2_budget = layer2_override
         .get("slow-timeout")
