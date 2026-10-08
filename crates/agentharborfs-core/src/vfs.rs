@@ -360,13 +360,58 @@ pub(crate) enum HandleType {
         deleted: bool, // For delete-on-close semantics
     },
     Directory {
-        position: usize,        // Index into directory entries
-        entries: Vec<DirEntry>, // Cached directory entries
+        /// Index into the listing's entries.
+        position: usize,
+        /// The directory's entries: taken at the first read of the handle,
+        /// not at its open ([`DirListing`]).
+        listing: DirListing,
         /// The directory of the branch the entries are listed from, for the
         /// identities of the objects they name
         /// ([`FsCore::readdir_all_with_identities`]); `None` for a listing
         /// of a host directory outside the workspace.
         listed: Option<(BranchId, PathBuf)>,
+    },
+}
+
+/// The entries of a directory handle.
+///
+/// An open of a directory lists nothing: the listing is taken by the first
+/// read of the handle ([`FsCore::readdir`], [`FsCore::readdir_all`],
+/// [`FsCore::readdir_snapshot`]) and is that handle's listing from then on.
+/// A host file system lists a directory when a program enumerates it, not
+/// when it opens it — and an enumeration is an access: NTFS, with
+/// last-access updates on (`fsutil behavior query disablelastaccess`, the
+/// default on a system volume), moves the directory's last-access time at
+/// each one
+/// (<https://learn.microsoft.com/windows/win32/sysinfo/file-times>,
+/// <https://learn.microsoft.com/windows-server/administration/windows-commands/fsutil-behavior>).
+/// An open only to read a directory's attributes — what a `stat` makes, and
+/// every handle a program queries — must not move it, or the directory
+/// reports a different last-access time by handle than by name
+/// (`Local-Sandboxing-on-Windows.md` § 1.2 "A query by name"); it also
+/// costs a full enumeration of the directory's layers per open.
+#[derive(Debug)]
+pub(crate) enum DirListing {
+    /// Not listed yet: how to list it.
+    Deferred(DirListingSource),
+    /// The entries the first read of the handle listed.
+    Taken(Vec<DirEntry>),
+}
+
+/// What a directory handle lists ([`DirListing::Deferred`]), each the way
+/// [`FsCore::opendir`] / [`FsCore::opendir_in_branch`] opened it.
+#[derive(Debug, Clone)]
+pub(crate) enum DirListingSource {
+    /// A host directory outside the workspace — or, for an overlay-backed
+    /// cache directory, its session upper (`FsCore::opendir`).
+    Host(PathBuf),
+    /// A workspace directory as `pid` sees it ([`FsCore::readdir_plus`]).
+    Workspace { pid: PID, path: PathBuf },
+    /// A directory of `branch` (`FsCore::opendir_in_branch`).
+    Branch {
+        branch: BranchId,
+        pid: PID,
+        path: PathBuf,
     },
 }
 
@@ -12143,12 +12188,13 @@ impl FsCore {
                 PathCategory::OverlayBackedCache
                 | PathCategory::WritableCarveout
                 | PathCategory::ReadOnlyPassthrough => {
-                    // Read directory from host filesystem.  For
+                    // The directory is listed from the host filesystem, at
+                    // the first read of the handle (`DirListing`).  For
                     // OverlayBackedCache we prefer the session upper if the
                     // directory has been materialized there (writes copy-up
                     // into it), otherwise the host cache directory is
                     // enumerated so pre-existing entries remain visible.
-                    let entries = if matches!(category, PathCategory::OverlayBackedCache) {
+                    let listed_dir = if matches!(category, PathCategory::OverlayBackedCache) {
                         let upper_path = self.backstore.as_ref().and_then(|bs| {
                             if bs.root_path().as_os_str().is_empty() {
                                 None
@@ -12160,14 +12206,14 @@ impl FsCore {
                                 if up.is_dir() { Some(up) } else { None }
                             }
                         });
-                        if let Some(up) = upper_path {
-                            self.readdir_from_host_filesystem(&up)?
-                        } else {
-                            self.readdir_from_host_filesystem(path)?
-                        }
+                        upper_path.unwrap_or_else(|| path.to_path_buf())
                     } else {
-                        self.readdir_from_host_filesystem(path)?
+                        path.to_path_buf()
                     };
+                    // What the open itself finds out, as a host open does:
+                    // a missing name, one the caller may not read, or an
+                    // object that is not a directory.
+                    Self::check_host_dir_listable(&listed_dir)?;
 
                     // Create a dummy node ID for outside-workspace directories
                     let node_id = NodeId(0);
@@ -12181,7 +12227,7 @@ impl FsCore {
                         path: self.handle_path_for_events(path),
                         kind: HandleType::Directory {
                             position: 0,
-                            entries,
+                            listing: DirListing::Deferred(DirListingSource::Host(listed_dir)),
                             listed: None,
                         },
                     };
@@ -12231,17 +12277,10 @@ impl FsCore {
             }
         }
 
-        // Read directory entries. A file of the lower layer fails the host
-        // directory read with `ENOTDIR` / `ERROR_DIRECTORY`: report it as
-        // the structured `NotADirectory` it is, as a file node of the branch
-        // is, not as an I/O error — `FindFirstFileW("<file>\*")` answers
-        // `ERROR_DIRECTORY` (267) on the host, not `ERROR_IO_DEVICE`.
-        let entries = self.readdir_plus(pid, path).map_err(|e| match e {
-            FsError::Io(err) if err.kind() == io::ErrorKind::NotADirectory => {
-                FsError::NotADirectory
-            }
-            other => other,
-        })?;
+        // What a listing of it would refuse, the open refuses; the entries
+        // themselves are listed at the first read of the handle
+        // (`DirListing`).
+        self.check_workspace_dir_listable(pid, path)?;
 
         // Create directory handle
         let handle_id = self.allocate_handle_id();
@@ -12252,7 +12291,10 @@ impl FsCore {
             path: self.handle_path_for_events(path),
             kind: HandleType::Directory {
                 position: 0,
-                entries: entries.into_iter().map(|(entry, _)| entry).collect(),
+                listing: DirListing::Deferred(DirListingSource::Workspace {
+                    pid: *pid,
+                    path: path.to_path_buf(),
+                }),
                 listed: self
                     .effective_vfs_path(path)
                     .ok()
@@ -12266,12 +12308,15 @@ impl FsCore {
 
     /// Read from a directory handle
     pub fn readdir(&self, _pid: &PID, handle_id: HandleId) -> FsResult<Option<DirEntry>> {
+        self.take_dir_listing(handle_id)?;
         let mut handles = self.handles.lock().unwrap();
         let handle = handles.get_mut(&handle_id).ok_or(FsError::InvalidArgument)?;
 
         match &mut handle.kind {
             HandleType::Directory {
-                position, entries, ..
+                position,
+                listing: DirListing::Taken(entries),
+                ..
             } => {
                 if *position >= entries.len() {
                     Ok(None) // End of directory
@@ -12281,15 +12326,17 @@ impl FsCore {
                     Ok(Some(entry))
                 }
             }
-            HandleType::File { .. } => Err(FsError::InvalidArgument),
+            // Listed above.
+            HandleType::Directory { .. } | HandleType::File { .. } => Err(FsError::InvalidArgument),
         }
     }
 
     /// Drain every remaining entry from a directory handle in one call.
     ///
     /// The agentharborfs-interpose shim's `dir_read` protocol round-trips once
-    /// per `opendir` and expects the full entry list back — `opendir`
-    /// already cached every merged upper/lower entry, so streaming them
+    /// per `opendir` and expects the full entry list back — the handle's
+    /// first read lists every merged upper/lower entry at once
+    /// ([`DirListing`]), so streaming them
     /// one at a time across the IPC boundary is pure overhead and was
     /// also the source of the readdir-returns-only-one-entry bug when
     /// the daemon's `handle_dir_read` wrapped a single `readdir` result
@@ -12299,12 +12346,15 @@ impl FsCore {
     /// returns an empty Vec, matching POSIX `readdir` end-of-stream
     /// semantics.
     pub fn readdir_all(&self, _pid: &PID, handle_id: HandleId) -> FsResult<Vec<DirEntry>> {
+        self.take_dir_listing(handle_id)?;
         let mut handles = self.handles.lock().unwrap();
         let handle = handles.get_mut(&handle_id).ok_or(FsError::InvalidArgument)?;
 
         match &mut handle.kind {
             HandleType::Directory {
-                position, entries, ..
+                position,
+                listing: DirListing::Taken(entries),
+                ..
             } => {
                 if *position >= entries.len() {
                     return Ok(Vec::new());
@@ -12313,7 +12363,8 @@ impl FsCore {
                 *position = entries.len();
                 Ok(remaining)
             }
-            HandleType::File { .. } => Err(FsError::InvalidArgument),
+            // Listed above.
+            HandleType::Directory { .. } | HandleType::File { .. } => Err(FsError::InvalidArgument),
         }
     }
 
@@ -12352,8 +12403,8 @@ impl FsCore {
     /// Every entry of a directory handle's listing, **without** moving its
     /// cursor.
     ///
-    /// `opendir` fixes the listing when the handle is opened; this returns
-    /// that listing whole, whatever [`FsCore::readdir`] /
+    /// The first read of the handle fixes its listing ([`DirListing`]); this
+    /// returns that listing whole, whatever [`FsCore::readdir`] /
     /// [`FsCore::readdir_all`] have consumed from it.  It exists for callers
     /// whose protocol resumes by *name* rather than by position — the
     /// WinFsp adapter's `ReadDirectory`, where the file-system driver asks
@@ -12363,11 +12414,138 @@ impl FsCore {
     /// cursor loses the entry that did not fit in a full reply (the cursor
     /// has already moved past it) and returns nothing on a restart.
     pub fn readdir_snapshot(&self, _pid: &PID, handle_id: HandleId) -> FsResult<Vec<DirEntry>> {
+        self.take_dir_listing(handle_id)?;
         let handles = self.handles.lock().unwrap();
         let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
         match &handle.kind {
-            HandleType::Directory { entries, .. } => Ok(entries.clone()),
-            HandleType::File { .. } => Err(FsError::InvalidArgument),
+            HandleType::Directory {
+                listing: DirListing::Taken(entries),
+                ..
+            } => Ok(entries.clone()),
+            // Listed above.
+            HandleType::Directory { .. } | HandleType::File { .. } => Err(FsError::InvalidArgument),
+        }
+    }
+
+    /// List a directory handle's entries if no read of it has yet
+    /// ([`DirListing`]): the first read of a handle is what lists it, as an
+    /// enumeration is what lists a directory on the host. The listing is
+    /// taken without the handle table locked (it locks the node table and
+    /// reads the host's directories); of two first reads racing on one
+    /// handle, the listing stored first is the handle's.
+    fn take_dir_listing(&self, handle_id: HandleId) -> FsResult<()> {
+        let source = {
+            let handles = self.handles.lock().unwrap();
+            match &handles.get(&handle_id).ok_or(FsError::InvalidArgument)?.kind {
+                HandleType::Directory {
+                    listing: DirListing::Deferred(source),
+                    ..
+                } => source.clone(),
+                HandleType::Directory { .. } => return Ok(()),
+                HandleType::File { .. } => return Err(FsError::InvalidArgument),
+            }
+        };
+        let entries = self.list_dir_source(&source)?;
+        let mut handles = self.handles.lock().unwrap();
+        if let Some(Handle {
+            kind: HandleType::Directory { listing, .. },
+            ..
+        }) = handles.get_mut(&handle_id)
+        {
+            if matches!(listing, DirListing::Deferred(_)) {
+                *listing = DirListing::Taken(entries);
+            }
+        }
+        Ok(())
+    }
+
+    /// The entries of the directory `source` names, listed now, as the open
+    /// that deferred them would have listed them.
+    fn list_dir_source(&self, source: &DirListingSource) -> FsResult<Vec<DirEntry>> {
+        match source {
+            DirListingSource::Host(dir) => self.readdir_from_host_filesystem(dir),
+            // A file of the lower layer fails the host directory read with
+            // `ENOTDIR` / `ERROR_DIRECTORY`: report it as the structured
+            // `NotADirectory` it is, as a file node of the branch is, not as
+            // an I/O error — `FindFirstFileW("<file>\*")` answers
+            // `ERROR_DIRECTORY` (267) on the host, not `ERROR_IO_DEVICE`.
+            DirListingSource::Workspace { pid, path } => Ok(self
+                .readdir_plus(pid, path)
+                .map_err(|e| match e {
+                    FsError::Io(err) if err.kind() == io::ErrorKind::NotADirectory => {
+                        FsError::NotADirectory
+                    }
+                    other => other,
+                })?
+                .into_iter()
+                .map(|(entry, _)| entry)
+                .collect()),
+            DirListingSource::Branch { branch, pid, path } => {
+                self.list_branch_dir(*branch, pid, path)
+            }
+        }
+    }
+
+    /// What [`Self::opendir`] refuses for a host directory before listing
+    /// it, as a host open of it does: a missing name ([`FsError::NotFound`]),
+    /// one the caller may not reach ([`FsError::AccessDenied`]), an object
+    /// that is not a directory ([`FsError::NotADirectory`] —
+    /// `FindFirstFileW("<file>\*")` answers `ERROR_DIRECTORY` on the host).
+    /// Lists nothing.
+    fn check_host_dir_listable(dir: &Path) -> FsResult<()> {
+        let metadata = std::fs::metadata(dir).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => FsError::NotFound,
+            io::ErrorKind::PermissionDenied => FsError::AccessDenied,
+            io::ErrorKind::NotADirectory => FsError::NotADirectory,
+            _ => FsError::Io(e),
+        })?;
+        if metadata.is_dir() {
+            Ok(())
+        } else {
+            Err(FsError::NotADirectory)
+        }
+    }
+
+    /// What a listing of the workspace directory `path`
+    /// ([`Self::readdir_plus`]) refuses before it reads an entry: a name
+    /// not there, one that is not a directory of the branch or of the lower
+    /// layer, a directory the caller may not search. Lists nothing.
+    fn check_workspace_dir_listable(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        match self.resolve_path(pid, path) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                if !matches!(node.kind, NodeKind::Directory { .. }) {
+                    return Err(FsError::NotADirectory);
+                }
+                if self.config.security.enforce_posix_permissions {
+                    if let Some(user) = self.user_for_process(pid) {
+                        if !self.allowed_for_user(node, &user, true, false, true) {
+                            return Err(FsError::AccessDenied);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Err(FsError::NotFound) if self.lower_visible(pid, path) => {
+                self.check_lower_dir_listable(path)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The lower layer's object at `path` is a directory, which a listing
+    /// of it reads — or a link, which the listing follows to whatever it
+    /// names, as it always has. Lists nothing.
+    fn check_lower_dir_listable(&self, path: &Path) -> FsResult<()> {
+        let lower_fs = self.lower_fs.as_ref().ok_or(FsError::NotFound)?;
+        match lower_fs.stat(path) {
+            Ok(attrs) if attrs.is_dir || attrs.is_symlink => Ok(()),
+            Ok(_) => Err(FsError::NotADirectory),
+            Err(FsError::Io(err)) if err.kind() == io::ErrorKind::NotADirectory => {
+                Err(FsError::NotADirectory)
+            }
+            Err(e) => Err(e),
         }
     }
 
@@ -16846,33 +17024,18 @@ impl FsCore {
     ) -> FsResult<HandleId> {
         let user_opt = self.user_for_process(pid);
 
-        // Branch-aware overlay readdir.  Two arms:
-        //
-        // 1. Upper layer has the directory.  Permission-check the upper node,
-        //    then (if the branch is unsealed and overlay is enabled) merge
-        //    upper children with the lower-layer entries via the same shape
-        //    as `readdir_plus_overlay`.  When the branch is sealed (Eager
-        //    materialization at branch creation time) only the upper entries
-        //    are listed — that's the snapshotted point-in-time view.
-        //
-        // 2. Upper layer doesn't have the directory.  This is the case for a
-        //    fresh branch with no writes yet, where the lower workspace is
-        //    the only source.  Fall through to `lower_fs.readdir(path)`,
-        //    filtering whiteouts.  Without this branch the WinFSP cwd
-        //    `\branches\<id>\` showed up as empty because the bare branch
-        //    root has no upper-layer entries — this is exactly the
-        //    "WinFSP sandbox sees an empty workspace" regression the
-        //    fs-snapshots harness's new canary tests would have caught.
-        let upper_lookup = self.resolve_path_impl(branch, path, user_opt);
-
-        let (entries, node_id) = match upper_lookup {
+        // What the open finds out, without listing anything: the entries are
+        // listed at the first read of the handle (`DirListing`,
+        // `Self::list_branch_dir`).  The upper layer's directory is
+        // permission-checked here; a directory only the lower layer has (a
+        // fresh branch with no writes yet) must be one there.
+        let node_id = match self.resolve_path_impl(branch, path, user_opt) {
             Ok((node_id, _)) => {
                 let nodes = self.nodes.lock().unwrap();
                 let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
-                let children = match &node.kind {
-                    NodeKind::Directory { children } => children.clone(),
-                    _ => return Err(FsError::NotADirectory),
-                };
+                if !matches!(node.kind, NodeKind::Directory { .. }) {
+                    return Err(FsError::NotADirectory);
+                }
 
                 if self.config.security.enforce_posix_permissions {
                     if let Some(user) = self.user_for_process(pid) {
@@ -16881,25 +17044,14 @@ impl FsCore {
                         }
                     }
                 }
-
-                let plus = if self.should_fallback_to_lower_for_branch(branch) {
-                    self.readdir_plus_overlay_for_branch(branch, path, &children, &nodes)?
-                } else {
-                    self.readdir_plus_upper_only(&children, &nodes)?
-                };
-                let entries: Vec<DirEntry> = plus.into_iter().map(|(entry, _)| entry).collect();
-                (entries, node_id)
+                node_id
             }
             Err(FsError::NotFound) => {
-                if self.lower_visible_in_branch(branch, path) {
-                    if self.lower_fs.is_some() {
-                        let entries = self.lower_entries_in_branch(branch, path)?;
-                        // No upper node, use a sentinel node id (matches what
-                        // opendir() does for lower-only directory handles).
-                        (entries, NodeId(0))
-                    } else {
-                        return Err(FsError::NotFound);
-                    }
+                if self.lower_visible_in_branch(branch, path) && self.lower_fs.is_some() {
+                    self.check_lower_dir_listable(path)?;
+                    // No upper node, use a sentinel node id (matches what
+                    // opendir() does for lower-only directory handles).
+                    NodeId(0)
                 } else {
                     return Err(FsError::NotFound);
                 }
@@ -16915,13 +17067,62 @@ impl FsCore {
             path: self.handle_path_for_events(path),
             kind: HandleType::Directory {
                 position: 0,
-                entries,
+                listing: DirListing::Deferred(DirListingSource::Branch {
+                    branch,
+                    pid: *pid,
+                    path: path.to_path_buf(),
+                }),
                 listed: Some((branch, path.to_path_buf())),
             },
         };
 
         self.insert_handle(handle)?;
         Ok(handle_id)
+    }
+
+    /// The entries of the directory `path` of `branch`, listed now — the
+    /// listing of a handle [`Self::opendir_in_branch`] opened. Two arms:
+    ///
+    /// 1. Upper layer has the directory.  If the branch is unsealed and
+    ///    overlay is enabled, merge upper children with the lower-layer
+    ///    entries via the same shape as `readdir_plus_overlay`.  When the
+    ///    branch is sealed (Eager materialization at branch creation time)
+    ///    only the upper entries are listed — that's the snapshotted
+    ///    point-in-time view.
+    ///
+    /// 2. Upper layer doesn't have the directory.  This is the case for a
+    ///    fresh branch with no writes yet, where the lower workspace is the
+    ///    only source.  Fall through to `lower_fs.readdir(path)`, filtering
+    ///    whiteouts.  Without this arm the WinFSP cwd `\branches\<id>\`
+    ///    showed up as empty because the bare branch root has no upper-layer
+    ///    entries — this is exactly the "WinFSP sandbox sees an empty
+    ///    workspace" regression the fs-snapshots harness's canary tests
+    ///    would have caught.
+    fn list_branch_dir(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<Vec<DirEntry>> {
+        let user_opt = self.user_for_process(pid);
+        match self.resolve_path_impl(branch, path, user_opt) {
+            Ok((node_id, _)) => {
+                let nodes = self.nodes.lock().unwrap();
+                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                let children = match &node.kind {
+                    NodeKind::Directory { children } => children.clone(),
+                    _ => return Err(FsError::NotADirectory),
+                };
+                let plus = if self.should_fallback_to_lower_for_branch(branch) {
+                    self.readdir_plus_overlay_for_branch(branch, path, &children, &nodes)?
+                } else {
+                    self.readdir_plus_upper_only(&children, &nodes)?
+                };
+                Ok(plus.into_iter().map(|(entry, _)| entry).collect())
+            }
+            Err(FsError::NotFound)
+                if self.lower_visible_in_branch(branch, path) && self.lower_fs.is_some() =>
+            {
+                self.lower_entries_in_branch(branch, path)
+            }
+            Err(FsError::NotFound) => Err(FsError::NotFound),
+            Err(e) => Err(e),
+        }
     }
 
     /// Branch-aware analogue of `readdir_plus_overlay`.

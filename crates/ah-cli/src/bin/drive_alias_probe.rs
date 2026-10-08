@@ -106,6 +106,10 @@
 //!   process truncates, extends, appends to, overwrites, creates and closes,
 //!   and creates and keeps open, a directory and a junction in `<dir>`? See
 //!   `meta` for the objects and keys.
+//! * `listing-access <key> <dir>` — when an open, a create and a listing
+//!   of a directory move its last-access time, and whether a listing
+//!   through a handle holds what was made after the open. See
+//!   `listing_access`.
 //! * `create2 <key> <dir>` — does a `CreateFile2` open do everything its
 //!   `CREATEFILE2_EXTENDED_PARAMETERS` ask (attributes of a new file, the
 //!   refusal of a hidden file replaced without naming it, delete-on-close,
@@ -4824,9 +4828,17 @@ mod win {
     /// The names a `FileIdBothDirectoryInfo` listing through the open handle
     /// `h` returns (without `.` / `..`), sorted.
     fn list_nt_handle(h: HANDLE) -> Result<Vec<String>, u32> {
+        list_nt_handle_from(h, FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS)
+    }
+
+    /// [`list_nt_handle`], its first query in `class`: the restarting one,
+    /// or `FileIdBothDirectoryInfo` — a scan that goes on from where the
+    /// handle's last one stopped, which on a handle not yet read is its
+    /// first, and which asks the file system for no fresh start.
+    fn list_nt_handle_from(h: HANDLE, first_class: u32) -> Result<Vec<String>, u32> {
         let mut names = Vec::new();
         let mut buf = vec![0u64; 8192];
-        let mut class = FILE_ID_BOTH_DIRECTORY_RESTART_INFO_CLASS;
+        let mut class = first_class;
         loop {
             // SAFETY: `buf` is writable for its byte length.
             let ok = unsafe {
@@ -7621,6 +7633,132 @@ mod win {
         print_result(&k("SLASH_MISSING_FINDA"), find_first_a(&missing, 0));
     }
 
+    /// The last-access time `NtQueryInformationByName(FileStatInformation)`
+    /// reports for `path`, or the failure (`ERR:<NTSTATUS>`).
+    fn atime_by_name(path: &str) -> Result<u64, String> {
+        let mut buf = [0u8; 72];
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        nt_call(path, |object| {
+            // SAFETY: every pointer is live for the call; `buf` is writable
+            // for its length.
+            unsafe {
+                NtQueryInformationByName(
+                    object,
+                    &mut iosb,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    68,
+                )
+            }
+        })
+        .map_err(|status| format!("ERR:{status}"))?;
+        Ok(u64_at(&buf, 16))
+    }
+
+    /// The last-access time `NtQueryInformationFile(FileStatInformation)`
+    /// reports on `h`.
+    fn atime_by_handle(h: HANDLE) -> Result<u64, String> {
+        let mut buf = [0u8; 72];
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        // SAFETY: `buf` is writable for its length, `iosb` for the call.
+        let status = unsafe {
+            NtQueryInformationFile(h, &mut iosb, buf.as_mut_ptr().cast(), buf.len() as u32, 68)
+        };
+        if status < 0 {
+            Err(format!("ERR:{:#010x}", status as u32))
+        } else {
+            Ok(u64_at(&buf, 16))
+        }
+    }
+
+    /// `listing-access <key> <dir>` — when a directory is listed, and what
+    /// that does to its last-access time (`Local-Sandboxing-on-Windows.md`
+    /// § 1.2 "A query by name"; an enumeration is an access, which NTFS with
+    /// last-access updates on records,
+    /// <https://learn.microsoft.com/windows/win32/sysinfo/file-times>). In
+    /// order, 50 ms apart so that two system-clock ticks never share one
+    /// time:
+    ///
+    /// 1. the last-access time by name, `T0`;
+    /// 2. an open of `<dir>` only to read its attributes (`NtOpenFile`,
+    ///    `FILE_READ_ATTRIBUTES`) and the time on it, `T1`, closed;
+    /// 3. by name, `T2`;
+    /// 4. an open of `<dir>` to list it (`CreateFileW`,
+    ///    `FILE_LIST_DIRECTORY`), then by name, `T3`;
+    /// 5. `<dir>\late.txt` made (by name, its handle closed), then by name,
+    ///    `T4`;
+    /// 6. the listing through the handle of step 4 — the handle's first
+    ///    query, `FileIdBothDirectoryInfo`, not a restarting one — then by
+    ///    name, `T5`, and on that handle, `T6`.
+    ///
+    /// Reported, keyed `<key>_…`: `ATTR_OPEN` (`T1` against `T0`),
+    /// `AFTER_ATTR_OPEN` (`T2` against `T1`), `LIST_OPEN` (`T3` against
+    /// `T2`), `CREATE` (`T4` against `T3`), `LISTING` (`T5` against `T4`) and
+    /// `HANDLE_AFTER_LISTING` (`T6` against `T5`), each `same` or `moved`;
+    /// `NAMES` — the listing, sorted, `,`-joined, which holds `late.txt`
+    /// when the directory is listed when it is read, not when it is opened.
+    /// A failed step prints `<key>_FAIL=<step>:<error>` and stops.
+    fn listing_access(key: &str, dir: &str) {
+        let pause = || std::thread::sleep(std::time::Duration::from_millis(50));
+        let relation = |a: u64, b: u64| if a == b { "same" } else { "moved" };
+        let run = || -> Result<(), String> {
+            let t0 = atime_by_name(dir).map_err(|e| format!("T0:{e}"))?;
+            pause();
+            let h = nt_open_itself(dir).map_err(|e| format!("ATTR_OPEN:{e}"))?;
+            let t1 = atime_by_handle(h);
+            // SAFETY: closes the handle opened above.
+            unsafe { NtClose(h) };
+            let t1 = t1.map_err(|e| format!("T1:{e}"))?;
+            println!("{key}_ATTR_OPEN={}", relation(t0, t1));
+            pause();
+            let t2 = atime_by_name(dir).map_err(|e| format!("T2:{e}"))?;
+            println!("{key}_AFTER_ATTR_OPEN={}", relation(t1, t2));
+            pause();
+            let lister = open_object(
+                dir,
+                FILE_LIST_DIRECTORY_ | FILE_READ_ATTRIBUTES_ | SYNCHRONIZE_,
+                0,
+            )
+            .map_err(|e| format!("LIST_OPEN:{e}"))?;
+            let listed = (|| {
+                pause();
+                let t3 = atime_by_name(dir).map_err(|e| format!("T3:{e}"))?;
+                println!("{key}_LIST_OPEN={}", relation(t2, t3));
+                pause();
+                write_file(&format!("{dir}\\late.txt"), b"LATE")
+                    .map_err(|e| format!("CREATE:{e}"))?;
+                pause();
+                let t4 = atime_by_name(dir).map_err(|e| format!("T4:{e}"))?;
+                println!("{key}_CREATE={}", relation(t3, t4));
+                pause();
+                // Not a restarting query: a restart lists the directory
+                // afresh wherever it was listed before, so only the first,
+                // plain one tells when the handle's listing was taken.
+                let names = list_nt_handle_from(lister, FILE_ID_BOTH_DIRECTORY_INFO_CLASS)
+                    .map_err(|e| format!("LISTING:{e}"))?;
+                println!("{key}_NAMES={}", names.join(","));
+                pause();
+                let t5 = atime_by_name(dir).map_err(|e| format!("T5:{e}"))?;
+                println!("{key}_LISTING={}", relation(t4, t5));
+                let t6 = atime_by_handle(lister).map_err(|e| format!("T6:{e}"))?;
+                println!("{key}_HANDLE_AFTER_LISTING={}", relation(t5, t6));
+                Ok(())
+            })();
+            // SAFETY: closes the handle opened above.
+            unsafe { CloseHandle(lister) };
+            listed
+        };
+        if let Err(failure) = run() {
+            println!("{key}_FAIL={failure}");
+        }
+    }
+
     fn require_guard() -> bool {
         if alias_guard_version().is_some() {
             true
@@ -7680,6 +7818,10 @@ mod win {
             }
             "by-name" => {
                 by_name(&arg(2), args.get(3..).unwrap_or_default());
+                std::process::ExitCode::SUCCESS
+            }
+            "listing-access" => {
+                listing_access(&arg(2), &arg(3));
                 std::process::ExitCode::SUCCESS
             }
             "crt" => {

@@ -15932,6 +15932,197 @@ fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
     );
 }
 
+/// The `drive_alias_probe listing-access` relations a directory the session
+/// made must share with one the host made: whether an open only to read its
+/// attributes, the reads by name after it, an open to list it, a create in
+/// it and the listing move its last-access time.
+const LISTING_ACCESS_RELATIONS: [&str; 6] = [
+    "ATTR_OPEN",
+    "AFTER_ATTR_OPEN",
+    "LIST_OPEN",
+    "CREATE",
+    "LISTING",
+    "HANDLE_AFTER_LISTING",
+];
+
+/// **A directory is listed when a handle on it is read, not when it is
+/// opened** (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, "A query
+/// by name"; `agentharborfs-core`'s `DirListing`).
+///
+/// On the host an open of a directory lists nothing; the file system
+/// enumerates it when the program asks, and an enumeration is an access
+/// that NTFS — with last-access updates on, the default on a system volume
+/// — records in the directory's last-access time
+/// (<https://learn.microsoft.com/windows/win32/sysinfo/file-times>). On the
+/// interpose transport (§ 5.8 map on) and the WinFsp transport a sandboxed
+/// `drive_alias_probe listing-access` reads a directory's last-access time
+/// by name and by handle around an open only to read its attributes, an
+/// open to list it, a create in it and the listing, and lists it through
+/// the handle opened before the create:
+///
+///  * for a directory the session made, every one of those steps must move
+///    the time exactly when the same steps move it for a directory the host
+///    made on the same volume (measured in the same run);
+///  * for it and for a workspace directory the session has not changed, the
+///    listing must hold the file made after the open, as the host's does.
+///
+/// Until this test's commit every open of a directory listed it — the
+/// interpose daemon's `windows_fd_open` and the WinFsp adapter's `open` both
+/// call `FsCore::opendir`, which read the whole listing then — so on NTFS an
+/// open to read a directory's attributes moved its last-access time, and a
+/// query by handle reported a later one than the query by name before it
+/// (`e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does` failed
+/// on every run whose temp directory was on NTFS), and on any volume a
+/// listing missed the file made after the open.
+#[test]
+fn e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened() {
+    const TEST: &str = "a_directory_is_listed_when_read_not_when_opened";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let ws = workspace.path().join("la");
+        std::fs::create_dir_all(ws.join("kept")).expect("kept");
+        std::fs::write(ws.join("kept").join("old.txt"), "OLD").expect("kept/old.txt");
+
+        // The host's answers, for directories made the same way on the same
+        // volume (the suite's temp root holds both).
+        let host_side = tempfile::tempdir().expect("host directory");
+        let host_new = host_side.path().join("newdir");
+        let host_kept = host_side.path().join("kept");
+        std::fs::create_dir_all(&host_kept).expect("host kept");
+        std::fs::write(host_kept.join("old.txt"), "OLD").expect("host kept/old.txt");
+        let mut host =
+            host_probe_report(&["mkdir".as_ref(), "HOST_MK".as_ref(), host_new.as_os_str()]);
+        host.extend(host_probe_report(&[
+            "listing-access".as_ref(),
+            "HOST".as_ref(),
+            host_new.as_os_str(),
+        ]));
+        host.extend(host_probe_report(&[
+            "listing-access".as_ref(),
+            "HOSTK".as_ref(),
+            host_kept.as_os_str(),
+        ]));
+
+        let q = |p: &std::path::Path| bash_single_quote(&p.to_string_lossy());
+        let script = format!(
+            "P={probe}; \"$P\" mkdir W_NEWDIR {newdir}; \
+             \"$P\" listing-access SB {newdir}; \"$P\" listing-access SBK {kept}; \
+             echo LISTING_ACCESS_DONE",
+            probe = bash_single_quote(&path_for_bash(&probe)),
+            newdir = q(&ws.join("newdir")),
+            kept = q(&ws.join("kept")),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sb = drive_alias_results(&output.stdout);
+        let got = |key: &str| sb.get(key).map(String::as_str).unwrap_or("<missing>");
+        let want = |key: &str| host.get(key).map(String::as_str).unwrap_or("<missing>");
+
+        if !output.stdout.contains("LISTING_ACCESS_DONE") || got("W_NEWDIR") != "OK" {
+            violations.push(format!(
+                "({label}) the probe script did not run (W_NEWDIR={})",
+                got("W_NEWDIR")
+            ));
+        }
+        if want("HOST_MK") != "OK" {
+            violations.push(format!(
+                "(host) mkdir {}: {}",
+                host_new.display(),
+                want("HOST_MK")
+            ));
+        }
+        for (side, report, failed) in [
+            ("host", &host, "HOST_FAIL"),
+            ("host", &host, "HOSTK_FAIL"),
+            (label, &sb, "SB_FAIL"),
+            (label, &sb, "SBK_FAIL"),
+        ] {
+            if let Some(v) = report.get(failed) {
+                violations.push(format!("({side}) {failed}={v}"));
+            }
+        }
+        for relation in LISTING_ACCESS_RELATIONS {
+            let (s, h) = (
+                got(&format!("SB_{relation}")),
+                want(&format!("HOST_{relation}")),
+            );
+            if s != h {
+                violations.push(format!(
+                    "({label}) a directory the session made: {relation} — the last-access \
+                     time is `{s}` in the sandbox, `{h}` on the host"
+                ));
+            }
+        }
+        for (key, host_key, names) in [
+            ("SB_NAMES", "HOST_NAMES", "late.txt"),
+            ("SBK_NAMES", "HOSTK_NAMES", "late.txt,old.txt"),
+        ] {
+            if got(key) != names || want(host_key) != names {
+                violations.push(format!(
+                    "({label}) {key}: the listing through the handle opened before \
+                     `late.txt` was made is `{}` in the sandbox, `{}` on the host; \
+                     both must be `{names}`",
+                    got(key),
+                    want(host_key)
+                ));
+            }
+        }
+
+        // Nothing the session did reached the host.
+        if ws.join("newdir").symlink_metadata().is_ok() || ws.join("kept").join("late.txt").exists()
+        {
+            violations.push(format!("({label}) the session reached the host workspace"));
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}\n{}",
+            output.status_code,
+            capture.display(),
+            sb.iter()
+                .filter(|(k, _)| k.starts_with("SB"))
+                .map(|(k, v)| format!("  {k}={v}  (host {})", want(&k.replacen("SB", "HOST", 1))))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
 /// The pm issue a rename cell of `rename_probe` that does not yet behave as
 /// on the host is recorded in, for class `class` (`WS`, `WSB`, `CARVE`) and
 /// the cell `rest` (`<API>_<SRC>_<TGT>[_<what>]`); `None` for every cell that

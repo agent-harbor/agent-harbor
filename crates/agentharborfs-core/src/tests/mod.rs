@@ -41,6 +41,10 @@ mod removed_stays_removed;
 /// takes its entries with it.
 mod taken_names;
 
+/// A directory is listed at the first read of a handle on it, not at its
+/// open: an open lists nothing, as on the host ([`DirListing`]).
+mod directory_listing;
+
 /// Which component of a path that names nothing a lookup stopped at: the
 /// last one (a missing name) or one before it (a missing path), as Windows
 /// reports them (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`).

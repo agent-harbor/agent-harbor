@@ -234,6 +234,27 @@ Until 2026-10-08 every such handle failed the five classes `STATUS_INVALID_PARAM
 differed from the host on each transport (agent-harbor-pm
 `issues/2026-10-08-a-handle-on-a-carve-out-file-fails-the-stat-information-classes.md`).
 
+A directory is listed when a handle on it is read, not when it is opened. On the host an open of a
+directory lists nothing — the file system enumerates it when the program asks — and an enumeration is an
+access, which NTFS records in the directory's last-access time when last-access updates are on
+(`fsutil behavior query disablelastaccess` 0 or 2, the default on a system volume;
+[file times](https://learn.microsoft.com/windows/win32/sysinfo/file-times),
+[fsutil behavior](https://learn.microsoft.com/windows-server/administration/windows-commands/fsutil-behavior));
+a create in it moves the time on NTFS and ReFS alike. So the sandbox reads a directory's layers — its
+backstore copy, the lower directory, a host directory outside the workspace — at the first
+`NtQueryDirectoryFile` / WinFsp `ReadDirectory` / `readdir` of a handle on it (`FsCore`'s `DirListing`),
+and that listing is the handle's from then on: an open only to read a directory's attributes, which every
+`stat` makes, reads none of its entries and moves none of its times, and a listing holds what was made
+between the open and the first read, as the host's does. The open still refuses, without listing, what
+the listing would: a name that is not there, an object that is not a directory (`ERROR_DIRECTORY`).
+Until 2026-10-08 every open of a directory — the interpose daemon's `windows_fd_open`, the WinFsp
+adapter's `open` — listed it whole: on NTFS a directory the session made then reported a later
+last-access time by handle than by name a moment before (`e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does`
+failed on every run whose temp root was on NTFS, the `NEWDIR` cells on both transports; on the ReFS Dev
+Drive it passed), and on any volume a listing missed what was made after the open
+(`e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened`, both transports, compared with
+the host's own answers for a directory on the same volume).
+
 **Refusal is the exception.** It is allowed only where virtualization is not possible, and then:
 
 - it fails closed, with the error the operating system itself returns for a denied operation;

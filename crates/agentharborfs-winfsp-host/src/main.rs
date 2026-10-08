@@ -406,7 +406,8 @@ struct FileContext {
     index_number: u64,
     /// The file indexes of a branch directory's entries, by name, taken on
     /// the first `ReadDirectory` and reused for the pages after it: the
-    /// listing itself is fixed at `opendir` (`FsCore::readdir_snapshot`).
+    /// listing itself is fixed by the handle's first read
+    /// (`FsCore::readdir_snapshot`; an open lists nothing).
     listing_index_numbers: Mutex<Option<std::collections::HashMap<String, u64>>>,
 }
 

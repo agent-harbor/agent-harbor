@@ -614,6 +614,7 @@
     "dirfds",
     "dirhash",
     "disableable",
+    "disablelastaccess",
     "disambiguators",
     "discardable",
     "diskarbitrationd",
