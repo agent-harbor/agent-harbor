@@ -12,8 +12,12 @@
 //!   * spawns it at the canonical default mount point
 //!     ([`ah_domain_types::get_default_mount_point`]) so callers that
 //!     probe the default `.agentharborfs\control` path find it;
-//!   * waits up to a configurable deadline for the control file to
-//!     appear before declaring the mount ready, probing through
+//!   * waits up to a configurable deadline for the host it started to
+//!     answer at the mount point before declaring the mount ready — the
+//!     host must *identify* itself with the instance nonce this module gave
+//!     it, because a control file that merely exists may belong to another
+//!     host that already owned the mount point (see [`MountPointInUse`] and
+//!     `agentharborfs_proto::host_identity`) — probing through
 //!     [`crate::mount_probe`] so a wedged mount cannot make that
 //!     "deadline" infinite;
 //!   * places the host in one of three kill-on-close Job Object regimes
@@ -76,9 +80,9 @@ pub struct WinFspHost {
 
 /// Carries everything we need to clean up a spawned host:
 ///
-/// * `pid` — for diagnostic logs and the legacy
-///   `OpenProcess(PROCESS_TERMINATE)+TerminateProcess` fallback used when
-///   `wait_for_control_file` fails (before the host is fully assigned).
+/// * `pid` — for diagnostic logs and the
+///   `OpenProcess(PROCESS_TERMINATE)+TerminateProcess` in `Drop for
+///   WinFspHost` (`terminate_and_wait`).
 /// * `job` — a Windows Job Object handle the host has been assigned to.
 ///   With [`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`] set, closing this handle
 ///   (whether via `Drop` on the orderly path or via the kernel reaping
@@ -108,10 +112,10 @@ pub struct WinFspHost {
 /// a handle to the group anymore".  The handle ref count goes to zero in
 /// every parent-death scenario (Drop, Ctrl+C, TerminateProcess, crash,
 /// power loss after the user-mode process is gone), at which point the
-/// kernel terminates every process assigned to the job.  The legacy
-/// `kill_child_silent` path on `Drop` remains as a belt-and-suspenders
-/// for the (extremely unlikely) case where the job assignment itself
-/// failed.
+/// kernel terminates every process assigned to the job.  The
+/// `terminate_and_wait` call in `Drop for WinFspHost` remains as a
+/// belt-and-suspenders for the (extremely unlikely) case where the job
+/// assignment itself failed.
 pub(crate) struct ChildHandle {
     pid: u32,
     /// Job Object handle (HANDLE) stored as usize for thread-safety.
@@ -274,6 +278,28 @@ impl WinFspHost {
         Ok(())
     }
 
+    /// Spawn a private host on the highest free drive letter (`Z:` down to
+    /// `D:`), moving on to the next free letter whenever the one it tried
+    /// turns out to be taken.
+    ///
+    /// For callers that need *a* dedicated mount and do not care which
+    /// letter it gets — the dedicated-host e2e tests. Picking a free letter
+    /// and then mounting it is inherently racy when several processes do it
+    /// at once: two of them can see the same letter free. The loser's host
+    /// exits with `STATUS_OBJECT_NAME_COLLISION`, and the readiness check
+    /// reports that as [`MountPointInUse`] (it no longer mistakes the
+    /// winner's mount for its own), so trying the next letter is all it
+    /// takes. Errors other than [`MountPointInUse`] are returned at once;
+    /// running out of letters is [`NoFreeDriveLetter`].
+    pub fn start_on_free_drive_letter(
+        ready_timeout: Duration,
+        extra_args: &[OsString],
+    ) -> Result<Self> {
+        start_on_first_available_letter(free_drive_letters(), |letter| {
+            Self::start_with_args(Path::new(&format!("{letter}:")), ready_timeout, extra_args)
+        })
+    }
+
     /// Mount point this host was spawned at.
     pub fn mount_point(&self) -> &Path {
         &self.mount_point
@@ -364,8 +390,25 @@ impl WinFspHost {
         // safely falls back to lazy semantics (no upfront copy of the
         // workspace into its own `.ah/backstore`).
         let extra = default_host_args(None);
-        let (child_pid, _job) =
-            spawn_host_and_wait(&mount_point, DEFAULT_READY_TIMEOUT, &extra, HostJob::None)?;
+        let child_pid =
+            match spawn_host_and_wait(&mount_point, DEFAULT_READY_TIMEOUT, &extra, HostJob::None) {
+                Ok((child_pid, _job)) => child_pid,
+                // A host that did not take the spawn lock got there first. This
+                // mount is shared by design — the probes above would have reused
+                // that host had it been one moment earlier — so reuse it now.
+                Err(error)
+                    if is_mount_point_in_use(&error) && probe_control_file(&control_path)? =>
+                {
+                    tracing::warn!(
+                        mount = %mount_point.display(),
+                        error = %format!("{error:#}"),
+                        "another AgentHarborFS WinFsp host claimed the shared test mount while \
+                         this process was starting one; reusing it"
+                    );
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            };
         drop(spawn_lock);
 
         tracing::info!(
@@ -519,12 +562,18 @@ fn default_host_args(workspace_override: Option<&Path>) -> Vec<OsString> {
 }
 
 /// Locate the host binary, prepare the mount point, spawn the host and wait
-/// for its control file.  Returns `(pid, job_handle)`.
+/// until it answers at the mount point.  Returns `(pid, job_handle)`.
 ///
 /// The single spawn implementation behind every entry point, so the three
 /// callers cannot drift in mount preparation, PATH composition, log-file
 /// placement or failure diagnostics.  `use_job_object` is the only axis on
 /// which they legitimately differ (see the callers for why).
+///
+/// A mount point another host or volume already owns fails with
+/// [`MountPointInUse`] — whether this process notices before spawning (a
+/// drive letter that already exists) or only after (another host mounted it
+/// in between, and this host exited with
+/// `agentharborfs_proto::host_identity::EXIT_MOUNT_POINT_IN_USE`).
 fn spawn_host_and_wait(
     mount_point: &Path,
     ready_timeout: Duration,
@@ -534,18 +583,45 @@ fn spawn_host_and_wait(
     let host_exe = locate_host_binary().context("locating agentharborfs-winfsp-host.exe")?;
     prepare_mount_point(mount_point)
         .with_context(|| format!("preparing mount point {}", mount_point.display()))?;
+    launch_host_and_wait(&host_exe, mount_point, ready_timeout, extra_args, job)
+}
 
+/// [`spawn_host_and_wait`] after the mount point has been prepared: spawn
+/// `host_exe` with a fresh instance nonce and wait until it — and no other
+/// host — answers at `mount_point`.
+///
+/// Split out so a test can start a host on a mount point another host
+/// already serves, i.e. reproduce the race [`prepare_mount_point`]'s
+/// up-front check cannot close: the mount point was free when checked and
+/// taken by the time the host mounted it.
+fn launch_host_and_wait(
+    host_exe: &Path,
+    mount_point: &Path,
+    ready_timeout: Duration,
+    extra_args: &[OsString],
+    job: HostJob<'_>,
+) -> Result<(u32, Option<usize>)> {
     let winfsp_bin = locate_winfsp_bin_dir()?;
     let child_path = compose_child_path(&winfsp_bin);
-    let log_path = host_log_path(&host_exe, mount_point);
+    let log_path = host_log_path(host_exe, mount_point);
+
+    // A fresh nonce per spawn: the readiness check accepts only the host
+    // that answers with it. Appended after the caller's arguments, which the
+    // host parses as named options, so their order does not matter.
+    let instance_nonce = generate_instance_nonce()?;
+    let mut host_args = extra_args.to_vec();
+    host_args.push(OsString::from(
+        agentharborfs_proto::host_identity::INSTANCE_NONCE_ARG,
+    ));
+    host_args.push(OsString::from(&instance_nonce));
 
     let owns_private_job = matches!(job, HostJob::Private);
-    let (child_pid, job_handle) = spawn_host_isolated(
-        &host_exe,
+    let spawned = spawn_host_isolated(
+        host_exe,
         mount_point.as_os_str(),
         &log_path,
         child_path.as_deref(),
-        extra_args,
+        &host_args,
         job,
     )
     .with_context(|| {
@@ -560,24 +636,43 @@ fn spawn_host_and_wait(
             describe_live_hosts(),
         )
     })?;
+    let child_pid = spawned.pid;
+    let job_handle = spawned.job;
     debug_assert!(
         job_handle.is_none() || owns_private_job,
         "only the private regime hands back an owned job handle"
     );
 
-    wait_for_control_file(mount_point, ready_timeout, child_pid).map_err(|e| {
-        // Best-effort cleanup if the mount never came up, plus the host's
-        // stderr tail so the caller has something actionable.
-        let _ = kill_child_silent(child_pid);
-        let tail = std::fs::read_to_string(&log_path).unwrap_or_default();
-        let mut tail_lines: Vec<&str> = tail.lines().rev().take(20).collect();
-        tail_lines.reverse();
-        anyhow::anyhow!(
-            "{e}\nagentharborfs-winfsp-host stderr (tail) — full log: {}\n{}",
-            log_path.display(),
-            tail_lines.join("\n")
-        )
-    })?;
+    if let Err(failure) = wait_for_host_ready(
+        mount_point,
+        ready_timeout,
+        &spawned.process,
+        child_pid,
+        instance_nonce.as_bytes(),
+    ) {
+        // The mount never came up as ours: make sure our host is gone (it
+        // may still be starting, or be the one answering but too late), and
+        // hand the caller the host's stderr tail so it has something
+        // actionable. Terminating through the process handle, not by id,
+        // cannot hit an unrelated process that reused the id.
+        spawned.process.terminate();
+        if let Some(j) = job_handle {
+            // Closing the private kill-on-close job reaps anything the host
+            // left behind; without it the job would leak with the handle.
+            drop(ChildHandle::new(child_pid, Some(j)));
+        }
+        let tail = host_log_tail(&log_path);
+        return Err(match failure {
+            ReadinessFailure::InUse(mut in_use) => {
+                in_use.host_log = Some((log_path, tail));
+                anyhow::Error::new(in_use)
+            }
+            ReadinessFailure::Other(e) => anyhow::anyhow!(
+                "{e}\nagentharborfs-winfsp-host stderr (tail) — full log: {}\n{tail}",
+                log_path.display(),
+            ),
+        });
+    }
 
     tracing::info!(
         mount = %mount_point.display(),
@@ -878,10 +973,16 @@ fn prepare_mount_point(mount_point: &Path) -> Result<()> {
     // Drive-letter mount: nothing to prepare.
     if is_drive_letter(mount_point) {
         if mount_point.exists() {
-            bail!(
-                "drive {} is already in use; pick another letter or unmount the existing volume",
-                mount_point.display()
-            );
+            return Err(anyhow::Error::new(MountPointInUse {
+                mount_point: mount_point.to_path_buf(),
+                owner: MountPointOwner::Unidentified(
+                    "the drive letter already exists; pick another letter or unmount the \
+                     existing volume"
+                        .to_string(),
+                ),
+                started_pid: None,
+                host_log: None,
+            }));
         }
         return Ok(());
     }
@@ -1196,15 +1297,6 @@ fn is_drive_letter(path: &Path) -> bool {
     matches!(bytes, [c, b':'] | [c, b':', b'\\'] | [c, b':', b'/'] if c.is_ascii_alphabetic())
 }
 
-/// Poll for `<mount_point>\.agentharborfs\control` until it appears, the host dies,
-/// or `timeout` elapses.
-///
-/// The probe is deliberately NOT a bare `Path::exists`. A poll loop that
-/// checks a wall-clock deadline *between* iterations is only bounded if each
-/// iteration is bounded — and `exists()` against a mount whose host has
-/// stopped answering never returns, so the deadline check is never reached
-/// and the "60 s" wait becomes infinite. Each probe therefore gets its own
-/// slice of the remaining budget via [`crate::mount_probe`].
 /// Quote one argument for a `CreateProcessW` command line, following the
 /// documented `CommandLineToArgvW` rules.
 ///
@@ -1254,7 +1346,7 @@ fn quote_cmdline_arg(arg: &std::ffi::OsStr) -> OsString {
 /// The control pseudo-file path for a mount point.
 ///
 /// Single source of truth so [`WinFspHost::control_path`] and
-/// [`wait_for_control_file`] cannot disagree — they did, and the
+/// [`wait_for_host_ready`] cannot disagree — they did, and the
 /// disagreement was invisible because both were wrong in the same way.
 ///
 /// A bare drive-letter mount point (`"Z:"`) is a **drive-relative** path
@@ -1279,77 +1371,472 @@ fn control_path_for_mount(mount_point: &Path) -> PathBuf {
     root.join(".agentharborfs").join("control")
 }
 
-fn wait_for_control_file(mount_point: &Path, timeout: Duration, child_pid: u32) -> Result<()> {
+/// Upper bound on one readiness probe or identity query, so a wedged mount
+/// cannot consume the whole readiness budget in one uninterruptible call.
+const READINESS_PROBE_SLICE: Duration = Duration::from_secs(5);
+
+/// A fresh instance nonce for a host about to be spawned: 128 bits from the
+/// system's preferred RNG, as 32 lowercase hex digits
+/// (`agentharborfs_proto::host_identity`).
+///
+/// `BCryptGenRandom` with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` is the
+/// documented way to draw from the system CSPRNG without opening an
+/// algorithm provider:
+/// <https://learn.microsoft.com/en-us/windows/win32/api/bcrypt/nf-bcrypt-bcryptgenrandom>.
+fn generate_instance_nonce() -> Result<String> {
+    use windows_sys::Win32::Security::Cryptography::{
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+    };
+    let mut bytes = [0u8; 16];
+    // SAFETY: `bytes` is a writable buffer of exactly the length passed; a
+    // null algorithm handle is what `BCRYPT_USE_SYSTEM_PREFERRED_RNG`
+    // requires.
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        bail!(
+            "BCryptGenRandom failed with NTSTATUS {:#010x}; cannot generate an instance nonce \
+             for agentharborfs-winfsp-host",
+            status as u32
+        );
+    }
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The last `HOST_LOG_TAIL_LINES` lines of a host's stderr log, for an error
+/// message (empty when the log cannot be read).
+fn host_log_tail(log_path: &Path) -> String {
+    const HOST_LOG_TAIL_LINES: usize = 20;
+    let text = std::fs::read_to_string(log_path).unwrap_or_default();
+    let mut lines: Vec<&str> = text.lines().rev().take(HOST_LOG_TAIL_LINES).collect();
+    lines.reverse();
+    lines.join("\n")
+}
+
+/// A mount point that another host (or another volume) already owns.
+///
+/// Returned — inside an [`anyhow::Error`]; test for it with
+/// [`is_mount_point_in_use`] — when a host this process started could not
+/// have the mount point it was asked for: the drive letter already existed,
+/// another host answered the readiness check there, or the host exited with
+/// `agentharborfs_proto::host_identity::EXIT_MOUNT_POINT_IN_USE`.
+///
+/// Before this existed the readiness check accepted *any* control file at
+/// the mount point, so a host that lost a race for a drive letter was
+/// reported ready on the winner's mount and its caller's workload ran
+/// through a mount another process owned (agent-harbor-pm
+/// `issues/2026-10-08-a-dedicated-winfsp-host-reports-ready-when-another-host-owns-its-drive-letter.md`).
+#[derive(Debug)]
+pub struct MountPointInUse {
+    /// The mount point that was asked for.
+    pub mount_point: PathBuf,
+    /// Who owns it, as far as this process could tell.
+    pub owner: MountPointOwner,
+    /// The host this process started for it, when it got that far.
+    pub started_pid: Option<u32>,
+    /// That host's stderr log and the log's tail.
+    pub host_log: Option<(PathBuf, String)>,
+}
+
+/// Who owns a mount point a host could not have ([`MountPointInUse`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountPointOwner {
+    /// A host that answered the readiness check, with an identity that is
+    /// not the one this process gave its own host.
+    Host {
+        /// The answering host's process id.
+        pid: u32,
+    },
+    /// Something this process could not identify; the text says what it
+    /// saw.
+    Unidentified(String),
+}
+
+impl std::fmt::Display for MountPointInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mount = self.mount_point.display();
+        match &self.owner {
+            MountPointOwner::Host { pid } => write!(
+                f,
+                "mount point {mount} is already served by another agentharborfs-winfsp-host \
+                 (pid {pid}): the host answering there did not identify as the one this \
+                 process started{}, so its mount is not reported as ready",
+                self.started_pid.map(|p| format!(" (pid {p})")).unwrap_or_default(),
+            )?,
+            MountPointOwner::Unidentified(what) => {
+                write!(f, "mount point {mount} is already in use: {what}")?
+            }
+        }
+        if let Some((path, tail)) = &self.host_log {
+            write!(
+                f,
+                "\nagentharborfs-winfsp-host stderr (tail) — full log: {}\n{tail}",
+                path.display()
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for MountPointInUse {}
+
+/// Whether `error` (or any error in its chain) is a [`MountPointInUse`].
+pub fn is_mount_point_in_use(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<MountPointInUse>())
+}
+
+/// [`WinFspHost::start_on_free_drive_letter`] found no drive letter it could
+/// mount.
+#[derive(Debug)]
+pub struct NoFreeDriveLetter {
+    /// Each free letter that was tried, and why it could not be used (it
+    /// was taken in the meantime).
+    pub tried: Vec<(char, String)>,
+}
+
+impl std::fmt::Display for NoFreeDriveLetter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no free drive letter for a dedicated AgentHarborFS WinFsp mount"
+        )?;
+        for (letter, why) in &self.tried {
+            write!(f, "\n  {letter}: {why}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for NoFreeDriveLetter {}
+
+/// Whether `error` (or any error in its chain) is a [`NoFreeDriveLetter`].
+pub fn is_no_free_drive_letter(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<NoFreeDriveLetter>())
+}
+
+/// The drive letters `D:` to `Z:` that name nothing right now, highest
+/// first — the order the e2e tests have always searched in, which keeps
+/// dedicated mounts away from the low letters removable media take.
+///
+/// `GetLogicalDrives` reports the letters defined in this process's view of
+/// the DOS device namespace
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getlogicaldrives>).
+/// The answer is stale the moment it is returned; callers must still cope
+/// with a letter being taken before they mount it, which is what
+/// [`start_on_first_available_letter`] does.
+pub fn free_drive_letters() -> Vec<char> {
+    // SAFETY: no arguments; returns a bitmask (0 on failure, which reads as
+    // "all free" and leaves the per-letter checks to catch taken letters).
+    let defined = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (b'D'..=b'Z')
+        .rev()
+        .filter(|letter| defined & (1u32 << (letter - b'A')) == 0)
+        .map(char::from)
+        .collect()
+}
+
+/// Run `start` on each candidate letter in turn until one succeeds, moving
+/// on only when a letter turns out to be taken ([`MountPointInUse`]).
+///
+/// Any other error is returned at once: a host that cannot start for a
+/// reason unrelated to its mount point would fail the same way on every
+/// letter, and the first report of it is the useful one.
+fn start_on_first_available_letter<T>(
+    candidates: impl IntoIterator<Item = char>,
+    mut start: impl FnMut(char) -> Result<T>,
+) -> Result<T> {
+    let mut tried = Vec::new();
+    for letter in candidates {
+        match start(letter) {
+            Ok(started) => return Ok(started),
+            Err(error) if is_mount_point_in_use(&error) => {
+                // The conflict's own first line: the full error carries the
+                // host's log tail, and outer context layers say less.
+                let summary = error
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<MountPointInUse>())
+                    .map(|in_use| in_use.to_string())
+                    .unwrap_or_else(|| error.to_string())
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                tracing::info!(
+                    letter = %letter,
+                    reason = %summary,
+                    "drive letter was taken before the AgentHarborFS WinFsp host could mount \
+                     it; trying the next free letter"
+                );
+                tried.push((letter, summary));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(anyhow::Error::new(NoFreeDriveLetter { tried }))
+}
+
+/// The process handle of a host this module just spawned, kept for as long
+/// as the readiness check runs.
+///
+/// A handle rather than the process id, because the readiness check asks
+/// two questions an id cannot answer once the process may be gone — "has it
+/// exited, and with what code?" and "terminate it" — and an exited
+/// process's id can be reused by an unrelated process. Only an open handle
+/// keeps the exit code readable
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getexitcodeprocess>).
+/// Stored as `usize` for the same `Send`/`Sync` reason as [`ChildHandle`].
+struct HostProcess(usize);
+
+/// Whether a spawned host is still running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostStatus {
+    Running,
+    /// Exited; the exit code when it could be read.
+    Exited(Option<u32>),
+}
+
+impl HostProcess {
+    fn status(&self) -> HostStatus {
+        use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+        // SAFETY: `self.0` is a process handle this value owns. A zero
+        // timeout makes the wait a pure query of the signaled state, which —
+        // unlike comparing the exit code with STILL_ACTIVE (259) — cannot
+        // mistake a process that exited with code 259 for a running one.
+        unsafe {
+            if WaitForSingleObject(self.0 as _, 0) != WAIT_OBJECT_0 {
+                return HostStatus::Running;
+            }
+            let mut code = 0u32;
+            if GetExitCodeProcess(self.0 as _, &mut code) == 0 {
+                return HostStatus::Exited(None);
+            }
+            HostStatus::Exited(Some(code))
+        }
+    }
+
+    /// Best-effort `TerminateProcess`; a process that already exited is
+    /// left as it is.
+    fn terminate(&self) {
+        // SAFETY: `self.0` is a process handle with `PROCESS_TERMINATE`
+        // (`CreateProcessW` returns `PROCESS_ALL_ACCESS`).
+        unsafe {
+            let _ = windows_sys::Win32::System::Threading::TerminateProcess(self.0 as _, 1);
+        }
+    }
+}
+
+impl Drop for HostProcess {
+    fn drop(&mut self) {
+        // SAFETY: closing the handle this value owns, exactly once.
+        unsafe {
+            let _ = windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
+        }
+    }
+}
+
+/// What one look at a mount point found.
+#[derive(Debug)]
+enum MountObservation {
+    /// No control file there (yet).
+    NoControlFile,
+    /// A host answered the `HostIdentity` request.
+    Answered(agentharborfs_proto::HostIdentityResponse),
+    /// The control file is there, or the probe could not tell, but no
+    /// identity came back; the text says why. A host still starting can
+    /// stall a probe; a host from before the identity contract answers the
+    /// request with an error.
+    Unanswered(String),
+}
+
+/// The verdict on one [`MountObservation`].
+#[derive(Debug, PartialEq, Eq)]
+enum Readiness {
+    /// The host this process started answers at the mount point.
+    Ready,
+    /// Not yet; look again.
+    Waiting,
+    /// Someone else owns the mount point.
+    InUse(MountPointOwner),
+    /// The host this process started exited for some other reason.
+    Exited(Option<u32>),
+}
+
+/// Judge one observation of the mount point: is the host this process
+/// started as `started_pid` with instance nonce `nonce` the one serving it?
+///
+/// Identity, not presence, decides: a host whose identity is not ours means
+/// the mount point belongs to someone else, whether or not our own host has
+/// exited yet (it will — `FspFileSystemSetMountPoint` cannot succeed on a
+/// mount point another host holds). Without an identity answer, our host's
+/// exit code tells "the mount point was taken"
+/// (`EXIT_MOUNT_POINT_IN_USE`) from every other startup failure.
+fn judge_readiness(
+    observation: &MountObservation,
+    host: HostStatus,
+    started_pid: u32,
+    nonce: &[u8],
+) -> Readiness {
+    use agentharborfs_proto::host_identity::{EXIT_MOUNT_POINT_IN_USE, identifies};
+    if let MountObservation::Answered(reply) = observation {
+        if !identifies(reply, started_pid, nonce) {
+            return Readiness::InUse(MountPointOwner::Host { pid: reply.pid });
+        }
+        if host == HostStatus::Running {
+            return Readiness::Ready;
+        }
+    }
+    match host {
+        HostStatus::Running => Readiness::Waiting,
+        HostStatus::Exited(Some(EXIT_MOUNT_POINT_IN_USE)) => {
+            let seen = match observation {
+                MountObservation::NoControlFile => "no control file is visible there".to_string(),
+                MountObservation::Unanswered(why) => {
+                    format!("whatever serves it did not identify itself: {why}")
+                }
+                MountObservation::Answered(reply) => {
+                    format!("the last identity seen there was pid {}", reply.pid)
+                }
+            };
+            Readiness::InUse(MountPointOwner::Unidentified(format!(
+                "the agentharborfs-winfsp-host started for it exited with code \
+                 {EXIT_MOUNT_POINT_IN_USE} (mount point in use); {seen}"
+            )))
+        }
+        HostStatus::Exited(code) => Readiness::Exited(code),
+    }
+}
+
+/// Look at the mount point once: is there a control file, and who answers
+/// it? Each step is bounded by what is left of `deadline`, capped at
+/// [`READINESS_PROBE_SLICE`].
+fn observe_mount(control_path: &Path, deadline: Instant) -> MountObservation {
+    let slice = || deadline.saturating_duration_since(Instant::now()).min(READINESS_PROBE_SLICE);
+    match crate::mount_probe::path_exists_within(control_path, slice()) {
+        Ok(false) => MountObservation::NoControlFile,
+        Err(probe_timeout) => MountObservation::Unanswered(probe_timeout.to_string()),
+        Ok(true) => {
+            let budget = slice();
+            if budget.is_zero() {
+                return MountObservation::Unanswered(
+                    "the readiness deadline passed before the host could be asked who it is"
+                        .to_string(),
+                );
+            }
+            match crate::agentharborfs::query_host_identity(control_path, budget) {
+                Ok(reply) => MountObservation::Answered(reply),
+                Err(error) => MountObservation::Unanswered(error.to_string()),
+            }
+        }
+    }
+}
+
+/// Why [`wait_for_host_ready`] gave up.
+enum ReadinessFailure {
+    /// The mount point is someone else's.
+    InUse(MountPointInUse),
+    /// Anything else: the host exited, or never answered in time.
+    Other(anyhow::Error),
+}
+
+/// Wait until the host this process started (`process`, pid `started_pid`,
+/// instance nonce `nonce`) answers at `mount_point`, it exits, someone else
+/// turns out to own the mount point, or `timeout` elapses.
+///
+/// Readiness is *identity*, not presence: the control file at the mount point
+/// must answer `HostIdentity` with this host's pid and nonce. A control file
+/// that merely exists proved nothing — another host that already owned the
+/// mount point serves one too, and accepting it reported a host that had
+/// failed to mount as ready on that other host's mount (see
+/// [`MountPointInUse`]).
+///
+/// No probe is a bare `Path::exists` or an unbounded RPC. A poll loop that
+/// checks a wall-clock deadline *between* iterations is only bounded if each
+/// iteration is bounded — and `exists()` against a mount whose host has
+/// stopped answering never returns, so the deadline check is never reached
+/// and the "60 s" wait becomes infinite. Each probe therefore gets its own
+/// slice of the remaining budget via [`crate::mount_probe`].
+fn wait_for_host_ready(
+    mount_point: &Path,
+    timeout: Duration,
+    process: &HostProcess,
+    started_pid: u32,
+    nonce: &[u8],
+) -> std::result::Result<(), ReadinessFailure> {
     let control_path = control_path_for_mount(mount_point);
     let deadline = Instant::now() + timeout;
+    let mut last = MountObservation::NoControlFile;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             break;
         }
-        // Cap a single probe so a wedged mount cannot consume the whole
-        // budget in one uninterruptible call, while never exceeding it.
-        let slice = remaining.min(Duration::from_secs(5));
-        match crate::mount_probe::path_exists_within(&control_path, slice) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(probe_timeout) => {
-                // The mount answered nothing for a whole slice. Keep polling
-                // until the overall deadline — a host that is still starting
-                // up can legitimately stall a probe — but remember the last
-                // diagnostic so the final error explains what happened.
-                tracing::debug!(%probe_timeout, "AgentHarborFS control-file probe stalled");
+        let observation = observe_mount(&control_path, deadline);
+        match judge_readiness(&observation, process.status(), started_pid, nonce) {
+            Readiness::Ready => return Ok(()),
+            Readiness::Waiting => {}
+            Readiness::InUse(owner) => {
+                return Err(ReadinessFailure::InUse(MountPointInUse {
+                    mount_point: mount_point.to_path_buf(),
+                    owner,
+                    started_pid: Some(started_pid),
+                    host_log: None,
+                }));
+            }
+            Readiness::Exited(code) => {
+                return Err(ReadinessFailure::Other(anyhow::anyhow!(
+                    "agentharborfs-winfsp-host (pid {started_pid}) exited ({}) before it \
+                     answered at {}",
+                    code.map(|c| format!("exit code {c}"))
+                        .unwrap_or_else(|| "exit code unreadable".to_string()),
+                    control_path.display()
+                )));
             }
         }
-        if !is_pid_alive(child_pid) {
-            bail!(
-                "agentharborfs-winfsp-host (pid {}) exited before the control file appeared at {}",
-                child_pid,
-                control_path.display()
-            );
+        if let MountObservation::Unanswered(why) = &observation {
+            tracing::debug!(%why, "AgentHarborFS WinFsp host has not identified itself yet");
         }
-        std::thread::sleep(Duration::from_millis(250).min(remaining));
+        last = observation;
+        std::thread::sleep(
+            Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
-    bail!(
-        "AgentHarborFS WinFsp mount did not become ready within {:?}: control file {} did not appear \
-         (host pid {} is still running — it may be wedged; check for a stale \
-         agentharborfs-winfsp-host.exe holding the mount point)",
-        timeout,
-        control_path.display(),
-        child_pid,
-    )
-}
-
-fn is_pid_alive(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    let seen = match &last {
+        MountObservation::NoControlFile => {
+            format!("control file {} did not appear", control_path.display())
+        }
+        MountObservation::Unanswered(why) => format!(
+            "the host at {} never identified itself (last: {why})",
+            control_path.display()
+        ),
+        // Unreachable in practice — an answer is decided at once — but
+        // worded truthfully should that change.
+        MountObservation::Answered(reply) => format!(
+            "the last identity seen at {} was pid {}",
+            control_path.display(),
+            reply.pid
+        ),
     };
-    const STILL_ACTIVE: u32 = 259;
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return false;
-        }
-        let mut exit_code: u32 = 0;
-        let ok = GetExitCodeProcess(handle, &mut exit_code);
-        CloseHandle(handle);
-        ok != 0 && exit_code == STILL_ACTIVE
-    }
+    Err(ReadinessFailure::Other(anyhow::anyhow!(
+        "AgentHarborFS WinFsp mount did not become ready within {timeout:?}: {seen} \
+         (host pid {started_pid} is still running — it may be wedged; check for a stale \
+         agentharborfs-winfsp-host.exe holding the mount point)"
+    )))
 }
 
-fn kill_child_silent(pid: u32) -> Result<()> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if handle.is_null() {
-            bail!("OpenProcess({}, PROCESS_TERMINATE) failed", pid);
-        }
-        let _ = TerminateProcess(handle, 1);
-        CloseHandle(handle);
-    }
-    Ok(())
+/// What [`spawn_host_isolated`] hands back for a host it started.
+struct SpawnedHost {
+    pid: u32,
+    /// Kept while the readiness check runs; see [`HostProcess`].
+    process: HostProcess,
+    /// The private kill-on-close job, when this spawn created one.
+    job: Option<usize>,
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1383,7 +1870,7 @@ fn spawn_host_isolated(
     // See [`HostJob`] — the choice is the difference between "dies with my
     // process" and "dies when the LAST user of the shared mount leaves".
     job: HostJob<'_>,
-) -> Result<(u32, Option<usize>)> {
+) -> Result<SpawnedHost> {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -1639,13 +2126,16 @@ fn spawn_host_isolated(
             }
         }
 
-        // We don't need the process or thread handles in the parent.
-        // The job-object kill-on-close handles lifecycle for normal and
-        // abnormal parent exits; the legacy TerminateProcess(PID) path
-        // in `kill_child_silent` remains for the no-job fallback.
-        CloseHandle(pinfo.hProcess);
+        // The thread handle is not needed. The process handle is kept for
+        // the readiness check only (see `HostProcess`) and closed when the
+        // caller drops it; the host's lifetime is the job's business (or,
+        // without one, `Drop for WinFspHost`'s), not this handle's.
         CloseHandle(pinfo.hThread);
-        Ok((pinfo.dwProcessId, job_handle))
+        Ok(SpawnedHost {
+            pid: pinfo.dwProcessId,
+            process: HostProcess(pinfo.hProcess as usize),
+            job: job_handle,
+        })
     }
 }
 
@@ -1687,13 +2177,13 @@ mod host_log_tests {
     /// in a unique file, successful runs print nothing, and a failing run
     /// prints the path and size so the log can be opened directly instead of
     /// being dumped into the console.
-    struct TestLog {
+    pub(super) struct TestLog {
         file: fs::File,
         path: PathBuf,
     }
 
     impl TestLog {
-        fn new(test_name: &str) -> Self {
+        pub(super) fn new(test_name: &str) -> Self {
             let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../target/test-logs/ah-fs-snapshots");
             fs::create_dir_all(&log_dir).expect("create test log directory");
@@ -1714,7 +2204,11 @@ mod host_log_tests {
             Self { file, path }
         }
 
-        fn record(&mut self, message: impl std::fmt::Display) {
+        pub(super) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        pub(super) fn record(&mut self, message: impl std::fmt::Display) {
             writeln!(self.file, "{message}").expect("write test log");
         }
     }
@@ -1726,7 +2220,7 @@ mod host_log_tests {
                 let size = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
                 let _ = writeln!(
                     std::io::stderr().lock(),
-                    "winfsp host-log test log: {} ({size} bytes)",
+                    "winfsp_host test log: {} ({size} bytes)",
                     self.path.display(),
                 );
             }
@@ -2309,5 +2803,369 @@ mod mount_point_spelling_tests {
     #[test]
     fn empty_argument_stays_one_argument() {
         assert_eq!(quote_cmdline_arg(OsStr::new("")), OsStr::new(r#""""#));
+    }
+}
+
+/// The readiness check proves the identity of the host at the mount point,
+/// not just the presence of a control file there.
+///
+/// # The failure these pin
+///
+/// agent-harbor-pm
+/// `issues/2026-10-08-a-dedicated-winfsp-host-reports-ready-when-another-host-owns-its-drive-letter.md`:
+/// two test processes picked the same free drive letter; the loser's host
+/// failed `FspFileSystemSetMountPoint` with `STATUS_OBJECT_NAME_COLLISION`
+/// and exited, but the readiness poll found the *winner's*
+/// `Z:\.agentharborfs\control`, reported the loser's host ready, and the
+/// test drove its workload through a mount another process owned.
+#[cfg(all(test, windows))]
+mod readiness_tests {
+    use super::host_log_tests::TestLog;
+    use super::*;
+    use agentharborfs_proto::HostIdentityResponse;
+    use agentharborfs_proto::host_identity::{EXIT_MOUNT_POINT_IN_USE, validate_instance_nonce};
+    use std::io::Write as _;
+
+    const STARTED_PID: u32 = 4242;
+    const NONCE: &[u8] = b"0123456789abcdef0123456789abcdef";
+
+    fn answered(pid: u32, nonce: &[u8]) -> MountObservation {
+        MountObservation::Answered(HostIdentityResponse {
+            pid,
+            instance_nonce: nonce.to_vec(),
+        })
+    }
+
+    fn judge(observation: &MountObservation, host: HostStatus) -> Readiness {
+        judge_readiness(observation, host, STARTED_PID, NONCE)
+    }
+
+    #[test]
+    fn the_started_host_answering_is_ready() {
+        assert_eq!(
+            judge(&answered(STARTED_PID, NONCE), HostStatus::Running),
+            Readiness::Ready
+        );
+    }
+
+    /// The defect itself: our host has exited (it lost the mount point), and
+    /// the control file that answers belongs to another host. Presence used
+    /// to be enough; identity says it is someone else's mount.
+    #[test]
+    fn another_host_answering_after_ours_exited_is_in_use_not_ready() {
+        let verdict = judge(
+            &answered(777, b"ffffffffffffffffffffffffffffffff"),
+            HostStatus::Exited(Some(EXIT_MOUNT_POINT_IN_USE)),
+        );
+        assert_eq!(
+            verdict,
+            Readiness::InUse(MountPointOwner::Host { pid: 777 })
+        );
+    }
+
+    /// Our host may still be starting when the other host answers; the
+    /// mount point is already lost (WinFsp cannot mount over a live mount),
+    /// so the verdict must not wait for our host to notice.
+    #[test]
+    fn another_host_answering_while_ours_still_runs_is_in_use_at_once() {
+        assert_eq!(
+            judge(&answered(777, b"ffff"), HostStatus::Running),
+            Readiness::InUse(MountPointOwner::Host { pid: 777 })
+        );
+    }
+
+    /// A reused process id is not an identity.
+    #[test]
+    fn our_pid_with_another_nonce_is_in_use() {
+        assert_eq!(
+            judge(&answered(STARTED_PID, b"ffff"), HostStatus::Running),
+            Readiness::InUse(MountPointOwner::Host { pid: STARTED_PID })
+        );
+    }
+
+    /// A host from before the identity contract answers `HostIdentity` with
+    /// an error; while ours runs that is "not yet", and once ours exits with
+    /// the in-use code it is "taken".
+    #[test]
+    fn an_unidentified_answer_waits_for_our_hosts_exit_code() {
+        let unanswered = MountObservation::Unanswered("Unsupported operation".to_string());
+        assert_eq!(judge(&unanswered, HostStatus::Running), Readiness::Waiting);
+        match judge(
+            &unanswered,
+            HostStatus::Exited(Some(EXIT_MOUNT_POINT_IN_USE)),
+        ) {
+            Readiness::InUse(MountPointOwner::Unidentified(what)) => {
+                assert!(what.contains("Unsupported operation"), "{what}");
+            }
+            other => panic!("expected an unidentified owner, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn nothing_there_yet_is_waiting_then_exit_codes_decide() {
+        let none = MountObservation::NoControlFile;
+        assert_eq!(judge(&none, HostStatus::Running), Readiness::Waiting);
+        assert!(matches!(
+            judge(&none, HostStatus::Exited(Some(EXIT_MOUNT_POINT_IN_USE))),
+            Readiness::InUse(MountPointOwner::Unidentified(_))
+        ));
+        assert_eq!(
+            judge(&none, HostStatus::Exited(Some(1))),
+            Readiness::Exited(Some(1))
+        );
+        assert_eq!(
+            judge(&none, HostStatus::Exited(None)),
+            Readiness::Exited(None)
+        );
+    }
+
+    /// Our own identity from a host that has since exited is not readiness.
+    #[test]
+    fn our_identity_from_an_exited_host_is_not_ready() {
+        assert_eq!(
+            judge(&answered(STARTED_PID, NONCE), HostStatus::Exited(Some(1))),
+            Readiness::Exited(Some(1))
+        );
+    }
+
+    #[test]
+    fn instance_nonces_are_fresh_valid_128_bit_hex() {
+        let a = generate_instance_nonce().expect("nonce");
+        let b = generate_instance_nonce().expect("nonce");
+        assert_eq!(a.len(), 32, "{a}");
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()), "{a}");
+        validate_instance_nonce(&a).expect("the host must accept the launcher's nonce");
+        assert_ne!(a, b, "two spawns must not share a nonce");
+    }
+
+    fn in_use_error(letter: char) -> anyhow::Error {
+        anyhow::Error::new(MountPointInUse {
+            mount_point: PathBuf::from(format!("{letter}:")),
+            owner: MountPointOwner::Host { pid: 1 },
+            started_pid: Some(2),
+            host_log: None,
+        })
+        // Callers see it under context layers; the check must look through them.
+        .context("preparing mount point")
+    }
+
+    #[test]
+    fn a_taken_letter_moves_on_to_the_next_free_one() {
+        let mut tried = Vec::new();
+        let started = start_on_first_available_letter(['Z', 'Y', 'X'], |letter| {
+            tried.push(letter);
+            if letter == 'Z' {
+                Err(in_use_error(letter))
+            } else {
+                Ok(letter)
+            }
+        })
+        .expect("Y: is free");
+        assert_eq!(started, 'Y');
+        assert_eq!(tried, ['Z', 'Y']);
+    }
+
+    #[test]
+    fn any_other_failure_stops_the_search() {
+        let mut tried = Vec::new();
+        let error = start_on_first_available_letter(['Z', 'Y'], |letter| -> Result<()> {
+            tried.push(letter);
+            bail!("WinFsp is not installed")
+        })
+        .expect_err("not a mount-point conflict");
+        assert_eq!(tried, ['Z']);
+        assert!(!is_mount_point_in_use(&error) && !is_no_free_drive_letter(&error));
+    }
+
+    #[test]
+    fn running_out_of_letters_is_its_own_error() {
+        let error = start_on_first_available_letter(['Z', 'Y'], |letter| -> Result<()> {
+            Err(in_use_error(letter))
+        })
+        .expect_err("every letter was taken");
+        assert!(is_no_free_drive_letter(&error), "{error:#}");
+        let rendered = format!("{error}");
+        assert!(
+            rendered.contains("Z:") && rendered.contains("Y:"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn free_drive_letters_are_unused_letters_from_z_down() {
+        let letters = free_drive_letters();
+        assert!(
+            letters.iter().all(|c| ('D'..='Z').contains(c)),
+            "{letters:?}"
+        );
+        assert!(letters.windows(2).all(|w| w[0] > w[1]), "{letters:?}");
+        // The volume holding this crate's sources is defined for as long as
+        // the test runs (other letters may come and go under concurrent tests).
+        let source_drive = env!("CARGO_MANIFEST_DIR")
+            .chars()
+            .next()
+            .expect("an absolute path")
+            .to_ascii_uppercase();
+        assert!(
+            !letters.contains(&source_drive),
+            "{source_drive}: is in use: {letters:?}"
+        );
+    }
+
+    /// Arguments for a throwaway host: in-memory backstore (nothing on disk to
+    /// sweep) pinned to an empty temporary workspace.
+    fn throwaway_host_args(workspace: &Path) -> Vec<OsString> {
+        vec![
+            OsString::from("--workspace-root"),
+            workspace.as_os_str().to_os_string(),
+            OsString::from("--backstore"),
+            OsString::from("in-memory"),
+        ]
+    }
+
+    /// The regression test for the issue, with two real hosts.
+    ///
+    /// Host A owns a drive letter. Host B is then launched on the same letter
+    /// past the up-front "letter already exists" check — the state the race
+    /// leaves when both processes saw the letter free — so B's host fails to
+    /// mount and A's control file is what answers at the mount point. The
+    /// launcher must report that the letter is A's, promptly, and never
+    /// report B ready.
+    ///
+    /// Without the identity check (readiness = "the control file exists")
+    /// `launch_host_and_wait` returns `Ok` here: verified by ablating
+    /// `judge_readiness` to treat any answer as ours.
+    #[test]
+    fn a_second_host_on_a_taken_drive_letter_is_never_reported_ready() {
+        let mut log = TestLog::new("a_second_host_on_a_taken_drive_letter_is_never_reported_ready");
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let args = throwaway_host_args(workspace.path());
+
+        let host_a = match WinFspHost::start_on_free_drive_letter(DEFAULT_READY_TIMEOUT, &args) {
+            Ok(host) => host,
+            Err(error) => {
+                log.record(format_args!("[skip] WinFsp host unavailable: {error:#}"));
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "[skip] a_second_host_on_a_taken_drive_letter_is_never_reported_ready: \
+                     WinFsp host unavailable"
+                );
+                return;
+            }
+        };
+        let letter = host_a.mount_point().to_path_buf();
+        let pid_a = host_a.child.as_ref().expect("a started host has a child").id();
+        log.record(format_args!("host A: pid {pid_a} on {}", letter.display()));
+
+        // B: same letter, mount-point preparation skipped (it would refuse the
+        // existing letter up front, which is the *other* half of the race).
+        let host_exe = locate_host_binary().expect("host binary");
+        let started = Instant::now();
+        let outcome = launch_host_and_wait(
+            &host_exe,
+            &letter,
+            DEFAULT_READY_TIMEOUT,
+            &args,
+            HostJob::Private,
+        );
+        let elapsed = started.elapsed();
+        log.record(format_args!(
+            "host B outcome after {elapsed:?}: {outcome:?}"
+        ));
+
+        let error = match outcome {
+            Ok((pid_b, job)) => {
+                // Do not leak B if the check is broken.
+                drop(ChildHandle::new(pid_b, job));
+                panic!(
+                    "host B (pid {pid_b}) was reported ready on {} although host A (pid \
+                     {pid_a}) owns it; log={}",
+                    letter.display(),
+                    log.path().display()
+                );
+            }
+            Err(error) => error,
+        };
+        assert!(
+            is_mount_point_in_use(&error),
+            "B's failure must say the mount point is taken, got {error:#}; log={}",
+            log.path().display()
+        );
+        let in_use = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<MountPointInUse>())
+            .expect("checked above");
+        // Either A answered B's readiness probe (owner named) or B exited
+        // with the in-use code before A was asked; both are correct, but on an
+        // idle mount A answers at once, so it must be named.
+        assert_eq!(
+            in_use.owner,
+            MountPointOwner::Host { pid: pid_a },
+            "the conflict must name the owning host; log={}",
+            log.path().display()
+        );
+        // "Fails fast": decided on the first answer, not by waiting out the
+        // ready deadline.
+        assert!(
+            elapsed < DEFAULT_READY_TIMEOUT / 2,
+            "B's launcher took {elapsed:?} to give up; log={}",
+            log.path().display()
+        );
+
+        // A is untouched and still identifies as itself.
+        let reply = crate::agentharborfs::query_host_identity(
+            &host_a.control_path(),
+            crate::mount_probe::control_rpc_timeout(),
+        )
+        .expect("host A still answers");
+        assert_eq!(reply.pid, pid_a, "log={}", log.path().display());
+    }
+
+    /// The other half of the race: a letter that is already taken when the
+    /// launcher looks is refused up front as [`MountPointInUse`], and the
+    /// free-letter helper moves on to another letter instead of failing.
+    #[test]
+    fn a_letter_taken_before_the_launch_relocates_the_host() {
+        let mut log = TestLog::new("a_letter_taken_before_the_launch_relocates_the_host");
+        let workspace = tempfile::tempdir().expect("temporary workspace");
+        let args = throwaway_host_args(workspace.path());
+
+        let host_a = match WinFspHost::start_on_free_drive_letter(DEFAULT_READY_TIMEOUT, &args) {
+            Ok(host) => host,
+            Err(error) => {
+                log.record(format_args!("[skip] WinFsp host unavailable: {error:#}"));
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "[skip] a_letter_taken_before_the_launch_relocates_the_host: WinFsp host \
+                     unavailable"
+                );
+                return;
+            }
+        };
+        let taken = host_a.mount_point().to_string_lossy().chars().next().expect("letter");
+        log.record(format_args!("host A on {taken}:"));
+
+        let mut candidates = vec![taken];
+        candidates.extend(free_drive_letters());
+        let host_b = start_on_first_available_letter(candidates, |letter| {
+            WinFspHost::start_with_args(
+                Path::new(&format!("{letter}:")),
+                DEFAULT_READY_TIMEOUT,
+                &args,
+            )
+        })
+        .unwrap_or_else(|error| {
+            panic!(
+                "a free letter was available but B did not start: {error:#}; log={}",
+                log.path().display()
+            )
+        });
+        log.record(format_args!("host B on {}", host_b.mount_point().display()));
+        assert_ne!(
+            host_b.mount_point(),
+            host_a.mount_point(),
+            "B must not share A's letter; log={}",
+            log.path().display()
+        );
     }
 }

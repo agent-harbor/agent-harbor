@@ -101,6 +101,9 @@ agentharborfs-e2e-tests = { workspace = true }
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Security",
+  # `BCryptGenRandom`: the instance nonce a spawned WinFsp host must answer
+  # with before its mount is reported ready (`winfsp_host::generate_instance_nonce`).
+  "Win32_Security_Cryptography",
   "Win32_Storage_FileSystem",
   "Win32_System_IO",
   "Win32_System_JobObjects",

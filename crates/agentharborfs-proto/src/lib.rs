@@ -7,6 +7,7 @@
 //! for the AgentHarborFS control plane, used by CLI tools and adapters.
 
 pub mod fuse_preflight;
+pub mod host_identity;
 pub mod messages;
 pub mod reparse;
 pub mod validation;
@@ -157,6 +158,7 @@ pub use messages::{
     FsUnlinkRequest,
     FsWriteRequest,
     FsWrittenResponse,
+    HostIdentityResponse,
     OpenedObject,
     PassedHandleIdentity,
     PassedHandleShare,

@@ -2219,6 +2219,40 @@ fn rand_u64() -> u64 {
     nanos ^ (std::process::id() as u64)
 }
 
+/// Start a dedicated, private WinFsp host on a free drive letter, for a test
+/// that needs its own mount (counters or census enabled at host startup,
+/// traffic that must belong to this test alone).
+///
+/// The letter is chosen by `WinFspHost::start_on_free_drive_letter`, which
+/// moves on to the next free letter when another process takes the one it
+/// tried in the meantime. Choosing a letter here and then starting a host on
+/// it is the race that once reported a host ready on *another* test's mount
+/// (agent-harbor-pm
+/// `issues/2026-10-08-a-dedicated-winfsp-host-reports-ready-when-another-host-owns-its-drive-letter.md`).
+///
+/// Returns `None`, after recording a skip, only when no drive letter is free.
+fn start_dedicated_winfsp_host(
+    test: &str,
+    extra_args: &[std::ffi::OsString],
+) -> Option<ah_fs_snapshots::winfsp_host::WinFspHost> {
+    use ah_fs_snapshots::winfsp_host::{
+        DEFAULT_READY_TIMEOUT, WinFspHost, is_no_free_drive_letter,
+    };
+    match WinFspHost::start_on_free_drive_letter(DEFAULT_READY_TIMEOUT, extra_args) {
+        Ok(host) => Some(host),
+        Err(err) if is_no_free_drive_letter(&err) => {
+            skip(
+                test,
+                &format!("no drive letter available for a dedicated WinFsp mount: {err}"),
+            );
+            None
+        }
+        Err(err) => {
+            panic!("{test}: failed to start a dedicated agentharborfs-winfsp-host: {err:#}")
+        }
+    }
+}
+
 /// Find an unused DOS drive letter by probing each letter via
 /// `GetDriveTypeW`.  Walks Z: → A: so the search biases toward the
 /// conventionally-unused high letters (Z/Y/X/W) — that minimises the
@@ -4935,14 +4969,6 @@ fn e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely() 
     // be owned by an unrelated project's host pinned to an unrelated
     // `--workspace-root`, in which case counted traffic would not belong
     // to this test at all.
-    let Some(mount_letter) = find_unused_drive_letter() else {
-        skip(
-            TEST,
-            "no unused DOS drive letter available for a dedicated WinFsp mount",
-        );
-        return;
-    };
-    let mount_point = format!("{mount_letter}:");
 
     let host = {
         let _counters_env = EnvGuard::set(
@@ -4953,17 +4979,10 @@ fn e2e_windows_sandbox_interpose_safety_net_off_bypasses_the_adapter_entirely() 
             std::ffi::OsString::from("--workspace-root"),
             ws_path.as_os_str().to_os_string(),
         ];
-        ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
-            std::path::Path::new(&mount_point),
-            ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
-            &extra_args,
-        )
-        .unwrap_or_else(|err| {
-            panic!(
-                "{TEST}: failed to start a dedicated agentharborfs-winfsp-host at \
-                 {mount_point} even though the shared mount resolved: {err:#}"
-            )
-        })
+        let Some(host) = start_dedicated_winfsp_host(TEST, &extra_args) else {
+            return;
+        };
+        host
     };
     let control_path = host.control_path();
 
@@ -5259,15 +5278,6 @@ fn e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount(
         .unwrap_or_else(|err| panic!("create diagnostics dir {}: {err}", diag_root.display()));
     let counters_path = diag_root.join("winfsp-op-counters.txt");
 
-    let Some(mount_letter) = find_unused_drive_letter() else {
-        skip(
-            TEST,
-            "no unused DOS drive letter available for a dedicated WinFsp mount",
-        );
-        return;
-    };
-    let mount_point = format!("{mount_letter}:");
-
     let host = {
         let _counters_env = EnvGuard::set(
             "AGENTHARBORFS_WINFSP_OP_COUNTERS",
@@ -5278,17 +5288,10 @@ fn e2e_windows_sandbox_interpose_t8_declined_forwarding_falls_back_to_the_mount(
             std::ffi::OsString::from("--workspace-root"),
             ws_path.as_os_str().to_os_string(),
         ];
-        ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
-            std::path::Path::new(&mount_point),
-            ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
-            &extra_args,
-        )
-        .unwrap_or_else(|err| {
-            panic!(
-                "{TEST}: failed to start a dedicated agentharborfs-winfsp-host at \
-                 {mount_point}: {err:#}"
-            )
-        })
+        let Some(host) = start_dedicated_winfsp_host(TEST, &extra_args) else {
+            return;
+        };
+        host
     };
     let control_path = host.control_path();
 
@@ -5583,13 +5586,6 @@ fn e2e_windows_sandbox_interpose_t4_zero_overhead_no_adapter_data_callbacks() {
     // running (started by another test, or by a previous run) without it.
     // A private host is also the only way to be sure the counted traffic
     // belongs to this test.
-    let Some(mount_letter) = find_unused_drive_letter() else {
-        skip(
-            TEST,
-            "no unused DOS drive letter available for a dedicated WinFsp mount",
-        );
-        return;
-    };
     // `"Z:"` — no trailing separator — is the canonical WinFsp
     // mount-point argument.  Two traps were hit here and both are fixed
     // in `ah-fs-snapshots`, but they are worth knowing about because the
@@ -5610,7 +5606,6 @@ fn e2e_windows_sandbox_interpose_t4_zero_overhead_no_adapter_data_callbacks() {
     //    `CommandLineToArgvW`, so the host received one argument spelled
     //    `Z:" --workspace-root D:\…`.  Now fixed by
     //    `winfsp_host::quote_cmdline_arg`.
-    let mount_point = format!("{mount_letter}:");
 
     let host = {
         // Set before the spawn: `spawn_host_isolated` builds the child's
@@ -5632,17 +5627,10 @@ fn e2e_windows_sandbox_interpose_t4_zero_overhead_no_adapter_data_callbacks() {
             std::ffi::OsString::from("--workspace-root"),
             ws_path.as_os_str().to_os_string(),
         ];
-        ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
-            std::path::Path::new(&mount_point),
-            ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
-            &extra_args,
-        )
-        .unwrap_or_else(|err| {
-            panic!(
-                "{TEST}: failed to start a dedicated agentharborfs-winfsp-host at {mount_point} \
-                 even though the shared mount resolved, so WinFsp itself is working: {err:#}"
-            )
-        })
+        let Some(host) = start_dedicated_winfsp_host(TEST, &extra_args) else {
+            return;
+        };
+        host
     };
     let control_path = host.control_path();
 
@@ -6644,15 +6632,6 @@ fn e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified() {
     std::fs::create_dir_all(&log_dir)
         .unwrap_or_else(|err| panic!("create shim log dir {}: {err}", log_dir.display()));
 
-    let Some(mount_letter) = find_unused_drive_letter() else {
-        skip(
-            TEST,
-            "no unused DOS drive letter available for a dedicated WinFsp mount",
-        );
-        return;
-    };
-    let mount_point = format!("{mount_letter}:");
-
     // A DEDICATED host, for the reason research-log hazard 18 records: the
     // shared per-user mount may be owned by an unrelated project's host
     // pinned to an unrelated `--workspace-root`, and the counters/census are
@@ -6673,17 +6652,10 @@ fn e2e_windows_sandbox_interpose_escape_census_leaves_nothing_unclassified() {
             std::ffi::OsString::from("--workspace-root"),
             ws_path.as_os_str().to_os_string(),
         ];
-        ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
-            std::path::Path::new(&mount_point),
-            ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
-            &extra_args,
-        )
-        .unwrap_or_else(|err| {
-            panic!(
-                "{TEST}: failed to start a dedicated agentharborfs-winfsp-host at \
-                 {mount_point}: {err:#}"
-            )
-        })
+        let Some(host) = start_dedicated_winfsp_host(TEST, &extra_args) else {
+            return;
+        };
+        host
     };
     let control_path = host.control_path();
 
@@ -8020,14 +7992,6 @@ fn e2e_windows_sandbox_classifier_does_not_walk_paths_through_the_adapter() {
         let counters_path = diag_root.join("winfsp-op-counters.txt");
         let log_dir = diag_root.join("shim-logs");
         std::fs::create_dir_all(&log_dir).expect("create shim log dir");
-        let Some(mount_letter) = find_unused_drive_letter() else {
-            skip(
-                TEST,
-                "no unused DOS drive letter for a dedicated WinFsp mount",
-            );
-            return;
-        };
-        let mount_point = format!("{mount_letter}:");
         let host = {
             let _counters_env = EnvGuard::set(
                 "AGENTHARBORFS_WINFSP_OP_COUNTERS",
@@ -8037,14 +8001,10 @@ fn e2e_windows_sandbox_classifier_does_not_walk_paths_through_the_adapter() {
                 std::ffi::OsString::from("--workspace-root"),
                 ws_path.as_os_str().to_os_string(),
             ];
-            ah_fs_snapshots::winfsp_host::WinFspHost::start_with_args(
-                std::path::Path::new(&mount_point),
-                ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT,
-                &extra_args,
-            )
-            .unwrap_or_else(|err| {
-                panic!("{TEST}: failed to start a dedicated host at {mount_point}: {err:#}")
-            })
+            let Some(host) = start_dedicated_winfsp_host(TEST, &extra_args) else {
+                return;
+            };
+            host
         };
         let baseline = read_op_counters_quiesced(&counters_path, TEST);
 

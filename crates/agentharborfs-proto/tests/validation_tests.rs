@@ -1040,3 +1040,41 @@ fn test_stat_by_name_request_and_response_wire_format() {
         other => panic!("expected StatByName, got {:?}", other),
     }
 }
+
+/// Wire-format pins for the host identity handshake (2026-10-09,
+/// `AgentHarborFS-WinFsp-Adapter.md` § "Host Startup and Readiness"):
+/// `HostIdentity` is appended after `StatByName` in both unions, so every
+/// existing selector is unchanged, and each round-trips; a reply whose
+/// nonce exceeds the bound fails validation.
+#[test]
+fn test_host_identity_request_and_response_wire_format() {
+    use agentharborfs_proto::host_identity::MAX_INSTANCE_NONCE_LEN;
+    let by_name = Request::stat_by_name("C:/ws/x.txt".to_string(), 77, 104).as_ssz_bytes();
+    let request = Request::host_identity();
+    let bytes = request.as_ssz_bytes();
+    assert_eq!(bytes[0], by_name[0] + 1, "HostIdentity follows StatByName");
+    match Request::from_ssz_bytes(&bytes).expect("round-trip") {
+        Request::HostIdentity(ver) => assert_eq!(ver, b"1".to_vec()),
+        other => panic!("expected HostIdentity, got {:?}", other),
+    }
+    assert!(agentharborfs_proto::validate_request(&request).is_ok());
+    assert!(agentharborfs_proto::validate_request(&Request::HostIdentity(b"2".to_vec())).is_err());
+
+    let nonce = b"0123456789abcdef0123456789abcdef".to_vec();
+    let response = Response::host_identity(4242, nonce.clone());
+    let response_bytes = response.as_ssz_bytes();
+    // ShareOpen, then StatByName, then HostIdentity.
+    let share_open = Response::share_open(1).as_ssz_bytes();
+    assert_eq!(
+        response_bytes[0],
+        share_open[0] + 2,
+        "HostIdentity follows StatByName"
+    );
+    match Response::from_ssz_bytes(&response_bytes).expect("round-trip") {
+        Response::HostIdentity(r) => assert_eq!((r.pid, r.instance_nonce), (4242, nonce)),
+        other => panic!("expected HostIdentity, got {:?}", other),
+    }
+    assert!(agentharborfs_proto::validate_response(&response).is_ok());
+    let oversized = Response::host_identity(1, vec![b'a'; MAX_INSTANCE_NONCE_LEN + 1]);
+    assert!(agentharborfs_proto::validate_response(&oversized).is_err());
+}

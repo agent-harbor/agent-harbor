@@ -213,7 +213,7 @@ pub fn path_exists_bounded(path: &Path) -> Result<bool, MountProbeTimeout> {
 }
 
 /// [`path_exists_bounded`] with an explicit bound, for callers that already
-/// own a deadline (see `winfsp_host::wait_for_control_file`).
+/// own a deadline (see `winfsp_host::wait_for_host_ready`).
 pub fn path_exists_within(path: &Path, timeout: Duration) -> Result<bool, MountProbeTimeout> {
     let owned = path.to_path_buf();
     run_bounded("probe path on mount", path, timeout, move || owned.exists())

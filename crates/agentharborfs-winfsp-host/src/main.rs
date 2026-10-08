@@ -136,6 +136,21 @@ struct Args {
     /// (intended for controlled CI environments).
     #[arg(long, value_parser = ["lazy", "eager"])]
     materialization_mode: Option<String>,
+
+    /// Instance nonce chosen by whoever launched this host. Returned
+    /// verbatim, with this process's id, by the `HostIdentity` control
+    /// request, so the launcher can tell that the host answering at the
+    /// mount point is the one it started rather than another host that
+    /// already owned the mount point (`agentharborfs_proto::host_identity`).
+    #[arg(long = "instance-nonce", value_parser = parse_instance_nonce)]
+    instance_nonce: Option<String>,
+}
+
+/// `clap` parser for `--instance-nonce`: the protocol crate's rule, so the
+/// launcher and the host cannot disagree on what a nonce may contain.
+fn parse_instance_nonce(raw: &str) -> Result<String, String> {
+    agentharborfs_proto::host_identity::validate_instance_nonce(raw)?;
+    Ok(raw.to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -431,6 +446,9 @@ struct PassthroughContext {
 struct AgentHarborFsWinFsp {
     core: Arc<FsCore>,
     volume_label: Mutex<String>,
+    /// The `--instance-nonce` this host was started with (empty without
+    /// one), returned by the `HostIdentity` control request.
+    instance_nonce: Vec<u8>,
     /// Resolves 8.3 spellings before every § 5.2 classification; see
     /// [`ClassificationSpeller`].
     speller: ClassificationSpeller,
@@ -1226,8 +1244,15 @@ impl AgentHarborFsWinFsp {
         Self {
             core,
             volume_label: Mutex::new("AgentHarborFS".to_string()),
+            instance_nonce: Vec::new(),
             speller: ClassificationSpeller::default(),
         }
+    }
+
+    /// Set the instance nonce the `HostIdentity` control request returns.
+    fn with_instance_nonce(mut self, nonce: Option<&str>) -> Self {
+        self.instance_nonce = nonce.map(|n| n.as_bytes().to_vec()).unwrap_or_default();
+        self
     }
 
     /// The § 5.2 class of the host path `path` under `branch_id`'s policy —
@@ -2612,6 +2637,13 @@ impl AgentHarborFsWinFsp {
                     })
                     .collect();
                 let response = Response::branch_list(infos);
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
+            // Which host serves this mount — what a launcher checks before it
+            // reports the mount ready (`agentharborfs_proto::host_identity`).
+            Request::HostIdentity(_) => {
+                let response =
+                    Response::host_identity(std::process::id(), self.instance_nonce.clone());
                 Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
             }
             Request::BranchBind((_, _)) | Request::BranchUnbind((_, _)) => {
@@ -5196,6 +5228,21 @@ fn describe_mount_point_problem(mount_point: &Path) -> Option<String> {
     }
 }
 
+/// Whether a `FspFileSystemSetMountPoint` failure means the mount point is
+/// already in use — owned by another host or volume — as opposed to unusable
+/// for any other reason.
+///
+/// `STATUS_OBJECT_NAME_COLLISION` is what WinFsp reports for a drive letter
+/// that is already defined and for a directory mount point that already
+/// exists (`FspMountSet_*` in
+/// <https://github.com/winfsp/winfsp/blob/master/src/dll/mount.c>). Both the
+/// plain NTSTATUS and its `HRESULT_FROM_NT` form are accepted.
+#[cfg(target_os = "windows")]
+fn mount_status_means_in_use(status: u32) -> bool {
+    let collision = STATUS_OBJECT_NAME_COLLISION as u32;
+    status == collision || status == collision | FACILITY_NT_BIT
+}
+
 /// Context line attached to a `FspFileSystemSetMountPoint` failure.
 #[cfg(target_os = "windows")]
 fn mount_point_hint(mount_point: &Path) -> String {
@@ -5237,7 +5284,8 @@ fn startup_banner(args: &Args) -> String {
          \x20 --backstore-root      : {backstore_root}\n\
          \x20 --overlay             : {overlay}\n\
          \x20 --overlay-lower-root  : {overlay_lower}\n\
-         \x20 --materialization-mode: {materialization}",
+         \x20 --materialization-mode: {materialization}\n\
+         \x20 --instance-nonce      : {nonce}",
         pid = std::process::id(),
         mount = args.mount_point,
         config = show(&args.config),
@@ -5247,6 +5295,7 @@ fn startup_banner(args: &Args) -> String {
         overlay = args.overlay.as_deref().unwrap_or("<unset>"),
         overlay_lower = show(&args.overlay_lower_root),
         materialization = args.materialization_mode.as_deref().unwrap_or("<unset>"),
+        nonce = args.instance_nonce.as_deref().unwrap_or("<unset>"),
     )
 }
 
@@ -5376,7 +5425,8 @@ fn main() -> Result<()> {
         let core = Arc::new(
             FsCore::new(config).map_err(|err| anyhow::anyhow!("FsCore::new failed: {err:?}"))?,
         );
-        let context = AgentHarborFsWinFsp::new(core);
+        let context =
+            AgentHarborFsWinFsp::new(core).with_instance_nonce(args.instance_nonce.as_deref());
 
         // -- Cygwin/MSYS2 fork compatibility on WinFsp overlay --
         //
@@ -5522,14 +5572,29 @@ fn main() -> Result<()> {
                 err,
             )
         })?;
-        host.mount(args.mount_point.clone()).map_err(|err| {
-            fsp_failure(
+        if let Err(err) = host.mount(args.mount_point.clone()) {
+            let err: FspError = err.into();
+            let in_use = mount_status_means_in_use(err.to_ntstatus() as u32);
+            let error = fsp_failure(
                 "FspFileSystemSetMountPoint (FileSystemHost::mount)",
                 &args.mount_point,
                 err,
             )
-            .context(mount_point_hint(Path::new(&args.mount_point)))
-        })?;
+            .context(mount_point_hint(Path::new(&args.mount_point)));
+            if in_use {
+                // Another host (or volume) owns the mount point. Exit at once,
+                // with the code the launcher recognizes, rather than through
+                // `main`'s generic error code 1: a launcher that sees this code
+                // knows the mount point is taken and that whatever answers
+                // there is not this host (`agentharborfs_proto::host_identity`).
+                // Rendered exactly as `main` returning the error would be.
+                eprintln!("Error: {error:?}");
+                std::process::exit(
+                    agentharborfs_proto::host_identity::EXIT_MOUNT_POINT_IN_USE as i32,
+                );
+            }
+            return Err(error);
+        }
         host.start().map_err(|err| {
             fsp_failure(
                 "FspFileSystemStartDispatcher (FileSystemHost::start)",

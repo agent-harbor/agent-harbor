@@ -10,6 +10,7 @@ AgentHarborFS exposes a small control plane to manage snapshots and branches on 
 - snapshot.list — list existing snapshots
 - branch.create — create a writable branch from a snapshot (optional name)
 - branch.list — list existing branches
+- host.identity — which host process serves this mount: `-> { pid: u32, instance_nonce: bytes }`, the nonce being the `--instance-nonce` the host was started with (empty without one). A launcher reports a host it started ready only when the mount answers with that host's pid and nonce ([AgentHarborFS-WinFsp-Adapter](AgentHarborFS-WinFsp-Adapter.md) § "Host Startup and Readiness"). Served by the WinFsp host; other servers answer it with an error.
 
 **Branch Directory Model:**
 

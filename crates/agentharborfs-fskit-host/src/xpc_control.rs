@@ -261,6 +261,14 @@ impl XpcControlService {
                 Some(libc::ENOTSUP as u32),
             )
             .as_ssz_bytes()),
+            // The instance-identity handshake belongs to the WinFsp host and
+            // its launcher (`agentharborfs_proto::host_identity`).
+            Request::HostIdentity(_) => Ok(Response::error(
+                "Host identity requests are not supported by the FSKit host control service"
+                    .into(),
+                Some(libc::ENOTSUP as u32),
+            )
+            .as_ssz_bytes()),
         }
     }
 
