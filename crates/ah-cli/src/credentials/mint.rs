@@ -10,8 +10,17 @@
 //! `CLAUDE_CODE_OAUTH_TOKEN` → seal it as a shared `LongLivedIssuedToken` in the
 //! local vault (and, later, sync it to a remote server). See
 //! `specs/Credential-Minting-and-Sync.md`.
+//!
+//! Output discipline (`specs/Logging-Guidelines.md`, "CLI User Interface
+//! Output"): everything this command shows the user is UI, not logging, so it is
+//! written through explicit `stdout`/`stderr` handles rather than the
+//! `print!`-family macros the workspace `clippy.toml` disallows. stdout carries
+//! the command's result (and the tee of `claude setup-token`'s own stdout);
+//! prompts and progress go to stderr. Write failures are propagated instead of
+//! panicking the way `println!` does on a closed pipe.
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 use ah_credentials::{CapturedCredential, CredentialsConfig, store_shared_setup_token};
@@ -32,15 +41,58 @@ fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
             return Ok(v);
         }
     }
-    eprint!("Vault passphrase: ");
-    std::io::stderr().flush()?;
-    let mut buf = String::new();
-    std::io::stdin().read_line(&mut buf)?;
-    let pass = buf.trim_end_matches(['\n', '\r']).to_string();
+    let line = prompt_line(
+        "Vault passphrase: ",
+        &mut std::io::stdin().lock(),
+        &mut std::io::stderr(),
+    )?;
+    let pass = line.trim_end_matches(['\n', '\r']).to_string();
     if pass.is_empty() {
         bail!("no vault passphrase provided");
     }
     Ok(pass)
+}
+
+/// Write `prompt` (no trailing newline) to `out`, flush it so the user sees it
+/// before we block, then read one line from `input`. The line is returned raw
+/// (including its terminator, if any); callers apply their own trimming.
+fn prompt_line(prompt: &str, input: &mut impl BufRead, out: &mut impl Write) -> Result<String> {
+    write!(out, "{prompt}")?;
+    out.flush()?;
+    let mut buf = String::new();
+    input.read_line(&mut buf)?;
+    Ok(buf)
+}
+
+/// Copy `reader` line-by-line to `out` (so the user sees the provider CLI's
+/// consent URL / instructions as they arrive) while also returning everything
+/// read, `\n`-joined, for token extraction.
+fn tee_lines(reader: impl BufRead, out: &mut impl Write) -> Result<String> {
+    let mut captured = String::new();
+    for line in reader.lines() {
+        let line = line?;
+        writeln!(out, "{line}")?;
+        captured.push_str(&line);
+        captured.push('\n');
+    }
+    Ok(captured)
+}
+
+/// Write the command's result — where the minted token was sealed and what to
+/// do next — to `out` (stdout in production).
+fn write_mint_summary(out: &mut impl Write, account: &str, vault_path: &Path) -> Result<()> {
+    writeln!(
+        out,
+        "✓ Minted and vaulted a Claude setup-token for account '{account}' \
+         (LongLivedIssuedToken, shared) at {}",
+        vault_path.display()
+    )?;
+    writeln!(
+        out,
+        "  This is a fleet-wide credential; sync it to a remote server with \
+         `ah credentials push --server <url>` (CM2) to use it on all executors."
+    )?;
+    Ok(())
 }
 
 /// Best-effort extraction of an Anthropic token (`sk-ant-…`) from captured CLI
@@ -81,16 +133,12 @@ fn run_claude_setup_token(claude_bin: &str) -> Result<String> {
             )
         })?;
 
-    let mut captured = String::new();
-    if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines() {
-            let line = line?;
-            println!("{line}"); // tee to the user
-            captured.push_str(&line);
-            captured.push('\n');
-        }
-    }
+    let captured = match child.stdout.take() {
+        // Rust's stdout is line-buffered, so each teed line reaches the user
+        // immediately — the consent URL must be visible while the CLI waits.
+        Some(stdout) => tee_lines(BufReader::new(stdout), &mut std::io::stdout().lock())?,
+        None => String::new(),
+    };
     let status = child.wait().context("waiting for `claude setup-token`")?;
     if !status.success() {
         bail!("`claude setup-token` exited with {status}");
@@ -118,7 +166,10 @@ pub async fn run_mint(
     // Obtain the minted token: either read one the user already minted (stdin —
     // the fully-deterministic path), or orchestrate `claude setup-token`.
     let token = if token_stdin {
-        eprintln!("Reading a pre-minted setup token from stdin…");
+        writeln!(
+            std::io::stderr(),
+            "Reading a pre-minted setup token from stdin…"
+        )?;
         let mut buf = String::new();
         std::io::stdin().read_line(&mut buf)?;
         let t = buf.trim().to_string();
@@ -127,22 +178,24 @@ pub async fn run_mint(
         }
         t
     } else {
-        eprintln!(
+        writeln!(
+            std::io::stderr(),
             "Minting a long-lived Claude setup-token via `{claude_bin} setup-token`.\n\
              Complete the consent in the browser it opens (your already-authenticated\n\
              session approves it). The token will be captured and sealed in the vault."
-        );
+        )?;
         let output = run_claude_setup_token(claude_bin)?;
         match extract_anthropic_token(&output) {
             Some(t) => t,
             None => {
                 // The CLI's output format changed or the token wasn't on stdout;
                 // fall back to an explicit paste so we never silently fail.
-                eprint!("Could not auto-detect the token in the output. Paste it here: ");
-                std::io::stderr().flush()?;
-                let mut buf = String::new();
-                std::io::stdin().read_line(&mut buf)?;
-                let t = buf.trim().to_string();
+                let line = prompt_line(
+                    "Could not auto-detect the token in the output. Paste it here: ",
+                    &mut std::io::stdin().lock(),
+                    &mut std::io::stderr(),
+                )?;
+                let t = line.trim().to_string();
                 if t.is_empty() {
                     bail!("no token captured from `claude setup-token` and none pasted");
                 }
@@ -165,16 +218,7 @@ pub async fn run_mint(
         .await
         .context("sealing the minted setup-token into the vault")?;
 
-    println!(
-        "✓ Minted and vaulted a Claude setup-token for account '{account}' \
-         (LongLivedIssuedToken, shared) at {}",
-        path.display()
-    );
-    println!(
-        "  This is a fleet-wide credential; sync it to a remote server with \
-         `ah credentials push --server <url>` (CM2) to use it on all executors."
-    );
-    Ok(())
+    write_mint_summary(&mut std::io::stdout().lock(), account, &path)
 }
 
 #[cfg(test)]
@@ -194,5 +238,100 @@ mod tests {
         assert!(extract_anthropic_token("no token here, just prose").is_none());
         // A bare short "sk-ant-" mention is not a token.
         assert!(extract_anthropic_token("see the sk-ant- prefix docs").is_none());
+    }
+
+    /// The prompt is written verbatim (no newline) and flushed before the read,
+    /// and the line read back is returned untrimmed.
+    #[test]
+    fn prompt_line_writes_prompt_then_reads_one_line() {
+        let mut input = std::io::Cursor::new(b"hunter2\r\nsecond line\n".to_vec());
+        let mut out = FlushTracker::default();
+        let line = prompt_line("Vault passphrase: ", &mut input, &mut out).expect("prompt");
+        assert_eq!(line, "hunter2\r\n");
+        assert_eq!(
+            String::from_utf8(out.flushed).expect("utf8"),
+            "Vault passphrase: "
+        );
+        assert!(
+            out.pending.is_empty(),
+            "prompt must be flushed before reading"
+        );
+    }
+
+    #[test]
+    fn prompt_line_returns_empty_on_eof() {
+        let mut input = std::io::Cursor::new(Vec::new());
+        let mut out = Vec::new();
+        let line = prompt_line("Paste it here: ", &mut input, &mut out).expect("prompt");
+        assert!(line.is_empty());
+    }
+
+    /// The tee shows every line to the user and captures the same text for
+    /// token extraction; CRLF from the child is normalised by `lines()`.
+    #[test]
+    fn tee_lines_echoes_and_captures_child_output() {
+        let child_out =
+            "Open https://example.invalid/consent\r\nsk-ant-oat01-abcdEFGH1234_long-token\n";
+        let mut out = Vec::new();
+        let captured =
+            tee_lines(std::io::Cursor::new(child_out.as_bytes()), &mut out).expect("tee");
+        let expected =
+            "Open https://example.invalid/consent\nsk-ant-oat01-abcdEFGH1234_long-token\n";
+        assert_eq!(captured, expected);
+        assert_eq!(String::from_utf8(out).expect("utf8"), expected);
+        assert_eq!(
+            extract_anthropic_token(&captured).as_deref(),
+            Some("sk-ant-oat01-abcdEFGH1234_long-token")
+        );
+    }
+
+    /// Pins the result text `ah credentials mint` prints to stdout.
+    #[test]
+    fn mint_summary_text() {
+        let mut out = Vec::new();
+        write_mint_summary(&mut out, "work", Path::new("vault-dir")).expect("summary");
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "✓ Minted and vaulted a Claude setup-token for account 'work' \
+             (LongLivedIssuedToken, shared) at vault-dir\n  \
+             This is a fleet-wide credential; sync it to a remote server with \
+             `ah credentials push --server <url>` (CM2) to use it on all executors.\n"
+        );
+    }
+
+    /// A failing writer surfaces as an error instead of a `println!` panic.
+    #[test]
+    fn write_errors_propagate() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(write_mint_summary(&mut Broken, "work", Path::new("p")).is_err());
+        assert!(tee_lines(std::io::Cursor::new(b"x\n".to_vec()), &mut Broken).is_err());
+        assert!(prompt_line("p: ", &mut std::io::Cursor::new(Vec::new()), &mut Broken).is_err());
+    }
+
+    /// A writer that buffers until `flush`, so a test can tell whether the
+    /// prompt was actually flushed (a buffered stderr would otherwise hide it).
+    #[derive(Default)]
+    struct FlushTracker {
+        pending: Vec<u8>,
+        flushed: Vec<u8>,
+    }
+
+    impl Write for FlushTracker {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.pending.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushed.append(&mut self.pending);
+            Ok(())
+        }
     }
 }
