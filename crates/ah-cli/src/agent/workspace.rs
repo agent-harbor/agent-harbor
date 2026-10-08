@@ -1946,12 +1946,29 @@ fn snapshot_daemon_start_script_in_root(root: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whether a flattened provider error says the snapshots daemon could not be
+/// reached at all, as opposed to a daemon that answered and refused.
+#[cfg(unix)]
+fn snapshot_daemon_unreachable(error: &str) -> bool {
+    error.contains(ah_fs_snapshots_daemon::client::CONNECTION_ERROR_PREFIX)
+}
+
+/// Non-unix hosts have no snapshots daemon (the whole subsystem is Unix-only,
+/// see the comment above `FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV`, and
+/// `ah-fs-snapshots-daemon` is a unix-only dependency of this crate), so no
+/// error there can mean "start the daemon", and that remedy must never be
+/// suggested.
+#[cfg(not(unix))]
+fn snapshot_daemon_unreachable(_error: &str) -> bool {
+    false
+}
+
 /// What to do after a ZFS/Btrfs workspace failed. Starting or enabling the
 /// snapshots daemon is the remedy only when it could not be reached; a daemon
 /// that answered and refused (an allowlist, a full pool) is already running,
 /// and telling its user to start it sends them in a circle.
 fn privileged_provider_advice(error: &str) -> &'static str {
-    if error.contains(ah_fs_snapshots_daemon::client::CONNECTION_ERROR_PREFIX) {
+    if snapshot_daemon_unreachable(error) {
         "The filesystem snapshots daemon is not reachable: enable the \
          ah-fs-snapshots-daemon system service (members of the agent-harbor \
          group may use it) or start a development daemon with \
@@ -3152,18 +3169,28 @@ mod tests {
         );
     }
 
+    /// What the provider reports when nothing listens on the snapshots daemon
+    /// socket. Written out literally (rather than built from
+    /// `ah_fs_snapshots_daemon::client::CONNECTION_ERROR_PREFIX`) because that
+    /// crate is a unix-only dependency; the unix test below pins the two
+    /// together.
+    const UNREACHABLE_DAEMON_ERROR: &str = "ZFS daemon cannot perform owned operations on dataset 'tank/home': \
+         Failed to connect to daemon: daemon socket \
+         \"/run/agentharborfsd/ah-fs-snapshots-daemon\" cannot be inspected: \
+         No such file or directory (os error 2)";
+
+    #[cfg(unix)]
     #[test]
     fn explicit_zfs_prepare_error_points_to_snapshot_daemon_setup() {
+        assert!(
+            UNREACHABLE_DAEMON_ERROR
+                .contains(ah_fs_snapshots_daemon::client::CONNECTION_ERROR_PREFIX),
+            "the fixture must carry the daemon client's connection-error prefix"
+        );
         let err = workspace_prepare_provider_error(
             &FsSnapshotsType::Zfs,
             WorkingCopyMode::Isolated,
-            // What the provider reports when nothing listens on the socket.
-            &ah_fs_snapshots::Error::provider(
-                "ZFS daemon cannot perform owned operations on dataset 'tank/home': \
-                 Failed to connect to daemon: daemon socket \
-                 \"/run/agentharborfsd/ah-fs-snapshots-daemon\" cannot be inspected: \
-                 No such file or directory (os error 2)",
-            ),
+            &ah_fs_snapshots::Error::provider(UNREACHABLE_DAEMON_ERROR),
         );
         let message = format!("{err:#}");
 
@@ -3180,6 +3207,45 @@ mod tests {
             !message.contains("Try --fs-snapshots=git"),
             "explicit ZFS failures must not suggest switching to git: {message}"
         );
+    }
+
+    /// There is no snapshots daemon off Unix, so even an error that reads
+    /// like an unreachable daemon must get the generic advice, never "start
+    /// the daemon". (Regression: `privileged_provider_advice` named the
+    /// unix-only `ah_fs_snapshots_daemon` crate unconditionally, which broke
+    /// the Windows build of ah-cli.)
+    #[cfg(not(unix))]
+    #[test]
+    fn explicit_zfs_prepare_error_off_unix_never_says_start_the_daemon() {
+        assert_eq!(
+            privileged_provider_advice(UNREACHABLE_DAEMON_ERROR),
+            privileged_provider_advice("any other provider error"),
+            "off Unix every ZFS/Btrfs failure gets the same generic advice"
+        );
+        for fs_snapshots in [FsSnapshotsType::Zfs, FsSnapshotsType::Btrfs] {
+            let err = workspace_prepare_provider_error(
+                &fs_snapshots,
+                WorkingCopyMode::Isolated,
+                &ah_fs_snapshots::Error::provider(UNREACHABLE_DAEMON_ERROR),
+            );
+            let message = format!("{err:#}");
+
+            assert!(
+                message.contains("failed to prepare isolated working-copy mode"),
+                "error should retain the explicit provider context: {message}"
+            );
+            assert!(
+                !message.contains("just start-ah-fs-snapshots-daemon")
+                    && !message.contains("system service")
+                    && !message.contains("not reachable"),
+                "no snapshots daemon exists off Unix; never suggest starting one: {message}"
+            );
+            assert!(message.contains("--fs-snapshots=auto"), "{message}");
+            assert!(
+                !message.contains("Try --fs-snapshots=git"),
+                "explicit ZFS/Btrfs failures must not suggest switching to git: {message}"
+            );
+        }
     }
 
     /// A binary that creates ZFS workspaces must also be able to resume them:
