@@ -2510,6 +2510,8 @@ struct TestHarness {
     recording_path: Option<PathBuf>,
     /// Local provider-shaped pass-through task used by transparent-capture tests.
     provider_passthrough_task: Option<tokio::task::JoinHandle<()>>,
+    /// `AH_REQUEST_CAPTURE_OUT_DIR`, when the config drives transparent capture.
+    request_capture_dir: Option<PathBuf>,
     /// Exact identity boundary for the daemon auto-started by `ah <agent>`.
     ah_runtime: IsolatedAhRuntime,
     /// Keep private runtime and workspace paths alive until daemon cleanup.
@@ -2957,6 +2959,8 @@ impl TestHarness {
             trace_log_path,
             recording_path,
             provider_passthrough_task: provider_passthrough.map(|(_, handle)| handle),
+            request_capture_dir: transparent_request_capture
+                .then(|| temp_canonical.join("request-capture")),
             ah_runtime,
             _temp_dir: temp_dir,
             _notification_socket_dir: notification_socket_dir,
@@ -3992,21 +3996,99 @@ async fn wait_for_headless_structural_snapshot_validation(
     }
 }
 
-fn headless_artifact_for_failure(label: &str, path: Option<&Path>) -> String {
+/// Describe a failure artifact, copying it out of the harness `TempDir` first.
+///
+/// Every snapshot artifact — the AHR recording, the shim trace log, the proxy
+/// request log — is created inside the harness's `tempfile::TempDir`, which
+/// `Drop` removes while the failure is still being reported. Naming the
+/// in-temp path alone therefore points whoever reads the failure at a file that
+/// no longer exists, which is how the goose/cursor snapshot failures reached a
+/// full-suite log with no recoverable evidence at all. Retain a copy under
+/// `target/test-logs/ah-tui` (where the regression logs already live) and name
+/// the copy instead.
+fn retain_failure_artifact(label: &str, path: Option<&Path>) -> String {
     let Some(path) = path else {
         return format!("{label}: <not configured>");
     };
     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    format!("{label}: {} ({size} bytes)", path.display())
+    let retained = path
+        .file_name()
+        .context("failure artifact has no file name")
+        .and_then(|name| Ok(snapshot_test_log_dir()?.join(name)))
+        .and_then(|target| {
+            std::fs::copy(path, &target)
+                .with_context(|| format!("copy {} to {}", path.display(), target.display()))?;
+            Ok(target)
+        });
+    match retained {
+        Ok(target) => format!("{label}: {} ({size} bytes)", target.display()),
+        Err(error) => format!(
+            "{label}: {} ({size} bytes; not retained: {error:#})",
+            path.display()
+        ),
+    }
+}
+
+/// Retain a whole failure-artifact DIRECTORY, flattening it one level.
+///
+/// The transparent-capture tests stand or fall on the connect-redirect MITM, and
+/// everything it records — the captured requests, and the launch log that says
+/// which origin it redirected and which request went to the scenario backend
+/// versus the provider upstream — lands in `AH_REQUEST_CAPTURE_OUT_DIR` inside
+/// the harness `TempDir`. Without this a cursor/codex transparent failure says
+/// only what the agent printed, which for cursor is "Connection lost,
+/// reconnecting to https://api2.cursor.sh" and nothing about why.
+fn retain_failure_dir(label: &str, dir: Option<&Path>) -> String {
+    let Some(dir) = dir else {
+        return format!("{label}: <not configured>");
+    };
+    if !dir.is_dir() {
+        return format!("{label}: {} (absent)", dir.display());
+    }
+    let retained = snapshot_test_log_dir().map(|root| {
+        root.join(format!(
+            "{}-{}",
+            dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            std::process::id()
+        ))
+    });
+    let Ok(target) = retained else {
+        return format!("{label}: {} (not retained)", dir.display());
+    };
+    let mut copied = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Ok(relative) = path.strip_prefix(dir) else {
+                continue;
+            };
+            let flattened =
+                target.join(relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "_"));
+            if std::fs::create_dir_all(&target).is_ok() && std::fs::copy(&path, &flattened).is_ok()
+            {
+                copied += 1;
+            }
+        }
+    }
+    format!("{label}: {} ({copied} file(s))", target.display())
 }
 
 fn headless_validation_diagnostics(h: &mut TestHarness) -> String {
     let child_alive = h.recorder.child_is_alive();
     let screen = h.recorder.screen_text();
     format!(
-        "{}\n{}\nchild_alive={child_alive}\ncurrent screen prefix:\n{}",
-        headless_artifact_for_failure("AHR recording", h.recording_path.as_deref()),
-        headless_artifact_for_failure("trace log", h.trace_log_path.as_deref()),
+        "{}\n{}\n{}\nchild_alive={child_alive}\ncurrent screen prefix:\n{}",
+        retain_failure_artifact("AHR recording", h.recording_path.as_deref()),
+        retain_failure_artifact("trace log", h.trace_log_path.as_deref()),
+        retain_failure_dir("request capture", h.request_capture_dir.as_deref()),
         screen_prefix(&screen, 1000),
     )
 }
@@ -6094,7 +6176,7 @@ fn trace_log_size(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-fn unique_snapshot_test_log_path(test_name: &str) -> anyhow::Result<PathBuf> {
+fn snapshot_test_log_dir() -> anyhow::Result<PathBuf> {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
@@ -6102,6 +6184,11 @@ fn unique_snapshot_test_log_path(test_name: &str) -> anyhow::Result<PathBuf> {
     let log_dir = workspace.join("target/test-logs/ah-tui");
     std::fs::create_dir_all(&log_dir)
         .with_context(|| format!("create snapshot test log directory {}", log_dir.display()))?;
+    Ok(log_dir)
+}
+
+fn unique_snapshot_test_log_path(test_name: &str) -> anyhow::Result<PathBuf> {
+    let log_dir = snapshot_test_log_dir()?;
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock before UNIX_EPOCH")?
@@ -8910,6 +8997,16 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
 
         // Assert we captured at least one snapshot.
         if max_count == 0 {
+            // Retain the two artifacts that say WHY nothing was snapshotted —
+            // the shim/marker trace log records every accept and reject with a
+            // reason, and the AHR records what the recorder did emit. Both live
+            // in the harness `TempDir`, so they have to be copied out before the
+            // failure unwinds past it.
+            eprintln!(
+                "{}\n{}",
+                retain_failure_artifact("trace log", h.trace_log_path.as_deref()),
+                retain_failure_artifact("AHR recording", h.recording_path.as_deref()),
+            );
             let has_indicator = TestHarness::has_gutter_indicator_in(&last_screen);
             eprintln!(
                 "No snapshots observed in counter. has_gutter_indicator={}\nLast screen:\n{}",
