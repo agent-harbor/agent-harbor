@@ -1892,6 +1892,11 @@ Timeouts default to deny.
 
 - **Advanced modes:** overlay-backed cache discard semantics, brokered package installs, containers/VMs enabled by default but still policy constrained.
 
+- **Evidence a stopped test leaves:**
+  - **A killed run leaves its output.** The e2e binaries run every `ah sandbox` invocation and host run through `crates/ah-cli/tests/common/bounded_command.rs`. Its per-run bound (600 s) is longer than the 360 s nextest gives a whole test in `sandbox_workspace_agentharborfs_windows`, so a slow test is killed by nextest before that bound stops it, and the capture a test writes after a run returns is never written. Each run therefore streams its stdout and stderr, as they arrive, to two live files. It names them on the test's stderr before the child starts. A completed run removes them; a run killed by nextest or by its own bound leaves them ("Live output" there).
+  - **A capture's last shim line is not where a process stopped.** With no `AGENTHARBORFS_INTERPOSE_LOG_DIR`, the shim writes its per-hook log to each process's own stderr. A process that redirects its stderr (`cmd >/dev/null 2>&1`) logs nothing after the redirect, and neither do its children. The live output and `ah`'s `Command execution finished` line say whether a run finished; `AGENTHARBORFS_INTERPOSE_LOG_DIR` gives each process a log file of its own.
+  - **Measured (2026-10-07/08).** `e2e_windows_sandbox_a_removed_workspace_object_stays_removed` and `…_a_name_taken_from_the_workspace_is_a_new_object` start about 300 processes each: every probe call is an MSYS fork plus an exec, in the host run and on both transports. On a loaded host, starting a process took 1–5 s, inside and outside the sandbox alike (an unsandboxed host run took about 150 s), and they ran out of nextest's budget. The only captures left were of completed runs whose last step redirected stderr, and they were read as a hang (agent-harbor-pm `issues/2026-10-08-a-bash-child-that-inherits-a-workspace-directory-handle-hangs-at-startup.md`).
+
 ---
 
 ## Implementation

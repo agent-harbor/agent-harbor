@@ -903,7 +903,11 @@ slow-timeout = { period = "180s", terminate-after = 4, grace-period = "20s" }
 # forever, so every one of them died at exactly the ceiling. That wait is now
 # bounded in code (`ah-fs-snapshots::mount_probe`, ~15s) and in the tests
 # (`crates/ah-cli/tests/common/bounded_command.rs`), so the budget only has to
-# cover real work plus full-suite contention headroom.
+# cover real work plus full-suite contention headroom. That in-test bound is
+# per run and 600s, longer than this whole budget, so a test that runs out of
+# it here is killed by nextest, not stopped by the test: what the run in flight
+# had printed survives only in that run's live output files, named on the
+# test's stderr when the run starts (bounded_command.rs, "Live output").
 [[profile.default.overrides]]
 filter = '''
 package(fs-snapshots-test-harness) & binary(smoke) & test(/agentharborfs_.*provider_matrix_runs_successfully/)
