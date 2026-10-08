@@ -125,6 +125,55 @@ impl BwrapSeccompProgram {
     pub fn into_owned_fd(self) -> OwnedFd {
         self.fd
     }
+
+    /// Read the exported program back as classic-BPF instructions, ready for
+    /// `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &sock_fprog)`.
+    ///
+    /// This is how a sandbox that installs the filter itself (rather than
+    /// handing the fd to `bwrap`) consumes the same program. The export is
+    /// an array of `struct sock_filter` in native byte order
+    /// (<https://www.kernel.org/doc/html/latest/networking/filter.html>);
+    /// it is read with positional reads, so the fd's offset (which `bwrap`
+    /// relies on) is left untouched.
+    pub fn instructions(&self) -> Result<Vec<libc::sock_filter>> {
+        use std::os::unix::fs::FileExt as _;
+
+        /// `sizeof(struct sock_filter)`: u16 code, u8 jt, u8 jf, u32 k.
+        const INSN_LEN: usize = 8;
+        /// The kernel's `BPF_MAXINSNS`.
+        const MAX_INSNS: usize = 4096;
+
+        let file = std::fs::File::from(self.fd.try_clone()?);
+        let mut bytes = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = file.read_at(&mut chunk, bytes.len() as u64)?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&chunk[..read]);
+            if bytes.len() > MAX_INSNS * INSN_LEN {
+                return Err(Error::FilterInstall(format!(
+                    "exported seccomp program exceeds {MAX_INSNS} instructions"
+                )));
+            }
+        }
+        if bytes.is_empty() || bytes.len() % INSN_LEN != 0 {
+            return Err(Error::FilterInstall(format!(
+                "exported seccomp program has an invalid size of {} bytes",
+                bytes.len()
+            )));
+        }
+        Ok(bytes
+            .chunks_exact(INSN_LEN)
+            .map(|insn| libc::sock_filter {
+                code: u16::from_ne_bytes([insn[0], insn[1]]),
+                jt: insn[2],
+                jf: insn[3],
+                k: u32::from_ne_bytes([insn[4], insn[5], insn[6], insn[7]]),
+            })
+            .collect())
+    }
 }
 
 /// Build the deny-risky cBPF program and export it into a fresh anonymous
@@ -265,6 +314,33 @@ mod tests {
             "exported cBPF must be a non-empty multiple of sock_filter size, got {}",
             bytes.len()
         );
+    }
+
+    /// Reading the program back as instructions yields exactly the exported
+    /// bytes, decoded as `sock_filter`s, and leaves the fd offset where
+    /// `bwrap` expects it (at the start).
+    #[test]
+    fn bwrap_program_reads_back_as_instructions() {
+        let prog = build_bwrap_seccomp_program().expect("deny-risky program builds");
+        let insns = prog.instructions().expect("program reads back");
+        // Twice: positional reads must not consume the program.
+        assert_eq!(insns.len(), prog.instructions().expect("re-read").len());
+
+        let mut f = std::fs::File::from(prog.into_owned_fd());
+        assert_eq!(f.stream_position().unwrap(), 0, "offset must stay at 0");
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes).unwrap();
+        assert_eq!(insns.len() * 8, bytes.len());
+        let first = &bytes[..8];
+        assert_eq!(insns[0].code, u16::from_ne_bytes([first[0], first[1]]));
+        assert_eq!(insns[0].jt, first[2]);
+        assert_eq!(insns[0].jf, first[3]);
+        assert_eq!(
+            insns[0].k,
+            u32::from_ne_bytes([first[4], first[5], first[6], first[7]])
+        );
+        // A deny-risky program ends in a return instruction (BPF_RET = 0x06).
+        assert_eq!(insns.last().unwrap().code & 0x07, 0x06);
     }
 
     /// Every name we ship must be a real string libseccomp can attempt to

@@ -16,14 +16,15 @@
 //! 4. Do mount operations (bind mounts, /proc, overlays, etc.)
 //! 5. Execute the target command
 //!
-//! See: https://man7.org/linux/man-pages/man2/unshare.2.html
+//! See: <https://man7.org/linux/man-pages/man2/unshare.2.html>
 
+use nix::fcntl::OFlag;
 use nix::mount::{MsFlags, mount};
 use nix::sched::{CloneFlags, unshare};
 use nix::sys::wait;
 use nix::unistd::{
-    ForkResult, Gid, Pid, Uid, close, fork, getgid, getuid, pipe, read, setresgid, setresuid,
-    write as nix_write,
+    ForkResult, Gid, Pid, Uid, close, fork, getgid, getuid, pipe, pipe2, read, setresgid,
+    setresuid, write as nix_write,
 };
 use std::ffi::CString;
 use std::fs::OpenOptions;
@@ -41,6 +42,113 @@ use crate::namespaces::NamespaceConfig;
 /// resolver and the deny-by-default dynamic-set nftables ruleset.
 pub mod dns_filter;
 mod fs_policy;
+/// Hosts-only name resolution for offline sandboxes: a synthesized
+/// `/etc/hosts` is the only name source the guest has.
+pub mod hosts_only;
+/// Captured, asynchronously supervised execution: [`SandboxedChild`].
+mod supervised;
+
+pub use supervised::{SandboxOutput, SandboxedChild};
+
+/// The caller's host identity, captured in the parent *before* forking.
+///
+/// The forked children need the caller's real UID/GID/user name after they
+/// have entered the user namespace (where `getuid()` reports the inside-ns
+/// id). They used to receive them through process environment variables set
+/// by the parent with `std::env::set_var`, which mutates global state of a
+/// possibly multi-threaded supervisor (concurrent sandbox launches, `getenv`
+/// on other threads) and is not sound there. A plain value captured before
+/// `fork()` reaches the children through their copy of the address space.
+#[derive(Debug, Clone)]
+struct HostIdentity {
+    uid: u32,
+    gid: u32,
+    /// `$USER`, when set and non-empty.
+    user: Option<String>,
+}
+
+impl HostIdentity {
+    fn current() -> Self {
+        Self {
+            uid: getuid().as_raw(),
+            gid: getgid().as_raw(),
+            user: std::env::var("USER").ok().filter(|u| !u.is_empty()),
+        }
+    }
+}
+
+/// Where the sandbox's first child takes its standard streams from.
+///
+/// `None` inherits the supervisor's stream (the interactive `ah sandbox`
+/// behaviour). `Some(fd)` is `dup2`'d onto the stream right after the first
+/// fork, so every sandbox process (namespace setup diagnostics included)
+/// writes to it. The descriptors stay owned by the caller, which must keep
+/// them open until [`ProcessManager::launch`] has returned.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ChildStdio {
+    pub(crate) stdin: Option<std::os::unix::io::RawFd>,
+    pub(crate) stdout: Option<std::os::unix::io::RawFd>,
+    pub(crate) stderr: Option<std::os::unix::io::RawFd>,
+}
+
+/// Launch options that are not part of the public [`ProcessConfig`] literal
+/// (adding fields there would break every existing struct literal).
+#[derive(Debug, Clone, Default)]
+struct LaunchOptions {
+    /// Resolve names only through a synthesized `/etc/hosts` listing these
+    /// names (see [`hosts_only`]). `None` leaves name resolution alone.
+    hosts_only_resolution: Option<Vec<String>>,
+    /// Install the deny-risky seccomp filter on the workload right before it
+    /// execs (the filter the bubblewrap provider installs).
+    deny_risky_syscalls: bool,
+    /// Put the first child in a new session (`setsid`): no controlling
+    /// terminal for the workload (the `bwrap --new-session` TIOCSTI
+    /// protection) and a process group the supervisor can signal as a whole.
+    new_session: bool,
+    /// Kill the sandbox when its supervisor goes away (`PR_SET_PDEATHSIG`
+    /// on both the first child and the PID-namespace init), like
+    /// `bwrap --die-with-parent`.
+    die_with_parent: bool,
+    /// Mark every descriptor above the standard streams close-on-exec right
+    /// before the workload execs, so it inherits nothing but stdin, stdout
+    /// and stderr. `bwrap` itself passed on whatever its caller left
+    /// inheritable; a supervisor running many sessions on many threads
+    /// cannot vouch for every descriptor a library opened without
+    /// `O_CLOEXEC` (or a descriptor deliberately made inheritable for a
+    /// different child, such as the memfd `bwrap --seccomp` reads), so the
+    /// captured-execution API closes the hole at the boundary itself.
+    close_inherited_fds: bool,
+    /// Replace the host's `/dev` with a minimal one, as `bwrap --dev` does:
+    /// the harmless character devices (`null`, `zero`, `full`, `random`,
+    /// `urandom`, `tty`), a private pseudo-terminal instance, `/dev/shm` and
+    /// the `/proc/self/fd` links. The host's `/dev` holds devices the
+    /// caller's UID can open for writing whatever the read-only seal says
+    /// (a read-only mount does not apply to device I/O): `/dev/kvm`,
+    /// `/dev/vhost-*`, `/dev/net/tun`, GPU render nodes, and the caller's own
+    /// terminals in `/dev/pts`, into which the workload could write and,
+    /// where the kernel still allows `TIOCSTI` (`dev.tty.legacy_tiocsti`;
+    /// always before Linux 6.2), type commands for the user's shell.
+    minimal_dev: bool,
+}
+
+/// Everything computed in the parent before forking that the children need.
+/// Computing it up front makes invalid input fail the launch in the caller,
+/// with a proper error, instead of as an opaque child exit status.
+#[derive(Default)]
+struct PreparedLaunch {
+    /// Rendered `/etc/hosts` for hosts-only resolution.
+    hosts_file: Option<String>,
+    /// Compiled cBPF instructions of the syscall filter to install.
+    syscall_filter: Option<Vec<nix::libc::sock_filter>>,
+}
+
+/// A sandbox whose first child is running and has not been reaped yet.
+pub(crate) struct LaunchedSandbox {
+    /// Host PID of the first child (the sandbox's supervisor-side process).
+    pub(crate) child: Pid,
+    /// slirp4netns helper, when internet access was requested.
+    slirp: Option<std::process::Child>,
+}
 
 /// Parsed subordinate UID/GID range from /etc/subuid or /etc/subgid.
 ///
@@ -470,6 +578,262 @@ pub(crate) fn raise_net_admin_ambient() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The environment a sandboxed workload is exec'd with, assembled in the
+/// forked child as a plain value.
+///
+/// The child must not modify the *process* environment (`std::env::set_var`
+/// and friends): they take the standard library's environment lock, and a
+/// `fork()` from a multi-threaded supervisor copies that lock in whatever
+/// state another thread left it. If any thread was reading the environment
+/// at that instant (an ordinary `std::env::var` on a sibling session's
+/// thread), the child's first write blocks forever. Building the environment
+/// locally and passing it to `execve` needs no lock beyond one read of the
+/// inherited variables.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChildEnv {
+    vars: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+
+impl ChildEnv {
+    /// Start from the inherited process environment. Called in the parent,
+    /// before forking.
+    fn inherited() -> Self {
+        Self {
+            vars: std::env::vars_os().collect(),
+        }
+    }
+
+    /// The value of `key`, if set.
+    pub(crate) fn get(&self, key: &str) -> Option<&std::ffi::OsStr> {
+        self.vars.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_os_str())
+    }
+
+    /// Set `key`, replacing any previous value.
+    pub(crate) fn set(
+        &mut self,
+        key: impl AsRef<std::ffi::OsStr>,
+        value: impl AsRef<std::ffi::OsStr>,
+    ) {
+        let (key, value) = (key.as_ref(), value.as_ref());
+        match self.vars.iter_mut().find(|(k, _)| k == key) {
+            Some((_, existing)) => *existing = value.to_os_string(),
+            None => self.vars.push((key.to_os_string(), value.to_os_string())),
+        }
+    }
+
+    /// Remove every variable.
+    fn clear(&mut self) {
+        self.vars.clear();
+    }
+
+    /// `KEY=VALUE` strings for `execve`. A variable whose name is empty or
+    /// contains `=`, or with a NUL byte anywhere, cannot be represented and
+    /// is dropped (the process environment can never hold one either).
+    fn to_envp(&self) -> Vec<CString> {
+        use std::os::unix::ffi::OsStrExt as _;
+        self.vars
+            .iter()
+            .filter(|(k, _)| !k.is_empty() && !k.as_bytes().contains(&b'='))
+            .filter_map(|(k, v)| {
+                let mut entry = k.as_bytes().to_vec();
+                entry.push(b'=');
+                entry.extend_from_slice(v.as_bytes());
+                CString::new(entry).ok()
+            })
+            .collect()
+    }
+}
+
+/// `execvp(3)` with an explicit environment: run `args[0]` with `env`, looking
+/// it up on the `PATH` of `env` (not of the calling process) when it has no
+/// `/`, exactly as `execvp` would after the environment had been replaced.
+/// Only returns on failure, with the error `execvp` would report: `EACCES` if
+/// a candidate was found but not executable, otherwise the last error.
+///
+/// Like glibc, a file the kernel rejects with `ENOEXEC` (a script without a
+/// `#!` line) is run by `/bin/sh`, and an unset `PATH` searches the
+/// `confstr(_CS_PATH)` default `/bin:/usr/bin`.
+/// See <https://man7.org/linux/man-pages/man3/exec.3.html>.
+fn exec_with_env(args: &[CString], env: &ChildEnv) -> nix::errno::Errno {
+    use nix::errno::Errno;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let Some(program) = args.first() else {
+        return Errno::ENOENT;
+    };
+    let envp = env.to_envp();
+    let try_exec = |path: &std::ffi::CStr| -> Errno {
+        match nix::unistd::execve(path, args, &envp) {
+            Ok(never) => match never {},
+            Err(Errno::ENOEXEC) => {
+                let mut shell_args = vec![c"sh".to_owned(), path.to_owned()];
+                shell_args.extend(args.iter().skip(1).cloned());
+                match nix::unistd::execve(c"/bin/sh", &shell_args, &envp) {
+                    Ok(never) => match never {},
+                    Err(e) => e,
+                }
+            }
+            Err(e) => e,
+        }
+    };
+
+    if program.as_bytes().contains(&b'/') {
+        return try_exec(program);
+    }
+    let search_path = env.get("PATH").map_or(&b"/bin:/usr/bin"[..], |p| p.as_bytes());
+    let mut saw_eacces = false;
+    let mut last = Errno::ENOENT;
+    for dir in search_path.split(|&b| b == b':') {
+        // An empty entry means the current directory.
+        let mut candidate = if dir.is_empty() {
+            b".".to_vec()
+        } else {
+            dir.to_vec()
+        };
+        candidate.push(b'/');
+        candidate.extend_from_slice(program.as_bytes());
+        let Ok(candidate) = CString::new(candidate) else {
+            continue;
+        };
+        match try_exec(&candidate) {
+            Errno::EACCES => saw_eacces = true,
+            // Not here (or not a directory): keep looking, as execvp does.
+            e @ (Errno::ENOENT
+            | Errno::ENOTDIR
+            | Errno::ESTALE
+            | Errno::ENODEV
+            | Errno::ETIMEDOUT) => last = e,
+            other => return other,
+        }
+    }
+    if saw_eacces { Errno::EACCES } else { last }
+}
+
+/// `dup2` the configured descriptors onto the calling (freshly forked)
+/// process's standard streams. `dup2` clears `FD_CLOEXEC` on the target, so
+/// the streams survive the workload's `execve` while the originals (opened
+/// `O_CLOEXEC` by the caller) do not.
+fn apply_child_stdio(stdio: &ChildStdio) -> nix::Result<()> {
+    for (source, target) in [
+        (stdio.stdin, nix::libc::STDIN_FILENO),
+        (stdio.stdout, nix::libc::STDOUT_FILENO),
+        (stdio.stderr, nix::libc::STDERR_FILENO),
+    ] {
+        if let Some(fd) = source {
+            nix::unistd::dup2(fd, target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Ask the kernel to `SIGKILL` the calling process when its parent dies
+/// (`PR_SET_PDEATHSIG`). The setting is cleared by credential changes, so it
+/// must be (re-)armed after every `setres[ug]id`.
+///
+/// See <https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html>.
+fn arm_parent_death_signal() -> std::io::Result<()> {
+    // SAFETY: plain prctl on the calling process with constant arguments.
+    let rc = unsafe {
+        nix::libc::prctl(
+            nix::libc::PR_SET_PDEATHSIG,
+            nix::libc::SIGKILL as nix::libc::c_ulong,
+            0 as nix::libc::c_ulong,
+            0 as nix::libc::c_ulong,
+            0 as nix::libc::c_ulong,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Mark every descriptor above `stderr` close-on-exec, so the next `execve`
+/// passes on only the three standard streams.
+///
+/// Uses `close_range(3, ~0, CLOSE_RANGE_CLOEXEC)` (Linux 5.11+), which needs
+/// no allocation and no knowledge of what is open; on older kernels it walks
+/// `/proc/self/fd` instead. Marking rather than closing keeps descriptors the
+/// setup code still holds (and Rust owners that may close them) valid until
+/// the exec. See <https://man7.org/linux/man-pages/man2/close_range.2.html>.
+fn mark_inherited_fds_cloexec() -> std::io::Result<()> {
+    // SAFETY: close_range only changes descriptor flags of this process.
+    let rc = unsafe {
+        nix::libc::syscall(
+            nix::libc::SYS_close_range,
+            3 as nix::libc::c_uint,
+            nix::libc::c_uint::MAX,
+            nix::libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if !matches!(
+        err.raw_os_error(),
+        Some(nix::libc::ENOSYS | nix::libc::EINVAL)
+    ) {
+        return Err(err);
+    }
+    // Pre-5.11 kernel: enumerate the open descriptors. Collect first, so the
+    // directory's own descriptor is closed before the flags are changed.
+    let fds: Vec<std::os::unix::io::RawFd> = std::fs::read_dir("/proc/self/fd")?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .filter(|&fd| fd > nix::libc::STDERR_FILENO)
+        .collect();
+    for fd in fds {
+        match nix::fcntl::fcntl(
+            fd,
+            nix::fcntl::FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC),
+        ) {
+            // EBADF: the read_dir descriptor itself, already closed.
+            Ok(_) | Err(nix::errno::Errno::EBADF) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Install a classic-BPF seccomp filter on the calling thread
+/// (`prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER)`). Requires `NO_NEW_PRIVS`
+/// (or `CAP_SYS_ADMIN`). The filter is inherited across `fork` and `execve`.
+///
+/// See <https://man7.org/linux/man-pages/man2/seccomp.2.html>.
+fn install_syscall_filter(program: &[nix::libc::sock_filter]) -> std::io::Result<()> {
+    let len = u16::try_from(program.len()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("seccomp program too long ({} instructions)", program.len()),
+        )
+    })?;
+    if len == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to install an empty seccomp program",
+        ));
+    }
+    let fprog = nix::libc::sock_fprog {
+        len,
+        // The kernel only reads the instructions (it copies them in).
+        filter: program.as_ptr().cast_mut(),
+    };
+    // SAFETY: `fprog` points at `len` valid instructions that outlive the call.
+    let rc = unsafe {
+        nix::libc::prctl(
+            nix::libc::PR_SET_SECCOMP,
+            nix::libc::SECCOMP_MODE_FILTER as nix::libc::c_ulong,
+            &fprog as *const nix::libc::sock_fprog as nix::libc::c_ulong,
+            0 as nix::libc::c_ulong,
+            0 as nix::libc::c_ulong,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Configuration for snapshot overlay bind-mount integration.
 ///
 /// This enables the bind-mount approach for filesystem isolation across all snapshot
@@ -555,6 +919,8 @@ pub struct ProcessManager {
     filesystem_config: Option<sandbox_fs::FilesystemConfig>,
     /// How much of the private mount tree to build once a mount namespace exists.
     mount_namespace_scope: MountNamespaceScope,
+    /// Launch options outside the public config literal.
+    launch_options: LaunchOptions,
 }
 
 impl Default for ProcessManager {
@@ -566,13 +932,7 @@ impl Default for ProcessManager {
 impl ProcessManager {
     /// Create a new process manager with default configuration
     pub fn new() -> Self {
-        Self {
-            config: ProcessConfig::default(),
-            environment_policy: ProcessEnvironmentPolicy::Inherit,
-            namespace_config: None,
-            filesystem_config: None,
-            mount_namespace_scope: MountNamespaceScope::default(),
-        }
+        Self::with_config(ProcessConfig::default())
     }
 
     /// Create a process manager with custom configuration
@@ -583,7 +943,61 @@ impl ProcessManager {
             namespace_config: None,
             filesystem_config: None,
             mount_namespace_scope: MountNamespaceScope::default(),
+            launch_options: LaunchOptions::default(),
         }
+    }
+
+    /// Restrict name resolution to a synthesized `/etc/hosts` that maps each
+    /// of `names` (and `localhost`) to the loopback address.
+    ///
+    /// This is the name-resolution boundary the bubblewrap provider gives an
+    /// offline delegated-agent session: `getaddrinfo()` succeeds only for the
+    /// listed names, and nothing else resolves. The guest additionally gets
+    /// an empty `/etc/resolv.conf`, an `/etc/nsswitch.conf` whose `hosts:`
+    /// line is `files`, and no access to a host `nscd` socket. See
+    /// [`hosts_only`] for the full contract.
+    ///
+    /// It is a *resolver* boundary, so it is only meaningful together with a
+    /// private network namespace without internet access, and the launch
+    /// fails (before forking) unless the namespace configuration has
+    /// `mount_ns` and `net_ns`, [`ProcessConfig::allow_internet`] is `false`,
+    /// the scope is [`MountNamespaceScope::Sandbox`] and the private `/tmp`
+    /// is enabled. Invalid host names fail the launch as well.
+    pub fn with_hosts_only_resolution(mut self, names: Vec<String>) -> Self {
+        self.launch_options.hosts_only_resolution = Some(names);
+        self
+    }
+
+    /// Install the deny-risky seccomp filter (kernel keyring, `bpf`,
+    /// `io_uring`, `ptrace`, the mount and namespace APIs, module loading,
+    /// ...) on the workload immediately before it execs: the same filter the
+    /// bubblewrap provider hands to `bwrap --seccomp`. See
+    /// `sandbox_seccomp::build_bwrap_seccomp_program`. The launch fails
+    /// closed if the filter cannot be compiled or installed, including when
+    /// sandbox-core is built without its `seccomp` feature (the option is
+    /// deliberately available either way, so a caller asking for the filter
+    /// can never silently get an unfiltered sandbox from a feature set chosen
+    /// elsewhere in the dependency graph).
+    pub fn with_risky_syscalls_denied(mut self, deny: bool) -> Self {
+        self.launch_options.deny_risky_syscalls = deny;
+        self
+    }
+
+    /// Run in a new session and die with the supervisor. Used by the
+    /// captured-execution API, which needs both for reliable teardown.
+    pub(crate) fn with_supervised_lifecycle(mut self) -> Self {
+        self.launch_options.new_session = true;
+        self.launch_options.die_with_parent = true;
+        self.launch_options.close_inherited_fds = true;
+        self
+    }
+
+    /// Give the sandbox a minimal `/dev` (see `LaunchOptions::minimal_dev`).
+    /// Requires the full sandbox mount tree; the launch fails closed if the
+    /// minimal `/dev` cannot be built.
+    pub(crate) fn with_minimal_dev(mut self) -> Self {
+        self.launch_options.minimal_dev = true;
+        self
     }
 
     /// Select how the target process obtains its initial environment.
@@ -667,6 +1081,115 @@ impl ProcessManager {
     /// this function performs — `sh -c 'exit 7'` is 7, and a SIGTERM death is a
     /// signal death.
     pub fn exec_as_pid1_status(&self) -> Result<std::process::ExitStatus> {
+        let launched = self.launch(&ChildStdio::default())?;
+        self.reap(launched)
+    }
+
+    /// Wait for a launched sandbox's first child, then stop its slirp4netns
+    /// helper (if any). Reports exactly how the command ended; see
+    /// [`exec_as_pid1_status`](Self::exec_as_pid1_status).
+    pub(crate) fn reap(&self, launched: LaunchedSandbox) -> Result<std::process::ExitStatus> {
+        info!("Parent process waiting for child PID {}", launched.child);
+        let result = self.wait_for_child_status(launched.child);
+
+        // Clean up slirp4netns if it was started
+        if let Some(mut slirp) = launched.slirp {
+            debug!("Terminating slirp4netns process");
+            if let Err(e) = slirp.kill() {
+                debug!(
+                    "Failed to kill slirp4netns (may have already exited): {}",
+                    e
+                );
+            }
+            let _ = slirp.wait();
+        }
+
+        result
+    }
+
+    /// Validate the launch options and compute everything the children need
+    /// from them, in the parent, so bad input fails here with a real error.
+    fn prepare_launch(&self) -> Result<PreparedLaunch> {
+        let mut prepared = PreparedLaunch::default();
+
+        if let Some(names) = &self.launch_options.hosts_only_resolution {
+            let ns = self.namespace_config.as_ref();
+            let refuse = |why: &str| {
+                Err(Error::Config(format!(
+                    "hosts-only name resolution cannot be honoured: {why}"
+                )))
+            };
+            if !ns.is_some_and(|c| c.mount_ns) {
+                return refuse("it needs a mount namespace to replace /etc/hosts");
+            }
+            if !ns.is_some_and(|c| c.net_ns) {
+                return refuse(
+                    "it is a resolver boundary and needs a private network namespace \
+                     (without one the host network is reachable by address)",
+                );
+            }
+            if self.config.allow_internet {
+                return refuse("it cannot be combined with internet access");
+            }
+            if self.mount_namespace_scope != MountNamespaceScope::Sandbox {
+                return refuse("it needs the full sandbox mount tree");
+            }
+            if !self.private_tmp_enabled() {
+                return refuse("it stages its files in the private /tmp, which is disabled");
+            }
+            prepared.hosts_file = Some(
+                hosts_only::render_hosts_file(names)
+                    .map_err(|e| Error::Config(format!("invalid hosts-only allowlist: {e}")))?,
+            );
+        }
+
+        if self.launch_options.minimal_dev
+            && (!self.namespace_config.as_ref().is_some_and(|c| c.mount_ns)
+                || self.mount_namespace_scope != MountNamespaceScope::Sandbox)
+        {
+            return Err(Error::Config(
+                "a minimal /dev needs a mount namespace with the full sandbox mount tree"
+                    .to_string(),
+            ));
+        }
+
+        if self.launch_options.deny_risky_syscalls {
+            prepared.syscall_filter = Some(Self::compile_syscall_filter()?);
+        }
+
+        Ok(prepared)
+    }
+
+    /// Compile the deny-risky seccomp filter into cBPF instructions.
+    #[cfg(feature = "seccomp")]
+    fn compile_syscall_filter() -> Result<Vec<nix::libc::sock_filter>> {
+        sandbox_seccomp::build_bwrap_seccomp_program()
+            .and_then(|program| program.instructions())
+            .map_err(|e| {
+                Error::Execution(format!(
+                    "seccomp filter setup failed (refusing to launch an unfiltered sandbox): {e}"
+                ))
+            })
+    }
+
+    /// Without the `seccomp` feature there is no filter compiler, so a launch
+    /// that requested the filter fails closed.
+    #[cfg(not(feature = "seccomp"))]
+    fn compile_syscall_filter() -> Result<Vec<nix::libc::sock_filter>> {
+        Err(Error::Execution(
+            "seccomp filtering requested but sandbox-core was built without the `seccomp` \
+             feature; refusing to launch an unfiltered sandbox"
+                .to_string(),
+        ))
+    }
+
+    /// Fork the sandbox and set it up, returning once the first child is
+    /// running (and, for internet access, slirp4netns is attached). The
+    /// caller must [`reap`](Self::reap) the returned sandbox.
+    ///
+    /// This is the body of [`exec_as_pid1_status`](Self::exec_as_pid1_status)
+    /// up to the final wait; see its documentation for the process flow.
+    pub(crate) fn launch(&self, stdio: &ChildStdio) -> Result<LaunchedSandbox> {
         info!(
             "Forking to enter PID namespace and execute as PID 1: {:?}",
             self.config.command
@@ -678,8 +1201,18 @@ impl ProcessManager {
         }
 
         let program = &self.config.command[0];
-        let args: Vec<CString> =
-            self.config.command.iter().map(|s| CString::new(s.as_str()).unwrap()).collect();
+        let args: Vec<CString> = self
+            .config
+            .command
+            .iter()
+            .map(|s| {
+                CString::new(s.as_str()).map_err(|_| {
+                    Error::Execution(format!("command argument contains a NUL byte: {s:?}"))
+                })
+            })
+            .collect::<Result<_>>()?;
+
+        let prepared = self.prepare_launch()?;
 
         // Fail closed BEFORE forking: a requested network namespace needs `ip`
         // to bring up loopback, and requested internet access needs
@@ -696,27 +1229,27 @@ impl ProcessManager {
         // Create pipes for parent-child synchronization
         // child_to_parent: child signals when unshare() is complete
         // parent_to_child: parent signals when uid_map/gid_map are written
-        let (child_to_parent_read, child_to_parent_write) = pipe()
+        //
+        // O_CLOEXEC: a concurrent launch on another thread forks while these
+        // exist; without it the other sandbox's workload would inherit them
+        // across its exec and could hold this handshake open.
+        let (child_to_parent_read, child_to_parent_write) = pipe2(OFlag::O_CLOEXEC)
             .map_err(|e| Error::Execution(format!("Failed to create child->parent pipe: {}", e)))?;
-        let (parent_to_child_read, parent_to_child_write) = pipe()
+        let (parent_to_child_read, parent_to_child_write) = pipe2(OFlag::O_CLOEXEC)
             .map_err(|e| Error::Execution(format!("Failed to create parent->child pipe: {}", e)))?;
 
-        // Get current UID/GID before forking (needed for mapping)
-        let uid = getuid().as_raw();
-        let gid = getgid().as_raw();
-
-        // Store host user identity in environment variables so the child can access them
-        // after entering the user namespace. Inside the namespace, getuid() returns 0 or 1,
-        // so we need to preserve the original user identity for tools that need it.
-        // We use internal _AH_* variables that the child will convert to standard SUDO_*
-        // variables (which is a well-known convention for preserved user identity).
-        std::env::set_var("_AH_HOST_UID", format!("{}", uid));
-        std::env::set_var("_AH_HOST_GID", format!("{}", gid));
-        // Get username - prefer USER env var as it's already available
-        let username = std::env::var("USER").unwrap_or_else(|_| String::new());
-        if !username.is_empty() {
-            std::env::set_var("_AH_HOST_USER", &username);
-        }
+        // Capture the caller's identity before forking (needed for the
+        // mappings in the parent and, inside the user namespace where
+        // getuid() reports the inside-ns id, for the children).
+        let host = HostIdentity::current();
+        let (uid, gid) = (host.uid, host.gid);
+        // The inherited environment, captured here rather than in the child:
+        // reading it after `fork()` takes std's environment lock, which a
+        // sibling thread may have held at the instant of the fork (see
+        // [`ChildEnv`]). The child only ever works on this copy.
+        let inherited_env = ChildEnv::inherited();
+        // Our own PID, for the parent-death race check in the first child.
+        let supervisor_pid = nix::unistd::getpid();
 
         // First fork: escape tokio's multi-threaded runtime
         // This is necessary because CLONE_NEWPID + CLONE_NEWUSER cannot be combined
@@ -766,6 +1299,7 @@ impl ProcessManager {
                         if let Err(e) = read(child_to_parent_read, &mut buf) {
                             let _ = close(child_to_parent_read);
                             let _ = close(parent_to_child_write);
+                            self.abort_child(child);
                             return Err(Error::Execution(format!(
                                 "Failed to read from child sync pipe: {}",
                                 e
@@ -826,8 +1360,13 @@ impl ProcessManager {
 
                         // Write UID/GID mappings for the child from the parent namespace
                         // Returns true if 2+ UIDs were mapped (privilege dropping is possible)
-                        let has_uid_1 = match self.write_child_mappings(child, ns_config, uid, gid)
-                        {
+                        let has_uid_1 = match self.write_child_mappings(
+                            child,
+                            ns_config,
+                            uid,
+                            gid,
+                            host.user.as_deref(),
+                        ) {
                             Ok(has_uid_1) => has_uid_1,
                             Err(e) => {
                                 error!("Parent failed to write child mappings: {}", e);
@@ -866,6 +1405,9 @@ impl ProcessManager {
                             }
                             let _ = close(child_to_parent_read);
                             let _ = close(parent_to_child_write);
+                            // The child can no longer finish its setup; stop
+                            // and reap it so the failed launch leaks nothing.
+                            self.abort_child(child);
                             return Err(Error::Execution(format!(
                                 "Failed to signal child that mappings are complete: {}",
                                 e
@@ -947,11 +1489,7 @@ impl ProcessManager {
                     // is in the caller's cgroup scope, which the caller tears
                     // down on this error.
                     error!("Requested internet access is unavailable: {}", reason);
-                    // SAFETY: plain syscall on our own direct child.
-                    unsafe {
-                        nix::libc::kill(child.as_raw(), nix::libc::SIGKILL);
-                    }
-                    let _ = self.wait_for_child_status(child);
+                    self.abort_child(child);
                     return Err(Error::Execution(format!(
                         "sandbox network setup failed: internet access was requested but \
                          cannot be provided ({}); refusing to run the command without it",
@@ -959,28 +1497,38 @@ impl ProcessManager {
                     )));
                 }
 
-                // Wait for child to complete
-                info!("Parent process waiting for child PID {}", child);
-                let result = self.wait_for_child_status(child);
-
-                // Clean up slirp4netns if it was started
-                if let Some(mut slirp) = slirp_child {
-                    debug!("Terminating slirp4netns process");
-                    if let Err(e) = slirp.kill() {
-                        debug!(
-                            "Failed to kill slirp4netns (may have already exited): {}",
-                            e
-                        );
-                    }
-                    let _ = slirp.wait();
-                }
-
-                result
+                Ok(LaunchedSandbox {
+                    child,
+                    slirp: slirp_child,
+                })
             }
             Ok(nix::unistd::ForkResult::Child) => {
                 // First child process: close unused pipe ends
                 let _ = close(child_to_parent_read);
                 let _ = close(parent_to_child_write);
+
+                // Redirect the standard streams first, so every diagnostic
+                // of the setup below reaches the caller's capture.
+                if let Err(e) = apply_child_stdio(stdio) {
+                    error!("Failed to redirect the sandbox's standard streams: {}", e);
+                    std::process::exit(1);
+                }
+
+                // The workload's environment, built up locally and handed to
+                // execve; see [`ChildEnv`] for why the process environment
+                // must not be modified here.
+                let mut child_env = inherited_env;
+
+                // A session of our own: no controlling terminal (so the
+                // workload cannot inject input into the caller's terminal
+                // with TIOCSTI), and a process group whose id is this PID,
+                // which the supervisor signals to tear the sandbox down.
+                if self.launch_options.new_session {
+                    if let Err(e) = nix::unistd::setsid() {
+                        error!("Failed to start a new session for the sandbox: {}", e);
+                        std::process::exit(1);
+                    }
+                }
 
                 // Check if we need to set up namespaces
                 let has_pid_ns = self.namespace_config.as_ref().map(|c| c.pid_ns).unwrap_or(false);
@@ -1008,6 +1556,22 @@ impl ProcessManager {
                 // Close sync pipes (no longer needed)
                 let _ = close(child_to_parent_write);
                 let _ = close(parent_to_child_read);
+
+                // Die with the supervisor. Armed only now because the
+                // credential change made while anchoring the inside-ns
+                // identity above clears the parent-death signal. If the
+                // supervisor already died meanwhile, we were reparented and
+                // the signal will never come: leave on our own.
+                if self.launch_options.die_with_parent {
+                    if let Err(e) = arm_parent_death_signal() {
+                        error!("Failed to arm the sandbox's parent-death signal: {}", e);
+                        std::process::exit(1);
+                    }
+                    if nix::unistd::getppid() != supervisor_pid {
+                        error!("The sandbox supervisor exited during setup; aborting");
+                        std::process::exit(1);
+                    }
+                }
 
                 // If PID namespace is enabled, we need a second fork.
                 // After unshare(CLONE_NEWPID), THIS process is still in the parent PID namespace.
@@ -1045,11 +1609,27 @@ impl ProcessManager {
                             // Grandchild: now PID 1 in the new PID namespace!
                             info!("Grandchild is now PID 1 in new PID namespace");
 
+                            // Die with the first child: when the supervisor
+                            // kills it, this init (and with it the whole PID
+                            // namespace) must not survive, reparented. As the
+                            // namespace init, getppid() is 0 here, so there is
+                            // no reparenting check; the supervisor's
+                            // process-group kill covers the fork-to-prctl gap.
+                            if self.launch_options.die_with_parent {
+                                if let Err(e) = arm_parent_death_signal() {
+                                    error!(
+                                        "Failed to arm the sandbox init's parent-death signal: {}",
+                                        e
+                                    );
+                                    std::process::exit(1);
+                                }
+                            }
+
                             // Mount /proc for the new PID namespace
                             // This will now work because we're actually IN the new PID namespace
                             // NOTE: mount_proc() now handles bind mount setup internally, BEFORE
                             // mounting tmpfs on /tmp, to prevent shadowing of mounts under /tmp
-                            if let Err(e) = self.mount_proc() {
+                            if let Err(e) = self.mount_proc(&host, &prepared, &mut child_env) {
                                 error!(
                                     "Failed to establish the sandbox's private mount tree: {}",
                                     e
@@ -1129,7 +1709,7 @@ impl ProcessManager {
                     // contract even when PID isolation is disabled. Without a
                     // mount namespace there is nothing private to initialize.
                     if has_mount_ns {
-                        if let Err(e) = self.mount_proc() {
+                        if let Err(e) = self.mount_proc(&host, &prepared, &mut child_env) {
                             error!(
                                 "Failed to establish the sandbox's private mount tree: {}",
                                 e
@@ -1154,24 +1734,24 @@ impl ProcessManager {
                 // caller's own filesystem, devices and network — so claiming otherwise
                 // would make tools take container code paths they should not.
                 if self.mount_namespace_scope == MountNamespaceScope::Sandbox {
-                    std::env::set_var("container", "agent-harbor-sandbox");
+                    child_env.set("container", "agent-harbor-sandbox");
                 }
 
                 // Set standard user identity environment variables.
                 // With devcontainer-like UID mapping, the process will run as the real UID
                 // after privilege dropping, so these should match the real user identity.
-                // The _AH_HOST_* variables were set by the parent before fork.
-                if let Ok(host_user) = std::env::var("_AH_HOST_USER") {
+                // `host` was captured by the parent before forking.
+                if let Some(host_user) = &host.user {
                     // USER and LOGNAME should be set to the real username
-                    std::env::set_var("USER", &host_user);
-                    std::env::set_var("LOGNAME", &host_user);
+                    child_env.set("USER", host_user);
+                    child_env.set("LOGNAME", host_user);
                 }
                 // HOME is typically inherited from the parent, but ensure it's set
                 // (it should already be set from the host environment)
 
                 // Set user-provided environment variables
                 for (key, value) in &self.config.env {
-                    std::env::set_var(key, value);
+                    child_env.set(key, value);
                 }
 
                 // === Capability hardening (while still namespace root) ===
@@ -1321,8 +1901,8 @@ impl ProcessManager {
                 // UID/GID (e.g., 1000:1000), not root or some arbitrary UID.
                 //
                 // This must happen AFTER all mount operations complete (which require UID 0),
-                // but BEFORE executing the user's command. The real UID is obtained from
-                // _AH_HOST_UID which was set by the parent before forking.
+                // but BEFORE executing the user's command. The real UID is the one the
+                // parent captured in `host` before forking.
                 //
                 // Only attempt this if the parent successfully mapped 2 UIDs.
                 // With single-UID mapping, privilege dropping is not possible.
@@ -1338,15 +1918,7 @@ impl ProcessManager {
                         if ns_config.user_ns {
                             use nix::unistd::{Gid, Uid, setgroups, setresgid, setresuid};
 
-                            // Get the real UID/GID from environment (set by parent before fork)
-                            let real_uid: u32 = std::env::var("_AH_HOST_UID")
-                                .ok()
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(1); // Fallback to UID 1 if not set
-                            let real_gid: u32 = std::env::var("_AH_HOST_GID")
-                                .ok()
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(1); // Fallback to GID 1 if not set
+                            let (real_uid, real_gid) = (host.uid, host.gid);
 
                             debug!(
                                 "Dropping privileges from UID 0 to real UID {}, GID {} inside namespace",
@@ -1412,11 +1984,6 @@ impl ProcessManager {
                     }
                 }
 
-                // Clean up internal environment variables (no longer needed after privilege drop)
-                std::env::remove_var("_AH_HOST_UID");
-                std::env::remove_var("_AH_HOST_GID");
-                std::env::remove_var("_AH_HOST_USER");
-
                 // Set NO_NEW_PRIVS to prevent setuid/setgid binaries (e.g., sudo) from
                 // gaining elevated privileges inside the user namespace. Without this flag,
                 // a setuid binary could regain UID 0 within the namespace and re-mount
@@ -1444,30 +2011,63 @@ impl ProcessManager {
                 // before exec. At this point the caller-provided environment is
                 // the complete contract for the untrusted process.
                 if self.environment_policy == ProcessEnvironmentPolicy::Clear {
-                    let inherited_keys: Vec<_> = std::env::vars_os().map(|(key, _)| key).collect();
-                    for key in inherited_keys {
-                        std::env::remove_var(key);
-                    }
+                    child_env.clear();
                     for (key, value) in &self.config.env {
-                        std::env::set_var(key, value);
+                        child_env.set(key, value);
                     }
-                    std::env::set_var("container", "agent-harbor-sandbox");
+                    child_env.set("container", "agent-harbor-sandbox");
+                }
+
+                // Re-arm the parent-death signal: the privilege drop above
+                // (a credential change) clears it. It survives the execve
+                // below because NO_NEW_PRIVS rules out setuid transitions.
+                if self.launch_options.die_with_parent {
+                    if let Err(e) = arm_parent_death_signal() {
+                        error!("Failed to re-arm the sandbox's parent-death signal: {}", e);
+                        std::process::exit(1);
+                    }
+                }
+
+                // Nothing but the standard streams may cross into the
+                // workload. Done before the filter is installed, so what
+                // the filter denies cannot interfere.
+                if self.launch_options.close_inherited_fds {
+                    if let Err(e) = mark_inherited_fds_cloexec() {
+                        error!(
+                            "Failed to keep inherited descriptors out of the sandbox: {}; \
+                             refusing to run the command",
+                            e
+                        );
+                        std::process::exit(1);
+                    }
+                }
+
+                // The syscall filter goes in last: it denies the mount and
+                // namespace APIs every step above needed. NO_NEW_PRIVS (set
+                // above) is what lets an unprivileged process install it.
+                // Fail closed: never exec the workload unfiltered once a
+                // filter was requested.
+                if let Some(filter) = &prepared.syscall_filter {
+                    if let Err(e) = install_syscall_filter(filter) {
+                        error!(
+                            "Failed to install the sandbox's seccomp filter: {}; \
+                             refusing to run the command unfiltered",
+                            e
+                        );
+                        std::process::exit(1);
+                    }
                 }
 
                 // Execute the command
                 // In the PID namespace case, this is the grandchild (PID 1)
                 // Without PID namespace, this is the first child
-                // Note: execvp only returns on error (it replaces the process on success)
-                match nix::unistd::execvp(&args[0], &args) {
-                    Ok(_infallible) => unreachable!("execvp returned Ok"),
-                    Err(e) => {
-                        error!("Failed to execvp {}: {}", program, e);
-                        // POSIX shell convention, so a caller propagating this
-                        // status distinguishes "no such command" from "found but
-                        // could not be executed" — the same two codes `sh` uses.
-                        std::process::exit(exit_code_for_exec_failure(e));
-                    }
-                }
+                // Note: this only returns on error (exec replaces the process on success)
+                let e = exec_with_env(&args, &child_env);
+                error!("Failed to exec {}: {}", program, e);
+                // POSIX shell convention, so a caller propagating this
+                // status distinguishes "no such command" from "found but
+                // could not be executed" — the same two codes `sh` uses.
+                std::process::exit(exit_code_for_exec_failure(e));
             }
             Err(e) => Err(Error::Execution(format!("Failed to fork: {}", e))),
         }
@@ -1486,9 +2086,12 @@ impl ProcessManager {
         config: &NamespaceConfig,
         parent_uid: u32,
         parent_gid: u32,
+        username: Option<&str>,
     ) -> Result<bool> {
         let proc_path = format!("/proc/{}", child_pid);
-        let username = std::env::var("USER").unwrap_or_else(|_| "nobody".to_string());
+        // Captured before forking: reading the environment here would hold
+        // std's environment lock while sibling launches fork (see ChildEnv).
+        let username = username.unwrap_or("nobody");
 
         // Check if user-provided custom mappings are configured
         if config.uid_map.is_some() || config.gid_map.is_some() {
@@ -1533,8 +2136,8 @@ impl ProcessManager {
         // works correctly because the UID matches entries in /etc/passwd.
         //
         // See: https://man7.org/linux/man-pages/man1/newuidmap.1.html
-        let subuid_range = parse_subordinate_ids("/etc/subuid", &username, parent_uid);
-        let subgid_range = parse_subordinate_ids("/etc/subgid", &username, parent_gid);
+        let subuid_range = parse_subordinate_ids("/etc/subuid", username, parent_uid);
+        let subgid_range = parse_subordinate_ids("/etc/subgid", username, parent_gid);
 
         if let (Some(subuid), Some(subgid)) = (&subuid_range, &subgid_range) {
             // We have subordinate ranges. Try newuidmap/newgidmap for devcontainer-like mapping:
@@ -1795,7 +2398,12 @@ impl ProcessManager {
     /// In a new mount namespace, the mount tree inherits the parent's mount propagation.
     /// We need to make the root mount private first, otherwise mount operations will
     /// propagate back to the parent namespace and fail with EPERM.
-    fn mount_proc(&self) -> Result<()> {
+    fn mount_proc(
+        &self,
+        host: &HostIdentity,
+        prepared: &PreparedLaunch,
+        child_env: &mut ChildEnv,
+    ) -> Result<()> {
         info!("Mounting /proc for PID namespace");
 
         // Make the entire mount tree private to prevent propagation to parent namespace.
@@ -1861,14 +2469,14 @@ impl ProcessManager {
 
         // Decide the write policy up front so invalid inputs abort the launch
         // before any further mount is made (fail closed).
-        let plan = self.write_plan()?;
+        let plan = self.write_plan(host.uid, child_env.get("XDG_RUNTIME_DIR"))?;
 
         // Mount the private /tmp. The sandbox's own mounts under the host /tmp
         // (workspace bind, snapshot mounts, AgentHarborFS branch view,
         // interpose runtime) are carried across it, so a workspace under /tmp
         // no longer costs the sandbox its private /tmp (agent-harbor#589).
         if self.private_tmp_enabled() {
-            self.mount_private_tmp_carrying_mounts()?;
+            self.mount_private_tmp_carrying_mounts(child_env)?;
         } else {
             debug!("Private /tmp disabled (tmpfs_size=0); host /tmp stays visible");
         }
@@ -1877,13 +2485,18 @@ impl ProcessManager {
         // overlays. Overlays go BEFORE anything below is hidden: an overlay's
         // lower layer ignores submounts, so mounting one over an ancestor of a
         // hidden path afterwards would re-expose that path.
+        // The minimal /dev replaces the host's before /dev/shm is mounted
+        // in it (a tmpfs on /dev would cover an earlier /dev/shm).
+        if self.launch_options.minimal_dev {
+            self.mount_minimal_dev()?;
+        }
         self.mount_private_dev_shm(&plan)?;
         let mounted_overlays = self.mount_ephemeral_overlays(&plan)?;
 
         // Hide sensitive directories (SSH keys, credentials, etc.) by mounting
         // empty tmpfs filesystems over them. This prevents processes inside the
         // sandbox from accessing secrets that might exist on the host.
-        self.hide_sensitive_paths()?;
+        self.hide_sensitive_paths(child_env.get("HOME").map(std::ffi::OsStr::to_os_string))?;
 
         // Hide prohibited device paths (Docker sockets, /dev/mem, /dev/kmem, etc.)
         // by mounting empty tmpfs filesystems over them. When `allow_containers` is
@@ -2130,6 +2743,13 @@ impl ProcessManager {
             }
         }
 
+        // Hosts-only name resolution replaces /etc/hosts, /etc/resolv.conf
+        // and /etc/nsswitch.conf. It must precede the sealing below, which
+        // then covers these mounts too (they are also read-only on their own).
+        if let Some(hosts_file) = &prepared.hosts_file {
+            self.install_hosts_only_resolution(hosts_file)?;
+        }
+
         // Static mode: hide blacklisted paths and the host session IPC
         // directories (user bus, ssh-agent, ...), then seal the whole tree
         // read-only and re-open exactly the planned writable areas. Dynamic
@@ -2216,16 +2836,16 @@ impl ProcessManager {
     /// For each path that exists, we mount an empty tmpfs over it. This makes the
     /// directory appear empty from inside the sandbox while preserving the original
     /// contents on the host.
-    fn hide_sensitive_paths(&self) -> Result<()> {
+    ///
+    /// `home` is the caller's `HOME`, taken from the environment captured
+    /// before forking (this runs in the forked child, which must not read
+    /// the process environment; see [`ChildEnv`]).
+    fn hide_sensitive_paths(&self, home: Option<std::ffi::OsString>) -> Result<()> {
         use std::path::Path;
 
-        // Get the user's home directory
-        let home = match std::env::var("HOME") {
-            Ok(h) => h,
-            Err(_) => {
-                debug!("HOME not set, skipping sensitive path protection");
-                return Ok(());
-            }
+        let Some(home) = home.and_then(|h| h.into_string().ok()) else {
+            debug!("HOME not set, skipping sensitive path protection");
+            return Ok(());
         };
 
         // List of sensitive directories relative to home
@@ -2937,26 +3557,10 @@ impl ProcessManager {
         // from the host's nsswitch.conf (passwd/group/etc.). If the host file is
         // unreadable, synthesize a minimal one.
         const NSSWITCH_SRC: &str = "/tmp/.ah-dns-nsswitch.conf";
-        let nsswitch = match std::fs::read_to_string("/etc/nsswitch.conf") {
-            Ok(existing) => {
-                let mut out = String::with_capacity(existing.len() + 32);
-                let mut replaced = false;
-                for line in existing.lines() {
-                    if line.trim_start().starts_with("hosts:") {
-                        out.push_str("hosts: files dns\n");
-                        replaced = true;
-                    } else {
-                        out.push_str(line);
-                        out.push('\n');
-                    }
-                }
-                if !replaced {
-                    out.push_str("hosts: files dns\n");
-                }
-                out
-            }
-            Err(_) => "passwd: files\ngroup: files\nshadow: files\nhosts: files dns\n".to_string(),
-        };
+        let nsswitch = hosts_only::nsswitch_with_hosts_sources(
+            std::fs::read_to_string("/etc/nsswitch.conf").ok().as_deref(),
+            "files dns",
+        );
         std::fs::write(NSSWITCH_SRC, &nsswitch).map_err(|e| {
             Error::Execution(format!(
                 "Failed to stage resolver nsswitch.conf at {NSSWITCH_SRC}: {e}"
@@ -3206,6 +3810,16 @@ impl ProcessManager {
                 Err(Error::Execution(format!("Failed to wait for child: {}", e)))
             }
         }
+    }
+
+    /// Stop a child whose launch failed and reap it, so a failed launch
+    /// leaves neither a running process nor a zombie behind.
+    fn abort_child(&self, child: Pid) {
+        // SAFETY: plain syscall on our own, not yet reaped, direct child.
+        unsafe {
+            nix::libc::kill(child.as_raw(), nix::libc::SIGKILL);
+        }
+        let _ = self.wait_for_child_status(child);
     }
 
     /// Fork and execute command in child process (for testing)
@@ -3477,6 +4091,25 @@ mod tests {
     #[test]
     fn single_id_fallback_preserves_the_callers_numeric_identity() {
         assert_eq!(identity_id_map(1001), "1001 1001 1");
+    }
+
+    /// The workload environment replaces values in place, keeps insertion
+    /// order, and renders only representable `KEY=VALUE` entries.
+    #[test]
+    fn child_env_sets_replaces_and_renders_entries() {
+        let mut env = super::ChildEnv::default();
+        env.set("A", "1");
+        env.set("B", "2");
+        env.set("A", "3");
+        env.set("", "empty-name");
+        env.set("C=D", "bad-name");
+        assert_eq!(env.get("A"), Some(std::ffi::OsStr::new("3")));
+        assert_eq!(env.get("missing"), None);
+        let rendered: Vec<String> =
+            env.to_envp().into_iter().map(|c| c.into_string().unwrap()).collect();
+        assert_eq!(rendered, vec!["A=3", "B=2"]);
+        env.clear();
+        assert!(env.to_envp().is_empty());
     }
 }
 

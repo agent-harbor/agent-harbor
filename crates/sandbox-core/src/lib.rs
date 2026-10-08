@@ -8,6 +8,7 @@
 pub mod error;
 pub mod namespaces;
 pub mod process;
+pub mod session;
 
 #[cfg(test)]
 mod tests;
@@ -15,7 +16,11 @@ mod tests;
 pub use namespaces::{NamespaceConfig, NamespaceManager};
 pub use process::{
     AgentHarborFsOverlayConfig, MountNamespaceScope, ProcessConfig, ProcessEnvironmentPolicy,
-    ProcessManager, exit_code_for_exec_failure,
+    ProcessManager, SandboxOutput, SandboxedChild, exit_code_for_exec_failure,
+};
+pub use session::{
+    DEFAULT_SESSION_PATH, DEFAULT_SESSION_READABLE_PATHS, SessionCommand, SessionNetwork,
+    SessionSandbox, SessionSandboxConfig, default_readable_paths,
 };
 
 #[cfg(feature = "cgroups")]
