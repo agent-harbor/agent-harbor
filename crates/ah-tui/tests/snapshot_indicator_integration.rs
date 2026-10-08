@@ -1980,7 +1980,7 @@ fn isolated_ah_runtime_aligns_seeded_home_with_spawned_env() {
 #[test]
 fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow::Result<()> {
     use ah_server::pidfile::{DaemonPidFile, write_pid_file_atomic};
-    use sysinfo::{Pid as SysPid, ProcessStatus, System};
+    use sysinfo::{Pid as SysPid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 
     #[derive(Clone, Copy)]
     struct TrackedProcess {
@@ -1988,22 +1988,41 @@ fn isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller() -> anyhow:
         start_time: u64,
     }
 
+    /// Read one process's base record, refreshing only that pid.
+    ///
+    /// Deliberately not `System::new_all()`, which reads /proc for EVERY
+    /// process on the machine — executable path, command line, environment,
+    /// cwd, cpu and memory — and then throws all of it away: the probes below
+    /// consult nothing but start time and status. This test probes repeatedly
+    /// while it tears a process tree down, so a full scan each time makes its
+    /// cost a function of how busy the machine is rather than of what it is
+    /// testing, which is why it reports as slow inside the full suite. PID,
+    /// start time and status are part of the base record, so a targeted
+    /// `ProcessRefreshKind::new()` yields everything these probes read.
+    fn probe_process<T>(pid: i32, read: impl FnOnce(&sysinfo::Process) -> T) -> Option<T> {
+        let pid = SysPid::from_u32(pid.try_into().ok()?);
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::new(),
+        );
+        system.process(pid).map(read)
+    }
+
     fn capture_process(pid: i32) -> anyhow::Result<TrackedProcess> {
-        let system = System::new_all();
-        let process = system
-            .process(SysPid::from_u32(pid.try_into()?))
-            .context("daemon fixture process disappeared before identity capture")?;
-        Ok(TrackedProcess {
+        probe_process(pid, |process| TrackedProcess {
             pid,
             start_time: process.start_time(),
         })
+        .context("daemon fixture process disappeared before identity capture")
     }
 
     fn process_exists(identity: TrackedProcess) -> bool {
-        let system = System::new_all();
-        system.process(SysPid::from_u32(identity.pid as u32)).is_some_and(|process| {
+        probe_process(identity.pid, |process| {
             process.start_time() == identity.start_time && process.status() != ProcessStatus::Zombie
         })
+        .unwrap_or(false)
     }
 
     struct FixtureProcesses {
