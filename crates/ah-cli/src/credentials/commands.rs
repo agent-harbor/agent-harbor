@@ -43,6 +43,29 @@ pub struct CredentialsArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum CredentialCommands {
+    /// Mint a long-lived issued token through an already-authenticated browser
+    /// and seal it in the vault (CM1). For Claude this runs `claude setup-token`
+    /// (which brings its own browser/OAuth), captures the minted
+    /// `CLAUDE_CODE_OAUTH_TOKEN`, and stores it as a shared `LongLivedIssuedToken`.
+    /// See `specs/Credential-Minting-and-Sync.md`.
+    Mint {
+        /// Provider to mint for (currently: `claude`).
+        #[arg(long, default_value = "claude")]
+        provider: String,
+        /// Account name/label to store the credential under.
+        #[arg(long, default_value = "default")]
+        account: String,
+        /// Vault passphrase (flag → `AH_VAULT_PASSPHRASE` → prompt).
+        #[arg(long)]
+        vault_passphrase: Option<String>,
+        /// Path to the Claude Code binary (defaults to `claude` on PATH).
+        #[arg(long, default_value = "claude")]
+        claude_bin: String,
+        /// Read a pre-minted token from stdin instead of running `claude
+        /// setup-token` (deterministic path: run the mint yourself, pipe the token).
+        #[arg(long)]
+        token_stdin: bool,
+    },
     /// Acquire and store credentials for an agent, or (with `--service`) seal a
     /// named service credential — a secret beyond the agent logins, e.g. a Figma
     /// PAT — into the vault, keyed by `(--credential, --service)`.
@@ -586,6 +609,24 @@ impl CredentialsArgs {
         }
 
         match self.command {
+            CredentialCommands::Mint {
+                provider,
+                account,
+                vault_passphrase,
+                claude_bin,
+                token_stdin,
+            } => {
+                crate::credentials::mint::run_mint(
+                    &credentials_config,
+                    &provider,
+                    &account,
+                    vault_passphrase,
+                    &claude_bin,
+                    token_stdin,
+                )
+                .await?;
+                Ok(())
+            }
             CredentialCommands::Add {
                 agent,
                 name,
