@@ -16192,9 +16192,53 @@ const LISTING_ACCESS_RELATIONS: [&str; 6] = [
     "HANDLE_AFTER_LISTING",
 ];
 
+/// The names of the four times a `drive_alias_probe` `times` /
+/// `listing-access` step reports, in its order.
+const STEP_TIMES: [&str; 4] = ["creation", "access", "write", "change"];
+
+/// The four times of a `drive_alias_probe` step (`<c>,<a>,<w>,<ch>`,
+/// hexadecimal), or `None` for a step that failed or is missing.
+fn step_times(report: &std::collections::BTreeMap<String, String>, key: &str) -> Option<[u64; 4]> {
+    let fields: Vec<u64> = report
+        .get(key)?
+        .split(',')
+        .map(|f| u64::from_str_radix(f, 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    fields.try_into().ok()
+}
+
+/// Which of the four times moved from each `listing-access` step `T<n-1>`
+/// to `T<n>` of `<key>` (`T1` … `T6`), as `same` / `moved` per time —
+/// what the host's own run on a directory made the same way is compared
+/// with. `None` for a step missing from the report.
+fn step_relations(
+    report: &std::collections::BTreeMap<String, String>,
+    key: &str,
+) -> Vec<(String, Option<[&'static str; 4]>)> {
+    (1..=6)
+        .map(|n| {
+            let relation = step_times(report, &format!("{key}_T{}", n - 1))
+                .zip(step_times(report, &format!("{key}_T{n}")))
+                .map(|(before, after)| {
+                    std::array::from_fn(|i| {
+                        if before[i] == after[i] {
+                            "same"
+                        } else {
+                            "moved"
+                        }
+                    })
+                });
+            (format!("T{n}"), relation)
+        })
+        .collect()
+}
+
 /// **A directory is listed when a handle on it is read, not when it is
-/// opened** (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, "A query
-/// by name"; `agentharborfs-core`'s `DirListing`).
+/// opened; an unchanged one reports the host directory's times**
+/// (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, "A query by name";
+/// § 5.8 "File size and times"; `agentharborfs-core`'s `DirListing`,
+/// `copy_up_directory_chain`, `copy_up_root`).
 ///
 /// On the host an open of a directory lists nothing; the file system
 /// enumerates it when the program asks, and an enumeration is an access
@@ -16202,16 +16246,21 @@ const LISTING_ACCESS_RELATIONS: [&str; 6] = [
 /// — records in the directory's last-access time
 /// (<https://learn.microsoft.com/windows/win32/sysinfo/file-times>). On the
 /// interpose transport (§ 5.8 map on) and the WinFsp transport a sandboxed
-/// `drive_alias_probe listing-access` reads a directory's last-access time
-/// by name and by handle around an open only to read its attributes, an
-/// open to list it, a create in it and the listing, and lists it through
-/// the handle opened before the create:
+/// `drive_alias_probe listing-access` reads a directory's four times by name
+/// and by handle around an open only to read its attributes, an open to
+/// list it, a create in it and the listing, and lists it through the handle
+/// opened before the create:
 ///
 ///  * for a directory the session made, every one of those steps must move
-///    the time exactly when the same steps move it for a directory the host
-///    made on the same volume (measured in the same run);
-///  * for it and for a workspace directory the session has not changed, the
-///    listing must hold the file made after the open, as the host's does.
+///    the last-access time exactly when the same steps move it for a
+///    directory the host made on the same volume (measured in the same run);
+///  * for workspace directories the session has not changed — `kept`, the
+///    nested `deep\inner`, and the workspace root — every step must move
+///    each of the four times exactly when it moves them on the host for a
+///    directory of that shape, and until the create the times by name and by
+///    handle must be the host directory's own; a directory above one the
+///    session works in (`deep`) must keep the host's times throughout;
+///  * the listings must hold the file made after the open, as the host's do.
 ///
 /// Until this test's commit every open of a directory listed it — the
 /// interpose daemon's `windows_fd_open` and the WinFsp adapter's `open` both
@@ -16220,7 +16269,12 @@ const LISTING_ACCESS_RELATIONS: [&str; 6] = [
 /// query by handle reported a later one than the query by name before it
 /// (`e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does` failed
 /// on every run whose temp directory was on NTFS), and on any volume a
-/// listing missed the file made after the open.
+/// listing missed the file made after the open. Until 2026-10-09 an open of
+/// the workspace root reported the times its backstore copy was made with
+/// at the session's start, and a create in it moved only those; and every
+/// open of a directory, or create in one, asked the file system to create
+/// the directories above it again (`std::fs::create_dir_all`), which on NTFS
+/// moved their last-access time (`deep`'s).
 #[test]
 fn e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened() {
     const TEST: &str = "a_directory_is_listed_when_read_not_when_opened";
@@ -16243,44 +16297,69 @@ fn e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened() {
         ("winfsp", "agentharborfs-winfsp", None),
     ] {
         let workspace = fresh_git_workspace();
-        let ws = workspace.path().join("la");
+        let root = workspace.path();
+        let ws = root.join("la");
         std::fs::create_dir_all(ws.join("kept")).expect("kept");
         std::fs::write(ws.join("kept").join("old.txt"), "OLD").expect("kept/old.txt");
+        std::fs::create_dir_all(ws.join("deep").join("inner")).expect("deep/inner");
+        std::fs::write(ws.join("deep").join("inner").join("old.txt"), "OLD")
+            .expect("deep/inner/old.txt");
 
         // The host's answers, for directories made the same way on the same
         // volume (the suite's temp root holds both).
         let host_side = tempfile::tempdir().expect("host directory");
         let host_new = host_side.path().join("newdir");
         let host_kept = host_side.path().join("kept");
+        let host_deep = host_side.path().join("deep");
         std::fs::create_dir_all(&host_kept).expect("host kept");
         std::fs::write(host_kept.join("old.txt"), "OLD").expect("host kept/old.txt");
+        std::fs::create_dir_all(host_deep.join("inner")).expect("host deep/inner");
+        std::fs::write(host_deep.join("inner").join("old.txt"), "OLD")
+            .expect("host deep/inner/old.txt");
+        // Apart from the session's reads, so a time the host gives an
+        // object at its creation is not taken for one a step gave it.
+        std::thread::sleep(std::time::Duration::from_millis(50));
         let mut host =
             host_probe_report(&["mkdir".as_ref(), "HOST_MK".as_ref(), host_new.as_os_str()]);
-        host.extend(host_probe_report(&[
-            "listing-access".as_ref(),
-            "HOST".as_ref(),
-            host_new.as_os_str(),
-        ]));
-        host.extend(host_probe_report(&[
-            "listing-access".as_ref(),
-            "HOSTK".as_ref(),
-            host_kept.as_os_str(),
-        ]));
+        for (key, dir) in [
+            ("HOST", &host_new),
+            ("HOSTK", &host_kept),
+            ("HOSTDI", &host_deep.join("inner")),
+        ] {
+            host.extend(host_probe_report(&[
+                "listing-access".as_ref(),
+                key.as_ref(),
+                dir.as_os_str(),
+            ]));
+        }
+        // The host workspace's own times, which the session must report for
+        // what it has not changed, and must leave as they are.
+        let host_times = |key: &str, dir: &std::path::Path| {
+            host_probe_report(&["times".as_ref(), key.as_ref(), dir.as_os_str()])
+        };
+        let mut before = host_times("KEPT", &ws.join("kept"));
+        before.extend(host_times("DEEP", &ws.join("deep")));
+        before.extend(host_times("INNER", &ws.join("deep").join("inner")));
 
         let q = |p: &std::path::Path| bash_single_quote(&p.to_string_lossy());
         let script = format!(
             "P={probe}; \"$P\" mkdir W_NEWDIR {newdir}; \
              \"$P\" listing-access SB {newdir}; \"$P\" listing-access SBK {kept}; \
+             \"$P\" times SBD_PRE {deep}; \"$P\" listing-access SBDI {inner}; \
+             \"$P\" times SBD_POST {deep}; \"$P\" listing-access SBR {root}; \
              echo LISTING_ACCESS_DONE",
             probe = bash_single_quote(&path_for_bash(&probe)),
             newdir = q(&ws.join("newdir")),
             kept = q(&ws.join("kept")),
+            deep = q(&ws.join("deep")),
+            inner = q(&ws.join("deep").join("inner")),
+            root = q(root),
         );
         let mut cmd = Command::new(&ah);
         cmd.args(["sandbox", "--fs-snapshots", provider])
             .args(["--", &bash, "-c", &script])
             .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
-            .current_dir(workspace.path());
+            .current_dir(root);
         if let Some(net) = safety_net {
             cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
         }
@@ -16310,8 +16389,11 @@ fn e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened() {
         for (side, report, failed) in [
             ("host", &host, "HOST_FAIL"),
             ("host", &host, "HOSTK_FAIL"),
+            ("host", &host, "HOSTDI_FAIL"),
             (label, &sb, "SB_FAIL"),
             (label, &sb, "SBK_FAIL"),
+            (label, &sb, "SBDI_FAIL"),
+            (label, &sb, "SBR_FAIL"),
         ] {
             if let Some(v) = report.get(failed) {
                 violations.push(format!("({side}) {failed}={v}"));
@@ -16332,6 +16414,7 @@ fn e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened() {
         for (key, host_key, names) in [
             ("SB_NAMES", "HOST_NAMES", "late.txt"),
             ("SBK_NAMES", "HOSTK_NAMES", "late.txt,old.txt"),
+            ("SBDI_NAMES", "HOSTDI_NAMES", "late.txt,old.txt"),
         ] {
             if got(key) != names || want(host_key) != names {
                 violations.push(format!(
@@ -16344,10 +16427,79 @@ fn e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened() {
             }
         }
 
-        // Nothing the session did reached the host.
-        if ws.join("newdir").symlink_metadata().is_ok() || ws.join("kept").join("late.txt").exists()
+        // Unchanged directories: each step moves each time exactly as it
+        // does on the host for a directory of that shape — a directory with
+        // a file in it (`kept`, and the root, whose host counterpart differs
+        // only in what else it holds), one inside another (`deep\inner`).
+        for (what, key, host_key) in [
+            ("kept", "SBK", "HOSTK"),
+            (r"deep\inner", "SBDI", "HOSTDI"),
+            ("the workspace root", "SBR", "HOSTK"),
+        ] {
+            for ((step, s), (_, h)) in
+                step_relations(&sb, key).into_iter().zip(step_relations(&host, host_key))
+            {
+                if s != h {
+                    violations.push(format!(
+                        "({label}) {what}, an unchanged directory: from {step} back, the \
+                         {STEP_TIMES:?} are {s:?} in the sandbox, {h:?} on the host"
+                    ));
+                }
+            }
+        }
+        // …and until the create, by name and by handle, they are the host
+        // directory's own. (The root's are read when the session starts,
+        // after the host has made what it makes in the workspace for it.)
+        for (what, key, host_key) in [("kept", "SBK", "KEPT"), (r"deep\inner", "SBDI", "INNER")] {
+            let host_own = step_times(&before, host_key);
+            for step in ["T0", "T1", "T2", "T3"] {
+                let session = step_times(&sb, &format!("{key}_{step}"));
+                if session.is_none() || session != host_own {
+                    violations.push(format!(
+                        "({label}) {what}, an unchanged directory: {step} ({}) reports {session:x?}, \
+                         the host directory has {host_own:x?} ({STEP_TIMES:?})",
+                        if step == "T1" { "by handle" } else { "by name" }
+                    ));
+                }
+            }
+        }
+        // A directory above one the session works in keeps the host's times,
+        // as the host's own `deep` does through the same steps.
+        let host_deep_own = step_times(&before, "DEEP");
+        for step in ["SBD_PRE", "SBD_POST"] {
+            let session = step_times(&sb, step);
+            if session.is_none() || session != host_deep_own {
+                violations.push(format!(
+                    "({label}) deep, above the directory the session worked in: {step} \
+                     reports {session:x?}, the host directory has {host_deep_own:x?} \
+                     ({STEP_TIMES:?})"
+                ));
+            }
+        }
+
+        // Nothing the session did reached the host: the workspace holds what
+        // it held, and its directories' creation, write and change times are
+        // the ones they had (the session's reads of them may move their
+        // last-access times, as any reader's do).
+        if ws.join("newdir").symlink_metadata().is_ok()
+            || ws.join("kept").join("late.txt").exists()
+            || ws.join("deep").join("inner").join("late.txt").exists()
+            || root.join("late.txt").exists()
         {
             violations.push(format!("({label}) the session reached the host workspace"));
+        }
+        let mut after = host_times("KEPT", &ws.join("kept"));
+        after.extend(host_times("DEEP", &ws.join("deep")));
+        after.extend(host_times("INNER", &ws.join("deep").join("inner")));
+        for key in ["KEPT", "DEEP", "INNER"] {
+            let (b, a) = (step_times(&before, key), step_times(&after, key));
+            let unchanged = |t: Option<[u64; 4]>| t.map(|t| [t[0], t[2], t[3]]);
+            if unchanged(b).is_none() || unchanged(b) != unchanged(a) {
+                violations.push(format!(
+                    "({label}) the host's {key} directory: {b:x?} before the session, {a:x?} \
+                     after ({STEP_TIMES:?})"
+                ));
+            }
         }
         contexts.push(format!(
             "[{label}] exit {:?}, capture: {}\n{}",
@@ -16355,7 +16507,10 @@ fn e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened() {
             capture.display(),
             sb.iter()
                 .filter(|(k, _)| k.starts_with("SB"))
-                .map(|(k, v)| format!("  {k}={v}  (host {})", want(&k.replacen("SB", "HOST", 1))))
+                .map(|(k, v)| format!("  {k}={v}"))
+                .chain(host.iter().map(|(k, v)| format!("  (host) {k}={v}")))
+                .chain(before.iter().map(|(k, v)| format!("  (host workspace before) {k}={v}")))
+                .chain(after.iter().map(|(k, v)| format!("  (host workspace after) {k}={v}")))
                 .collect::<Vec<_>>()
                 .join("\n")
         ));

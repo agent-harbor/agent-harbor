@@ -107,9 +107,12 @@
 //!   and creates and keeps open, a directory and a junction in `<dir>`? See
 //!   `meta` for the objects and keys.
 //! * `listing-access <key> <dir>` — when an open, a create and a listing
-//!   of a directory move its last-access time, and whether a listing
+//!   of a directory move its times, and whether a listing
 //!   through a handle holds what was made after the open. See
 //!   `listing_access`.
+//! * `times <key> <path>` — the four times (creation, access, write,
+//!   change; hexadecimal) `NtQueryInformationByName(FileStatInformation)`
+//!   reports for `<path>`, opening nothing: `<key>=<c>,<a>,<w>,<ch>`.
 //! * `create2 <key> <dir>` — does a `CreateFile2` open do everything its
 //!   `CREATEFILE2_EXTENDED_PARAMETERS` ask (attributes of a new file, the
 //!   refusal of a hidden file replaced without naming it, delete-on-close,
@@ -7633,9 +7636,39 @@ mod win {
         print_result(&k("SLASH_MISSING_FINDA"), find_first_a(&missing, 0));
     }
 
-    /// The last-access time `NtQueryInformationByName(FileStatInformation)`
-    /// reports for `path`, or the failure (`ERR:<NTSTATUS>`).
-    fn atime_by_name(path: &str) -> Result<u64, String> {
+    /// A directory's four times as `FileStatInformation`
+    /// ([`FILE_STAT_INFORMATION`](https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_stat_information))
+    /// reports them: creation, last access, last write, change.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct StatTimes([u64; 4]);
+
+    impl StatTimes {
+        /// The times at their offsets in a `FILE_STAT_INFORMATION` reply.
+        fn from_stat(buf: &[u8]) -> Self {
+            Self([
+                u64_at(buf, 8),
+                u64_at(buf, 16),
+                u64_at(buf, 24),
+                u64_at(buf, 32),
+            ])
+        }
+
+        fn last_access(self) -> u64 {
+            self.0[1]
+        }
+    }
+
+    impl std::fmt::Display for StatTimes {
+        /// `<creation>,<access>,<write>,<change>`, hexadecimal.
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let [c, a, w, ch] = self.0;
+            write!(f, "{c:x},{a:x},{w:x},{ch:x}")
+        }
+    }
+
+    /// The times `NtQueryInformationByName(FileStatInformation)` reports
+    /// for `path`, or the failure (`ERR:<NTSTATUS>`).
+    fn times_by_name(path: &str) -> Result<StatTimes, String> {
         let mut buf = [0u8; 72];
         let mut iosb = IoStatusBlock {
             status: 0,
@@ -7655,12 +7688,12 @@ mod win {
             }
         })
         .map_err(|status| format!("ERR:{status}"))?;
-        Ok(u64_at(&buf, 16))
+        Ok(StatTimes::from_stat(&buf))
     }
 
-    /// The last-access time `NtQueryInformationFile(FileStatInformation)`
-    /// reports on `h`.
-    fn atime_by_handle(h: HANDLE) -> Result<u64, String> {
+    /// The times `NtQueryInformationFile(FileStatInformation)` reports on
+    /// `h`.
+    fn times_by_handle(h: HANDLE) -> Result<StatTimes, String> {
         let mut buf = [0u8; 72];
         let mut iosb = IoStatusBlock {
             status: 0,
@@ -7673,21 +7706,21 @@ mod win {
         if status < 0 {
             Err(format!("ERR:{:#010x}", status as u32))
         } else {
-            Ok(u64_at(&buf, 16))
+            Ok(StatTimes::from_stat(&buf))
         }
     }
 
     /// `listing-access <key> <dir>` — when a directory is listed, and what
-    /// that does to its last-access time (`Local-Sandboxing-on-Windows.md`
-    /// § 1.2 "A query by name"; an enumeration is an access, which NTFS with
+    /// that does to its times (`Local-Sandboxing-on-Windows.md` § 1.2 "A
+    /// query by name"; an enumeration is an access, which NTFS with
     /// last-access updates on records,
     /// <https://learn.microsoft.com/windows/win32/sysinfo/file-times>). In
     /// order, 50 ms apart so that two system-clock ticks never share one
     /// time:
     ///
-    /// 1. the last-access time by name, `T0`;
+    /// 1. the times by name, `T0`;
     /// 2. an open of `<dir>` only to read its attributes (`NtOpenFile`,
-    ///    `FILE_READ_ATTRIBUTES`) and the time on it, `T1`, closed;
+    ///    `FILE_READ_ATTRIBUTES`) and the times on it, `T1`, closed;
     /// 3. by name, `T2`;
     /// 4. an open of `<dir>` to list it (`CreateFileW`,
     ///    `FILE_LIST_DIRECTORY`), then by name, `T3`;
@@ -7697,27 +7730,41 @@ mod win {
     ///    query, `FileIdBothDirectoryInfo`, not a restarting one — then by
     ///    name, `T5`, and on that handle, `T6`.
     ///
-    /// Reported, keyed `<key>_…`: `ATTR_OPEN` (`T1` against `T0`),
-    /// `AFTER_ATTR_OPEN` (`T2` against `T1`), `LIST_OPEN` (`T3` against
-    /// `T2`), `CREATE` (`T4` against `T3`), `LISTING` (`T5` against `T4`) and
-    /// `HANDLE_AFTER_LISTING` (`T6` against `T5`), each `same` or `moved`;
-    /// `NAMES` — the listing, sorted, `,`-joined, which holds `late.txt`
-    /// when the directory is listed when it is read, not when it is opened.
-    /// A failed step prints `<key>_FAIL=<step>:<error>` and stops.
+    /// Reported, keyed `<key>_…`: `T0` … `T6`, the four times each step
+    /// read (creation, access, write, change; hexadecimal), which a caller
+    /// compares with the host object's own times and with the host's
+    /// answers for a directory made the same way; for the last-access time,
+    /// `ATTR_OPEN` (`T1` against `T0`), `AFTER_ATTR_OPEN` (`T2` against
+    /// `T1`), `LIST_OPEN` (`T3` against `T2`), `CREATE` (`T4` against `T3`),
+    /// `LISTING` (`T5` against `T4`) and `HANDLE_AFTER_LISTING` (`T6`
+    /// against `T5`), each `same` or `moved`; `NAMES` — the listing, sorted,
+    /// `,`-joined, which holds `late.txt` when the directory is listed when
+    /// it is read, not when it is opened. A failed step prints
+    /// `<key>_FAIL=<step>:<error>` and stops.
     fn listing_access(key: &str, dir: &str) {
         let pause = || std::thread::sleep(std::time::Duration::from_millis(50));
-        let relation = |a: u64, b: u64| if a == b { "same" } else { "moved" };
+        let relation = |a: StatTimes, b: StatTimes| {
+            if a.last_access() == b.last_access() {
+                "same"
+            } else {
+                "moved"
+            }
+        };
+        let step = |name: &str, times: StatTimes| println!("{key}_{name}={times}");
         let run = || -> Result<(), String> {
-            let t0 = atime_by_name(dir).map_err(|e| format!("T0:{e}"))?;
+            let t0 = times_by_name(dir).map_err(|e| format!("T0:{e}"))?;
+            step("T0", t0);
             pause();
             let h = nt_open_itself(dir).map_err(|e| format!("ATTR_OPEN:{e}"))?;
-            let t1 = atime_by_handle(h);
+            let t1 = times_by_handle(h);
             // SAFETY: closes the handle opened above.
             unsafe { NtClose(h) };
             let t1 = t1.map_err(|e| format!("T1:{e}"))?;
+            step("T1", t1);
             println!("{key}_ATTR_OPEN={}", relation(t0, t1));
             pause();
-            let t2 = atime_by_name(dir).map_err(|e| format!("T2:{e}"))?;
+            let t2 = times_by_name(dir).map_err(|e| format!("T2:{e}"))?;
+            step("T2", t2);
             println!("{key}_AFTER_ATTR_OPEN={}", relation(t1, t2));
             pause();
             let lister = open_object(
@@ -7728,13 +7775,15 @@ mod win {
             .map_err(|e| format!("LIST_OPEN:{e}"))?;
             let listed = (|| {
                 pause();
-                let t3 = atime_by_name(dir).map_err(|e| format!("T3:{e}"))?;
+                let t3 = times_by_name(dir).map_err(|e| format!("T3:{e}"))?;
+                step("T3", t3);
                 println!("{key}_LIST_OPEN={}", relation(t2, t3));
                 pause();
                 write_file(&format!("{dir}\\late.txt"), b"LATE")
                     .map_err(|e| format!("CREATE:{e}"))?;
                 pause();
-                let t4 = atime_by_name(dir).map_err(|e| format!("T4:{e}"))?;
+                let t4 = times_by_name(dir).map_err(|e| format!("T4:{e}"))?;
+                step("T4", t4);
                 println!("{key}_CREATE={}", relation(t3, t4));
                 pause();
                 // Not a restarting query: a restart lists the directory
@@ -7744,9 +7793,11 @@ mod win {
                     .map_err(|e| format!("LISTING:{e}"))?;
                 println!("{key}_NAMES={}", names.join(","));
                 pause();
-                let t5 = atime_by_name(dir).map_err(|e| format!("T5:{e}"))?;
+                let t5 = times_by_name(dir).map_err(|e| format!("T5:{e}"))?;
+                step("T5", t5);
                 println!("{key}_LISTING={}", relation(t4, t5));
-                let t6 = atime_by_handle(lister).map_err(|e| format!("T6:{e}"))?;
+                let t6 = times_by_handle(lister).map_err(|e| format!("T6:{e}"))?;
+                step("T6", t6);
                 println!("{key}_HANDLE_AFTER_LISTING={}", relation(t5, t6));
                 Ok(())
             })();
@@ -7822,6 +7873,13 @@ mod win {
             }
             "listing-access" => {
                 listing_access(&arg(2), &arg(3));
+                std::process::ExitCode::SUCCESS
+            }
+            "times" => {
+                match times_by_name(&arg(3)) {
+                    Ok(times) => println!("{}={times}", arg(2)),
+                    Err(e) => println!("{}={e}", arg(2)),
+                }
                 std::process::ExitCode::SUCCESS
             }
             "crt" => {
