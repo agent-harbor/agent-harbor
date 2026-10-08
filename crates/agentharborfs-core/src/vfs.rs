@@ -11878,7 +11878,8 @@ impl FsCore {
 
     /// Would `std::fs::remove_dir` remove the host directory `path` — the
     /// removal `rmdir` makes in a writable carve-out or an overlay-backed
-    /// cache, and the WinFsp adapter makes in a writable carve-out? It fails
+    /// cache? (The WinFsp adapter passes a carve-out delete to the host,
+    /// which judges it itself.) It fails
     /// for a name that does not exist, a non-directory and a directory with
     /// an entry; a directory link is removed itself, so what its target
     /// holds does not count. Changes nothing.

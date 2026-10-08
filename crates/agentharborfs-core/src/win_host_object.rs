@@ -36,6 +36,7 @@
 //!   <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_id_both_dir_information>
 
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::path::Path;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
@@ -163,6 +164,14 @@ unsafe extern "system" {
         length: u32,
         file_information_class: u32,
     ) -> i32;
+    /// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetinformationfile>
+    fn NtSetInformationFile(
+        file_handle: HANDLE,
+        io_status_block: *mut IoStatusBlock,
+        file_information: *const core::ffi::c_void,
+        length: u32,
+        file_information_class: u32,
+    ) -> i32;
     /// So a failed query surfaces as the Win32 error the caller would see
     /// from the kernel32 equivalent.
     fn RtlNtStatusToDosError(status: i32) -> u32;
@@ -175,6 +184,15 @@ unsafe extern "system" {
 
 /// A handle closed on drop.
 struct Handle(HANDLE);
+
+impl Handle {
+    /// The handle, borrowed for the calls that take one.
+    fn borrow(&self) -> BorrowedHandle<'_> {
+        // SAFETY: `self.0` is a live handle `open` returned, closed only by
+        // `drop`, which the borrow outlives not.
+        unsafe { BorrowedHandle::borrow_raw(self.0) }
+    }
+}
 
 impl Drop for Handle {
     fn drop(&mut self) {
@@ -241,11 +259,15 @@ pub fn query(path: &Path) -> std::io::Result<HostObject> {
         0,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
     )?;
-    query_handle(handle.0)
+    query_handle(handle.borrow())
 }
 
-/// [`query`] on the handle it opened.
-fn query_handle(handle: HANDLE) -> std::io::Result<HostObject> {
+/// [`query`] on a handle already open on the object (any access: an
+/// object's attributes are readable through every handle). The WinFsp adapter
+/// asks its own handle on an object it holds open, which answers while a
+/// delete is pending on the object and an open of its name fails.
+pub fn query_handle(handle: BorrowedHandle<'_>) -> std::io::Result<HostObject> {
+    let handle: HANDLE = handle.as_raw_handle();
     // `u64` storage keeps the structure 8-aligned; room for a short name so
     // most queries return `STATUS_SUCCESS`.
     let mut storage = [0u64; 64];
@@ -812,10 +834,7 @@ pub fn delete_state(path: &Path) -> DeleteState {
 /// to mark it — a read-only file, a non-empty directory, an open that does
 /// not share delete — is returned, and nothing is marked.
 pub fn mark_for_delete(path: &Path) -> std::io::Result<DeleteState> {
-    use windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle;
     const DELETE: u32 = 0x0001_0000;
-    /// `FileDispositionInfo` (`FILE_INFO_BY_HANDLE_CLASS`).
-    const FILE_DISPOSITION_INFO: i32 = 4;
     let handle = match open(
         path,
         DELETE | SYNCHRONIZE,
@@ -829,19 +848,7 @@ pub fn mark_for_delete(path: &Path) -> std::io::Result<DeleteState> {
             };
         }
     };
-    let delete: u8 = 1;
-    // SAFETY: `handle` is live; the buffer is one BOOLEAN.
-    let ok = unsafe {
-        SetFileInformationByHandle(
-            handle.0,
-            FILE_DISPOSITION_INFO,
-            (&delete as *const u8).cast(),
-            1,
-        )
-    };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    set_delete_disposition(handle.borrow(), true).map_err(status_error)?;
     drop(handle);
     Ok(delete_state(path))
 }
@@ -906,66 +913,147 @@ pub enum HostRenameError {
 }
 
 /// Rename the host object at `from` to `to` (both absolute) as a program's
-/// `FileRenameInformation` does on the host — replacing an object at `to`
-/// only when `replace_if_exists`, and then by the host file system's own
-/// rules: `NtSetInformationFile(FileRenameInformation)` on a `DELETE` open of
-/// `from` (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information>).
-/// What a passthrough of a writable carve-out does for a sandboxed rename
+/// rename does on the host — with the caller's `FILE_RENAME_*` `flags`
+/// (`FILE_RENAME_REPLACE_IF_EXISTS`, `FILE_RENAME_POSIX_SEMANTICS`,
+/// `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`), so an object at `to` is replaced
+/// only when asked, and then by the host file system's own rules — on a
+/// `DELETE` open of `from` ([`rename_handle_as_host`]). What a passthrough of
+/// a writable carve-out does for a sandboxed rename
 /// (`Local-Sandboxing-on-Windows.md` § 5.2 row 4): the host decides, and its
 /// `NTSTATUS` is the answer.
-pub fn rename_as_host(
-    from: &Path,
-    to: &Path,
-    replace_if_exists: bool,
-) -> Result<(), HostRenameError> {
+pub fn rename_as_host(from: &Path, to: &Path, flags: u32) -> Result<(), HostRenameError> {
     const DELETE: u32 = 0x0001_0000;
-    /// `FileRenameInformation` (`FILE_INFORMATION_CLASS`).
-    const FILE_RENAME_INFORMATION: u32 = 10;
-    #[link(name = "ntdll")]
-    unsafe extern "system" {
-        fn NtSetInformationFile(
-            file_handle: HANDLE,
-            io_status_block: *mut IoStatusBlock,
-            file_information: *const core::ffi::c_void,
-            length: u32,
-            file_information_class: u32,
-        ) -> i32;
-    }
     let handle = open(
         from,
         DELETE | SYNCHRONIZE,
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
     )
     .map_err(HostRenameError::Open)?;
-    // FILE_RENAME_INFORMATION (x64): ReplaceIfExists @0, RootDirectory @8
-    // (NULL), FileNameLength @16 (bytes), FileName @20 — an NT path.
+    rename_handle_as_host(handle.borrow(), to, flags).map_err(HostRenameError::Status)
+}
+
+/// [`rename_as_host`] through `handle`, a handle with `DELETE` access already
+/// open on the object: the rename a program makes through its own handle,
+/// judged by the host with what that handle holds — a delete pending on the
+/// object refuses it, where an open of the name would fail before the rename
+/// is asked. `NtSetInformationFile(FileRenameInformation)` when `flags` asks
+/// for no more than replacing, `FileRenameInformationEx` with `flags`
+/// otherwise (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information>).
+/// The host's `NTSTATUS` on failure.
+pub fn rename_handle_as_host(handle: BorrowedHandle<'_>, to: &Path, flags: u32) -> Result<(), i32> {
+    /// `FileRenameInformation` / `FileRenameInformationEx`
+    /// (`FILE_INFORMATION_CLASS`).
+    const FILE_RENAME_INFORMATION: u32 = 10;
+    const FILE_RENAME_INFORMATION_EX: u32 = 65;
+    /// `FILE_RENAME_REPLACE_IF_EXISTS`.
+    const FILE_RENAME_REPLACE_IF_EXISTS: u32 = 0x1;
+    // FILE_RENAME_INFORMATION (x64): ReplaceIfExists (a BOOLEAN) or, in the
+    // Ex class, Flags (a ULONG) @0, RootDirectory @8 (NULL), FileNameLength
+    // @16 (bytes), FileName @20 — an NT path.
     let mut nt_name: Vec<u16> = r"\??\".encode_utf16().collect();
     nt_name.extend(to.as_os_str().encode_wide());
     let mut buf = vec![0u8; (20 + nt_name.len() * 2 + 2).max(24)];
-    buf[0] = u8::from(replace_if_exists);
+    let class = if flags & !FILE_RENAME_REPLACE_IF_EXISTS == 0 {
+        buf[0] = u8::from(flags & FILE_RENAME_REPLACE_IF_EXISTS != 0);
+        FILE_RENAME_INFORMATION
+    } else {
+        buf[0..4].copy_from_slice(&flags.to_le_bytes());
+        FILE_RENAME_INFORMATION_EX
+    };
     buf[16..20].copy_from_slice(&((nt_name.len() * 2) as u32).to_le_bytes());
     for (i, unit) in nt_name.iter().enumerate() {
         buf[20 + i * 2..22 + i * 2].copy_from_slice(&unit.to_le_bytes());
     }
+    set_information(handle, &buf, class)
+}
+
+/// `NtSetInformationFile(handle, …, class)` with `info`: the host's
+/// `NTSTATUS` when it fails.
+fn set_information(handle: BorrowedHandle<'_>, info: &[u8], class: u32) -> Result<(), i32> {
     let mut iosb = IoStatusBlock {
         status: 0,
         information: 0,
     };
-    // SAFETY: `handle` is live and `buf` is a FILE_RENAME_INFORMATION of
-    // its length.
+    // SAFETY: the borrowed handle is live for the call, and `info` is a
+    // structure of `class`, of its length.
     let status = unsafe {
         NtSetInformationFile(
-            handle.0,
+            handle.as_raw_handle(),
             &mut iosb,
-            buf.as_ptr().cast(),
-            buf.len() as u32,
-            FILE_RENAME_INFORMATION,
+            info.as_ptr().cast(),
+            info.len() as u32,
+            class,
         )
     };
     if status < 0 {
-        return Err(HostRenameError::Status(status));
+        return Err(status);
     }
     Ok(())
+}
+
+/// `FileDispositionInformation` (`FILE_INFORMATION_CLASS`).
+const FILE_DISPOSITION_INFORMATION_CLASS: u32 = 13;
+/// `FileDispositionInformationEx` (`FILE_INFORMATION_CLASS`).
+const FILE_DISPOSITION_INFORMATION_EX_CLASS: u32 = 64;
+/// `FILE_DISPOSITION_DELETE` (`ntddk.h`).
+const FILE_DISPOSITION_DELETE: u32 = 0x0001;
+/// `FILE_DISPOSITION_POSIX_SEMANTICS` (`ntddk.h`).
+const FILE_DISPOSITION_POSIX_SEMANTICS: u32 = 0x0002;
+/// `FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE` (`ntddk.h`).
+const FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0010;
+
+/// Set (`delete`) or cancel the delete of the object `handle` is open on, as
+/// a program's `FileDispositionInformation` does on the host
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information>);
+/// `handle` needs `DELETE` access. The delete belongs to the object, not to
+/// the handle: set, the object is delete-pending — every open of its name
+/// fails `STATUS_DELETE_PENDING` — until the last handle of any open of it is
+/// closed, and a cancel through any handle cancels it. The host judges the
+/// call and its `NTSTATUS` is returned on failure: `STATUS_CANNOT_DELETE` for
+/// a read-only file or a running image, `STATUS_DIRECTORY_NOT_EMPTY` for a
+/// directory with entries.
+pub fn set_delete_disposition(handle: BorrowedHandle<'_>, delete: bool) -> Result<(), i32> {
+    // FILE_DISPOSITION_INFORMATION: one BOOLEAN.
+    set_information(
+        handle,
+        &[u8::from(delete)],
+        FILE_DISPOSITION_INFORMATION_CLASS,
+    )
+}
+
+/// Delete the object `handle` (a handle with `DELETE` access) is open on: its
+/// name goes when `handle` is closed, even while other handles still hold the
+/// object — a POSIX-semantics `FileDispositionInformationEx`
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>)
+/// that ignores the read-only attribute, as the delete was judged when it was
+/// asked for. What a file system does at the last cleanup of an object a
+/// program deleted, while handles of its own may still hold the object. A
+/// file system without POSIX semantics (`STATUS_INVALID_PARAMETER`, as FAT
+/// answers) gets a classic disposition, and the object goes with the last
+/// handle. The host's `NTSTATUS` on failure (a directory that is not empty).
+pub fn unlink_at_close(handle: BorrowedHandle<'_>) -> Result<(), i32> {
+    /// `STATUS_INVALID_PARAMETER`.
+    const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
+    /// `STATUS_NOT_SUPPORTED`.
+    const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BB_u32 as i32;
+    let flags = FILE_DISPOSITION_DELETE
+        | FILE_DISPOSITION_POSIX_SEMANTICS
+        | FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE;
+    // NTFS keeps a classic delete already pending on the object as it is:
+    // POSIX semantics asked for then do not take the name at this handle's
+    // close (measured, `a_handle_carries_the_delete_of_its_object`). The
+    // classic delete is cancelled first, so the POSIX one is the object's.
+    let _ = set_delete_disposition(handle, false);
+    match set_information(
+        handle,
+        &flags.to_le_bytes(),
+        FILE_DISPOSITION_INFORMATION_EX_CLASS,
+    ) {
+        Err(STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED) => {
+            set_delete_disposition(handle, true)
+        }
+        result => result,
+    }
 }
 
 #[cfg(test)]
@@ -1131,22 +1219,9 @@ mod tests {
     /// Mark `path` for deletion through `handle` (`FileDispositionInfo`),
     /// or cancel it.
     fn set_disposition(handle: &Handle, delete: bool) {
-        let flag = u8::from(delete);
-        // SAFETY: `handle` is live; the buffer is one BOOLEAN.
-        let ok = unsafe {
-            windows_sys::Win32::Storage::FileSystem::SetFileInformationByHandle(
-                handle.0,
-                4,
-                (&flag as *const u8).cast(),
-                1,
-            )
-        };
-        assert_ne!(
-            ok,
-            0,
-            "FileDispositionInfo: {}",
-            std::io::Error::last_os_error()
-        );
+        if let Err(status) = set_delete_disposition(handle.borrow(), delete) {
+            panic!("FileDispositionInformation: {status:#010x}");
+        }
     }
 
     /// NTFS keeps the delete of the object, not of an open: marked while
@@ -1236,5 +1311,73 @@ mod tests {
         std::fs::write(full.join("x.txt"), b"X").unwrap();
         assert!(mark_for_delete(&full).is_err());
         assert_eq!(delete_state(&full), DeleteState::Present);
+    }
+
+    /// The calls a passthrough makes on its own handle on an object: the
+    /// host judges a disposition (`STATUS_CANNOT_DELETE` for a read-only
+    /// file, `STATUS_DIRECTORY_NOT_EMPTY`); a delete-pending object is still
+    /// read through a handle, and a rename through the handle that holds the
+    /// delete is refused; and `unlink_at_close` takes the name when its
+    /// handle closes, though another handle still holds the object.
+    #[test]
+    fn a_handle_carries_the_delete_of_its_object() {
+        const DELETE: u32 = 0x0001_0000;
+        const STATUS_CANNOT_DELETE: i32 = 0xC000_0121_u32 as i32;
+        const STATUS_DIRECTORY_NOT_EMPTY: i32 = 0xC000_0101_u32 as i32;
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        let read_only = dir.path().join("ro.txt");
+        std::fs::write(&read_only, b"R").unwrap();
+        set_attributes(&read_only, 0x1).unwrap();
+        let handle = hold(&read_only, DELETE);
+        assert_eq!(
+            set_delete_disposition(handle.borrow(), true),
+            Err(STATUS_CANNOT_DELETE)
+        );
+        drop(handle);
+        set_attributes(&read_only, 0x80).unwrap();
+        let full = dir.path().join("full");
+        std::fs::create_dir(&full).unwrap();
+        std::fs::write(full.join("x.txt"), b"X").unwrap();
+        let handle = hold(&full, DELETE);
+        assert_eq!(
+            set_delete_disposition(handle.borrow(), true),
+            Err(STATUS_DIRECTORY_NOT_EMPTY)
+        );
+        drop(handle);
+
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, b"FILE").unwrap();
+        let keeper = hold(&file, FILE_READ_ATTRIBUTES);
+        let marker = hold(&file, DELETE);
+        set_delete_disposition(marker.borrow(), true).expect("the disposition");
+        assert_eq!(delete_state(&file), DeleteState::Pending);
+        assert_eq!(
+            query_handle(keeper.borrow()).expect("read through a handle").size,
+            4
+        );
+        assert!(
+            rename_handle_as_host(marker.borrow(), &dir.path().join("moved.txt"), 0).is_err(),
+            "a delete-pending file is not renamed through its handle"
+        );
+        assert!(!dir.path().join("moved.txt").exists());
+        // The last cleanup's delete: the name goes as the handle closes.
+        unlink_at_close(marker.borrow()).expect("unlink");
+        drop(marker);
+        assert_eq!(delete_state(&file), DeleteState::Gone);
+        assert_eq!(query_handle(keeper.borrow()).expect("still held").size, 4);
+        drop(keeper);
+
+        // An ordinary rename through a handle replaces only as asked.
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        std::fs::write(&a, b"A").unwrap();
+        std::fs::write(&b, b"B").unwrap();
+        let handle = hold(&a, DELETE);
+        assert!(rename_handle_as_host(handle.borrow(), &b, 0).is_err());
+        rename_handle_as_host(handle.borrow(), &b, 0x1).expect("replace");
+        drop(handle);
+        assert_eq!(std::fs::read(&b).unwrap(), b"A");
+        assert!(!a.exists());
     }
 }

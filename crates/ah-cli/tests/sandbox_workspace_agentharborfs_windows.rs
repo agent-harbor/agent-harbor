@@ -12088,9 +12088,94 @@ fn delete_pending_cases() -> Vec<(String, String, bool, PendingAtRead)> {
 /// closed by that change).
 #[test]
 fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() {
-    const TEST: &str = "a_delete_pending_workspace_object_reads_as_on_the_host";
+    delete_pending_reads_as_on_the_host(
+        "a_delete_pending_workspace_object_reads_as_on_the_host",
+        DeletePendingPlace::Workspace,
+    );
+}
+
+/// **A writable carve-out object with a delete pending reads as on the host,
+/// to every process, and goes when the host would** (`Local-Sandboxing-on-Windows.md`
+/// § 1.2, § 5.2 row 4: a `--mount-rw` carve-out is direct host read/write, so
+/// a delete there is the host's).
+///
+/// The cases, calls and comparison of
+/// [`e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host`],
+/// in a carve-out instead of the workspace, on both transports — on each, a
+/// carve-out object is reached through the AgentHarborFS WinFsp volume, which
+/// passes it through to the host. Every answer is compared with a host run of
+/// the probe on identical objects, and which names are left in the carve-out
+/// once every handle is closed with which the host run left.
+///
+/// Until 2026-10-08 the WinFsp adapter made a carve-out delete at the close of
+/// the open that set it, with `std::fs::remove_file` / `remove_dir` on the
+/// host path, and so 198 of the 651 results differed on each transport at
+/// fd8c6ddce (agent-harbor-pm
+/// `issues/2026-10-08-a-delete-in-a-carve-out-is-made-at-the-marking-opens-close.md`):
+/// with another open holding the object the name read as gone, a create took
+/// it, a cancel through the other open was lost, a directory stayed once
+/// every handle was closed, and a rename through the handle that held the
+/// delete succeeded.
+#[test]
+fn e2e_windows_sandbox_a_delete_pending_carveout_object_reads_as_on_the_host() {
+    delete_pending_reads_as_on_the_host(
+        "a_delete_pending_carveout_object_reads_as_on_the_host",
+        DeletePendingPlace::Carveout,
+    );
+}
+
+/// Where [`delete_pending_reads_as_on_the_host`] puts its objects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeletePendingPlace {
+    /// The workspace: a delete is the session's, and the host workspace is
+    /// unchanged.
+    Workspace,
+    /// A `--mount-rw` carve-out: a delete is the host's.
+    Carveout,
+}
+
+/// The pm issue a `drive_alias_probe delete-pending` result that does not
+/// yet read as on the host is recorded in, for objects in `place` and the
+/// result `key` the host answers `want`; `None` for every result that must.
+fn delete_pending_known_gap(
+    place: DeletePendingPlace,
+    key: &str,
+    want: &str,
+) -> Option<&'static str> {
+    const DELETE_PENDING_RENAME: &str = "agent-harbor-pm issues/2026-10-08-a-delete-pending-directory-renamed-through-its-handle-is-refused-where-ntfs-says-not-found.md";
+    match place {
+        // The session refuses a delete-pending directory's rename through
+        // its handle `ERROR_ACCESS_DENIED`, as ReFS does, where NTFS says
+        // `ERROR_FILE_NOT_FOUND`.
+        DeletePendingPlace::Workspace if key == "DP_D_SELF_RENAME_HELD" && want == "ERR:2" => {
+            Some(DELETE_PENDING_RENAME)
+        }
+        DeletePendingPlace::Workspace => None,
+        DeletePendingPlace::Carveout => carveout_delete_pending_known_gap(key, want),
+    }
+}
+
+/// [`delete_pending_known_gap`] in a carve-out.
+fn carveout_delete_pending_known_gap(key: &str, want: &str) -> Option<&'static str> {
+    const CARVE_OUT_RENAME: &str = "agent-harbor-pm issues/2026-10-08-a-rename-in-a-carve-out-is-judged-by-the-winfsp-volume-not-by-the-host.md";
+    // A `MoveFileExW` without replace onto an existing name: the WinFsp
+    // volume refuses it `ERROR_ACCESS_DENIED` before the host is asked.
+    if key.ends_with("_MOVE_TO") {
+        return Some(CARVE_OUT_RENAME);
+    }
+    // The listing of an ordinary empty directory (the host lists nothing).
+    if key.ends_with("_IN_LIST") && want == "OK" {
+        return Some(EMPTY_DIR_OUTSIDE);
+    }
+    None
+}
+
+/// The body of the delete-pending e2e tests: `drive_alias_probe
+/// delete-pending` on objects in `place`, on the host and in a session on
+/// each transport, every result compared.
+fn delete_pending_reads_as_on_the_host(test: &str, place: DeletePendingPlace) {
     let Some(control_path) = resolve_agentharborfs_control_path() else {
-        skip(TEST, "AgentHarborFS WinFsp host not available");
+        skip(test, "AgentHarborFS WinFsp host not available");
         return;
     };
     let ah = ah_binary_path();
@@ -12113,6 +12198,15 @@ fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() 
         }
         std::fs::write(dir.join(SPARE), b"spare").expect("seed spare");
     };
+    // Which of the seeded names are in `dir`.
+    let names_in = |dir: &std::path::Path| -> Vec<(String, bool)> {
+        cases
+            .iter()
+            .map(|(_, name, _, _)| name.as_str())
+            .chain([SPARE])
+            .map(|name| (name.to_string(), dir.join(name).symlink_metadata().is_ok()))
+            .collect()
+    };
     // The host's answers, on identical objects.
     let host_dir = fresh_git_workspace();
     seed(host_dir.path());
@@ -12121,6 +12215,7 @@ fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() 
         "DP".as_ref(),
         host_dir.path().as_os_str(),
     ]);
+    let host_left = names_in(host_dir.path());
     let mut violations: Vec<String> = Vec::new();
     let mut contexts: Vec<String> = Vec::new();
     let host_keys: Vec<(&String, &String)> =
@@ -12160,30 +12255,31 @@ fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() 
         ("winfsp", "agentharborfs-winfsp", None),
     ] {
         let workspace = fresh_git_workspace();
-        seed(workspace.path());
+        let carveout = tempfile::tempdir().expect("carve-out tempdir");
+        let objects = match place {
+            DeletePendingPlace::Workspace => workspace.path(),
+            DeletePendingPlace::Carveout => carveout.path(),
+        };
+        seed(objects);
         let script = format!(
             "P={probe}; \"$P\" delete-pending DP {dir}; echo DELETE_PENDING_PROBE_DONE",
             probe = bash_single_quote(&path_for_bash(&probe)),
-            dir = bash_single_quote(&workspace.path().to_string_lossy()),
+            dir = bash_single_quote(&objects.to_string_lossy()),
         );
         let mut cmd = Command::new(&ah);
-        cmd.args([
-            "sandbox",
-            "--fs-snapshots",
-            provider,
-            "--",
-            &bash,
-            "-c",
-            &script,
-        ])
-        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
-        .current_dir(workspace.path());
+        cmd.args(["sandbox", "--fs-snapshots", provider]);
+        if place == DeletePendingPlace::Carveout {
+            cmd.arg("--mount-rw").arg(carveout.path());
+        }
+        cmd.args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
         if let Some(net) = safety_net {
             cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
         }
         let output = bounded_command::output_bounded(cmd);
         let capture = write_sandbox_capture_log(
-            &format!("{TEST}-{}", label.replace('/', "-")),
+            &format!("{test}-{}", label.replace('/', "-")),
             &output.stdout,
             &output.stderr,
         );
@@ -12194,18 +12290,17 @@ fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() 
             ));
         }
         for (key, want) in &host_keys {
-            const DELETE_PENDING_RENAME: &str = "agent-harbor-pm issues/2026-10-08-a-delete-pending-directory-renamed-through-its-handle-is-refused-where-ntfs-says-not-found.md";
-            if key.as_str() == "DP_D_SELF_RENAME_HELD" && want.as_str() == "ERR:2" {
+            let got = sandboxed.get(*key).map(String::as_str).unwrap_or("<missing>");
+            if got == want.as_str() {
+                continue;
+            }
+            if let Some(issue) = delete_pending_known_gap(place, key, want) {
                 contexts.push(format!(
-                    "({label}) {key}={:?}: the host (NTFS) says ERR:2, a known gap: {DELETE_PENDING_RENAME}",
-                    sandboxed.get(*key)
+                    "({label}) {key}={got}: the host says {want}, a known gap: {issue}"
                 ));
                 continue;
             }
-            let got = sandboxed.get(*key).map(String::as_str).unwrap_or("<missing>");
-            if got != want.as_str() {
-                violations.push(format!("({label}) {key}={got}: the host says {want}"));
-            }
+            violations.push(format!("({label}) {key}={got}: the host says {want}"));
         }
         for key in sandboxed.keys().filter(|k| k.starts_with("DP_")) {
             if !host.contains_key(key) {
@@ -12214,12 +12309,31 @@ fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() 
                 ));
             }
         }
-        // Nothing the session did reached the host workspace.
-        for name in cases.iter().map(|(_, name, _, _)| name.as_str()).chain([SPARE]) {
-            if !workspace.path().join(name).exists() {
-                violations.push(format!(
-                    "({label}) {name} is gone from the host workspace: the session's delete leaked"
-                ));
+        match place {
+            // Nothing the session did reached the host workspace.
+            DeletePendingPlace::Workspace => {
+                for (name, present) in names_in(workspace.path()) {
+                    if !present {
+                        violations.push(format!(
+                            "({label}) {name} is gone from the host workspace: the session's delete leaked"
+                        ));
+                    }
+                }
+            }
+            // The carve-out is the host: it is left as the host run left
+            // its directory.
+            DeletePendingPlace::Carveout => {
+                for ((name, present), (_, on_host)) in
+                    names_in(carveout.path()).into_iter().zip(&host_left)
+                {
+                    if present != *on_host {
+                        violations.push(format!(
+                            "({label}) {name} is {} in the carve-out once every handle is closed; the host run left it {}",
+                            if present { "present" } else { "gone" },
+                            if *on_host { "present" } else { "gone" },
+                        ));
+                    }
+                }
             }
         }
         contexts.push(format!(
@@ -12234,10 +12348,10 @@ fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() 
                 .join("\n")
         ));
     }
-    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    diag(&format!("[{test}]\n{}", contexts.join("\n")));
     assert!(
         violations.is_empty(),
-        "{TEST}: {} violation(s):\n{}\n\n{}",
+        "{test}: {} violation(s):\n{}\n\n{}",
         violations.len(),
         violations.join("\n"),
         contexts.join("\n")
