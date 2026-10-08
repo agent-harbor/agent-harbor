@@ -205,6 +205,7 @@ pub fn client_root_for(config: &NativeRootConfig) -> Result<ClientRoot, GateRefu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::measurement::MeasurementRefusal;
 
     /// `measure_running_binary` reads the **real** running binary's path from
@@ -217,6 +218,10 @@ mod tests {
     /// That is a stronger assertion than it looks. A measurer that returned a
     /// constant, read a configuration value, or asked the program for its own
     /// identity could not produce this path.
+    // Unix only: it asserts uid ownership, `/proc` or `/nix/store` facts, and
+    // the crate implements only the Linux Nix-store measurement (no Windows
+    // Authenticode/WDAC arm; see the crate docs), so on Windows it has no subject.
+    #[cfg(unix)]
     #[test]
     fn the_running_binary_is_measured_from_the_path_the_os_reports() {
         let exe = std::env::current_exe().expect("the OS reports the running binary");

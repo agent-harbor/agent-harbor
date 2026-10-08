@@ -558,6 +558,10 @@ mod tests {
     /// directory is owned by this process, `/` is root-owned and unwritable,
     /// and `/tmp` is root-owned and mode `1777` — the configuration a mode-bit
     /// check classifies as resistant and which is not.
+    // Unix only: it asserts uid ownership, `/proc` or `/nix/store` facts, and
+    // the crate implements only the Linux Nix-store measurement (no Windows
+    // Authenticode/WDAC arm; see the crate docs), so on Windows it has no subject.
+    #[cfg(unix)]
     #[test]
     fn the_resistance_predicate_classifies_all_three_real_cases() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -690,6 +694,10 @@ mod tests {
     /// was accepted and only the content was not. Without this case, "the
     /// location check refuses" is equally consistent with a check that refuses
     /// everything.
+    // Unix only: it asserts uid ownership, `/proc` or `/nix/store` facts, and
+    // the crate implements only the Linux Nix-store measurement (no Windows
+    // Authenticode/WDAC arm; see the crate docs), so on Windows it has no subject.
+    #[cfg(unix)]
     #[test]
     fn an_externally_owned_policy_path_passes_the_location_check() {
         let external = Path::new("/proc/version");
@@ -725,6 +733,10 @@ mod tests {
     /// root-owned mode `0666` (foreign-owned but writable) inside `/dev`, which
     /// is root-owned mode `0755` (foreign-owned and unwritable). So the parent
     /// is external and the file is not, and the weaker answer must win.
+    // Unix only: it asserts uid ownership, `/proc` or `/nix/store` facts, and
+    // the crate implements only the Linux Nix-store measurement (no Windows
+    // Authenticode/WDAC arm; see the crate docs), so on Windows it has no subject.
+    #[cfg(unix)]
     #[test]
     fn a_policy_file_is_only_external_when_its_directory_is_too() {
         let store = ExternalFilePinStore::at("/dev/null");

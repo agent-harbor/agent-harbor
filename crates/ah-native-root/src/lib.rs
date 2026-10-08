@@ -212,6 +212,12 @@ mod tests {
     /// `/proc/self/status`'s `Uid:` line and the owner of `/proc/self` are two
     /// independently maintained answers to "who is this process", so agreeing
     /// is evidence rather than a tautology.
+    ///
+    /// Unix only: both sources are uid answers (`MetadataExt::uid` exists only
+    /// in `std::os::unix`), and Windows has neither `/proc` nor numeric uids, so
+    /// the test has no subject there and previously stopped the crate's test
+    /// target from compiling at all on Windows.
+    #[cfg(unix)]
     #[test]
     fn the_uid_reader_agrees_with_an_independent_source() {
         use std::os::unix::fs::MetadataExt;

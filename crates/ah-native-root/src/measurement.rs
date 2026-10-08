@@ -666,6 +666,10 @@ mod tests {
     /// a host configuration it does not control, because a machine with a
     /// writable store is a real (if weaker) deployment and the honest result
     /// there is the refusal.
+    // Unix only: it asserts uid ownership, `/proc` or `/nix/store` facts, and
+    // the crate implements only the Linux Nix-store measurement (no Windows
+    // Authenticode/WDAC arm; see the crate docs), so on Windows it has no subject.
+    #[cfg(unix)]
     #[test]
     fn a_writable_store_root_is_not_a_measurement_source() {
         let dir = tempfile::tempdir().expect("tempdir");
