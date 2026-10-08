@@ -570,6 +570,7 @@ impl ClassificationSpeller {
 /// every reparse point; on Windows it returns a `\\?\` verbatim path, so the
 /// prefix is stripped for a componentwise comparison against the policy roots
 /// (which are stored in their plain drive-letter / UNC spelling).
+#[cfg(target_os = "windows")]
 fn resolve_reparse_target(path: &Path) -> Option<PathBuf> {
     let resolved = std::fs::canonicalize(path).ok()?;
     #[cfg(target_os = "windows")]

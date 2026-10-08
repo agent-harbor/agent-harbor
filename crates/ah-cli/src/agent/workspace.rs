@@ -3252,13 +3252,19 @@ mod tests {
     /// observed 2026-10-07, a prompt to a ZFS-branch session that was not live
     /// failed with "ZFS resume support is not compiled into this REST server",
     /// because `ah-cli`'s `zfs` feature never enabled `ah-rest-server/zfs`.
+    ///
+    /// `ZFS_RESUME_SUPPORTED` is a `const`, so the check is a `const` block: a
+    /// regression fails the test *build* rather than its run, which is earlier
+    /// and is what clippy's `assertions_on_constants` asks for.
     #[cfg(all(feature = "zfs", unix))]
     #[test]
     fn a_zfs_capable_cli_can_resume_zfs_sessions() {
-        assert!(
-            ah_rest_server::resume_machinery::ZFS_RESUME_SUPPORTED,
-            "ah-cli's zfs feature must enable ah-rest-server/zfs"
-        );
+        const {
+            assert!(
+                ah_rest_server::resume_machinery::ZFS_RESUME_SUPPORTED,
+                "ah-cli's zfs feature must enable ah-rest-server/zfs"
+            );
+        }
     }
 
     /// A daemon that answered and refused is already running; telling its
