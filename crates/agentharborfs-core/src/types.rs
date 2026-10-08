@@ -655,6 +655,28 @@ impl LinkKind {
     }
 }
 
+/// What a query of an object **by name** reads
+/// ([`FsCore::queried_by_name`](crate::FsCore::queried_by_name);
+/// `NtQueryInformationByName`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueriedByName {
+    /// The host object that holds the object's metadata, as an absolute
+    /// host path: the lower layer's object for one the branch has not
+    /// changed, its copy in the backstore for one it has, the host's own
+    /// object outside the workspace. `None` for an object of the branch with
+    /// no host object of its own (a link node before anything opened the
+    /// link itself).
+    pub host_object: Option<std::path::PathBuf>,
+    /// A host object on the volume the branch's objects are stored on (the
+    /// backstore root), for what describes a volume rather than an object
+    /// when [`Self::host_object`] is `None`.
+    pub volume_object: Option<std::path::PathBuf>,
+    /// The object's identity as the overlay gives it
+    /// ([`ObjectIdentity::file_index`]); `0` for none (outside the
+    /// workspace the host object's own is reported).
+    pub file_index: u64,
+}
+
 /// Where a Windows interpose open is served from
 /// (`FsCore::fd_open_windows_resolve_target`).
 #[derive(Clone, Debug, PartialEq, Eq)]

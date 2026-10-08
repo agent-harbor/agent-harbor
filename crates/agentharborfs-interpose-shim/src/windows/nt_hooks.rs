@@ -22,6 +22,8 @@
 //!   * `NtOpenFile`       — open existing file/dir
 //!   * `NtQueryAttributesFile`     — stat-style metadata probe
 //!   * `NtQueryFullAttributesFile` — fuller variant of the same
+//!   * `NtQueryInformationByName`  — a stat-class query by name
+//!     (`GetFileInformationByName`, Python's `os.stat`; `super::by_name`)
 //!
 //! Handle-based hooks (`NtSetInformationFile`, `NtQueryInformationFile`,
 //! `NtQueryDirectoryFile{,Ex}`) are deferred to a follow-up: they take a
@@ -1623,6 +1625,195 @@ stackable_hooks::hook! {
         } else {
             status
         }
+    }
+}
+
+/// `STATUS_INFO_LENGTH_MISMATCH`: what the host answers a query by name
+/// whose buffer is shorter than its class's reply (measured on Windows 11
+/// 26200, before it looks the name up).
+const STATUS_INFO_LENGTH_MISMATCH_BY_NAME: NTSTATUS = 0xC000_0004_u32 as i32;
+/// `STATUS_ACCESS_VIOLATION`: a buffer the kernel could not write.
+const STATUS_ACCESS_VIOLATION: NTSTATUS = 0xC000_0005_u32 as i32;
+
+/// The answer to a query by name of the workspace object at `abs_path`, in
+/// information class `class` (whose reply is `out.len()` bytes): the daemon
+/// looks it up as a path query does and gives the host's answer for the
+/// host object behind it (`Request::StatByName`), and the overlay's
+/// identity, attributes and link tag go into it (`super::by_name`).
+fn query_by_name_via_daemon(
+    raw_path: &str,
+    abs_path: &str,
+    class: u32,
+    out: &mut [u8],
+) -> NTSTATUS {
+    const API: &str = "NtQueryInformationByName";
+    let request = Request::stat_by_name(abs_path.to_string(), class, out.len() as u32);
+    match send_daemon_request(request) {
+        Some(Ok(Response::StatByName(answer))) => {
+            let (attributes, reparse_tag) = if answer.link_kind != 0 {
+                (
+                    super::links::link_file_attributes(answer.link_kind),
+                    agentharborfs_proto::messages::reparse_tag_for_link_kind(answer.link_kind),
+                )
+            } else {
+                let is_dir = answer.stat.st_mode & 0o170000 == 0o040000;
+                (
+                    super::links::object_attributes(is_dir, answer.file_attributes),
+                    0,
+                )
+            };
+            super::by_name::fill_reply(
+                class,
+                &super::by_name::ByNameAnswer {
+                    stat: &answer.stat,
+                    attributes,
+                    reparse_tag,
+                    file_index: answer.file_index,
+                    host_reply: &answer.host_reply,
+                    host_reply_is_object: answer.host_reply_is_object,
+                },
+                out,
+            );
+            log_hook_str(
+                API,
+                Some(raw_path),
+                Some(abs_path),
+                "StatByName",
+                Outcome::Ok,
+            );
+            STATUS_SUCCESS
+        }
+        Some(Ok(ref resp @ Response::Error(_))) => {
+            let status = daemon_error_to_ntstatus(resp);
+            log_hook_str(
+                API,
+                Some(raw_path),
+                Some(abs_path),
+                "StatByName",
+                Outcome::Error(status as u32),
+            );
+            status
+        }
+        Some(Ok(_)) => {
+            log_hook_str(
+                API,
+                Some(raw_path),
+                Some(abs_path),
+                "StatByName",
+                Outcome::Error(STATUS_UNSUCCESSFUL as u32),
+            );
+            STATUS_UNSUCCESSFUL
+        }
+        Some(Err(_)) | None => {
+            log_hook_str(
+                API,
+                Some(raw_path),
+                Some(abs_path),
+                "StatByName",
+                Outcome::Error(STATUS_DAEMON_UNREACHABLE as u32),
+            );
+            STATUS_DAEMON_UNREACHABLE
+        }
+    }
+}
+
+// `NtQueryInformationByName`: a metadata query of a path, with no handle
+// the caller sees (`super::by_name`). `kernelbase!GetFileInformationByName`
+// is a wrapper whose only call is this one (disassembled on Windows 11
+// 26200), and it runs from `call_next!` outside the re-entrancy guard, so
+// hooking this layer covers it and a direct caller alike, each query once;
+// a hook at both layers would answer a kernelbase query twice.
+//
+// A workspace path is answered from the daemon (route-or-fail, as
+// `NtQueryFullAttributesFile` is), and so is a host path on a drive the
+// § 5.8 map redirects, unless the session respells read-only passthrough
+// past the map (§ 5.10), in which case the kernel answers it from the host
+// volume; anything else goes to the kernel. No HANDLE is produced, so no
+// containment guard applies. Until 2026-10-07 no hook existed: the kernel looked a workspace
+// path up through the device map on the AgentHarborFS volume, which
+// answered "not found", so Python's `os.stat` saw no workspace file
+// (agent-harbor-pm
+// `issues/2026-10-07-getfileinformationbyname-of-a-workspace-file-fails-not-found.md`).
+stackable_hooks::hook! {
+    unsafe fn NtQueryInformationByName(
+        ObjectAttributes: *const OBJECT_ATTRIBUTES,
+        IoStatusBlock: *mut IO_STATUS_BLOCK,
+        FileInformation: *mut core::ffi::c_void,
+        Length: u32,
+        FileInformationClass: u32
+    ) -> NTSTATUS => agentharborfs_NtQueryInformationByName {
+        let raw_path = match object_attributes_path(ObjectAttributes) {
+            Some(p) => p,
+            None => return stackable_hooks::call_next!(
+                ObjectAttributes, IoStatusBlock, FileInformation, Length, FileInformationClass
+            ),
+        };
+
+        if nt_should_skip_path(&raw_path) {
+            log_hook_str("NtQueryInformationByName", Some(&raw_path), None, "skip", Outcome::Ok);
+            return stackable_hooks::call_next!(
+                ObjectAttributes, IoStatusBlock, FileInformation, Length, FileInformationClass
+            );
+        }
+
+        let abs_path = match super::workspace_absolute(&raw_path) {
+            Some(p) => p,
+            None => {
+                if let Some(respelled) = super::nt_passthrough_respelling(&raw_path)
+                    .and_then(|s| unsafe { respell_object_attributes(ObjectAttributes, &s) })
+                {
+                    log_hook_str("NtQueryInformationByName", Some(&raw_path), None, "passthrough-respelled", Outcome::Ok);
+                    return stackable_hooks::call_next!(
+                        &respelled.object_attributes as *const OBJECT_ATTRIBUTES,
+                        IoStatusBlock, FileInformation, Length, FileInformationClass
+                    );
+                }
+                // A host object on a drive the § 5.8 map redirects (a
+                // carve-out, a read-only directory beside the workspace)
+                // is reached by the kernel through the AgentHarborFS
+                // volume, which does not implement these classes: the
+                // daemon, outside the map, asks the host instead.
+                match super::on_redirected_drive(&raw_path)
+                    .then(|| super::canonicalize_for_daemon(&raw_path))
+                    .flatten()
+                {
+                    Some(host_path) => host_path,
+                    None => {
+                        log_hook_str("NtQueryInformationByName", Some(&raw_path), None, "passthrough", Outcome::Ok);
+                        return stackable_hooks::call_next!(
+                            ObjectAttributes, IoStatusBlock, FileInformation, Length, FileInformationClass
+                        );
+                    }
+                }
+            }
+        };
+
+        // The call's own checks come before the lookup, as on the host: a
+        // class it does not take, then a buffer too short for the class.
+        let Some(size) = super::by_name::reply_size(FileInformationClass) else {
+            log_hook_str("NtQueryInformationByName", Some(&raw_path), Some(&abs_path), "StatByName", Outcome::Error(STATUS_INVALID_PARAMETER as u32));
+            return STATUS_INVALID_PARAMETER;
+        };
+        if (Length as usize) < size {
+            log_hook_str("NtQueryInformationByName", Some(&raw_path), Some(&abs_path), "StatByName", Outcome::Error(STATUS_INFO_LENGTH_MISMATCH_BY_NAME as u32));
+            return STATUS_INFO_LENGTH_MISMATCH_BY_NAME;
+        }
+        if FileInformation.is_null() || IoStatusBlock.is_null() {
+            log_hook_str("NtQueryInformationByName", Some(&raw_path), Some(&abs_path), "StatByName", Outcome::Error(STATUS_ACCESS_VIOLATION as u32));
+            return STATUS_ACCESS_VIOLATION;
+        }
+
+        let mut reply = vec![0u8; size];
+        let status = query_by_name_via_daemon(&raw_path, &abs_path, FileInformationClass, &mut reply);
+        if status >= 0 {
+            // SAFETY: the caller's buffer is `Length >= size` bytes, and the
+            // IO_STATUS_BLOCK is the caller's.
+            unsafe {
+                std::ptr::copy_nonoverlapping(reply.as_ptr(), FileInformation as *mut u8, size);
+                write_iosb(IoStatusBlock, STATUS_SUCCESS, size);
+            }
+        }
+        status
     }
 }
 

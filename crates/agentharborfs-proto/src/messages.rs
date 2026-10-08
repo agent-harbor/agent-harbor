@@ -301,6 +301,16 @@ pub enum Request {
     /// Added at the END of the union so existing variant selectors are
     /// byte-stable.
     ShareOpen((Vec<u8>, ShareOpenRequest)),
+    /// A query of a workspace object **by name** — `NtQueryInformationByName`,
+    /// under `GetFileInformationByName` and CPython ≥ 3.12's `os.stat`
+    /// (`Local-Sandboxing-on-Windows.md` § 1.2): the object as a path query
+    /// finds it, and the host's answer to the same query of the host object
+    /// that holds its metadata ([`StatByNameResponse`]). Nothing is opened
+    /// or copied up.
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable.
+    StatByName((Vec<u8>, StatByNameRequest)),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -513,6 +523,10 @@ pub enum Response {
     SetSharedDelete(SetSharedDeleteResponse),
     /// Reply to [`Request::ShareOpen`].
     ShareOpen(ShareOpenResponse),
+    /// Reply to [`Request::StatByName`]. Behind an `Arc` (SSZ encodes it
+    /// as the payload itself) so it does not grow every `Response`: it
+    /// carries a whole `StatData` and the host's reply.
+    StatByName(std::sync::Arc<StatByNameResponse>),
 }
 
 /// Error response
@@ -1143,6 +1157,42 @@ pub struct ShareOpenRequest {
 pub struct ShareOpenResponse {
     /// The shared open's id ([`PassedHandleShare::share_id`]).
     pub share_id: u64,
+}
+
+/// [`Request::StatByName`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct StatByNameRequest {
+    /// The workspace path queried (a final link is not followed).
+    pub path: Vec<u8>,
+    /// The `FILE_INFORMATION_CLASS` asked: `FileStatInformation` (68),
+    /// `FileStatLxInformation` (70), `FileCaseSensitiveInformation` (71) or
+    /// `FileStatBasicInformation` (77).
+    pub class: u32,
+    /// The size of that class's reply, in bytes.
+    pub length: u32,
+}
+
+/// [`Response::StatByName`] payload.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct StatByNameResponse {
+    /// The object as a path query reports it ([`LstatResponse::stat`]).
+    pub stat: StatData,
+    /// Its attributes as a path query reports them
+    /// ([`LstatResponse::file_attributes`]).
+    pub file_attributes: u32,
+    /// Its `LINK_KIND_*` wire code when it is a link, else 0.
+    pub link_kind: u8,
+    /// Its identity as the overlay gives it — the file index an open of it
+    /// reports ([`FdOpenWindowsResponse::file_index`]); 0 for none.
+    pub file_index: u64,
+    /// The host's reply to the request's query of the host object that
+    /// holds the object's metadata (the lower layer's object, or its copy in
+    /// the backstore) — or, when [`Self::host_reply_is_object`] is false, of
+    /// an object on the volume the branch is stored on, for the fields that
+    /// describe a volume. Empty when the host answered neither.
+    pub host_reply: Vec<u8>,
+    /// Whether [`Self::host_reply`] describes the object itself.
+    pub host_reply_is_object: bool,
 }
 
 /// Windows unknown-HANDLE resolution query payload (M3.10).
@@ -3330,6 +3380,19 @@ impl Request {
         ))
     }
 
+    /// [`Request::StatByName`]: query `path` by name in information class
+    /// `class`, whose reply is `length` bytes.
+    pub fn stat_by_name(path: String, class: u32, length: u32) -> Self {
+        Self::StatByName((
+            b"1".to_vec(),
+            StatByNameRequest {
+                path: path.into_bytes(),
+                class,
+                length,
+            },
+        ))
+    }
+
     /// Construct a `ResolveUnknownHandle` request (M3.10).  See the
     /// request struct docs for the call-site contract.
     pub fn resolve_unknown_handle(handle: u64) -> Self {
@@ -3826,6 +3889,11 @@ impl Response {
     /// Reply to [`Request::ShareOpen`].
     pub fn share_open(share_id: u64) -> Self {
         Self::ShareOpen(ShareOpenResponse { share_id })
+    }
+
+    /// Reply to [`Request::StatByName`].
+    pub fn stat_by_name(response: StatByNameResponse) -> Self {
+        Self::StatByName(std::sync::Arc::new(response))
     }
 
     /// Bulk-list reply for [`Request::ListCrossProcessHandlesForPid`]

@@ -393,6 +393,132 @@ unsafe extern "system" {
     ) -> i32;
 }
 
+/// `NtQueryInformationByName` (`ntifs.h`; Windows 10 1709 and later),
+/// looked up at run time so a system without it fails the query, not the
+/// load of the module.
+type NtQueryInformationByNameFn = unsafe extern "system" fn(
+    object_attributes: *const ObjectAttributes,
+    io_status_block: *mut IoStatusBlock,
+    file_information: *mut core::ffi::c_void,
+    length: u32,
+    file_information_class: u32,
+) -> i32;
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+struct ObjectAttributes {
+    length: u32,
+    root_directory: HANDLE,
+    object_name: *const UnicodeString,
+    attributes: u32,
+    security_descriptor: *const core::ffi::c_void,
+    security_quality_of_service: *const core::ffi::c_void,
+}
+
+/// `OBJ_CASE_INSENSITIVE`: how the Win32 layer names every file.
+const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+/// `STATUS_NOT_IMPLEMENTED`: what a query reports when the system has no
+/// `NtQueryInformationByName`.
+const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002_u32 as i32;
+
+fn nt_query_information_by_name() -> Option<NtQueryInformationByNameFn> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    static ENTRY: std::sync::OnceLock<Option<NtQueryInformationByNameFn>> =
+        std::sync::OnceLock::new();
+    *ENTRY.get_or_init(|| {
+        let module: Vec<u16> = "ntdll.dll".encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: `module` is NUL-terminated; ntdll is loaded in every process.
+        let ntdll = unsafe { GetModuleHandleW(module.as_ptr()) };
+        if ntdll.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated export name of a loaded module.
+        let entry = unsafe { GetProcAddress(ntdll, c"NtQueryInformationByName".as_ptr().cast()) }?;
+        // SAFETY: the export has this signature (`ntifs.h`).
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQueryInformationByNameFn>(
+                entry,
+            )
+        })
+    })
+}
+
+/// The NT name of the absolute Win32 path `path`: `\??\C:\…` (a `\\?\`
+/// prefix respelled, a UNC path as `\??\UNC\server\share\…`).
+fn nt_name_of(path: &Path) -> Vec<u16> {
+    let text = path.as_os_str().to_string_lossy();
+    let nt = if let Some(rest) = text.strip_prefix(r"\\?\") {
+        format!(r"\??\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\") {
+        format!(r"\??\UNC\{rest}")
+    } else {
+        format!(r"\??\{text}")
+    };
+    nt.encode_utf16().collect()
+}
+
+/// What `NtQueryInformationByName` reports for the host object at `path`
+/// (absolute; a final link is not followed, as by name it never is), in the
+/// information class `class` — `FileStatInformation` (68),
+/// `FileStatLxInformation` (70), `FileCaseSensitiveInformation` (71),
+/// `FileStatBasicInformation` (77) — into a buffer of `length` bytes:
+/// `Ok` with the reply, or `Err` with the `NTSTATUS` the host answered.
+/// One system call and no handle of the caller's: the object is not opened
+/// for anything a sandboxed open would copy it up for.
+/// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryinformationbyname>
+pub fn query_by_name(path: &Path, class: u32, length: usize) -> Result<Vec<u8>, i32> {
+    let Some(query) = nt_query_information_by_name() else {
+        return Err(STATUS_NOT_IMPLEMENTED);
+    };
+    let name = nt_name_of(path);
+    let bytes = u16::try_from(name.len() * 2).map_err(|_| STATUS_NAME_TOO_LONG)?;
+    let name_us = UnicodeString {
+        length: bytes,
+        maximum_length: bytes,
+        buffer: name.as_ptr(),
+    };
+    let object = ObjectAttributes {
+        length: std::mem::size_of::<ObjectAttributes>() as u32,
+        root_directory: std::ptr::null_mut(),
+        object_name: &name_us,
+        attributes: OBJ_CASE_INSENSITIVE,
+        security_descriptor: std::ptr::null(),
+        security_quality_of_service: std::ptr::null(),
+    };
+    // `u64` storage keeps the reply 8-aligned, as the kernel requires.
+    let mut storage = vec![0u64; length.div_ceil(8)];
+    let mut iosb = IoStatusBlock {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: every pointer is live for the call; `storage` is writable for
+    // at least `length` bytes.
+    let status = unsafe {
+        query(
+            &object,
+            &mut iosb,
+            storage.as_mut_ptr().cast(),
+            length as u32,
+            class,
+        )
+    };
+    if status < 0 {
+        return Err(status);
+    }
+    // SAFETY: plain bytes of the `u64` storage, at least `length` of them.
+    let reply: &[u8] = unsafe { std::slice::from_raw_parts(storage.as_ptr().cast(), length) };
+    Ok(reply.to_vec())
+}
+
+/// `STATUS_NAME_TOO_LONG`.
+const STATUS_NAME_TOO_LONG: i32 = 0xC000_0106_u32 as i32;
+
 /// The reparse data (`REPARSE_DATA_BUFFER`) of the host link at `path`, not
 /// followed — read with `FSCTL_GET_REPARSE_POINT` — or `Ok(None)` when the
 /// object is no link: no reparse point, or one whose tag is not a symbolic

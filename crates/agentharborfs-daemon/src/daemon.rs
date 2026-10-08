@@ -347,7 +347,8 @@ fn fs_error_to_errno(e: &agentharborfs_core::error::FsError) -> u32 {
 /// (`AgentHarborFsDaemon::delete_pending_reply`; measured on the host,
 /// `drive_alias_probe delete-pending`): an open (`CreateFileW`,
 /// `NtCreateFile`, `NtOpenFile`, `SetFileAttributesW`), an attribute query
-/// (`GetFileAttributes{,Ex}W`, `NtQuery{,Full}AttributesFile`), a create
+/// (`GetFileAttributes{,Ex}W`, `NtQuery{,Full}AttributesFile`,
+/// `NtQueryInformationByName`), a create
 /// (`CreateDirectoryW`), a removal (`DeleteFileW`, `RemoveDirectoryW`), a
 /// rename from or onto the name (`MoveFileExW`, and `FileRenameInformation`
 /// through the very handle that holds the delete, which NTFS refuses too), a
@@ -361,6 +362,7 @@ fn names_a_request_opens(request: &Request) -> Vec<&[u8]> {
     match request {
         Request::FdOpen((_, r)) => vec![&r.path],
         Request::Lstat((_, r)) => vec![&r.path],
+        Request::StatByName((_, r)) => vec![&r.path],
         Request::Stat((_, r)) => vec![&r.path],
         Request::Mkdir((_, r)) => vec![&r.path],
         Request::Unlink((_, r)) => vec![&r.path],
@@ -370,6 +372,94 @@ fn names_a_request_opens(request: &Request) -> Vec<&[u8]> {
         Request::DirOpen((_, r)) if !r.through_handle => vec![&r.path],
         _ => Vec::new(),
     }
+}
+
+/// The reply to [`Request::StatByName`]: what a query of `path` **by name**
+/// (`NtQueryInformationByName` in information class `class`, a reply of
+/// `length` bytes) reports (`Local-Sandboxing-on-Windows.md` § 1.2).
+///
+/// The object is looked up as [`Request::Lstat`] looks it up — the same
+/// failures, with the same errnos — and the host is asked the same query of
+/// the host object that holds the object's metadata
+/// ([`FsCore::queried_by_name`]): for an object the session has not changed
+/// that is the lower layer's object, so every field is the host's; for one
+/// it has, its copy in the backstore, which is what an open of the object
+/// is served on. The shim puts the overlay's identity, attributes and link
+/// tag into that reply. Nothing is opened, so nothing is copied up.
+#[cfg(windows)]
+fn stat_by_name_response(
+    core: &FsCore,
+    pid: &agentharborfs_core::PID,
+    path: &std::path::Path,
+    class: u32,
+    length: u32,
+) -> Response {
+    use agentharborfs_core::win_host_object::query_by_name;
+    let error = |e: &agentharborfs_core::error::FsError| {
+        Response::error(
+            format!("stat by name failed: {e}"),
+            Some(path_error_to_errno(core, pid, e, path)),
+        )
+    };
+    // The largest reply a class asked here has (`FileStatBasicInformation`).
+    const MAX_REPLY: u32 = 104;
+    if length == 0 || length > MAX_REPLY {
+        return Response::error(
+            format!("stat by name: a reply of {length} bytes"),
+            Some(22), // EINVAL
+        );
+    }
+    let (stat, attributes) = match core.lstat_with_file_attributes(pid, path) {
+        Ok(found) => found,
+        Err(e) => return error(&e),
+    };
+    let queried = match core.queried_by_name(pid, path) {
+        Ok(queried) => queried,
+        Err(e) => return error(&e),
+    };
+    const S_IFMT: u32 = 0o170000;
+    const S_IFLNK: u32 = 0o120000;
+    let link_kind = if stat.st_mode & S_IFMT == S_IFLNK {
+        core.link_query(pid, path).map_or(0, |(_, kind)| kind.wire_code())
+    } else {
+        0
+    };
+    let length = length as usize;
+    let (host_reply, host_reply_is_object) = match queried
+        .host_object
+        .as_deref()
+        .and_then(|object| query_by_name(object, class, length).ok())
+    {
+        Some(reply) => (reply, true),
+        None => (
+            queried
+                .volume_object
+                .as_deref()
+                .and_then(|volume| query_by_name(volume, class, length).ok())
+                .unwrap_or_default(),
+            false,
+        ),
+    };
+    Response::stat_by_name(agentharborfs_proto::messages::StatByNameResponse {
+        stat,
+        file_attributes: attributes.unwrap_or(0),
+        link_kind,
+        file_index: queried.file_index,
+        host_reply,
+        host_reply_is_object,
+    })
+}
+
+/// No `NtQueryInformationByName` off Windows.
+#[cfg(not(windows))]
+fn stat_by_name_response(
+    _core: &FsCore,
+    _pid: &agentharborfs_core::PID,
+    _path: &std::path::Path,
+    _class: u32,
+    _length: u32,
+) -> Response {
+    Response::error("stat by name is a Windows query".to_string(), Some(38)) // ENOSYS
 }
 
 /// The wire errno of `e`, the error of a request that names `path`.
@@ -4395,6 +4485,22 @@ pub fn handle_client_connection_with_options(
                                         send_response(&mut stream, &response);
                                     }
                                 }
+                            }
+                            Request::StatByName((_version, query_req)) => {
+                                let path = String::from_utf8_lossy(&query_req.path).to_string();
+                                let pid = get_client_pid_helper(&daemon, client_pid);
+                                let response = {
+                                    let daemon_guard = daemon.lock().unwrap();
+                                    let core = daemon_guard.core.lock().unwrap();
+                                    stat_by_name_response(
+                                        &core,
+                                        &pid,
+                                        path.as_ref(),
+                                        query_req.class,
+                                        query_req.length,
+                                    )
+                                };
+                                send_response(&mut stream, &response);
                             }
                             Request::Fstat((_version, fstat_req)) => {
                                 let pid = get_client_pid_helper(&daemon, client_pid);

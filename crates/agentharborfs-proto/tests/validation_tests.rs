@@ -885,3 +885,58 @@ fn test_delete_pending_requests_and_responses_wire_format() {
         }
     }
 }
+
+/// Wire-format pins for a query by name (2026-10-08,
+/// `Local-Sandboxing-on-Windows.md` § 1.2 "A query by name"): `StatByName`
+/// is appended after `ShareOpen` in both unions, and each round-trips —
+/// the response's payload whole, though it is held behind an `Arc`.
+#[test]
+fn test_stat_by_name_request_and_response_wire_format() {
+    use agentharborfs_proto::messages::{StatByNameResponse, StatData};
+    let share = Request::share_open(b"C:/ws/x.txt".to_vec(), 0, 1, true).as_ssz_bytes();
+    let request = Request::stat_by_name("C:/ws/x.txt".to_string(), 77, 104);
+    let bytes = request.as_ssz_bytes();
+    assert_eq!(bytes[0], share[0] + 1, "StatByName follows ShareOpen");
+    match Request::from_ssz_bytes(&bytes).expect("round-trip") {
+        Request::StatByName((ver, r)) => {
+            assert_eq!(ver, b"1".to_vec());
+            assert_eq!(r.path, b"C:/ws/x.txt".to_vec());
+            assert_eq!((r.class, r.length), (77, 104));
+        }
+        other => panic!("expected StatByName, got {:?}", other),
+    }
+    assert!(agentharborfs_proto::validate_request(&request).is_ok());
+
+    let payload = StatByNameResponse {
+        stat: StatData {
+            st_dev: 1,
+            st_ino: 2,
+            st_mode: 0o100644,
+            st_nlink: 1,
+            st_uid: 0,
+            st_gid: 0,
+            st_rdev: 0,
+            st_size: 5,
+            st_blksize: 4096,
+            st_blocks: 1,
+            st_atime: 3,
+            st_atime_nsec: 4,
+            st_mtime: 5,
+            st_mtime_nsec: 6,
+            st_ctime: 7,
+            st_ctime_nsec: 8,
+        },
+        file_attributes: 0x21,
+        link_kind: 0,
+        file_index: 0x6000_0000_02bb_1ba5,
+        host_reply: vec![0xAB; 72],
+        host_reply_is_object: true,
+    };
+    let shared = Response::share_open(1).as_ssz_bytes();
+    let response = Response::stat_by_name(payload.clone()).as_ssz_bytes();
+    assert_eq!(response[0], shared[0] + 1, "StatByName follows ShareOpen");
+    match Response::from_ssz_bytes(&response).expect("round-trip") {
+        Response::StatByName(r) => assert_eq!(*r, payload),
+        other => panic!("expected StatByName, got {:?}", other),
+    }
+}

@@ -22,6 +22,7 @@
 pub mod activation_hooks;
 pub mod alias_broker;
 pub mod backstore_names;
+pub mod by_name;
 pub mod connection;
 pub mod error_map;
 pub mod file_identity;
@@ -1937,6 +1938,29 @@ fn is_lexically_inside_workspace(input: &str) -> bool {
     // `/` (see `init`), so appending one to the candidate makes the prefix
     // compare component-safe: `d:/ws/` matches `d:/ws/src` but not `d:/wsx`.
     format!("{trimmed}/").starts_with(root.as_str()) || trimmed == root.trim_end_matches('/')
+}
+
+/// Does `input` — an absolute NT or Win32 path in drive-letter form — name
+/// something on a drive the launcher redirected with the § 5.8 device map?
+/// Such a path reaches the kernel through the AgentHarborFS volume, not the
+/// host volume, unless it is respelled ([`nt_passthrough_respelling`]).
+pub(crate) fn on_redirected_drive(input: &str) -> bool {
+    on_redirected_drive_checked(input, redirected_drive_identities())
+}
+
+/// Body of [`on_redirected_drive`] with the identity table injected.
+fn on_redirected_drive_checked(
+    input: &str,
+    identities: &[ah_win_device_map::DriveVolumeIdentity],
+) -> bool {
+    let remainder = strip_windows_namespace_prefix(input).as_bytes();
+    if remainder.len() < 2 || !remainder[0].is_ascii_alphabetic() || remainder[1] != b':' {
+        return false;
+    }
+    // `X:rel` resolves against a per-drive current directory, but on the
+    // same drive: it is redirected exactly when `X:` is.
+    let letter = (remainder[0] as char).to_ascii_uppercase();
+    identities.iter().any(|i| i.drive_letter.to_ascii_uppercase() == letter)
 }
 
 /// Respell `input` — an absolute NT or Win32 path the caller has already
@@ -4261,6 +4285,39 @@ mod tests {
             guid_form: TEST_VOLUME_GUID.to_string(),
             nt_form: r"\Device\HarddiskVolume77".to_string(),
         }]
+    }
+
+    /// A path on a redirected drive, in every drive-letter spelling, is
+    /// one; a path on another drive, a UNC path and a volume-GUID or device
+    /// spelling (which reach a volume without the drive letter the map
+    /// replaced) are not.
+    #[test]
+    fn a_path_is_on_a_redirected_drive_exactly_when_its_letter_is() {
+        let identities = test_identities();
+        for on in [
+            r"D:\ah-temp\carve\c.txt",
+            r"d:\x",
+            r"\??\D:\x",
+            r"\\?\D:\x",
+            r"D:",
+            r"D:rel.txt",
+        ] {
+            assert!(on_redirected_drive_checked(on, &identities), "{on}");
+        }
+        for off in [
+            r"C:\Windows\win.ini",
+            r"\\server\share\x",
+            r"\??\Volume{0f9a1c33-1111-2222-3333-444455556666}\x",
+            r"\Device\HarddiskVolume77\x",
+            r"rel.txt",
+            "",
+        ] {
+            assert!(!on_redirected_drive_checked(off, &identities), "{off}");
+        }
+        assert!(
+            !on_redirected_drive_checked(r"D:\x", &[]),
+            "no map, no redirect"
+        );
     }
 
     #[test]

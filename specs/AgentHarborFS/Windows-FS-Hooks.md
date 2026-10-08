@@ -21,7 +21,9 @@ It does **not** make interpose the faster Windows transport overall: every _path
 
 - `FindFirstFileExW`, `FindFirstFileW`, `FindNextFileW`, `FindClose`
 - `GetFileAttributesExW`, `GetFileAttributesW`, `SetFileAttributesW`
-- **NT:** `NtQueryDirectoryFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`
+- **NT:** `NtQueryDirectoryFile`, `NtQueryAttributesFile`, `NtQueryFullAttributesFile`,
+  `NtQueryInformationByName` (under `GetFileInformationByName` and CPython ≥ 3.12's `os.stat`;
+  `Local-Sandboxing-on-Windows.md` § 1.2 "A query by name")
 
 > Needed to present the **overlay view (upper + lower − whiteouts)** for listings and attribute probes.
 
