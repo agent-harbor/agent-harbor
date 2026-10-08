@@ -757,8 +757,8 @@ mod tests {
     #[test]
     fn every_reply_that_reports_the_object_resolves_a_passed_handle_first() {
         // NtQueryInformationFile: Basic, Internal, All, NetworkOpen,
-        // AttributeTag, Id, Stat, StatLx.
-        for class in [4, 6, 18, 34, 35, 59, 68, 70] {
+        // AttributeTag, Id, Stat, StatLx, StatBasic.
+        for class in [4, 6, 18, 34, 35, 59, 68, 70, 77] {
             assert!(query_information_reports_object(class), "class {class}");
         }
         // Standard, Name, Position: nothing the shim reports per handle.

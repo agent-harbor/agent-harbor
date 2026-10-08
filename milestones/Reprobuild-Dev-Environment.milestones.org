@@ -197,7 +197,7 @@
       status: passing
 
     - test_name: verify_shared_binary_cache_round_trip
-      description: A realization published from this workstation is substituted by locked identity on a second machine with no local build.
+      description: A realization published from this workstation is substituted by locked identity on a second machine with no local build. Automated as M8's cache-substitution CI check (=ci_cache_substitution_executes_nothing=) rather than a two-machine rehearsal; see M8.
       status: pending
 
 *** Implementation Details
@@ -2142,6 +2142,48 @@
           only its Windows one is pinned; and the WiX payload is
           architecture-neutral but its slice qualifies itself =x86_64= and
           nothing has run it on an arm64 Windows host.
+    - [ ] *Automate the round trip as a CI check: a build of what the
+          shared cache already holds executes nothing.* Proposed
+          2026-10-08 as the automated form of M0's
+          =verify_shared_binary_cache_round_trip= and of the clean-machine
+          rehearsal below. A two-machine rehearsal is too heavy to run
+          routinely; a CI runner is already a second machine with an empty
+          store, and the shared cache is the thing under test.
+
+          *The check.* On a runner with an empty =REPRO_STORE_ROOT= and an
+          empty action cache, with =REPRO_PORTABLE_CACHE=1=: activate the
+          dev env, then build one from-source package the cache holds
+          (gemini-cli is the proven case: Cache-Scope P3.4c substituted
+          all six of its actions on a second checkout and executed none).
+          Pass when the build report shows no launched action. Every
+          action must be served (=launched=false=, a cache or portable hit),
+          and only the package's public outputs materialize.
+
+          *Expected failures, and why they self-heal.* The keys that decide
+          what a build looks up are still being corrected; Cache-Scope
+          P3.4 alone fixed about a dozen ways two hosts disagreed. When a
+          key changes, whether from a recipe edit, a toolchain or pin
+          bump, or an engine identity fix, the cache holds nothing under
+          the new key until a build publishes it. The first CI run after
+          such a change executes actions locally and fails this check. It
+          is not a regression unless it persists: once a publishing build
+          has run at the new key, the next run passes again. Triage rule:
+          a failure is a defect only when it repeats on a run whose
+          inputs already have a published build (the same commit re-run,
+          or a later commit that changed nothing the failing action keys
+          on). The check's output must name each action that executed
+          and the portable trace's reason (=portable-miss= with its weak
+          fingerprint, =portable-restore-failed=, …), so a reader can tell
+          "not published yet" from "two hosts disagree on a key".
+
+          *Open decision: who repopulates.* Self-healing needs a publisher
+          to run at the new key. Either the CI job publishes what it had
+          to build (it needs the cache publishing key, and it then
+          publishes from an untrusted context), or the designated
+          publishing workstation builds the same revision, and CI waits
+          for it. The first heals in one run, the second keeps
+          publication on trusted hosts. Not decided.
+
     - [-] A clean-machine rehearsal: a host with only =repro= installed
           reaches a working Agent Harbor dev env by substitution alone.
           **Run against a clean STORE rather than a clean machine, and it
@@ -2208,6 +2250,10 @@
 
     - test_name: e2e_clean_machine_agent_harbor_dev_env
       description: A machine with no toolchains installed activates the dev env and runs the Rust suite using only cache substitution.
+      status: pending
+
+    - test_name: ci_cache_substitution_executes_nothing
+      description: On a CI runner with an empty store and action cache, activating the dev env and building a from-source package that the shared cache already holds executes no local build action. A failure is expected to self-heal once the cache is repopulated; see the deliverable.
       status: pending
 
 *** Implementation Details

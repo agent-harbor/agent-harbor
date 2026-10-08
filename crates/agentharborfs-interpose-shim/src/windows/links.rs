@@ -147,6 +147,7 @@ fn query_information_attribute_offsets(class: u32) -> Option<(usize, Option<usiz
         35 => Some((0, Some(4))),   // FileAttributeTagInformation
         68 => Some((56, Some(60))), // FileStatInformation
         70 => Some((56, Some(60))), // FileStatLxInformation
+        77 => Some((56, Some(60))), // FileStatBasicInformation
         _ => None,
     }
 }
@@ -318,6 +319,29 @@ mod tests {
         assert!(is_relative_target(r"..\x"));
         assert!(!is_relative_target(r"\x"));
         assert!(!is_relative_target(r"C:\x"));
+    }
+
+    /// A handle on a link itself reports the link in every stat class —
+    /// `FileStatBasicInformation` too, which a query by name of the link
+    /// reports (`super::super::by_name`) — at the offsets the layouts share.
+    #[test]
+    fn every_stat_class_of_a_link_handle_reports_the_link() {
+        for (class, size) in [(68u32, 72usize), (70, 96), (77, 104)] {
+            let mut reply = vec![0u8; size];
+            reply[56] = 0x10; // the placeholder: a plain directory
+            patch_query_information_reply(class, &mut reply, IO_REPARSE_TAG_MOUNT_POINT);
+            assert_eq!(
+                u32::from_le_bytes(reply[56..60].try_into().unwrap()),
+                0x410,
+                "class {class}"
+            );
+            assert_eq!(
+                u32::from_le_bytes(reply[60..64].try_into().unwrap()),
+                IO_REPARSE_TAG_MOUNT_POINT,
+                "class {class}"
+            );
+            assert!(reply[64..].iter().all(|b| *b == 0), "class {class}");
+        }
     }
 
     #[test]

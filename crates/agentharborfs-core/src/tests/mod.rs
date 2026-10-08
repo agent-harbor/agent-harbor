@@ -57,6 +57,11 @@ mod windows_identity;
 #[cfg(windows)]
 mod windows_attributes;
 
+/// Queries by name: the host object a path's metadata is read from, and
+/// the host's answer for it (§ 1.2 "A query by name").
+#[cfg(windows)]
+mod windows_by_name;
+
 fn test_core() -> FsCore {
     let config = FsConfig {
         case_sensitivity: CaseSensitivity::Sensitive,

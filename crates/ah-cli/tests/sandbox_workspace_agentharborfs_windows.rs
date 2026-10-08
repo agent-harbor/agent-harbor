@@ -15238,3 +15238,609 @@ fn e2e_windows_sandbox_an_overlay_cache_open_behaves_as_on_the_host() {
         contexts.join("\n")
     );
 }
+
+/// The fields of a `drive_alias_probe by-name` result (`OK:<name>=<hex>,…`,
+/// with `/<IoStatusBlock.Information>` after an `NtQueryInformationByName`
+/// one), or `None` for a failure.
+fn by_name_fields(value: &str) -> Option<std::collections::BTreeMap<String, String>> {
+    let body = value.strip_prefix("OK:")?;
+    let body = body.rsplit_once('/').map_or(body, |(fields, _)| fields);
+    Some(
+        body.split(',')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    )
+}
+
+/// The 128-bit `FileId128` a workspace object reports for the 64-bit file
+/// index `id` (hex, as the probe prints it): the index zero-extended
+/// (§ 5.8 "File identity"), printed as the probe prints it (high half
+/// first).
+fn zero_extended_id128(id: &str) -> Option<String> {
+    let index = u64::from_str_radix(id, 16).ok()?;
+    Some(format!("{:016x}{index:016x}", 0))
+}
+
+/// A `python.exe` of version 3.12 or later — the first CPython whose
+/// `os.stat` asks `GetFileInformationByName` — from `AH_TEST_PYTHON` or
+/// `PATH`, or `None`.
+fn python_312_or_later() -> Option<PathBuf> {
+    let candidate = std::env::var_os("AH_TEST_PYTHON")
+        .map(PathBuf::from)
+        .or_else(|| which::which("python").ok())?;
+    let output = Command::new(&candidate)
+        .args(["-I", "-c", "import sys; print(sys.version_info >= (3, 12))"])
+        .output()
+        .ok()?;
+    (String::from_utf8_lossy(&output.stdout).trim() == "True").then_some(candidate)
+}
+
+/// What the probe's Python program prints for each `<label>=<path>`:
+/// `PY_<label>_STAT` / `_LSTAT` (`os.stat` / `os.lstat`: size, file id,
+/// volume serial, links, attributes, reparse tag, write time, creation
+/// time — or the Windows error), `_EXISTS` (`os.path.exists`) and, for a
+/// file, `_FSTAT` (`os.fstat` of an open of it: the id and serial it
+/// reports, which `os.path.samefile` compares). Every stat comes before any
+/// open: in the sandbox an open copies the object up.
+const BY_NAME_PYTHON: &str = r#"import os, sys
+items = [a.split("=", 1) for a in sys.argv[1:]]
+def show(s):
+    return "size=%d,ino=%x,dev=%x,nlink=%d,attrs=%x,tag=%x,mtime=%d,birth=%d" % (
+        s.st_size, s.st_ino, s.st_dev, s.st_nlink, s.st_file_attributes,
+        s.st_reparse_tag, s.st_mtime_ns, getattr(s, "st_birthtime_ns", 0))
+for label, path in items:
+    for name, fn in (("STAT", os.stat), ("LSTAT", os.lstat)):
+        try:
+            print("PY_%s_%s=OK:%s" % (label, name, show(fn(path))))
+        except OSError as e:
+            print("PY_%s_%s=ERR:%s" % (label, name, e.winerror))
+    print("PY_%s_EXISTS=%s" % (label, os.path.exists(path)))
+for label, path in items:
+    if os.path.isfile(path):
+        with open(path, "rb") as f:
+            s = os.fstat(f.fileno())
+            print("PY_%s_FSTAT=OK:ino=%x,dev=%x" % (label, s.st_ino, s.st_dev))
+print("PY_DONE=OK")
+"#;
+
+/// The probe's by-name labels whose object the session leaves as the host
+/// has it, and where it is (relative to the workspace fixture directory,
+/// or `CARVE:` / `RO:` for the carve-out and the read-only directory).
+const BY_NAME_UNCHANGED: [(&str, &str); 7] = [
+    ("FILE", "host.txt"),
+    ("DIR", "sub"),
+    ("HL", "hl-a.txt"),
+    ("J", "linked"),
+    ("RO", "ro.txt"),
+    ("CF", "CARVE:c.txt"),
+    ("RF", "RO:r.txt"),
+];
+
+/// The classes the probe reports for each label, and the checks a query
+/// makes of its arguments.
+const BY_NAME_CLASS_KEYS: [&str; 4] = ["STAT", "STATLX", "CASE", "BASIC"];
+
+/// **A query of an object by name reports what the host reports for it**
+/// (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, "A query by
+/// name"; § 5.8 "File identity").
+///
+/// `GetFileInformationByName` (Windows 11 24H2+) is `NtQueryInformationByName`,
+/// and CPython ≥ 3.12's `os.stat` / `os.lstat` ask it first. On the
+/// interpose transport (§ 5.8 map on) and the WinFsp transport a sandboxed
+/// `drive_alias_probe by-name` queries, through both entry points and in
+/// every class they take (`FileStat`, `FileStatLx`, `FileCaseSensitive`,
+/// `FileStatBasic`), with a buffer too short and with a class the call does
+/// not take:
+///
+///  * workspace objects the session has not changed — a file, a directory,
+///    a hard-link name, a junction made on the host, a read-only file — and
+///    a file in a writable carve-out and in a read-only directory: every
+///    answer must be the host's, field for field (a workspace object's
+///    `FileId128` is its index zero-extended, § 5.8);
+///  * a name that is not there, a name below a missing directory and a file
+///    the session deleted: the host's "not found" answers, name and path
+///    told apart; a file with a delete pending: the host's
+///    `STATUS_DELETE_PENDING`;
+///  * objects the session made or changed — a written file, a new file, a
+///    new directory, a junction made in the branch: the answer by name must
+///    be what a query of a handle of the object reports in the session (the
+///    content's size, the object's identity, a directory's and a link's
+///    attributes and tag), and no directory is case-sensitive.
+///
+/// Then a Python ≥ 3.12 program (when the machine has one) stats workspace
+/// objects: an unchanged file's and directory's `os.stat` must be the
+/// host's, a deleted file must not exist, a written and a created file must
+/// exist with their new size, and `os.stat` and `os.fstat` of a file must
+/// name the same file. The host workspace is unchanged afterwards.
+///
+/// Until this test's commit no hook answered the query: the kernel looked
+/// a workspace path up on the AgentHarborFS volume, which answered
+/// `STATUS_INVALID_PARAMETER` for every existing object, a carve-out's and
+/// a read-only directory's included (CPython then falls back to opening
+/// it), and "not found" for every object the session made, so `os.stat` of
+/// a file the session created raised `FileNotFoundError`: 80 of the 130
+/// by-name cells compared differed on each transport (agent-harbor-pm
+/// `issues/2026-10-07-getfileinformationbyname-of-a-workspace-file-fails-not-found.md`,
+/// closed by that commit).
+#[test]
+fn e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does() {
+    const TEST: &str = "a_query_by_name_reports_what_the_host_does";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let python = python_312_or_later();
+    let system_root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let cmd_exe = PathBuf::from(&system_root).join("System32").join("cmd.exe");
+    let junction = |link: &std::path::Path, target: &std::path::Path| {
+        let mut mklink = Command::new(&cmd_exe);
+        mklink.args(["/c", "mklink", "/J"]).arg(link).arg(target);
+        let output = bounded_command::output_bounded(mklink);
+        assert!(
+            link.exists(),
+            "mklink /J failed: {} {}",
+            output.stdout,
+            output.stderr
+        );
+    };
+    // The host's answers for a missing name, a missing path and a pending
+    // delete, on objects of their own.
+    let host_only = tempfile::tempdir().expect("host-only dir");
+    std::fs::write(host_only.path().join("pend.txt"), b"PEND").expect("pend");
+    let host_only_report = host_probe_report(&[
+        "by-name".as_ref(),
+        "HOST".as_ref(),
+        format!("MISS={}", host_only.path().join("nope.txt").display()).as_ref(),
+        format!("MISSP={}", host_only.path().join(r"nodir\x.txt").display()).as_ref(),
+        format!("P=pending:{}", host_only.path().join("pend.txt").display()).as_ref(),
+    ]);
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    if host_only_report.get("HOST_P_PENDING_SET").map(String::as_str) != Some("OK")
+        || host_only_report.get("HOST_P_NT_STAT").map(String::as_str) != Some("ERR:0xc0000056")
+    {
+        violations.push(format!(
+            "(host) a pending delete reads {:?} / {:?}: the host run should read STATUS_DELETE_PENDING",
+            host_only_report.get("HOST_P_PENDING_SET"),
+            host_only_report.get("HOST_P_NT_STAT")
+        ));
+    }
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        let workspace = fresh_git_workspace();
+        let carveout = tempfile::tempdir().expect("carve-out");
+        let readonly = tempfile::tempdir().expect("read-only dir");
+        let ws = workspace.path().join("bn");
+        std::fs::create_dir_all(ws.join("sub")).expect("sub");
+        std::fs::create_dir_all(ws.join("pydir")).expect("pydir");
+        // The junction the session makes points here, not at `sub`: making
+        // it copies its target up, and `sub` is compared with the host as an
+        // object the session has not changed.
+        std::fs::create_dir_all(ws.join("bsub")).expect("bsub");
+        for (name, content) in [
+            ("host.txt", "HOST"),
+            (r"sub\in.txt", "IN"),
+            ("hl-a.txt", "HL"),
+            ("ro.txt", "RO"),
+            ("gone.txt", "GONE"),
+            ("written.txt", "BEFORE"),
+            ("pend.txt", "PEND"),
+            ("py.txt", "PYTHON"),
+            ("pygone.txt", "PYGONE"),
+            ("pywritten.txt", "BEFORE"),
+        ] {
+            std::fs::write(ws.join(name), content).expect("seed");
+        }
+        std::fs::hard_link(ws.join("hl-a.txt"), ws.join("hl-b.txt")).expect("hard link");
+        junction(&ws.join("linked"), &ws.join("sub"));
+        set_host_attributes(&ws.join("ro.txt"), 0x21);
+        std::fs::write(carveout.path().join("c.txt"), b"CARVE").expect("carve");
+        std::fs::write(readonly.path().join("r.txt"), b"READONLY").expect("ro");
+        let where_is = |rel: &str| -> PathBuf {
+            if let Some(rest) = rel.strip_prefix("CARVE:") {
+                carveout.path().join(rest)
+            } else if let Some(rest) = rel.strip_prefix("RO:") {
+                readonly.path().join(rest)
+            } else {
+                ws.join(rel)
+            }
+        };
+        let unchanged: Vec<String> = BY_NAME_UNCHANGED
+            .iter()
+            .map(|(l, rel)| format!("{l}={}", where_is(rel).display()))
+            .chain([format!("PYF={}", ws.join("py.txt").display())])
+            .collect();
+        // The host's answers, before the session (an open in the session
+        // copies an object up, and the copy is read rather than the host's).
+        let mut host_args: Vec<std::ffi::OsString> = vec!["by-name".into(), "HOST".into()];
+        host_args.extend(unchanged.iter().map(Into::into));
+        let host_refs: Vec<&std::ffi::OsStr> = host_args.iter().map(|a| a.as_os_str()).collect();
+        let mut host = host_probe_report(&host_refs);
+        host.extend(host_only_report.clone());
+        let py_items = [
+            format!("PYF={}", ws.join("py.txt").display()),
+            format!("PYD={}", ws.join("pydir").display()),
+            format!("PYGONE={}", ws.join("pygone.txt").display()),
+            format!("PYW={}", ws.join("pywritten.txt").display()),
+            format!("PYNEW={}", ws.join("pynew.txt").display()),
+        ];
+        if let Some(py) = &python {
+            let output = bounded_command::output_bounded({
+                let mut c = Command::new(py);
+                c.args(["-I", "-c", BY_NAME_PYTHON]).args(&py_items[..2]);
+                c
+            });
+            for (k, v) in drive_alias_results(&output.stdout) {
+                host.insert(format!("H{k}"), v);
+            }
+        }
+        if host.get("HOST_FILE_W_STAT").map(String::as_str) == Some("UNAVAILABLE") {
+            skip(
+                TEST,
+                "this Windows has no GetFileInformationByName (24H2 or later)",
+            );
+            return;
+        }
+
+        let q = |p: &std::path::Path| bash_single_quote(&p.to_string_lossy());
+        let mut session_items: Vec<String> = unchanged.clone();
+        session_items.retain(|i| !i.starts_with("PYF="));
+        session_items.extend([
+            format!("MISS={}", ws.join("nope.txt").display()),
+            format!("MISSP={}", ws.join(r"nodir\x.txt").display()),
+            format!("GONE={}", ws.join("gone.txt").display()),
+            format!("P=pending:{}", ws.join("pend.txt").display()),
+            format!("WRITTEN={}", ws.join("written.txt").display()),
+            format!("NEW={}", ws.join("new.txt").display()),
+            format!("NEWDIR={}", ws.join("newdir").display()),
+            format!("BLINK={}", ws.join("blink").display()),
+        ]);
+        let python_call = match &python {
+            Some(py) => format!(
+                "{} -I -c {} {}; ",
+                bash_single_quote(&path_for_bash(py)),
+                bash_single_quote(BY_NAME_PYTHON),
+                py_items.iter().map(|i| bash_single_quote(i)).collect::<Vec<_>>().join(" ")
+            ),
+            None => String::new(),
+        };
+        // MSYS2 rewrites an argument starting with `/`, hence the exclusion.
+        let script = format!(
+            "P={probe}; \"$P\" delete W_GONE {gone}; \"$P\" delete W_PYGONE {pygone}; \
+             \"$P\" write W_WRITTEN {written} WRITTEN-BY-SESSION; \
+             \"$P\" write W_PYW {pyw} PY-WRITTEN; \"$P\" write W_NEW {new} NEW; \
+             \"$P\" write W_PYNEW {pynew} PYNEW; \
+             \"$P\" mkdir W_NEWDIR {newdir}; \
+             MSYS2_ARG_CONV_EXCL='*' {cmd} /c mklink /J {blink} {sub} >/dev/null; \
+             echo \"BLINK_RC=$?\"; {python_call}\"$P\" by-name SB {items}; \
+             echo BY_NAME_PROBE_DONE",
+            probe = bash_single_quote(&path_for_bash(&probe)),
+            gone = q(&ws.join("gone.txt")),
+            pygone = q(&ws.join("pygone.txt")),
+            written = q(&ws.join("written.txt")),
+            pyw = q(&ws.join("pywritten.txt")),
+            new = q(&ws.join("new.txt")),
+            pynew = q(&ws.join("pynew.txt")),
+            newdir = q(&ws.join("newdir")),
+            cmd = bash_single_quote(&path_for_bash(&cmd_exe)),
+            blink = q(&ws.join("blink")),
+            sub = q(&ws.join("bsub")),
+            items =
+                session_items.iter().map(|i| bash_single_quote(i)).collect::<Vec<_>>().join(" "),
+        );
+        let mut cmd = Command::new(&ah);
+        cmd.args(["sandbox", "--fs-snapshots", provider])
+            .arg("--mount-rw")
+            .arg(carveout.path())
+            .args(["--", &bash, "-c", &script])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .current_dir(workspace.path());
+        if let Some(net) = safety_net {
+            cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+        }
+        let output = bounded_command::output_bounded(cmd);
+        let capture = write_sandbox_capture_log(
+            &format!("{TEST}-{}", label.replace('/', "-")),
+            &output.stdout,
+            &output.stderr,
+        );
+        let sb = drive_alias_results(&output.stdout);
+        let got = |key: &str| sb.get(key).map(String::as_str).unwrap_or("<missing>");
+        let want = |key: &str| host.get(key).map(String::as_str).unwrap_or("<missing>");
+        if !output.stdout.contains("BY_NAME_PROBE_DONE") {
+            violations.push(format!(
+                "({label}) the probe script did not run to completion"
+            ));
+        }
+        for setup in [
+            "W_GONE",
+            "W_PYGONE",
+            "W_WRITTEN",
+            "W_PYW",
+            "W_NEW",
+            "W_PYNEW",
+            "W_NEWDIR",
+            "BLINK_RC",
+        ] {
+            let ok = if setup == "BLINK_RC" { "0" } else { "OK" };
+            if got(setup) != ok {
+                violations.push(format!("({label}) setup {setup}={}", got(setup)));
+            }
+        }
+
+        // 1. Unchanged objects: the host's answer, field for field.
+        for (l, _) in BY_NAME_UNCHANGED {
+            let workspace_object = !matches!(l, "CF" | "RF");
+            for class in BY_NAME_CLASS_KEYS {
+                for via in ["NT", "W"] {
+                    let key = format!("{l}_{via}_{class}");
+                    let (s, h) = (got(&format!("SB_{key}")), want(&format!("HOST_{key}")));
+                    let h = match (by_name_fields(h), workspace_object) {
+                        // A workspace object's 128-bit id is its index
+                        // zero-extended (§ 5.8 "File identity").
+                        (Some(fields), true) if fields.contains_key("id128") => {
+                            let id = fields.get("id").cloned().unwrap_or_default();
+                            let want128 = zero_extended_id128(&id).unwrap_or_default();
+                            h.split(',')
+                                .map(|kv| {
+                                    if kv.starts_with("id128=") {
+                                        let tail = kv.find('/').map_or("", |i| &kv[i..]);
+                                        format!("id128={want128}{tail}")
+                                    } else {
+                                        kv.to_string()
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        }
+                        _ => h.to_string(),
+                    };
+                    if s != h {
+                        violations.push(format!(
+                            "({label}) {key}: the sandbox reports `{s}`, the host `{h}`"
+                        ));
+                    }
+                }
+            }
+            for check in ["NT_SHORT", "NT_BADCLASS", "W_SHORT"] {
+                let key = format!("{l}_{check}");
+                let (s, h) = (got(&format!("SB_{key}")), want(&format!("HOST_{key}")));
+                if s != h {
+                    violations.push(format!(
+                        "({label}) {key}: the sandbox reports `{s}`, the host `{h}`"
+                    ));
+                }
+            }
+        }
+
+        // 2. Names that are not there, and a pending delete: the host's
+        //    answers (a deleted file is a missing name).
+        for (l, host_label) in [
+            ("MISS", "MISS"),
+            ("MISSP", "MISSP"),
+            ("GONE", "MISS"),
+            ("P", "P"),
+        ] {
+            let prefix = format!("HOST_{host_label}_");
+            for (key, h) in host.iter().filter(|(k, _)| k.starts_with(&prefix)) {
+                let rest = &key[prefix.len()..];
+                let s = got(&format!("SB_{l}_{rest}"));
+                if s != h {
+                    violations.push(format!(
+                        "({label}) {l}_{rest}: the sandbox reports `{s}`, the host `{h}`"
+                    ));
+                }
+            }
+        }
+
+        // 3. Objects the session made or changed: by name as by handle.
+        for l in ["WRITTEN", "NEW", "NEWDIR", "BLINK"] {
+            for class in ["STAT", "BASIC"] {
+                let nt = by_name_fields(got(&format!("SB_{l}_NT_{class}")));
+                let handle = by_name_fields(got(&format!("SB_{l}_H_{class}")));
+                let (Some(nt), Some(handle)) = (nt, handle) else {
+                    violations.push(format!(
+                        "({label}) {l}_{class}: by name `{}`, by handle `{}`",
+                        got(&format!("SB_{l}_NT_{class}")),
+                        got(&format!("SB_{l}_H_{class}"))
+                    ));
+                    continue;
+                };
+                // A link's placeholder is made by the open of the link
+                // itself, after the query by name: only what describes the
+                // link and its volume is compared.
+                let fields: &[&str] = if l == "BLINK" {
+                    &[
+                        "id", "eof", "attr", "tag", "links", "devtype", "devchars", "serial",
+                        "id128",
+                    ]
+                } else {
+                    &[]
+                };
+                for (field, value) in &nt {
+                    if !fields.is_empty() && !fields.contains(&field.as_str()) {
+                        continue;
+                    }
+                    if handle.get(field) != Some(value) {
+                        violations.push(format!(
+                            "({label}) {l}_{class}.{field}: by name {value}, by handle {:?}",
+                            handle.get(field)
+                        ));
+                    }
+                }
+            }
+            for class in BY_NAME_CLASS_KEYS {
+                // `GetFileInformationByName` is the same query.
+                let nt = got(&format!("SB_{l}_NT_{class}"));
+                let w = got(&format!("SB_{l}_W_{class}"));
+                if by_name_fields(nt) != by_name_fields(w) || by_name_fields(w).is_none() {
+                    violations.push(format!("({label}) {l}_{class}: NtQueryInformationByName `{nt}`, GetFileInformationByName `{w}`"));
+                }
+            }
+            if got(&format!("SB_{l}_NT_CASE")) != "OK:flags=0/4" {
+                violations.push(format!(
+                    "({label}) {l}_NT_CASE={}",
+                    got(&format!("SB_{l}_NT_CASE"))
+                ));
+            }
+        }
+        let field = |l: &str, f: &str| {
+            by_name_fields(got(&format!("SB_{l}_NT_STAT"))).and_then(|m| m.get(f).cloned())
+        };
+        for (l, f, want_value) in [
+            (
+                "WRITTEN",
+                "eof",
+                format!("{:x}", "WRITTEN-BY-SESSION".len()),
+            ),
+            ("NEW", "eof", "3".to_string()),
+            ("NEWDIR", "attr", "10".to_string()),
+            ("BLINK", "attr", "410".to_string()),
+            ("BLINK", "tag", "a0000003".to_string()),
+        ] {
+            if field(l, f).as_deref() != Some(want_value.as_str()) {
+                violations.push(format!(
+                    "({label}) {l}.{f}={:?}, want {want_value}",
+                    field(l, f)
+                ));
+            }
+        }
+        if let Some(id) = field("NEW", "id").and_then(|i| u64::from_str_radix(&i, 16).ok()) {
+            if !is_branch_node_index(id) {
+                violations.push(format!("({label}) NEW.id={id:x} is not a branch node's"));
+            }
+        }
+
+        // 4. Python's view.
+        if python.is_some() {
+            let py = |k: &str| got(&format!("PY_{k}"));
+            let host_py = |k: &str| want(&format!("HPY_{k}"));
+            // The host's 64-bit file index of py.txt: what the sandbox
+            // reports as its `st_ino` (§ 5.8: a 128-bit id is the index
+            // zero-extended; on NTFS the host's is that too).
+            let host_index = by_name_fields(want("HOST_PYF_NT_STAT"))
+                .and_then(|m| m.get("id").cloned())
+                .unwrap_or_default();
+            for (k, ino) in [("PYF_STAT", Some(host_index.as_str())), ("PYD_STAT", None)] {
+                let (s, h) = (by_name_fields(py(k)), by_name_fields(host_py(k)));
+                let (Some(mut s), Some(mut h)) = (s, h) else {
+                    violations.push(format!(
+                        "({label}) Python {k}: the sandbox `{}`, the host `{}`",
+                        py(k),
+                        host_py(k)
+                    ));
+                    continue;
+                };
+                if let Some(index) = ino {
+                    if s.get("ino").map(String::as_str) != Some(index.trim_start_matches('0')) {
+                        violations.push(format!(
+                            "({label}) Python {k}.ino={:?}, the host file's index is {index}",
+                            s.get("ino")
+                        ));
+                    }
+                }
+                s.remove("ino");
+                h.remove("ino");
+                if s != h {
+                    violations.push(format!(
+                        "({label}) Python {k}: the sandbox `{}`, the host `{}`",
+                        py(k),
+                        host_py(k)
+                    ));
+                }
+            }
+            for (k, want_value) in [
+                ("PYGONE_STAT", "ERR:2"),
+                ("PYGONE_EXISTS", "False"),
+                ("PYF_EXISTS", "True"),
+                ("PYD_EXISTS", "True"),
+                ("PYNEW_EXISTS", "True"),
+                ("DONE", "OK"),
+            ] {
+                if py(k) != want_value {
+                    violations.push(format!("({label}) Python {k}={}, want {want_value}", py(k)));
+                }
+            }
+            // A file the session wrote, and one it created: their new size.
+            for (l, written) in [("PYW", "PY-WRITTEN"), ("PYNEW", "PYNEW")] {
+                let size =
+                    by_name_fields(py(&format!("{l}_STAT"))).and_then(|m| m.get("size").cloned());
+                if size != Some(written.len().to_string()) {
+                    violations.push(format!(
+                        "({label}) Python {l}_STAT={}: the session wrote {} bytes",
+                        py(&format!("{l}_STAT")),
+                        written.len()
+                    ));
+                }
+            }
+            for l in ["PYF", "PYW", "PYNEW"] {
+                let stat = by_name_fields(py(&format!("{l}_STAT")));
+                let fstat = by_name_fields(py(&format!("{l}_FSTAT")));
+                let same = |m: &Option<std::collections::BTreeMap<String, String>>| {
+                    m.as_ref().map(|m| (m.get("ino").cloned(), m.get("dev").cloned()))
+                };
+                if same(&stat).is_none() || same(&stat) != same(&fstat) {
+                    violations.push(format!(
+                        "({label}) Python {l}: os.stat `{}` and os.fstat `{}` name different files",
+                        py(&format!("{l}_STAT")),
+                        py(&format!("{l}_FSTAT"))
+                    ));
+                }
+            }
+        }
+
+        // Nothing the session did reached the host.
+        for (name, content) in [
+            ("gone.txt", Some("GONE")),
+            ("pygone.txt", Some("PYGONE")),
+            ("pend.txt", Some("PEND")),
+            ("written.txt", Some("BEFORE")),
+            ("pywritten.txt", Some("BEFORE")),
+            ("new.txt", None),
+            ("pynew.txt", None),
+            ("newdir", None),
+            ("blink", None),
+        ] {
+            let on_host = std::fs::read_to_string(ws.join(name)).ok();
+            let present = ws.join(name).symlink_metadata().is_ok();
+            if content.is_none() && present || content.is_some() && on_host.as_deref() != content {
+                violations.push(format!(
+                    "({label}) {name} on the host is {on_host:?}: the session reached the host"
+                ));
+            }
+        }
+        contexts.push(format!(
+            "[{label}] exit {:?}, capture: {}, python: {:?}\n{}",
+            output.status_code,
+            capture.display(),
+            python,
+            sb.iter()
+                .filter(|(k, _)| k.starts_with("SB_") || k.starts_with("PY_"))
+                .map(|(k, v)| format!(
+                    "  {k}={v}  (host {})",
+                    want(&k.replacen("SB_", "HOST_", 1).replacen("PY_", "HPY_", 1))
+                ))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}

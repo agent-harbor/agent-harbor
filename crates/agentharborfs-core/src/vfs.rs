@@ -55,8 +55,8 @@ use crate::storage::StorageBackend;
 use crate::{
     AgentHarborFsSnapshotIdentifier, AgentHarborFsSnapshotMetadata, Attributes, BackstoreInfo,
     BranchId, BranchInfo, ContentId, DirEntry, FallocateMode, FileMode, FileTimes, FsConfig,
-    FsStats, HandleId, LinkKind, LockKind, LockRange, MissingComponent, OpenOptions, ShareMode,
-    SnapshotId, SnapshotInfoData, SpecialNodeKind, StreamSpec, WindowsOpenTarget,
+    FsStats, HandleId, LinkKind, LockKind, LockRange, MissingComponent, OpenOptions, QueriedByName,
+    ShareMode, SnapshotId, SnapshotInfoData, SpecialNodeKind, StreamSpec, WindowsOpenTarget,
 };
 
 use crate::{Backstore, LowerFs, ObjectIdentity};
@@ -4542,6 +4542,99 @@ impl FsCore {
         }
         let vfs_path = self.effective_vfs_path(expanded).ok()?;
         self.file_attributes_in_branch(branch, pid, &vfs_path)
+    }
+
+    /// What a query of the object an interposed process names `path` **by
+    /// name** reads (`NtQueryInformationByName`, under
+    /// `GetFileInformationByName` and CPython ≥ 3.12's `os.stat`;
+    /// `Local-Sandboxing-on-Windows.md` § 1.2): `path` is a host path, its
+    /// branch links followed but a final one, which a query by name never
+    /// follows.
+    ///
+    /// The object is looked up exactly as [`Self::lstat`] looks it up, so a
+    /// name the session removed, a missing directory on the way or a
+    /// blacklisted path fails as there. Nothing is opened or copied up:
+    /// [`QueriedByName::host_object`] is the host object that already holds
+    /// the object's metadata — an object the branch has not changed is the
+    /// lower layer's object itself, one it has is its copy in the backstore
+    /// (where its data, times and attributes live, and what an open of it
+    /// is served on), an object outside the workspace is the host's own.
+    pub fn queried_by_name(&self, pid: &PID, path: &Path) -> FsResult<QueriedByName> {
+        let branch = self.branch_for_process(pid);
+        let expanded = self.expand_links_for(pid, path, false)?;
+        // The same lookup, and so the same failures, as a path query.
+        self.lstat_expanded(pid, &expanded)?;
+        let file_index = self
+            .workspace_object_identity(branch, pid, &expanded)
+            .map_or(0, ObjectIdentity::file_index);
+        let category = if self.config.interpose.enabled {
+            self.classify_path(branch, &expanded)
+        } else {
+            PathCategory::Workspace
+        };
+        let existing = |p: PathBuf| p.symlink_metadata().is_ok().then_some(p);
+        let host_object = match category {
+            PathCategory::Blacklisted => return Err(FsError::AccessDenied),
+            PathCategory::WritableCarveout | PathCategory::ReadOnlyPassthrough => {
+                Some(expanded.clone())
+            }
+            PathCategory::OverlayBackedCache => self
+                .interpose_upper_path(&expanded)
+                .ok()
+                .flatten()
+                .and_then(existing)
+                .or_else(|| Some(expanded.clone())),
+            PathCategory::Workspace => {
+                let vfs_path = self.effective_vfs_path(&expanded)?;
+                let lower_object = || {
+                    let lower_root = self.config.overlay.lower_root.as_ref()?;
+                    existing(lower_root.join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path)))
+                };
+                let is_root =
+                    vfs_path.components().all(|c| matches!(c, std::path::Component::RootDir));
+                let user = self.user_for_process(pid);
+                match self.resolve_path_impl(branch, &vfs_path, user) {
+                    // The branch root is the workspace directory the program
+                    // reaches it as (as for its identity and attributes).
+                    Ok(_) if is_root && self.is_overlay_enabled() => lower_object(),
+                    // A node of the branch: its copy in the backstore, when
+                    // it has one (a link node has none until an open of the
+                    // link itself makes its placeholder). A directory made in
+                    // the branch gets its empty backstore directory here if
+                    // it has none yet, as an open of it does
+                    // (`fd_open_windows_resolve_expanded`): that directory is
+                    // what every handle on it is served on, so the query by
+                    // name and a later handle read one object.
+                    Ok((node_id, _)) => {
+                        let copy = self.backstore_path_for_vfs_path(&vfs_path);
+                        let is_dir = matches!(
+                            self.nodes.lock().unwrap().get(&node_id).map(|n| &n.kind),
+                            Some(NodeKind::Directory { .. })
+                        );
+                        match copy {
+                            Some(copy) if copy.symlink_metadata().is_ok() => Some(copy),
+                            Some(copy) if is_dir => {
+                                std::fs::create_dir_all(&copy).ok().map(|()| copy)
+                            }
+                            _ => None,
+                        }
+                    }
+                    // Not in the branch: the lower layer's object, which the
+                    // lookup above found visible — or an entry an unhooked
+                    // call made in the backstore, which that lookup
+                    // reconciled.
+                    Err(FsError::NotFound) => lower_object()
+                        .filter(|_| self.lower_visible_in_branch(branch, &vfs_path))
+                        .or_else(|| self.backstore_path_for_vfs_path(&vfs_path).and_then(existing)),
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+        Ok(QueriedByName {
+            host_object,
+            volume_object: self.backstore.as_ref().map(|b| b.root_path().to_path_buf()),
+            file_index,
+        })
     }
 
     /// `GetFileAttributesW` of the host object at `path`; `None` off Windows.

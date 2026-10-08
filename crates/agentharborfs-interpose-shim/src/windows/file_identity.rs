@@ -63,6 +63,13 @@ fn query_information_fields(class: u32) -> Option<IdentityFields> {
         },
         // FILE_STAT_INFORMATION / FILE_STAT_LX_INFORMATION { LARGE_INTEGER FileId; … }
         68 | 70 => index_at(0),
+        // FILE_STAT_BASIC_INFORMATION { LARGE_INTEGER FileId; …;
+        // FILE_ID_128 FileId128 } — the same identity in both widths
+        // (Windows 11 24H2; `winnt.h`).
+        77 => IdentityFields {
+            index_at: Some(0),
+            id128_at: Some(88),
+        },
         _ => return None,
     })
 }
@@ -163,18 +170,23 @@ mod tests {
             (59, 24, 8, true),             // FileIdInformation
             (68, 72, 0, false),            // FileStatInformation
             (70, 80, 0, false),            // FileStatLxInformation
+            (77, 104, 0, false),           // FileStatBasicInformation: FileId
+            (77, 104, 88, true),           // … and FileId128
         ] {
             let mut reply = vec![0xAAu8; size];
             patch_query_information_reply(class, &mut reply, INDEX);
             assert_eq!(u64_at(&reply, at), INDEX, "class {class}");
             if is_128 {
                 assert_eq!(u64_at(&reply, at + 8), 0, "class {class}: zero-extended");
-                assert_eq!(u64_at(&reply, 0), 0xAAAA_AAAA_AAAA_AAAA, "serial untouched");
+                if class == 59 {
+                    assert_eq!(u64_at(&reply, 0), 0xAAAA_AAAA_AAAA_AAAA, "serial untouched");
+                }
             }
             // Nothing outside the identity changes.
             let width = if is_128 { 16 } else { 8 };
+            let other_field = |i: usize| class == 77 && (i < 8 || (88..104).contains(&i));
             for (i, b) in reply.iter().enumerate() {
-                if i < at || i >= at + width {
+                if (i < at || i >= at + width) && !other_field(i) {
                     assert_eq!(*b, 0xAA, "class {class}: byte {i} changed");
                 }
             }
@@ -218,8 +230,8 @@ mod tests {
 
     #[test]
     fn only_the_identity_classes_resolve_a_passed_handle() {
-        // Internal, All, Id, Stat, StatLx carry an identity.
-        for class in [6u32, 18, 59, 68, 70] {
+        // Internal, All, Id, Stat, StatLx, StatBasic carry an identity.
+        for class in [6u32, 18, 59, 68, 70, 77] {
             assert!(query_information_carries_identity(class), "class {class}");
         }
         // Basic, Standard, Name, NetworkOpen, AttributeTag do not.

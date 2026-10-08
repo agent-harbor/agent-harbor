@@ -97,7 +97,7 @@ adapter's `SetDelete` for an open of the mounted volume itself.
 
 What the session removed stays removed, for every call, while the host workspace keeps it. A file
 it deleted or a directory it removed is not found by an open (`CreateFileW`, `NtCreateFile`,
-`NtOpenFile`, `NtQueryAttributesFile`), a lookup, a listing of it or of its parent, a second removal,
+`NtOpenFile`, `NtQueryAttributesFile`, `GetFileInformationByName`), a lookup, a listing of it or of its parent, a second removal,
 a rename from it, or a create below it (a missing path, § "A name that is not there" below); and an
 exclusive create of the name (`CREATE_NEW`, `FILE_CREATE`, `CreateDirectoryW`) makes it again as a
 new object — an empty directory, a file without the host's content. The removal is the branch's
@@ -135,6 +135,35 @@ view (`FsCore::missing_component`) and the Windows daemon sends the second as
 listing of a file failed `ERROR_IO_DEVICE`, and a create below a missing directory inside one the
 session made succeeded (`e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name`, both
 transports: 114 of the cells it compares differed from the host on ec3e088bb, on each).
+
+A query by name reports what a query of a handle on the object reports. `GetFileInformationByName`
+(Windows 11 24H2 / Server 2025, [docs](https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getfileinformationbyname))
+is `NtQueryInformationByName`
+([docs](https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryinformationbyname)):
+kernelbase maps `FileStatByNameInfo`, `FileStatLxByNameInfo`, `FileCaseSensitiveByNameInfo` and
+`FileStatBasicByNameInfo` to `FileStatInformation`, `FileStatLxInformation`,
+`FileCaseSensitiveInformation` and `FileStatBasicInformation` and makes that one call (disassembled on
+Windows 11 26200), so the shim hooks the ntdll entry point and covers both, each query once. CPython ≥ 3.12
+asks it first in `os.stat` / `os.lstat`, so it is what `pathlib`, `os.path.exists`, `shutil` and Python
+build tools see. In the workspace — and for a host object on a drive the § 5.8 map redirects, unless
+read-only passthrough is respelled past the map (§ 5.10) — the daemon looks the name up as a path query
+does (`Request::StatByName`), so a removed name, a missing directory on the way and a delete pending fail as
+on the host, and answers with the host's reply to the same query of the host object that holds the
+object's metadata: the lower layer's object for one the session has not changed (every field is then the
+host's), its copy in the backstore for one it has — what a handle on it is served on (a directory made in
+the branch gets its empty backstore directory at the query, as at an open). Into that reply go the
+object's identity (§ 5.8 "File identity": `FileId`, and `FileId128` as the index zero-extended), its
+attributes and, for a link, the link's attributes and reparse tag; no directory is case-sensitive, as no
+lookup in the session is. A class the call does not take fails `STATUS_INVALID_PARAMETER` and a buffer too
+short for its class `STATUS_INFO_LENGTH_MISMATCH`, before the lookup, as on the host. Nothing is opened, so
+nothing is copied up. Until 2026-10-08 no hook served it: the kernel looked the path up through the
+device map on the AgentHarborFS volume, which does not implement these classes. Every existing object — a
+workspace file, directory, hard link, junction or read-only file, one the session wrote, removed or marked
+for deletion, a carve-out's and a read-only directory's on the workspace's drive — answered
+`STATUS_INVALID_PARAMETER` (CPython then falls back to opening it, so its `os.stat` of them succeeded), and
+every object the session made — a file, a directory, a junction — "not found", so Python's `os.stat` of a
+file the session created raised `FileNotFoundError`: 80 of the 130 by-name cells compared differed from the
+host on each transport (`e2e_windows_sandbox_a_query_by_name_reports_what_the_host_does`).
 
 **Refusal is the exception.** It is allowed only where virtualization is not possible, and then:
 

@@ -90,6 +90,12 @@
 //!   succeed or fail as there, with the same `errno` / `_doserrno` / last
 //!   error, and leave what it leaves there. See `crt` and `crt_manage` for
 //!   the keys.
+//! * `by-name <key> <label>=<path>…` — what a query of each object **by
+//!   name** reports — `GetFileInformationByName` and
+//!   `NtQueryInformationByName` in each class they take (Python ≥ 3.12's
+//!   `os.stat` asks them first), with a buffer too short and a class they do
+//!   not take — and what the same classes report on a handle of the object.
+//!   `pending:<path>` reads it while a delete is pending. See `by_name`.
 //! * `create2 <key> <dir>` — does a `CreateFile2` open do everything its
 //!   `CREATEFILE2_EXTENDED_PARAMETERS` ask (attributes of a new file, the
 //!   refusal of a hidden file replaced without naming it, delete-on-close,
@@ -6287,6 +6293,309 @@ mod win {
         }
     }
 
+    // ─── by-name: GetFileInformationByName / NtQueryInformationByName ─────
+
+    /// The `FILE_INFO_BY_NAME_CLASS` values of `GetFileInformationByName`
+    /// (`winbase.h`) and the `FILE_INFORMATION_CLASS` each is the
+    /// `NtQueryInformationByName` of (kernelbase maps them so on Windows 11
+    /// 26200): `FileStatByNameInfo` → `FileStatInformation` (68),
+    /// `FileStatLxByNameInfo` → `FileStatLxInformation` (70),
+    /// `FileCaseSensitiveByNameInfo` → `FileCaseSensitiveInformation` (71),
+    /// `FileStatBasicByNameInfo` → `FileStatBasicInformation` (77); with the
+    /// reply size of each.
+    const BY_NAME_CLASSES: [(&str, u32, u32, usize); 4] = [
+        ("STAT", 0, 68, 72),
+        ("STATLX", 1, 70, 96),
+        ("CASE", 2, 71, 4),
+        ("BASIC", 3, 77, 104),
+    ];
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationByName(
+            object_attributes: *mut ObjectAttributes,
+            io_status_block: *mut IoStatusBlock,
+            file_information: *mut core::ffi::c_void,
+            length: u32,
+            file_information_class: u32,
+        ) -> i32;
+    }
+
+    /// `kernelbase!GetFileInformationByName`, looked up at run time as
+    /// CPython does: it exists from Windows 11 24H2 / Server 2025 on.
+    type GetFileInformationByNameFn =
+        unsafe extern "system" fn(*const u16, u32, *mut core::ffi::c_void, u32) -> i32;
+
+    fn get_file_information_by_name() -> Option<GetFileInformationByNameFn> {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        let module = to_wide("kernelbase.dll");
+        // SAFETY: `module` is NUL-terminated; kernelbase is always loaded.
+        let handle = unsafe { GetModuleHandleW(module.as_ptr()) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated export name of a loaded module.
+        let proc = unsafe { GetProcAddress(handle, c"GetFileInformationByName".as_ptr().cast()) }?;
+        // SAFETY: the export has this signature (`winbase.h`).
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, GetFileInformationByNameFn>(
+                proc,
+            )
+        })
+    }
+
+    /// The fields of a `class` reply, `name=value` joined with `,`: every
+    /// field the layout has (`winnt.h` `FILE_STAT_INFORMATION`,
+    /// `FILE_STAT_LX_INFORMATION`, `FILE_CASE_SENSITIVE_INFORMATION`,
+    /// `FILE_STAT_BASIC_INFORMATION`), in hex.
+    fn by_name_fields(class: u32, b: &[u8]) -> String {
+        let mut out: Vec<String> = Vec::new();
+        if class == 71 {
+            out.push(format!("flags={:x}", u32_at(b, 0)));
+            return out.join(",");
+        }
+        for (name, at) in [
+            ("id", 0),
+            ("ctime", 8),
+            ("atime", 16),
+            ("wtime", 24),
+            ("chtime", 32),
+            ("alloc", 40),
+            ("eof", 48),
+        ] {
+            out.push(format!("{name}={:x}", u64_at(b, at)));
+        }
+        for (name, at) in [("attr", 56), ("tag", 60), ("links", 64)] {
+            out.push(format!("{name}={:x}", u32_at(b, at)));
+        }
+        match class {
+            68 | 70 => out.push(format!("access={:x}", u32_at(b, 68))),
+            _ => {
+                for (name, at) in [("devtype", 68), ("devchars", 72), ("reserved", 76)] {
+                    out.push(format!("{name}={:x}", u32_at(b, at)));
+                }
+                out.push(format!("serial={:x}", u64_at(b, 80)));
+                out.push(format!(
+                    "id128={:016x}{:016x}",
+                    u64_at(b, 96),
+                    u64_at(b, 88)
+                ));
+            }
+        }
+        if class == 70 {
+            for (name, at) in [
+                ("lxflags", 72),
+                ("lxuid", 76),
+                ("lxgid", 80),
+                ("lxmode", 84),
+                ("lxmajor", 88),
+                ("lxminor", 92),
+            ] {
+                out.push(format!("{name}={:x}", u32_at(b, at)));
+            }
+        }
+        out.join(",")
+    }
+
+    /// `NtQueryInformationByName(\??\<path>, class)` into a `length`-byte
+    /// buffer: `OK:<fields>/<IoStatusBlock.Information>`, or
+    /// `ERR:<NTSTATUS>`.
+    fn nt_by_name(path: &str, class: u32, length: usize) -> String {
+        let mut buf = vec![0xCDu8; length.max(1)];
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let result = nt_call(path, |object| {
+            // SAFETY: every pointer is live for the call; `buf` is writable
+            // for `length` bytes.
+            unsafe {
+                NtQueryInformationByName(
+                    object,
+                    &mut iosb,
+                    buf.as_mut_ptr().cast(),
+                    length as u32,
+                    class,
+                )
+            }
+        });
+        match result {
+            Ok(()) => format!(
+                "OK:{}/{}",
+                by_name_fields(class, &buf[..length]),
+                iosb.information
+            ),
+            Err(status) => format!("ERR:{status}"),
+        }
+    }
+
+    /// `GetFileInformationByName(path, by_name_class)` into a `length`-byte
+    /// buffer: `OK:<fields>` (of `class`'s layout) or `ERR:<last error>`.
+    fn win32_by_name(
+        f: GetFileInformationByNameFn,
+        path: &str,
+        by_name_class: u32,
+        class: u32,
+        length: usize,
+    ) -> String {
+        let wide = to_wide(path);
+        let mut buf = vec![0xCDu8; length.max(1)];
+        // SAFETY: `wide` is NUL-terminated, `buf` writable for `length`.
+        let ok = unsafe {
+            f(
+                wide.as_ptr(),
+                by_name_class,
+                buf.as_mut_ptr().cast(),
+                length as u32,
+            )
+        };
+        if ok == 0 {
+            format!("ERR:{}", last_error())
+        } else {
+            format!("OK:{}", by_name_fields(class, &buf[..length]))
+        }
+    }
+
+    /// `NtQueryInformationFile(class)` on `h`: `OK:<fields>/<information>`
+    /// or `ERR:<NTSTATUS>`.
+    fn handle_by_class(h: HANDLE, class: u32, length: usize) -> String {
+        let mut buf = vec![0xCDu8; length];
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        // SAFETY: `buf` is writable for `length` bytes, `iosb` for the call.
+        let status = unsafe {
+            NtQueryInformationFile(h, &mut iosb, buf.as_mut_ptr().cast(), length as u32, class)
+        };
+        if status < 0 {
+            format!("ERR:{:#010x}", status as u32)
+        } else {
+            format!("OK:{}/{}", by_name_fields(class, &buf), iosb.information)
+        }
+    }
+
+    /// `FILE_OPEN_REPARSE_POINT` (`NtOpenFile` `OpenOptions`).
+    const FILE_OPEN_REPARSE_POINT_OPTION: u32 = 0x0020_0000;
+
+    /// Open `path` itself (a link as the link, a directory too) for
+    /// `FILE_READ_ATTRIBUTES` — what a query on a handle needs — through
+    /// `NtOpenFile`, as `NtQueryInformationByName` names it.
+    fn nt_open_itself(path: &str) -> Result<HANDLE, String> {
+        let mut handle: HANDLE = std::ptr::null_mut();
+        nt_call(path, |object| {
+            let mut iosb = IoStatusBlock {
+                status: 0,
+                information: 0,
+            };
+            // SAFETY: every pointer is live for the call.
+            unsafe {
+                NtOpenFile(
+                    &mut handle,
+                    FILE_READ_ATTRIBUTES_ | SYNCHRONIZE_,
+                    object,
+                    &mut iosb,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    FILE_SYNCHRONOUS_IO_NONALERT
+                        | MISSING_OPEN_FOR_BACKUP_INTENT
+                        | FILE_OPEN_REPARSE_POINT_OPTION,
+                )
+            }
+        })?;
+        Ok(handle)
+    }
+
+    /// `by-name <key> <label>=<path>…` — what a query of an object **by
+    /// name** reports, against what the same query on a handle of the
+    /// object reports (`Local-Sandboxing-on-Windows.md` § 1.2).
+    /// `GetFileInformationByName` (Windows 11 24H2+; CPython ≥ 3.12's
+    /// `os.stat` tries it first) is `NtQueryInformationByName`
+    /// (<https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-getfileinformationbyname>,
+    /// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntqueryinformationbyname>).
+    /// For each path and each class `<C>` of [`BY_NAME_CLASSES`], keyed
+    /// `<key>_<label>_…`:
+    ///
+    /// * `W_<C>` — `GetFileInformationByName` (`UNAVAILABLE` where the
+    ///   system has none);
+    /// * `NT_<C>` — `NtQueryInformationByName`;
+    /// * `NT_SHORT` / `W_SHORT` — the stat class with a buffer one byte too
+    ///   short, `NT_BADCLASS` — `FileBasicInformation`, a class the call
+    ///   does not take;
+    /// * `H_<C>` — `NtQueryInformationFile` on a handle `NtOpenFile` opened
+    ///   on the object itself for `FILE_READ_ATTRIBUTES` (`H_OPEN` the open
+    ///   when it fails).
+    ///
+    /// Every query by name is made before any object is opened: in the
+    /// sandbox an open copies a workspace object up, after which its
+    /// metadata is its copy's.
+    ///
+    /// A path written `pending:<path>` is read while this process holds a
+    /// delete disposition on it (`<label>_PENDING_SET`); it is deleted when
+    /// the handle is closed, at the end.
+    fn by_name(key: &str, items: &[String]) {
+        let win32 = get_file_information_by_name();
+        let items: Vec<(String, String, bool)> = items
+            .iter()
+            .filter_map(|item| item.split_once('='))
+            .map(|(label, path)| match path.strip_prefix("pending:") {
+                Some(p) => (label.to_string(), p.to_string(), true),
+                None => (label.to_string(), path.to_string(), false),
+            })
+            .collect();
+        let k = |label: &str, s: &str| format!("{key}_{label}_{s}");
+        let by_win32 = |path: &str, by_name_class: u32, class: u32, size: usize| match win32 {
+            Some(f) => win32_by_name(f, path, by_name_class, class, size),
+            None => "UNAVAILABLE".to_string(),
+        };
+        let mut holders: Vec<HANDLE> = Vec::new();
+        for (label, path, pending) in &items {
+            if *pending {
+                match open_object(path, DELETE_ACCESS_ | FILE_READ_ATTRIBUTES_, 0) {
+                    Ok(h) => {
+                        print_result(&k(label, "PENDING_SET"), set_delete_disposition(h, true));
+                        holders.push(h);
+                    }
+                    Err(code) => println!("{}=ERR:{code}", k(label, "PENDING_SET")),
+                }
+            }
+            for (name, by_name_class, class, size) in BY_NAME_CLASSES {
+                println!(
+                    "{}={}",
+                    k(label, &format!("W_{name}")),
+                    by_win32(path, by_name_class, class, size)
+                );
+                println!(
+                    "{}={}",
+                    k(label, &format!("NT_{name}")),
+                    nt_by_name(path, class, size)
+                );
+            }
+            println!("{}={}", k(label, "NT_SHORT"), nt_by_name(path, 68, 71));
+            println!("{}={}", k(label, "NT_BADCLASS"), nt_by_name(path, 4, 40));
+            println!("{}={}", k(label, "W_SHORT"), by_win32(path, 0, 68, 71));
+        }
+        for (label, path, _) in &items {
+            match nt_open_itself(path) {
+                Ok(h) => {
+                    for (name, _, class, size) in BY_NAME_CLASSES {
+                        println!(
+                            "{}={}",
+                            k(label, &format!("H_{name}")),
+                            handle_by_class(h, class, size)
+                        );
+                    }
+                    // SAFETY: closes the handle opened above.
+                    unsafe { NtClose(h) };
+                }
+                Err(status) => println!("{}=ERR:{status}", k(label, "H_OPEN")),
+            }
+        }
+        for h in holders {
+            // SAFETY: closes a handle opened above.
+            unsafe { CloseHandle(h) };
+        }
+    }
+
     fn require_guard() -> bool {
         if alias_guard_version().is_some() {
             true
@@ -6342,6 +6651,10 @@ mod win {
             }
             "identity" => {
                 identity(&arg(2), args.get(3..).unwrap_or_default());
+                std::process::ExitCode::SUCCESS
+            }
+            "by-name" => {
+                by_name(&arg(2), args.get(3..).unwrap_or_default());
                 std::process::ExitCode::SUCCESS
             }
             "crt" => {
