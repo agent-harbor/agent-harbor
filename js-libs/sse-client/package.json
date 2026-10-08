@@ -1,6 +1,6 @@
 {
   "name": "@agent-harbor/sse-client",
-  "version": "0.6.3",
+  "version": "0.6.4",
   "description": "Shared SSE (Server-Sent Events) client for Agent Harbor",
   "type": "module",
   "main": "dist/index.js",
