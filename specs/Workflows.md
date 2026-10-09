@@ -448,3 +448,17 @@ agent-authored graphs the WebUI can render. Program mode and graph execution sha
 SDK operations; existing script/text commands and engine directives remain
 compatible. Reusable definitions can be bound to external triggers. See
 [Graph Workflows](Graph-Workflows.md) and [Trigger Bindings](Trigger-Bindings.md).
+
+## Planned Changes: Prompt Programs for Extensions
+
+☐ Reuse this contract for the `program` form of an Extension's
+`[[prompt_fragments]]` ([Extensions](Extensions.md#prompt_fragments)), which
+produces system and role prompt text rather than task text. Two differences
+from a task workflow command: the program is resolved through the ah-lib overlay
+chain (inside the Extension's payload), not `.agents/workflows/` or `PATH`, and
+it receives `{ "options", "slots", "role", "tier" }` as JSON on stdin. Its output
+must be a pure function of that input and the Extension's version — no clock,
+repository or network reads — because the assembled system prefix must be
+byte-identical across a session and its forks. `@agents-setup` directives are
+not honoured in prompt-program output. See
+[Enabled Practices → Prompt assembly](Enabled-Practices.md#prompt-assembly).

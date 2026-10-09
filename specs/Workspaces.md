@@ -275,8 +275,22 @@ When `auto_register` is `false`, workspaces are tracked locally but not sent to 
 ## Planned Changes: Workspace Repositories and Project Materialization
 
 ☐ Support explicitly enrolled root/dedicated workspace repositories and DB-only
-workspace configuration. Keep identity stable across project selections and migrate
-existing remote-set-derived IDs. Add a standard project-materializer CLI protocol
-with Reprobuild and plain Git adapters; cloning/preparation become explicit operations.
-See [Workspace Repositories](Workspace-Repositories.md) for source selection,
-configuration precedence, protocol, and session views.
+workspace configuration, with an opaque `ws_<ULID>` identity that stays stable
+across moves and project selections. Add a standard project-materializer CLI
+protocol with Reprobuild and plain Git adapters; cloning and preparation become
+explicit operations. See [Workspace Repositories](Workspace-Repositories.md) for
+source selection, configuration precedence, protocol, and session views.
+
+Parts of this document describe behaviour that was specified but never
+implemented, and the proposal replaces them; see
+[Workspace Repositories → Current State](Workspace-Repositories.md#current-state):
+
+- **Server Registration.** The remote-URL-derived ID, `PUT /api/v1/workspaces/{id}`
+  and `pending-sync.json` were never built; the implemented ID hashes the root
+  path. The enrolled `ws_<ULID>` identity replaces both.
+- **Non-Goals.** "Managing repository cloning" and "a single rooted directory" no
+  longer hold once project materialization and dedicated configuration repositories exist.
+- **`.ah/config.toml`.** Never loaded. Shared workspace configuration moves to the
+  committed `.agents/workspace.toml`; `.ah/` stays untracked runtime state.
+- **Auto-detection step 2** selects a member repository that has its own `.ah/`;
+  see [the recorded issue](../issues/2026-10-09-workspace-detection-treats-a-member-repos-ah-directory-as-a-workspace-root.org).

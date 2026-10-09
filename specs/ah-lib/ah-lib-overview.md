@@ -245,17 +245,18 @@ Per [**`docs/contributors/Designing-Automated-Tests.md`**](../../docs/contributo
 ## Planned Changes: Enabled Practices
 
 ☐ Assemble system prompts at session creation from the base full/lite prompt,
-role prompt, and typed enabled practices resolved through Agent Harbor
-configuration. The assembled prefix remains stable across turns in that session.
-Branching policies, build tools, and selectable methodology guidance become
-practice contributions; mandatory platform and workflow rules remain in the base.
+the role prompt, and the `[[prompt_fragments]]` of the session's resolved
+Extension set, through one assembly function used by every launch path. The
+assembled prefix is snapshotted and stable across turns in that session.
+Selectable methodology guidance moves out of the base and role prompts into the
+practices that own it; mandatory platform and workflow rules remain in the base.
 
-☐ Ship the agents branch workflow and reprobuild guidance as independently
-selectable practices. Project-specific infrastructure stays in overlays.
-`ah repo init` populates selections used by launchers and the server. Practices
-also contribute owned schedules and persistent controllers: automatic promotion
-for the agents branch workflow and an independently enabled workspace Coordinator.
-See [Enabled Practices](Enabled-Practices.md) and
+☐ Ship the standard practices as built-in Extensions under
+`ah-lib/extensions/<name>/` (`ah-lib://extensions/<name>`): spec-driven
+development, feature branches, the agents branch workflow (with its promotion
+schedule), reprobuild, and the workspace Coordinator (a persistent-agent part).
+Project-specific infrastructure stays in overlays.
+See [Enabled Practices](../Enabled-Practices.md) and
 [Server-Initiated Workflows](../Server-Initiated-Workflows.md).
 
 ## Planned Changes: Graph Templates and Custom Authoring

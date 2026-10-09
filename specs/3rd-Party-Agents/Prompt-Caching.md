@@ -1,0 +1,115 @@
+# Prompt Caching Across Providers and Agents
+
+<!-- cspell:words llms -->
+
+> **Status:** Survey, fetched 2026-10-09. Provider terms and agent prompt layouts
+> change between releases; every claim names its source so it can be rechecked.
+> Claims marked _(unverified)_ could not be confirmed against a current primary
+> source.
+
+## Why this matters
+
+[Persistent agents](../Persistent-Agents.md) are affordable only if their forks
+and repeated questions read a cached prompt prefix instead of rewriting it. Whether
+that happens depends on two things outside Agent Harbor's control: how each
+provider caches, and what each agent puts at the front of its requests. This
+document records both, and lists what breaks prefix identity, so that
+[cost and cache accounting](../LLM-Request-Capture.md#planned-changes-cost-and-cache-accounting)
+can explain a miss and the per-agent fork tests can be kept honest.
+
+## Providers
+
+### Anthropic Messages API
+
+Source: <https://platform.claude.com/docs/en/build-with-claude/prompt-caching>.
+
+- Explicit breakpoints: at most **4** `cache_control` markers per request (a
+  top-level automatic `cache_control` uses one slot).
+- Matching is an exact prefix in the order **tools → system → messages**. Changing
+  tool definitions invalidates everything; changing thinking, effort, speed or
+  web-search settings invalidates the system and/or message caches.
+- Lookup at a breakpoint checks earlier block boundaries only about **20 blocks**
+  back for a previous entry.
+- Minimum cacheable prefix depends on the model: 512 tokens on the newest models,
+  up to 4096 on older ones. A shorter prefix silently does not cache.
+- Lifetime: **5 minutes** by default, refreshed at no cost on each hit; `"ttl": "1h"`
+  optional. Longer-TTL breakpoints must precede shorter ones.
+- Price relative to base input: 5-minute write **1.25×**, 1-hour write **2×**, read
+  **0.1×** (lower on some newest models).
+- Usage: `cache_creation_input_tokens`, `cache_read_input_tokens`,
+  `cache_creation.ephemeral_5m_input_tokens`, `cache_creation.ephemeral_1h_input_tokens`;
+  `input_tokens` counts only the tokens after the last breakpoint.
+- Isolation: per workspace on the Claude API; per organization on Bedrock and
+  Vertex. Never shared across organizations.
+- Subscriptions (Claude Pro/Max through Claude Code) use the same cache and return
+  the same usage fields (<https://code.claude.com/docs/en/prompt-caching>).
+
+### OpenAI
+
+Source: <https://developers.openai.com/api/docs/guides/prompt-caching>.
+
+- Caching is automatic above a minimum prompt length (1,024 tokens on current
+  models).
+- Current models: lifetime set by `prompt_cache_options.ttl` (`"30m"`, measured from
+  the last write or reuse); writes **1.25×**, reads **0.1×**.
+- Earlier models: `prompt_cache_retention` `"in_memory"` (minutes of inactivity,
+  up to about an hour) or `"24h"`; writes free. `prompt_cache_key` is a routing hint.
+- Usage: Responses `usage.input_tokens_details.cached_tokens` and `cache_write_tokens`;
+  Chat Completions `usage.prompt_tokens_details.cached_tokens` _(unverified)_.
+- Never shared across organizations. ChatGPT-plan traffic through Codex returns
+  `cached_tokens`; plan-side retention is undocumented.
+
+### Google Gemini
+
+Sources: <https://ai.google.dev/gemini-api/docs/caching>,
+<https://ai.google.dev/gemini-api/docs/pricing>.
+
+- Implicit caching is on by default for 2.5 and later models; minimum 2,048–4,096
+  tokens by model. Usage: `cachedContentTokenCount`.
+- Explicit `CachedContent` carries an hourly storage price per million tokens;
+  cached input is about 10% of base input. Default TTL of one hour _(unverified)_.
+
+## Agents
+
+| Agent       | Cache control                                                                                                                                                                                                                             | Dynamic content in the cached prefix                                                                                                                                                                                                     | Source                                                                                                                                                            |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | Breakpoints on the identity line, the main system prompt and the last message block. TTL settable: `CLAUDE_CODE_PROMPT_CACHE_TTL`, `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` (v2.1.242+); 1 h by default on subscriptions within plan usage | End of the main system prompt: working directory, Git repo flag, platform, shell, OS version, model, **Git status** (branch, user, changes). First message: **today's date**, CLAUDE.md, skills list. Billing header carries the version | Recorded request `crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/claude-code/2.1.142/request.json`; <https://code.claude.com/docs/en/prompt-caching> |
+| Codex       | Automatic (OpenAI); `prompt_cache_key` = session/thread ID unless overridden; sets no retention                                                                                                                                           | Environment context: working directory, shell, **date**, timezone, permissions, AGENTS.md. Instruction item ID derived from the **thread ID**                                                                                            | `third-party/codex/codex-rs/core/src/client.rs:638-651, 966-997`; `core/src/session/world_state.rs:266-286`                                                       |
+| Gemini CLI  | Implicit only                                                                                                                                                                                                                             | First message: **date**, OS, temp directory, optional folder tree, memory; system instruction varies with sandbox and Git presence                                                                                                       | `third-party/gemini-cli/packages/core/src/utils/environmentContext.ts:50-110`; `prompts/promptProvider.ts:237-250`                                                |
+| goose       | Breakpoints on system, last tool, last two user messages; `cache_ttl` configurable (`"1h"`)                                                                                                                                               | —                                                                                                                                                                                                                                        | `third-party/goose/crates/goose-provider-types/src/formats/anthropic.rs:126-134, 525-600`                                                                         |
+| opencode    | Breakpoints on system, last tool, last two messages; always 5 minutes (vendored Go version)                                                                                                                                               | —                                                                                                                                                                                                                                        | `third-party/opencode/internal/llm/provider/anthropic.go:60-193`                                                                                                  |
+| cline       | One breakpoint on the last user text part; always 5 minutes                                                                                                                                                                               | —                                                                                                                                                                                                                                        | `third-party/cline/sdk/packages/llms/src/providers/ai-sdk.ts:401-425`                                                                                             |
+
+**Codex forks are expected to start cold**: a fork gets a new thread ID, which
+changes both its cache key and the ID of its instruction item. Whether a
+`prompt_cache_key` override restores reuse is to be established by test.
+
+## What Breaks Prefix Identity
+
+Between a session and a fork or rebuild launched later:
+
+1. **Working directory** — Claude Code, Codex and Gemini CLI all include it.
+2. **Git state** — Claude Code's Git status; Gemini CLI's Git-presence flag.
+3. **Date** — Claude Code's first message, Codex's environment context, Gemini CLI's
+   first message.
+4. **Agent version** — prompt and tool changes; Claude Code's billing header.
+5. **Tool set** — MCP servers, plugins, skills, permission and sandbox modes.
+6. **Model and reasoning settings** — each model has its own cache; effort and
+   thinking changes invalidate message caches on most models.
+7. **Platform, shell, OS version, CLAUDE.md or AGENTS.md edits.**
+8. **Codex thread identity.**
+9. **Account boundary** — a different Anthropic workspace or OpenAI organization.
+10. **Time** — a gap longer than the lifetime, or more than about 20 new content
+    blocks between two Anthropic requests.
+
+Persistent agents and forks therefore run in a fixed directory without Git state,
+under a pinned agent version, model, tool configuration and credential account
+([Persistent Agents](../Persistent-Agents.md#bounding-a-materialized-agent-edits-and-rebuilds)).
+Items 3 and 8 are open questions for the fork tests: whether a resumed or forked
+session re-emits the date, and whether Codex can be forked warm.
+
+## Keeping This Current
+
+The per-agent fork tests assert prefix reproduction against each supported agent
+version; when one fails, this document is updated with the new prefix-breaker
+before the test is adjusted.

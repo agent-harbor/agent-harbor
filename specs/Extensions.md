@@ -1359,3 +1359,149 @@ with option/payload schemas, credentials references, capability grants,
 subscription/polling lifecycle, and declared delivery guarantees. Use existing
 installation/update authorization; source removal preserves binding history and
 unfinished obligations. See [Trigger Bindings](Trigger-Bindings.md#source-adapters).
+
+## Planned Changes: Practice Extension Points
+
+☐ [Enabled Practices](Enabled-Practices.md) are delivered as Extensions. This
+section adds the manifest fields and part kinds they need. Each part kind joins the
+closed type discriminator of
+[Type-aware plugin management](#type-aware-plugin-management), with its own
+validator, install handler and runtime handler; none of them executes code at
+install time. Every field is optional, so existing manifests remain valid.
+
+```toml
+# extension.toml
+name     = "agents-branch-workflow"
+title    = "Agents branch workflow"
+version  = "1.0.0"
+description = "Shared agents integration branch with automatic promotion to dev."
+categories = ["practice"]
+provides   = ["branching-model"]      # exclusive slot (see Slots)
+conflicts  = []                       # other Extension names
+requires   = []                       # other Extension names
+
+[[options]]
+key  = "repository-class"
+type = "enum"
+enum = ["product", "specification", "infrastructure", "third-party-fork"]
+required = true
+
+[[options]]
+key  = "promotion-check-interval"
+type = "duration"
+default = "30m"
+
+[[prompt_fragments]]
+id     = "branching-rules"
+target = "base"                       # base | role | task
+roles  = ["implementation", "reviewer"]  # optional; default all roles
+tiers  = ["full", "lite"]             # optional; default both
+order  = 200
+path   = "prompts/branching-rules.md" # or: program = "prompts/branching-rules.ts"
+
+[[schedules]]
+id        = "promotion-check"
+scope     = "repository"              # repository | workspace
+when      = "${options.repository-class} == 'product'"
+every     = "${options.promotion-check-interval}"
+concurrency_policy = "Forbid"
+on_retire = "finish"                  # finish | cancel the in-flight run
+workflow  = "ah-lib://workflows/promote-agents-to-dev"
+
+[[persistent_agents]]                 # (declared by the coordinator practice)
+id          = "coordinator"
+alias       = "coordinator"           # addressed as @coordinator
+description = "Workspace overview and interventions"
+scope       = "workspace"
+role        = "coordinator"
+prompt_mode = "fork"                  # questions are answered in forks
+context     = "accumulating"          # accumulating | materialized
+feed        = "workspace"             # accumulating: event subscription
+compaction_budget = "${options.context-token-budget}"
+# materialized instead declares:
+# artifact = "spec-index"             # the artifact the session has read
+# max_edit_fraction = "${options.max-edit-fraction}"
+```
+
+### Categories
+
+`categories` is a list of presentation labels. The registered category is
+`practice`; the WebUI and TUI list `practice` Extensions in their Practices view
+and the CLI filters with `ah extensions list --category <c>`. A category grants no
+authority and changes no resolution rule. Unknown categories are rejected, so
+the set stays curated.
+
+### Slots
+
+`provides` names slots the Extension fills. A slot is registered by Agent Harbor
+with:
+
+- **cardinality** — `exclusive` (at most one effective provider per scope) or
+  `multiple`;
+- a **contract** — option keys and types every provider must declare, which core
+  code reads from the active provider. The `branching-model` contract is
+  `landing-branch` (optional string) and `publish-landing-branch-on-start`
+  (boolean, default `false`); `build-tool` declares none.
+
+A new final step of [Enablement Resolution](#enablement-resolution), after the
+entitlement and disabled-state clamp of step 3, rejects two effective providers of an exclusive slot in one scope, and rejects a
+provider that does not declare the contract's options. `requires` and `conflicts`
+between named Extensions are checked at the same step. Each failure is a
+configuration error reported before session launch and explained with the
+origins of both enablement keys. Core code queries "the active provider of slot
+S" and never names an Extension.
+
+### `[[prompt_fragments]]`
+
+A fragment contributes instruction text to sessions whose resolved Extension set
+contains the Extension, filtered by `target`, `roles` and `tiers`. `path` is a
+file reference (a plain path inside the Extension, `ah-lib://`, or an admin
+`ah-db://` virtual file). `program` names a prompt program run under the
+[workflow-command](Workflows.md) contract, resolved through the ah-lib overlay
+chain, receiving `{ "options": …, "slots": { "<slot>": "<provider>" }, "role": …,
+"tier": … }` as JSON on stdin, and producing the fragment on stdout. A program's
+output must depend only on that input and the Extension's version. The assembly
+order and session snapshot are defined in
+[Enabled Practices → Prompt assembly](Enabled-Practices.md#prompt-assembly).
+`affects_sessions` derives `true` for any Extension with a fragment.
+
+### `[[schedules]]`
+
+A schedule template the server materialises as an owned
+[scheduled task](Scheduled-Tasks.md#planned-changes-extension-owned-schedules)
+in every instantiation `scope` where the Extension is effective and the optional
+`when` expression over its options holds. `every`/`cron`, the concurrency policy,
+and the target (`workflow` or a task template) accept `${options.*}`
+interpolation; changing an option updates the materialized task in place.
+`on_retire` chooses what happens to an in-flight run when the schedule is retired.
+
+### `[[persistent_agents]]`
+
+A durable agent session the server keeps alive per instantiation `scope`, of the
+[persistent agent](Persistent-Agents.md) type: its `alias` and `description`, the
+`role` it runs, its `prompt_mode`, and how it holds context — `accumulating` (an
+event `feed` bounded by `compaction_budget`) or `materialized` (a synthetic session
+over an `artifact`, rebuilt past `max_edit_fraction`). An alias is unique per
+workspace. Its lifecycle — creation, delivery of unread events, consumption
+checkpoints, suspension at a safe point when retired, resumption of the same
+session when re-enabled, rebuilds — is specified in
+[Persistent Agents](Persistent-Agents.md#lifecycle).
+Persistent agents are session-affecting and require the same capability grants a
+human-launched session of that role would.
+
+### Owned-resource reconciliation
+
+Materialized schedules and persistent agents carry the owner key
+`(tenant, extension, part kind, part id, instantiation scope)` and are reconciled
+from resolved configuration, never from enable/disable events, as specified in
+[Enabled Practices → Practice-owned server resources](Enabled-Practices.md#practice-owned-server-resources).
+Extension removal, the disabled state, an update that drops a part, and lapsed
+entitlement all retire owned resources through that one path.
+
+### Built-in Extensions
+
+Agent Harbor ships Extensions inside ah-lib under `ah-lib/extensions/<name>/`
+(`extension.toml` plus payload), addressable as `ah-lib://extensions/<name>` and
+replaceable through the ah-lib overlay chain. Built-ins are installed by default;
+each declares its default enablement, which is the lowest-precedence value of its
+`extensions.<name>.enabled` key and is overridden and pinned like any other.

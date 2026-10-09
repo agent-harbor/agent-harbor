@@ -574,7 +574,7 @@ fn verify_launch_flags_override_after_merge() {
 }
 
 /// D8: the FIRST-CLASS `figma-wireframing` Extra that `ah` ships in its
-/// standard library (`ah-lib/extras/figma-wireframing/`) installs through the
+/// standard library (`ah-lib/extensions/figma-wireframing/`) installs through the
 /// REAL `ah extras add --from` binary path — the same add-from-file primitive
 /// the Marketplace install reduces to. This proves the shipped worked-example
 /// Extra (official Figma MCP + `figma-pat` credential + skill) genuinely
@@ -585,7 +585,7 @@ fn verify_launch_flags_override_after_merge() {
 fn verify_shipped_figma_wireframing_extra_installs_via_add_from() {
     // The shipped Extra directory, relative to this crate (crates/ah-cli).
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../ah-lib/extras/figma-wireframing")
+        .join("../../ah-lib/extensions/figma-wireframing")
         .canonicalize()
         .expect("shipped figma-wireframing Extra exists under ah-lib/");
 

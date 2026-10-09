@@ -5614,6 +5614,9 @@ test-hosted-serving-split-pg:
         {{CARGO_DEBUG_ENV}} \
         bash -c 'set -euo pipefail; \
           cargo nextest run -p ah-migrate --profile single; \
+          cargo nextest run --manifest-path "{{commercial-manifest}}" \
+            --config-file "{{commercial-nextest-config}}" --profile platform-single \
+            -p ah-migrate-hosted --test migration_pg; \
           cargo nextest run -p ah-admin-api --profile single; \
           cargo nextest run -p ah-rest-server --profile single \
             --test hosted_boot_pg --test hosted_rls_boot'
@@ -5623,11 +5626,24 @@ test-hosted-serving-split-pg:
 # matrix, and the restricted-role policy convergence tests. PostgreSQL absence
 # is a failure, never a passing skip. (The recipe name predates the removal of
 # the legacy signed-context bridge phase; it is kept for CI compatibility.)
+#
+# TWO invocations because the migrator's tests now live in two workspaces.
+# `-p ah-migrate` is the product library's seven unit tests (phase parsing,
+# credential preflight, the redacted-key contract, the application-name
+# rewrite). The 22 database fixtures moved to `ah-migrate-hosted` in the
+# commercial workspace with the hosted-migration implementation they drive, so
+# `-p ah-migrate` ALONE would still exit 0 having run nothing that touches
+# PostgreSQL — a gate named for the one-shot that no longer exercises it.
+# Both run against the one ephemeral server this recipe provisions.
 test-ahpr-m01-bridge-phase-pg:
     "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
         env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
-        cargo nextest run -p ah-migrate --profile single
+        bash -c 'set -euo pipefail; \
+          cargo nextest run -p ah-migrate --profile single; \
+          cargo nextest run --manifest-path "{{commercial-manifest}}" \
+            --config-file "{{commercial-nextest-config}}" --profile platform-single \
+            -p ah-migrate-hosted --test migration_pg'
 
 # Run the complete source/shallow-Nix contract without building the migrator.
 test-ah-migrate-reproducibility-contract:

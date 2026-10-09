@@ -727,6 +727,43 @@ logic. It should emit complete, timestamped, provider-normalized events. The
 fusion layer decides how those events are ordered, correlated, displayed, and
 written into AHR.
 
+## Planned Changes: Cost and Cache Accounting
+
+☐ Measure what every session, fork and persistent agent costs, with prompt-cache
+reads and writes separated, from the usage data providers already return. The
+transparent capture sees all provider traffic, subscription and API-key alike, and
+recordings already keep the raw usage objects; no side channel is needed. Facts about
+each provider's fields, lifetimes and prices are in
+[Prompt Caching](3rd-Party-Agents/Prompt-Caching.md).
+
+- **Attribution.** Tie every captured request to its Agent Harbor session, task,
+  fork parent and alias. The capture currently records the provider host in the
+  session field.
+- **Complete usage.** Extract into typed fields, for every request: input, output,
+  cache reads, cache writes split by lifetime tier (Anthropic 5-minute and 1-hour),
+  OpenAI Chat and Responses cached and cache-write tokens, and Gemini cached tokens.
+  The recorder currently misses Responses `input_tokens_details.cached_tokens`, and
+  per-session aggregation keeps only OpenAI-style cached reads.
+- **Request-side directives.** Record each request's cache directives — Anthropic
+  `cache_control` positions and TTLs, OpenAI `prompt_cache_key` and retention
+  options — which are currently stripped, because a miss cannot be explained or an
+  expiry predicted without them.
+- **Cache state.** Fingerprint each request's cacheable prefix at its breakpoints,
+  classify every request as a hit, partial hit or miss, and keep, per prefix, the
+  last write and read time and the requested lifetime. Expose the predicted expiry
+  so a [persistent agent](Persistent-Agents.md) can decide to rebuild rather than
+  pay a full write.
+- **Prices.** A versioned price table per provider and model, including cache write
+  multipliers by lifetime tier and cache read multipliers. Subscription traffic is
+  reported as API-equivalent cost alongside the plan quota it consumed. USD budgets
+  remain refused until this exists.
+- **Reports.** Per request, session, fork, alias and practice: tokens by category,
+  cache hit rate, cost, and the misses that should have been hits.
+
+Tests use the real agent binaries against the scenario LLM mock, which returns
+provider-shaped usage including cache fields, plus an opt-in live test per provider
+that confirms a predicted hit is billed as one.
+
 ## References
 
 - `specs/Command-Execution-Tracing.md`

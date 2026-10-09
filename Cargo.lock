@@ -2220,6 +2220,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-hosted-catalog"
+version = "0.6.4"
+dependencies = [
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-identity-provider"
 version = "0.6.5"
 dependencies = [
@@ -2476,14 +2483,10 @@ dependencies = [
 name = "ah-migrate"
 version = "0.6.5"
 dependencies = [
- "ah-bot-manager",
+ "ah-hosted-catalog",
  "ah-local-db",
- "ah-platform-api",
- "clap",
- "libc",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "sqlx",
  "tempfile",
  "thiserror 1.0.69",
@@ -2681,6 +2684,7 @@ dependencies = [
  "ah-auth",
  "ah-billing",
  "ah-config-types",
+ "ah-hosted-catalog",
  "ah-local-db",
  "ah-transparency-log",
  "ah-vault-sync",

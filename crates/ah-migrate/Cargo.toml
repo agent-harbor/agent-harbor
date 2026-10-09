@@ -10,14 +10,21 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+# This crate deliberately declares NO dependency on the commercial workspace.
+# The hosted half of a migration is reached through
+# `ah_hosted_catalog::HostedPlatformMigrator`, whose implementation is supplied
+# by the process that links it — see `src/lib.rs`'s `MigrationConfig`.
+#
+# Removed with that edge, and worth recording because no lint catches either:
+# `libc` and `sha2` were declared here and appeared NOWHERE in the crate (zero
+# occurrences in `src/` or `tests/`); `clap` and `serde_json` were only ever
+# used by the `main.rs` that moved to the commercial workspace, so `serde_json`
+# is now a dev-dependency (the unit tests serialize a preflight report) and
+# `clap` is gone.
 [dependencies]
+ah-hosted-catalog = { workspace = true }
 ah-local-db = { workspace = true }
-ah-platform-api = { path = "../../platform/crates/ah-platform-api" }
-clap = { workspace = true }
-libc = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
-sha2 = { workspace = true }
 sqlx = { version = "0.8", default-features = false, features = [
   "runtime-tokio",
   "tls-rustls",
@@ -35,7 +42,7 @@ tracing = { workspace = true }
 url = { workspace = true }
 
 [dev-dependencies]
-ah-bot-manager = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 # Captures the redacted warnings the migrator emits, so the logging contract
 # (cause in the log, never in the returned error) is itself regression-tested.

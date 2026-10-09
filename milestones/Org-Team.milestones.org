@@ -1169,15 +1169,15 @@
     - test_name: legacy_signed_context_exact_cutover_is_atomic_fail_closed_and_idempotent
       description: Mandatory real PostgreSQL installs the byte-sealed exact released product/platform fixture, authenticates its complete unsigned catalog, consumes a valid independent two-file rollout ledger, performs only the signed-context cutover, proves product migration metadata is unchanged, raw GUC context is inert, the valid HMAC setter synchronizes both context names, same-key retry succeeds, and wrong-key or signed-verifier drift fails closed with no retained privileged backend.
       status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: legacy_signed_context_complete_catalog_seal_rejects_hostile_object_classes
       description: Mandatory real PostgreSQL independently mutates relations, indexes, columns (including renaming released =x25519_public= to the quoted literal-token name =x25519_@DATA_SCHEMA@= that collided under the retired algorithm), constraints, noninternal triggers, rewrite rules, inheritance edges, RLS policies, function bodies/attributes/ACLs, schema/relation ACLs and ownership provenance, sequences, enum/domain types, default ACLs, schema-local extensions, and database-global event triggers. Every complete-catalog mismatch is refused before signed helpers or migration metadata appear, with zero retained migrator sessions.
       status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: legacy_signed_context_outer_transaction_rolls_back_mid_cutover_failure
       description: A database-global event trigger injects a failure midway through the platform DDL after product catalog admission; the caller immediately rolls back the shared outer transaction and proves the unsigned catalog seal, migration metadata, security objects, and cluster-role edge are exactly restored.
       status: passing (unfiltered =ah-migrate= real-PostgreSQL package rerun; 22/22, zero skipped; nextest run =efbc805c-3007-4ef2-a2b0-e8621a732182=)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: postgres_additive_org_expansion_supports_mixed_serving_versions
       description: Mandatory ephemeral PostgreSQL proves concurrent/repeated schema-only expansion, absent rename metadata and restart by the exact pre-rename embedded migration manifest, all dual roots/columns, one-to-one indexes/FKs, nested bidirectional root and child writes including nullable executor gateways, explicit nil/non-nil mismatch rejection without mutation, immutable history, no drops, then the full current migration path with exact rename metadata and later migrations. Exact historical serving binaries remain a production evidence item.
       status: passing (full =ah-local-db= rerun; 329/329, zero nextest skips; nextest run =ef112eaa-111a-41d2-ae61-821fa6228c0e=)
@@ -1197,27 +1197,27 @@
     - test_name: migrator_schema_only_preserves_old_manifest_and_prepares_platform_catalog
       description: The canonical real-PostgreSQL hosted-serving-split gate applies the exact pre-rename product manifest, runs the explicit schema-only product expansion followed by platform catalog preparation, retries schema-only after platform RLS/grant changes, proves all product-owned additive tables/team scopes and absent later metadata, restarts the exact old manifest, and verifies that the privileged product pool retained no backend.
       status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_full_current_is_explicit_and_records_rename
       description: The same mandatory ephemeral-PostgreSQL gate proves that only the explicit full-current phase records the released rename and applies later product migrations, followed by platform preparation with no retained privileged product backend.
       status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_full_current_accepts_authentic_current_pre_parity_catalog
       description: Mandatory real PostgreSQL advances the exact current catalog through 20260728000002, requires all 13 hosted parity relations afterward, and executes current ChatBindingStore delivery updates, room/RBAC/message stores, JTI first-use/replay, and recording-index insert/high-water/finalize/read operations.
       status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_failure_closes_privileged_pool_and_does_not_prepare_platform
       description: A hostile authenticated product catalog fails closed before platform preparation and still leaves no privileged product backend; absence of PostgreSQL is a test failure, never a passing skip.
       status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_hostile_partial_additive_shape_rolls_back_org_expansion_and_platform_preparation
       description: A partial product-owned additive relation with an unknown shape is refused inside the compatibility transaction; the org expansion rolls back, no sibling additive objects appear, platform preparation does not run, and no privileged backend remains.
       status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_hostile_complete_additive_shape_blocks_full_current_without_partial_metadata
       description: After an authentic schema-only catalog and platform preparation, a structural mutation to the complete api_keys catalog makes full-current fail closed before recording the rename or any later migration; the hostile shape is neither repaired nor partially advanced.
       status: passing (canonical real-PostgreSQL hosted-serving-split rerun)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed
       description: Mandatory PostgreSQL (absence is a failure) prepares the full product/platform catalog plus the safe maintenance/JIT login, connects directly as the restricted request login, proves the local compatibility constructor rejects PostgreSQL, and exercises the validated production constructors plus real Admin/WebUI routers for tenant detail/dynamic update, quotas, usage, organization-filtered audit, API-key mint/list/revoke, portal session tenant/usage/quotas, support persistence, and cross-org denial. A valid hosted API key derives its own organization and stamps =last_used_at=; wrong, expired, and revoked keys fail closed. Global tenant list/create remain 503 and the rejected create has no database mutation.
       status: passing (final-source full Admin API real-PostgreSQL package rerun; 62/62, zero skipped; wrapper run =d7f589ff85b96429e8b07bb08771ffcf=; nextest run =cbafbbcc-66dc-4961-94bd-c4741b906b4e=. Final-source focused hosted-router rerun selected test 1/1, zero ignored and 61 selector-excluded; wrapper run =1fc0587f40a9925b2faeab5e0a849c3a=; nextest run =ea86cfa8-8b52-434b-85e5-bb934c85b38e=.)

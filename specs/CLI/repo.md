@@ -315,18 +315,19 @@ The whole repo initialization is performed as an agentic task. The `ah repo` too
 
 ### Planned Changes: Enabled Practices
 
-☐ Make `ah repo init` populate typed enabled practices in the repository's
-`.agents/config.toml`, using the existing configuration writer. Setup supports
-boolean practices, choices (branching model, build tool), and scalar parameters.
-The optional agents branch workflow and reprobuild are independent choices.
+☐ Make `ah repo init` enable practice Extensions (`categories = ["practice"]`)
+and set their options in the repository's `.agents/config.toml`, using the
+existing configuration writer. The setup questions are the practices' option
+schemas; exclusive slots (branching model, build tool) are offered as one choice
+each. The agents branch workflow and reprobuild are independent choices.
 
-Existing tooling flags map to registered practices as they become available.
-Preserve explicit selections on rerun, respect configuration pins, and show
-inferred selections for user choice. Dry run displays the proposed configuration
-delta, assembled prompt, and server contributions without writes, registration,
-or task launch. Persisted selections reconcile owned schedules/controllers in
-enrolled scopes; later sessions assemble prompts from effective configuration. See
-[Enabled Practices](../ah-lib/Enabled-Practices.md#repository-initialization).
+Existing tooling flags map to practices as they become available. Preserve
+explicit selections on rerun, respect pins and slot conflicts, and show inferred
+selections for user choice. Dry run displays the proposed configuration delta,
+assembled prompt, and practice-owned schedules and persistent agents without
+writes, registration, or task launch. Later sessions assemble prompts from the
+effective configuration, and the server reconciles owned resources from it. See
+[Enabled Practices](../Enabled-Practices.md#repository-initialization).
 
 ### Repo init templates — Provisional
 

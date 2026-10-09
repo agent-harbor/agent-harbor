@@ -691,6 +691,44 @@ When branching or forking an `agent_native` session discovered via federated sea
 local-only ideas tied to a terminal multiplexer or namespace launcher. They do
 not currently have REST endpoints or implemented top-level CLI commands.
 
+### Planned Changes: Session Aliases, Descriptions, and Questions
+
+☐ **Aliases and descriptions.** `ah session new` (and every launcher sharing its
+options) accepts:
+
+```text
+  --alias <NAME>              Address this session as @NAME
+  --description <TEXT>        One-line description shown by `ah session list`
+  --prompt-mode <turn|fork>   How prompts from others are handled (default: turn)
+```
+
+An alias is unique among a workspace's sessions and is written `@NAME` wherever a
+`SESSION_ID` is accepted (`prompt`, `show`, `logs`, `attach`, `branch`, …). An
+argument beginning with `@` is always resolved as an alias; a session whose derived
+ID would begin with `@` is addressed by its `<repo>/<branch>` form. The server may
+re-point an alias atomically to a replacement session — persistent agents do this on
+rebuild — and records every binding change; `ah session show @NAME` names the current
+binding. `ah session list` gains `ALIAS` and `DESCRIPTION` columns and an `--alias`
+filter. [Persistent agents](../Persistent-Agents.md) always have both.
+
+☐ **Questions and forking.** `ah session prompt` gains:
+
+```text
+  --btw                       Answer in a short-lived fork; print the answer and discard the fork
+  --inline                    Force an ordinary turn on a fork-mode session
+  --timeout <DURATION>        Maximum time to wait for a fork's answer
+```
+
+A prompt to a session in `fork` mode, or any prompt with `--btw`, is answered by a
+short-lived fork of the session at its latest state on the executor that hosts it.
+The command waits for the fork's final answer, prints it to stdout, and exits; the
+fork is removed and nothing is added to the session's history. Fork traffic is
+attributed to the fork and reported against the parent's alias. Without `--btw`, a
+prompt to a `turn`-mode session is unchanged. `--inline` on a fork-mode session
+requires driver permission, because it changes what a persistent agent holds. The
+fork mechanism per agent is specified in
+[Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made).
+
 ---
 
 [← Back to CLI Overview](README.md)

@@ -10,12 +10,11 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 
-use ah_platform_api::hosted_boot::{
-    HostedMigrationParams, decode_kek, migrate_hosted_database, quote_ident,
+use ah_hosted_catalog::{
+    HostedMigrationRequest, HostedPlatformMigrator, OrgContextKey, PgNames, decode_kek, quote_ident,
 };
-use ah_platform_api::schema::PgNames;
-use ah_platform_api::security::OrgContextSigner;
 use serde::Serialize;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, Connection, PgPool};
@@ -129,20 +128,46 @@ pub struct MigrationConfig {
     /// Privileged product/platform schema-owner URL. Never logged or accepted
     /// on the command line.
     pub migration_database_url: String,
-    /// Exactly 32-byte organization-context signer. Its `Debug` implementation
-    /// redacts key material; the bytes cross only the migration API boundary.
-    pub org_context_signer: OrgContextSigner,
+    /// Exactly 32-byte organization-context secret. Its `Debug` implementation
+    /// redacts key material; the bytes cross only the hosted-migration seam.
+    ///
+    /// This is a KEY and not a signer: the commercial side derives the HMAC
+    /// signer (and binds it to `platform_names`' security schema) itself, which
+    /// is what it already did with the signer's bytes. Holding only the key is
+    /// what lets the signing path stay commercial.
+    pub org_context_key: OrgContextKey,
     /// Explicit migration phase.
     pub phase: MigrationPhase,
     /// Isolated platform names for integration tests. Production uses `None`.
     pub platform_names: Option<PgNames>,
+    /// The commercial half of the migration.
+    ///
+    /// This crate owns the ORDER of operations — product migration, product
+    /// role/ACL convergence, hosted migration, re-convergence — and reaches the
+    /// hosted schema/RLS/role layer only through
+    /// [`HostedPlatformMigrator`], so the published product workspace never
+    /// names a commercial type.
+    ///
+    /// Carried in the config rather than passed as a second `run_migration`
+    /// argument because `run_migration` has 80 call sites and `MigrationConfig`
+    /// 56 construction sites; the field form is the smaller change and leaves
+    /// every `run_migration(config)` call unchanged. It is deliberately NOT an
+    /// `Option`: a migration that skipped the hosted half would leave an
+    /// unmigrated commercial catalog behind a product boot assertion that
+    /// expects it, which is the failure the assertion exists to catch.
+    pub hosted_migrator: Arc<dyn HostedPlatformMigrator>,
 }
 
 impl MigrationConfig {
     /// Resolve the canonical migration URL from a caller-provided environment
     /// lookup without reading process globals in the reusable library.
+    ///
+    /// `hosted_migrator` is a parameter rather than an environment lookup
+    /// because it is not configuration: it is the commercial implementation,
+    /// and only a process that links it can supply one.
     pub fn from_lookup(
         phase: MigrationPhase,
+        hosted_migrator: Arc<dyn HostedPlatformMigrator>,
         mut lookup: impl FnMut(&str) -> Option<String>,
     ) -> Result<Self, MigrationError> {
         let migration_database_url = lookup(MIGRATION_DATABASE_URL_ENV)
@@ -156,13 +181,14 @@ impl MigrationConfig {
             .ok_or(MigrationError::MissingOrgContextKey)?;
         let decoded =
             decode_kek(&raw_org_context_key).ok_or(MigrationError::InvalidOrgContextKey)?;
-        let org_context_signer =
-            OrgContextSigner::new(&decoded).map_err(|_| MigrationError::InvalidOrgContextKey)?;
+        let org_context_key =
+            OrgContextKey::new(&decoded).map_err(|_| MigrationError::InvalidOrgContextKey)?;
         Ok(Self {
             migration_database_url,
-            org_context_signer,
+            org_context_key,
             phase,
             platform_names: None,
+            hosted_migrator,
         })
     }
 }
@@ -221,32 +247,44 @@ pub enum MigrationError {
 /// idempotent and advisory-lock serialized, so a platform failure can safely be
 /// retried without repeating an unsafe contract decision.
 pub async fn run_migration(config: MigrationConfig) -> Result<(), MigrationError> {
-    run_product_migration(&config.migration_database_url, config.phase).await?;
+    // Destructured rather than field-accessed because `platform_names` is MOVED
+    // into the hosted request below while `names` (its clone) is still needed
+    // after it; borrowing `hosted_migrator` out of `config` and moving another
+    // field out of the same value in one expression does not type-check.
+    let MigrationConfig {
+        migration_database_url,
+        org_context_key,
+        phase,
+        platform_names,
+        hosted_migrator,
+    } = config;
 
-    let names = config.platform_names.clone().unwrap_or_else(PgNames::production);
+    run_product_migration(&migration_database_url, phase).await?;
+
+    let names = platform_names.clone().unwrap_or_else(PgNames::production);
     // On an established installation, repair product-owned role/ACL drift
     // before the platform migration performs its exact effective-authority
     // audit. Otherwise an unexpected grant on a product relation can prevent
     // the authoritative product convergence pass from ever running. A fresh
     // installation has no platform roles or signed-context function yet, so
     // this first pass deliberately becomes a no-op there.
-    converge_session_delivery_policy(&config.migration_database_url, &names, false).await?;
+    converge_session_delivery_policy(&migration_database_url, &names, false).await?;
 
-    let platform_migration_url =
-        migration_url_with_application_name(&config.migration_database_url)?;
+    let platform_migration_url = migration_url_with_application_name(&migration_database_url)?;
 
-    migrate_hosted_database(HostedMigrationParams {
-        migration_url: platform_migration_url,
-        org_context_hmac_key: config.org_context_signer.key_bytes().to_vec(),
-        names: config.platform_names,
-    })
-    .await
-    .map_err(|error| platform_migration_failure("platform_catalog", error))?;
+    hosted_migrator
+        .migrate_hosted_database(HostedMigrationRequest {
+            migration_url: platform_migration_url,
+            org_context_key,
+            names: platform_names,
+        })
+        .await
+        .map_err(|error| platform_migration_failure("platform_catalog", error))?;
 
     // Re-run convergence after the platform pass so fresh installations receive
     // the forced-RLS layer and established installations bind it to the current
     // signed-context implementation.
-    converge_session_delivery_policy(&config.migration_database_url, &names, true).await
+    converge_session_delivery_policy(&migration_database_url, &names, true).await
 }
 
 /// Session-supervision ledger relations (Agent Session Supervision §§3, 11).
@@ -2396,6 +2434,44 @@ mod tests {
     const TEST_ORG_CONTEXT_KEY_HEX: &str =
         "abababababababababababababababababababababababababababababababab";
 
+    /// A migrator that refuses, for the tests in THIS crate.
+    ///
+    /// Everything exercised here — phase parsing, credential preflight, the
+    /// redacted-key contract, the application-name rewrite — happens strictly
+    /// before the hosted half is reached, so the stub's only job is to satisfy
+    /// the type and to make it impossible for one of these tests to silently
+    /// start depending on a real hosted migration. Refusing rather than
+    /// succeeding is the fail-closed choice: a stub that returned `Ok(())`
+    /// would let a future test "pass" a `run_migration` that migrated nothing.
+    /// The DATABASE fixtures for the hosted half live in
+    /// `platform/crates/ah-migrate-hosted/tests/migration_pg.rs`, where the
+    /// real commercial implementation is available.
+    struct RefusingHostedMigrator;
+
+    impl HostedPlatformMigrator for RefusingHostedMigrator {
+        fn migrate_hosted_database<'a>(
+            &'a self,
+            _request: HostedMigrationRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<(), ah_hosted_catalog::HostedMigrationRejection>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Err(ah_hosted_catalog::HostedMigrationRejection::new(
+                    "ah-migrate's own unit tests do not reach the hosted migration",
+                ))
+            })
+        }
+    }
+
+    fn refusing_hosted_migrator() -> Arc<dyn HostedPlatformMigrator> {
+        Arc::new(RefusingHostedMigrator)
+    }
+
     struct TestLog {
         path: std::path::PathBuf,
         file: File,
@@ -2682,29 +2758,40 @@ mod tests {
             ORG_CONTEXT_HMAC_KEY_ENV => Some(TEST_ORG_CONTEXT_KEY_HEX.to_string()),
             _ => None,
         };
-        let config = MigrationConfig::from_lookup(MigrationPhase::FullCurrent, lookup)
-            .expect("exact 32-byte signer accepted");
-        let signer_debug = format!("{:?}", config.org_context_signer);
-        assert!(signer_debug.contains("[REDACTED]"));
-        assert!(!signer_debug.contains(TEST_ORG_CONTEXT_KEY_HEX));
+        let config = MigrationConfig::from_lookup(
+            MigrationPhase::FullCurrent,
+            refusing_hosted_migrator(),
+            lookup,
+        )
+        .expect("exact 32-byte key accepted");
+        let key_debug = format!("{:?}", config.org_context_key);
+        assert!(key_debug.contains("[REDACTED]"));
+        assert!(!key_debug.contains(TEST_ORG_CONTEXT_KEY_HEX));
 
-        let missing = match MigrationConfig::from_lookup(MigrationPhase::FullCurrent, |key| {
-            (key == MIGRATION_DATABASE_URL_ENV).then(|| "postgresql://owner@db/app".to_string())
-        }) {
-            Ok(_) => panic!("missing signer must fail closed"),
+        let missing = match MigrationConfig::from_lookup(
+            MigrationPhase::FullCurrent,
+            refusing_hosted_migrator(),
+            |key| {
+                (key == MIGRATION_DATABASE_URL_ENV).then(|| "postgresql://owner@db/app".to_string())
+            },
+        ) {
+            Ok(_) => panic!("missing key must fail closed"),
             Err(error) => error,
         };
         assert_eq!(missing, MigrationError::MissingOrgContextKey);
 
-        let invalid =
-            match MigrationConfig::from_lookup(MigrationPhase::FullCurrent, |key| match key {
+        let invalid = match MigrationConfig::from_lookup(
+            MigrationPhase::FullCurrent,
+            refusing_hosted_migrator(),
+            |key| match key {
                 MIGRATION_DATABASE_URL_ENV => Some("postgresql://owner@db/app".to_string()),
                 ORG_CONTEXT_HMAC_KEY_ENV => Some("too-short".to_string()),
                 _ => None,
-            }) {
-                Ok(_) => panic!("wrong-length signer must fail closed"),
-                Err(error) => error,
-            };
+            },
+        ) {
+            Ok(_) => panic!("wrong-length key must fail closed"),
+            Err(error) => error,
+        };
         assert_eq!(invalid, MigrationError::InvalidOrgContextKey);
         log.pass();
     }

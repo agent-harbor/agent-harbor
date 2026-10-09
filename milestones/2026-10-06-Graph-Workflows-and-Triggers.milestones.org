@@ -11,16 +11,21 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Share durable operations across program and graph workflows; visualize shipped and custom loops; bind external stimuli to pinned workflow revisions.
-  :related_specs: [[file:../specs/Graph-Workflows.md][Graph Workflows]], [[file:../specs/Trigger-Bindings.md][Trigger Bindings]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration SDK]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]]
+  :related_specs: [[file:../specs/Graph-Workflows.md][Graph Workflows]], [[file:../specs/Trigger-Bindings.md][Trigger Bindings]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration SDK]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:2026-10-06-Workspace-and-Execution-Profiles.milestones.org][Workspace and Execution Profiles (WA6, WA7)]]
   :END:
 
   Implementation awaits specification review. Tests below are planned, not existing
   coverage. Reuse the existing engine, SDK, session supervision, placement, and
-  scheduler. Enabled-Practices EP5 owns the level-triggered reconciler; EP6/EP7 own
-  promotion and Coordinator lifecycles. This campaign adds graph/operation adapters
-  and external event intake, not second implementations of those controllers.
+  scheduler. Enabled-Practices runs promotion from a practice-owned schedule (EP5,
+  EP9) and owns the persistent-agent lifecycle (EP11); it deliberately has no generic
+  level-triggered controller. If reactive bindings need one, it belongs here, in
+  Trigger Bindings, and must keep the promotion and persistent-agent rules of
+  Server-Initiated-Workflows.md.
   Workspace-and-Execution-Profiles WA4/WA5 supplies the shared launch contract;
-  coordinate GW1/GW2 admission with that contract and use WA7's execution panel.
+  coordinate GW1/GW2 admission with that contract. GW10 embeds WA7's execution
+  panel component (WA7 does not depend on GW10). GW11 reuses WA6's
+  draft/activation mechanism for workflow definitions. Trigger bindings (GW8) and
+  workflow operations (GW2) adopt execution profiles in WA5b.
   Platform Webhooks and Automation owns commercial connections and managed ingress.
 
 * Milestones
@@ -171,7 +176,7 @@
 
 *** Deliverables
     - [ ] Execute custom observation workflows and map per-event, schedule, and level conditions to their existing runtimes.
-    - [ ] Integrate Enabled-Practices EP5 controllers; fail visibly until required controller capabilities are available.
+    - [ ] Let practice Extensions declare trigger bindings alongside their schedules; reconcile them through the Enabled-Practices EP5 ownership model.
     - [ ] Provide inbound/outbound IFTTT/n8n bridges using generic HTTP adapters, with declared delivery guarantees.
     - [ ] Pin accepted revisions, correlate buffered waits, and support disable/re-enable and explicit replay.
 
@@ -180,13 +185,14 @@
       description: Local real integration endpoints verify vendor-shaped payloads, outbound effects, unknown custom conditions, replay, revision pinning, and distinct trigger modes.
       status: pending
     - test_name: e2e_gw_practice_graph_promotion_adapter
-      description: Real Git remotes and the EP5/EP6 controllers verify graph-driven promotion recovery and zero divergence without a campaign per push.
+      description: Real Git remotes verify a push-triggered binding wakes the Enabled-Practices EP9 promotion workflow, which recovers and reaches zero divergence without a campaign per push.
       status: pending
 
 ** GW10: WebUI graph and binding inspection
    :PROPERTIES:
    :status: planned
    :depends_on: GW5, GW7, GW9
+   :external_prereqs: 2026-10-06-Workspace-and-Execution-Profiles.milestones.org/WA7
    :complexity: large
    :END:
 
@@ -205,6 +211,7 @@
    :PROPERTIES:
    :status: planned
    :depends_on: GW10
+   :external_prereqs: 2026-10-06-Workspace-and-Execution-Profiles.milestones.org/WA6
    :complexity: medium
    :END:
 

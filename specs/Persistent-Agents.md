@@ -1,0 +1,282 @@
+---
+status: Draft
+last_updated: 2026-10-09
+---
+
+# Persistent Agents
+
+<!-- cspell:words fixpoint -->
+
+> **Status:** ☐ Proposed. Instances: the [Coordinator](Coordinator-Agent.md) and the
+> [Spec Index agent](Spec-Index-Agent.md).
+
+## Summary
+
+A **persistent agent** is a long-lived agent session whose accumulated context is
+its product. Other agents and people consult it by asking it questions; it answers
+from what it already holds instead of rediscovering it. Each instance differs in
+what it holds and how that is kept current; everything else — identity, lifecycle,
+how questions are answered, what it costs, how that cost is bounded — is common
+and specified here.
+
+An instance is declared by an Extension's `[[persistent_agents]]` part
+([Extensions](Extensions.md#persistent_agents)), usually shipped as an
+[enabled practice](Enabled-Practices.md), and maintained by the server
+(see [Lifecycle](#lifecycle)).
+
+## Two Ways to Hold Context
+
+| Kind             | Context is                                                   | Kept current by                           | Bounded by                                         | Instance                            |
+| ---------------- | ------------------------------------------------------------ | ----------------------------------------- | -------------------------------------------------- | ----------------------------------- |
+| **Accumulating** | the history of a feed the agent consumed                     | delivering new events as ordinary turns   | compaction at a token budget                       | [Coordinator](Coordinator-Agent.md) |
+| **Materialized** | a synthetic session that read one artifact, plus an edit log | appending synthetic edits of the artifact | a size budget on the artifact and periodic rebuild | [Spec Index](Spec-Index-Agent.md)   |
+
+An accumulating agent's knowledge exists only in its context, so losing context
+loses knowledge. A materialized agent's knowledge is a file, so its session can be
+discarded and rebuilt from that file at any time; the session exists only to make
+asking cheap.
+
+## Session Identity: Aliases and Descriptions
+
+A persistent agent is addressed by an **alias** rather than by its session ID:
+`@coordinator`, `@spec-index`. The alias is declared by the part, is unique per
+workspace, and resolves wherever `ah session` accepts a `SESSION_ID`
+([CLI → Session aliases](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions)).
+The server re-points an alias atomically when it replaces the session behind it —
+a materialized rebuild, or a reset — so callers never track session IDs. Every
+binding change is recorded.
+
+The part also declares a one-line **description** ("Workspace overview and
+interventions", "Which specs matter for a task"), shown by `ah session list`
+beside the alias. Any session may be given an alias and a description at start;
+persistent agents are simply the sessions that always have them.
+
+## Questions
+
+A question is an ordinary `ah session prompt` to the agent's alias. What happens to
+it depends on the session's **prompt mode**, fixed when the session starts:
+
+- `turn` (the default for ordinary sessions): the prompt is a normal turn and
+  becomes part of the session's history.
+- `fork` (the default for persistent agents): the prompt is answered by a
+  **short-lived fork** of the session at its latest state. The fork's answer is
+  returned to the asker, the fork exits, and nothing is written to the parent.
+
+`ah session prompt --btw` forces a fork for one prompt to any session, whatever its
+mode; `--inline` forces an ordinary turn on a fork-mode session, for an operator who
+means to change what the agent holds. The server's own deliveries to an accumulating
+agent — its feed events — are always ordinary turns.
+
+A fork is the persistent agent's common tactic, not an edge case: the agent's
+context is its product, so anything that would spend that context on one
+question's digression happens in a fork instead. Forks are also how a session is
+**seeded** from a persistent agent — a Manager can start as a fork of the
+Coordinator and begin already informed.
+
+### How a fork is made
+
+A fork inherits the parent's context, and is cheap only if its first request
+reproduces the parent's last request prefix byte-for-byte so that the provider's
+prompt cache is read rather than rewritten. Per agent, in order of preference:
+
+1. **A native fork, as a separate short-lived process**: Claude Code
+   `--resume <id> --fork-session`; Codex `codex fork` or the app-server
+   `thread/fork` with `ephemeral`; goose ACP `session/fork`.
+2. **Agent Harbor's session-file reconstruction**
+   ([`session_forker.rs`](../crates/ah-core/src/session_forker.rs)), which writes a
+   native session file ending at the fork point and launches the agent over it.
+3. Driving a fork through an agent's terminal UI is not used.
+
+The fork runs on the executor that hosts the parent, in the parent's working
+directory and environment, under its own proxy session so its traffic and cost are
+attributed to it. Which mechanism actually preserves the prefix for each agent is
+an empirical question settled by tests against real agent binaries, and recorded in
+[Prompt Caching](3rd-Party-Agents/Prompt-Caching.md); the known prefix-breakers are
+listed there.
+
+## What a Persistent Agent May Assert
+
+**A persistent agent that is wrong is worse than none**, because whoever forks or
+consults it inherits its errors as background knowledge with no visible
+provenance. Its claims therefore carry a citation discipline:
+
+- Answers **cite artifacts**: session IDs, commit SHAs, file paths, milestone IDs.
+  A claim that cites an artifact can be re-derived from the artifact.
+- What it holds is `Trust::External` with respect to whatever it read. Agent prose
+  and repository content do not become substrate-authored by passing through it.
+- It must be able to say **"I do not know"**. An oracle that always answers is an
+  oracle that guesses, and a guess inherited by a fork is indistinguishable from a
+  fact.
+
+## Cost
+
+A persistent agent is the most expensive shape in the system if left alone. Two
+separate things go wrong.
+
+**Lifetime cost grows faster than its input.** Context grows roughly linearly in
+what the agent consumes, and every turn re-reads the whole accumulated prefix, so
+cost over its life is _quadratic_ in input volume. Prompt caching changes the
+constant and not the shape: a cache read is a fraction of base input price, which
+buys a discount on a curve that still bends upward. Only a ceiling on context makes
+the cost linear. "The context window has not filled yet" is therefore not a reason
+to defer compaction — by the time the window binds, most of the money is spent.
+
+**Sparse use makes caching work against you.** A large-context agent consulted
+further apart than the cache lifetime pays a cache _write_ on its entire prefix for
+each use, and a write costs more than uncached input. The cache lifetime is a
+per-provider, per-agent fact recorded in
+[Prompt Caching](3rd-Party-Agents/Prompt-Caching.md); where an agent lets Agent
+Harbor choose it (Claude Code's prompt-cache TTL settings), a persistent agent is
+launched with the long lifetime unless its expected question rate makes the short
+one cheaper.
+
+**A fork inherits the parent's context, so the parent's size is a tax on every
+fork.** This is the binding constraint. A fork's window is reduced by whatever the
+parent carries before it reads a single file, so a parent at eighty per cent
+occupancy is individually healthy while producing forks with no room to work. The
+usual policy of compacting when nearly full is precisely wrong here: the ceiling is
+_the window minus what a real fork needs_, not a fraction of the window.
+
+Every persistent agent's cost — its own turns, its forks, its rebuilds — is
+measured from provider usage data by the proxy, attributed by alias, and reported
+with cache reads and writes separately
+([LLM Request Capture → Cost and cache accounting](LLM-Request-Capture.md#planned-changes-cost-and-cache-accounting)).
+
+## Bounding an Accumulating Agent: Compaction
+
+Deliberately not clever:
+
+1. The agent accumulates until its context reaches a configured token budget.
+2. On reaching it, it compacts, with instructions.
+3. It continues.
+
+No adaptive sizing, no tracking which inputs turned out to be valuable, no compaction
+scheduled around anticipated forks. Each is defensible and none earns its mechanism:
+one number is predictable, tunable, and fails visibly. Choose it from the fork
+constraint above.
+
+**The compaction carries instructions** because compaction is lossy in a direction
+nobody chooses, and the instructions aim the loss. They push the compacted form
+toward **references instead of recollection** — an issue filename rather than the
+issue's argument, a commit SHA rather than a description of the diff — the same
+discipline as the citation rule above. On wakeup the agent **re-reads the files its
+compacted context points at** instead of trusting what it remembers about them, so
+compaction costs a re-read rather than a fact. Anything noticed but never written
+down is still gone at the budget boundary; the mitigation is writing it down.
+
+**Triggering compaction is substrate work, per agent.** Compaction is a client-side
+operation on a client's own context and is largely not expressible in the LLM API
+stream: the Active Proxy cannot cause one. No surveyed agent exposes compaction as a
+tool its model can call, so a budget cannot be enforced by the agent itself:
+
+| Agent           | How the substrate triggers it                                                                                      | How it observes one                                                   |
+| --------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| **Codex CLI**   | Programmatic: `Op::Compact` in the submission protocol, `thread/compactStart` over the app-server JSON-RPC surface | `ContextCompacted` event, `PreCompact`/`PostCompact` hooks            |
+| **Claude Code** | Terminal only: `/compact <instructions>` driven into the session's pty                                             | `PreCompact` hook, with `trigger` distinguishing `manual` from `auto` |
+| **Gemini CLI**  | Terminal only: `/compress` — note the different verb                                                               | not surveyed                                                          |
+
+Claude Code's manual `/compact` accepts exactly the instructions this policy needs —
+its `PreCompact` hook records them as `custom_instructions`
+([Claude-Code-Hooks.md](3rd-Party-Agents/Claude-Code-Hooks.md)). The verb is not
+guessable across agents, so the table is a survey to extend per agent. Codex's
+compaction calls a remote `/responses/compact`, so a proxy can _observe_ it even
+though it cannot initiate it. An agent with no trigger cannot host a budgeted
+accumulating agent and is refused at creation.
+
+## Bounding a Materialized Agent: Edits and Rebuilds
+
+A materialized agent's context is a **synthetic session**: Agent Harbor writes a
+native session file in which the agent has read the artifact in full (a `Read`
+tool call and its result, via the existing session writers), and launches nothing
+until a question arrives. When the artifact changes, the change is appended to that
+session as a **synthetic edit** — the tool call the agent's own edit tool would have
+produced — rather than by re-reading the file.
+
+An edit appended to the session never invalidates the cached prefix, wherever in
+the artifact it lands: the session grows only at its end. Position in the file
+matters only when the session is rebuilt.
+
+Rules:
+
+- **One synthetic edit per artifact revision.** All hunks between two revisions
+  form a single edit block. Providers look back only a bounded number of content
+  blocks for an earlier cache entry (about 20 for Anthropic); many small edit
+  blocks appended between two questions would push the last cached prefix out of
+  reach and turn the next question into a full cache write.
+- **Rebuild** — write a fresh synthetic session from the current artifact and
+  re-point the alias — when any of these holds:
+  - the cache has expired or been observed missing (from the proxy's cache
+    accounting), since the next question pays a full write either way;
+  - the edit log exceeds a configured fraction of the artifact's size, because the
+    model must apply the edits mentally and accuracy degrades as they accumulate;
+  - anything in the [prefix-breaker list](3rd-Party-Agents/Prompt-Caching.md) for
+    the agent has changed: agent version, model, tool set, environment.
+- **A fixed environment.** The session lives in a dedicated working directory with
+  no Git state, under a fixed agent version, model, tool and MCP configuration and
+  credential account, because several agents put the working directory, Git status
+  and date in the cached prefix. Questions always run there, never in the asker's
+  environment.
+- **A size budget on the artifact**, set by the instance, keeps every fork's
+  inherited context small.
+
+## Lifecycle
+
+For each instantiation scope in which its Extension is effective, the server
+maintains **exactly one** session per persistent-agent part:
+
+- **Creation.** If no session is bound to the owner key, create one through the
+  ordinary task path with a persisted launch intent and idempotency key, so a crash
+  during creation cannot produce a second session; then bind the alias.
+- **Single owner.** At most one server drives a persistent session, enforced by the
+  session-supervision lease and fencing epoch; a heartbeat alone never implies
+  ownership, and a takeover fences the previous owner first.
+- **Waking.** An accumulating agent with feed events past its consumption
+  checkpoint is woken by `Session.deliver` to the same session — never a fresh task.
+  A caught-up agent is dormant, not completed.
+- **Checkpointing.** Feed progress is acknowledged only by the agent's durable
+  consumption checkpoint. After a restart, unacknowledged events are redelivered and
+  interventions are deduplicated by event and recipient.
+- **Retirement.** When the owning Extension stops being effective, stop delivering,
+  let the current turn finish, suspend the session with its checkpoint retained,
+  and leave the alias bound to the suspended session. Re-enabling resumes the same
+  session from the checkpoint. Only an explicit reset discards it.
+
+Ownership, reconciliation and retirement follow the rules for practice-owned
+resources in
+[Enabled Practices](Enabled-Practices.md#practice-owned-server-resources).
+
+## Risks
+
+- **A wrong oracle propagates** through every fork and every consultation.
+  Mitigated by citation and "I do not know"; not fully solved.
+- **Compaction and edit logs are lossy or degrading in directions nobody chooses.**
+  Mitigated by references-not-recollection and by rebuilds; not solved for what was
+  never written down.
+- **Caching assumptions rot.** Agents change what they put in the prefix between
+  versions. The prefix tests run against each supported agent version, and a failing
+  one is a cost regression, not a curiosity.
+
+## Acceptance Criteria
+
+- An alias resolves wherever a session ID is accepted, is listed with its
+  description, and follows a rebuild atomically.
+- A fork-mode session answers `ah session prompt` from a fork whose first request
+  reproduces the parent's prefix, and the parent's next request contains neither the
+  question nor the answer; `--btw` does the same for a turn-mode session and
+  `--inline` the reverse.
+- One session per owner key survives concurrent creation, restart, two-server
+  takeover, retirement and re-enablement, with no lost or duplicated feed event.
+- A materialized agent folds each artifact revision into one synthetic edit, and
+  rebuilds on cache expiry, edit-log growth and prefix-breaker changes.
+- Cost per alias is reported with cache reads and writes separated.
+
+## Related Specifications
+
+- [Coordinator](Coordinator-Agent.md) and [Spec Index](Spec-Index-Agent.md) — instances
+- [Extensions → `[[persistent_agents]]`](Extensions.md#persistent_agents)
+- [Enabled Practices](Enabled-Practices.md)
+- [Server-Initiated Workflows](Server-Initiated-Workflows.md)
+- [Prompt Caching](3rd-Party-Agents/Prompt-Caching.md)
+- [LLM Request Capture](LLM-Request-Capture.md)
+- [Session CLI](CLI/session.md)
+- [Implementation plan](../milestones/2026-10-06-Enabled-Practices.milestones.org)

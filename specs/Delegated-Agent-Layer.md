@@ -60,8 +60,9 @@ talks to Discord via an API or to Mastodon via UI automation.
 
 - Replacing AMPA. Delegated agents use AMPA installs as their network
   endpoints unchanged.
-- Replacing `ah_sandbox_profiles`. Delegated agents reference
-  existing sandbox profiles.
+- Replacing the sandbox profile catalog. Delegated agents reference
+  profiles in the existing
+  [Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md).
 - Replacing the workspace model. Delegated-agent sessions are
   populated by the workspace template into a regular AH workspace
   directory.
@@ -559,8 +560,11 @@ semantics; the TTL resumes ticking when the awaited response arrives
 
 ### Sandbox profile
 
-`sandbox_profile_id` references an entry in the existing
-`ah_sandbox_profiles` catalog (see [Sandbox-Profiles.md](Sandbox-Profiles.md)).
+`sandbox_profile_id` is a profile name in the
+[Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md), resolved in
+the delegated agent's scope at each session spawn (☐ planned; today the
+provisioner resolves only the fixed profiles listed under
+[Local Linux sandbox realization](#local-linux-sandbox-realization)).
 The Delegated Agent layer adds three normative defaults that profile
 authors must honor when the profile is used for a delegated agent:
 

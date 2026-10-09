@@ -1112,12 +1112,12 @@
     - test_name: every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap
       description: after a full-current migration every public relation with a tenant column (org_id / owner_org_id / tenant_id / tenant) is forced-RLS with ah_tenant_isolation, a reviewed no-request-access relation, or on the shrink-only known-gap list; the per-cell control-plane tables operations, shards, org_cell_*, issued_svids, commands and (since Batch 10) instance_leases are forced.
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: instance_leases_forced_rls_through_the_request_login
       description: instance_leases is forced-RLS on org_id; through the real request login a signed transaction for org B can neither read nor retarget org A's lease, an unsigned one sees none, and the platform orchestrator's provision/stop/start/terminate and the org-deletion sweeper still work (the sweeper reports a lease it cannot see as unconfirmed, never as terminated). Batch 10.
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
-      impl: instance_leases_forced_rls_through_the_request_login in crates/ah-migrate/tests/migration_pg.rs; the sweeper half is test_org_deletion_fails_closed_on_hidden_or_live_lease_pg in platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
+      impl: instance_leases_forced_rls_through_the_request_login in platform/crates/ah-migrate-hosted/tests/migration_pg.rs; the sweeper half is test_org_deletion_fails_closed_on_hidden_or_live_lease_pg in platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
 
 ** M10: Multi-tenant executor isolation posture (advisory + defaults)
    :PROPERTIES:

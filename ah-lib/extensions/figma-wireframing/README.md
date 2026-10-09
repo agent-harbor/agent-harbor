@@ -21,7 +21,7 @@ and per machine) collapses into one declaration.
 ah credentials add --service figma --credential figma-pat --kind bearer_token
 
 # 2. Add this Extra to your default set (installable from the shipped dir).
-ah extras add figma-wireframing --from ah-lib/extras/figma-wireframing
+ah extras add figma-wireframing --from ah-lib/extensions/figma-wireframing
 ```
 
 At launch `ah` translates the Extra into each agent's native format

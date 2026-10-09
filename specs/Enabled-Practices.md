@@ -1,0 +1,379 @@
+# Enabled Practices
+
+<!-- cspell:words fixpoint -->
+
+> **Status:** ☐ Proposed practices delivered as Extensions; not implemented.
+
+## Overview
+
+An enabled practice is a development convention a user opts into: spec-driven
+development, a branching model, a build tool, a persistent Coordinator. Turning
+one on changes how Agent Harbor works for that scope — the instructions its agents
+receive, the schedules the server runs, the defaults its workflow commands use.
+
+**A practice is an [Extension](Extensions.md).** There is no separate practices
+configuration namespace, resolver, or lifecycle. A practice is an Extension whose
+manifest declares `categories = ["practice"]`; it is enabled with
+`extensions.<name>.enabled`, parameterised with its typed `[[options]]`, governed
+by the same scopes, pins, entitlement, disabled state and `--explain` origins as
+every other Extension, and installed, signed and updated the same way.
+
+What this spec adds is therefore not a mechanism but a set of **extension points**
+— the surfaces a practice modifies — plus the standard practices Agent Harbor
+ships and the user experience for finding and configuring them. The extension
+points are specified in
+[Extensions → Planned Changes: Practice Extension Points](Extensions.md#planned-changes-practice-extension-points);
+this spec defines how Agent Harbor's subsystems consume them.
+
+Practices are distinct from skills (a capability the agent may invoke) and from
+general Extensions (any bundle). The `practice` category is a discoverability and
+presentation label; it grants no additional authority.
+
+## Goals [status:proposed]
+
+- Let a user see the available practices in one place, enable or disable each per
+  scope, and set its parameters, in the WebUI, the TUI, and the CLI.
+- Deliver every practice through the Extension model, so practices need no
+  second configuration system and third parties can publish their own.
+- Assemble each session's prompts from the base prompt, the role prompt, and the
+  prompt contributions of the session's enabled Extensions, deterministically.
+- Let practices own scheduled tasks and persistent agents that are created when
+  the practice is enabled and reliably retired however it becomes disabled.
+- Ship a standard set: spec-driven development, feature branches, the agents
+  branch workflow (with automatic `agents` → `dev` promotion), reprobuild, the
+  workspace Coordinator, and the Spec Index agent.
+- Make `ah repo init` populate practice selections through the same model.
+
+## User Experience
+
+### The Practices view
+
+The WebUI settings page and the TUI settings dialog each gain a **Practices**
+view. It lists installed Extensions whose manifest declares the `practice`
+category — the built-in set and any third-party practice — with:
+
+- the title, one-line description, and rendered `readme`;
+- an enable toggle per writable scope (user, workspace, repository), showing the
+  effective value and the scope it came from, and refusing to toggle a pinned key
+  with the pinning scope named, exactly as `ah config --explain` reports it;
+- the practice's options as the schema-driven form already specified in
+  [Extensions → Options & Schema-Driven Dialogs](Extensions.md#options--schema-driven-dialogs);
+- the slot it fills (for example "Branching model") and, for an exclusive slot,
+  the practice currently filling it;
+- a **preview** of what enabling it contributes: the prompt text it adds (rendered
+  for the current role and tier) and the schedules and persistent agents it would
+  own.
+
+The view is a filtered presentation of the ordinary Extensions settings, not a
+separate store. The same Extension remains visible in the general Extensions list.
+The CLI equivalent is `ah extensions list --category practice` together with the
+existing `ah extensions enable|disable|options` commands.
+
+### Where the WebUI writes
+
+The WebUI writes the database-backed workspace and repository configuration
+scopes, which the configuration engine already merges. It never edits a
+repository's committed `.agents/config.toml`; that file is written by
+`ah repo init` and by people, and is reviewed like other source. The TUI settings
+dialog continues to write the file scopes it already supports (user, project,
+repo-user). A database scope and a file scope that disagree resolve through the
+normal precedence and are explained by origin.
+
+### Exclusive choices
+
+Some practices are alternatives — a repository has one branching model. They
+declare the same exclusive **slot** (`provides = ["branching-model"]`).
+Enabling a second provider of an exclusive slot in a scope where another is
+already effective is a configuration conflict, reported at enablement resolution
+and before any session launch; the Practices view offers to switch rather than
+add. No provider for a slot is valid and means "no practice of this kind".
+
+## How Subsystems Consume Practices
+
+### Prompt assembly
+
+All launch paths that give an agent Agent Harbor instructions — `ah agent start
+--role`, the `ah <agent>` and `ah session new` launchers, SDK and workflow
+spawns, delegated agents, and review agents — use one assembly function:
+
+1. Resolve and validate the effective configuration, including the session's
+   resolved Extension set (task set ∪ role set, minus the role's `without`, per
+   [Extensions → Per-Role & Sub-Agent Extensions](Extensions.md#per-role--sub-agent-extensions)).
+2. Load the base lite or full prompt and the role prompt through the existing
+   ah-lib replacement and overlay resolution.
+3. Append the `[[prompt_fragments]]` contributed by the resolved Extensions for
+   this target, role and tier, ordered by declared `order` with the Extension
+   name and fragment id as tie-breakers.
+4. Keep dynamic task context — milestone status, diffs, progress — in the task
+   turn, never in the reusable system prefix.
+
+A fragment is either a file or a **prompt program**. A prompt program follows the
+[workflow-command](Workflows.md) contract (stdout becomes prompt text), with
+two additions: it receives the resolved configuration relevant to its Extension
+(its options and the active slot providers) as JSON on stdin, and it is resolved
+through the ah-lib overlay chain rather than `PATH`. Its output must be a pure
+function of that input and the asset versions: no clocks, no repository state, no
+network. This is a correctness requirement, not a style preference — a forked
+session reuses its parent's prompt cache only if the system prefix is
+byte-identical (see [Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made)).
+
+Assembly happens once per session, at creation. The session records the expanded
+prompt text (or a content-addressed reference to it), the resolved Extension set
+with versions, and the configuration origins, so the instructions can be explained
+and reproduced. A resumed or forked session reuses that snapshot; enabling or
+disabling a practice affects sessions created afterwards. Delegated sessions
+inherit the snapshot unless an explicit permitted override is supplied.
+
+Platform security boundaries, configuration pins, and workflow protocol rules
+stay in the mandatory base prompt and cannot be removed by any Extension. A
+fragment must not contradict the base prompt; selectable methodology guidance is
+therefore moved out of the base and role prompts into the practices that own it.
+Missing assets, program failures, or unresolved option values fail assembly
+rather than silently dropping instructions.
+
+### Practice-owned server resources
+
+A practice may declare `[[schedules]]` and `[[persistent_agents]]`. The server
+materialises one scheduled task per declared schedule, and one persistent agent
+session per declared persistent agent, per instantiation scope (repository or
+workspace, as the part declares) in which the practice is effectively enabled,
+and retires it when it no longer is. Both kinds follow the same ownership and
+reconciliation rules; the rules below say "schedule" where the difference matters.
+
+Retirement must hold however the practice stops being effective, and most of the
+ways are not events the server observes directly: a toggle in the UI, an admin pin
+to `false`, an override at a higher-precedence scope, a commit that changes
+`.agents/config.toml`, uninstall, catalog removal or the disabled state, an
+Extension update that no longer declares the schedule, an option change, lapsed
+entitlement, or deletion of the workspace. Cleanup is therefore **desired-state
+reconciliation keyed by ownership**, not an on-disable hook:
+
+- Every practice-owned resource carries an owner key
+  `(tenant, extension, part kind, part id, instantiation scope)`. Manually created
+  scheduled tasks and sessions have no owner and are never modified or removed by
+  reconciliation.
+- Reconciliation computes the desired set from resolved configuration, compares
+  it with the owned rows, and creates, updates in place, or retires. An option
+  change updates the existing row; it never duplicates it.
+- Reconciliation runs on configuration-fragment writes and reloads, on Extension
+  install, update, and removal, at server startup, and on a periodic sweep that
+  catches repository-file changes and anything missed.
+- At fire time the dispatcher re-checks that the owning Extension is still
+  effectively enabled for the scope. A schedule whose practice has just been
+  disabled never fires, even before reconciliation has retired it.
+- A retired schedule stops firing immediately. Its run history and the tasks it
+  created are retained; an in-flight run is cancelled or allowed to finish per the
+  schedule's declared policy. Re-enabling revives the same identity.
+- A retired persistent agent stops receiving deliveries and is suspended at its
+  next safe point — never mid-turn — with its session, consumption checkpoint and
+  history retained. Re-enabling resumes the same session from that checkpoint
+  rather than creating a new one; only an explicit reset discards it.
+- Owned resources are shown as "managed by practice <title>". Their parameters
+  are changed through the practice's options; a user may pause one.
+
+The scheduler changes this requires are specified in
+[Scheduled Tasks → Planned Changes: Extension-Owned Schedules](Scheduled-Tasks.md#planned-changes-extension-owned-schedules);
+the persistent-agent lifecycle in
+[Persistent Agents → Lifecycle](Persistent-Agents.md#lifecycle).
+A local-only installation has no server to run either: the Practices view shows
+them as inactive there.
+
+### Slot-driven core behaviour
+
+Some behaviour belongs to Agent Harbor's own code, not to an Extension's
+contributions — which branch `ah implement` designates, whether that designation
+is published. The core reads such settings from **the active provider of a
+slot**, through option keys that the slot's contract defines (see
+[Extensions → Slots](Extensions.md#slots)). Core code never names a specific
+Extension; any Extension that provides `branching-model` and declares the
+contract's options can drive it.
+
+## The Standard Practice Set
+
+Agent Harbor ships these as built-in Extensions under `ah-lib/extensions/<name>/`,
+resolved as `ah-lib://extensions/<name>`, installed by default and replaceable
+through the ah-lib overlay mechanism like any other ah-lib asset.
+
+| Extension                 | Slot              | Default  | Contributes                                                                                                                      |
+| ------------------------- | ----------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `spec-driven-development` | —                 | enabled  | Prompt fragments: the spec-first workflow, `specs/` and `.milestones.org` conventions, the milestone gate.                       |
+| `feature-branches`        | `branching-model` | disabled | Prompt fragments for one named feature branch per change landing through review.                                                 |
+| `agents-branch-workflow`  | `branching-model` | disabled | Prompt fragments for repository-class mainlines and the shared `agents` branch; the promotion schedule; landing-branch defaults. |
+| `reprobuild`              | `build-tool`      | disabled | Prompt fragments for environment, build, and verification with `repro`.                                                          |
+| `coordinator`             | —                 | disabled | An accumulating `[[persistent_agents]]` part: the workspace Coordinator (`@coordinator`), with its `context-token-budget`.       |
+| `spec-index`              | —                 | disabled | A maintainer schedule and a materialized `[[persistent_agents]]` part (`@spec-index`) answering `ah spec ask`.                   |
+
+`spec-driven-development` is enabled by default because the guidance it carries
+is in today's base and role prompts; extracting it into a practice must not
+remove it from anyone who did not opt out. Every other built-in requires explicit
+selection, so users who never select them see no change.
+
+### Branching practices
+
+Both branching practices provide the `branching-model` slot and its contract
+options:
+
+| Option                            | Type             | Meaning                                                                                   |
+| --------------------------------- | ---------------- | ----------------------------------------------------------------------------------------- |
+| `landing-branch`                  | optional string  | Default landing branch for milestone files when task input names none.                    |
+| `publish-landing-branch-on-start` | boolean, `false` | Commit and publish a newly assigned `:landing_branch:` before dispatching implementation. |
+
+`agents-branch-workflow` adds `repository-class` (enum `product`,
+`specification`, `infrastructure`, `third-party-fork`; required) and
+`promotion-check-interval` (duration, default `30m`). Its rules restate the
+Metacraft
+[branching policy](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/branching-policy.md)
+and are generated from, or tested for agreement with, that policy so the two
+cannot drift:
+
+- Mainlines: product `dev`, release `stable`, specification `latest`,
+  infrastructure `live`, adapted fork's declared product branch.
+- Product features land on `agents` after local gates; no CI runs there. Other
+  repository classes have no `agents` branch and land on their mainline.
+- Promote through one `agents-to-dev-<YYYY-MM-DD>` pull request with required
+  checks; merge `dev` back into `agents` afterwards.
+- PR-gated branches land as merge commits on an up-to-date branch. Catch up by
+  merging the mainline, never by rebasing reviewed work. Direct-push branches
+  land by fast-forward. No gate bypass, no destructive force-push.
+
+For a `product` repository the practice owns one schedule: every
+`promotion-check-interval`, run the [promotion workflow](Server-Initiated-Workflows.md#agents-to-dev-promotion)
+if `agents` has commits that `dev` lacks or a promotion is unfinished. The
+schedule uses the `Forbid` concurrency policy, so a running promotion is never
+started twice; the workflow itself is idempotent, so a duplicate or missed fire is
+harmless. Other repository classes own no schedule.
+
+### The reprobuild practice
+
+Supplies environment, build, and verification instructions using `repro`. It is
+independent of the branching model. A project overlay may provide a different
+`build-tool` practice; two build-tool providers in one scope are a conflict.
+
+### The Coordinator practice
+
+`coordinator` contributes one accumulating `[[persistent_agents]]` part,
+instantiated per workspace and aliased `@coordinator`: the
+[Coordinator](Coordinator-Agent.md), a durable session that consumes the wide event
+feed, provides cited overviews, and messages affected sessions. Its option
+`context-token-budget` (positive integer, required) is its compaction budget. It is
+independent of branching, is not the Auditor, and promotion works without it.
+Its lifecycle, forks and cost follow [Persistent Agents](Persistent-Agents.md).
+
+### The Spec Index practice
+
+`spec-index` contributes the [Spec Index agent](Spec-Index-Agent.md): a schedule
+that runs the maintainer when specs change, keeping a size-bounded index of every
+spec in the workspace, and a materialized `[[persistent_agents]]` part aliased
+`@spec-index` that answers `ah spec ask` in short-lived forks. Its options are
+`index-token-budget`, `max-edit-fraction` and the pinned `agent`. When it is
+effective, `ah spec ask` defaults to the session backend and the Manager's triage
+prompt is filled from its answer; without it, `ah spec ask` uses the Semantic Index.
+
+## Milestone Landing Branch
+
+The optional `:landing_branch:` property in a milestone file's `* Document` drawer
+names the VCS branch where ongoing updates to that file land, in `.milestones.org`
+and `.plan.org` files alike. It is usually absent while planning; absence remains
+valid and existing files need no change.
+
+```org
+* Document
+  :PROPERTIES:
+  :next_steps: Implement M1
+  :last_updated: 2026-10-06
+  :current_milestone: M1
+  :landing_branch: agents
+  :END:
+```
+
+The property is added to the agent-facing
+[milestone file format](../ah-lib/specs/Milestones-Files.md) when it is
+implemented, not before: agents read that document while working and must not be
+told about properties the tooling does not yet honour.
+
+At the first actual implementation dispatch (for example through `ah implement`):
+
+1. Reuse an existing designation. Otherwise take it from explicit task input,
+   else from the active `branching-model` provider's `landing-branch` option. Do
+   not guess from the forge default branch, and do not confuse an execution or
+   sandbox branch with the landing branch. If still unresolved, request a
+   designation before dispatch.
+2. Validate the name against the active branching model and repository class, then
+   set `:landing_branch:` and `:last_updated:`.
+3. If `publish-landing-branch-on-start` is `false` or no branching practice is
+   active, leave the transition as a local edit for the normal landing workflow and
+   report that it is unpublished.
+4. If `true`, create a commit containing only that metadata transition and publish
+   it before dispatch: a fast-forward push where direct push is permitted, the
+   required pull-request flow where the branch is PR-gated.
+
+Dry runs, planning, and standalone review never assign or publish the property.
+A conflicting existing designation is reported, not overwritten, and requires
+explicit reassignment. Retries reuse the designation and any commit already
+created. A failed publication blocks dispatch, keeps the local commit, and can be
+retried without resetting user work or bypassing hooks. Unrelated changes are
+never staged into the start commit. Concurrent starts detect intervening file or
+remote changes and reconcile compatible assignments or report conflicting ones.
+Publication is not evidence that a milestone completed.
+
+The branch belongs to the repository owning the milestone file. A root index
+designation is inherited by its detail pages, which may declare a compatible
+override; in a split-only directory each page owns its designation. Starting a
+subset assigns nothing to unrelated pages.
+
+Every writer of milestone files must preserve Document properties it does not
+model. The TypeScript whole-file writer currently re-emits only three properties
+and must be fixed before any file carries `:landing_branch:`.
+
+## Repository Initialization
+
+`ah repo init` enables practice Extensions at repository scope and sets their
+options through the configuration writer, then uses that effective configuration
+for prompt assembly and scaffolding. Its setup questions are the practices'
+option schemas; its existing tooling flags map to practices as those are
+registered (`--task-runner`/`--devenv` reprobuild choices select `reprobuild`).
+
+Inferred selections from existing repository files are shown for the user to
+accept; detection alone enables nothing. Existing explicit values survive a rerun
+unless replaced. Conflicts with pins or exclusive slots are reported before any
+change. A dry run shows the configuration delta, the assembled prompt, and the
+schedules that would be owned, without writing files, creating branches,
+committing, pushing, or registering automation. Later configuration changes take
+effect for new sessions and through schedule reconciliation without rerunning
+repo init.
+
+## Acceptance Criteria
+
+- The Practices view lists exactly the installed `practice`-category Extensions,
+  toggles them per scope, honours pins with the pinning scope named, renders their
+  options, and previews their prompt and schedule contributions.
+- Two providers of an exclusive slot in one effective scope are rejected before
+  launch; switching providers is one action.
+- Identical resolved Extension sets and asset versions produce byte-identical
+  prompts across every launch path; a disabled practice leaves no instructions in
+  sessions created afterwards; resumed and forked sessions reuse their snapshot.
+- Every way a practice can stop being effective retires its owned schedules and
+  persistent agents; no schedule fires and no persistent agent receives a delivery
+  afterwards; manual resources are untouched; option changes update rather than
+  duplicate; re-enabling resumes the same persistent session from its checkpoint.
+- Landing-branch assignment, publication, retry, conflict, inheritance and
+  dry-run behaviour follow the rules above against real Git remotes.
+- For each supported agent, a fork of a running session answers a question, its
+  first request reproduces the parent's prefix, and the parent's next request
+  contains neither the question nor the answer.
+- Repo init enables practices once, preserves them on rerun, and its dry run is
+  read-only.
+
+## Related Specifications
+
+- [Extensions](Extensions.md) — the model practices are delivered through
+- [Scheduled Tasks](Scheduled-Tasks.md) — the substrate for practice-owned schedules
+- [Server-initiated workflows](Server-Initiated-Workflows.md) — promotion workflow and Coordinator lifecycle
+- [Coordinator](Coordinator-Agent.md)
+- [Workflow commands](Workflows.md) — the prompt-program contract
+- [Configuration](Configuration.md)
+- [ah-lib overview](ah-lib/ah-lib-overview.md)
+- [Repository initialization](CLI/repo.md#ah-repo-init)
+- [Milestone file format](../ah-lib/specs/Milestones-Files.md)
+- [Implementation workflow](CLI/ai-workflow.md)
+- [Implementation plan](../milestones/2026-10-06-Enabled-Practices.milestones.org)

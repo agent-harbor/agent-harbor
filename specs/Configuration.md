@@ -2209,27 +2209,43 @@ This automatically creates the nested JSON structure:
 
 ## Planned Changes: Enabled Practices
 
-☐ Add typed `[practices]` settings for ah-lib prompts, owned schedules, and
-persistent server workflows.
-Practices include independent booleans, mutually exclusive choices (such as
-branching model and build tool), and scalar parameters for selected practices.
-They use the existing configuration scopes, precedence, validation, origin
-reporting, and non-overridable pins. `ah repo init` populates repository-scope
-selections; subsequent edits reconcile server contributions and new sessions.
+☐ Enabled practices add **no configuration namespace**. A practice is an
+[Extension](Extensions.md) declaring `categories = ["practice"]`, so it is
+enabled with `extensions.<name>.enabled` and parameterised with
+`extensions.<name>.options.<key>`, under the existing scopes, precedence,
+validation, origin reporting and pins. For example, the built-in branching
+practice is configured as:
 
-☐ Add `practices.milestones.publish-landing-branch-on-start` (boolean, default
-`false`) to control immediate commit and publication of the optional milestone
-`:landing_branch:` assignment at actual implementation start.
+```toml
+[extensions.agents-branch-workflow]
+enabled = true
 
-☐ Add `practices.coordinator.enabled` (boolean, default `false`) and
-`practices.coordinator.context-token-budget` (positive integer, required when
-enabled) for the persistent workspace Coordinator, independently of the Auditor.
-Selecting the agents branch workflow enables automatic promotion controllers for
-enrolled product repositories.
+[extensions.agents-branch-workflow.options]
+repository-class = "product"
+publish-landing-branch-on-start = true
+```
 
-The proposed schema, contribution lifecycle, and publication semantics are defined in
-[Enabled Practices](ah-lib/Enabled-Practices.md). These keys are planned, not
-part of the implemented configuration inventory.
+☐ Add exclusive-slot, `requires` and `conflicts` checks to Extension enablement
+resolution, reported as configuration errors before launch and explained with
+the origins of every enablement key involved. Built-in Extensions contribute
+their default enablement as the lowest-precedence value of their `enabled` key.
+
+The practice model, its extension points and the standard set are defined in
+[Enabled Practices](Enabled-Practices.md) and
+[Extensions → Planned Changes: Practice Extension Points](Extensions.md#planned-changes-practice-extension-points).
+These are planned, not part of the implemented configuration inventory.
+
+## Planned Changes: `ah spec ask`
+
+☐ Add the `[spec.ask]` section read by
+[`ah spec ask`](Spec-Index-Agent.md#ah-spec-ask); each key has a same-named flag
+that overrides it.
+
+| Key                    | Type                             | Default                                                                    | Meaning                                |
+| ---------------------- | -------------------------------- | -------------------------------------------------------------------------- | -------------------------------------- |
+| `spec.ask.backend`     | enum `session`, `semantic-index` | `session` when a `spec-index` practice is effective, else `semantic-index` | Answering backend                      |
+| `spec.ask.session`     | string (alias or session ID)     | `@spec-index`                                                              | Session asked by the `session` backend |
+| `spec.ask.max-results` | positive integer                 | `10`                                                                       | Maximum specs returned                 |
 
 ## Planned Changes: Reusable Workflows and Trigger Bindings
 
@@ -2243,9 +2259,33 @@ CLI previews do not register automation. See
 ## Planned Changes: Workspace Sources and Shared Execution Profiles
 
 ☐ Add explicitly selected workspace-repository configuration in
-`.agents/workspace.toml`, above DB workspace scope and below repo scope. Keep
-repository config distinct, preserve pins/security policy, and migrate legacy
-local workspace overrides explicitly. Add versioned `[execution-profiles]` using
+`.agents/workspace.toml` as a new **workspace-file scope**, placed below the User
+scope and above the DB team scope in the ordinary-preference order above (it
+becomes item 9; DB team, DB org and System move to 10–12). Committed workspace
+content therefore never overrides a developer's User configuration, and DB
+workspace values override it without pins. Its `Scope::trust_tier` is untrusted,
+like Repo scope, until a source revision is enrolled; the enrolled revision is
+configured. Keep repository config distinct, preserve pins/security policy, and
+migrate legacy DB workspace values explicitly. This change also wires the DB
+workspace scope into production (today no path selects it, and the client's
+`load_config` injects no DB layers). Add versioned `[execution-profiles]` using
 this resolver for every task-launch source. See
-[Workspace Repositories](Workspace-Repositories.md) and
+[Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence) and
 [Execution Profiles](Execution-Profiles.md).
+
+## Planned Changes: Named Sandbox Profiles
+
+☐ Add the keyed `[sandbox-profiles.<name>]` table: reusable, named sandbox
+presets that merge field by field across every scope, including the database
+layers (as the `sandbox-profiles` fragment). `sandbox.profile` selects one; the
+`[sandbox]` section becomes per-invocation overrides applied under the profile's
+`overrides` policy. The legacy `[[sandbox-profile]]` list is read as the keyed
+form with a deprecation warning. See
+[Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md) and
+[Sandbox Spec](Sandboxing/Sandbox-Spec.md).
+
+☐ Add the `[sandbox-conformance]` section (trusted keys, accepted suites,
+maximum artifact age, artifact directory, generic-profile aliases, fallback
+executors) that feeds the third-party grant router. It is settable only at the
+system and org scopes, where it is pinned. See
+[Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
