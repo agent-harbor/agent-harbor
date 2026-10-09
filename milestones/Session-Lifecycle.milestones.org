@@ -157,7 +157,7 @@
     - test_name: migrator_reconciles_delivery_role_as_restricted_createrole_principal
       description: A real PostgreSQL migration under a non-superuser CREATEROLE database owner preserves the exact inert PostgreSQL 16 creator edge, removes hostile extra membership, rejects elevated role bits without partial reconciliation, and converges the exact worker parent
       status: pending
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
 
     - test_name: test_deliver_live_pushes_to_agent
       description: deliver() on a Live session durably appends the message before pushing it to the running agent

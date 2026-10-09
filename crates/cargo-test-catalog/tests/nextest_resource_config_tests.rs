@@ -159,13 +159,33 @@ const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
     "package(ah-admin-api) & binary(hosted_portal_pg)",
     "package(ah-cli) & binary(executor_gateway_org_lease)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
-    "package(ah-migrate) & binary(migration_pg)",
     "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
 ];
+/// Platform selectors that must appear in the ROOT config as well as the
+/// platform one, because the package is reachable from the parent's cargo graph
+/// (`ah-platform-api` arrives as a path dependency of `ah-rest-server`).
 const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS: &[&str] = &[
     "(package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))",
 ];
+/// Platform selectors that must appear ONLY in the platform configs, and must
+/// NOT be added to `.config/nextest.toml`.
+///
+/// `ah-migrate-hosted` is a member of the commercial workspace and no parent
+/// crate depends on it, so it is absent from the parent's `cargo metadata`
+/// entirely — unlike `ah-platform-api` above. A `package(...)` operator naming
+/// it in the ROOT config is not a harmless no-op: nextest refuses the whole
+/// filter expression with "no packages matched this", which was MEASURED to
+/// make every parent nextest invocation exit 96 (`cargo nextest list
+/// -p ah-hosted-catalog` went from 0 to 96 with that one line present). So this
+/// list is asserted against the two platform profiles and deliberately left out
+/// of the root expectation.
+const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_ONLY_SELECTORS: &[&str] =
+    &["(package(ah-migrate-hosted) & binary(migration_pg))"];
 const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES: &[&str] = &[
+    // The one-shot migrator's 22 database fixtures. They live in
+    // `ah-migrate-hosted` rather than `ah-platform-api`, which is why
+    // `discover_platform_pgcrypto_mutation_targets` scans two directories.
+    "migration_pg",
     "m0b_schema_security",
     "m0d_hosted_cell",
     "m10_executor_pg",
@@ -212,12 +232,13 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         cargo_target_args: &["--test", "m16_redteam"],
         nextest_target: "ah-m16-redteam-check::m16_redteam",
     },
-    PgcryptoMutationTarget {
-        source: "crates/ah-migrate/tests/migration_pg.rs",
-        package: "ah-migrate",
-        cargo_target_args: &["--test", "migration_pg"],
-        nextest_target: "ah-migrate::migration_pg",
-    },
+    // `crates/ah-migrate/tests/migration_pg.rs` is deliberately absent: the
+    // one-shot migrator's database fixtures moved to
+    // `platform/crates/ah-migrate-hosted/tests/migration_pg.rs` with the
+    // commercial hosted migration they drive, so they are a PLATFORM target now
+    // (see `SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES` and
+    // `discover_platform_pgcrypto_mutation_targets`). The product's `ah-migrate`
+    // library keeps only unit tests, none of which open a database.
     PgcryptoMutationTarget {
         source: "crates/ah-rest-server/tests/draft_store_request_role_pg.rs",
         package: "ah-rest-server",
@@ -2447,13 +2468,25 @@ fn e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group(
             .get("filter")
             .and_then(toml::Value::as_str)
             .expect("platform authority override must have a filter");
-        assert!(
-            filter
-                .lines()
-                .map(str::trim)
-                .any(|line| { line == SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS[0] }),
-            "profile.{profile} must keep its platform API selector synchronized with the root authority selector; {context}"
-        );
+        let platform_filter_lines = filter
+            .lines()
+            .map(str::trim)
+            .map(|line| line.strip_prefix('|').unwrap_or(line).trim())
+            .filter(|line| !line.is_empty())
+            .collect::<BTreeSet<_>>();
+        // EVERY platform selector, not just the first. The original assertion
+        // indexed `[0]`, so a second selector could be added to the constant
+        // and omitted from both platform profiles with nothing failing — which
+        // is exactly what would have happened to `ah-migrate-hosted`.
+        for selector in SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS
+            .iter()
+            .chain(SHARED_PGCRYPTO_AUTHORITY_PLATFORM_ONLY_SELECTORS)
+        {
+            assert!(
+                platform_filter_lines.contains(selector),
+                "profile.{profile} must keep platform selector `{selector}` synchronized with the authority allowlist; {context}"
+            );
+        }
     }
 
     // The platform submodule's standalone config must serialize exactly the
@@ -8546,6 +8579,27 @@ fn preceding_test_group_overrides<'a>(
         .collect()
 }
 
+/// Files the root pgcrypto discovery must skip, each for a stated reason.
+///
+/// This is a textual walk, so a file can carry a marker without being a
+/// fixture. Two do:
+///
+/// * This test file itself names every marker it searches for.
+/// * `crates/ah-hosted-catalog/src/lib.rs` is where `PgNames` is DEFINED, and
+///   its unit tests exercise `PgNames::with_suffix(` — the marker — to assert
+///   that two suffixes yield disjoint schema and role names. They open no
+///   connection, link no database driver, and cannot reach PostgreSQL: that
+///   crate's only dependency is `thiserror`. Listing it as a mutation target
+///   would put a pure-unit test into the singleton-authority group and
+///   serialize it against the real database fixtures for no reason.
+///
+/// Add to this list only with that second kind of argument: the file names a
+/// marker AND provably cannot touch a cluster.
+const ROOT_PGCRYPTO_DISCOVERY_EXEMPTIONS: &[&str] = &[
+    "crates/ah-hosted-catalog/src/lib.rs",
+    "crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs",
+];
+
 fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
     let mut files = Vec::new();
     for directory in ["bins", "crates", "tests"] {
@@ -8576,7 +8630,7 @@ fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
         .into_iter()
         .filter_map(|path| {
             let relative = normalize_path(path.strip_prefix(root).expect("file under workspace"));
-            if relative == "crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs" {
+            if ROOT_PGCRYPTO_DISCOVERY_EXEMPTIONS.contains(&relative.as_str()) {
                 return None;
             }
             let source = fs::read_to_string(&path)
@@ -8619,8 +8673,24 @@ fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
         .collect()
 }
 
+/// Scan the commercial workspace's integration-test directories for the same
+/// mutation evidence the root walk looks for.
+///
+/// TWO directories, not one. `ah-platform-api/tests` has always been here;
+/// `ah-migrate-hosted/tests` joined it when the one-shot migrator's 22 database
+/// fixtures moved out of the product workspace. Had this scan stayed on one
+/// directory, the exact-set assertion above would still have PASSED — the
+/// discovered set and the expected set would simply both have lost
+/// `migration_pg` — so a migration-bearing binary would have left the
+/// singleton-authority allowlist with no test failing. That is the precise
+/// shape of silent coverage loss this whole check exists to prevent, so the
+/// directory list is derived from nothing and must be extended by hand when a
+/// commercial crate gains `*_pg`-style integration tests.
 fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
-    let tests = root.join("platform/crates/ah-platform-api/tests");
+    let test_directories = [
+        root.join("platform/crates/ah-platform-api/tests"),
+        root.join("platform/crates/ah-migrate-hosted/tests"),
+    ];
     let mut discovered = BTreeSet::new();
     let direct_mutation_markers = [
         "crypto_executor: \"ah_crypto_executor\"",
@@ -8634,32 +8704,34 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
         "upgrade_legacy_signed_org_context_",
     ];
 
-    for entry in fs::read_dir(&tests)
-        .unwrap_or_else(|error| panic!("failed to read {}: {error}", tests.display()))
-    {
-        let path = entry.expect("platform test directory entry").path();
-        if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
-            continue;
-        }
-        let source = fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
-        let relative = normalize_path(path.strip_prefix(root).expect("file under workspace"));
-        let searchable = searchable_test_source(&relative, &source)
-            .expect("platform integration source must be searchable");
-        let directly_mutates =
-            direct_mutation_markers.iter().any(|marker| searchable.contains(marker));
-        // Generic `run_migrations` is dual-dialect. Treat it as PostgreSQL
-        // unless the target proves it only constructs SQLite URLs; this makes a
-        // newly added database target fail closed even if it uses a novel
-        // PostgreSQL environment-variable or helper name.
-        let generic_postgres_migration =
-            searchable.contains("run_migrations(") && !searchable.contains("\"sqlite:");
-        if directly_mutates || generic_postgres_migration {
-            let binary = path
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .expect("platform integration target must have a UTF-8 file stem");
-            discovered.insert(binary.to_string());
+    for tests in &test_directories {
+        for entry in fs::read_dir(tests)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", tests.display()))
+        {
+            let path = entry.expect("platform test directory entry").path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("rs") {
+                continue;
+            }
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+            let relative = normalize_path(path.strip_prefix(root).expect("file under workspace"));
+            let searchable = searchable_test_source(&relative, &source)
+                .expect("platform integration source must be searchable");
+            let directly_mutates =
+                direct_mutation_markers.iter().any(|marker| searchable.contains(marker));
+            // Generic `run_migrations` is dual-dialect. Treat it as PostgreSQL
+            // unless the target proves it only constructs SQLite URLs; this makes a
+            // newly added database target fail closed even if it uses a novel
+            // PostgreSQL environment-variable or helper name.
+            let generic_postgres_migration =
+                searchable.contains("run_migrations(") && !searchable.contains("\"sqlite:");
+            if directly_mutates || generic_postgres_migration {
+                let binary = path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .expect("platform integration target must have a UTF-8 file stem");
+                discovered.insert(binary.to_string());
+            }
         }
     }
     discovered

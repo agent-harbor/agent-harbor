@@ -12,7 +12,7 @@ ah-lib/
   review-agents/    — Shared harness + reviewer prompts (12 reviewers)
     fragments/      — Optional prompt fragments injected by commands
   skills/           — Skill files (e.g. Desktop-Automation.md)
-  extras/           — First-class Extras (e.g. figma-wireframing/: extra.toml + payload)
+  extensions/       — Built-in Extensions (e.g. figma-wireframing/: extra.toml + payload)
   agents/           — System prompts (Implementation-Agent, Manager-Agent)
     manager/        — Overridable Manager decision prompts
       design/       — Per-target design campaign playbooks (logo, website)

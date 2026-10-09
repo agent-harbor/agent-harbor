@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! D8 verification: the FIRST-CLASS `figma-wireframing` Extra that `ah` ships
-//! in its standard library (`ah-lib/extras/figma-wireframing/`) is a genuine,
+//! in its standard library (`ah-lib/extensions/figma-wireframing/`) is a genuine,
 //! valid Extra — it parses and validates through the REAL `load_extra`
 //! add-from-file primitive with its real manifest AND its real skill payload.
 //!
@@ -20,7 +20,7 @@ use ah_extensions::{CredentialKind, Extra, InjectTarget, load_extra};
 /// Absolute path to the shipped Extra directory under `ah-lib/`.
 fn shipped_extra_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../ah-lib/extras/figma-wireframing")
+        .join("../../ah-lib/extensions/figma-wireframing")
         .canonicalize()
         .expect("shipped figma-wireframing Extra directory exists under ah-lib/")
 }

@@ -155,7 +155,8 @@ async fn draft_crud_and_ot4_scope_use_signed_request_role_transactions() {
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        org_context_key: ah_platform_api::test_support::org_context_key_for_tests(),
+        hosted_migrator: ah_platform_api::test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -500,7 +501,8 @@ async fn share_grant_store_uses_signed_transactions_and_the_definer_resolver() {
     };
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        org_context_key: ah_platform_api::test_support::org_context_key_for_tests(),
+        hosted_migrator: ah_platform_api::test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -744,7 +746,8 @@ async fn login_request_store_uses_signed_request_role_transactions() {
     };
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        org_context_key: ah_platform_api::test_support::org_context_key_for_tests(),
+        hosted_migrator: ah_platform_api::test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -980,7 +983,8 @@ async fn executor_policy_fixture(label: &str) -> ExecutorPolicyFixture {
     };
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        org_context_key: ah_platform_api::test_support::org_context_key_for_tests(),
+        hosted_migrator: ah_platform_api::test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })

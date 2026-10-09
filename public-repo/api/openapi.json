@@ -5013,6 +5013,17 @@
               "null"
             ],
             "description": "The option (candidate design) that owns the annotated attachment.\n\nThe server resolves this from `attachmentId` when the response is\nrecorded, so a variant-comparison response attributes every mark to\nits candidate without the agent joining tables. A client that supplies\nit must agree with the attachment's owner or the response is refused."
+          },
+          "sourceCapture": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SourceCapture",
+                "description": "The captured screen of the real product the annotated mockup derives\nfrom (Design-First M3), copied from the attachment's\n[`FeedbackAttachment::source_capture`].\n\nResolved by the server like `optionId`, so an agent relates a mark to\nthe real screen without joining tables. A client that supplies it must\nagree with the attachment or the response is refused."
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -5047,6 +5058,17 @@
               "null"
             ],
             "description": "Stable identifier annotations use to name this attachment\n(`FeedbackAnnotation::attachment_id`). Unique within one request. When\nabsent, the attachment is addressed by its `src`."
+          },
+          "sourceCapture": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SourceCapture",
+                "description": "The captured screen of the real product this attachment is a mockup\nof (Design-First Product Development M3).\n\nSet on a mockup built from a capture pass, so an annotation on the\nmockup can be related back to the real screen: the server stamps it on\nevery annotation of this attachment when a response is recorded. Only\na mockup (an `image` or rendered-HTML `url`) can carry one."
+              }
+            ]
           },
           "src": {
             "type": "string",
@@ -14163,6 +14185,25 @@
             "description": "Reference kind. Currently always `snapshot`."
           }
         }
+      },
+      "SourceCapture": {
+        "type": "object",
+        "description": "The captured screen a derived mockup was built from.\n\n`screen` is the screen's id in the capture manifest\n([`FEEDBACK_CAPTURE_MANIFEST_PATH`]) and `src` the capture image as a\nfeedback content directory path. A capture pass prints both for every\nscreen, so an agent copies the pair onto the mockup's attachment rather\nthan reconstructing it.",
+        "required": [
+          "screen",
+          "src"
+        ],
+        "properties": {
+          "screen": {
+            "type": "string",
+            "description": "The captured screen's id in the capture manifest."
+          },
+          "src": {
+            "type": "string",
+            "description": "The capture image, relative to the feedback content directory."
+          }
+        },
+        "additionalProperties": false
       },
       "StartingPointBuildMetadata": {
         "type": "object",

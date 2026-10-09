@@ -1,0 +1,21 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-hosted-catalog"
+description = "Generic hosted PostgreSQL catalog naming, identifier and key primitives, and the seam a commercial hosted migrator plugs into"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# Deliberately dependency-light. This crate is the inversion point between the
+# published product workspace and the commercial `platform/` workspace: the
+# product's one-shot migrator (`ah-migrate`) depends on it, and `platform/`
+# depends on it to re-export the generic halves and to implement
+# `HostedPlatformMigrator`. Adding a heavy dependency here would propagate into
+# both workspaces, so keep this to `std` plus `thiserror` for the two public
+# error types.
+[dependencies]
+thiserror = { workspace = true }

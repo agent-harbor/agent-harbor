@@ -174,13 +174,28 @@
       # Minimal source for the one-shot migrator. Keep this independent from the
       # embedded WebUI overlay: a database release blocker must remain buildable
       # even when frontend assets are unavailable or being rebuilt.
+      #
+      # `ah-migrate-hosted` is the crate that owns the shipped `ah-migrate`
+      # executable. The product's `ah-migrate` library holds all sequencing and
+      # validation, but the PROCESS must also name the commercial implementation
+      # of `ah_hosted_catalog::HostedPlatformMigrator`, which only `platform/`
+      # can provide — so the binary crate lives there and is overlaid here as a
+      # generated-only workspace member, exactly as
+      # `ah-platform-access-point` is below.
       ahMigrateWorkspaceSource = pkgs.runCommandLocal "ah-migrate-workspace-src" { } ''
-        cp -a ${rustWorkspaceFilesetSource} "$out"
-        chmod -R u+w "$out"
-        mkdir -p "$out/platform/crates"
-        for crate in ah-platform-api ah-auth ah-vault-sync ah-billing; do
-          cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"
-        done
+                cp -a ${rustWorkspaceFilesetSource} "$out"
+                chmod -R u+w "$out"
+                mkdir -p "$out/platform/crates"
+                for crate in ah-platform-api ah-auth ah-vault-sync ah-billing ah-migrate-hosted; do
+                  cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"
+                done
+
+                if ! grep -Fq '"platform/crates/ah-migrate-hosted"' "$out/Cargo.toml"; then
+                  substituteInPlace "$out/Cargo.toml" \
+                    --replace-fail '  "crates/ah-migrate",' \
+                    '  "crates/ah-migrate",
+        "platform/crates/ah-migrate-hosted",'
+                fi
       '';
 
       # Overlay the `platform` submodule's path-dependency crates into the
@@ -1445,6 +1460,16 @@
       # Dedicated one-shot hosted migrator and credential-file preflight. This
       # package is separate from the serving binary so a systemd unit can receive
       # the owner credential without adding it to the serving process boundary.
+      #
+      # The executable, its name, and its `run --phase` / `preflight` contract
+      # are unchanged; only the crate that links it moved. `-p ah-migrate`
+      # selected a product crate that had to name the commercial hosted
+      # migration directly; `-p ah-migrate-hosted` selects the platform crate
+      # that composes the product's generic `ah_migrate::run_migration` with the
+      # commercial `HostedPlatformMigrator` implementation. `mainProgram`, the
+      # `$out/bin/ah-migrate` path and the `pkgs.ah-migrate` attribute below are
+      # all deliberately untouched, so every systemd unit, NixOS module and
+      # packaging check keeps resolving the same thing.
       ah-migrate-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-migrate";
         version = "0.1.0";
@@ -1457,7 +1482,7 @@
         ];
         cargoBuildFlags = [
           "-p"
-          "ah-migrate"
+          "ah-migrate-hosted"
           "--bin"
           "ah-migrate"
         ];

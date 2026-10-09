@@ -196,3 +196,13 @@ and completion predicate; resume the existing campaign instead of creating one
 per notification. A workspace Coordinator, when enabled, can seed the Manager
 through the existing fork mechanism. See
 [Server-Initiated Workflows](Server-Initiated-Workflows.md).
+
+## Planned Changes: Relevant Specs from `ah spec ask`
+
+☐ Fill the New-task triage prompt's `{{RELEVANT_CONTEXT}}` slot — currently always
+empty — with the answer of [`ah spec ask`](Spec-Index-Agent.md#ah-spec-ask) for
+the task text, through whichever backend configuration selects (the `@spec-index`
+session when the `spec-index` practice is effective, the Semantic Index otherwise).
+The Manager prompt also instructs the Manager to run `ah spec ask` itself when it
+starts work on a task whose scope changed after triage. A failing backend leaves the
+slot with an explicit "relevant specs unavailable: <reason>" rather than empty text.

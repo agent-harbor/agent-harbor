@@ -850,12 +850,24 @@ if absent. Use the enabled branching practice and explicit task input to
 designate a feature or integration branch. Existing assignments are retained;
 conflicts require explicit reassignment.
 
-☐ When `practices.milestones.publish-landing-branch-on-start` is enabled, commit
+☐ When the active `branching-model` practice's `publish-landing-branch-on-start`
+option is enabled, commit
 and publish that metadata transition before dispatch through the permitted
 landing flow. The default leaves the edit for normal landing. Dry runs and
 standalone review do not assign or publish it. See
-[Enabled Practices](../ah-lib/Enabled-Practices.md#milestone-landing-branch-and-implementation-start)
+[Enabled Practices](../Enabled-Practices.md#milestone-landing-branch)
 for wiki inheritance, retries, failures, and policy constraints.
+
+## Planned Changes: `ah spec ask`
+
+☐ Add `ah spec ask [QUESTION]`, which prints the specs relevant to a task, one per
+line with the reason each applies. `--backend session|semantic-index` (config
+`spec.ask.backend`) selects how it is answered: the `session` backend forks a
+session — by default `@spec-index` (config `spec.ask.session`) — with
+`ah session prompt --btw`; the `semantic-index` backend queries the Semantic Index
+without an LLM. It joins the `ah spec` subcommands above and is distinct from
+`ah ask`, which questions external AI services. Full definition:
+[Spec Index Agent → ah spec ask](../Spec-Index-Agent.md#ah-spec-ask).
 
 ## Planned Changes: Custom Graph Loop Mode
 

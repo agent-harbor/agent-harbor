@@ -1078,10 +1078,69 @@ fn finish_input_preflight_error(
     Err(error)
 }
 
+/// How long `wtype` waits, after creating its virtual keyboard, before it
+/// sends the first key.
+///
+/// The race this closes is between `wtype` and the *focused client*, not
+/// between `wtype` and the compositor. A managed headless sway session has no
+/// physical keyboard, so its seat advertises the keyboard capability only
+/// while some virtual keyboard exists. Every `wtype` run creates one
+/// (`zwp_virtual_keyboard_manager_v1.create_virtual_keyboard`), uploads a
+/// keymap, waits for one compositor roundtrip, and sends its first key; on
+/// exit it destroys the keyboard (wtype 0.4 `main.c`: `main`, `upload_keymap`,
+/// `type_keycode`, `run_key`). Sway recomputes the seat capabilities on each
+/// device change, so the focused client sees `wl_seat.capabilities(keyboard)`,
+/// must dispatch that event and only then binds a `wl_keyboard`; after the run
+/// it sees the capability withdrawn and releases it again. `wtype`'s
+/// roundtrip waits for the compositor only, so its first key press can reach
+/// sway before the client's `wl_seat.get_keyboard` does. The press then has
+/// no `wl_keyboard` to go to, the client's new keyboard is entered with the
+/// key already listed as held, and the client sees only the release: the
+/// keystroke is lost.
+///
+/// Evidence, from `WAYLAND_DEBUG=1` on the GTK 4 fixture
+/// (`fixtures/computer-use/gtk/fixture.py`) in a headless managed sway 1.11
+/// session with `wtype -k F12` and no delay: the client dispatched
+/// `capabilities(2)` 1.4 to 2.7 ms after `wtype` sent its keymap, and in five
+/// of six runs its `wl_keyboard.enter` carried the key in its pressed-keys
+/// array followed by a lone release. Key trials through sway IPC (a key sent,
+/// then the focused window checked): Escape into a secondary window landed
+/// 3 of 10 with no delay even when the window had held focus for 2 s, so the
+/// loss is not a focus race; with 20, 50, 100 and 200 ms delays it landed
+/// 15 of 15 each, and with no delay but a long-lived virtual keyboard holding
+/// the seat's keyboard capability for the whole run, 45 of 45 across
+/// `ctrl+p`, Escape and Return. Without this delay the capture pass end-to-end
+/// test (`test_a_capture_pass_records_screens_with_their_navigation`) fails
+/// three runs in three, a reset Escape being dropped.
+///
+/// The client's dispatch latency is not observable from here, so this is a
+/// bound rather than a readiness signal: 200 ms is two orders of magnitude
+/// above the measured window, and costs one pause per `ah desktop key`/`type`
+/// call. `wtype -s` sleeps where it appears in the argument list, which is
+/// after the keyboard and its keymap exist, so the delay goes first.
+///
+/// The race could instead be removed by keeping one virtual keyboard alive for
+/// the whole managed session (the 45-of-45 row above), so the client binds a
+/// keyboard once. That needs a long-lived helper process inside every managed
+/// session -- `wtype -s` cannot hold a keyboard for more than about 71 minutes
+/// (it sleeps with `usleep(ms * 1000)` in 32 bits) -- and a runtime dependency
+/// of the compositor itself on that helper, which a bounded per-call pause
+/// does not need.
+#[cfg(target_os = "linux")]
+const WTYPE_KEYBOARD_BIND_SETTLE_MS: u32 = 200;
+
+/// The leading `wtype` arguments that give the focused client time to bind a
+/// keyboard before any key arrives (see [`WTYPE_KEYBOARD_BIND_SETTLE_MS`]).
+#[cfg(target_os = "linux")]
+fn wtype_keyboard_bind_settle_args() -> [String; 2] {
+    ["-s".to_string(), WTYPE_KEYBOARD_BIND_SETTLE_MS.to_string()]
+}
+
 #[cfg(target_os = "linux")]
 fn wtype_text(target: &super::session::DesktopTargetSession, text: &str) -> Result<()> {
     let mut cmd = std::process::Command::new("wtype");
     apply_wayland_input_environment(target, &mut cmd)?;
+    cmd.args(wtype_keyboard_bind_settle_args());
     cmd.arg("--").arg(text);
     run_input_command(cmd, "wtype text")
 }
@@ -1090,6 +1149,7 @@ fn wtype_text(target: &super::session::DesktopTargetSession, text: &str) -> Resu
 fn wtype_key(target: &super::session::DesktopTargetSession, key: &str) -> Result<()> {
     let mut cmd = std::process::Command::new("wtype");
     apply_wayland_input_environment(target, &mut cmd)?;
+    cmd.args(wtype_keyboard_bind_settle_args());
     cmd.args(wtype_args_for_key_combo(key)?);
     run_input_command(cmd, "wtype key")
 }
@@ -1529,6 +1589,25 @@ mod tests {
             vec![
                 "-M", "ctrl", "-M", "shift", "-k", "Tab", "-m", "shift", "-m", "ctrl"
             ]
+        );
+    }
+
+    /// Regression test for keystrokes lost when `wtype`'s first key reaches
+    /// sway before the focused client has bound a keyboard for the virtual
+    /// keyboard that run created (see [`WTYPE_KEYBOARD_BIND_SETTLE_MS`]). The delay
+    /// must come first, because `wtype` executes its arguments in order. The
+    /// behaviour itself is asserted end to end by
+    /// `test_a_capture_pass_records_screens_with_their_navigation`, which
+    /// fails when the delay is removed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_wtype_waits_for_the_client_keyboard_before_the_first_key() {
+        let settle = wtype_keyboard_bind_settle_args();
+        assert_eq!(settle[0], "-s");
+        let millis: u32 = settle[1].parse().expect("settle delay is a number of milliseconds");
+        assert!(
+            millis >= 150,
+            "the delay must stay well above the measured keyboard-bind window: {millis}"
         );
     }
 

@@ -182,6 +182,7 @@ export type {
   AnnotationMarkKind,
   AnnotationMark,
   FeedbackAnnotation,
+  SourceCapture,
   FeedbackOption,
   FeedbackRequest,
   FeedbackResponse,

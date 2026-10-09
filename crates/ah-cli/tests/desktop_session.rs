@@ -1532,6 +1532,11 @@ fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
         "desktop launch should use swaymsg exec with explicit env; log={sway_calls}"
     );
     assert!(
+        sway_calls.contains("-u AT_SPI_BUS_ADDRESS -u GDK_BACKEND -u QT_QPA_PLATFORM "),
+        "a caller's X11 toolkit pins must not reach an app in the Wayland session; \
+         log={sway_calls}"
+    );
+    assert!(
         sway_calls.contains("'value with spaces'"),
         "desktop launch should shell-quote application arguments passed through sway; log={sway_calls}"
     );
@@ -2957,11 +2962,11 @@ fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
     assert_eq!(type_report["success"], true);
     let wtype_calls = fs::read_to_string(&wtype_log).expect("wtype log");
     assert!(
-        wtype_calls.contains("args=-M ctrl -k s -m ctrl"),
+        wtype_calls.contains("args=-s 200 -M ctrl -k s -m ctrl"),
         "managed key should translate ctrl+s for wtype; log={wtype_calls}"
     );
     assert!(
-        wtype_calls.contains("args=-- hello webui"),
+        wtype_calls.contains("args=-s 200 -- hello webui"),
         "managed type should pass text after --; log={wtype_calls}"
     );
     assert!(
@@ -3470,6 +3475,588 @@ fn e2e_desktop_doctor_reports_packaged_linux_webdriver_runtime() {
             "{feature} should not require a mutable Appium extension install: {entry}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Capture pass (Design-First Product Development M3)
+// ---------------------------------------------------------------------------
+//
+// These two tests run the real thing: a managed headless sway session created
+// by `ah desktop session new`, the deterministic GTK fixture
+// (`fixtures/computer-use/gtk/fixture.py`) launched into it with
+// `ah desktop launch`, real keystrokes through `ah desktop key` (wtype), real
+// screen identification through sway IPC, and real captures through grim.
+// Nothing is faked, so the tools must be present: the Nix dev shell provides
+// every one of them, and a missing one fails the test by name rather than
+// skipping it, because a skipped capture test is indistinguishable in a
+// summary from a passing one.
+
+/// The tools the real capture tests drive, all provided by the dev shell.
+const CAPTURE_PASS_TOOLS: &[&str] = &[
+    "sway",
+    "swaymsg",
+    "grim",
+    "wtype",
+    "dbus-daemon",
+    "selenium-webdriver-at-spi-run",
+    "python3",
+];
+
+#[cfg(target_os = "linux")]
+fn require_capture_tools(env: &TestEnv) {
+    let missing: Vec<&str> = CAPTURE_PASS_TOOLS
+        .iter()
+        .copied()
+        .filter(|tool| which_on_path(tool).is_none())
+        .collect();
+    let gtk = Command::new("python3")
+        .args([
+            "-c",
+            "import gi; gi.require_version('Gtk', '4.0'); from gi.repository import Gtk",
+        ])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    env.log_child_line(
+        "capture prerequisites",
+        &format!("missing={missing:?} python-gtk4={gtk}"),
+    );
+    assert!(
+        missing.is_empty() && gtk,
+        "the capture-pass tests drive a real headless desktop and need {CAPTURE_PASS_TOOLS:?} \
+         plus python3 with GTK 4 (PyGObject) on PATH; missing={missing:?} gtk4={gtk}. Run them \
+         inside the Nix dev shell (`just test-rust-single <name>`); {}",
+        env.failure_context()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn which_on_path(tool: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|path| {
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(tool))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("repository root")
+}
+
+/// A real managed desktop session (headless sway, private D-Bus, AT-SPI
+/// WebDriver), killed when dropped so a failing assertion does not leak a
+/// compositor.
+#[cfg(target_os = "linux")]
+struct RealSession<'a> {
+    env: &'a TestEnv,
+    id: String,
+    metadata_dir: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl<'a> RealSession<'a> {
+    fn start(env: &'a TestEnv, label: &str) -> Self {
+        let metadata_dir = env._tmp.path().join(format!("metadata-{label}"));
+        fs::create_dir_all(&metadata_dir).expect("metadata dir");
+        let output = env
+            .real_desktop_command()
+            .args([
+                "desktop",
+                "session",
+                "new",
+                "--json",
+                "--name",
+                label,
+                "--idle-timeout",
+                "0",
+            ])
+            .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+            // An X11-pinned caller (an Xvfb wrapper exports exactly these)
+            // must not leak its backend into the Wayland session: the
+            // compositor would hand it to the fixture, which would then fail
+            // to open a display at all.
+            .env("GDK_BACKEND", "x11")
+            .env("QT_QPA_PLATFORM", "xcb")
+            .env_remove("AH_DESKTOP_REUSE_HOST_DISPLAY")
+            .env_remove("AH_DESKTOP_REUSE_HOST_DBUS")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .env_remove("SWAYSOCK")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("AT_SPI_BUS_ADDRESS")
+            .output()
+            .expect("create a real managed desktop session");
+        env.log_output(
+            &format!("session-new-{label}"),
+            &["desktop", "session", "new", "--json", "--name", label],
+            &output,
+        );
+        env.assert_success(&format!("create real session {label}"), &output);
+        let report: Value = serde_json::from_slice(&output.stdout).expect("session JSON");
+        let id = report["id"].as_str().expect("session id").to_string();
+        Self {
+            env,
+            id,
+            metadata_dir,
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut cmd = self.env.real_desktop_command();
+        cmd.env("AH_DESKTOP_SESSION_METADATA_DIR", &self.metadata_dir)
+            .env("GDK_BACKEND", "x11")
+            .env("QT_QPA_PLATFORM", "xcb")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("DISPLAY")
+            .env_remove("SWAYSOCK")
+            .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            .env_remove("AT_SPI_BUS_ADDRESS");
+        cmd
+    }
+
+    fn run(&self, label: &str, args: &[&str]) -> Output {
+        let output = self
+            .command()
+            .args(args)
+            .output()
+            .unwrap_or_else(|err| panic!("spawn ah {}: {err}", args.join(" ")));
+        self.env.log_output(label, args, &output);
+        output
+    }
+
+    fn metadata(&self) -> DesktopSession {
+        serde_json::from_slice(
+            &fs::read(self.metadata_dir.join(format!("{}.json", self.id)))
+                .expect("read session metadata"),
+        )
+        .expect("parse session metadata")
+    }
+
+    fn sway_ipc(&self) -> PathBuf {
+        let display = PathBuf::from(self.metadata().display_handle);
+        let runtime = display.parent().expect("session runtime dir");
+        find_runtime_socket(runtime, "-ipc").expect("session sway IPC socket")
+    }
+
+    /// Titles of the windows sway currently maps, focused one first.
+    fn window_titles(&self) -> Vec<(String, bool)> {
+        let output = Command::new("swaymsg")
+            .arg("-s")
+            .arg(self.sway_ipc())
+            .args(["-t", "get_tree", "--raw"])
+            .output()
+            .expect("swaymsg get_tree");
+        let tree: Value = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        fn walk(node: &Value, out: &mut Vec<(String, bool)>) {
+            if node.get("pid").and_then(Value::as_i64).is_some_and(|pid| pid > 0) {
+                out.push((
+                    node["name"].as_str().unwrap_or_default().to_string(),
+                    node["focused"].as_bool().unwrap_or(false),
+                ));
+            }
+            for key in ["nodes", "floating_nodes"] {
+                for child in node.get(key).and_then(Value::as_array).into_iter().flatten() {
+                    walk(child, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&tree, &mut out);
+        out.sort_by_key(|(_, focused)| !focused);
+        out
+    }
+
+    /// Launch the GTK fixture with its timer dialog off, and wait until its
+    /// main window has focus. The launch itself must also see the fixture in
+    /// the session's accessibility tree, so the fixture is reachable through
+    /// the tree as well as through input.
+    fn launch_fixture(&self) {
+        let fixture = repo_root().join("fixtures/computer-use/gtk/fixture.py");
+        let fixture = fixture.to_str().expect("fixture path utf8");
+        let output = self.run(
+            "launch-gtk-fixture",
+            &[
+                "desktop",
+                "launch",
+                "--json",
+                "--session",
+                &self.id,
+                "--timeout",
+                "30",
+                "python3",
+                fixture,
+                "--no-timer-dialog",
+            ],
+        );
+        self.env.assert_success("launch the GTK fixture", &output);
+        let report: Value = serde_json::from_slice(&output.stdout).expect("launch JSON");
+        assert!(
+            report["data"]["warning"].is_null(),
+            "the fixture must appear in the session's accessibility tree: {report} {}",
+            self.env.failure_context()
+        );
+        let focused = wait_until(Duration::from_secs(30), || {
+            self.window_titles()
+                .first()
+                .is_some_and(|(title, focused)| *focused && title == "Agent Harbor Test Fixture")
+        });
+        assert!(
+            focused,
+            "the fixture's main window never took focus; windows={:?} {}",
+            self.window_titles(),
+            self.env.failure_context()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RealSession<'_> {
+    fn drop(&mut self) {
+        let _ = self.command().args(["desktop", "session", "kill", &self.id]).output();
+    }
+}
+
+/// Decode a PNG into RGBA rows and report its size and whether it holds more
+/// than one color — checked here independently of the pass's own inspection.
+#[cfg(target_os = "linux")]
+fn png_size_and_variety(bytes: &[u8]) -> ((u32, u32), bool) {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().expect("decode capture header");
+    let mut buffer = vec![0; reader.output_buffer_size().expect("buffer size")];
+    let info = reader.next_frame(&mut buffer).expect("decode capture");
+    let channels = info.color_type.samples();
+    let pixels = &buffer[..info.buffer_size()];
+    let first = &pixels[..channels];
+    let varied = pixels.chunks(channels).any(|pixel| pixel != first);
+    ((info.width, info.height), varied)
+}
+
+/// Capturing an application yields images plus the route to each screen.
+///
+/// The real fixture is walked through four routes from its main window:
+/// none (the main window itself), `ctrl+p` (Settings), `ctrl+i` (About), and
+/// `ctrl+i` then `Return` (About's default button, which opens Settings). The
+/// pass must identify Settings as one screen reached two ways — from the
+/// focused window sway reports, not from the route — and record both routes
+/// under it; write one real, non-blank capture per screen, of that screen's
+/// window, under `assets/captures/` in the content directory; and write the
+/// same manifest it prints to `data/captures.json`. Fails if screens arrive
+/// without provenance, leaving an agent unable to say which screen a mockup or
+/// an annotation refers to.
+///
+/// @tag ah-cli
+/// @tag computer-use
+/// @spec specs/Computer-Use/Skills/Desktop-Automation.md
+/// @spec specs/Design-First-Product-Development.md
+#[test]
+#[cfg(target_os = "linux")]
+fn test_a_capture_pass_records_screens_with_their_navigation() {
+    let env = TestEnv::new("test_a_capture_pass_records_screens_with_their_navigation");
+    require_capture_tools(&env);
+    let session = RealSession::start(&env, "capture-pass");
+    session.launch_fixture();
+
+    let plan_path = env._tmp.path().join("capture-plan.json");
+    fs::write(
+        &plan_path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "reset": [{ "key": "Escape" }],
+            "routes": [
+                { "name": "home" },
+                { "name": "settings-by-shortcut", "steps": [{ "key": "ctrl+p" }] },
+                { "name": "about", "steps": [{ "key": "ctrl+i" }] },
+                { "name": "settings-via-about", "steps": [{ "key": "ctrl+i" }, { "key": "Return" }] }
+            ],
+            "settleMs": 300
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let content_dir = env._tmp.path().join("workspace/.ah/feedback/task-1/fb-1");
+    let started = Instant::now();
+    let output = session.run(
+        "capture-pass",
+        &[
+            "desktop",
+            "capture-pass",
+            "--json",
+            "--session",
+            &session.id,
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--content-dir",
+            content_dir.to_str().unwrap(),
+        ],
+    );
+    env.log_child_line("capture-pass elapsed", &format!("{:?}", started.elapsed()));
+    env.assert_success("capture pass over the GTK fixture", &output);
+    let manifest: Value = serde_json::from_slice(&output.stdout).expect("manifest JSON");
+
+    // Provenance: three screens, Settings reached by both of its routes.
+    let screens = manifest["screens"].as_array().expect("screens");
+    let summary: Vec<(String, Vec<String>)> = screens
+        .iter()
+        .map(|screen| {
+            (
+                screen["id"].as_str().unwrap().to_string(),
+                screen["routes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|route| route["name"].as_str().unwrap().to_string())
+                    .collect(),
+            )
+        })
+        .collect();
+    env.log_child_line("captured screens", &format!("{summary:?}"));
+    assert_eq!(
+        summary,
+        vec![
+            (
+                "agent-harbor-test-fixture".to_string(),
+                vec!["home".to_string()]
+            ),
+            (
+                "fixture-settings".to_string(),
+                vec![
+                    "settings-by-shortcut".to_string(),
+                    "settings-via-about".to_string()
+                ]
+            ),
+            ("about-fixture".to_string(), vec!["about".to_string()]),
+        ],
+        "each screen with every route that reached it; {}",
+        env.failure_context()
+    );
+    let settings = &screens[1];
+    assert_eq!(settings["title"], "Fixture Settings");
+    assert_eq!(
+        settings["routes"][1]["steps"],
+        serde_json::json!([{ "key": "ctrl+i" }, { "key": "Return" }]),
+        "the recorded route is the navigation that was taken"
+    );
+    assert_eq!(manifest["sessionId"], session.id.as_str());
+    assert_eq!(manifest["startTitle"], "Agent Harbor Test Fixture");
+
+    // Real captures, in the content-directory layout, one per screen, each of
+    // its own window and none a single color.
+    let mut digests = std::collections::HashSet::new();
+    for screen in screens {
+        let src = screen["src"].as_str().unwrap();
+        assert!(src.starts_with("assets/captures/"), "src={src}");
+        let bytes = fs::read(content_dir.join(src)).unwrap_or_else(|err| {
+            panic!("capture {src} missing: {err}; {}", env.failure_context())
+        });
+        let (size, varied) = png_size_and_variety(&bytes);
+        assert!(varied, "{src} is a single color; {}", env.failure_context());
+        assert_eq!(
+            size,
+            (
+                screen["width"].as_u64().unwrap() as u32,
+                screen["height"].as_u64().unwrap() as u32
+            )
+        );
+        assert!(digests.insert(screen["sha256"].as_str().unwrap().to_string()));
+        let attachment: ah_rest_api_contract::FeedbackAttachment =
+            serde_json::from_value(screen["attachment"].clone()).expect("a contract attachment");
+        assert_eq!(attachment.src, src);
+        let source: ah_rest_api_contract::SourceCapture =
+            serde_json::from_value(screen["sourceCapture"].clone()).expect("a source capture");
+        assert_eq!(
+            (source.screen.as_str(), source.src.as_str()),
+            (screen["id"].as_str().unwrap(), src)
+        );
+    }
+    // A secondary screen is captured as its window, not as the whole display.
+    let main = &screens[0];
+    assert!(
+        settings["width"].as_u64() < main["width"].as_u64()
+            && settings["height"].as_u64() < main["height"].as_u64(),
+        "the Settings capture must be its window ({}x{}), not the display ({}x{})",
+        settings["width"],
+        settings["height"],
+        main["width"],
+        main["height"]
+    );
+    let on_disk: Value = serde_json::from_slice(
+        &fs::read(content_dir.join("data/captures.json")).expect("data/captures.json"),
+    )
+    .unwrap();
+    assert_eq!(on_disk, manifest, "the printed manifest is the stored one");
+}
+
+/// On a platform or display configuration where capture cannot work, the
+/// pass errors with the reason.
+///
+/// Three configurations, all through the real binary: a real headless session
+/// with no application in it, whose compositor renders a uniformly black frame
+/// (the very image an agent would take for a sparse UI); a session whose
+/// Wayland compositor is gone; and a mock session, whose "screenshots" are 1x1
+/// placeholders. Each must exit non-zero, name its reason in the JSON error
+/// and on stderr, and leave the content directory without a single capture or
+/// manifest. Fails if blank or black images are returned, which an agent will
+/// mistake for a sparse UI.
+///
+/// @tag ah-cli
+/// @tag computer-use
+/// @spec specs/Computer-Use/Skills/Desktop-Automation.md
+#[test]
+#[cfg(target_os = "linux")]
+fn test_capture_fails_loudly_rather_than_returning_blank_images() {
+    let env = TestEnv::new("test_capture_fails_loudly_rather_than_returning_blank_images");
+    require_capture_tools(&env);
+    let plan_path = env._tmp.path().join("desktop-plan.json");
+    fs::write(
+        &plan_path,
+        r#"{ "routes": [{ "name": "desktop", "screen": "desktop" }], "settleMs": 200 }"#,
+    )
+    .unwrap();
+
+    // `phrase` is part of the reason's own message, which must reach both the
+    // JSON report and stderr: a machine caller and a person both learn why.
+    let assert_refused =
+        |label: &str, output: &Output, content_dir: &Path, reason: &str, phrase: &str| {
+            assert!(
+                !output.status.success(),
+                "{label}: the pass must fail; stdout={} {}",
+                String::from_utf8_lossy(&output.stdout),
+                env.failure_context()
+            );
+            let report: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+                panic!(
+                    "{label}: JSON error report ({err}); {}",
+                    env.failure_context()
+                )
+            });
+            assert_eq!(report["reason"], reason, "{label}: report={report}");
+            assert!(
+                report["error"].as_str().unwrap_or_default().contains(phrase),
+                "{label}: the report names the reason ({phrase}); report={report}"
+            );
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(phrase),
+                "{label}: the reason must reach stderr too ({phrase}); stderr={stderr}"
+            );
+            let mut stored = Vec::new();
+            let mut stack = vec![content_dir.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    if entry.path().is_dir() {
+                        stack.push(entry.path());
+                    } else {
+                        stored.push(entry.path());
+                    }
+                }
+            }
+            assert!(
+                stored.is_empty(),
+                "{label}: nothing may be stored, found {stored:?}"
+            );
+        };
+
+    // 1. A real display that renders nothing: the frame is one color.
+    let session = RealSession::start(&env, "blank-display");
+    let blank_dir = env._tmp.path().join("blank/content");
+    let output = session.run(
+        "capture-pass-blank-display",
+        &[
+            "desktop",
+            "capture-pass",
+            "--json",
+            "--session",
+            &session.id,
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--content-dir",
+            blank_dir.to_str().unwrap(),
+        ],
+    );
+    assert_refused(
+        "blank display",
+        &output,
+        &blank_dir,
+        "blank-frame",
+        "is a single color (#000000ff)",
+    );
+    drop(session);
+
+    // 2. A session whose compositor is gone: its socket path names nothing.
+    let (gone_id, mut gone_host) =
+        env.register_real_desktop_session("gone-display", "http://127.0.0.1:9");
+    let gone_socket = env._tmp.path().join("gone-runtime/wayland-1");
+    let metadata_dir = env.write_desktop_metadata(
+        &gone_id,
+        "http://127.0.0.1:9",
+        gone_socket.to_str().unwrap(),
+        "unknown-dbus",
+    );
+    let gone_dir = env._tmp.path().join("gone/content");
+    let output = env
+        .real_desktop_command()
+        .args([
+            "desktop",
+            "capture-pass",
+            "--json",
+            "--session",
+            &gone_id,
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--content-dir",
+            gone_dir.to_str().unwrap(),
+        ])
+        .env("AH_DESKTOP_SESSION_METADATA_DIR", &metadata_dir)
+        .output()
+        .expect("run the capture pass against a gone display");
+    env.log_output(
+        "capture-pass-gone-display",
+        &["desktop", "capture-pass", &gone_id],
+        &output,
+    );
+    assert_refused(
+        "gone display",
+        &output,
+        &gone_dir,
+        "display-gone",
+        &format!("{} is gone", gone_socket.display()),
+    );
+    let _ = gone_host.kill();
+    let _ = gone_host.wait();
+
+    // 3. A mock session has no display to capture at all.
+    let mock = env.output(
+        "session-new-mock",
+        &["desktop", "session", "new", "--idle-timeout", "0"],
+    );
+    env.assert_success("create mock session", &mock);
+    let mock_id = String::from_utf8(mock.stdout).unwrap().trim().to_string();
+    let mock_dir = env._tmp.path().join("mock/content");
+    let output = env.output(
+        "capture-pass-mock",
+        &[
+            "desktop",
+            "capture-pass",
+            "--json",
+            "--session",
+            &mock_id,
+            "--plan",
+            plan_path.to_str().unwrap(),
+            "--content-dir",
+            mock_dir.to_str().unwrap(),
+        ],
+    );
+    assert_refused(
+        "mock session",
+        &output,
+        &mock_dir,
+        "no-display",
+        "is a mock session",
+    );
 }
 
 #[cfg(target_os = "linux")]

@@ -124,6 +124,20 @@ interface MediaAttachment {
 
   /** Optional caption displayed below the media. Plain text; no HTML. */
   caption?: string;
+
+  /** On a mockup derived from a captured screen of an existing product: the
+   *  capture it was built from (see "Captured screens"). Only an `image` or
+   *  `url` attachment may carry one, and never naming itself. */
+  sourceCapture?: SourceCapture;
+}
+
+/** A captured screen, as the capture manifest names it. */
+interface SourceCapture {
+  /** The screen's id in `data/captures.json`. */
+  screen: string;
+  /** The capture image: a content-directory path (no `..`, not absolute, not
+   *  a URL), e.g. `assets/captures/settings.png`. */
+  src: string;
 }
 ```
 
@@ -178,6 +192,10 @@ interface FeedbackAnnotation {
   /** The option that owns the annotated attachment. Resolved by the server
    *  when the response is recorded; see "Variant comparison". */
   optionId?: string;
+  /** The captured screen the annotated mockup derives from: the attachment's
+   *  `sourceCapture`, resolved by the server the same way (see "Captured
+   *  screens"). */
+  sourceCapture?: SourceCapture;
 }
 ```
 
@@ -217,7 +235,10 @@ When `POST .../respond` receives a payload with annotations, the server:
 3. sets `optionId` on every annotation to the option that owns its attachment
    (absent for the request's own attachments). A client-supplied `optionId`
    that disagrees with the owner is refused with `400`, not corrected, because
-   it means the client attributed the mark to a candidate it was not drawn on;
+   it means the client attributed the mark to a candidate it was not drawn on.
+   It sets `sourceCapture` the same way, from the attachment's own
+   `sourceCapture` (absent when the attachment derives from no capture), and
+   refuses a client-supplied one that disagrees;
 4. records and delivers the payload with the resolved annotations.
 
 Request creation refuses attachment ids that are empty or duplicated anywhere
@@ -355,6 +376,53 @@ by a content directory at:
 The structure is **convention, not enforcement** — the server cares only
 that paths are well-formed and stay inside the feedback directory.
 `assets/` / `previews/` / `data/` are recommended subdirectories for legibility.
+
+### Captured screens
+
+When the task is to change an existing product, the screens of the real product
+are the source material for its mockups, and they live in the content directory
+like any other attachable file. A capture pass
+(`ah desktop capture-pass`, [Computer-Use/Skills/Desktop-Automation.md](Computer-Use/Skills/Desktop-Automation.md)
+§ "Gathering visual source material") writes them in this layout:
+
+```
+.ah/feedback/{taskId}/{feedbackId}/
+├── assets/captures/        # One PNG per distinct screen: {screen}.png
+│   ├── agent-harbor-test-fixture.png
+│   └── fixture-settings.png
+└── data/captures.json      # The capture manifest
+```
+
+The manifest (`schema: "ah.desktop.capture-pass/v1"`) lists every screen once,
+in the order first reached, with:
+
+- `id` — the screen's id: the window title (or the name the plan declared),
+  reduced to a file-name-safe slug;
+- `title` — the focused window's title when the screen was reached;
+- `src`, `width`, `height`, `sha256` — the capture, as a content-directory path;
+- `routes` — **every** route that reached the screen, each a name plus the
+  input steps taken from the start screen. A screen reached two ways records
+  both;
+- `attachment` — the capture as a `MediaAttachment` (`id: "capture-{screen}"`),
+  usable on a request as it stands;
+- `sourceCapture` — the `{ screen, src }` pair a mockup derived from this screen
+  carries.
+
+**Provenance.** A mockup built from a capture names it in its attachment's
+`sourceCapture`. Request creation validates the pair (`400` for an empty screen,
+a `src` that is not a content-directory path, a `sourceCapture` on a video, or an
+attachment naming itself), and the server copies it onto every annotation of
+that attachment when a response is recorded (see "Where annotations travel"), so
+an agent relates each mark to the real screen — and, through the manifest, to
+the route that opens it — without joining tables. Because annotation coordinates
+are fractions of the attachment (see "Coordinate contract"), a mark on a mockup
+resolves onto the capture's own pixels whatever size the mockup was drawn at.
+
+A capture pass never stores a frame it cannot vouch for: a display that cannot
+be captured fails the pass with the reason named, and a frame that decodes to a
+single color (or is fully transparent) is rejected rather than written. A
+failed pass leaves no capture and no manifest behind, and leaves an earlier
+pass in the same directory as it was.
 
 ### Two ways to populate the directory
 

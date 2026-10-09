@@ -81,14 +81,20 @@ round trip; being wrong after the plan costs the plan.
 
 ### An existing product to change
 
-**First, capture its screens.** Use the desktop-automation capability's
-`desktop_screenshot` to collect the real UI, then build mockups from that source
-material rather than from your guess about what their software looks like.
+**First, capture its screens.** Run a capture pass (`ah desktop capture-pass`;
+the Desktop-Automation skill's "Gathering visual source material" says how) over
+the running product, straight into the feedback content directory you will ask
+with, and build mockups from those captures rather than from your guess about
+what their software looks like. The pass records the route to every screen, and
+its `data/captures.json` gives each screen a ready-made attachment and a
+`sourceCapture` value. Put that `sourceCapture` on every mockup you derive from
+the screen: the user's marks on the mockup come back carrying it, so you can tell
+which real screen each remark is about.
 
-Note this inverts the usual guidance. The Desktop-Automation skill says to prefer
-the accessibility tree and use screenshots "for visual verification only" — right
-when you are *understanding* a UI, wrong here, where you need *visual source
-material*.
+Note this is the _source-material_ use of screenshots. The Desktop-Automation
+skill's "visual verification only" rule is for _understanding_ a UI, and does not
+apply here. If the pass refuses — no display, a blank frame, no GUI session — fix
+the cause; never substitute a blank image or a screenshot of something else.
 
 #### Always disclaim a derived mockup
 
@@ -134,10 +140,9 @@ poll it. Keep working, and handle the answer when it arrives.
 
 The principle and its reasoning are in
 [`specs/Design-First-Product-Development.md`](../../specs/Design-First-Product-Development.md);
-the feedback subsystem is `specs/Agent-Feedback.md`. Parts of the loop above are not
-built yet — annotation, channel-symmetric delivery with annotation as a modelled
-capability, the screenshot-to-mockup pipeline, the enforced disclaimer, and pruning
-speculative research — and are tracked in
+the feedback subsystem is `specs/Agent-Feedback.md`. Annotation, channel-symmetric
+delivery and the capture pass are built. The enforced disclaimer and pruning
+speculative research are not yet, and are tracked in
 `milestones/2026-10-01-design-first-product-development.milestones.org`. Until they
-land, deliver mockups as `image` or HTML attachments, write the disclaimer into the
-artifact yourself, and treat the ordering as the part that matters most.
+land, write the disclaimer into the artifact yourself, and treat the ordering as
+the part that matters most.

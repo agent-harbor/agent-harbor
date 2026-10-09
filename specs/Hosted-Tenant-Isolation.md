@@ -37,7 +37,7 @@ tracked in
 A relation in the hosted `public` schema is **tenant-scoped** when it has a
 column named `org_id`, `owner_org_id`, `tenant_id` or `tenant`. This is the
 predicate of the catalog guardrail (`TENANT_SCOPE_COLUMNS` in
-`crates/ah-migrate/tests/migration_pg.rs`). `tenant` is included because
+`platform/crates/ah-migrate-hosted/tests/migration_pg.rs`). `tenant` is included because
 `issued_svids` names its tenant column that way.
 
 The rule, first stated in
@@ -352,7 +352,7 @@ Four mechanisms keep the catalog at the posture above.
 
 4. **Catalog guardrail test.**
    `every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap`
-   (`crates/ah-migrate/tests/migration_pg.rs`) enumerates every `public`
+   (`platform/crates/ah-migrate-hosted/tests/migration_pg.rs`) enumerates every `public`
    relation that matches the tenant-column predicate after `full-current`. It
    requires each one to be one of:
    - forced, with an `ah_tenant_isolation` policy;

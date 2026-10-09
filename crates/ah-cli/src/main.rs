@@ -841,6 +841,9 @@ async fn run() -> Result<()> {
             ah_cli::use_cmd::desktop::DesktopCommands::Screenshot(ref args) => {
                 args.clone().run().await
             }
+            ah_cli::use_cmd::desktop::DesktopCommands::CapturePass(ref args) => {
+                args.clone().run().await
+            }
             ah_cli::use_cmd::desktop::DesktopCommands::Record(ref args) => args.clone().run().await,
             ah_cli::use_cmd::desktop::DesktopCommands::RecordStart(ref args) => {
                 args.clone().run().await

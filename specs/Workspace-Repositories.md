@@ -1,96 +1,177 @@
 # Workspace Repositories and Project Materialization
 
-<!-- cspell:words materializers -->
+<!-- cspell:words materializers materializer ULID ULIDs unenroll -->
 
-> **Status:** ☐ Proposed workspace source, materializer protocol, and full-workspace starting points.
+> **Status:** ☐ Proposed workspace source, project-materializer protocol, and full-workspace starting points.
 
 ## Overview
 
 A workspace repository authors shared configuration and project membership. Its
 checkout normally occupies the workspace root; an explicitly selected dedicated
-repository may supply configuration instead. A materializer maps project selections
-to a reproducible repository layout. Reprobuild is one implementation.
+repository may supply configuration instead. A project materializer maps project
+selections to a reproducible repository layout. Reprobuild is one implementation.
 
 Existing workspace detection, per-repository configuration, and starting-point
-providers remain the foundation. The current remote-set-derived workspace ID and
-`.ah/config.toml` description need explicit migration for this proposal.
+providers remain the foundation. [Current State](#current-state) records what is
+implemented today, because several parts of [Workspaces](Workspaces.md) describe
+behaviour that was specified but never built, and the migration has to start from
+the code, not from that description.
 
 ## Goals [status:proposed]
 
 - Support an explicit workspace repository and portable shared configuration.
 - Materialize projects through a versioned CLI protocol independent of build tool.
-- Prepare full workspace starting points and derive authorized session subsets quickly.
+- Prepare full workspace starting points and derive session subsets of them quickly.
 - Preserve workspace identity, dependency closure, and reproducibility across selections.
+
+## Current State
+
+Measured against `agents` on 2026-10-09.
+
+| Area                       | Specified in [Workspaces](Workspaces.md)                    | Implemented                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| -------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Workspace ID               | Order-independent hash of the repositories' remote URLs     | First 16 hex characters of the SHA-256 of the canonical root **path** (`ah_core::workspace::Workspace::id`). The ID changes whenever the checkout moves; nothing derives an ID from remotes.                                                                                                                                                                                                                                                                                                                   |
+| Server registration        | `PUT /api/v1/workspaces/{id}`, deferred `pending-sync.json` | None. `GET /workspaces` and `GET /workspaces/:id` are placeholders (`ah-rest-server/src/handlers/workspaces.rs`); `workspace.auto_register` and `pending-sync.json` appear nowhere in code.                                                                                                                                                                                                                                                                                                                    |
+| What references workspaces | Workspace ID in every task, session and event               | Three incompatible families: `tasks.workspace_path` (a path, not an ID); `sessions.workspace_id` (an integer foreign key into `workspaces`, which the CLI sets to `None`); free-form string IDs in chat project/room bindings, RBAC, delegated agents and scheduled-task payloads (user-supplied, e.g. `ah manager bind`). The `workspaces` table (integer `id`, `UNIQUE(name)`, `external_id`, `org_id`, `team_id`) has no production writer. Extras defaults key the DB workspace scope by the integer `id`. |
+| `.ah-workspace`            | TOML `name`, `repos`, `server`                              | Parsed, but only `ah workspace create` writes it, and `repos`/`server` are only printed: `enumerate_repos` ignores the `repos` filter.                                                                                                                                                                                                                                                                                                                                                                         |
+| `.ah/config.toml`          | Workspace-level configuration overrides                     | Never loaded. Repository scope is `<repo>/.agents/config.toml` ([Configuration](Configuration.md)).                                                                                                                                                                                                                                                                                                                                                                                                            |
+| DB workspace scope         | Merged between User and Repo                                | Merged by the server's resolver, but no production path selects it (every non-test `workspace_key` is `None`), and the client's `load_config` injects no DB layers.                                                                                                                                                                                                                                                                                                                                            |
+| Detection                  | Highest ancestor with ≥ 1 VCS child; `.ah/` marks a root    | Nearest ancestor with more than one VCS child. A member repository's own `.ah/` (e.g. its `semantic-index.db`) makes that member its own workspace; see [issue](../issues/2026-10-09-workspace-detection-treats-a-member-repos-ah-directory-as-a-workspace-root.org).                                                                                                                                                                                                                                          |
+
+Multi-repo checkouts created by Reprobuild do not use the legacy `.repo/` layout:
+each member repository has a real `.git` whose `objects/info/alternates` holds an
+**absolute** path into the host-wide clones cache
+(`~/.cache/reprobuild/clones/<host>/<org>/<repo>.git/objects`). That cache is shared
+by every workspace on the host and also holds other workspaces' branches under
+`refs/cache/<workspace>/<branch>`. Older checkouts made by the retired `repo` tool
+still symlink each `.git` into `.repo/projects/`. Session preparation must handle
+both, and must never delete, move or prune either object store.
 
 ## Planned Changes
 
-### Identity, source, and locations
+### Identity
 
-Extend `.ah-workspace` with an enrolled stable workspace identity and an explicit
-workspace repository/source declaration. Bind identity to the tenant/team; repository
-membership, local root paths, and session subsets do not change it. New enrollment
-creates an identity; migration maps the old registration and retains task/history
-references. Copies for the same workspace retain identity; intentional independent
-forks enroll separately. Offline enrollment uses a collision-resistant provisional
-identity reconciled on registration.
+Extend `.ah-workspace` with an `id` and an explicit workspace source declaration.
+
+- **Format.** A workspace ID is a [ULID](https://github.com/ulid/spec), written
+  `ws_<ULID>` (e.g. `ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6`). It is opaque: no part of it is
+  derived from paths, remotes, or names, so moving a checkout, changing membership
+  or selecting a session subset never changes it.
+- **Enrollment.** `ah workspace enroll` (or the WebUI) creates the identity and binds
+  it to exactly one tenant/team. A copy of the same workspace (another clone, an
+  executor's prepared baseline) carries the same `id` and is the same workspace. An
+  intentional independent fork runs `ah workspace enroll --new` and gets a new ID.
+- **Offline enrollment.** Without a server, enrollment writes the ULID with
+  `provisional = true`. ULIDs are collision-resistant, so registration normally
+  adopts the provisional ID unchanged and clears the flag. If the server already
+  binds that ID to a different team, registration refuses and requires
+  `ah workspace enroll --new`; it never silently merges two teams' workspaces. Two
+  offline copies of one workspace that register with the same team are the same
+  workspace.
+- **Trusted enrollment.** Enrollment is performed by an authenticated principal
+  with workspace-administration permission on the owning team. It records the
+  workspace source (below), the accepted source revision, and the enrolling
+  principal. Only an enrolled workspace's accepted revision may install
+  server-side contributions (trigger listeners, owned schedules, persistent agents).
+  `ah workspace unenroll` revokes that authority without deleting history.
+  Checking out a repository, or fetching a new revision of it, never enrolls it.
+
+**Migration** reconciles the three reference families, not a registration that does
+not exist:
+
+1. Give each `workspaces` row a `uid` holding the ULID; existing integer IDs remain
+   internal keys so `sessions.workspace_id` and the extras-defaults DB scope keep
+   working.
+2. Map `tasks.workspace_path` values to workspace IDs by detecting the workspace at
+   each recorded path that still exists; unresolvable paths keep their path and are
+   reported, never guessed.
+3. Map free-form string workspace references (chat bindings, RBAC, delegated
+   agents, scheduled-task payloads) by exact name match within the owning team;
+   report every unmatched or ambiguous reference instead of creating workspaces.
+
+`ah workspace migrate --dry-run` prints the full mapping and conflict report before
+anything is written. Task and session history keep their original rows.
+
+### Configuration source and precedence
 
 The workspace repository is normally the root checkout containing membership
 metadata and `.agents/workspace.toml`. Configuration may instead come from a named
-dedicated repository with a pinned commit/path. Select exactly one source; no
+dedicated repository with a pinned commit and path. Select exactly one source; no
 implicit discovery of every sibling's workspace file. Record source repository,
 revision, relative path, and origin. Distinguish root-repo scope
-`.agents/config.toml` from workspace scope `.agents/workspace.toml`, including
-single-repo workspaces. A configuration source outside a session's permitted repos
-is resolved by the trusted preparer; it is not thereby exposed to the agent.
+`.agents/config.toml` from workspace scope `.agents/workspace.toml`, including in
+single-repo workspaces, where both files live in the one repository. In a
+multi-repo workspace, "repo scope" means the repository selected by
+[CLI Repository Selection](CLI-Repository-Selection.md), not the workspace root. A
+configuration source outside a session's selected repositories is resolved by the
+trusted preparer; it is not thereby exposed to the agent.
 
-Committed configuration holds practice selections, execution profiles, workflow
-sources/assets, and trigger declarations. It contains credentials references, not
-secrets, OAuth tokens, grants, receipts, cursors, or process state. `.ah/` remains
-untracked local/runtime state. `.repro/workspace.toml` remains Reprobuild's local
-active-project state; `.repro/records/` remains its mechanically written record
-store. Neither becomes the AH authored configuration source.
+Committed configuration holds practice selections (Extensions enablement),
+execution profiles, workflow sources/assets, and trigger declarations. It contains
+credential references, not secrets, OAuth tokens, grants, receipts, cursors, or
+process state. `.ah/` remains untracked local/runtime state.
+`.repro/workspace.toml` remains Reprobuild's local active-project state and
+`.repro/records/` its mechanically written record store; neither becomes the AH
+authored configuration source.
 
-Add workspace-file scope immediately above DB workspace scope and below repo scope
-in ordinary precedence. Retain pins and the security floor. Hosted users may use
-DB workspace configuration without any Git repository. WebUI Git-backed edits
-create a draft commit/PR; deployment records the exact accepted source revision.
-DB overrides remain visible with origins/conflicts; they do not silently rewrite
-Git. A trusted enrollment explicitly activates server contributions; checking out
-an untrusted repository cannot install listeners or grant execution authority.
+The workspace file is a new **workspace-file scope** placed **below the User scope
+and above DB team scope** (highest to lowest):
 
-Legacy `.ah/config.toml` settings are reported during migration and explicitly
-imported into the appropriate file/DB scope, preserving effective values. Do not
-silently treat a local ignored file as shared configuration or read two competing
-workspace files. CLI show/preview reports source selection and migration conflicts.
+```text
+… 7. DB workspace   8. User   9. Workspace file   10. DB team   11. DB org   12. System
+```
 
-### Materializer CLI protocol
+Rationale: committed content is shared by everyone who checks the repository out,
+so it must not override a developer's own User configuration, and server-side DB
+workspace values must be able to override it without pins. That makes DB overrides
+visible as ordinary higher-layer values with origins, never silent rewrites of Git.
+
+Its trust tier is **untrusted**, like Repo scope. Enrolling a source revision
+(above) raises that revision to the configured tier; a later revision fetched from
+the remote is untrusted again until it is activated. Pins and the security policy
+floor apply unchanged. Hosted users may use DB workspace configuration without any
+Git repository.
+
+Legacy settings are reported during migration and explicitly imported into the
+appropriate file or DB scope, preserving effective values. In practice the only
+legacy source with content is the DB workspace scope keyed by integer ID, because
+no loader ever read `.ah/config.toml`; a `.ah/config.toml` found on disk is reported
+as unread and offered for import, never loaded implicitly. CLI show/preview reports
+source selection and migration conflicts.
+
+### Project materializer protocol
 
 Add a registered, versioned materializer descriptor containing an executable argv,
 protocol version, configuration schema, and required capabilities. Selection of a
 materializer uses normal trusted configuration/extension activation; a downloaded
 workspace cannot cause arbitrary host script execution through discovery.
 
-The proposed process protocol consumes one JSON request on stdin and emits one JSON
-response on stdout; diagnostics go to stderr. Operations:
+Rust types for the protocol are named `ProjectMaterializer*`. The existing
+`ah_delegated_agent_workspace::Materializer`, which builds a delegated agent's
+workspace from its template, is unrelated and keeps its name.
 
-| Operation     | Request/result contract                                                                                                                                                                                                                   |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `describe`    | Advertise protocol/schema versions, project catalog, supported platforms, and capabilities.                                                                                                                                               |
-| `plan`        | Given pinned source, projects and optional repository selection, return dependency closure, stable repo IDs, relative paths, URLs, commit resolution requirements, build inputs, and required credentials. No writes/network/build hooks. |
-| `materialize` | Given the authorized resolved plan and destination, create/sync repositories and prepared assets; return actual commits, layout, dependency links, and verification evidence.                                                             |
+The process protocol consumes one JSON request on stdin and emits one JSON response
+on stdout; diagnostics go to stderr. Resolution is split from planning so that
+planning can be pure:
 
-A plan may name unresolved remote refs; the trusted preparation step resolves and
-pins them before execution. Final materialization must match the authorized plan
-and resolved revisions. Reject unknown projects, path traversal, overlapping roots,
-unsupported capabilities, and dependencies outside the grant. Handle cancellation,
-partial progress, and retries with a durable invocation key and destination journal.
-Materialization failure never launches an agent into a partial workspace.
+| Operation     | Network and writes                                                       | Request/result contract                                                                                                                                                                                                                                    |
+| ------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `describe`    | None                                                                     | Protocol/schema versions, supported platforms, and capabilities.                                                                                                                                                                                           |
+| `resolve`     | Network allowed; writes only to a preparer-owned cache path              | Given a workspace source and revision, fetch the membership metadata at that revision and resolve every remote ref the selection could need to a commit. Returns a content-addressed resolution snapshot.                                                  |
+| `plan`        | None (verified by running it with no network and a read-only filesystem) | Given a resolution snapshot, projects and optional repository selection: the project catalog, dependency closure with the reason each repository was added, stable repo IDs, relative paths, URLs, pinned commits, build inputs, and required credentials. |
+| `materialize` | Network and destination writes                                           | Given the authorized plan and destination, create repositories and prepared assets; return actual commits, layout, dependency links, and verification evidence.                                                                                            |
 
-Invoke argv directly, not shell-expanded strings. Execute materializers with scoped
-repository credentials, destination-only writes, bounded network/build capabilities,
-and logged outputs. Their dependencies must fit the granted preparation envelope.
-Describe/plan are pure; materialize may fetch/build. Build hooks require the same
-explicit authorization as other executable workspace assets.
+Final materialization must match the authorized plan. Reject unknown projects,
+path traversal, absolute or overlapping roots, symlinked destinations,
+unsupported capabilities, and dependencies outside the grant. Handle cancellation
+and retries with a durable invocation key. Materialization writes into a fresh
+directory that is published only after its evidence is verified, so a failure
+leaves nothing to resume and never launches an agent into a partial workspace.
+
+Invoke argv directly, never through a shell. Execute materializers with scoped
+repository credentials, destination-only writes, bounded network/build
+capabilities, and logged outputs. Build hooks require the same explicit
+authorization as other executable workspace assets.
 
 Proposed CLI:
 
@@ -102,71 +183,155 @@ OPTIONS:
   --project <NAME>      Project selection; repeatable.
   --repo <ID>           Optional repository subset; repeatable.
   --materializer <ID>   Registered materializer implementation.
-  --dry-run             Print plan and required grants; no writes or launches.
+  --dry-run             Run describe/resolve/plan; print the plan and required grants.
 
 ARGUMENTS:
-  DESTINATION           Prepared workspace root.
+  DESTINATION           Prepared workspace root. Must not exist or must be empty.
 ```
 
-A Reprobuild adapter consumes its existing projects/repo-sets/repo fragments and
-locks, drives `repro ws enable`/`repro sync` in the isolated preparation destination,
-and reports the resolved closure/layout. It does not mutate the user's active
-project set or duplicate its metadata parser in AH. Support plain Git layouts via
-a simpler adapter. AH owns the protocol and authorization; materializers own their
-membership and build conventions.
+**Plain Git adapter.** Membership is a TOML list of repositories with paths, URLs
+and refs; no build hooks. It ships first and is the reference implementation that
+the conformance suite is developed against.
+
+**Reprobuild adapter.** Consumes Reprobuild's projects/repo-sets/repo fragments and
+lock records through Reprobuild commands, without duplicating its metadata parser
+in AH and without mutating the user's active project set or the host-wide clones
+cache. Reprobuild does not yet offer the commands this needs; the adapter waits for
+them rather than working around them (recorded upstream in reprobuild-pm):
+
+- [Machine-readable closure for a requested project set](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-no-machine-readable-closure-for-a-requested-project-set.md)
+- [Reading workspace metadata at a git revision](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-metadata-is-readable-only-from-a-working-tree.md)
+- [Materializing a project set at its lock pins](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-no-command-materializes-a-project-set-at-its-lock-pins.md)
+- [Opting out of the host-shared clones pool](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-clones-cannot-opt-out-of-the-host-shared-pool.md)
+- [`repro ws enable --dry-run` records membership](https://github.com/metacraft-labs/reprobuild-pm/blob/latest/issues/2026-10-09-workspace-enable-dry-run-records-membership.md)
+
+AH owns the protocol and authorization; materializers own their membership and
+build conventions. A conformance suite, runnable against any materializer
+executable, checks the protocol contract (schemas, version refusal, purity of
+`plan`, refusals, retry idempotence) so the two adapters and third-party
+materializers are held to the same rules.
 
 ### Full workspace starting points and session views
 
 Extend starting-point descriptors from one repository/commit to a workspace source
 revision, resolved repository commit map, dependency closure, materializer/version,
-build recipe, platform/toolchain, and access partition. Preserve existing clean,
-dirty, delta, image, and filesystem-provider semantics; dirty state is captured per
-repo under the existing cross-environment rules. Cache keys exclude incidental
-paths but include semantic preparation inputs and tenant/access boundaries.
+build recipe, and platform/toolchain. Preserve existing clean, dirty, delta, image,
+and filesystem-provider semantics; dirty state is captured per repo under the
+existing cross-environment rules. Cache keys exclude incidental paths but include
+semantic preparation inputs and the tenant.
 
-Prepare a full workspace baseline under its own authorized preparation principal.
-Clone/snapshot it into a private writable session instance; select the execution
-profile's projects/repos and dependency closure. Prefer same-filesystem renames of
-excluded repository trees into executor-owned storage outside the workspace and
-outside the agent's mount/access envelope. Preserve warm artifacts for selected
-repos. Never move files out of a user's live checkout or mutate a shared baseline.
+This extends the single-repository starting-point layer, whose own launch
+integration is still partial (M7, M8, M15, M23 and M52 in
+[the Session Starting Points plan](../milestones/Session-Starting-Points.plan.org)).
+WA3 depends on that integration rather than redefining it.
 
-Journal planned moves, source/destination ownership, and resulting layout before
-publication. Restart completes or restores the journal; locks/fencing prevent
-concurrent mutation of one instance. Publish the ready session root only after
-verification. On cross-filesystem boundaries use provider-supported projection or
-copy into inaccessible storage followed by verified removal from the session view;
-report the slower fallback. Cleanup respects active references and pending journals.
+**Preparing a session view.** The goal is speed: a session must not pay for copying
+or scanning the repositories it does not use.
 
-Moving a directory is an optimization, not an access control. Hidden repositories,
-shared Git object stores, symlinks, mount points, build caches, and materializer
-records must remain inaccessible where they reveal excluded code/secrets. Preserve
-load-bearing `.repo/` Git directories/alternates in legacy layouts; project selected
-Git metadata safely or re-home it with the provider. Reject unsupported layouts
-rather than removing infrastructure or mounting the entire excluded object store.
-Full baseline preparation does not authorize a narrower session to read every repo.
+1. Prepare a full workspace baseline under its own preparation principal, and
+   keep it immutable.
+2. Create the session instance as a copy-on-write clone or snapshot of the
+   baseline (ZFS clone, Btrfs snapshot, or AgentHarborFS branch), so warm build
+   artifacts of every repository are
+   present at their original relative paths.
+3. Rename each repository outside the selection and its dependency closure into
+   the instance's **parking directory**, `<session-root>/.ah-parked/<repo-id>`.
+   The parking directory is on the same filesystem, so each move is one `rename(2)`
+   regardless of repository size.
+4. Add the parking directory to the session sandbox's `hidden_paths`
+   ([Sandbox Spec](Sandboxing/Sandbox-Spec.md) `FilesystemPolicy`), which covers it
+   with an empty mount on Linux and denies it on macOS and Windows. The path-class
+   contract is already verified on all three platforms by
+   `crates/ah-cli/tests/sandbox_path_classes.rs`.
+5. Verify the layout, then publish the session root and only then provision the
+   sandbox. Renames therefore never touch a directory the sandbox has already
+   pinned by device and inode.
+
+No move journal is kept. The instance is private and disposable: a crash before
+publication discards the instance and re-clones it from the baseline, which is
+cheap by construction. Cleanup respects active references. Never move files in a
+developer's live checkout or mutate a shared baseline.
+
+On a provider without same-filesystem copy-on-write clones, fall back to
+materializing only the selected closure into a fresh directory and report the
+slower path; never copy and then delete excluded repositories.
+
+**What a narrowed selection guarantees** depends on where the session runs. The
+sandbox model is that the filesystem is readable by default and sensitive paths are
+hidden, so the parking directory is not the only place excluded code exists:
+
+- **Hosted and shared executors — an access boundary.** The session's
+  `hidden_paths` also covers the baseline, the provider's snapshot directories
+  (for example `.zfs/snapshot`), and the clones-cache directory of every excluded
+  repository. The executor's clones cache is per tenant, so even a readable cache
+  never spans tenants. Full baseline preparation does not authorize a narrower
+  session to read every repository.
+- **A developer's own machine — a focus and speed aid, not a boundary.** Only the
+  parking directory is hidden. The developer's live checkout and the shared clones
+  cache stay readable, as everything else on the machine does. The session records
+  `selection_isolation = "focus"` and the UI says so; `"enforced"` is reserved for
+  the hosted case.
+
+**Git metadata.** Selected repositories keep their alternates into the clones
+cache; that cache stays readable so Git works inside the session. This exposes
+other branches of repositories the session may already see, which is accepted. In
+the legacy `.repo/` layout, the selected repositories' `.repo/projects/<name>.git`
+directories stay readable; others are hidden on hosted executors. Unsupported
+layouts are refused rather than repaired.
 
 Use logical workspace identity plus an explicit session view/commit map in task,
 search, notification, and Coordinator routing. Local discovery and indexing use
-only the visible authorized view. An agent cannot restore a parked repo; expanding
-selection is an authorized re-preparation with a new recorded contract. Placement
-refuses dependencies/capabilities unavailable on the chosen executor.
+only the visible view. An agent cannot restore a parked repository; expanding the
+selection is a new preparation with a new recorded contract. Placement refuses
+dependencies/capabilities unavailable on the chosen executor.
 
 ### Graph WebUI
 
-The workspace graph surface links projects/repos and preparation evidence to the
-workflow's execution profile. Show the selected set, closure additions, source and
-commits, unavailable permissions, and starting-point reuse. Preview is pure; edits
-produce configuration drafts and never move files in a developer checkout.
+The [Graph Workflows](Graph-Workflows.md) inspector (GW10) shows projects/repos and
+preparation evidence by embedding the shared execution panel from
+[Execution Profiles](Execution-Profiles.md#api-and-webui): the selected set, closure
+additions and their reasons, source and commits, `selection_isolation`,
+unavailable permissions, and starting-point reuse. Preview is pure; edits produce
+configuration drafts and never move files in a developer checkout.
+
+## Key Integration Tests
+
+Planned; no coverage is claimed. The campaign file lists each test with its
+assurance fields.
+
+- Source resolution from any working directory inside root, member, and nested
+  repositories, with a member repository that has its own `.ah/`.
+- Precedence property test: for random layer contents, the workspace-file value
+  wins over DB team and loses to User and DB workspace, and pins still bind.
+- Migration dry run over a database seeded with all three reference families,
+  including unresolvable paths and ambiguous names.
+- Materializer conformance suite run against the plain Git adapter, the Reprobuild
+  adapter, and a deliberately broken fixture materializer (the negative control).
+- `plan` run under a sandbox with no network and a read-only filesystem.
+- Two sessions derived from one baseline with different selections; parked
+  repositories unreadable from inside each, through direct paths, symlinks,
+  alternates and `/proc`; baseline checksum unchanged afterwards.
+- Hosted-mode probes of baseline, snapshot and clones-cache paths, against a
+  focus-mode control where the same paths are readable.
+
+## Open Questions
+
+- Should `selection_isolation = "enforced"` be offered on developer machines that
+  run delegated sessions, whose Linux sandbox already hides `/home` and the cache?
+- Does an executor's per-tenant clones cache need per-workspace partitioning when a
+  tenant mixes public and private repositories in one cache bare?
+- What is the retention policy for prepared baselines, and is it per workspace or
+  per executor?
 
 ## Acceptance Criteria
 
 - Root/dedicated/DB workspace sources resolve consistently from any working directory.
 - Project selection retains identity/history and produces a pinned reproducible layout.
-- Reprobuild and plain Git adapters implement the same protocol without duplicating resolvers.
+- Reprobuild and plain Git adapters pass the same conformance suite without
+  duplicating resolvers.
 - Two isolated sessions derive different subsets from one immutable warm baseline.
-- Crash recovery, rename/fallback, linked Git metadata, and denied repo access are
-  verified on real filesystem/process boundaries.
+- Hosted sessions cannot read excluded repositories through any probed path; developer
+  sessions report `selection_isolation = "focus"`.
 
 ## Related Specifications
 
@@ -174,4 +339,5 @@ produce configuration drafts and never move files in a developer checkout.
 - [Configuration](Configuration.md)
 - [Execution Profiles](Execution-Profiles.md)
 - [Session Starting Points](Session-Starting-Points.md)
+- [Sandbox Spec](Sandboxing/Sandbox-Spec.md)
 - [Implementation campaign](../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org)

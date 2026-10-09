@@ -187,7 +187,7 @@ async fn test_session_supervision_effect_namespaces_signed_request_role_pg() {
     cleanup_binding.schema.clone_from(&isolated_names.schema);
     assert_eq!(cleanup_binding, isolated_names);
     let result: Result<()> = async {
-        run_migration(MigrationConfig { migration_database_url: url.clone(), org_context_signer: test_support::org_context_signer_for_tests(), phase: MigrationPhase::FullCurrent, platform_names: Some(names.clone()) }).await?;
+        run_migration(MigrationConfig { migration_database_url: url.clone(), org_context_key: test_support::org_context_key_for_tests(), phase: MigrationPhase::FullCurrent, platform_names: Some(names.clone()), hosted_migrator: test_support::hosted_migrator_for_tests() }).await?;
         let owner = admin_pool(&url).await;
         let tenants = [uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string()];
         for id in &tenants {

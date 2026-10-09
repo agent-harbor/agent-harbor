@@ -112,27 +112,27 @@
     - test_name: every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap
       description: after full-current every public relation with an org_id/owner_org_id/tenant_id/tenant column is forced with ah_tenant_isolation, a proven no-request-access relation, or on the shrink-only known-gap list (now vault x3; org_deletion_jobs left it in Batch 13)
       status: passing 2026-09-30 (re-run at e3726eb6a, ephemeral PostgreSQL 16.14)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_reconciles_delivery_role_as_restricted_createrole_principal
       description: the whole convergence, definers included, runs and repairs drift under the production-shaped CREATEROLE non-superuser migration login
       status: passing 2026-09-30 (re-run at e3726eb6a, ephemeral PostgreSQL 16.14)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_forces_tenant_isolation_on_drafts_and_events
       description: Batch 2 posture and request-login probes
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_forces_tenant_isolation_on_share_grants_with_definer_resolver
       description: Batch 3 posture; the resolver returns only a live grant for its exact (session, token) pair
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_forces_tenant_isolation_on_login_requests
       description: Batch 4 posture and sequence ACL
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_forces_tenant_isolation_on_executor_policy_and_decision_log
       description: Batch 5 posture, request SELECT+INSERT only on the decision log, append-only trigger
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: hosted_self_enroll_fails_closed_on_revocation_and_rate_limit_through_request_role
       description: an org-wide self-enroll revocation and the rate limit are honored through the real request login (the unsigned reads used to fail open)
       status: passing
@@ -140,15 +140,15 @@
     - test_name: migrator_forces_tenant_isolation_on_unserved_tenant_tables
       description: Batch 6 posture; no serving principal holds any authority
       status: passing 2026-09-30 (re-run at e3726eb6a, ephemeral PostgreSQL 16.14)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_forces_tenant_isolation_on_fs_snapshots_and_image_gc_tables
       description: Batch 7 posture
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_forces_tenant_isolation_on_workspaces
       description: Batch 8 posture; request SELECT plus UPDATE (team_id) only
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: test_workspace_list_and_move_run_in_the_signed_org_context_pg
       description: Batch 8 platform port; another org's workspace or team is 404, and an unsigned request sees and updates nothing
       status: passing
@@ -168,11 +168,11 @@
     - test_name: migrator_forces_tenant_isolation_on_executor_features
       description: Batch 8d posture; the gateway writes through its scoped policy
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_converges_the_executor_gateway_control_plane
       description: Batch 11; exact gateway privileges, issued_svids forced on tenant, the presence definer (Batch 11d - executor_gateways under the forced floor on org_id, a dropped tenant policy and maintenance grant repaired)
       status: passing 2026-10-01 (Batch 11d, ephemeral PostgreSQL 16.14)
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: real_hosted_gateway_claims_only_the_connection_orgs_command_for_a_shared_executor_id
       description: Batch 11b; with two orgs holding the same executor id, each connection claims only its own org's command
       status: passing
@@ -180,11 +180,11 @@
     - test_name: migrator_forces_tenant_isolation_on_resource_intents
       description: Batch 12 posture on owner_org_id; NULL-owner rows match no org
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: migrator_forces_tenant_isolation_on_resource_branches
       description: Batch 12b posture, the adoption rule, and the refused cross-org cascade delete
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: hosted_server_refuses_drifted_signed_request_tenant_relation
       description: the product boot check refuses a drifted request-signed relation (one of the per-class boot-refusal tests in the same file)
       status: passing
@@ -193,7 +193,7 @@
 *** Key Source Files
     - crates/ah-migrate/src/lib.rs — =REQUEST_SIGNED_TENANT_TABLES=, =UNSERVED_TENANT_TABLES=, =SESSION_SUPERVISION_LEDGER_TABLES=, the per-table privilege constants, =converge_forced_tenant_isolation=, =converge_executor_gateway_control_plane=
     - crates/ah-rest-server/src/dependencies.rs — the real-hosted boot posture checks
-    - crates/ah-migrate/tests/migration_pg.rs — =KNOWN_TENANT_RLS_GAPS=, =NO_REQUEST_ACCESS_TENANT_TABLES=, the guardrail
+    - platform/crates/ah-migrate-hosted/tests/migration_pg.rs — =KNOWN_TENANT_RLS_GAPS=, =NO_REQUEST_ACCESS_TENANT_TABLES=, the guardrail
     - platform/crates/ah-platform-api/src/schema/rls.sql — the platform registry's forced floor and schema-wide grants
 
 ** M2: Vault storage split (Batch 9)
@@ -259,7 +259,7 @@
     - test_name: migrator_forces_split_vault_isolation_through_the_request_login
       description: exact convergence and drift repair of the six relations; through the real request login, org B reads, forges, rewrites and deletes none of org A's rows; user Y none of user X's personal rows, nor (in their shared org) X's devices, objects or directory entries; unsigned or org-only transactions see no personal row and no org device or object; no DELETE/TRUNCATE; worker denied; maintenance gated
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: rest_server_vault_isolates_personal_and_org_vaults_through_the_served_router
       description: personal and org vaults end to end through the served platform_router on the converged catalog (objects with optimistic concurrency, devices, directory, advisory refresher ACL), cross-user and cross-org isolation, non-member and removed-member refusal (SSE included), audit rows under the right org, nothing visible unsigned
       status: passing
@@ -336,8 +336,8 @@
     - test_name: instance_leases_forced_rls_through_the_request_login
       description: signed org B can neither read nor retarget org A's lease; unsigned sees none; the m10/m13 orchestrator suites stay green; the sweeper reports a hidden lease as unconfirmed
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
-      impl: instance_leases_forced_rls_through_the_request_login in crates/ah-migrate/tests/migration_pg.rs (posture, request-login probes, orchestrator lifecycle on the request login); the sweeper half is test_org_deletion_fails_closed_on_hidden_or_live_lease_pg in platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
+      impl: instance_leases_forced_rls_through_the_request_login in platform/crates/ah-migrate-hosted/tests/migration_pg.rs (posture, request-login probes, orchestrator lifecycle on the request login); the sweeper half is test_org_deletion_fails_closed_on_hidden_or_live_lease_pg in platform/crates/ah-platform-api/tests/m13_org_settings_pg.rs
     - test_name: test_org_deletion_fails_closed_on_hidden_or_live_lease_pg
       description: a lease hidden from the deleting organization, or a host the substrate has not confirmed gone, blocks deletion at terminating_executors without closing billing or touching the other organization's lease; the sweeper completes the confirmable job (its scan on the worker pool since Batch 13), and the re-homed lease then completes too
       status: passing
@@ -421,7 +421,7 @@
     - test_name: org_deletion_clears_the_resource_ledger_or_fails_closed
       description: through the real request login in the production catalog, a live intent, another org's intent and a NULL-owner intent on the org's branches each block deletion before billing closes; then exactly the org's branches and intents are cleared; a late live intent holds the job at purging; the clearing function is converged exactly, repaired after drift, refuses unsigned calls and reaches only its own org
       status: passing
-      file: crates/ah-migrate/tests/migration_pg.rs
+      file: platform/crates/ah-migrate-hosted/tests/migration_pg.rs
     - test_name: hosted_server_refuses_drifted_org_resource_ledger_clear_function
       description: a weakened body, SECURITY INVOKER, STABLE, an unpinned search_path, PUBLIC or worker EXECUTE each refuse the real hosted boot; the reverted catalog boots
       status: passing

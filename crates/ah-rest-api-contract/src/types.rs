@@ -7976,6 +7976,26 @@ impl CreateFeedbackRequest {
                     return Err(format!("Duplicate feedback attachment id: {id}"));
                 }
             }
+            // A source capture ties a mockup to the real screen it was built
+            // from (Design-First M3). It is refused anywhere it could not do
+            // that: on a video, which cannot be annotated, and on the capture
+            // itself, which is not derived from anything.
+            if let Some(source) = &attachment.source_capture {
+                source.validate()?;
+                if !attachment.is_annotatable() {
+                    return Err(format!(
+                        "Feedback attachment '{}' carries a sourceCapture but is not a mockup \
+                         (an image or rendered HTML)",
+                        attachment.annotation_key()
+                    ));
+                }
+                if source.src == attachment.src {
+                    return Err(format!(
+                        "Feedback attachment '{}' names itself as its own sourceCapture",
+                        attachment.annotation_key()
+                    ));
+                }
+            }
         }
 
         if let Some(origin) = &self.origin {
@@ -8038,6 +8058,109 @@ pub struct FeedbackAttachment {
     /// Optional caption for display.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
+    /// The captured screen of the real product this attachment is a mockup
+    /// of (Design-First Product Development M3).
+    ///
+    /// Set on a mockup built from a capture pass, so an annotation on the
+    /// mockup can be related back to the real screen: the server stamps it on
+    /// every annotation of this attachment when a response is recorded. Only
+    /// a mockup (an `image` or rendered-HTML `url`) can carry one.
+    #[serde(
+        rename = "sourceCapture",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_capture: Option<SourceCapture>,
+}
+
+/// Feedback content directory path where a capture pass writes its screens
+/// (`specs/Agent-Feedback.md` § "Captured screens"). A capture's image path
+/// is relative to the content directory, so it is usable as an attachment
+/// `src` as it stands.
+pub const FEEDBACK_CAPTURES_DIR: &str = "assets/captures";
+
+/// Feedback content directory path of the capture manifest a capture pass
+/// writes: every captured screen with the navigation routes that reached it.
+pub const FEEDBACK_CAPTURE_MANIFEST_PATH: &str = "data/captures.json";
+
+/// Maximum length, in characters, of a content-directory path the contract
+/// carries as data (a source capture's `src`).
+pub const MAX_FEEDBACK_CONTENT_PATH_CHARS: usize = 1024;
+
+/// The captured screen a derived mockup was built from.
+///
+/// `screen` is the screen's id in the capture manifest
+/// ([`FEEDBACK_CAPTURE_MANIFEST_PATH`]) and `src` the capture image as a
+/// feedback content directory path. A capture pass prints both for every
+/// screen, so an agent copies the pair onto the mockup's attachment rather
+/// than reconstructing it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SourceCapture {
+    /// The captured screen's id in the capture manifest.
+    pub screen: String,
+    /// The capture image, relative to the feedback content directory.
+    pub src: String,
+}
+
+impl SourceCapture {
+    /// Validate the pair: a non-empty screen id and a well-formed relative
+    /// content-directory path.
+    ///
+    /// The path rule is the content endpoint's own (`specs/Agent-Feedback.md`
+    /// § "Upload content files"): relative, no `..`, no absolute prefix. A
+    /// URL is refused because a capture is source material the request
+    /// carries, not a page somewhere else that may change under the mockup.
+    pub fn validate(&self) -> Result<(), String> {
+        let screen = self.screen.trim();
+        if screen.is_empty() {
+            return Err("sourceCapture.screen cannot be empty".to_string());
+        }
+        if self.screen.chars().count() > MAX_ATTACHMENT_ID_CHARS {
+            return Err(format!(
+                "sourceCapture.screen exceeds {MAX_ATTACHMENT_ID_CHARS} characters"
+            ));
+        }
+        validate_feedback_content_path(&self.src)
+            .map_err(|error| format!("sourceCapture.src {error}"))
+    }
+}
+
+/// Check that `path` is a well-formed path inside a feedback content
+/// directory: relative, non-empty, with no `..`, `.` or empty segment, no
+/// backslash, and no URL scheme.
+pub fn validate_feedback_content_path(path: &str) -> Result<(), String> {
+    if path.trim().is_empty() {
+        return Err("cannot be empty".to_string());
+    }
+    if path.chars().count() > MAX_FEEDBACK_CONTENT_PATH_CHARS {
+        return Err(format!(
+            "exceeds {MAX_FEEDBACK_CONTENT_PATH_CHARS} characters"
+        ));
+    }
+    if path.contains("://") {
+        return Err(format!(
+            "must be a content-directory path, not a URL: '{path}'"
+        ));
+    }
+    if path.contains('\\') || path.contains('\0') {
+        return Err(format!("contains a backslash or NUL: '{path}'"));
+    }
+    if path.starts_with('/') {
+        return Err(format!(
+            "must be relative to the content directory: '{path}'"
+        ));
+    }
+    if path
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(format!(
+            "must not contain empty, '.' or '..' segments: '{path}'"
+        ));
+    }
+    Ok(())
 }
 
 impl FeedbackAttachment {
@@ -8354,6 +8477,19 @@ pub struct FeedbackAnnotation {
     /// it must agree with the attachment's owner or the response is refused.
     #[serde(rename = "optionId", default, skip_serializing_if = "Option::is_none")]
     pub option_id: Option<String>,
+    /// The captured screen of the real product the annotated mockup derives
+    /// from (Design-First M3), copied from the attachment's
+    /// [`FeedbackAttachment::source_capture`].
+    ///
+    /// Resolved by the server like `optionId`, so an agent relates a mark to
+    /// the real screen without joining tables. A client that supplies it must
+    /// agree with the attachment or the response is refused.
+    #[serde(
+        rename = "sourceCapture",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_capture: Option<SourceCapture>,
 }
 
 impl FeedbackAnnotation {
@@ -8527,8 +8663,24 @@ pub fn resolve_feedback_annotation_targets(
                     owner.map_or_else(|| "the request itself".to_string(), |id| format!("option '{id}'"))
                 ));
             }
+            if let Some(claimed) = annotation
+                .source_capture
+                .as_ref()
+                .filter(|claimed| Some(*claimed) != attachment.source_capture.as_ref())
+            {
+                return Err(format!(
+                    "annotations[{index}] claims source capture '{}' but attachment '{}' {}",
+                    claimed.screen,
+                    annotation.attachment_id,
+                    attachment.source_capture.as_ref().map_or_else(
+                        || "derives from no capture".to_string(),
+                        |actual| format!("derives from capture '{}'", actual.screen)
+                    )
+                ));
+            }
             Ok(FeedbackAnnotation {
                 option_id: owner.map(str::to_string),
+                source_capture: attachment.source_capture.clone(),
                 ..annotation.clone()
             })
         })

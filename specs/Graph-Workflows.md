@@ -300,5 +300,5 @@ workflow control graphs separate from the existing session-parentage DAG.
 - [Task-Orchestration SDK](Task-Orchestration-SDK.md)
 - [Workflow commands](Workflows.md)
 - [Server-Initiated Workflows](Server-Initiated-Workflows.md)
-- [Enabled Practices](ah-lib/Enabled-Practices.md)
+- [Enabled Practices](Enabled-Practices.md)
 - [Implementation campaign](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)

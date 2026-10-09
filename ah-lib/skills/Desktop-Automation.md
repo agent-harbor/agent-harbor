@@ -1,9 +1,27 @@
 ---
 name: desktop-automation
-description: Control desktop applications through accessibility APIs. Use when the task involves native desktop apps, GUI testing, form filling, or any interaction with non-browser applications. Prefer accessibility tree (text) over screenshots.
+description: Control desktop applications through accessibility APIs, and capture an existing application's screens as visual source material. Use when the task involves native desktop apps, GUI testing, form filling, any interaction with non-browser applications, or mockups of an existing product. To understand a UI, prefer the accessibility tree (text) over screenshots; to gather visual source material, run a capture pass.
 ---
 
 ## Desktop Automation — Usage Guidelines
+
+A screenshot can serve two different purposes, and the guidance for them is
+opposite:
+
+- **Understanding a UI** — finding elements, deciding what to act on, checking
+  that an action worked. The accessibility tree answers these questions; a
+  screenshot is only for _visual verification_ of what the tree cannot tell
+  you. Follow [Understanding and operating a UI](#understanding-and-operating-a-ui).
+- **Gathering visual source material** — capturing what an existing product
+  looks like, so you can build mockups from it, show a user their own screen,
+  or let them mark it up. Here the image _is_ the deliverable, and the
+  accessibility tree cannot stand in for it. Follow
+  [Gathering visual source material](#gathering-visual-source-material).
+
+Both uses are legitimate. Decide which one you are doing before you take a
+screenshot.
+
+## Understanding and operating a UI
 
 When automating desktop applications, follow this priority order:
 
@@ -19,19 +37,82 @@ When automating desktop applications, follow this priority order:
    `desktop_type` or `desktop_key` for keyboard input. Use coordinate-
    based `desktop_click` only as a last resort.
 
-3. **Use screenshots for visual verification only.** Take screenshots
-   to confirm visual outcomes (layout, colors, images) or when the
-   accessibility tree doesn't provide enough information to proceed.
-   Do not use screenshots as the primary method of understanding the UI.
+3. **While understanding a UI, use screenshots for visual verification
+   only.** Take screenshots to confirm visual outcomes (layout, colors,
+   images) or when the accessibility tree doesn't provide enough
+   information to proceed. Do not use screenshots as the primary method of
+   understanding the UI. (This rule is about understanding; it does not
+   apply to gathering source material.)
 
 4. **Use `desktop_run_script` for multi-step workflows.** When you need
    to perform a sequence of related actions, write a script rather than
    making many individual tool calls. This reduces round-trips and
    gives you transactional control.
 
+## Gathering visual source material
+
+When the task is to change an existing product, capture its screens first and
+build mockups from them, rather than from a guess about what the product looks
+like. Do it with a **capture pass**, not with ad-hoc screenshots: a capture
+pass records how each screen was reached, writes the captures where a feedback
+request can attach them, and refuses blank frames. A loose `desktop_screenshot`
+does none of those things.
+
+1. **Write a capture plan** (JSON): `reset` steps that return the application
+   to its start screen, and one `route` per screen worth capturing — the steps
+   that reach it from the start screen. Steps are `{"key": "ctrl+p"}`,
+   `{"type": "text"}`, `{"click": {"x": 10, "y": 20}}`,
+   `{"action": {"path": "...", "action": "click"}}` and `{"wait": 250}`. Use
+   the accessibility tree to _find_ the routes; the capture pass then records
+   them.
+
+   ```json
+   {
+     "reset": [{ "key": "Escape" }],
+     "routes": [
+       { "name": "home" },
+       { "name": "settings-by-shortcut", "steps": [{ "key": "ctrl+p" }] },
+       { "name": "settings-via-about", "steps": [{ "key": "ctrl+i" }, { "key": "Return" }] }
+     ]
+   }
+   ```
+
+2. **Run it into the feedback content directory** of the request you will ask
+   with (or a directory you will upload as one):
+
+   ```
+   ah desktop capture-pass --plan plan.json --content-dir .ah/feedback/<task>/<feedback> --json
+   ```
+
+   Each distinct screen lands at `assets/captures/<screen>.png`, captured as
+   its own window (`--full-screen` captures the whole display). Screens are
+   identified by the window the platform reports as focused, so a screen
+   reached two ways is one screen with both routes recorded. Where the window
+   title does not change between screens, declare `"screen": "<name>"` on the
+   routes.
+
+3. **Read `data/captures.json`.** For every screen it lists the routes that
+   reached it, a ready-made `attachment` to put on a feedback request as it
+   stands, and a `sourceCapture` value.
+
+4. **Tie every mockup to its screen.** On each mockup attachment, set
+   `sourceCapture` to the value the manifest gives for the screen it was built
+   from. The user's marks on the mockup then come back carrying that same
+   `sourceCapture`, so you can relate every annotation to the real screen and
+   the route that reaches it.
+
+**When capture fails, the pass says why — fix the cause.** It refuses a
+display it cannot capture (no display, a compositor that is gone, on macOS no
+logged-in GUI session or no Screen Recording permission) before taking a
+step, and rejects a frame that decodes to a single color or is fully
+transparent rather than storing it. Never substitute a blank image, or a
+screenshot of something else, for a capture that failed: a black rectangle
+reads as a sparse UI. Capture works headless on Linux, in the session
+`ah desktop session new` starts; macOS has no headless capture.
+
 ## Available Tools
 
-### Tier 1: Accessibility Tree (Preferred)
+### Tier 1: Accessibility Tree (Preferred for understanding a UI)
 
 | Tool                    | Usage                                                    |
 | ----------------------- | -------------------------------------------------------- |
@@ -52,21 +133,28 @@ When automating desktop applications, follow this priority order:
 | `desktop_scroll` | Scroll at a position.                        |
 | `desktop_drag`   | Drag from one position to another.           |
 
-### Tier 3: Visual (Verification Only)
+### Tier 3: Visual Verification (while understanding a UI)
 
 | Tool                 | Usage                                          |
 | -------------------- | ---------------------------------------------- |
 | `desktop_screenshot` | Capture screen/region as image.                |
 | `desktop_ocr`        | Extract text via OCR when accessibility fails. |
 
+### Visual Source Material (for mockups of an existing product)
+
+| Command                   | Usage                                                                                    |
+| ------------------------- | ---------------------------------------------------------------------------------------- |
+| `ah desktop capture-pass` | Capture every screen a plan reaches, with its routes, into a feedback content directory. |
+
 ### Session Management
 
-| Tool                 | Usage                                        |
-| -------------------- | -------------------------------------------- |
-| `desktop_launch`     | Start an app and wait for it in the tree.    |
-| `desktop_list_apps`  | List running apps with accessibility status. |
-| `desktop_wait`       | Wait for a UI condition to be met.           |
-| `desktop_run_script` | Execute a JS/TS automation script.           |
+| Tool                 | Usage                                                        |
+| -------------------- | ------------------------------------------------------------ |
+| `desktop_launch`     | Start an app and wait for it in the tree.                    |
+| `desktop_list_apps`  | List running apps with accessibility status.                 |
+| `desktop_windows`    | List top-level windows and their workspace identity (macOS). |
+| `desktop_wait`       | Wait for a UI condition to be met.                           |
+| `desktop_run_script` | Execute a JS/TS automation script.                           |
 
 ## Workflow Example
 

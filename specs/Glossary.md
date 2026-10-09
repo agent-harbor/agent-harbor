@@ -191,6 +191,42 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Code**: `reviewer` session role.
 - **Notes**: Reviewers proactively fix confirmed issues (e.g., reproducing bugs in tests) rather than just reporting them.
 
+**Persistent Agent**
+
+- **Definition**: A long-lived agent session whose accumulated context is its product, consulted by questions that are answered in short-lived forks. Either **accumulating** (context is the history of a feed, bounded by compaction) or **materialized** (a synthetic session that read one artifact plus an edit log, rebuilt periodically).
+- **Code**: Planned; declared by an Extension's `[[persistent_agents]]` part. No code yet.
+- **Notes**: See [Persistent-Agents.md](Persistent-Agents.md). Addressed by a **Session Alias**. Instances: **Coordinator**, **Spec Index Agent**.
+
+**Coordinator**
+
+- **Definition**: The accumulating persistent agent of a workspace (`@coordinator`): it consumes the wide event feed, answers "what is the state of development here?" with cited overviews, and intervenes only by messaging the sessions concerned.
+- **Code**: Planned; shipped as the `coordinator` built-in practice. No code yet.
+- **Notes**: See [Coordinator-Agent.md](Coordinator-Agent.md). **Not** the **Auditor**, which held this name until 2026-09-30.
+
+**Spec Index Agent**
+
+- **Definition**: The materialized persistent agent (`@spec-index`) that has read a size-bounded index of every spec in the workspace and answers which specs are relevant to a task, through `ah spec ask`.
+- **Code**: Planned; shipped as the `spec-index` built-in practice. No code yet.
+- **Notes**: See [Spec-Index-Agent.md](Spec-Index-Agent.md). Complements the **Semantic Index**, which is the non-LLM backend of `ah spec ask`.
+
+**Short-Lived Fork**
+
+- **Definition**: A session created from another session's latest state to answer one prompt, whose answer is returned to the asker and which is then discarded without writing anything to the parent.
+- **Code**: Planned; `ah session prompt --btw`, or any prompt to a session started with `--prompt-mode fork`. Built on `crates/ah-core/src/session_forker.rs` or the agent's native fork.
+- **Notes**: Cheap only when its first request reproduces the parent's prompt-cache prefix; see [Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md).
+
+**Session Alias**
+
+- **Definition**: A workspace-unique name, written `@NAME`, that resolves to a session wherever a session ID is accepted, and that the server can re-point atomically to a replacement session.
+- **Code**: Planned; `ah session new --alias`. No code yet.
+- **Notes**: See [CLI/session.md](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions). Distinct from the branch-derived session ID.
+
+**Enabled Practice**
+
+- **Definition**: A development convention a user opts into, delivered as an **Extension** that declares `categories = ["practice"]`. It may contribute prompt fragments, owned schedules and persistent agents, and may fill an exclusive slot such as `branching-model`.
+- **Code**: Planned; enabled with `extensions.<name>.enabled`. No code yet.
+- **Notes**: See [Enabled-Practices.md](Enabled-Practices.md). Not a skill (a capability an agent may invoke) and not a separate configuration namespace.
+
 ## Memory & Knowledge
 
 **Semantic Index**

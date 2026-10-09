@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Execute 7-phase rebranding of Extras to Extensions across specs, crates, CLI, REST API, UI, and CI.
-  :last_updated: 2026-09-25
+  :next_steps: Teach the payload loader extension.toml, then finish the type, CLI-module, REST-route and org-store path renames (M2-M5, M7).
+  :last_updated: 2026-10-09
   :current_milestone: M2
   :executive_summary: Comprehensive rebranding of Extras to Extensions across Agent Harbor (clean transition without backwards-compatibility requirements for extras).
   :status: active
@@ -49,15 +49,15 @@
 
 ** M2: Configuration & Manifest Types (`ah-config-types`)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M1
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Rename `crates/ah-config-types/src/extras.rs` -> `src/extensions.rs` and update module exports in `mod.rs` / `lib.rs`.
+    - [x] Rename `crates/ah-config-types/src/extras.rs` -> `src/extensions.rs` and update module exports in `mod.rs` / `lib.rs`.
     - [ ] Update config structs to `ExtensionsConfig` for `[extensions]` section without legacy aliases.
-    - [ ] Support manifest discovery for `extension.toml`.
+    - [ ] Support manifest discovery for `extension.toml`. Config types and the store accept it (`ah-config-types/src/extensions.rs`, `ah-extensions/src/store.rs`), but the payload loader still reads only `extra.toml` (`crates/ah-extensions/src/payload.rs`), so an `extension.toml`-only Extension cannot be loaded.
     - [ ] Update config precedence tests and fixtures to test `[extensions]`.
 
 *** Verification
@@ -72,15 +72,17 @@
 
 ** M3: Core Engine & Crate Migration (`crates/ah-extras` -> `crates/ah-extensions`)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M2
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Rename directory `crates/ah-extras` -> `crates/ah-extensions`.
-    - [ ] Update crate `name = "ah-extensions"` in `crates/ah-extensions/Cargo.toml` and root `Cargo.toml` workspace members and dependencies.
-    - [ ] Rename internal types (`ExtraManifest` -> `ExtensionManifest`, `ExtraId` -> `ExtensionId`, `RoleExtras` -> `RoleExtensions`, etc.).
+    - [x] Rename directory `crates/ah-extras` -> `crates/ah-extensions`.
+    - [x] Update crate `name = "ah-extensions"` in `crates/ah-extensions/Cargo.toml` and root `Cargo.toml` workspace members and dependencies.
+    - [ ] Rename internal types (`ExtraManifest` -> `ExtensionManifest`, `ExtraId` -> `ExtensionId`, `RoleExtras` -> `RoleExtensions`, etc.). `ExtensionManifest` is currently a type alias of `ExtraManifest`.
+    - [ ] Rename `extras_*` source and test files across `ah-agents`, `ah-cli`, `ah-extensions`, `ah-rest-server`, `ah-tui`, `js-libs/rest-client`, `webui` and `tests/e2e-tests/acp-client-runs-scenario`, and the `bin/install-extras` and `common-materialize-extras` helpers.
+    - [ ] Fix stale `crates/ah-extras/...` file citations in `milestones/Active-Proxy-Campaign.plan.org`.
     - [ ] Update consuming crates (`ah-cli`, `ah-agents`, `ah-rest-server`, and integration tests).
     - [ ] Verify crate compilation and all unit/integration tests pass.
 
@@ -96,7 +98,7 @@
 
 ** M4: CLI Interface (`ah extensions`)
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M3
    :complexity: medium
    :END:
@@ -104,7 +106,7 @@
 *** Deliverables
     - [ ] In `crates/ah-cli/src/lib.rs`, declare `Extensions(extensions::ExtensionsArgs)`.
     - [ ] Rename `crates/ah-cli/src/extras.rs` (or `crates/ah-cli/src/extras/`) -> `src/extensions/` and update command text/help strings.
-    - [ ] Establish canonical CLI command `ah extensions` and remove legacy `ah extras` command.
+    - [ ] Establish canonical CLI command `ah extensions` and remove legacy `ah extras` command. `ah extensions` is canonical; `extras` remains a visible alias and the module is still `src/extras/`.
     - [ ] Run CLI test suite.
 
 *** Verification
@@ -118,14 +120,15 @@
 
 ** M5: REST API, Server Handlers & Storage Paths
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M3
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Update route definitions in `crates/ah-rest-server` to `/api/v1/extensions`.
-    - [ ] Update cache directory resolution to `~/.agent-harbor/extensions/`.
+    - [ ] Update route definitions in `crates/ah-rest-server` to `/api/v1/extensions` (including `/extras/defaults`, `/extras/:plugin/webhook`, and the plugin-host `/plugin/extras/install|disable` routes) and the `ah-rest-client` callers.
+    - [x] Update cache directory resolution to `~/.agent-harbor/extensions/`. `extras/` remains a legacy read fallback.
+    - [ ] Rename the org marketplace store path `.ah/org/extras/` to `.ah/org/extensions/`.
     - [ ] Ensure request payloads use `extensions` fields.
     - [ ] Run REST server test suite.
 
@@ -161,13 +164,14 @@
 
 ** M7: Assets, CI Gates & Verification
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: M6
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Rename `ah-lib/extras/` -> `ah-lib/extensions/` and update manifest to `extension.toml`.
+    - [x] Rename `ah-lib/extras/` -> `ah-lib/extensions/` (2026-10-09; the built-in practices of Enabled-Practices live there too).
+    - [ ] Rename the shipped manifests to `extension.toml` once the payload loader reads it (M2).
     - [ ] Update CI scripts (`.github/workflows/ci.yml`, `Justfile`, `nextest.toml`).
     - [ ] Run full test suite for modified crates to ensure clean build and passing tests.
 

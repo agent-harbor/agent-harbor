@@ -99,6 +99,10 @@ pub enum DesktopCommands {
     ListApps(convenience::ListAppsArgs),
     /// Take a screenshot of the desktop
     Screenshot(capture::ScreenshotArgs),
+    /// Capture a running application's screens, with the navigation that
+    /// reached each one, into a feedback content directory (mockup source
+    /// material)
+    CapturePass(capture::CapturePassArgs),
     /// Record the desktop for a fixed duration
     Record(capture::RecordArgs),
     /// Start an asynchronous desktop recording

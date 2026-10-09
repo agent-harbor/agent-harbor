@@ -521,6 +521,8 @@ rowan = "0.15"
 hex = { workspace = true }
 hmac = "0.12"
 once_cell = "1.19"
+# Decoding desktop captures to refuse blank frames (Design-First M3).
+png = "0.18"
 reqwest = { workspace = true }
 rusqlite = { workspace = true }
 rustls = { workspace = true }

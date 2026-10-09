@@ -926,7 +926,8 @@ async fn prepare_shared_database_fixture(url: &str, names: &PgNames) {
         .expect("create the fixture's isolated platform schema");
     run_migration(MigrationConfig {
         migration_database_url: url.to_string(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -1589,7 +1590,8 @@ fn test_sso_kek() -> (Vec<u8>, String) {
 async fn boot_unified_app(url: &str, names: &PgNames) -> (Router, HostedCell) {
     run_migration(MigrationConfig {
         migration_database_url: url.to_string(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -1693,7 +1695,8 @@ async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_or
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -1788,7 +1791,8 @@ async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_or
     );
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -1819,7 +1823,8 @@ async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_or
     );
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -1854,7 +1859,8 @@ async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_or
     );
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -1887,7 +1893,8 @@ async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_or
     );
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -1924,7 +1931,8 @@ async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_or
     );
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -1958,7 +1966,8 @@ async fn test_real_hosted_background_worker_is_distinct_fail_closed_and_cross_or
     );
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -2251,7 +2260,8 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -2938,7 +2948,8 @@ async fn real_hosted_bind_failure_structurally_shuts_down_owned_cell() {
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -3249,7 +3260,8 @@ async fn real_hosted_project_repository_requests_use_signed_restricted_transacti
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -4196,7 +4208,8 @@ async fn rest_server_agent_execution_routes_stay_reachable() {
     // against that prepared database with restricted identities only.
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -6542,7 +6555,8 @@ async fn rest_server_executor_share_runs_in_one_signed_org_transaction() {
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -7344,7 +7358,8 @@ async fn rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_con
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -7873,7 +7888,8 @@ async fn rest_server_selects_hosted_byo_executors_in_the_signed_org_context() {
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -8166,7 +8182,8 @@ async fn real_hosted_gateway_claims_only_the_connection_orgs_command_for_a_share
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -8321,7 +8338,8 @@ async fn real_hosted_gateway_leases_are_per_org_and_presence_returns_only_the_ca
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -8598,7 +8616,8 @@ async fn real_hosted_executor_inventory_survives_reenrolment_into_another_org() 
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -8722,7 +8741,8 @@ async fn hosted_executor_inventory_endpoints_read_in_the_signed_org_context() {
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -9052,7 +9072,8 @@ async fn hosted_inventory_readers_stay_within_one_org_under_a_shared_executor_id
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
@@ -9398,7 +9419,8 @@ async fn hosted_boot_refuses_drifted_instance_leases_posture() {
     let mut fixture = HostedFixture::with_database(&test_log_dir(), &admin_url, &dbname, &names);
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })

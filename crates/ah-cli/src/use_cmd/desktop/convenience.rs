@@ -453,6 +453,20 @@ impl SwayLaunchWrapper {
     }
 }
 
+/// Toolkit variables that pin an application to one windowing backend.
+///
+/// A managed Wayland session is entered from whatever environment the caller
+/// has, and the compositor passes that environment on to everything it
+/// starts. A caller under X11 tooling (an Xvfb test wrapper, an X11 desktop)
+/// commonly exports `GDK_BACKEND=x11` or `QT_QPA_PLATFORM=xcb`; with the
+/// session's `DISPLAY` removed, a GTK or Qt application launched into the
+/// session would then fail to open any display and never appear. Unset, each
+/// toolkit picks Wayland from `WAYLAND_DISPLAY` itself.
+/// See <https://docs.gtk.org/gtk4/running.html#gdk_backend> and
+/// <https://doc.qt.io/qt-6/embedded-linux.html#platform-plugins-for-windowing-systems-on-embedded-linux-devices>.
+#[cfg(target_os = "linux")]
+const WAYLAND_SESSION_BACKEND_OVERRIDES: &[&str] = &["GDK_BACKEND", "QT_QPA_PLATFORM"];
+
 #[cfg(target_os = "linux")]
 fn sway_exec_command_line(
     target: &super::session::DesktopTargetSession,
@@ -473,6 +487,12 @@ fn sway_exec_command_line(
         "-u".to_string(),
         "AT_SPI_BUS_ADDRESS".to_string(),
     ];
+    // A sway session is always Wayland. `env` takes `-u` only before its
+    // first assignment, so these join the other unsets.
+    for key in WAYLAND_SESSION_BACKEND_OVERRIDES {
+        words.push("-u".to_string());
+        words.push((*key).to_string());
+    }
 
     let metadata = super::session::load_metadata(&target.entity.id)?.ok_or_else(|| {
         anyhow::anyhow!(
@@ -665,6 +685,9 @@ fn apply_target_environment(
             cmd.env("WAYLAND_DISPLAY", socket);
             cmd.env("XDG_SESSION_TYPE", "wayland");
             cmd.env_remove("DISPLAY");
+            for key in WAYLAND_SESSION_BACKEND_OVERRIDES {
+                cmd.env_remove(key);
+            }
         }
         None => {}
     }
