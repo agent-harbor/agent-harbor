@@ -4693,6 +4693,84 @@ inspected):
 }
 ```
 
+#### Sandbox Profiles
+
+☐ Planned (SBP-M8). The REST projection for editing
+[sandbox profiles](../Sandboxing/Sandbox-Profile-Catalog.md): the
+`sandbox-profiles.<name>.*` keys of the `sandbox-profiles` config fragment
+across the `tenant` | `team` | `workspace` | `repo` scopes. The WebUI editor
+and the TUI settings dialog use it. The write-target rules it implements are in
+[Sandbox Profile Catalog § Editing projections and write targets](../Sandboxing/Sandbox-Profile-Catalog.md#editing-projections-and-write-targets).
+Every request names its context (`workspaceId`, optional `repoId`), because a
+profile name resolves in the consumer's scope.
+
+- `GET /api/v1/sandbox-profiles?workspaceId=…[&repoId=…]` → the profiles that
+  resolve in this context: `name`, `description`, `kind`, `builtIn`,
+  `overrides`, `revision` (digest of the normalized definition) and
+  `consumerCount`.
+
+- `GET /api/v1/sandbox-profiles/{name}?workspaceId=…[&repoId=…]` → the
+  effective definition, field by field:
+
+  ```json
+  {
+    "name": "public-intake",
+    "revision": "sha256:…",
+    "fields": {
+      "network": {
+        "value": "allowlist",
+        "source": { "scope": "tenant", "fragment": "sandbox-profiles" },
+        "pinnedBy": null,
+        "defaultTarget": { "scope": "tenant" },
+        "alternativeTargets": [{ "scope": "workspace", "scopeKey": "ws_…" }]
+      },
+      "limits.memory-max": {
+        "value": "4g",
+        "source": { "scope": "workspace", "scopeKey": "ws_…", "fragment": "sandbox-profiles" },
+        "pinnedBy": { "scope": "tenant" },
+        "defaultTarget": null,
+        "alternativeTargets": []
+      }
+    }
+  }
+  ```
+
+  `defaultTarget` is `null` when the field is pinned or no layer that sets it
+  is writable by the caller. Only layers the caller may write appear as
+  targets.
+
+- `GET /api/v1/sandbox-profiles/{name}/consumers?workspaceId=…[&repoId=…]` →
+  the blast radius: every scheduled task, trigger binding, execution profile,
+  delegated agent and fleet member that resolves this profile, each with
+  `affected: false` when it is pinned to an older revision.
+
+- `PATCH /api/v1/sandbox-profiles/{name}` → set or unset fields at one explicit
+  target layer:
+
+  ```json
+  {
+    "target": { "scope": "workspace", "scopeKey": "ws_…" },
+    "set": { "egress-allowlist": ["api.github.com"] },
+    "unset": ["limits.pids-max"],
+    "expectedVersion": 7
+  }
+  ```
+
+  The target is required, and the server never chooses one implicitly. The
+  response is the new effective definition and `revision`.
+
+- `POST /api/v1/sandbox-profiles` → create a profile
+  (`{ "name", "target", "definition" }`), typically with `extends`.
+
+- `DELETE /api/v1/sandbox-profiles/{name}?scope=…&scopeKey=…` → remove one
+  layer's definition of the profile.
+
+Errors (Problem+JSON): `403` when the caller cannot write the target or the
+field is pinned (`pinnedBy` names the pinning layer); `409` on an
+`expectedVersion` mismatch, or on a `DELETE` that would leave consumers
+unresolvable (they are listed); `422` on validation errors, including reserved
+built-in names, `extends` cycles and unknown keys, each naming its field.
+
 #### Marketplace
 
 - `GET /api/v1/marketplace/extensions` → browse the offered Marketplace catalog

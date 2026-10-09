@@ -18,6 +18,35 @@ For platform-specific isolation architecture, mount policies, syscall filtering,
 
 ---
 
+## Purpose
+
+`ah sandbox` runs an arbitrary command under the same isolation and workspace
+machinery Agent Harbor gives agents. It has two jobs:
+
+- **Testing the sandboxes.** It is the direct entry point to every sandbox
+  backend, so isolation properties are verified by running real probes under
+  `ah sandbox` (the path-class suite, egress and conformance probes), with no
+  agent in the loop.
+- **Running builds and tests, locally and in CI**, with the features agents get:
+  - **starting-point provisioning**: a prepared workspace state with prebuilt
+    artifacts and caches ([Session-Starting-Points](../Session-Starting-Points.md)),
+    plus AgentHarborFS branches and filesystem snapshots;
+  - **strong isolation on every OS**: on Linux, the native user-namespace
+    sandbox. macOS and Windows have no user namespaces, so their native
+    sandboxes approximate the same properties: a per-process filesystem view
+    (copy-on-write workspace, hidden credential paths), no network unless
+    allowed, resource limits, and no escape
+    ([macOS](../Sandboxing/Local-Sandboxing-on-macOS.md),
+    [Windows](../Sandboxing/Local-Sandboxing-on-Windows.md));
+  - **daemon-managed jobs** with lifetimes and labels, for CI runner pools.
+
+It supports every sandbox kind: `local`, `devcontainer`, `vm`, and `disabled`.
+`disabled` is policy-gated and serves as the unconfined control for comparison
+runs. ⚠ Today only `local` is implemented; see
+[Planned Changes: `ah sandbox` on every sandbox kind](#planned-changes-ah-sandbox-on-every-sandbox-kind).
+
+---
+
 ## Synopsis
 
 ```text
@@ -188,6 +217,106 @@ Fire-and-forget job with a lifetime and labels; prints the job JSON:
 
 ```shell
 ah sandbox --detach --ttl 3600 --job-name build-42 --label pool=ci -- make test
+```
+
+---
+
+## Planned Changes: Sandbox Profile Selection and Shared Flags
+
+☐ Planned (SBP-M3). Every command that launches work (`ah sandbox`,
+`ah agent start`, the direct launchers `ah claude`/`ah codex`/…, `ah task`,
+`ah remote`) accepts **one** selection flag set and **one** override flag group,
+with the same values and defaults, and reduces them to a `SandboxSpec` through
+the same resolver
+([Sandbox-Spec § Reduction at the edge](../Sandboxing/Sandbox-Spec.md#reduction-at-the-edge)).
+Profiles and their resolution are specified in the
+[Sandbox Profile Catalog](../Sandboxing/Sandbox-Profile-Catalog.md).
+
+```
+SELECTION (every launching command):
+  --sandbox-profile <NAME>    Select a sandbox profile by name
+  --sandbox[=<NAME>]          Same as --sandbox-profile; a bare --sandbox selects
+                              the default profile (launching commands only)
+  --no-sandbox                Same as --sandbox-profile disabled
+
+DEPRECATED ALIASES (accepted with a warning naming the replacement):
+  --sandbox-type <KIND>       → --sandbox-profile <KIND> (the built-in of that name)
+  ah sandbox --type <KIND>    → --sandbox-profile <KIND>
+  ah task --sandbox none      → --no-sandbox
+
+OVERRIDES (every launching command; applied over the profile under its
+`overrides` policy):
+  --mode, --allow-network, --allow-containers, --allow-vms, --allow-kvm,
+  --seccomp, --debug, --no-escape, --mmap-exec-policy, --mmap-exec-allow,
+  --mount-rw, --overlay, --blacklist, --tmpfs-size,
+  --pids-max, --memory-max, --memory-high, --cpu-max
+```
+
+- Environment: `AH_SANDBOX_PROFILE` ↔ `sandbox.profile`. The `AH_SANDBOX_*`
+  variables above keep their keys.
+- Selecting more than one of `--sandbox-profile`, `--sandbox=<NAME>`,
+  `--no-sandbox` and a deprecated alias, with different values, is exit code `2`.
+- A resolution error (unknown profile, widening override of a `tighten-only`
+  profile, invalid value) is exit code `2`. The message names the key, the flag
+  or layer, and the profile.
+- A spec the selected backend cannot enforce is refused before launch, with exit
+  code `2` and the unenforceable field named
+  ([Sandbox-Spec § Backend admission](../Sandboxing/Sandbox-Spec.md#backend-admission)).
+- With no selection, every command uses the built-in `local` profile. Running
+  unsandboxed always takes an explicit `--no-sandbox` (or `disabled`); this
+  changes the defaults of `ah agent start` and `ah task`, which run unsandboxed
+  today.
+- `--print-sandbox-spec` prints the resolved `SandboxSpec` as JSON on stdout and
+  exits `0` without launching anything, or exits `2` with the resolution error.
+  It is accepted by every launching command and is what the cross-command parity
+  test drives.
+- `--resolved-sandbox-spec <PATH>` is hidden and internal: a parent process
+  passes an already-resolved spec, and it conflicts with every flag above
+  ([Sandbox-Spec § Crossing process boundaries](../Sandboxing/Sandbox-Spec.md#crossing-process-boundaries)).
+
+---
+
+## Planned Changes: `ah sandbox` on Every Sandbox Kind
+
+☐ Planned (SBP-M11). `ah sandbox` accepts any sandbox profile, whatever its
+kind, with the same flags, environment variables and exit codes:
+
+| Kind           | How the command runs                                                                                                                                            |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `local`        | The platform's native sandbox, in process (today's path).                                                                                                       |
+| `devcontainer` | A container from the profile's `image`, provisioned by the devcontainer launcher; the command runs through `DispatchProcess`.                                   |
+| `vm`           | A guest provisioned through `VmOrchestrator` and the `vm-sessions/launch` pipeline (stage, boot, await enrollment); the command runs through `DispatchProcess`. |
+| `disabled`     | On the host, with no isolation. Policy-gated.                                                                                                                   |
+
+For `devcontainer` and `vm`:
+
+- **Workspace.** The provisioned starting point (or the attached AgentHarborFS
+  branch) is the command's working tree inside the guest. The current directory
+  maps to the same path relative to the workspace root.
+- **I/O.** Stdin is forwarded; stdout and stderr stream live. The command's
+  exit status is propagated as in [Exit Codes](#exit-codes). A provisioning
+  failure exits `1`, naming the failed stage.
+- **Execution.** The command runs through `DispatchProcess`
+  ([Executor-Enrollment § DispatchProcess](../Executor-Enrollment.md#dispatchprocess)),
+  which streams output and supports cancellation. It does not use
+  `ExecuteAgent`, which is agent-specific and returns buffered output.
+- **Lifetime.** The guest is torn down when the command exits, unless it runs as
+  a daemon job (`--via-daemon`, `--detach`, `--ttl`). Ctrl-C cancels the command
+  and tears the guest down.
+- **Admission.** Settings the backend cannot enforce are refused before
+  provisioning
+  ([Sandbox-Spec § Backend admission](../Sandboxing/Sandbox-Spec.md#backend-admission)).
+- **Jobs.** The daemon runs jobs through the same launcher, so every kind is
+  available as a sandbox job.
+
+New option:
+
+```
+  --starting-point <MODE|ID>  Provision the workspace from a starting point:
+                              auto | clean | dirty | <id>, with the semantics
+                              of `ah agent start --starting-point`
+                              (Session-Starting-Points.md). Conflicts with
+                              --branch.
 ```
 
 ---

@@ -1,15 +1,36 @@
 # Sandbox Profiles
 
+## Overview
+
+A sandbox isolates one execution (an agent session, a task, an `ah sandbox`
+command) from the host. This document is the entry point for how a sandbox is
+**chosen and described**: the sandbox kinds, named sandbox profiles (reusable
+presets), the resolved sandbox spec the backends consume, and the named,
+versioned confinement profile required for third-party work. It holds the
+initiative's authoritative requirements and routes to the detail specs:
+
+- [Sandbox Spec](Sandboxing/Sandbox-Spec.md): the resolved `SandboxSpec` domain
+  type, the reduction of flags and configuration to it, backend admission.
+- [Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md): named
+  profiles in configuration and the database, built-ins, resolution, editing
+  projections and write targets.
+- [CLI: sandbox selection flags](CLI/sandbox.md#planned-changes-sandbox-profile-selection-and-shared-flags):
+  the flags every launching command shares.
+- [Agent-Harbor-Sandboxing-Strategies](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md)
+  and the per-OS `Local-Sandboxing-on-*` specs: how each platform isolates.
+
 ## Implementation Status
 
-- Status: Partial / In Progress (`🚧`)
-- Local OS Isolation Profiles (Linux/macOS/Windows): `✓` ([`crates/ah-sandbox`](../crates/ah-sandbox), [`crates/sandbox-core`](../crates/sandbox-core), [`crates/ah-sandbox-macos`](../crates/ah-sandbox-macos), [`crates/ah-sandbox-windows`](../crates/ah-sandbox-windows))
-- Named Sandbox Profile Config Schema: `✓` ([`crates/ah-config-types/src/server.rs`](../crates/ah-config-types/src/server.rs#L160))
-- Third-Party Confinement Profile (`third_party_native_minimal_v1`): `🚧`
-  - `SandboxConformanceArtifact` + signature verification: `✓` ([`crates/ah-sandbox/src/conformance.rs`](../crates/ah-sandbox/src/conformance.rs))
-  - Grant-router gate (exact-match, fail-closed): `✓` ([`crates/ah-sandbox/src/grant_router.rs`](../crates/ah-sandbox/src/grant_router.rs))
-  - **Linux** realization — user namespaces + `seccomp` + Landlock + a network namespace: `✓` ([`crates/sandbox-landlock/src/lib.rs`](../crates/sandbox-landlock/src/lib.rs), [`crates/sandbox-third-party-profile/src/lib.rs`](../crates/sandbox-third-party-profile/src/lib.rs)). Requires **Landlock ABI 4 or later**: below it `CONNECT_TCP` cannot be restricted, so brokered-egress-only is not enforceable and the profile refuses to establish rather than running with a weaker boundary.
-  - **macOS** and **Windows** realizations: `🚧` — the _gate_ is implemented and tested for all three platforms, but no macOS Seatbelt profile and no Hyper-V/VM container is measured yet, so neither platform can produce a conformance artifact and native third-party routing is therefore disabled on both. That is the fail-closed behaviour the gate specifies, not a workaround for it.
+| Component                                                          | Status | Notes                                                                                                                                                                                                                                                                                                                                                             |
+| ------------------------------------------------------------------ | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Native local sandboxes (Linux, macOS, Windows)                     | ✓      | [`sandbox-core`](../crates/sandbox-core), [`ah-sandbox-macos`](../crates/ah-sandbox-macos), [`ah-sandbox-windows`](../crates/ah-sandbox-windows)                                                                                                                                                                                                                  |
+| `devcontainer` and `vm` kinds for agent launches                   | ✓      | `ah agent start` and the direct launchers only                                                                                                                                                                                                                                                                                                                    |
+| Kind selection consistent across commands                          | ⚠     | See [Current selection](#current-selection-per-command)                                                                                                                                                                                                                                                                                                           |
+| `[[sandbox-profile]]` config entries                               | ⚠     | Parsed, never read by a launch path                                                                                                                                                                                                                                                                                                                               |
+| Named profile catalog, `SandboxSpec`, shared flags                 | ☐      | [Planned Changes](#planned-changes)                                                                                                                                                                                                                                                                                                                               |
+| `third_party_native_minimal_v1`: artifact, gate, Linux realization | ✓      | [`conformance.rs`](../crates/ah-sandbox/src/conformance.rs), [`grant_router.rs`](../crates/ah-sandbox/src/grant_router.rs), [`sandbox-third-party-profile`](../crates/sandbox-third-party-profile). Requires **Landlock ABI 4 or later**: below it `CONNECT_TCP` cannot be restricted, so the profile refuses to establish rather than run with a weaker boundary |
+| `third_party_native_minimal_v1`: launcher routing                  | ☐      | No launcher calls `route_third_party_grant` or `establish` yet, so native routing of third-party grants is unreachable (fail-closed)                                                                                                                                                                                                                              |
+| `third_party_native_minimal_v1`: macOS and Windows                 | 🚧     | The gate is implemented for all three platforms, but no Seatbelt profile and no Hyper-V/VM container is measured yet, so neither platform can produce a conformance artifact and native third-party routing stays disabled there. That is the fail-closed behaviour the gate specifies                                                                            |
 
 Known gaps in the Linux realization, stated here rather than left to be discovered:
 
@@ -27,13 +48,73 @@ Known gaps in the Linux realization, stated here rather than left to be discover
   boundary itself is Landlock plus the network namespace, both of which are default-deny by
   construction.
 
----
+## Authoritative Requirements [status:proposed]
 
-Sandbox profiles define how local executions are isolated. They are orthogonal to UI and to local/remote mode. The profile is resolved from config or flags and determines the executor that hosts the agent and its per‑task workspace.
+Stated by the developer on 2026-10-09; awaiting confirmation of the wording.
 
-See [Agent-Harbor-Sandboxing-Strategies](Sandboxing/Agent-Harbor-Sandboxing-Strategies.md) for cross‑platform requirements and design principles that apply to all sandboxing approaches.
+### SBP-AREQ1: Define a sandbox configuration once, reuse it by name
 
-Why sandboxes (threats and safety):
+A user defines a named sandbox configuration once and selects it by name from
+every launch surface: CLI commands, scheduled tasks, trigger bindings, execution
+profiles and delegated agents (for example, agents reacting to user-submitted
+issues, news, or social posts about the product). Rationale: the same isolation
+policy is otherwise re-entered, and drifts, per consumer. Observed: one name
+selected from two surfaces yields the same effective sandbox.
+
+### SBP-AREQ2: Profiles can be stored in the database through the existing configuration layer
+
+Non-negotiable constraint: database-held profiles use the existing
+[database configuration source](Configuration.md#database-configuration-source),
+not a dedicated store. Rationale: that layer already provides scopes,
+precedence, pins and provenance. Observed: a profile defined at the org layer
+resolves for a workspace with no file defining it.
+
+### SBP-AREQ3: Users edit profiles through UI projections with a known write target
+
+A user edits profiles in the UI and, before saving, sees where each value is
+defined and which layer the edit will be written to. Rationale: in a layered
+configuration the hard part of editing is deciding where the write goes.
+Observed: the editor names the target layer before every save.
+
+### SBP-AREQ4: Commands behave consistently
+
+The same sandbox selection and settings produce the same effective sandbox on
+every command that launches work (`ah sandbox`, `ah agent start`, the direct
+launchers, `ah task`). A setting that a backend cannot enforce is refused, never
+ignored. Rationale: today each command accepts its own values with its own
+defaults. Observed: a cross-command parity test.
+
+### SBP-AREQ5: Sandbox settings are domain types, separate from the configuration system
+
+Non-negotiable constraint: CLI flags and configuration are reduced at the edge
+to validated domain data structures, and the core sandbox and execution modules
+operate only on those, without depending on the configuration system.
+Rationale: keeps the core testable and stops configuration details leaking into
+it. Observed: a dependency-boundary test over `cargo metadata`.
+
+### SBP-AREQ6: No external sandbox tools
+
+Non-goal / non-negotiable constraint: no sandbox kind or backend wraps an
+external sandbox tool (Firejail, bubblewrap). On Linux, `local` is the native
+sandbox tailored for Agent Harbor (`sandbox-core`). Rationale: the native
+sandbox is purpose-built for this threat model, and external, often setuid,
+tools add dependencies and attack surface. Observed: no such kind in the schema
+or code.
+
+## Vocabulary
+
+- **Sandbox kind**: the backend that hosts an execution: `disabled`, `local`,
+  `devcontainer` or `vm`.
+- **Sandbox profile**: a named preset of a kind plus isolation settings
+  ([catalog](Sandboxing/Sandbox-Profile-Catalog.md)).
+- **Sandbox spec**: the resolved, validated `SandboxSpec` one execution runs
+  under ([Sandbox Spec](Sandboxing/Sandbox-Spec.md)).
+- **Confinement profile**: a named, versioned, conformance-gated profile, such
+  as `third_party_native_minimal_v1` (below).
+
+## Why sandboxes
+
+Threats and safety:
 
 - Accidental breakage of the host (e.g., `rm -rf /`, package manager changes, daemon starts).
 - Prompt‑injection induced exfiltration or persistence beyond the per‑task workspace.
@@ -46,15 +127,39 @@ Baseline requirements:
 - No writes outside the workspace; only approved read‑only mounts (e.g., credential stores) when needed.
 - Non‑root execution whenever possible; explicit elevation required and audited when unavoidable.
 
-Profile types (predefined):
+## Sandbox kinds
 
-- container: OCI container (Docker/Podman). Options include image, user/uid, mounts, network, seccomp/apparmor.
-- vm: Lightweight Linux VM (Lima/Colima, Apple Virtualization.framework, WSL2/Hyper‑V). Options include image, resources, networking.
-- local: Local process sandbox using OS namespaces and primitives (Linux: user namespaces, cgroups v2, seccomp with dynamic file access control). See [Local-Sandboxing-on-Linux](Sandboxing/Local-Sandboxing-on-Linux.md) for detailed Linux implementation. Cross-platform support via equivalent isolation primitives.
-- firejail: Linux Firejail profile with caps/seccomp filters.
-- disabled: Run directly on host (policy‑gated, for already isolated environments like dedicated VMs).
+- `local`: the platform's native sandbox. On Linux this is `sandbox-core` (user,
+  mount, PID, network and IPC namespaces, cgroups v2, seccomp, dynamic file
+  access control; see [Local-Sandboxing-on-Linux](Sandboxing/Local-Sandboxing-on-Linux.md)).
+  macOS uses Seatbelt and Windows uses AppContainer plus Job Objects
+  ([macOS](Sandboxing/Local-Sandboxing-on-macOS.md), [Windows](Sandboxing/Local-Sandboxing-on-Windows.md)).
+- `devcontainer`: an OCI dev container (Docker or Podman), with an image.
+- `vm`: a virtual machine through `VmOrchestrator` (Tart, Lima, QEMU, Hyper-V,
+  cloud adapters; see [Dev-VM-Sessions](Dev-VM-Sessions.md)).
+- `disabled`: runs on the host. Policy-gated, for already-isolated environments
+  such as dedicated VMs.
 
-Named, versioned confinement profiles (enforceable, conformance‑gated):
+No kind wraps an external sandbox tool (SBP-AREQ6).
+
+### Current selection per command
+
+⚠ Today each command selects the kind with its own flag, value set and default.
+This is the inconsistency SBP-AREQ4 removes:
+
+| Command                    | Selection                             | Accepted kinds                | Default    |
+| -------------------------- | ------------------------------------- | ----------------------------- | ---------- |
+| `ah sandbox`               | `--type`                              | `local`                       | `local`    |
+| `ah agent start`           | `--sandbox` (bool) + `--sandbox-type` | `local`, `devcontainer`, `vm` | no sandbox |
+| `ah claude`, `ah codex`, … | `--no-sandbox`, `--sandbox-type`      | `local`, `devcontainer`, `vm` | `local`    |
+| `ah task`                  | `--sandbox <TYPE>`                    | passed through as a string    | `none`     |
+| `ah remote`                | `--sandbox <PROFILE>`                 | passed through as a string    | none       |
+
+Per-invocation settings come from the `[sandbox]` section
+([Configuration](Configuration.md#sandbox-configuration)) and override flags,
+whose sets also differ per command.
+
+## Named, versioned confinement profiles
 
 - `third_party_native_minimal_v1`: the **only** profile a third-party BYOS grant may use
   for local/native execution. The generic `local`, `container`, and `disabled` profiles
@@ -99,7 +204,37 @@ Named, versioned confinement profiles (enforceable, conformance‑gated):
     unless it is aliased to a **passing** `third_party_native_minimal_v1` conformance
     artifact.
 
-Conformance artifact format (`SandboxConformanceArtifact`):
+### Operator inputs to the gate
+
+☐ Planned (SBP-M10). The grant router's operator inputs come from a top-level
+`[sandbox-conformance]` configuration section, which is not part of the
+profile schema:
+
+```toml
+[sandbox-conformance]
+trusted-keys = ["ed25519:…"]          # signing keys of the operator trust root
+max-artifact-age = "30d"              # staleness bound, in addition to expires_at
+artifact-dir = "/var/lib/agent-harbor/conformance"   # this host's artifacts
+fallbacks = ["local-micro-vm", "remote-operator-plane"]  # stronger executors, in order
+
+[sandbox-conformance.accepted-suites."sha256:…"]
+isolation-mechanism = "linux-namespaces-seccomp-landlock"
+demonstrated-denials = ["host-home-read", "keychain-read", "ptrace-other-process",
+  "direct-network-egress", "loopback-reach", "link-local-reach",
+  "ssh-agent-socket", "abstract-unix-socket", "cross-process-signal"]
+
+[sandbox-conformance.profile-aliases]  # generic kind → third_party_native_minimal_v1 version;
+local = "1.0.0"                        # the alias still has to pass every gate condition
+```
+
+The section maps one-to-one onto `GrantRouterPolicy` (trust root, accepted
+suites, maximum age, profile aliases, fallbacks). Its spellings are the serde
+names of `IsolationMechanism`, `DemonstratedDenial` and `StrongerExecutor`. These
+keys may be set only at the system and org scopes, where they are pinned, so no
+repo, workspace or user layer can widen the trust root. A key set at any other
+scope is a validation error.
+
+### Conformance artifact format (`SandboxConformanceArtifact`)
 
 The "versioned conformance artifact" above is a **signed, machine-readable**
 object — JSON or its CBOR encoding — that the grant router consumes as the
@@ -175,9 +310,23 @@ reach. A suite that cannot demonstrate these denials MUST emit
 `result: "fail"`, and the router MUST NOT treat a `pass` artifact lacking
 the negative-test coverage (per `test_suite_digest`) as acceptable.
 
-Configuration:
+## Planned Changes
 
-- See [Configuration](Configuration.md) for `[[sandbox-profile]]` entries (name, type, and options) and selecting a profile via `--sandbox`/fleet or by name in config. For single-session local sandbox execution parameters, see [`[sandbox]` in Configuration](Configuration.md#sandbox-configuration).
+- ☐ `SandboxSpec` domain type, reduction at the edge, backend admission:
+  [Sandbox Spec](Sandboxing/Sandbox-Spec.md).
+- ☐ Named profile catalog (`[sandbox-profiles.<name>]`), built-ins, database
+  fragment, editing projections:
+  [Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md).
+- ☐ One selection flag set across commands, with `local` as the default
+  everywhere:
+  [CLI/sandbox.md § Planned Changes](CLI/sandbox.md#planned-changes-sandbox-profile-selection-and-shared-flags).
+- ☐ `ah sandbox` runs on every sandbox kind, with starting-point provisioning:
+  [CLI/sandbox.md § Planned Changes](CLI/sandbox.md#planned-changes-ah-sandbox-on-every-sandbox-kind).
+- ☐ Launchers route third-party grant sessions through `route_third_party_grant`
+  and the Linux realization, with a launcher-owned `clone`-then-`exec` that gives
+  the profile a PID namespace.
+- ☐ `GenericProfile` in `grant_router.rs` aligns with the kind set (`devcontainer`
+  in place of `container`; `firejail` removed).
 
 Notes:
 
@@ -195,7 +344,7 @@ Notes:
 - [`crates/sandbox-core`](../crates/sandbox-core): the native Linux sandbox (namespaces, mounts, cgroups, seccomp).
 - [`crates/ah-sandbox-macos`](../crates/ah-sandbox-macos): macOS Seatbelt sandboxing profile provider.
 - [`crates/ah-sandbox-windows`](../crates/ah-sandbox-windows): Windows AppContainer, Job Object, and token-based sandboxing.
-- [`crates/ah-config-types/src/server.rs`](../crates/ah-config-types/src/server.rs): Strongly-typed `SandboxProfile` schema for fleet configuration.
+- [`crates/ah-config-types/src/server.rs`](../crates/ah-config-types/src/server.rs): the legacy `[[sandbox-profile]]` `{name, type}` entry. It is parsed and validated but not read by any launch path (⚠); the [catalog](Sandboxing/Sandbox-Profile-Catalog.md) replaces it.
 
 ## Key Integration Tests
 

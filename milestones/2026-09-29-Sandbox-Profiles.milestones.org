@@ -1,120 +1,534 @@
-#+TITLE: Sandbox Profiles Architecture & Catalog Engine Milestones
+#+TITLE: Sandbox Profiles: Named Presets, Sandbox Spec and Consistent Selection Milestones
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: ah-config-types Schema Expansion for Sandbox Profiles
-  :last_updated: 2026-09-29
-  :current_milestone: M1
-  :executive_summary: Evolution of sandbox profiles into a catalog-driven configuration and execution engine with third-party confinement.
+  :next_steps: SBP-M0: the developer confirms the wording of SBP-AREQ1..6 (then drop [status:proposed]). SBP-M1 can start now; SBP-M2 follows SBP-M0.
+  :last_updated: 2026-10-09
+  :current_milestone: SBP-M0
+  :executive_summary: Re-planned 2026-10-09 on reviewed specs: SandboxSpec type, keyed profile catalog (config/DB), one CLI flag set, ah sandbox on every kind, third-party wiring. Open decisions resolved; areq wording pending.
   :status: active
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Transform [[sandbox-profile]] from a minimal placeholder stub into a complete, catalog-driven configuration system that bridges profile declarations to runtime isolation policies, CLI flags, and third-party conformance gates.
-  :related_specs: [[file:../specs/Sandbox-Profiles.md][Sandbox-Profiles.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/CLI/sandbox.md][CLI/sandbox.md]]
+  :initiative_goals: Let a user define a named sandbox configuration once and select it by name from every launch surface (CLI, scheduled tasks, triggers, execution profiles, delegated agents), stored in files or the database configuration layers and editable through UI projections with a known write target; make every command reduce sandbox flags and configuration to one validated SandboxSpec domain type that backends and the execution core consume without depending on the configuration system; and route third-party grant sessions through the existing conformance gate and Linux confinement. Authoritative requirements SBP-AREQ1..6 are in specs/Sandbox-Profiles.md.
+  :related_specs: [[file:../specs/Sandbox-Profiles.md][Sandbox-Profiles.md]], [[file:../specs/Sandboxing/Sandbox-Spec.md][Sandboxing/Sandbox-Spec.md]], [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md][Sandboxing/Sandbox-Profile-Catalog.md]], [[file:../specs/CLI/sandbox.md][CLI/sandbox.md]], [[file:../specs/Configuration.md][Configuration.md]], [[file:../specs/REST-Service/API.md][REST-Service/API.md]], [[file:../specs/Delegated-Agent-Layer.md][Delegated-Agent-Layer.md]], [[file:../specs/Execution-Profiles.md][Execution-Profiles.md]], [[file:../specs/Scheduled-Tasks.md][Scheduled-Tasks.md]], [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../specs/Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:../specs/Sandboxing/Egress-Broker.md][Egress-Broker.md]], platform/specs/Third-Party-Web-Integration.md (TPWI M19)
   :END:
 
-  Implementation tracker for the Sandbox Profiles Architecture & Catalog Engine initiative.
-  This campaign elevates named sandbox profiles (`[[sandbox-profile]]`) from an empty `{name, type}`
-  stub into a full catalog-driven system that manages filesystem carve-outs, network egress allowlists,
-  cgroup resource ceilings, and signed conformance gates for untrusted third-party web executions.
+  Implementation ledger for the Sandbox Profiles initiative. Milestones name the
+  work and its evidence; behaviour is defined in the related specs and every
+  milestone links the sections it implements.
+
+  Starting point (2026-10-09):
+  - Each launching command selects the sandbox kind with its own flag, value set
+    and default ([[file:../specs/Sandbox-Profiles.md::*Current selection per command][Current selection per command]]), and sandbox settings travel as
+    strings and per-command flag structs.
+  - =[[sandbox-profile]]= parses into a ={name, type}= stub that no launch path reads.
+  - The conformance artifact, the fail-closed grant router and the Linux
+    =third_party_native_minimal_v1= realization exist and are tested
+    (=crates/ah-sandbox/src/{conformance,grant_router}.rs=,
+    =crates/sandbox-third-party-profile=), but no launcher calls them (TPWI M19
+    Residual 7). The older ledger [[file:Sandbox-Profiles.milestones.org][Sandbox-Profiles.milestones.org]] (its M0) planned that
+    gate and still reads =planned=; its closure is outside this ledger.
+
+  Ordering: SBP-M0 (spec approval) gates SBP-M2 onward. SBP-M1 may proceed in
+  parallel. SBP-M4..M6 are per-platform and independent of one another. SBP-M11
+  (=ah sandbox= on every kind) needs the resolver (SBP-M3) and the Linux backends
+  (SBP-M4).
 
 * Milestones
 
-** M1: ah-config-types Schema Expansion for Sandbox Profiles
+** SBP-M0: Specification approval
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: small
+   :END:
+
+*** Deliverables
+    - [x] Specs drafted: =specs/Sandbox-Profiles.md= (areqs, vocabulary, current
+      state, open questions), =specs/Sandboxing/Sandbox-Spec.md=,
+      =specs/Sandboxing/Sandbox-Profile-Catalog.md=, =specs/CLI/sandbox.md= § Planned
+      Changes, =specs/REST-Service/API.md= § Sandbox Profiles, planned-change entries
+      in =specs/Configuration.md=, =specs/Delegated-Agent-Layer.md= and =specs/Glossary.md=.
+    - [ ] The developer confirms SBP-AREQ1..6; =[status:proposed]= is removed.
+    - [x] The five open questions are decided (2026-10-09) and written into the
+      owning specs: =local= is the default profile on every command; user-defined
+      profiles default to =overrides = "tighten-only"=; =mastodon-egress= is a
+      test-configuration profile, not a built-in; =ah sandbox= runs on every
+      sandbox kind; the gate's operator inputs come from a system/org-pinned
+      =[sandbox-conformance]= section.
+    - [x] The new and edited specs pass markdown lint and spelling, and all their
+      links and anchors resolve. (=just lint-specs= as a whole still fails on
+      spelling in =specs/Credential-Minting-and-Sync.md= and link errors under the
+      =specs/Public= self-symlink, both outside this campaign.)
+
+*** Verification
+    - test_name: just lint-specs
+      file: Justfile
+      description: Markdown lint, link and anchor check, spelling and prose lint over the new and edited specs.
+      status: pending
+
+** SBP-M1: SandboxSpec domain type and dependency boundary
    :PROPERTIES:
    :status: planned
    :depends_on:
    :complexity: medium
    :END:
 
-*** Deliverables
-    - [ ] Expand `SandboxProfile` in `crates/ah-config-types/src/server.rs` (or dedicated `sandbox_profiles.rs` module):
-      - `kind`: `local | container | vm | firejail | disabled`
-      - `network`: `none | allowlist | host`
-      - `egress_allowlist`: list of permitted FQDNs / CIDRs
-      - `filesystem`: `scratch_only`, `rw_paths`, `ro_paths`, `overlay_paths`, `blacklist_paths`
-      - `limits`: `Option<SandboxLimits>`
-      - `image`: optional container/VM image name
-      - `conformance`: optional conformance artifact identifier
-    - [ ] Re-export types from `ah-config-types` and update `crates/config-core/src/schema.rs`.
-    - [ ] Export updated JSON Schema to `specs/schemas/config.schema.json`.
-
-*** Verification
-    - test_name: cargo test -p ah-config-types
-      description: Verifies serialization, deserialization, and schema validation for extended SandboxProfile definitions.
-      status: pending
-
-*** Key Source Files
-    - crates/ah-config-types/src/server.rs
-    - crates/ah-config-types/src/sandbox.rs
-    - crates/config-core/src/schema.rs
-    - specs/schemas/config.schema.json
-
-** M2: Sandbox Profile Catalog and Resolution Engine
-   :PROPERTIES:
-   :status: planned
-   :depends_on: M1
-   :complexity: medium
-   :END:
+   Implements [[file:../specs/Sandboxing/Sandbox-Spec.md::*The type][Sandbox-Spec § The type]] and
+   [[file:../specs/Sandboxing/Sandbox-Spec.md::*Dependency boundary][§ Dependency boundary]]. Serves SBP-AREQ5.
 
 *** Deliverables
-    - [ ] Implement `SandboxProfileCatalog` in `crates/ah-sandbox` (or `ah-config-types`):
-      - Built-in system profiles: `default-tight`, `mastodon-egress`, `local`, `container`, `disabled`.
-      - Merge system profiles with user/repo/org configured `[[sandbox-profile]]` entries.
-    - [ ] Implement resolution logic mapping `profile_id` to concrete runtime policies (`SandboxConfig`, `SandboxPolicy`).
-    - [ ] Provide diagnostics on unknown or invalid profile requests.
+    - [ ] =ah-domain-types::sandbox=: =SandboxSpec= and its parts, with parsing
+      constructors for =ByteSize=, =CpuQuota=, =HostPattern=, =Cidr=, =EgressAllowlist=
+      (host names through sandbox-core's validator semantics, without a sandbox-core
+      dependency) and per-field validation errors.
+    - [ ] Versioned JSON serialization (=schema_version=) and an RFC 8785 canonical
+      digest.
+    - [ ] Remove the unused =ah-core= dependency from =crates/ah-sandbox/Cargo.toml=.
+    - [ ] Rename =ah_sandbox::SandboxConfig= (an exec request) to
+      =SandboxExecRequest=, so the name =SandboxConfig= stays with the configuration type.
+    - [ ] A workspace test enforcing the dependency boundary from =cargo metadata=.
 
 *** Verification
-    - test_name: cargo test -p ah-sandbox
-      description: Tests profile resolution, override precedence, and invalid profile error handling.
+    - test_name: test_sandbox_spec_rejects_each_invalid_field
+      description: A table of invalid inputs (non-RFC-1123 host, malformed CIDR, memory-high above memory-max, zero CPU quota or period, image on a local backend, unknown size suffix) each fails with an error naming its field. (Planned location: crates/ah-domain-types/src/sandbox.rs.)
       status: pending
+      vacuity_guard: Asserts the table has one row per validation rule in Sandbox-Spec, and each row's error names that row's field.
+      negative_control: A fully populated valid fixture parses, and each row differs from it in one field only.
+      falsifying_mutation: Removing the memory-high <= memory-max check turns its row red.
+    - test_name: test_sandbox_spec_canonical_digest_is_stable_and_discriminating
+      description: The digest is invariant under JSON key order and whitespace, matches RFC 8785 for the published test vectors, and changes when any single field changes. (Planned location: crates/ah-domain-types/src/sandbox.rs.)
+      status: pending
+      vacuity_guard: Iterates every top-level field; asserts the number of distinct digests equals the number of variants plus one.
+    - test_name: test_sandbox_crates_have_no_configuration_dependency
+      description: From cargo metadata, no sandbox crate (sandbox-*, ah-sandbox*, sandbox-third-party-profile) and not ah-domain-types reach config-core or ah-config-types transitively. (Planned location: crates/ah-domain-types/tests/dependency_boundary.rs.)
+      status: pending
+      negative_control: The same walk does find config-core from ah-cli, proving the walk can detect a path.
+      falsifying_mutation: Re-adding ah-core to ah-sandbox's dependencies turns the test red, naming the path through ah-credentials.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-config-types/src/sandbox.rs=: =SandboxConfig=, =SandboxLimits=, =MmapExecPolicy= (the configuration shape the domain type must cover).
+    - =crates/sandbox-core/src/session.rs=: =SessionSandboxConfig=, =SessionNetwork= (the Linux lowering target).
+    - =crates/sandbox-core/src/process/hosts_only.rs=: the RFC 1123 host-name validator whose semantics =HostPattern= adopts.
+    - =crates/ah-domain-types/src/executor_features.rs=: =capability_vocabulary::sandbox_profiles= (kind names).
 
 *** Key Source Files
+    - crates/ah-domain-types/src/lib.rs
+    - crates/ah-sandbox/Cargo.toml
     - crates/ah-sandbox/src/lib.rs
-    - crates/ah-sandbox/src/catalog.rs
 
-** M3: CLI, TUI, and Session Runtime Integration
+** SBP-M2: Profile catalog and resolver
    :PROPERTIES:
    :status: planned
-   :depends_on: M2
-   :complexity: medium
-   :END:
-
-*** Deliverables
-    - [ ] Wire `--profile <name>` argument in `crates/ah-cli/src/sandbox.rs` to resolve through `SandboxProfileCatalog`.
-    - [ ] Update `crates/ah-delegated-agent-session/src/sandbox.rs` to resolve requested profiles via catalog instead of hardcoded strings.
-    - [ ] Expose available profiles in TUI settings dialog and launch modal.
-
-*** Verification
-    - test_name: cargo nextest run -p ah-cli --test sandbox_path_classes
-      description: Verifies ah sandbox --profile executes correctly with catalog-defined parameters.
-      status: pending
-
-*** Key Source Files
-    - crates/ah-cli/src/sandbox.rs
-    - crates/ah-delegated-agent-session/src/sandbox.rs
-    - crates/ah-tui/src/view_model/settings_dialog.rs
-
-** M4: Third-Party Confinement (third_party_native_minimal_v1) and Conformance Gate
-   :PROPERTIES:
-   :status: planned
-   :depends_on: M3
+   :depends_on: SBP-M0 SBP-M1
    :complexity: large
    :END:
 
+   Implements [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Configuration representation][Catalog § Configuration representation]],
+   [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Built-in profiles][§ Built-in profiles]],
+   [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Resolution][§ Resolution]] and
+   [[file:../specs/Sandboxing/Sandbox-Spec.md::*Reduction at the edge][Sandbox-Spec § Reduction at the edge]]. Serves SBP-AREQ1, SBP-AREQ2, SBP-AREQ4.
+
 *** Deliverables
-    - [ ] Implement `third_party_native_minimal_v1` profile enforcement: no host home mount, ephemeral scratch only, brokered egress only, no ambient credentials.
-    - [ ] Implement `SandboxConformanceArtifact` parsing, validation, and signature verification gate per `specs/Sandbox-Profiles.md`.
-    - [ ] Verify that third-party BYOS grants refuse execution if the conformance artifact is missing or invalid.
+    - [ ] One schema type for a profile body and the =[sandbox]= section, plus the
+      profile-only fields; unknown keys in these tables are validation errors.
+    - [ ] =[sandbox-profiles.<name>]= in the =config-core= schema; the legacy
+      =[[sandbox-profile]]= list read as the keyed form with a deprecation warning;
+      both forms for one name in one layer is an error.
+    - [ ] =specs/config.schema.expected.json= regenerated through its existing build gate.
+    - [ ] Built-ins with reserved names; =extends= (acyclic, depth ≤ 8).
+    - [ ] =SandboxProfileCatalog= and =normalize(name, scope)= with its revision digest.
+    - [ ] =resolve_sandbox_spec= in =ah-config-types=: select → look up → override
+      under the profile's =overrides= policy (reusing =policy_floor::Monotonicity=) →
+      policy floor → parse, with structured =SandboxResolutionError=.
+    - [ ] =grant_router::GenericProfile= aligned with the kind set: =devcontainer=
+      replaces =container=, =firejail= is removed.
 
 *** Verification
-    - test_name: test_third_party_conformance_gate
-      description: Asserts third-party grant routing fails-closed when conformance artifact is absent or expired.
+    - test_name: test_profile_fields_merge_across_layers_by_key
+      description: An org DB layer defines public-intake; a workspace layer overrides only egress-allowlist; a later org change to limits reaches the workspace resolution, while the workspace allowlist stands; provenance names the layer of each field. (Planned location: crates/config-core/tests/sandbox_profiles_layers.rs.)
       status: pending
+      vacuity_guard: Asserts both layers contributed (two distinct provenance layers in the result).
+      negative_control: Without the workspace layer the org allowlist is effective.
+    - test_name: test_builtin_profile_names_are_reserved_in_every_layer
+      description: Defining any built-in name at any file or DB scope is a validation error naming the layer. (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
+      status: pending
+      vacuity_guard: Iterates every built-in × every scope.
+    - test_name: test_tighten_only_profile_refuses_each_widening_override
+      description: For every field in the catalog's tighten-only order table, a widening override (flag or [sandbox] key) is refused naming key, layer and profile, and a tightening override is applied. (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
+      status: pending
+      vacuity_guard: Asserts the case table covers every row of the spec's order table.
+      negative_control: The built-in local profile (overrides = any) accepts the same widening overrides, preserving today's behaviour.
+      falsifying_mutation: Swapping the subset check for a superset check on rw-paths turns its row red.
+    - test_name: test_legacy_sandbox_profile_list_translates_with_warning
+      description: [[sandbox-profile]] name/type entries resolve as keyed profiles with one deprecation warning per file; both forms for one name in one layer is an error. (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
+      status: pending
+    - test_name: test_extends_cycles_and_excess_depth_are_rejected
+      description: A two-profile cycle, a self-extension, a nine-deep chain and an unknown parent each fail naming the chain. (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
+      status: pending
+    - test_name: test_misspelled_profile_key_is_rejected
+      description: An unknown key inside [sandbox-profiles.<name>] or [sandbox] fails validation naming the key and file (cf. issues/2026-10-05-a-misspelled-configuration-key-is-silently-ignored.org). (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
+      status: pending
+    - test_name: test_third_party_grant_pins_profile_through_resolver
+      description: Under a third-party grant, a repo selecting local resolves to third_party_native_minimal_v1 or is refused by the floor exactly as policy_floor reports; never to local. (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
+      status: pending
+      negative_control: Without a grant the same selection resolves to local.
+
+*** Modules to Study & Entry Points
+    - =crates/config-core/src/schema.rs=: =SchemaRoot= (=sandbox_profile=), and =build.rs= (the schema gate).
+    - =crates/config-core/tests/cfg1_db_layers.rs=: the DB-layer test harness to reuse.
+    - =crates/ah-config-types/src/policy_floor.rs=: =Monotonicity=, =SecurityCriticalKey::SandboxProfile=, =THIRD_PARTY_SANDBOX_PROFILE=.
+    - =crates/ah-sandbox/src/grant_router.rs=: =GenericProfile=, =ProfileSelection::from_profile_name=.
 
 *** Key Source Files
-    - specs/Sandbox-Profiles.md
-    - crates/ah-sandbox/src/conformance.rs
-    - crates/ah-rest-server/src/placement.rs
+    - crates/ah-config-types/src/sandbox.rs
+    - crates/ah-config-types/src/server.rs
+    - crates/config-core/src/schema.rs
+    - specs/config.schema.expected.json
+
+** SBP-M3: Every command reduces through the resolver
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SBP-M2
+   :complexity: large
+   :END:
+
+   Implements [[file:../specs/CLI/sandbox.md::*Planned Changes: Sandbox Profile Selection and Shared Flags][CLI/sandbox.md § Planned Changes]] and
+   [[file:../specs/Sandboxing/Sandbox-Spec.md::*Crossing process boundaries][Sandbox-Spec § Crossing process boundaries]]. Serves SBP-AREQ4, SBP-AREQ5.
+
+*** Deliverables
+    - [ ] Shared clap groups (selection, overrides) flattened into =ah sandbox=,
+      =ah agent start=, =CommonAgentFlags= (direct launchers), =ah task= and =ah remote=;
+      deprecated aliases warn; =--print-sandbox-spec= on each.
+    - [ ] String matching on =sandbox_type= replaced by =SandboxSpec= /
+      =SandboxBackend= in =agent/start.rs=, =review/machinery.rs=, =review/dispatch.rs=,
+      =sandbox_jobs.rs= and =ah sandbox=.
+    - [ ] =ah-core= passes =--resolved-sandbox-spec= to the agent process instead of
+      re-deriving flags; the child does not re-resolve; the session record stores
+      the spec and its digest.
+    - [ ] With no selection every command uses the built-in =local= profile;
+      =ah agent start= and =ah task= stop defaulting to unsandboxed.
+    - [ ] The CLI specs' main bodies (=CLI/sandbox.md=, =CLI/task.md=,
+      =CLI/direct-launchers.md=) describe the shipped flags; the Planned Changes
+      section is removed.
+
+*** Verification
+    - test_name: e2e_sandbox_selection_parity_across_commands
+      description: For a table of inputs (selection flags, overrides, user and repo config files in a temporary HOME and repo), ah sandbox, ah agent start, ah claude, ah task and ah remote run with --print-sandbox-spec all print the same spec digest, or all exit 2 with the same error key. (Planned location: crates/ah-cli/tests/sandbox_selection_parity.rs.)
+      status: pending
+      vacuity_guard: At least 12 input rows; every command produced output for every row.
+      negative_control: Two rows differing only in profile produce different digests.
+      falsifying_mutation: Giving ah task a different default profile turns the no-selection row red.
+    - test_name: e2e_child_agent_runs_the_parent_resolved_spec
+      description: A task launch resolves the spec; the user config is then changed before the agent process starts; the agent runs under the parent's spec, and the session record's digest equals the parent's. (Planned location: crates/ah-cli/tests/sandbox_selection_parity.rs.)
+      status: pending
+    - test_name: e2e_unknown_profile_exits_2_listing_resolvable_names
+      description: An unknown profile name exits 2 on every command, listing the names that resolve in that scope. (Planned location: crates/ah-cli/tests/sandbox_selection_parity.rs.)
+      status: pending
+    - test_name: e2e_deprecated_sandbox_type_alias_selects_the_builtin
+      description: --sandbox-type vm and ah sandbox --type local warn once and resolve to the same digest as --sandbox-profile vm / local. (Planned location: crates/ah-cli/tests/sandbox_selection_parity.rs.)
+      status: pending
+    - test_name: cargo nextest run -p ah-cli --test sandbox_path_classes
+      description: Regression guard. The six path-class invariants still hold after ah sandbox moves onto the resolver.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/common_agent_flags.rs=: =CommonAgentFlags= (=no_sandbox=, =sandbox_type=), =into_agent_start_args=.
+    - =crates/ah-cli/src/agent/start.rs=: =AgentStartArgs= (=sandbox=, =sandbox_type=), =validate_args= (the kind and orchestrator whitelist), =execution_target=.
+    - =crates/ah-cli/src/sandbox.rs=: =SandboxRunArgs=, =SandboxArgs=, =create_sandbox=.
+    - =crates/ah-core/src/agent_executor.rs=: where =sandbox_profile= becomes =--sandbox= / =--sandbox-type= arguments.
+    - =crates/ah-cli/src/task.rs= (=--sandbox=) and =crates/ah-cli/src/remote.rs= (=--sandbox PROFILE=).
+
+*** Key Source Files
+    - crates/ah-cli/src/common_agent_flags.rs
+    - crates/ah-cli/src/agent/start.rs
+    - crates/ah-cli/src/sandbox.rs
+    - crates/ah-cli/src/task.rs
+    - crates/ah-core/src/agent_executor.rs
+
+** SBP-M4: Backend admission and lowering on Linux hosts
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SBP-M3
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Implements [[file:../specs/Sandboxing/Sandbox-Spec.md::*Backend admission][Sandbox-Spec § Backend admission]] for Linux =local=,
+   =devcontainer= and =vm=. Serves SBP-AREQ4.
+
+*** Deliverables
+    - [ ] =admit()= for each of the three backends; an unmeasured field set to a
+      non-default value is refused naming the field.
+    - [ ] The Linux =local= lowering (=SandboxSpec= → =SessionSandboxConfig= and the
+      =ah sandbox= path) moves from =ah-cli= into a library beside sandbox-core.
+    - [ ] Each Linux cell of the capability matrix is measured end to end, and
+      Sandbox-Spec's table is updated with ✓ or "refused".
+
+*** Verification
+    - test_name: e2e_linux_local_spec_fields_enforced_inside_sandbox
+      description: For each admitted field (network none/allowlist/brokered, host-view full/system/none, limits) a probe inside the sandbox observes the enforcement, each paired with an unconfined control run of the same probe. (Planned location: crates/ah-sandbox/tests/spec_admission_linux.rs.)
+      status: pending
+      vacuity_guard: Each control run observes the opposite outcome; the egress check counts bytes received at a listener the test owns.
+      falsifying_mutation: Lowering host-view none as system turns its row red.
+    - test_name: e2e_backend_refuses_unmeasured_field
+      description: A devcontainer spec with an egress allowlist (before that cell is measured) is refused before launch, naming network; nothing is started. (Planned location: crates/ah-sandbox/tests/spec_admission_linux.rs.)
+      status: pending
+      negative_control: The same spec without the allowlist is admitted.
+
+*** Modules to Study & Entry Points
+    - =crates/sandbox-core/src/session.rs= and =crates/sandbox-core/src/process/dns_filter.rs=; =crates/sandbox-core/tests/egress_allowlist_e2e.rs=.
+    - =crates/ah-cli/src/agent/devcontainer_session_launcher.rs= and =crates/ah-cli/src/agent/vm_provisioning.rs=.
+
+** SBP-M5: Backend admission and lowering on macOS
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SBP-M3
+   :complexity: medium
+   :requires: os.macos
+   :END:
+
+   Implements [[file:../specs/Sandboxing/Sandbox-Spec.md::*Backend admission][Sandbox-Spec § Backend admission]] for macOS =local=
+   ([[file:../specs/Sandboxing/Local-Sandboxing-on-macOS.md][Local-Sandboxing-on-macOS]]).
+
+*** Deliverables
+    - [ ] =admit()= and the Seatbelt lowering from =SandboxSpec=; the macOS column of
+      the capability matrix measured and recorded.
+
+*** Verification
+    - test_name: e2e_macos_local_spec_fields_enforced_inside_sandbox
+      description: Each admitted field is observed from inside the Seatbelt sandbox against an unconfined control; each refused field is refused before launch, naming the field. (Planned location: crates/ah-sandbox-macos/tests/spec_admission_macos.rs.)
+      status: pending
+
+** SBP-M6: Backend admission and lowering on Windows
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SBP-M3
+   :complexity: medium
+   :requires: os.windows
+   :END:
+
+   Implements [[file:../specs/Sandboxing/Sandbox-Spec.md::*Backend admission][Sandbox-Spec § Backend admission]] for Windows =local=
+   ([[file:../specs/Sandboxing/Local-Sandboxing-on-Windows.md][Local-Sandboxing-on-Windows]]).
+
+*** Deliverables
+    - [ ] =admit()= and the AppContainer / Job Object lowering from =SandboxSpec=; the
+      Windows column of the capability matrix measured and recorded.
+
+*** Verification
+    - test_name: e2e_windows_local_spec_fields_enforced_inside_sandbox
+      description: Each admitted field is observed from inside the AppContainer against an unconfined control; each refused field is refused before launch, naming the field. (Planned location: crates/ah-sandbox-windows-e2e-tests/tests/spec_admission_windows.rs.)
+      status: pending
+
+** SBP-M7: Delegated agents, scheduled tasks and placement resolve through the catalog
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SBP-M4
+   :complexity: medium
+   :END:
+
+   Implements [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Placement][Catalog § Placement]] and the planned
+   =sandbox_profile_id= resolution in [[file:../specs/Delegated-Agent-Layer.md::*Sandbox profile][Delegated-Agent-Layer § Sandbox profile]]. Serves SBP-AREQ1.
+
+*** Deliverables
+    - [ ] =LinuxSandboxProvisioner= takes a =SandboxSpec= resolved from the catalog in
+      the agent's scope; =WAVE_F_PROFILES= is removed; =mastodon-egress= is
+      defined in the integration tests' configuration
+      (=extends = "default-tight"=, =egress-allowlist = ["mastodon.social"]=).
+    - [ ] =adopt= compares the spec digest, so a changed profile definition yields a
+      fresh session on the next inbound.
+    - [ ] Placement adds the profile kind's executor features to =required_features=;
+      creating or updating a scheduled task or delegated agent whose profile no
+      executor in its fleet can host is a typed error at save time.
+
+*** Verification
+    - test_name: cargo nextest run -p ah-delegated-agent-session --test sandbox_boundary_integration
+      description: Regression guard. sandbox_network_egress_allowlist_enforced and the other boundary tests pass with mastodon-egress defined in test configuration rather than a built-in table.
+      status: pending
+    - test_name: test_adopt_refuses_handle_after_profile_definition_change
+      file: crates/ah-delegated-agent-session/tests/native_session_restart_integration.rs
+      description: A persisted handle whose spec digest no longer matches the profile's current resolution is refused with session_sandbox_handle_refused, and a fresh session is provisioned.
+      status: pending
+      negative_control: An unchanged profile adopts the handle.
+    - test_name: test_unplaceable_profile_rejected_when_scheduled_task_is_saved
+      description: Saving a scheduled task that selects a vm profile against a fleet with no vm-capable executor fails with a typed error naming the missing feature. (Planned location: crates/ah-rest-server/tests/sandbox_profile_placement.rs.)
+      status: pending
+      negative_control: The same task with a local profile saves.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-delegated-agent-session/src/sandbox.rs=: =WAVE_F_PROFILES=, =LinuxSandboxProvisioner::config_for_profile=, =adopt=.
+    - =crates/ah-rest-server/src/handlers/executors.rs= and =crates/ah-domain-types/src/executor_features.rs= (the kind vocabulary).
+
+** SBP-M8: Database storage and the REST editing projection
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SBP-M2
+   :complexity: large
+   :END:
+
+   Implements [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Storage in the database][Catalog § Storage in the database]],
+   [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Editing projections and write targets][§ Editing projections and write targets]] and
+   [[file:../specs/REST-Service/API.md::*Sandbox Profiles][REST-Service/API.md § Sandbox Profiles]]. Serves SBP-AREQ2, SBP-AREQ3.
+
+*** Deliverables
+    - [ ] The =sandbox-profiles= fragment registered at the tenant, team, workspace
+      and repo layers.
+    - [ ] The =/api/v1/sandbox-profiles= endpoints: per-field provenance, pins,
+      default and alternative write targets, consumers, and PATCH with an explicit
+      target and =expectedVersion=.
+    - [ ] A consumer index over scheduled tasks, trigger bindings, execution
+      profiles, delegated agents and fleet members.
+
+*** Verification
+    - test_name: test_patch_writes_only_the_explicit_target_layer
+      description: A PATCH at the workspace target changes only that layer's fragment row; the tenant row is byte-identical; the response's effective definition and revision reflect the change. (Planned location: crates/ah-rest-server/tests/sandbox_profiles_api.rs.)
+      status: pending
+      vacuity_guard: Asserts the workspace row's version advanced by exactly one.
+    - test_name: test_pinned_field_has_no_default_target_and_patch_is_403
+      description: A tenant-pinned field reports defaultTarget null and pinnedBy tenant; a PATCH to it from a workspace editor is 403 naming the pin. (Planned location: crates/ah-rest-server/tests/sandbox_profiles_api.rs.)
+      status: pending
+      negative_control: An unpinned field of the same profile has a default target and accepts the PATCH.
+    - test_name: test_consumers_endpoint_lists_blast_radius
+      description: With one scheduled task, one delegated agent and one execution profile pinned to an older revision, the consumers endpoint lists all three, the pinned one with affected false. (Planned location: crates/ah-rest-server/tests/sandbox_profiles_api.rs.)
+      status: pending
+    - test_name: test_delete_refuses_when_consumers_would_dangle
+      description: Deleting the only definition of a referenced profile is 409 listing the consumers; nothing is written. (Planned location: crates/ah-rest-server/tests/sandbox_profiles_api.rs.)
+      status: pending
+
+*** Modules to Study & Entry Points
+    - The Extensions fragment projection in =specs/REST-Service/API.md= § Extensions, and its handlers, as the precedent for editing fragment keys.
+    - =crates/config-core/tests/cfg1_db_layers.rs=: DB layer injection and provenance.
+
+** SBP-M9: TUI and WebUI profile editing
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SBP-M8
+   :complexity: medium
+   :END:
+
+   Implements the projection rules of [[file:../specs/Sandboxing/Sandbox-Profile-Catalog.md::*Editing projections and write targets][Catalog § Editing projections and write targets]]
+   in the TUI settings dialog and launch modal, and in the WebUI. Serves SBP-AREQ3.
+
+*** Deliverables
+    - [ ] The TUI settings dialog's agent =sandbox-profile= setting (today =local= /
+      =remote=) becomes a profile picker over the catalog. The =remote= meaning
+      moves to its own setting.
+    - [ ] Profile editors (TUI, WebUI) that show provenance, pins, the target layer
+      and the blast radius before saving; "customize" on a consumer offers the
+      three actions and never writes the shared profile implicitly.
+
+*** Verification
+    - test_name: test_settings_dialog_profile_picker_lists_catalog
+      file: crates/ah-tui/tests/settings_dialog_tests.rs
+      description: The picker lists built-ins and configured profiles with descriptions; choosing one persists sandbox.profile at the scope the dialog names.
+      status: pending
+    - test_name: test_edit_view_model_names_target_before_save
+      file: crates/ah-tui/tests/settings_dialog_tests.rs
+      description: The profile edit view model exposes target layer, pinned fields and consumer count before the save action is enabled; a pinned field is read-only.
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-tui/src/view_model/settings_dialog.rs=: the =sandbox-profile= read and write paths.
+
+** SBP-M10: Third-party grant sessions route through the gate and the Linux confinement
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SBP-M0 SBP-M4
+   :complexity: large
+   :prior_milestones: TPWI-M19
+   :requires: os.linux
+   :END:
+
+   Implements the launcher half of [[file:../specs/Sandbox-Profiles.md::*Named, versioned confinement profiles][Sandbox-Profiles § Named, versioned confinement profiles]]
+   and [[file:../specs/Sandbox-Profiles.md::*Operator inputs to the gate][§ Operator inputs to the gate]], and discharges TPWI M19
+   Residual 7.
+
+*** Deliverables
+    - [ ] =[sandbox-conformance]= parsed into =GrantRouterPolicy=; its keys are
+      accepted only at the system and org scopes, and pinned there.
+    - [ ] A =SandboxSpec= with =confinement= is admitted only with a
+      =NativeRoutingWitness= from =route_third_party_grant=, using
+      =HostFacts::from_running_system= and that policy.
+    - [ ] The Linux lowering of a confinement spec runs the command under
+      =third_party_profile::establish=, from a launcher-owned =clone=-then-=exec=
+      that gives the confined process a PID namespace and a private =/proc=.
+    - [ ] Every refusal and fallback path surfaces the gate's refusal id to the
+      user; no path runs a third-party grant session natively without a witness.
+
+*** Verification
+    - test_name: e2e_third_party_grant_session_runs_confined
+      description: A real third-party grant session launched through ah with a valid signed artifact runs its probe inside the confinement; the probe reads back its namespaces, Landlock status and the absence of host $HOME from inside. (Planned location: crates/ah-cli/tests/third_party_grant_routing.rs.)
+      status: pending
+      vacuity_guard: The same probe launched without the grant observes the opposite of every row.
+    - test_name: e2e_third_party_grant_without_valid_artifact_is_refused
+      description: With the artifact absent, expired, signed by an untrusted key, or for another kernel build, the launch falls back or is refused with the gate's refusal id; the probe never runs on the host. (Planned location: crates/ah-cli/tests/third_party_grant_routing.rs.)
+      status: pending
+      falsifying_mutation: Treating an expired artifact as valid turns the expired row red.
+    - test_name: test_sandbox_conformance_keys_rejected_below_org_scope
+      description: Any [sandbox-conformance] key set at the team, workspace, repo or user scope is a validation error naming the key and layer; the same keys at system or org scope build the expected GrantRouterPolicy. (Planned location: crates/ah-config-types/src/sandbox_profiles.rs.)
+      status: pending
+      falsifying_mutation: Accepting accepted-suites at workspace scope turns the test red.
+    - test_name: e2e_confined_process_cannot_read_same_uid_proc
+      file: crates/sandbox-third-party-profile/tests/t_third_party_native_profile_conformance_linux.rs
+      description: With the launcher-owned PID namespace, /proc/<pid> of a same-uid host process is not visible inside the confinement.
+      status: pending
+      negative_control: An unconfined run of the same probe sees that pid.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-sandbox/src/grant_router.rs=: =route_third_party_grant=, =gate_native_routing=, =NativeRoutingWitness=, =HostFacts=.
+    - =crates/sandbox-third-party-profile/src/lib.rs=: =establish=; =src/bin/conformance_probe.rs=.
+    - =crates/ah-cli/src/grants.rs= and =crates/ah-cli/src/agent_launchers.rs=: the grant launch path.
+    - platform/specs/Third-Party-Web-Integration.milestones.org, M19 (Residual 7 and the PID-namespace note).
+
+** SBP-M11: ah sandbox on every sandbox kind, with starting points
+   :PROPERTIES:
+   :status: planned
+   :depends_on: SBP-M3 SBP-M4
+   :complexity: large
+   :requires: os.linux
+   :END:
+
+   Implements [[file:../specs/CLI/sandbox.md::*Planned Changes: =ah sandbox= on Every Sandbox Kind][CLI/sandbox.md § Planned Changes: ah sandbox on every sandbox kind]]
+   and the [[file:../specs/CLI/sandbox.md::*Purpose][§ Purpose]] it serves: testing the sandboxes,
+   and running builds and tests locally and in CI. Serves SBP-AREQ4.
+
+*** Deliverables
+    - [ ] Spec first: a command-session mode of =POST /api/v1/vm-sessions/launch=
+      (provision and enroll the guest, dispatch no agent, return the session
+      handle) in =specs/REST-Service/API.md=, which today has no canonical
+      section for that endpoint.
+    - [ ] =DispatchProcess= ([[file:../specs/Executor-Enrollment.md::*DispatchProcess][Executor-Enrollment § DispatchProcess]]),
+      specified but not implemented: argv, environment delta, working directory,
+      forwarded stdin, streamed stdout and stderr, exit status, cancellation.
+    - [ ] =ah sandbox= with a =devcontainer= or =vm= profile provisions the guest,
+      runs the command through =DispatchProcess=, propagates the exit status, and
+      tears the guest down on exit or Ctrl-C; daemon jobs use the same launcher.
+    - [ ] =ah sandbox --starting-point <MODE|ID>= on every kind, with the
+      semantics of =ah agent start --starting-point=.
+    - [ ] =ah sandbox= with =disabled= runs on the host when policy allows it.
+
+*** Verification
+    - test_name: e2e_ah_sandbox_runs_command_on_every_kind
+      description: The same command (writes a workspace file, prints a sentinel, exits 7) runs under local, devcontainer, vm and disabled profiles; each run streams the sentinel before exit, exits 7, and the file appears in that kind's workspace. (Planned location: crates/ah-cli/tests/sandbox_every_kind.rs.)
+      status: pending
+      vacuity_guard: Asserts all four kinds ran (four distinct backend identities reported by the command's environment probe).
+      negative_control: An allowlisted-egress probe succeeds and a non-allowlisted one fails identically on every kind that admits the allowlist.
+    - test_name: e2e_ah_sandbox_ctrl_c_tears_down_guest
+      description: Interrupting a long-running command under a vm profile cancels the process and leaves no running guest or container behind. (Planned location: crates/ah-cli/tests/sandbox_every_kind.rs.)
+      status: pending
+    - test_name: e2e_ah_sandbox_starting_point_provisions_workspace
+      description: With --starting-point <id> the command sees the starting point's prebuilt artifact on local and vm; --starting-point with --branch exits 2. (Planned location: crates/ah-cli/tests/sandbox_every_kind.rs.)
+      status: pending
+
+*** Modules to Study & Entry Points
+    - =crates/ah-cli/src/sandbox.rs=: =SandboxRunArgs= and the =sandbox_type != "local"= refusal.
+    - =crates/ah-cli/src/agent/devcontainer_session_launcher.rs=: =build_run_argv=, =build_bootstrap_payload=.
+    - =crates/ah-cli/src/agent/vm_provisioning.rs=: =stage_for_vm=, =run_session_via_enrolled_vm=.
+    - =crates/ah-executor-control-proto/src/lib.rs=: =PullRpcRequest::ExecuteAgent= (the buffered agent RPC this does not use).
+    - =crates/ah-cli/src/sandbox_jobs.rs=: the daemon job path.
+
+* References
+  - =ah-lib/guides/Spec-Driven-Development.md=: areqs, =Serves:=, the separation of specs from milestones.
+  - =specs/Milestones-Files.md=: this file's format.

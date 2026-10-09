@@ -350,6 +350,32 @@ agentic` sits inside.
 - **Code**: Validated by `ah lint` (dispatched by `.milestones.org` extension), also run by the pre-commit hook.
 - **Notes**: See [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md). Formerly called "status files" with the `.status.org` extension.
 
+## Sandboxing
+
+**Sandbox Kind**
+
+- **Definition**: The backend that hosts an execution: `disabled`, `local` (the platform's native sandbox), `devcontainer` or `vm`.
+- **Code**: `sandbox_type: String` in `ah-cli` today; `SandboxBackend` in `ah-domain-types` (planned).
+- **Notes**: Not a sandbox profile, though each kind has a built-in profile of the same name. The executor capability field `sandbox_profiles` carries kind names. No kind wraps an external sandbox tool. See [Sandbox-Profiles.md](Sandbox-Profiles.md#sandbox-kinds).
+
+**Sandbox Profile**
+
+- **Definition**: A named, reusable sandbox configuration (a preset): a kind plus isolation settings, defined once in configuration or the database and selected by name.
+- **Code**: `[sandbox-profiles.<name>]` (planned); legacy `[[sandbox-profile]]` / `ah_config_types::server::SandboxProfile`; `SandboxProfileId` is a profile name.
+- **Notes**: _Do not confuse with_ an execution profile, which references a sandbox profile. See [Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md).
+
+**Sandbox Spec**
+
+- **Definition**: The resolved, validated description one execution runs under, produced from flags, configuration and a profile. The only sandbox input backends and the execution core accept.
+- **Code**: `SandboxSpec` in `ah-domain-types` (planned).
+- **Notes**: See [Sandbox Spec](Sandboxing/Sandbox-Spec.md).
+
+**Confinement Profile**
+
+- **Definition**: A named, versioned, conformance-gated sandbox profile, such as `third_party_native_minimal_v1`, whose per-OS realization is pinned by a signed conformance artifact.
+- **Code**: `SandboxConformanceArtifact`, `grant_router` (`crates/ah-sandbox`); `sandbox-third-party-profile`.
+- **Notes**: See [Sandbox-Profiles.md](Sandbox-Profiles.md#named-versioned-confinement-profiles).
+
 ## Workspace & Storage
 
 **Workspace**

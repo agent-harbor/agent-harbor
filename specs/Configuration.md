@@ -2249,3 +2249,20 @@ local workspace overrides explicitly. Add versioned `[execution-profiles]` using
 this resolver for every task-launch source. See
 [Workspace Repositories](Workspace-Repositories.md) and
 [Execution Profiles](Execution-Profiles.md).
+
+## Planned Changes: Named Sandbox Profiles
+
+☐ Add the keyed `[sandbox-profiles.<name>]` table: reusable, named sandbox
+presets that merge field by field across every scope, including the database
+layers (as the `sandbox-profiles` fragment). `sandbox.profile` selects one; the
+`[sandbox]` section becomes per-invocation overrides applied under the profile's
+`overrides` policy. The legacy `[[sandbox-profile]]` list is read as the keyed
+form with a deprecation warning. See
+[Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md) and
+[Sandbox Spec](Sandboxing/Sandbox-Spec.md).
+
+☐ Add the `[sandbox-conformance]` section (trusted keys, accepted suites,
+maximum artifact age, artifact directory, generic-profile aliases, fallback
+executors) that feeds the third-party grant router. It is settable only at the
+system and org scopes, where it is pinned. See
+[Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
