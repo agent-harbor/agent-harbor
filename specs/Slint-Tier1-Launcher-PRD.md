@@ -194,6 +194,9 @@ a slim toolbar, and everything else on demand.
   button, and the send button. In Task mode the chips are the workspace whose
   manager receives the prompt and the manager's model; in Chat mode they are
   the selected services and the browser profile.
+- The window can be moved by dragging any empty part of it, as in Spotlight.
+  It opens centered near the top of the monitor the first time and keeps the
+  user's position on later shows while the process is resident.
 - Long-tail settings live in panels that open below the toolbar inside the
   window: the options panel (repository, branch, default agents, execution,
   working copy, delivery, timeout, recording, and sandbox switches), and
@@ -369,6 +372,9 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
 - Neutral surfaces with a single accent color. The accent marks focus, the
   highlighted row, understood mentions, and enabled switches. Red is reserved
   for errors and amber for warnings and sign-in needs; no other status colors.
+- On macOS the card is translucent over a window-server blur of what is
+  behind it, like Spotlight. Other platforms draw it opaque until their blur
+  is wired (Windows acrylic, KDE blur).
 - Dark and light themes that follow the system appearance;
   `AH_TIER1_THEME=dark|light` pins one.
 - Compact density suitable for a launcher; near-invisible borders and

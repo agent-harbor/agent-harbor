@@ -7,9 +7,12 @@ import { Palette } from "std-widgets.slint";
 // warnings. Follows the system appearance unless `override` is set.
 export global Theme {
     in property <string> override: "";
+    // Set where the platform blurs what is behind the window (macOS), so the
+    // card can let it show through.
+    in property <bool> translucent: false;
     out property <bool> dark: override == "dark" || (override != "light" && Palette.color-scheme != ColorScheme.light);
 
-    out property <color> surface: dark ? #1b1b1e : #ffffff;
+    out property <color> surface: translucent ? (dark ? #1b1b1ebf : #ffffffc4) : (dark ? #1b1b1e : #ffffff);
     out property <color> line: dark ? #ffffff17 : #00000014;
     out property <color> text: dark ? #ededef : #18181b;
     out property <color> muted: dark ? #a1a1a8 : #5c5c63;
@@ -178,10 +181,13 @@ component ToolbarChip inherits Pressable {
     in property <bool> emphasized;
     in property <bool> open;
     height: 32px;
+    // Size to the label; layouts otherwise hand chips the toolbar's spare
+    // width, which would swallow presses meant to drag the window.
+    width: chip-layout.preferred-width;
     border-radius: 8px;
     background: root.open ? Theme.fill : root.has-hover ? Theme.hover : transparent;
 
-    HorizontalLayout {
+    chip-layout := HorizontalLayout {
         padding-left: 8px;
         padding-right: 8px;
         spacing: 6px;
@@ -498,6 +504,7 @@ export component LauncherWindow inherits Window {
     callback panel-adjust(string, int);
     callback panel-activate-highlighted();
     callback panel-adjust-highlighted(int);
+    callback begin-window-drag();
     callback hold-to-talk-pressed();
     callback hold-to-talk-released();
     callback show-error-details();
@@ -535,6 +542,9 @@ export component LauncherWindow inherits Window {
     in property <string> submission-notice-tone;
     in property <bool> submitting;
     in property <string> launcher-font-family;
+    // Set once the window has been placed on screen; later shows keep the
+    // position, including one the user dragged it to.
+    in-out property <bool> window-placed;
     in property <float> animation-opacity: 1.0;
     in property <float> animation-scale: 1.0;
     in property <duration> animation-duration: 0ms;
@@ -613,6 +623,17 @@ export component LauncherWindow inherits Window {
         shell-focus := FocusScope {
             forward-focus: prompt-input;
             focus-on-tab-navigation: false;
+            focus-on-click: false;
+
+            // Dragging any empty part of the composer moves the window, as in
+            // Spotlight. Controls above it take their own clicks.
+            TouchArea {
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                        root.begin-window-drag();
+                    }
+                }
+            }
 
             key-pressed(event) => {
                 if (event.text == Key.Escape) {

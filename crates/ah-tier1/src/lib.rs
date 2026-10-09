@@ -623,6 +623,7 @@ pub struct LauncherController {
     visible: Arc<AtomicBool>,
     audio_controller: Arc<Mutex<Option<AudioEntryController>>>,
     configure_native_window: bool,
+    window_drag_requests: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[doc(hidden)]
@@ -903,6 +904,21 @@ impl LauncherController {
             }
         });
 
+        let weak_for_drag = ui.as_weak();
+        let window_drag_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let drag_requests = Arc::clone(&window_drag_requests);
+        ui.on_begin_window_drag(move || {
+            use slint::winit_030::WinitWindowAccessor;
+            drag_requests.fetch_add(1, Ordering::Relaxed);
+            if let Some(ui) = weak_for_drag.upgrade() {
+                ui.window().with_winit_window(|window| {
+                    // Unsupported on some platforms; the window then stays
+                    // put.
+                    let _ = window.drag_window();
+                });
+            }
+        });
+
         ui.on_show_error_details(|| {
             // TODO(launch-error-details): show the full failure (daemon
             // startup output, RPC error chain, log path) behind the concise
@@ -947,6 +963,7 @@ impl LauncherController {
             visible,
             audio_controller,
             configure_native_window,
+            window_drag_requests,
         })
     }
 
@@ -1168,6 +1185,11 @@ impl LauncherController {
             self.ui.get_workspace_label().to_string(),
             self.ui.get_manager_label().to_string(),
         )
+    }
+
+    #[doc(hidden)]
+    pub fn window_drag_requests_for_test(&self) -> usize {
+        self.window_drag_requests.load(Ordering::Relaxed)
     }
 
     #[doc(hidden)]
@@ -1826,10 +1848,19 @@ fn apply_launcher_animation_effect(
                 return Err(err).context("failed to show launcher window");
             }
             configure_launcher_visuals(ui);
-            if configure_native_window {
+            if configure_native_window && !ui.get_window_placed() {
                 place_launcher_window(ui.window());
+                ui.set_window_placed(true);
             }
             if configure_native_window {
+                let translucent = native_window::supports_vibrancy();
+                ui.global::<Theme>().set_translucent(translucent);
+                if translucent {
+                    use slint::winit_030::WinitWindowAccessor;
+                    // Blur what is behind the window, as Spotlight does; the
+                    // card is drawn translucent on top of it.
+                    ui.window().with_winit_window(|window| window.set_blur(true));
+                }
                 if let Err(err) = native_window::configure_launcher_window(ui.window()) {
                     recover_hidden_after_animation_error(ui, visible, animation);
                     return Err(err);
@@ -4217,6 +4248,11 @@ mod native_window {
         Ok(())
     }
 
+    /// Whether the launcher draws a translucent card over a native blur.
+    pub fn supports_vibrancy() -> bool {
+        true
+    }
+
     unsafe fn configure_ns_window(ns_window: *mut Object) {
         let style_mask: NSUInteger = msg_send![ns_window, styleMask];
         let _: () = msg_send![
@@ -4250,6 +4286,14 @@ mod native_window {
 
     pub fn configure_launcher_window(_window: &slint::Window) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    // TODO(launcher-blur): Windows 11 (Mica/acrylic through DWM) and KDE
+    // (org_kde_kwin_blur) can blur behind the window too; until wired, the
+    // card stays opaque there (specs/Slint-Tier1-Launcher-PRD.md, Visual
+    // Requirements).
+    pub fn supports_vibrancy() -> bool {
+        false
     }
 }
 

@@ -780,3 +780,34 @@ fn mic_button_drives_hold_to_talk_commands() {
         ]
     );
 }
+
+#[test]
+fn pressing_empty_composer_space_starts_a_window_drag() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    controller.show().expect("show launcher");
+    controller.set_prompt_text_for_test("move me");
+    let height = controller.window_logical_height_for_test();
+    let press = |x: f32, y: f32| {
+        let position = slint::LogicalPosition::new(x, y);
+        controller.window().dispatch_event(WindowEvent::PointerPressed {
+            position,
+            button: slint::platform::PointerEventButton::Left,
+        });
+        controller.window().dispatch_event(WindowEvent::PointerReleased {
+            position,
+            button: slint::platform::PointerEventButton::Left,
+        });
+    };
+
+    // Empty margins: above the prompt text and below the toolbar controls.
+    press(320.0, 6.0);
+    press(320.0, height - 4.0);
+    assert_eq!(controller.window_drag_requests_for_test(), 2);
+
+    // The Chat segment is a control; it switches mode instead of dragging.
+    press(100.0, height - 28.0);
+    assert_eq!(controller.window_drag_requests_for_test(), 2);
+    assert_eq!(controller.launcher_mode_for_test(), LauncherMode::WebChat);
+}
