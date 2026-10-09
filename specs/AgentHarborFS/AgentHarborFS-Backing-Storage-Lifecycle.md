@@ -435,7 +435,7 @@ Before this section existed, neither held on Windows: the interpose sandbox back
 
 | Owner                                                  | `<name>`                                                       |
 | ------------------------------------------------------ | -------------------------------------------------------------- |
-| `ah agent sandbox` on Windows (interpose daemon)       | `interpose-sessions/agentharborfs-interpose-backstore-<token>` |
+| `ah sandbox` on Windows (interpose daemon)             | `interpose-sessions/agentharborfs-interpose-backstore-<token>` |
 | `agentharborfs-winfsp-host` without `--backstore-root` | `<workspace-leaf>-<hash>.host-<token>`                         |
 
 An explicit `--backstore-root` (or `AH_AGENTHARBORFS_BACKSTORE_ROOT`) belongs to whoever supplied it: it is used verbatim, unleased, and never removed.
@@ -453,7 +453,7 @@ Implementation: `crates/agentharborfs-core/src/session_backstore.rs`.
 
 ### Who sweeps
 
-- every `ah agent sandbox` session start on Windows, before allocating its own backstore (`<base>` and `<base>/interpose-sessions`);
+- every `ah sandbox` session start on Windows, before allocating its own backstore (`<base>` and `<base>/interpose-sessions`);
 - every `agentharborfs-winfsp-host` start that allocates a session backstore;
 - every drop of a private `ah_fs_snapshots::winfsp_host::WinFspHost`, after the host has exited — so tests and tools that start a private host leave nothing behind.
 

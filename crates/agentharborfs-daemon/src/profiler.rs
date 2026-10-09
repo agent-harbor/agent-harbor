@@ -109,7 +109,7 @@ pub fn record(op_name: String, duration: Duration) {
     // requests we rewrite the file with the current aggregates.  The
     // file is at `<TEMP>/agentharborfs-daemon-profile.txt` so the bench
     // harness (or a human) can read it after the daemon dies.  The
-    // threshold is small enough that even a short `ah agent sandbox`
+    // threshold is small enough that even a short `ah sandbox`
     // invocation (which issues ~50-100 requests for trivial commands)
     // produces a populated file.
     if total_count.is_multiple_of(32) {

@@ -7,9 +7,9 @@
 //! Spec: `specs/REST-Service/Direct-Sandbox-Launch.md`.
 //!
 //! No test doubles: every test runs the real `ah` binary, lets
-//! `ah agent sandbox --via-daemon` auto-start a real, isolated per-user daemon
+//! `ah sandbox --via-daemon` auto-start a real, isolated per-user daemon
 //! (its own pid file, control socket, DB and ledger under a temp dir), and
-//! launches jobs into real `ah agent sandbox` sandboxes. The raw REST calls go
+//! launches jobs into real `ah sandbox` sandboxes. The raw REST calls go
 //! to that same daemon.
 //!
 //! Each test writes its full diagnostic trail to a unique log file under
@@ -267,7 +267,7 @@ fn job_request(name: &str, argv: &[&str]) -> CreateSandboxJobRequest {
 
 /// The probe every launch path runs: it reports what the sandbox lets it see
 /// of a marker process on the host, whether it can signal it, echoes stdin,
-/// and exits 3. (`ah agent sandbox` reports any failing command as exit 1 —
+/// and exits 3. (`ah sandbox` reports any failing command as exit 1 —
 /// its stable CLI contract — so every path must observe 1, with the probe's
 /// own code in the launcher's stderr.)
 const PROBE: &str = r#"
@@ -301,19 +301,12 @@ async fn t_ah_rest_direct_launch() {
     ];
 
     // ---- 1. direct (in-process) CLI path ------------------------------------
-    let mut direct_args = vec!["agent", "sandbox", "--mode", "static", "--no-escape", "--"];
+    let mut direct_args = vec!["sandbox", "--mode", "static", "--no-escape", "--"];
     direct_args.extend_from_slice(&probe_argv);
     let direct = h.run_ah(&direct_args, "stdin-line\n");
 
     // ---- 2. CLI via the (auto-started) daemon -------------------------------
-    let mut via_args = vec![
-        "agent",
-        "sandbox",
-        "--via-daemon",
-        "--job-name",
-        "cli-probe",
-        "--",
-    ];
+    let mut via_args = vec!["sandbox", "--via-daemon", "--job-name", "cli-probe", "--"];
     via_args.extend_from_slice(&probe_argv);
     let via = h.run_ah(&via_args, "stdin-line\n");
     if !h.pid_file().exists() {
@@ -453,7 +446,6 @@ async fn t_ah_rest_direct_launch() {
     // `--detach` shares the path and returns the job immediately.
     let (code, out) = h.run_ah(
         &[
-            "agent",
             "sandbox",
             "--detach",
             "--job-name",
@@ -487,7 +479,7 @@ async fn t_ah_rest_direct_launch() {
 async fn t_ah_rest_direct_launch_isolation() {
     let mut h = Harness::new("t_ah_rest_direct_launch_isolation");
     // Bring the daemon up through the CLI path (auto-daemonize).
-    let (code, _) = h.run_ah(&["agent", "sandbox", "--via-daemon", "--", "true"], "");
+    let (code, _) = h.run_ah(&["sandbox", "--via-daemon", "--", "true"], "");
     assert_eq!(code, 0);
 
     // Same-port illusion: two concurrent jobs bind the same TCP and UDP port,
@@ -633,7 +625,7 @@ print(f"tcp={tcp} udp={udp}", flush=True)
 #[tokio::test(flavor = "multi_thread")]
 async fn t_ah_rest_direct_launch_fs_isolation() {
     let mut h = Harness::new("t_ah_rest_direct_launch_fs_isolation");
-    let (code, _) = h.run_ah(&["agent", "sandbox", "--via-daemon", "--", "true"], "");
+    let (code, _) = h.run_ah(&["sandbox", "--via-daemon", "--", "true"], "");
     assert_eq!(code, 0);
     let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
     let marker = format!("ah-sbj-escape-{}", std::process::id());

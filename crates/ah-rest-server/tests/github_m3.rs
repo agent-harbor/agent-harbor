@@ -147,7 +147,7 @@ fn issue_comment_envelope(issue_number: u32, delivery_seed: u64) -> serde_json::
 /// 2. Webhook returns 200 (the delivery was queued for retry).
 /// 3. POST a SECOND webhook delivery: the handler observes the install
 ///    is paused and queues this one too (no dispatcher invocation).
-/// 4. Wait ~2 s for the pause window to expire.
+/// 4. End the pause window (driven, not slept on).
 /// 5. Trigger the sweeper: both queued deliveries are drained and
 ///    re-dispatched, and the outbox grows to 2 calls.
 #[tokio::test(flavor = "multi_thread")]
@@ -269,8 +269,15 @@ async fn github_secondary_rate_limit_pause_and_resume() {
         "no successful post_issue_comment before pause expires"
     );
 
-    // --- Wait for the pause window to expire. ---
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // --- End the pause window. ---
+    // Expiry is driven, not waited for. The recorded deadline is whole-second
+    // Unix time, so a fixed sleep is either shorter than the window (the
+    // sweeper then finds nothing to do) or longer than it needs to be, and in
+    // between the background sweeper can drain the queue this test is about to
+    // inspect. `expire_pause_now` moves the deadline into the past and leaves
+    // the queue alone; the sweeper below still reaches it through its own
+    // expiry check.
+    pause_state.expire_pause_now(INSTALLATION_ID);
 
     // Drive one sweeper tick deterministically.  The production
     // sweeper also runs in the background, but we trigger it here so

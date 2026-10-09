@@ -139,6 +139,39 @@ impl ResourceProvider for CachingResourceProvider {
         Ok(resources)
     }
 
+    async fn inventory_targets(
+        &self,
+        deployment_id: &str,
+        targets: &[String],
+    ) -> Result<Vec<DiscoveredResource>> {
+        // A cached scan is a FULL one, so filtering it answers a targeted
+        // question exactly and for free.
+        if let Some(full) = self
+            .cached
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_ref()
+            .filter(|c| c.deployment_id == deployment_id)
+            .map(|c| c.resources.clone())
+        {
+            return Ok(full
+                .into_iter()
+                .filter(|resource| targets.contains(&resource.identity))
+                .collect());
+        }
+        // Otherwise delegate — and deliberately do NOT store the answer. A
+        // scoped result describes only the names the caller asked about, so
+        // caching it would make the next `inventory()` serve a silently
+        // truncated scan: the M4 -> M3 -> M10 startup passes share one cache,
+        // and a truncated hit there would empty `classify`'s
+        // `unknown_resources` for every later pass that reuses it.
+        self.inner.inventory_targets(deployment_id, targets).await
+    }
+
+    fn startup_inventory_scope(&self, intents: &[ReestablishTarget]) -> Option<Vec<String>> {
+        self.inner.startup_inventory_scope(intents)
+    }
+
     async fn destroy(&self, target: &DiscoveredResource) -> Result<DestroyOutcome> {
         let outcome = self.inner.destroy(target).await?;
         if outcome == DestroyOutcome::Destroyed {
@@ -223,6 +256,9 @@ mod tests {
     /// Fake provider with scripted mutation outcomes + an inventory call counter.
     struct FakeProvider {
         inventories: AtomicUsize,
+        /// Targeted queries, counted apart from full scans so a test can tell
+        /// which kind of question reached the substrate.
+        scoped_queries: AtomicUsize,
         rows: Mutex<Vec<DiscoveredResource>>,
         destroy_outcome: Mutex<DestroyOutcome>,
         reestablish_outcome: Mutex<ReestablishOutcome>,
@@ -233,6 +269,7 @@ mod tests {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 inventories: AtomicUsize::new(0),
+                scoped_queries: AtomicUsize::new(0),
                 rows: Mutex::new(Vec::new()),
                 destroy_outcome: Mutex::new(DestroyOutcome::AlreadyGone),
                 reestablish_outcome: Mutex::new(ReestablishOutcome::NoHandleNeeded),
@@ -287,6 +324,22 @@ mod tests {
             Ok(self.rows.lock().expect("rows").clone())
         }
 
+        async fn inventory_targets(
+            &self,
+            _deployment_id: &str,
+            targets: &[String],
+        ) -> Result<Vec<DiscoveredResource>> {
+            self.scoped_queries.fetch_add(1, Ordering::SeqCst);
+            Ok(self
+                .rows
+                .lock()
+                .expect("rows")
+                .iter()
+                .filter(|r| targets.contains(&r.identity))
+                .cloned()
+                .collect())
+        }
+
         async fn destroy(&self, _target: &DiscoveredResource) -> Result<DestroyOutcome> {
             Ok(*self.destroy_outcome.lock().expect("destroy"))
         }
@@ -331,6 +384,13 @@ mod tests {
         }
         async fn inventory(&self, deployment_id: &str) -> Result<Vec<DiscoveredResource>> {
             self.0.inventory(deployment_id).await
+        }
+        async fn inventory_targets(
+            &self,
+            deployment_id: &str,
+            targets: &[String],
+        ) -> Result<Vec<DiscoveredResource>> {
+            self.0.inventory_targets(deployment_id, targets).await
         }
         async fn destroy(&self, target: &DiscoveredResource) -> Result<DestroyOutcome> {
             self.0.destroy(target).await
@@ -468,6 +528,71 @@ mod tests {
         cached.destroy_all(&[target()]).await.expect("destroy_all");
         cached.inventory("d1").await.expect("rescan");
         assert_eq!(fake.inventories.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_scoped_answer_is_never_cached_as_a_full_inventory() {
+        // The M4 -> M3 -> M10 startup passes share ONE cache. If a scoped
+        // answer were stored in it, every later pass would be served a
+        // silently truncated scan and `classify`'s `unknown_resources` would
+        // come back empty for all of them.
+        let fake = FakeProvider::new();
+        *fake.rows.lock().expect("rows") = vec![
+            FakeProvider::row("tank/known"),
+            FakeProvider::row("tank/stranger"),
+        ];
+        let cached = CachingResourceProvider::new(Box::new(SharedFake(fake.clone())));
+
+        let scoped = cached
+            .inventory_targets("d1", &["tank/known".to_string()])
+            .await
+            .expect("scoped");
+        assert_eq!(scoped.len(), 1);
+
+        let full = cached.inventory("d1").await.expect("full");
+        assert_eq!(
+            full.iter().map(|r| r.identity.as_str()).collect::<Vec<_>>(),
+            vec!["tank/known", "tank/stranger"],
+            "a later full inventory must still see resources no scoped call named"
+        );
+        assert_eq!(
+            fake.scoped_queries.load(Ordering::SeqCst),
+            1,
+            "the scoped call must reach the substrate as a targeted query"
+        );
+        assert_eq!(
+            fake.inventories.load(Ordering::SeqCst),
+            1,
+            "the scoped call must not have primed the cache with its own answer, so the \
+             later full inventory had to scan"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cached_full_scan_answers_a_scoped_question_without_rescanning() {
+        let fake = FakeProvider::new();
+        *fake.rows.lock().expect("rows") = vec![
+            FakeProvider::row("tank/known"),
+            FakeProvider::row("tank/stranger"),
+        ];
+        let cached = CachingResourceProvider::new(Box::new(SharedFake(fake.clone())));
+
+        cached.inventory("d1").await.expect("prime");
+        let scoped = cached
+            .inventory_targets("d1", &["tank/known".to_string()])
+            .await
+            .expect("scoped from cache");
+
+        assert_eq!(
+            scoped.iter().map(|r| r.identity.as_str()).collect::<Vec<_>>(),
+            vec!["tank/known"]
+        );
+        assert_eq!(fake.inventories.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake.scoped_queries.load(Ordering::SeqCst),
+            0,
+            "a cached full scan answers the targeted question without touching the substrate"
+        );
     }
 
     #[tokio::test]

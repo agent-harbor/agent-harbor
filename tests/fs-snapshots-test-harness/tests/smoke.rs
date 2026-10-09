@@ -950,7 +950,7 @@ fn agentharborfs_interpose_handles_git_init_without_segfault() -> anyhow::Result
             daemon_guard.log_path().display()
         ));
 
-        // Let `ah agent sandbox` auto-mount the workspace, matching bench-nim's
+        // Let `ah sandbox` auto-mount the workspace, matching bench-nim's
         // first-use path. `git init` traverses the system template directory and
         // therefore exercises the historical DIR*/readdir crash boundary.
         let result = run_subprocess_with_timeout_quiet(
@@ -983,7 +983,7 @@ fn agentharborfs_interpose_handles_git_init_without_segfault() -> anyhow::Result
                 cmd
             },
             Duration::from_secs(90),
-            "ah agent sandbox --fs-snapshots agentharborfs-interpose -- bash -c 'git init -q'",
+            "ah sandbox --fs-snapshots agentharborfs-interpose -- bash -c 'git init -q'",
         );
 
         match &result {

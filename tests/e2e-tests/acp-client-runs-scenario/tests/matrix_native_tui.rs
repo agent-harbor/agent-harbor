@@ -734,19 +734,28 @@ fn ahr_recognized_question(
 ///     "Implementing JWT authentication" to `notes.md` (a filesystem effect that
 ///     only occurs if Codex received the answer and continued).
 ///
-/// # Honest status
+/// # Outcomes
 ///
-/// Native Codex's `request_user_input` is Plan-mode-only. The scenario launches
-/// Codex normally, so whether the real terminal renders the selection list at
-/// all is agent-behaviour-dependent (the M1 native recognizers were authored
-/// from captures, not yet validated against every real build). This test
-/// genuinely spawns real Codex under the production recorder and:
-///   - PASSES when the real terminal renders the question AND the same Codex
-///     continues past the answer (both evidence signals present); else
-///   - records a tracked skip with the captured `.ahr` terminal as evidence and
-///     the precise blocker (real Codex did not render / continue). It never fakes
-///     the continuation. A proxy/PTY timeout under host load is a contention
-///     flake — re-run isolated `--test-threads 1` at low load.
+/// The scenario drives Codex into Plan mode through the capability model
+/// before the scripted turn, so `request_user_input` is available and both
+/// signals are expected. Every outcome other than "rendered AND continued" is
+/// a FAILURE with the captured `.ahr` terminal as evidence; the continuation
+/// is never faked, and nothing here is recorded as a tracked skip.
+///
+/// Those outcomes used to be skips, which is how the Codex 0.154.0 title race
+/// stayed invisible: the title request is issued CONCURRENTLY with the real
+/// turn and, because its wrapper embeds the user prompt verbatim while
+/// `user_input_text_matches` matches with `contains`, it consumed the scripted
+/// answer. Codex then reported `task_complete last_agent_message: null`, the
+/// post-answer `runCmd` never ran, and this test recorded "rendered but did
+/// not continue" as a tracked skip instead of a defect. The proxy now
+/// classifies that request as utility traffic
+/// (`is_codex_task_title_request`), so the continuation is genuinely
+/// reachable and its absence is a real finding.
+///
+/// The only legitimate skip left is the binary-availability gate. A proxy/PTY
+/// timeout under host load is a contention flake — re-run isolated
+/// `--test-threads 1` at low load.
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_native_tui_question_real_agent_mock_llm_only() -> Result<()> {
     init_logging();
@@ -799,12 +808,12 @@ async fn e2e_native_tui_question_real_agent_mock_llm_only() -> Result<()> {
     }
 
     if let Err(error) = drive_result {
-        skip!(&format!(
+        anyhow::bail!(
             "real Codex native-TUI spawn/drive under `ah agent record` did not complete \
              (proxy/PTY under host load, or native Codex could not be driven): {error}. Re-run \
              in isolation with --test-threads 1 to distinguish a contention flake from a genuine \
              blocker."
-        ));
+        );
     }
 
     // Reconstruct the REAL Codex terminal from the recorder's .ahr and run the
@@ -848,30 +857,34 @@ async fn e2e_native_tui_question_real_agent_mock_llm_only() -> Result<()> {
         (Some(question), false) => {
             // The real terminal rendered a recognizable question (detection half
             // proven on real output), but the same Codex did not reach the
-            // post-answer step. Do not fake the continuation.
-            skip!(&format!(
+            // post-answer step. Do not fake the continuation, and do not hide it
+            // as a skip: with the title request classified as utility traffic
+            // the post-answer turn is served, so this is a defect.
+            anyhow::bail!(
                 "Real Codex rendered a recognizable native-TUI question (prompt={:?}) and the \
                  recorder pipe injected the answer, but the same Codex did not reach the \
-                 post-answer scenario step (notes.md unchanged). This is an agent-continuation \
-                 blocker, not a pipe-wiring gap — the production recorder pipe detected + \
-                 answered on real output. Re-run isolated at low load to rule out a timeout.",
+                 post-answer scenario step (notes.md unchanged). The production recorder pipe \
+                 detected + answered on real output, so this is an agent-continuation blocker, \
+                 not a pipe-wiring gap. Check the persisted request log for an unclassified \
+                 tool-less side request that consumed the continuation (the proxy warns when \
+                 one advances playback). Re-run isolated at low load to rule out a timeout.",
                 question.prompt
-            ));
+            );
         }
         (None, _) => {
-            // Genuine finding: native Codex did not render a recognizable
-            // request_user_input selection list under the recorder (Plan-mode
-            // entry for native Codex is not established; the native recognizers
-            // are not yet validated against this real build — M13).
-            skip!(&format!(
+            // Native Codex did not render a recognizable request_user_input
+            // selection list under the recorder. The scenario's `enterPlanMode`
+            // resolves to Codex's real native entry, so the tool IS available
+            // and this is a defect in the drive or the recognizer, not an
+            // inapplicable cell.
+            anyhow::bail!(
                 "Real Codex native TUI did not render a recognizable request_user_input question \
-                 under the production `ah agent record` pipe (native Plan-mode entry is not \
-                 established for native Codex, and the native recognizer is not yet validated \
-                 against this build — Agent-Question-Automation M13). The recorder pipe IS wired \
-                 into the production path (`--native-tui-auto-answer`); it had no recognizable \
-                 question to answer. Captured {} .ahr terminal bytes.",
+                 under the production `ah agent record` pipe. The recorder pipe IS wired into \
+                 the production path (`--native-tui-auto-answer`); it had no recognizable \
+                 question to answer, so either the scripted question never reached Codex or the \
+                 native recognizer does not match this build. Captured {} .ahr terminal bytes.",
                 terminal_bytes.len()
-            ));
+            );
         }
     }
 }
@@ -3082,33 +3095,31 @@ async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
         "RA-Cursor native-TUI consent scenario not found"
     );
 
-    // Working dir MUST be under an Agent-Harbor isolation-pattern path
-    // (`/tmp/ah-zfs-clones/…`) so `ah agent start`'s `is_already_isolated_workspace`
-    // returns true and it SKIPS `ah branch create` workspace prep — otherwise it
-    // materializes a FRESH temp workspace and runs cursor THERE (not in our dir),
-    // so cursor's self-exec'd marker would land somewhere we don't assert on, and
-    // the pre-seeded workspace-trust marker would target the wrong directory.
-    // Verified first-hand by decoding an earlier run's .ahr (cursor ran in a
-    // different `/tmp/.tmpXXXX` and rendered a Workspace-Trust prompt for it).
-    let work_root = std::path::PathBuf::from("/tmp/ah-zfs-clones")
-        .join(format!("ra-cursor-{}", uuid::Uuid::new_v4().as_simple()));
-    // Name the path on failure: this root is shared with the ZFS-clone mount
-    // namespace, so a stale root-owned mount parent surfaces here as EPERM.
-    // (Seen 2026-09-28: a leaked branch-clone mount left /tmp/ah-zfs-clones
-    // root-owned and every RA-Cursor run died with a bare os error 13.)
-    std::fs::create_dir_all(&work_root).with_context(|| {
-        format!(
-            "create RA-Cursor work root {} (check for a stale root-owned /tmp/ah-zfs-clones mount parent)",
-            work_root.display()
-        )
-    })?;
-    struct DirGuard(std::path::PathBuf);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _work_guard = DirGuard(work_root.clone());
+    // Working dir MUST be under an Agent-Harbor isolation-pattern path so `ah
+    // agent start`'s `is_already_isolated_workspace` returns true and it SKIPS
+    // `ah branch create` workspace prep — otherwise it materializes a FRESH temp
+    // workspace and runs cursor THERE (not in our dir), so cursor's self-exec'd
+    // marker would land somewhere we don't assert on, and the pre-seeded
+    // workspace-trust marker would target the wrong directory. Verified
+    // first-hand by decoding an earlier run's .ahr (cursor ran in a different
+    // `/tmp/.tmpXXXX` and rendered a Workspace-Trust prompt for it).
+    //
+    // `is_already_isolated_workspace` matches the pattern as a SUBSTRING, so the
+    // root is built inside this test's own temp directory. It used to be
+    // `/tmp/ah-zfs-clones/<id>`, which is the PRIVILEGED fs-snapshots daemon's
+    // clone mount root: the daemon creates that directory as root (0755) the
+    // first time it mounts a clone, after which no unprivileged process can
+    // create anything under it, and this test died at `create_dir_all` with a
+    // bare EPERM for every run on that host — 2026-09-28 and again in the
+    // 2026-10-02 full run, where the parent was still root-owned four days
+    // later. An unprivileged test has no business writing into root's mount
+    // namespace; `/.cache/ah/zfs/` is the user-owned isolation pattern and needs
+    // no shared parent at all. Keep the leaf short: the recorder puts sockets
+    // near the working dir and `sun_path` is 108 bytes.
+    let work_tmp = tempfile::tempdir().context("create RA-Cursor temp root")?;
+    let work_root = work_tmp.path().join(".cache/ah/zfs/w");
+    std::fs::create_dir_all(&work_root)
+        .with_context(|| format!("create RA-Cursor work root {}", work_root.display()))?;
     let ahr_path = work_root.join("cursor_consent.ahr");
     // cursor self-execs the gated command LOCALLY in the recorder working dir
     // (workspace prep skipped), so the marker lands directly here.

@@ -64,8 +64,18 @@ fn campaign_plans(root: &Path) -> Vec<PathBuf> {
 /// The TypeScript parser's view of every plan, as `{file: [["id","status"],…]}`.
 ///
 /// Run in ONE node process rather than one per file: the point of the exercise
-/// is that these files are large, and paying node's startup eighty-four times
+/// is that these files are large, and paying node's startup a hundred times
 /// would make the test slow enough that someone would be tempted to delete it.
+///
+/// Inside that process the work is spread over worker threads, because the
+/// TypeScript parser builds a full org AST and manages about 150 KB/s: the
+/// corpus is 3.3 MB today, which is 35s of parsing on one thread, and the
+/// corpus only ever grows. Serially this test crossed the suite's 60s wall and
+/// timed out. The comparison is unchanged — every plan is still parsed by both
+/// implementations — but the wall time now falls as cores rise instead of
+/// rising with the number of campaigns, which is the only version of this test
+/// that stays viable. Slices are packed largest-file-first onto the least
+/// loaded worker, since the per-file cost spans two orders of magnitude.
 fn typescript_milestones(root: &Path) -> serde_json::Value {
     let parser = root.join("js-libs/milestones-file/dist/index.js");
     assert!(
@@ -83,19 +93,52 @@ fn typescript_milestones(root: &Path) -> serde_json::Value {
         r#"
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { availableParallelism } from 'node:os';
 import { pathToFileURL } from 'node:url';
+import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 
 const [parserPath, specsDir] = process.argv.slice(2);
-const { parseStatusFile } = await import(pathToFileURL(parserPath).href);
 
-const out = {};
-for (const name of fs.readdirSync(specsDir).sort()) {
-  if (!name.endsWith('.milestones.org')) continue;
-  const content = fs.readFileSync(path.join(specsDir, name), 'utf-8');
-  const plan = parseStatusFile(content, { requireProseSections: false });
-  out[name] = plan.milestones.map(m => [m.id, m.status]);
+async function parseSlice(names) {
+  const { parseStatusFile } = await import(pathToFileURL(parserPath).href);
+  const out = {};
+  for (const name of names) {
+    const content = fs.readFileSync(path.join(specsDir, name), 'utf-8');
+    const plan = parseStatusFile(content, { requireProseSections: false });
+    out[name] = plan.milestones.map(m => [m.id, m.status]);
+  }
+  return out;
 }
-process.stdout.write(JSON.stringify(out));
+
+if (!isMainThread) {
+  parentPort.postMessage(await parseSlice(workerData.names));
+} else {
+  const names = fs.readdirSync(specsDir).sort().filter(n => n.endsWith('.milestones.org'));
+  // Largest first onto the least loaded slice: one 700 KB plan costs more than
+  // the fifty smallest together, so an even split by count would leave one
+  // worker holding most of the wall time.
+  const sized = names
+    .map(n => ({ n, size: fs.statSync(path.join(specsDir, n)).size }))
+    .sort((a, b) => b.size - a.size);
+  const workers = Math.max(1, Math.min(availableParallelism(), names.length, 8));
+  const slices = Array.from({ length: workers }, () => []);
+  const load = new Array(workers).fill(0);
+  for (const { n, size } of sized) {
+    let k = 0;
+    for (let i = 1; i < workers; i++) if (load[i] < load[k]) k = i;
+    slices[k].push(n);
+    load[k] += size;
+  }
+  const parsed = await Promise.all(slices.map(sliceNames => new Promise((resolve, reject) => {
+    const worker = new Worker(new URL(import.meta.url), {
+      workerData: { names: sliceNames },
+      argv: process.argv.slice(2),
+    });
+    worker.once('message', value => { resolve(value); worker.terminate(); });
+    worker.once('error', reject);
+  })));
+  process.stdout.write(JSON.stringify(Object.assign({}, ...parsed)));
+}
 "#,
     )
     .expect("write the driver script");

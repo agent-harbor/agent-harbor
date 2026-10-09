@@ -538,10 +538,12 @@ async fn run_neovim_json(
                 &stderr,
             )?;
             bail!(
-                "Neovim timed out after {:?}; log: {} ({} bytes)",
+                "Neovim timed out after {:?}; log: {} ({} bytes){}{}",
                 timeout,
                 log.display(),
-                std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+                std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0),
+                ide_e2e_harness::editor_output_excerpt("Neovim stderr", &stderr),
+                ide_e2e_harness::editor_output_excerpt("Neovim stdout", &stdout)
             );
         }
     };

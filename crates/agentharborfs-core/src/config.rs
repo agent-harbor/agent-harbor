@@ -1001,7 +1001,7 @@ pub struct InterposeConfig {
     ///
     /// The CLI's Windows interpose launch path also honours the
     /// `AGENTHARBORFS_INTERPOSE_SAFETY_NET` env var, which overrides this
-    /// config field for the lifetime of a single `ah agent sandbox`
+    /// config field for the lifetime of a single `ah sandbox`
     /// invocation: `0`/`false`/`off` disables the safety net, anything
     /// else (or unset) leaves the config-derived value in effect.
     #[serde(default = "default_true")]

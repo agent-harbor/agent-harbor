@@ -6,7 +6,7 @@
 //!
 //! ## What this test exercises
 //!
-//! The sandbox host launches the immediate child of `ah agent sandbox`
+//! The sandbox host launches the immediate child of `ah sandbox`
 //! (typically `bash.exe`) via `DetourCreateProcessWithDllsW`, which
 //! injects the shim DLL.  Without propagation, that child's own spawns
 //! (e.g. `bash -c "<probe>"` spawns `<probe>.exe` as a grandchild) do

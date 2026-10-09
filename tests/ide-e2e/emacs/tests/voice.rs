@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio as StdStdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use ide_e2e_harness::{ScenarioHarness, resolve_or_build_workspace_binary};
@@ -436,9 +436,10 @@ fn extract_marked_json(stdout: &str) -> Result<Value> {
 
 fn prepare_workspace(name: &str) -> Result<String> {
     let suffix = format!(
-        "fi{}-{}",
+        "fi{}-{}-{}",
         std::process::id(),
-        WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
     );
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
         .or_else(|_| {
@@ -459,6 +460,14 @@ fn prepare_workspace(name: &str) -> Result<String> {
                 .into_owned()
         });
     let workspace = PathBuf::from(runtime_dir).join("ah3").join(format!("{name}-{suffix}"));
+    // Integration-test binaries have independent counters and run
+    // concurrently, and PIDs are reused across runs, so the timestamp is what
+    // keeps one binary from reusing another run's directory. A reused
+    // workspace still holds the previous run's `.status.org` with M1 marked
+    // completed; the loop driver loads it, finds no incomplete milestone and
+    // finishes with zero sessions, which silently skips the feedback round
+    // trip this test exists to prove. Start from a pristine directory.
+    let _ = std::fs::remove_dir_all(&workspace);
     std::fs::create_dir_all(workspace.join("src"))
         .with_context(|| format!("creating {}", workspace.display()))?;
     std::fs::write(
