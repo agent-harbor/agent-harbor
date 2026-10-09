@@ -161,7 +161,7 @@ A handful of additional top-level directories (`.agentharborfs-runtime/`, `.agen
 
 ### Crate inventory (every workspace crate)
 
-The workspace contains **157 crates** under `crates/`, plus the dedicated `bins/cloud-worker` binary, the commercial submodule's three `platform/crates/*` crates, and the test-only crates under `tests/*` (see the "Test harnesses" section). Each entry below has a one-line description sourced from the crate's `Cargo.toml` description field or its `//!` lib.rs header.
+The workspace contains **194 crates** under `crates/` (its members there, as `cargo metadata --no-deps` lists them; four crate directories that are not members are not counted: three commented out of `[workspace] members`, such as `crates/ah-tui-test`, and `crates/ah-acp-mock-client`, which is not listed), plus the dedicated `bins/cloud-worker` binary, the commercial submodule's three `platform/crates/*` crates, and the test-only crates under `tests/*` (see the "Test harnesses" section). Each entry below has a one-line description sourced from the crate's `Cargo.toml` description field or its `//!` lib.rs header.
 
 #### 1. CLI & front-end (`ah` binary surface)
 

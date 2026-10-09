@@ -39,10 +39,10 @@ Here is why conventional tools fail modern agentic development:
 - **The Generic Sandbox Limitation**: Bubblewrap's network isolation is binary: either `--unshare-net` (complete disconnection from the internet) or ambient host networking. If disconnected, basic package downloads (`pip install`, `npm install`, `cargo fetch`) fail immediately. In practice, operators leave networking wide open, allowing prompt injections to exfiltrate company source code or API keys.
 - **Agent Harbor Solution**: Agent Harbor deploys an **in-netns filtering DNS resolver** and dynamic nftables firewall sets (`toFQDN`). The sandbox strictly blocks link-local addresses, cloud metadata endpoints (`169.254.169.254`), and internal LAN subnets. Only authorized domain names resolve; as CDNs rotate IP addresses, the firewall dynamically tracks them. Runtime domain requests can be granted on-the-fly via the Egress Broker.
 
-### 4. Broken Developer Tooling: The `NO_NEW_PRIVS` Impasse
+### 4. Broken Developer Tooling: Nested Tooling Wired by Hand
 
-- **The Generic Sandbox Limitation**: Bubblewrap permanently sets `PR_SET_NO_NEW_PRIVS` and strips ambient capabilities. As a result, setuid binaries cannot operate. When an agent tries to run rootless container engines (Podman, Docker-rootless) or build tools that configure subordinate UIDs (`newuidmap`), the kernel rejects execution with `Operation not permitted`. Furthermore, Bubblewrap's default `--tmpfs /tmp` destroys sockets and overlays placed in temporary paths.
-- **Agent Harbor Solution**: Agent Harbor natively manages Linux user namespaces, subordinate UID/GID mappings, and exposes `/dev/fuse` and `/dev/kvm` when permitted (`--allow-containers`, `--allow-kvm`), allowing agents to run containerized integration tests, compilation toolchains, and nested microVMs without giving them root on the host.
+- **The Generic Sandbox Limitation**: Like every hardened sandbox, Agent Harbor's included, Bubblewrap runs the workload with `PR_SET_NO_NEW_PRIVS` and without capabilities, so setuid helpers such as `sudo` or `newuidmap` cannot gain privileges inside it. That is the right default, but Bubblewrap stops there. Whatever a nested container engine or VM needs (`/dev/fuse` for `fuse-overlayfs`, `/dev/kvm`, an identity that tools resolving `getpwuid` accept) must be assembled from individual flags for each tool, and a hand-written `--tmpfs /tmp` hides any socket or mount the caller placed under the host's `/tmp`.
+- **Agent Harbor Solution**: Agent Harbor keeps the same hardening, because it is what stops a setuid binary from regaining privileges inside the sandbox, and turns what nested tooling needs into explicit, tested opt-ins. `--allow-containers` exposes `/dev/fuse`, and rootless Podman runs containers inside the sandbox (with `--cgroups=disabled` in a static-mode sandbox, whose cgroupfs stays read-only). `--allow-kvm` exposes `/dev/kvm`. The launcher maps the user's real UID and GID from outside the sandbox, plus a subordinate ID for the namespace root when `/etc/subuid` and `/etc/subgid` assign one. The private `/tmp` carries the sandbox's own mounts across it. Agents can run containerized integration tests, compilation toolchains and nested microVMs without root on the host, and a privileged command goes through the audited Sudo Broker instead of a setuid binary.
 
 ### 5. Lack of Host Resource Ceilings (Fork-Bombs & Memory Exhaustion)
 
@@ -53,18 +53,18 @@ Here is why conventional tools fail modern agentic development:
 
 ## 3. Head-to-Head Comparison Matrix
 
-| Capability / Requirement                          | Unsandboxed Host                                        | Generic Bubblewrap (`bwrap`)       | Standard Docker Container               | **Agent Harbor Sandbox**                                                    |
-| :------------------------------------------------ | :------------------------------------------------------ | :--------------------------------- | :-------------------------------------- | :-------------------------------------------------------------------------- |
-| **Primary Architecture**                          | Ambient Host Execution                                  | User Namespace CLI Wrapper         | OCI Container Engine                    | **In-House Native Kernel Architecture (`sandbox-core`)**                    |
-| **Workspace Startup Overhead**                    | 0 ms (raw host)                                         | 50–200 ms (static mounts)          | 2–10 seconds (daemon spawn)             | **< 10 ms (CoW Snapshot)**                                                  |
-| **Interactive Dynamic Permission Gating**         | ❌ None                                                 | ❌ Unsupported (Static cBPF only)  | ❌ Unsupported                          | ✅ **Yes (`SECCOMP_RET_USER_NOTIF` + atomic descriptor injection)**         |
-| **Time-Travel & Instant Rollback**                | ❌ Git reset only (loses uncommitted files & processes) | ❌ None                            | ⚠️ Slow (`docker commit` / rebuild)     | ✅ **Yes (CoW Snapshots + Session Recording Branching)**                    |
-| **Network Egress Control**                        | ❌ Full ambient network                                 | ❌ Binary (all or loopback only)   | ⚠️ Static IP/port rules via bridge      | ✅ **In-Netns DNS Filtering + Dynamic nftables (`toFQDN`) + Egress Broker** |
-| **Cloud Metadata Protection (`169.254.169.254`)** | ❌ Exposed to prompt injection                          | ❌ Exposed if network is on        | ⚠️ Requires custom iptables on host     | ✅ **Default Deny (Metadata & LAN unreachable)**                            |
-| **Cgroups v2 Resource Ceilings**                  | ❌ None                                                 | ❌ None (zero cgroup integration)  | ✅ Available via Docker flags           | ✅ **Native cgroups v2 (pids, memory, cpu, swap throttling)**               |
-| **Rootless Nested Containers (`podman`)**         | ✅ Allowed                                              | ❌ Broken by `PR_SET_NO_NEW_PRIVS` | ⚠️ Requires privileged Docker-in-Docker | ✅ **Supported (`--allow-containers`, `/dev/fuse`, subuid mapping)**        |
-| **Audited Scoped Privilege Escalation**           | ❌ Ambient `sudo` (high risk)                           | ❌ Broken (capabilities dropped)   | ❌ Container root != host root          | ✅ **Supported via Sudo Broker (on-the-fly human approval + audit log)**    |
-| **Cross-Platform Parity**                         | Local OS                                                | Linux only                         | Heavy on macOS/Win (VM overhead)        | ✅ **Unified CLI & Engine across Linux, macOS, and Windows**                |
+| Capability / Requirement                          | Unsandboxed Host                                        | Generic Bubblewrap (`bwrap`)      | Standard Docker Container               | **Agent Harbor Sandbox**                                                    |
+| :------------------------------------------------ | :------------------------------------------------------ | :-------------------------------- | :-------------------------------------- | :-------------------------------------------------------------------------- |
+| **Primary Architecture**                          | Ambient Host Execution                                  | User Namespace CLI Wrapper        | OCI Container Engine                    | **In-House Native Kernel Architecture (`sandbox-core`)**                    |
+| **Workspace Startup Overhead**                    | 0 ms (raw host)                                         | 50–200 ms (static mounts)         | 2–10 seconds (daemon spawn)             | **< 10 ms (CoW Snapshot)**                                                  |
+| **Interactive Dynamic Permission Gating**         | ❌ None                                                 | ❌ Unsupported (Static cBPF only) | ❌ Unsupported                          | ✅ **Yes (`SECCOMP_RET_USER_NOTIF` + atomic descriptor injection)**         |
+| **Time-Travel & Instant Rollback**                | ❌ Git reset only (loses uncommitted files & processes) | ❌ None                           | ⚠️ Slow (`docker commit` / rebuild)     | ✅ **Yes (CoW Snapshots + Session Recording Branching)**                    |
+| **Network Egress Control**                        | ❌ Full ambient network                                 | ❌ Binary (all or loopback only)  | ⚠️ Static IP/port rules via bridge      | ✅ **In-Netns DNS Filtering + Dynamic nftables (`toFQDN`) + Egress Broker** |
+| **Cloud Metadata Protection (`169.254.169.254`)** | ❌ Exposed to prompt injection                          | ❌ Exposed if network is on       | ⚠️ Requires custom iptables on host     | ✅ **Default Deny (Metadata & LAN unreachable)**                            |
+| **Cgroups v2 Resource Ceilings**                  | ❌ None                                                 | ❌ None (zero cgroup integration) | ✅ Available via Docker flags           | ✅ **Native cgroups v2 (pids, memory, cpu, swap throttling)**               |
+| **Rootless Nested Containers (`podman`)**         | ✅ Allowed                                              | ⚠️ Hand-wired (`/dev/fuse`, ...)  | ⚠️ Requires privileged Docker-in-Docker | ✅ **Supported (`--allow-containers`, `/dev/fuse`, subuid mapping)**        |
+| **Audited Scoped Privilege Escalation**           | ❌ Ambient `sudo` (high risk)                           | ❌ Broken (capabilities dropped)  | ❌ Container root != host root          | ✅ **Supported via Sudo Broker (on-the-fly human approval + audit log)**    |
+| **Cross-Platform Parity**                         | Local OS                                                | Linux only                        | Heavy on macOS/Win (VM overhead)        | ✅ **Unified CLI & Engine across Linux, macOS, and Windows**                |
 
 ---
 
@@ -99,13 +99,13 @@ Here is why conventional tools fail modern agentic development:
 **Answer**: Bubblewrap was designed as a lightweight sandbox for desktop applications (like sandboxing Evince or Flatpak apps), not for interactive AI developer agents.
 
 - Bubblewrap lacks **cgroups v2** (making fork-bombs and memory exhaustion impossible to prevent natively).
-- Bubblewrap's `PR_SET_NO_NEW_PRIVS` prevents nested container builds (like `podman` or `docker-rootless`).
+- Bubblewrap leaves nested container builds (like `podman` or `docker-rootless`) to flags wired by hand: it sets `PR_SET_NO_NEW_PRIVS`, as Agent Harbor does, so nothing inside can elevate, and exposes no `/dev/fuse` unless asked. Agent Harbor's `--allow-containers` is a tested setup for them.
 - Bubblewrap has **no syscall notification mechanism** (`SECCOMP_RET_USER_NOTIF`), making interactive on-demand path approval impossible.
   Agent Harbor's custom engine directly orchestrates Linux namespaces, seccomp notify loops, and cgroups v2 to give agents full developer autonomy while keeping the host completely secure.
 
 ### Q3: "Does Agent Harbor work on macOS and Windows as well as Linux?"
 
-**Answer**: Yes. While generic Linux tools like Bubblewrap and Firejail are strictly Linux-only, Agent Harbor delivers a consistent CLI ([`ah sandbox`](specs/CLI/sandbox.md)) and isolation abstraction across all major platforms:
+**Answer**: Yes. While generic Linux tools like Bubblewrap and Firejail are strictly Linux-only, Agent Harbor delivers a consistent CLI ([`ah sandbox`](../specs/CLI/sandbox.md)) and isolation abstraction across all major platforms:
 
 - **Linux**: Linux namespaces, cgroups v2, dynamic seccomp-bpf, and nftables DNS filtering.
 - **macOS**: Apple Seatbelt SBPL profiles, EndpointSecurity monitoring, and FSKit/AgentHarborFS integration.

@@ -630,9 +630,14 @@ one answer 503 until that wiring lands.
   and a minimal `/dev`; a run past its timeout and every run of a
   torn-down handle are killed with their whole sandbox.
 - **Handles.** The handle kind is `linux-native:<profile>` and its
-  `workspace_path` is the canonical workspace. A workspace that
-  another user could replace (wrong owner, or writable by group or
-  others without the sticky bit) is refused.
+  `workspace_path` is the canonical workspace. The workspace is pinned
+  when `provision` or `adopt` validates it: every command mounts that
+  very directory, and fails closed if the path no longer reaches it
+  ([Local Sandboxing on Linux § 29](Sandboxing/Local-Sandboxing-on-Linux.md#29-session-sandboxes-delegated-agent-sessions),
+  "Workspace pinning"), so a workspace swapped after validation is
+  never written. A workspace that another user could replace (wrong
+  owner, or writable by group or others without the sticky bit) is
+  refused, since that user could make the session's commands fail.
 - **Adoption.** The session row is input, not authority. Before an
   `Active` row is reused, the manager calls `adopt` with the agent's
   current `sandbox_profile_id` and the workspace root; the provisioner

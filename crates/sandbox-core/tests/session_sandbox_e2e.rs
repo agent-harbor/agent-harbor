@@ -11,6 +11,9 @@
 //!
 //! - the root filesystem is read-only (`EROFS`) outside the single writable
 //!   workspace, and the host is left untouched;
+//! - the workspace is pinned at validation: one renamed away and replaced by
+//!   a symlink or another directory fails the launch closed and is never
+//!   written;
 //! - only the bubblewrap provider's read-only set is visible: host files
 //!   and every host daemon socket under `/run` are hidden (a read-only mount
 //!   does not stop `connect(2)`), `/dev` is a minimal tree with a private
@@ -1350,6 +1353,98 @@ async fn session_setup_failure_is_reported_on_stderr() {
         ),
         "stderr must name the setup failure and the missing workspace {}",
         path.display()
+    );
+}
+
+/// The workspace is pinned when the sandbox is validated: a workspace
+/// renamed away and replaced afterwards, by a symlink to another directory
+/// or by another directory, is never written. The launch fails closed with
+/// a setup error naming the workspace (both through the default working
+/// directory and an absolute path), and the swap target stays empty. Once
+/// the original is back at its path, commands run in it again. Before the
+/// pinning, the sandbox bound whatever the path resolved to at launch, and
+/// the writes landed in the swap target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_workspace_swapped_after_validation_is_never_written() {
+    let mut log = TestLog::new("session_workspace_swapped_after_validation_is_never_written");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let root = tempfile::TempDir::new().expect("root");
+    let root = std::fs::canonicalize(root.path()).expect("canonical root");
+    let ws = root.join("workspace");
+    std::fs::create_dir(&ws).expect("create workspace");
+    let sandbox = isolated_sandbox(&ws, &[]);
+    let moved = root.join("validated-moved-away");
+    let target = root.join("swap-target");
+    std::fs::create_dir(&target).expect("create swap target");
+    let entries = |dir: &Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|it| it.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default()
+    };
+    let script = format!(
+        "echo relative > marker-relative; echo absolute > '{}/marker-absolute'; echo RAN",
+        ws.display()
+    );
+
+    std::fs::rename(&ws, &moved).expect("rename the workspace away");
+    std::os::unix::fs::symlink(&target, &ws).expect("symlink in its place");
+    for swap in ["symlink to another directory", "another directory"] {
+        if swap == "another directory" {
+            std::fs::remove_file(&ws).expect("remove the symlink");
+            std::fs::rename(&target, &ws).expect("move the other directory in");
+        }
+        let output = sandbox.run(&sh(&script), Some(Duration::from_secs(60))).await.expect("run");
+        log.record(swap, &output);
+        let target_now = if swap == "another directory" {
+            &ws
+        } else {
+            &target
+        };
+        check!(
+            log,
+            entries(target_now).is_empty(),
+            "{swap}: the sandbox wrote into the swap target: {:?}",
+            entries(target_now)
+        );
+        check!(
+            log,
+            !output.success() && !output.stdout_lossy().contains("RAN"),
+            "{swap}: the launch must fail closed"
+        );
+        check!(
+            log,
+            output.stderr_lossy().lines().any(|l| l.starts_with("agent-harbor sandbox: ")
+                && l.contains(&*ws.to_string_lossy())
+                && l.contains("no longer the directory that was validated")),
+            "{swap}: stderr must name the swapped workspace"
+        );
+        check!(
+            log,
+            entries(&moved).is_empty(),
+            "{swap}: nothing may run, so nothing is written: {:?}",
+            entries(&moved)
+        );
+    }
+
+    // The validated directory back at its path: commands run in it again.
+    std::fs::rename(&ws, &target).expect("move the other directory out");
+    std::fs::rename(&moved, &ws).expect("move the workspace back");
+    let output = sandbox.run(&sh(&script), Some(Duration::from_secs(60))).await.expect("run");
+    log.record("restored", &output);
+    check!(log, output.success(), "the restored workspace must work");
+    let mut written = entries(&ws);
+    written.sort();
+    check!(
+        log,
+        written == ["marker-absolute", "marker-relative"],
+        "the restored workspace must hold the writes: {written:?}"
+    );
+    check!(
+        log,
+        entries(&target).is_empty(),
+        "the swap target stays empty"
     );
 }
 

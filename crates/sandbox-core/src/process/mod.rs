@@ -59,6 +59,9 @@ mod fs_policy;
 /// Hosts-only name resolution for offline sandboxes: a synthesized
 /// `/etc/hosts` is the only name source the guest has.
 pub mod hosts_only;
+/// Writable directories pinned by descriptor at validation and mounted only
+/// after their identity is verified in the sandbox (no swap window).
+mod pinned;
 /// The sandbox setup in a freshly executed, single-threaded helper process
 /// (the fork-safety boundary of [`ProcessManager`]).
 mod setup_helper;
@@ -73,6 +76,7 @@ mod supervised;
 /// delaying the reported outcome.
 const SETUP_LOG_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
+pub use pinned::PinnedDirectory;
 pub use supervised::{SandboxOutput, SandboxedChild};
 
 /// The caller's host identity, captured in the parent *before* forking.
@@ -154,6 +158,10 @@ struct LaunchOptions {
     /// where the kernel still allows `TIOCSTI` (`dev.tty.legacy_tiocsti`;
     /// always before Linux 6.2), type commands for the user's shell.
     minimal_dev: bool,
+    /// Binds of a directory onto itself that are made only from the
+    /// directory pinned when it was validated (see [`pinned`] and
+    /// [`ProcessManager::with_pinned_bind`]), never by resolving the path.
+    pinned_binds: Vec<pinned::PinnedBind>,
 }
 
 /// Everything computed in the parent before forking that the children need.
@@ -1223,6 +1231,45 @@ impl ProcessManager {
         self
     }
 
+    /// Mount the bind of `dir`'s path onto itself (which must be one of the
+    /// filesystem configuration's `bind_mounts`, with source and target
+    /// equal) from the directory `dir` pinned, never by path: inside the
+    /// sandbox's mount namespace the path must still lead, without a
+    /// symlink, to the very directory `dir` holds open, which is then bound,
+    /// re-opened writable when the tree is sealed, and entered as the working
+    /// directory through a verified descriptor. Otherwise the launch fails
+    /// closed. The manager keeps `dir` open; the descriptor crosses into the
+    /// setup helper only and never reaches the workload. See [`pinned`].
+    pub fn with_pinned_bind(mut self, dir: &PinnedDirectory) -> Self {
+        self.launch_options.pinned_binds.push(pinned::PinnedBind::new(dir));
+        self
+    }
+
+    /// The pinned bind whose target is `path`, if any.
+    fn pinned_bind_for(&self, path: &std::path::Path) -> Option<&pinned::PinnedBind> {
+        self.launch_options.pinned_binds.iter().find(|bind| bind.target == path)
+    }
+
+    /// Verify, right before the workload executes, that every pinned path
+    /// still reaches its pinned directory, then close the inherited pinned
+    /// descriptors (the workload must not hold them).
+    fn verify_and_release_pinned_binds(&self) -> Result<()> {
+        let verified = self
+            .launch_options
+            .pinned_binds
+            .iter()
+            .try_for_each(|bind| bind.open_verified().map(drop));
+        self.release_pinned_binds();
+        verified
+    }
+
+    /// Close the pinned descriptors this setup process inherited.
+    fn release_pinned_binds(&self) {
+        for bind in &self.launch_options.pinned_binds {
+            bind.close();
+        }
+    }
+
     /// Select how the target process obtains its initial environment.
     pub fn with_environment_policy(mut self, policy: ProcessEnvironmentPolicy) -> Self {
         self.environment_policy = policy;
@@ -1389,6 +1436,25 @@ impl ProcessManager {
             prepared.syscall_filter = Some(Self::compile_syscall_filter()?);
         }
 
+        // A pinned bind replaces how one configured bind of a directory onto
+        // itself is made; anything else is a caller error, refused rather
+        // than ignored (which would mount the path unverified).
+        for bind in &self.launch_options.pinned_binds {
+            let target = bind.target.to_str();
+            let configured = self.filesystem_config.as_ref().is_some_and(|fs| {
+                fs.bind_mounts
+                    .iter()
+                    .any(|(source, t)| Some(t.as_str()) == target && source == t)
+            });
+            if !configured || !self.namespace_config.as_ref().is_some_and(|c| c.mount_ns) {
+                return Err(Error::Config(format!(
+                    "pinned bind {} needs a mount namespace and a bind of the path onto itself \
+                     in the filesystem configuration",
+                    bind.target.display()
+                )));
+            }
+        }
+
         Ok(prepared)
     }
 
@@ -1512,6 +1578,7 @@ impl ProcessManager {
         };
         let mut keep_fds = vec![child_to_parent_write, parent_to_child_read, fds.log];
         keep_fds.extend(self.config.resolver_control_fd);
+        keep_fds.extend(self.launch_options.pinned_binds.iter().map(|bind| bind.fd));
         let setup_exec = match setup_helper::SetupExec::prepare(
             &setup_helper::SetupPayload::new(
                 self,
@@ -2984,6 +3051,15 @@ impl ProcessManager {
             let source_path = Path::new(source);
             let target_path = Path::new(target);
 
+            // A pinned directory is bound only from its verified descriptor,
+            // and a failure is fatal: it is a writable area whose path may
+            // have been swapped since it was validated (see `pinned`).
+            if let Some(bind) = self.pinned_bind_for(target_path) {
+                bind.bind_onto_itself(None)?;
+                info!("Bound pinned directory {} onto itself", target);
+                continue;
+            }
+
             // Use metadata() instead of exists() so we can surface the
             // *actual* error reason (EACCES vs ENOENT vs EIO).  An
             // EACCES reported as "does not exist" wasted significant
@@ -3604,6 +3680,10 @@ impl ProcessManager {
         use std::path::Path;
 
         if let Some(dir) = &self.config.working_dir {
+            // A pinned directory is entered through its verified descriptor.
+            if let Some(bind) = self.pinned_bind_for(Path::new(dir)) {
+                return bind.enter().map(|()| Some(dir.into()));
+            }
             return std::env::set_current_dir(dir).map(|()| Some(dir.into())).map_err(|e| {
                 Error::Execution(format!("Failed to set working directory to {dir}: {e}"))
             });
@@ -3625,7 +3705,11 @@ impl ProcessManager {
             if !dir.is_absolute() {
                 continue;
             }
-            match std::env::set_current_dir(dir) {
+            let entered = match self.pinned_bind_for(dir) {
+                Some(bind) => bind.enter(),
+                None => std::env::set_current_dir(dir).map_err(Error::from),
+            };
+            match entered {
                 Ok(()) => {
                     debug!(dir = %dir.display(), "entered the working directory in the sandbox view");
                     return Ok(Some(dir.to_path_buf()));
@@ -3695,6 +3779,53 @@ impl ProcessManager {
 
 #[cfg(test)]
 mod tests {
+
+    /// A pinned bind only replaces how a configured bind of a directory onto
+    /// itself is made, in a mount namespace. Without such a bind, with a bind
+    /// from another source, or without a mount namespace, the launch is
+    /// refused before forking rather than mounting the path unverified.
+    #[test]
+    fn pinned_binds_need_a_matching_self_bind_and_a_mount_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path()).unwrap();
+        let path_str = path.to_str().unwrap().to_string();
+        let pinned = PinnedDirectory::open(&path).expect("pin");
+        let with_ns = || {
+            ProcessManager::new().with_namespace_config(NamespaceConfig {
+                user_ns: true,
+                mount_ns: true,
+                ..NamespaceConfig::default()
+            })
+        };
+        let fs = |binds: Vec<(String, String)>| sandbox_fs::FilesystemConfig {
+            readonly_paths: Vec::new(),
+            bind_mounts: binds,
+            working_dir: None,
+            overlay_paths: Vec::new(),
+            blacklist_paths: Vec::new(),
+            session_state_dir: None,
+            static_mode: false,
+        };
+        let refused = |manager: ProcessManager| matches!(manager.prepare_launch(), Err(Error::Config(m)) if m.contains("pinned bind"));
+        assert!(refused(with_ns().with_pinned_bind(&pinned)));
+        assert!(refused(
+            with_ns()
+                .with_filesystem_config(fs(vec![("/elsewhere".into(), path_str.clone())]))
+                .with_pinned_bind(&pinned)
+        ));
+        assert!(refused(
+            ProcessManager::new()
+                .with_filesystem_config(fs(vec![(path_str.clone(), path_str.clone())]))
+                .with_pinned_bind(&pinned)
+        ));
+        assert!(
+            with_ns()
+                .with_filesystem_config(fs(vec![(path_str.clone(), path_str)]))
+                .with_pinned_bind(&pinned)
+                .prepare_launch()
+                .is_ok()
+        );
+    }
 
     /// `/etc/subuid` parsing: matches by name or numeric uid, skips comments,
     /// blank and malformed lines, and picks the first match. The selected

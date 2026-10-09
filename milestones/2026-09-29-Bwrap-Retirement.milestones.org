@@ -104,7 +104,7 @@
 
     - test_name: no_setup_descriptor_reaches_the_workload
       file: crates/sandbox-core/tests/fork_safety_e2e.rs
-      description: A workload launched through exec_as_pid1_status (no close_inherited_fds) lists its /proc/self/fd and holds none of the descriptors handed to the helper across its execve (payload memfd, sync pipes, log pipe, resolver control channel). Fails (resolver socket and log pipe inherited) without the helper re-marking them close-on-exec.
+      description: A workload launched through exec_as_pid1_status (no close_inherited_fds) lists its /proc/self/fd and holds none of the descriptors handed to the helper across its execve (payload memfd, sync pipes, log pipe, resolver control channel, and, since the workspace-pinning follow-up, the descriptor of a pinned writable directory, which the test also binds). Fails (resolver socket and log pipe inherited) without the helper re-marking them close-on-exec; fails (the pinned directory inherited) when the helper neither re-marks nor closes the pinned descriptor.
       status: passing
 
     - test_name: a_stray_setup_request_is_refused_before_main
@@ -446,8 +446,23 @@
 
     - test_name: native_workspace_replaceable_by_other_users_is_refused
       file: crates/ah-delegated-agent-session/src/sandbox.rs
-      description: With the workspace root's mode set to 0777, 0770 or 0757 (another user could rename the workspace and swap in a symlink before the next launch bind-mounts it by path), provision and adopt are both refused with the reason; with 1777 (sticky) both succeed. Sabotage-checked: dropping the mode check fails it.
+      description: With the workspace root's mode set to 0777, 0770 or 0757 (another user could rename the workspace and swap in a symlink, which since the workspace pinning fails the session's later launches rather than redirecting them), provision and adopt are both refused with the reason; with 1777 (sticky) both succeed. Sabotage-checked: dropping the mode check fails it.
       status: passing
+
+    - test_name: native_workspace_swapped_after_provisioning_is_never_written
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: After provision, the workspace is renamed away and replaced first by a symlink to another directory, then by another directory; a command writing relative to its default working directory and by the workspace's absolute path fails closed both times and writes nothing in the swap target (or anywhere). With the original moved back, the same handle runs again and the writes land in it. Fails (both markers written into the swap target) when sandbox-core launches without the pinned bind, which is the behaviour before the fix.
+      status: passing (2026-10-09)
+
+    - test_name: session_workspace_swapped_after_validation_is_never_written
+      file: crates/sandbox-core/tests/session_sandbox_e2e.rs
+      description: The same swap at the SessionSandbox level; the setup-failure line names the workspace and says it is no longer the validated directory (ELOOP for the symlink, a device/inode mismatch for the other directory). Fails (writes in the swap target) against the HEAD sandbox-core and sandbox-fs sources.
+      status: passing (2026-10-09)
+
+    - test_name: verification_follows_the_directory_not_the_path
+      file: crates/sandbox-core/src/process/pinned.rs
+      description: A pinned directory verifies while its path is unchanged and is refused once the path names a symlink or another directory; the descriptor keeps naming the original after a rename. Its sibling `pinning_refuses_symlinks_and_relative_paths` refuses a symlink in any component, a relative path and a file.
+      status: passing (2026-10-09)
 
     - test_name: failed_session_insert_tears_down_the_provisioned_sandbox
       file: crates/ah-delegated-agent-session/tests/lifecycle_integration.rs
@@ -510,15 +525,40 @@
       deprecated bwrap provisioner (stateless, as before) accepts a handle whose kind is
       `linux-bwrap:<expected profile>` and whose workspace is under the root, and refuses ids it
       retired (its pre-existing retired-id set is removed with it in M4).
-    - Workspace trust: sandbox-core bind-mounts the workspace by path at every launch, so the
-      path is resolved again long after validation, and whoever can rename the workspace or an
-      ancestor could swap in a symlink and redirect the only writable bind. `provision` and
-      `adopt` therefore refuse a workspace not owned by the server's effective user, or with an
-      ancestor owned by another user than it or root, or writable by group or others without the
-      sticky bit (OpenSSH `StrictModes` style; ACLs are not inspected). That leaves the window
-      only to principals that already hold the server's authority; closing it outright means
-      sandbox-core mounting the workspace from a descriptor opened at validation, outside this
-      milestone.
+    - Workspace trust: sandbox-core used to bind-mount the workspace by path at every launch,
+      so the path was resolved again long after validation, and whoever could rename the
+      workspace or an ancestor could swap in a symlink and redirect the only writable bind.
+      `provision` and `adopt` therefore refuse a workspace not owned by the server's effective
+      user, or with an ancestor owned by another user than it or root, or writable by group or
+      others without the sticky bit (OpenSSH `StrictModes` style; ACLs are not inspected).
+    - Workspace swap window, closed (2026-10-09 follow-up). `SessionSandbox::new` pins each
+      writable path: `PinnedDirectory` (`crates/sandbox-core/src/process/pinned.rs`) opens the
+      canonical path with `openat2(O_PATH|O_DIRECTORY|O_CLOEXEC, RESOLVE_NO_SYMLINKS)` and
+      records the descriptor's device and inode; the `SessionSandbox` (so the provisioner's
+      `NativeSession`) holds it for the handle's lifetime. `ProcessManager::with_pinned_bind`
+      passes the descriptor to the setup helper like the other inherited descriptors: close-on-exec
+      cleared only in the forked child before it executes the helper, set again by the helper on
+      entry, and closed by the PID-namespace init once the mount tree is final and by the first
+      child after the second fork. Mounting from the supervisor's descriptor is impossible:
+      `open_tree(OPEN_TREE_CLONE)` and a `/proc/self/fd/N` bind both fail with `EINVAL` for a
+      descriptor opened in another mount namespace (checked on this host, Linux 6.12, with a
+      probe that unshares a user and mount namespace). So inside the sandbox's namespace the
+      helper walks the path with `RESOLVE_NO_SYMLINKS`, requires the reached directory's device
+      and inode to equal the pinned descriptor's (`fstat` of the inherited descriptor, not a
+      payload value), and then uses that verified descriptor for everything that used the path:
+      the initial bind (`open_tree(fd, "", CLONE|RECURSIVE|EMPTY_PATH)` + `move_mount` with
+      both `EMPTY_PATH` flags), the re-open after sealing (the same, with `mount_setattr`
+      clearing `RDONLY` on the detached clone before it is attached, so nothing else can be made
+      writable) and the working directory (`fchdir`). Check and use are one descriptor. Right
+      before `execve` the helper verifies the identity once more. Any mismatch aborts the setup
+      with the `agent-harbor sandbox:` line naming the path; nothing runs. Kernel: `openat2` is
+      5.6+, and `open_tree`/`move_mount`/`mount_setattr` were already required (5.12+, §
+      "Kernel requirements" of the Linux spec). `ensure_workspace_is_not_replaceable` now reads
+      the pinned directory's owner from the descriptor and verifies the path still reaches the
+      pinned directory after the ancestor checks; `adopt` runs it after `SessionSandbox::new`
+      (same refusals and messages as before). The StrictModes check stays: a principal that can
+      rename the workspace can no longer redirect the bind, but it could still make every later
+      command of the session fail.
     - `SessionManager::get_or_create_session` adopts an unexpired Active row's handle (against
       the agent's `sandbox_profile_id` and the manager's `workspace_root`) before touching and
       returning it, so a session survives a process restart. A refused (or undecodable) handle is
@@ -614,6 +654,12 @@
     - crates/ah-delegated-agent-session/tests/native_session_restart_integration.rs
     - crates/ah-delegated-agent-session/tests/lifecycle_integration.rs
     - crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
+    - crates/sandbox-core/src/process/pinned.rs
+    - crates/sandbox-core/src/session.rs
+    - crates/sandbox-core/src/process/setup_helper.rs
+    - crates/sandbox-core/src/process/mod.rs
+    - crates/sandbox-core/src/process/fs_policy.rs
+    - crates/sandbox-fs/src/mount_api.rs
 
 ** M3: Delegated Agent Session Test Suite Migration
    :PROPERTIES:
@@ -966,7 +1012,8 @@
       branch) moved them to `crates/sandbox-third-party-profile`; its measurement and
       gate tables keep the old crate name on purpose, as the record of what was run.
 
-    The other `ah-vm-recipe` results, resolved in the strict review:
+    The other `ah-vm-recipe` results, resolved in the strict review (and the two timeouts in the
+    2026-10-09 follow-up, below):
     - `dependency_context_carries_the_vendored_yarn_release` and
       `production_recipe_dependency_inputs_match_tracked_files` failed in the
       implementation run because the `agent-harbor-public` submodule was not initialized
@@ -974,7 +1021,12 @@
       (run directly from the test binary, 103 s), but under nextest they exceed the default
       60 s bound and time out. A `HEAD` worktree without the M4 changes, with both
       submodules initialized, times out the same way, so this is pre-existing and not
-      M4's; neither test touches a sandbox.
+      M4's; neither test touches a sandbox. Follow-up (2026-10-09): each materializes the
+      dependency context of the real repository once per dependency-first recipe (three), ~32 s
+      a capture; `--profile single` measured 96.4 s and 101.8 s. `.config/nextest.toml` now
+      gives exactly these two a `slow-timeout` of 10 x 60 s (beside the existing override for
+      the capture-heavy lib tests; the global bound is unchanged), and both pass under
+      `scripts/run-test-suite.sh cargo nextest run -p ah-vm-recipe`.
     - `nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget` builds the shipped
       image from the flake's Git source, which did not contain the new crates while they
       were untracked (`failed to load manifest for workspace member
@@ -1020,6 +1072,7 @@
     - crates/sandbox-seccomp/src/deny_risky_filter.rs
     - crates/ah-delegated-agent-session/src/sandbox.rs
     - crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+    - .config/nextest.toml
 
 ** M5: Specification and Documentation Reconciliation
    :PROPERTIES:
@@ -1125,6 +1178,23 @@
       tests, all passed, plus the pre-existing `#[ignore]`d
       `test_sandbox_blocks_ptrace_by_default`.
 
+    Follow-up (2026-10-09), two stale statements the strict review left:
+    - `specs/Repository-Layout.md` said the workspace has 157 crates under `crates/`. It has
+      194: the workspace members there, as `cargo metadata --no-deps` lists them (198
+      directories hold a `Cargo.toml`; three are commented out of `[workspace] members` and
+      `crates/ah-acp-mock-client` is not listed there at all). The
+      sentence now says how it is counted. The inventory below it still lacks 41 of the 194
+      (newer crates such as `ah-egress-broker`, `ah-sudo-broker`, `ah-source-snapshot`); its
+      "every workspace crate" heading predates them.
+    - `docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md` blamed bubblewrap's
+      `PR_SET_NO_NEW_PRIVS` for breaking nested containers, but every sandbox-core launch sets
+      it too (`run_sandbox_setup`, before the workload's `execve`). Section 4, the comparison
+      row and the Q2 bullet now say both set it, and that the difference is what each wires up
+      for nested tooling (`--allow-containers` exposing `/dev/fuse`, `--allow-kvm`, the
+      host-side UID mapping, the private `/tmp` carrying the sandbox's mounts). The file has
+      no `Local-Sandboxing-on-Linux.status.md` link; its one broken link was
+      `specs/CLI/sandbox.md` (relative to `docs/`), now `../specs/CLI/sandbox.md`.
+
 *** Key Source Files
     - specs/Sandboxing/Local-Sandboxing-on-Linux.md
     - specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
@@ -1132,5 +1202,6 @@
     - specs/Delegated-Agent-Layer.md
     - specs/Sandbox-Profiles.md
     - docs/Component-Architecture.md
+    - docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md
     - .cspell.json
     - .vale/config/dictionaries/en_custom.dic

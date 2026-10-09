@@ -22,7 +22,13 @@
 //! - **Filesystem.** The host tree is sealed read-only (static mode of
 //!   `sandbox-fs`): a write anywhere but the writable paths fails with
 //!   `EROFS`. Each writable path is bind-mounted onto itself read-write, so
-//!   the workspace is shared with the host. Of the read-only tree, only the
+//!   the workspace is shared with the host. Writable paths are pinned when
+//!   the configuration is validated ([`PinnedDirectory`]): every launch
+//!   mounts, re-opens and enters exactly the directories that were
+//!   validated, and fails closed if a path no longer reaches its directory
+//!   (renamed away, or swapped for a symlink or another directory), so a
+//!   path swap between validation and launch cannot redirect the writable
+//!   bind. Of the read-only tree, only the
 //!   [`readable_paths`](SessionSandboxConfig::readable_paths) are visible;
 //!   by default that is the set the bubblewrap provider bound
 //!   ([`DEFAULT_SESSION_READABLE_PATHS`]), so `/home`, `/root`, `/var`,
@@ -62,8 +68,8 @@ use crate::Result;
 use crate::error::Error;
 use crate::namespaces::NamespaceConfig;
 use crate::process::{
-    ProcessConfig, ProcessEnvironmentPolicy, ProcessManager, SandboxOutput, SandboxedChild,
-    hosts_only,
+    PinnedDirectory, ProcessConfig, ProcessEnvironmentPolicy, ProcessManager, SandboxOutput,
+    SandboxedChild, hosts_only,
 };
 
 /// The `PATH` a session command gets when its environment does not set one:
@@ -262,15 +268,20 @@ impl SessionCommand {
 /// Holds no processes itself and is cheap to share: every
 /// [`spawn`](Self::spawn) or [`run`](Self::run) builds a fresh sandbox, which
 /// is torn down when its command exits, is killed, or its [`SandboxedChild`]
-/// is dropped.
+/// is dropped. It holds a descriptor of each writable directory (see
+/// [`pinned_writable_paths`](Self::pinned_writable_paths)), closed when the
+/// last clone is dropped.
 #[derive(Debug, Clone)]
 pub struct SessionSandbox {
     config: SessionSandboxConfig,
+    /// One per writable path, in the same order.
+    pinned: Vec<PinnedDirectory>,
 }
 
 impl SessionSandbox {
     /// Validate `config`. The writable paths are canonicalized (so they must
-    /// exist), every path must be absolute, readable paths must be real
+    /// exist) and pinned (opened, so every launch uses these very
+    /// directories), every path must be absolute, readable paths must be real
     /// locations outside the writable paths, hidden paths must not be
     /// symlinks, and host names must be valid exact names.
     pub fn new(mut config: SessionSandboxConfig) -> Result<Self> {
@@ -299,6 +310,13 @@ impl SessionSandbox {
             }
             *path = canonical;
         }
+        // Opened by the canonical path, which has no symlink in it: a swap
+        // since it was resolved fails here rather than pinning the swap.
+        let pinned = config
+            .writable_paths
+            .iter()
+            .map(|path| PinnedDirectory::open(path))
+            .collect::<Result<Vec<_>>>()?;
         for path in &config.hidden_paths {
             if !sandbox_fs::policy::is_normalized_absolute(path) {
                 return Err(Error::Config(format!(
@@ -351,12 +369,27 @@ impl SessionSandbox {
             hosts_only::render_hosts_file(resolvable_hosts)
                 .map_err(|e| Error::Config(format!("invalid resolvable host: {e}")))?;
         }
-        Ok(Self { config })
+        Ok(Self { config, pinned })
     }
 
     /// The validated configuration (writable paths canonicalized).
     pub fn config(&self) -> &SessionSandboxConfig {
         &self.config
+    }
+
+    /// The writable directories as pinned by [`new`](Self::new), in the
+    /// order of the configuration's `writable_paths`. Their metadata is that
+    /// of the validated directories, whatever their paths name now.
+    pub fn pinned_writable_paths(&self) -> &[PinnedDirectory] {
+        &self.pinned
+    }
+
+    /// Check that every writable path still reaches, without a symlink, the
+    /// directory pinned for it. Launches check this themselves (and fail
+    /// closed); a caller that validates the paths further (ownership, say)
+    /// calls it afterwards to know that it validated the pinned directories.
+    pub fn verify_writable_paths(&self) -> Result<()> {
+        self.pinned.iter().try_for_each(PinnedDirectory::verify_path)
     }
 
     /// The [`ProcessManager`] that runs `command` in this sandbox. Exposed so
@@ -445,6 +478,11 @@ impl SessionSandbox {
         // Unconditional: without the `seccomp` feature the launch then fails
         // closed rather than running the session unfiltered.
         manager = manager.with_risky_syscalls_denied(true);
+        // Each writable bind is made from its pinned directory, never by
+        // resolving the path again (see `PinnedDirectory`).
+        for pinned in &self.pinned {
+            manager = manager.with_pinned_bind(pinned);
+        }
         Ok(manager)
     }
 

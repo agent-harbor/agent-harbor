@@ -19,7 +19,8 @@
 //! 3. blacklisted paths and host session IPC directories are hidden, again
 //!    carrying the sandbox's own mounts and endpoints across;
 //! 4. the whole tree is sealed read-only and exactly the planned writable
-//!    areas are re-opened.
+//!    areas are re-opened (a pinned directory through its verified
+//!    descriptor, see [`super::pinned`]).
 //!
 //! Every step of the static-mode path fails closed: an error aborts the launch
 //! rather than running a partially isolated workload.
@@ -371,6 +372,13 @@ impl ProcessManager {
                 .map_err(|e| fs_err("seal the sandbox mount tree read-only", e))?;
             let writable = plan.writable_after_overlays(mounted_overlays);
             for writable in &writable {
+                // A pinned directory is re-opened through a descriptor
+                // verified to be the validated directory, so a path swapped
+                // during the setup cannot make anything else writable.
+                if let Some(bind) = self.pinned_bind_for(writable) {
+                    bind.bind_onto_itself(Some(true))?;
+                    continue;
+                }
                 if !writable.exists() {
                     debug!(path = %writable.display(), "writable area absent; nothing to re-open");
                     continue;

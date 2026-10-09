@@ -15,8 +15,9 @@ mod tests;
 
 pub use namespaces::{NamespaceConfig, NamespaceManager};
 pub use process::{
-    AgentHarborFsOverlayConfig, MountNamespaceScope, ProcessConfig, ProcessEnvironmentPolicy,
-    ProcessManager, SandboxOutput, SandboxedChild, exit_code_for_exec_failure,
+    AgentHarborFsOverlayConfig, MountNamespaceScope, PinnedDirectory, ProcessConfig,
+    ProcessEnvironmentPolicy, ProcessManager, SandboxOutput, SandboxedChild,
+    exit_code_for_exec_failure,
 };
 pub use session::{
     DEFAULT_SESSION_PATH, DEFAULT_SESSION_READABLE_PATHS, SessionCommand, SessionNetwork,

@@ -181,8 +181,10 @@ impl SetupPayload {
     /// its close-on-exec flag; the helper sets it again before anything else,
     /// so that none of them can reach the workload (the resolver control
     /// channel in particular is a capability the guest must never hold; see
-    /// `ProcessConfig::resolver_control_fd`).
-    fn inherited_fds(&self) -> impl Iterator<Item = RawFd> {
+    /// `ProcessConfig::resolver_control_fd`). The pinned writable
+    /// directories are moreover closed outright once the mount tree is
+    /// final (see `super::pinned`).
+    fn inherited_fds(&self) -> impl Iterator<Item = RawFd> + '_ {
         [
             self.child_to_parent_write,
             self.parent_to_child_read,
@@ -190,6 +192,7 @@ impl SetupPayload {
         ]
         .into_iter()
         .chain(self.manager.config.resolver_control_fd)
+        .chain(self.manager.launch_options.pinned_binds.iter().map(|bind| bind.fd))
     }
 }
 
@@ -619,6 +622,8 @@ impl ProcessManager {
                     // log pipe for the sandbox's lifetime would keep the
                     // supervisor's forwarder waiting just as long.
                     super::setup_log::detach_in_helper();
+                    // Only the sandbox init uses the pinned directories.
+                    self.release_pinned_binds();
                     match wait::waitpid(grandchild, None) {
                         Ok(wait::WaitStatus::Exited(_, code)) => {
                             debug!("Grandchild exited with code {}", code);
@@ -761,6 +766,14 @@ impl ProcessManager {
             Err(e) => {
                 abort_sandbox_setup(format_args!("{}", e));
             }
+        }
+
+        // The mount tree and the working directory are final: every pinned
+        // path must still reach the directory validated before the launch
+        // (a swap anywhere during the setup fails closed here), and the
+        // pinned descriptors are closed, never reaching the workload.
+        if let Err(e) = self.verify_and_release_pinned_binds() {
+            abort_sandbox_setup(format_args!("{}", e));
         }
 
         // Set environment variables that help tools understand we're in a sandbox.
