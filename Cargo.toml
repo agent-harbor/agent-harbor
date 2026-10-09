@@ -335,6 +335,7 @@ members = [
   "tests/e2e-tests/launcher-commands",
   "tests/e2e-tests/loop-modes",
   "tests/e2e-tests/native-tui-mode",
+  "tests/e2e-tests/review-conformance",
   "tests/e2e-tests/review-harness",
   "tests/e2e-tests/task-executor-integration",
   "tests/fleet-connect-e2e",

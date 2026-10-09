@@ -15293,6 +15293,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "review-conformance"
+version = "0.1.0"
+dependencies = [
+ "acp-client-runs-scenario",
+ "ah-cli",
+ "anyhow",
+ "ci-skip-tracker",
+ "review-harness",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "review-harness"
 version = "0.1.0"
 dependencies = [

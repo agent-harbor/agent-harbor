@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start at M1. The conformance harness must exist before either implementation is touched, because the whole risk of this migration is a silent behavioural change in the path that review sessions actually run. M2 then makes the ah-lib loop the single implementation and deletes the Rust fan-out; M3 extends the loop-mode matrix over isolated review.
-  :last_updated: 2026-09-30
-  :current_milestone: M1
+  :next_steps: M1 is done: tests/e2e-tests/review-conformance pins `ah review` through its CLI surface and passes against the Rust loop body (run with `just test-rust-package review-conformance`). Start M2: make `ah review changes|codebase` dispatch to an ah-lib loop starting from ah-lib/loops/review-isolation.ts, add test_the_conformance_suite_passes_against_the_ah_lib_loop to tests/e2e-tests/review-conformance/mod.rs as a `run_suite` call with a new `ReviewImplementation` constructor (no case may change), then delete the Rust loop body. The cow-overlay case needs the ZFS test dataset and a privileged snapshots daemon; set AH_REVIEW_CONFORMANCE_REQUIRE_COW=1 on hosts that have them so its absence fails instead of being recorded as a skip (the detached-HEAD worktree case guards collection on every host regardless). No CI lane runs the suite on Linux yet: the generic lane runs --lib only. M3 then extends the loop-mode matrix over isolated review.
+  :last_updated: 2026-10-09
+  :current_milestone: M2
   :executive_summary: Finishes the M8-M11 ah-lib migration by moving `ah review`'s reviewer-driving loop out of Rust, which is the last such loop still implemented twice and which had already drifted -- losing reviewer branch collection -- exactly as the spec warns a second implementation will.
   :END:
 
@@ -32,7 +32,8 @@
     *are* SDK consumers, so they cannot drift from the surface they demonstrate." The
     Rust path drifted — it lost the branch-collection step its TypeScript counterpart
     has, and a reviewer's security fix was destroyed as a result
-    (=issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.org=).
+    (=issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.org=,
+    closed once =3e3cec22f= fixed it and M1 below guarded it end to end).
   - *They are the loops the matrix tests.* The loop-mode matrix "reviews IN PLACE", so
     the Rust isolated path is exercised by neither the matrix nor
     =ah-lib/tests/milestone-review-isolation.test.ts=, which covers the TypeScript loop.
@@ -49,7 +50,7 @@
 
 ** M1: A conformance harness both paths must satisfy
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :END:
 
@@ -61,25 +62,113 @@
     behind green statuses.
 
 *** Deliverables
-    - [ ] A behavioural suite driven through the CLI surface, not internals, covering:
+    - [X] A behavioural suite driven through the CLI surface, not internals, covering:
       reviewer fan-out and concurrency, workspace preparation per working-copy mode,
       branch collection, the coordinator merge including its conflict path, report
       archiving, cleanup, and the run's terminal state
-    - [ ] The suite runs against the Rust implementation today and is the acceptance
+    - [X] The suite runs against the Rust implementation today and is the acceptance
       gate for the TypeScript one
-    - [ ] Isolated working copies are exercised, not only in-place — the gap that let
+    - [X] Isolated working copies are exercised, not only in-place — the gap that let
       the branch loss ship
 
 *** Verification
+    Determinism: every case drives the real =ah= binary; the only stand-in is the
+    reviewer agent, the scripted =fake-claude-reviewer= reached through the
+    production =AH_CLAUDE_BINARY= override, which sits below whichever loop body
+    launches it. No LLM provider is contacted.
+
     - test_name: test_the_conformance_suite_passes_against_the_rust_implementation
       description: Establishes the baseline. Fails if the suite encodes behaviour the shipped command does not have, which would otherwise be discovered as a "regression" during migration
-      status: pending
+      status: passing 2026-10-09; 7 of 7 cases (in-place, worktree x5, cow-overlay on ZFS)
       file: tests/e2e-tests/review-conformance/mod.rs
+      vacuity_guard: Each case asserts every requested reviewer actually ran (agent traces, each reporting reviewer launched exactly once) and that each scripted commit moved the reviewer's HEAD before asserting where that commit ended up; the cow-overlay case additionally asserts the reviewer's object store differs from the caller's, so it cannot silently degrade into a shared-store run, and the detached-HEAD case asserts its reviewer started on a branch and finished off it
+      allowed_mocks: The reviewer agent binary only (scripted, deterministic). Launcher, recorder, workspace providers (git worktree, ZFS through the privileged snapshots daemon), schema gate, collection, coordinator merge, teardown, session registrar and report are the shipped ones
 
     - test_name: test_the_suite_covers_an_isolated_working_copy
       description: A cow-overlay or worktree run is included and asserts a reviewer's commit reaches the caller. Fails if the suite only ever reviews in place, which is the blind spot that hid the branch loss
-      status: pending
+      status: passing 2026-10-09; runs the two collection-dependent cases, worktree detached-HEAD and cow-overlay (ZFS)
       file: tests/e2e-tests/review-conformance/mod.rs
+      falsifying_mutation: Replacing the collect_reviewer_branches call in crates/ah-cli/src/review.rs with an empty ReviewCollectionReport turned both tests red. With ZFS: on the detached-HEAD worktree case ("security's commit ... is in the caller's object store but no branch reaches it", "... was not merged into ah-review/<run-id>" -- while the run itself exited 0, the silent loss) and on the cow-overlay case ("... is not in the caller's repository at all", "ah-review/<run-id> was not created"). With the ZFS dataset hidden (AH_ZFS_TEST_DATASET=nonexistent_pool/none, cow-overlay recorded as a skip) both tests stayed red on the detached-HEAD case, so collection is guarded on hosts without ZFS. Restored byte-identically (sha256 checked)
+      negative_control: The four attached-commit worktree cases pass with and without the collection step, as they must -- a worktree shares the caller's refs -- so the two failures under the mutation are attributable to collection and not to the fixture
+
+*** Implementation Details
+    No Rust behaviour change was needed. The immediate fix the plan refers to had
+    already landed as =3e3cec22f= ("collect reviewers' commits before anything can
+    destroy them"): =collect_reviewer_branches= runs first after the reviewer
+    phase, and a run whose collection or merge failed cannot report success. The
+    suite confirms both against a real ZFS cow-overlay run.
+
+    The suite is a new workspace member, =review-conformance=, whose test target is
+    =mod.rs=. Cases are data (=cases.rs=: a =RunSpec= plus an =Expect=) held by one
+    shared checker covering terminal state, fan-out, workspace preparation,
+    concurrency, branch collection, coordinator merge, report archiving and cleanup.
+    The implementation under test is a =ReviewImplementation= (=subject.rs=: the
+    =ah= binary plus environment), so M2 adds a constructor and a one-line test,
+    and changes no case.
+
+    The seven cases: in-place single reviewer through =ah review changes=; worktree
+    fan-out with =--jobs 2= (a rendezvous in the scripted agent proves both ran at
+    once); worktree =--jobs 1= with a no-fix reviewer (serialised, and the clean
+    reviewer merges as a no-op); worktree conflict with =--loop rigid= (run fails,
+    names the merge, keeps the workspaces until =ah review cleanup=); worktree with
+    one failing reviewer (run fails, the sibling's fix still lands); worktree with
+    a reviewer that commits on a detached HEAD, leaving its task branch at the base
+    commit; and cow-overlay on the ZFS test dataset, where reviewers commit into
+    their own object store.
+
+    Only the last two can tell a run that collects reviewer branches from one that
+    does not: a worktree shares the caller's refs, so an attached commit is on the
+    caller's task branch the moment it is made. Both implementations collect the
+    reviewer's HEAD (=git fetch <workspace> HEAD:refs/heads/<task-branch>=), so the
+    detached-HEAD case pins that contract on every host, without a copy-on-write
+    filesystem; =test_the_suite_covers_an_isolated_working_copy= refuses a
+    catalogue in which every collection-dependent case needs one.
+
+    The cow-overlay case needs the ZFS test dataset (=just create-test-filesystems=)
+    and a privileged =ah-fs-snapshots-daemon= that authorizes it
+    (=just start-ah-fs-snapshots-daemon=); the socket is passed to =ah= explicitly,
+    because dev mode derives it from the checkout =ah= runs in
+    (=issues/2026-09-28-a-second-checkout-cannot-reach-a-running-snapshots-daemon.org=).
+    On a host without them that one case is recorded as skipped through
+    =ci-skip-tracker= rather than silently omitted, and
+    =AH_REVIEW_CONFORMANCE_REQUIRE_COW=1= makes the absence a failure. Btrfs is not
+    offered: its provider snapshots the subvolume the repository is, which an
+    unprivileged fixture cannot create.
+
+    Where it runs in CI: nowhere on Linux yet. The generic Linux lane of
+    =.github/workflows/ci.yml= runs =just test-rust-unit-shard= (=--lib= only), so
+    no workspace integration test, this suite included, runs there; and no lane
+    provisions the ZFS dataset (=just create-test-filesystems= is commented out).
+    The Windows lane runs the full workspace (=just test-rust-shard=) and so
+    reaches this suite, which has not yet been run on Windows. Until a Linux
+    lane runs it, the suite is a local and pre-landing gate.
+
+    Hermetic credentials: =ah claude= projects credentials from the passwd-database
+    home (=ah_core::resolve_real_user_home=), not from =HOME=, and refuses a
+    non-interactive launch without any. Unfenced, every case depended on the
+    developer's Claude login and concurrent reviewers raced re-linking it into
+    their shared session home, failing one launch in a run at random. The fixture
+    sets =_AH_TEST_HOME= to its fenced home and a placeholder =ANTHROPIC_API_KEY=
+    with an unroutable =ANTHROPIC_BASE_URL=.
+
+    Observed and pinned as-is rather than invented: an in-place run's
+    =ah session report= verdict states the outcome but no per-reviewer tally
+    (=review <id> succeeded after 17s=), so that case pins the outcome only.
+
+    The scripted agent gained four reviewer-named outcomes (=commit-fix=,
+    =commit-fix-detached=, =conflicting-fix=, =no-fix=), a per-reviewer behaviour
+    map, an execution trace (working directory, git common dir, HEAD and the
+    branch it is on before and after, timestamps) and a rendezvous; its report-path parser now keeps an absolute path's prefix,
+    so in-place runs no longer need =FAKE_CLAUDE_REPORT_PATH=.
+
+*** Key Source Files
+    - tests/e2e-tests/review-conformance/mod.rs - The two tests and the suite runner
+    - tests/e2e-tests/review-conformance/cases.rs - The case catalogue and the shared checker
+    - tests/e2e-tests/review-conformance/run.rs - Fixture, one real =ah review= run, agent traces
+    - tests/e2e-tests/review-conformance/subject.rs - =ReviewImplementation=, the seam M2 extends
+    - tests/e2e-tests/review-conformance/cow.rs - ZFS copy-on-write host detection
+    - tests/e2e-tests/review-harness/src/bin/fake_claude_reviewer.rs - The scripted reviewer agent
+    - .config/nextest.toml - =review-conformance= test group and slow-timeout
 
 ** M2: The review-fan-out loop becomes the single implementation
    :PROPERTIES:

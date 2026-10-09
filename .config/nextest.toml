@@ -187,6 +187,9 @@ host-interactive-e2e = { max-threads = 2 }
 # - we just cap parallelism so the host is not flooded with proxy/agent forks
 # during the full-workspace run.
 acp-spawn-heavy = { max-threads = 1 }
+# `ah review` conformance runs: each test already fans out to several
+# concurrent review runs of its own (see the override below).
+review-conformance = { max-threads = 1 }
 # UltimateTestOrchestrator starts an LLM proxy, an in-process REST server, and
 # follower workspace sync. Its Mutagen-backed setup mutates process/system state
 # enough that concurrent orchestrators can deadlock during workspace sync setup.
@@ -1587,6 +1590,19 @@ slow-timeout = { period = "300s", terminate-after = 4, grace-period = "30s" }
 [[profile.default.overrides]]
 filter = 'package(review-harness) & binary(review_recording_cleanup)'
 test-group = 'acp-spawn-heavy'
+
+# The `ah review` conformance suite (`tests/e2e-tests/review-conformance/`).
+# Each test drives several complete `ah review` runs — up to six concurrently,
+# each with its own recording daemon, workspace provider calls and scripted
+# reviewer launches — and the copy-on-write case clones the ZFS test dataset
+# through the privileged snapshots daemon. Measured at ~20s per test on an idle
+# host; the wider ceiling is for a contended full-workspace run, where six
+# parallel reviewer launches queue behind everything else. Its own group keeps
+# the two tests from stacking twelve runs on the host at once.
+[[profile.default.overrides]]
+filter = 'package(review-conformance)'
+test-group = 'review-conformance'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "20s" }
 
 # The reference-devcontainer test does a `docker run` whose first invocation
 # must pull a large base image (mcr.microsoft.com/devcontainers/base:ubuntu)
