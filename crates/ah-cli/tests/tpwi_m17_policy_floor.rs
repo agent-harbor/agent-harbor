@@ -209,18 +209,29 @@ impl Workspace {
 
 /// The invocation used by every launch-gate assertion in this file.
 ///
-/// `--non-interactive` with **no** `--prompt` is the *first* check in
-/// `AgentStartArgs::validate_args`, which runs after the policy floor. That gives
-/// every refusal test a precedence control for free: an invocation that fails
-/// *both* the floor and the `--prompt` rule, plus a control with everything else
-/// identical that fails only the `--prompt` rule. That pair is the one fixture
-/// shape that can pin an ordering claim.
-const LAUNCH: &[&str] = &["agent", "start", "--agent", "claude", "--non-interactive"];
+/// `--non-interactive` with **no** `--prompt` is an *empty start*, and the
+/// empty-start rule (`common_agent_flags::empty_start_refusal`) is the *first*
+/// check in `AgentStartArgs::validate_args`, which runs after the policy floor.
+/// That gives every refusal test a precedence control for free: an invocation
+/// that fails *both* the floor and the empty-start rule, plus a control with
+/// everything else identical that fails only the empty-start rule. That pair is
+/// the one fixture shape that can pin an ordering claim.
+///
+/// The agent is **gemini** because the control must still be refused there. An
+/// empty start is a supported state for an agent with an ACP flavour (claude,
+/// codex, ...) since `068e3f25d`: with `--agent claude` this invocation passes
+/// `validate_args` and goes on to prepare a real workspace, so the control would
+/// fail — or pass — for reasons unrelated to the floor. Gemini has no ACP
+/// flavour, so its empty start is refused, deterministically and before any
+/// side effect.
+const LAUNCH: &[&str] = &["agent", "start", "--agent", "gemini", "--non-interactive"];
 
-/// The message `validate_args` produces for [`LAUNCH`] once the floor lets it
-/// through. Its presence proves the gate was passed; its absence on a refused
-/// launch proves the floor ran first.
-const PAST_THE_GATE: &str = "The --prompt parameter is required";
+/// The opening every empty-start refusal shares — the message `validate_args`
+/// produces for [`LAUNCH`] once the floor lets it through (the no-ACP refusal,
+/// or the `--no-monitoring` one when that flag is added). Its presence proves
+/// the gate was passed; its absence on a refused launch proves the floor ran
+/// first.
+const PAST_THE_GATE: &str = "--non-interactive with no prompt";
 
 /// The invocation used by every **artefact**-counting assertion.
 ///
@@ -557,7 +568,7 @@ fn t_third_party_floor_ignores_hostile_repo_config() {
         "a refused launch dispatched the task to the remote server anyway"
     );
     // (b) the PRECEDENCE control, which needs a DIFFERENT invocation: without a
-    //     prompt the launch also fails the `--prompt` rule, and that message must
+    //     prompt the launch also fails the empty-start rule, and that message must
     //     NOT appear — so the floor ran before `validate_args`.
     let precedence = workspace.ah(LAUNCH, Some("1"));
     let precedence_stderr = String::from_utf8_lossy(&precedence.stderr);
@@ -832,7 +843,7 @@ fn t_no_monitoring_rejected_for_third_party() {
         "a flag must not be attributed to repo scope, got: {stderr}"
     );
     // Before any side effect, in both forms: the remote dispatch never happens,
-    // and (on the prompt-less invocation) the later `--prompt` check never speaks.
+    // and (on the prompt-less invocation) the later empty-start check never speaks.
     assert_eq!(
         dispatch.dispatches(),
         0,

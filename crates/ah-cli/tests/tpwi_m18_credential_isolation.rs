@@ -115,17 +115,23 @@ impl Workspace {
     }
 }
 
-/// The launch invocation. `--non-interactive` with **no** `--prompt` is the first check
-/// in `AgentStartArgs::validate_args`, which runs *after* the policy floor — so every
+/// The launch invocation. `--non-interactive` with **no** `--prompt` is an *empty
+/// start*, and the empty-start rule is the first check in
+/// `AgentStartArgs::validate_args`, which runs *after* the policy floor — so every
 /// refusal test gets a precedence control for free: an invocation that fails both the
-/// floor and the `--prompt` rule, plus a control with everything else identical that
-/// fails only the `--prompt` rule.
-const LAUNCH: &[&str] = &["agent", "start", "--agent", "claude", "--non-interactive"];
+/// floor and the empty-start rule, plus a control with everything else identical that
+/// fails only the empty-start rule.
+///
+/// The agent is **gemini** because that control must still be refused: since
+/// `068e3f25d` an empty start is supported for an agent with an ACP flavour, so
+/// `--agent claude` would pass `validate_args` and go on to prepare a real workspace.
+/// Gemini has no ACP flavour, so its empty start is refused before any side effect.
+const LAUNCH: &[&str] = &["agent", "start", "--agent", "gemini", "--non-interactive"];
 
-/// The message `validate_args` produces for [`LAUNCH`] once the floor lets it through.
-/// Its presence proves the gate was passed; its absence on a refused launch proves the
-/// floor ran first.
-const PAST_THE_GATE: &str = "The --prompt parameter is required";
+/// The opening every empty-start refusal shares — what `validate_args` produces for
+/// [`LAUNCH`] once the floor lets it through. Its presence proves the gate was passed;
+/// its absence on a refused launch proves the floor ran first.
+const PAST_THE_GATE: &str = "--non-interactive with no prompt";
 
 /// A per-test log file (AGENTS.md).
 struct TestLog {
@@ -221,7 +227,7 @@ fn t_plaintext_credential_storage_rejected() {
         "the refusal must name {expected}:\n{err}"
     );
     // The precedence control that comes free with LAUNCH: this invocation fails the
-    // floor AND the `--prompt` rule, and the floor must be the one that speaks.
+    // floor AND the empty-start rule, and the floor must be the one that speaks.
     assert!(
         !err.contains(PAST_THE_GATE),
         "the launch reached `validate_args`, so the floor did not run first:\n{err}"
