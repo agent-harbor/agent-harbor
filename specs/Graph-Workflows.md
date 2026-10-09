@@ -222,12 +222,12 @@ Bindings pin registered revisions and expose updates as configuration changes.
 `--loop=custom` selects author-then-run graph mode wherever a command advertises
 a compatible authoring contract. Keep defaults and current supported modes.
 
-| Command surface                                                       | Delivery plan                                                                                                                         |
-| --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah implement` / implementation workflow router                       | First custom-mode integration; preserve milestone selectors, guidance, isolation, consent, and integrity gates.                       |
-| `ah review`                                                           | Its loop is the ah-lib `review-fan-out` loop over `ah review step`; add graph/program support there; preserve merge-policy semantics. |
-| `ah spec refine`, `ah plan refine`, `ah research refine`, `ah design` | Add shared authoring adapters with their existing convergence/output contracts.                                                       |
-| Generation and custom `ah exec <workflow>`                            | Registered routers may opt in; reject unsupported modes before authoring or creating resources.                                       |
+| Command surface                                                       | Delivery plan                                                                                                                                  |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah implement` / implementation workflow router                       | First custom-mode integration; preserve milestone selectors, guidance, isolation, consent, and integrity gates.                                |
+| `ah review`                                                           | Its loop is the ah-lib `review-fan-out` loop, an orchestration-SDK consumer; add graph/program support there; preserve merge-policy semantics. |
+| `ah spec refine`, `ah plan refine`, `ah research refine`, `ah design` | Add shared authoring adapters with their existing convergence/output contracts.                                                                |
+| Generation and custom `ah exec <workflow>`                            | Registered routers may opt in; reject unsupported modes before authoring or creating resources.                                                |
 
 Publish a capability matrix from the command descriptors; CLI, completion, SDK,
 and WebUI must agree. A script-backed workflow can be invoked as a node even

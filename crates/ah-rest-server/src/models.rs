@@ -991,6 +991,8 @@ impl Default for InMemorySessionStore {
 #[async_trait::async_trait]
 impl SessionStore for InMemorySessionStore {
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
+        crate::sub_session_workspace::refuse_server_owned_launch_labels(&request.labels)
+            .map_err(anyhow::Error::msg)?;
         let mut session_ids = Vec::new();
         let now = Utc::now();
         let now_ms = now.timestamp_millis() as u64;
@@ -2763,6 +2765,11 @@ impl SessionStore for DatabaseSessionStore {
         request: &CreateTaskRequest,
         team: Option<&ah_local_db::TeamId>,
     ) -> anyhow::Result<Vec<String>> {
+        // Backstop for the handlers' own refusal: a create-task request is a
+        // CALLER's label map, and the server-owned launch/workspace labels are
+        // never a caller's to write (`crate::sub_session_workspace`).
+        crate::sub_session_workspace::refuse_server_owned_launch_labels(&request.labels)
+            .map_err(anyhow::Error::msg)?;
         let mut session_ids = Vec::new();
         let owning_team = team.cloned();
 
@@ -4306,6 +4313,7 @@ mod tests {
             parent_session_id,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         }
     }
 

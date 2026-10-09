@@ -31,8 +31,8 @@
  * `ah` is scripted, and the fake mirrors the commands the loop still shells out
  * to (`ah snapshot create`, `ah branch delete`, `ah review merge`,
  * `ah review cleanup`). What lives on the Rust side and is pinned there is the
- * merge ALGORITHM — `merge_review_branches_from_manifest` in
- * `crates/ah-cli/src/review/machinery.rs`, exercised by that crate's own tests.
+ * merge ALGORITHM — `merge_review_branches_from_targets` in
+ * `crates/ah-cli/src/review/merge.rs`, exercised by that crate's own tests.
  *
  * The SDK seam is scripted too, and it is scripted as TWO endpoints because
  * that is the distinction this milestone turns on:
@@ -100,7 +100,10 @@ const branchRequests: Array<{
   name?: string;
   role?: string;
   agent?: string;
+  metadata?: Record<string, unknown>;
 }> = [];
+/** Every reviewer `spawnSession` request body, for comparing its shaping with a branch's. */
+const spawnRequests: Array<Record<string, unknown>> = [];
 /** The high-water mark of simultaneously-active reviewer sessions. */
 let activeReviewers = 0;
 let peakReviewers = 0;
@@ -158,7 +161,7 @@ vi.mock('../loops/ask.js', () => ({
     }
 
     // `ah review merge <run-dir>` — the coordinator merge, mirroring
-    // `merge_review_branches_from_manifest`: one worktree at the shared base,
+    // `merge_review_branches_from_targets`: one worktree at the shared base,
     // then `git merge --no-ff` per reviewer branch, in manifest order.
     if (args[0] === 'review' && args[1] === 'merge') {
       const runDir = args[2];
@@ -244,6 +247,7 @@ vi.mock('@agent-harbor/sdk', () => ({
     // there is no per-session workspace field on this request, and that is the
     // limit M33 hit.
     spawnSession: async (request: { role: string; prompt: string }) => {
+      spawnRequests.push(request as unknown as Record<string, unknown>);
       const record: SessionRecord = {
         id: `session-${sessions.length + 1}`,
         role: request.role,
@@ -266,6 +270,7 @@ vi.mock('@agent-harbor/sdk', () => ({
         injectedMessage?: string;
         role?: string;
         agent?: string;
+        metadata?: Record<string, unknown>;
       },
     ) => {
       branchRequests.push({
@@ -274,6 +279,7 @@ vi.mock('@agent-harbor/sdk', () => ({
         ...(request.name !== undefined ? { name: request.name } : {}),
         ...(request.role !== undefined ? { role: request.role } : {}),
         ...(request.agent !== undefined ? { agent: request.agent } : {}),
+        ...(request.metadata !== undefined ? { metadata: request.metadata } : {}),
       });
       if (!request.snapshotId || !snapshots.has(request.snapshotId)) {
         throw new Error('snapshotId or momentId is required');
@@ -361,7 +367,10 @@ const {
   readReviewReport,
   REVIEW_LENSES,
 } = await import('../loops/milestone-execution.js');
-const { resolveReviewExecution } = await import('../loops/review-isolation.js');
+const { resolveReviewExecution, launchReviewerSession } = await import(
+  '../loops/review-isolation.js'
+);
+const { sdk } = await import('@agent-harbor/sdk');
 
 const PLAN = `#+TITLE: Fixture
 
@@ -494,6 +503,7 @@ beforeEach(() => {
   ahCalls.length = 0;
   sessions.length = 0;
   branchRequests.length = 0;
+  spawnRequests.length = 0;
   finished.clear();
   failures.clear();
   activeReviewers = 0;
@@ -507,6 +517,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -747,6 +758,112 @@ describe('a reviewer is branched, not briefed', () => {
     // branch nobody merges is the same defect as a finding nobody applies.
     expect(fs.existsSync(path.join(repo, 'correctness.txt'))).toBe(true);
     expect(fs.existsSync(path.join(repo, 'design.txt'))).toBe(true);
+  });
+});
+
+describe('one reviewer launch, three isolations', () => {
+  // A branched reviewer is launched by the same `launchReviewerSession` an
+  // in-place reviewer (and every `ah review` reviewer) is — so its request is
+  // shaped by the same code: the same role, the same agent, the same session
+  // metadata, plus the round's label.
+  it('shapes a branched reviewer’s request exactly as an in-place reviewer’s', async () => {
+    const inPlace = await implementContextFromArgs(args({ reviewers: '2', agent: 'codex' }));
+    await runMilestone(inPlace, inPlace.selected[0]);
+    const spawned = spawnRequests.filter(request => request.role === 'reviewer');
+    expect(spawned).toHaveLength(2);
+    expect(branchRequests).toHaveLength(0);
+
+    // The same milestone again, from the top, isolated this time.
+    fs.writeFileSync(planPath, PLAN);
+    const isolated = await implementContextFromArgs(
+      args({
+        reviewers: '2',
+        'working-copy': 'worktree',
+        agent: 'codex',
+        'work-dir': path.join(tmp, 'work-isolated'),
+      }),
+    );
+    await runMilestone(isolated, isolated.selected[0]);
+    expect(branchRequests).toHaveLength(2);
+    for (const [i, branch] of branchRequests.entries()) {
+      expect(branch.role).toBe(spawned[i].role);
+      expect(branch.agent).toBe(spawned[i].agent);
+      expect(branch.metadata).toEqual({
+        ...(spawned[i].metadata as Record<string, unknown>),
+        label: 'review-M0-i1-r1',
+      });
+      expect(branch.name).toBe(`review-M0-i1-r1-reviewer-${i + 1}`);
+    }
+  });
+
+  it('checks what the server recorded for a branched reviewer, and refuses what it cannot send', async () => {
+    const launch = {
+      reviewer: 'reviewer-1',
+      prompt: 'review it',
+      agent: 'claude',
+      branch: 'review-M0-i1-r1-reviewer-1',
+      metadata: { reviewer: 1 },
+    };
+    const isolation = {
+      kind: 'branch' as const,
+      parentSessionId: STARTUP_SESSION,
+      snapshotId: 'snap-round',
+      workingCopy: 'worktree',
+    };
+    const answer = (extra: Record<string, unknown>) =>
+      vi.spyOn(sdk, 'branchSession').mockResolvedValueOnce({
+        id: 'branch-session-x',
+        snapshotId: 'snap-round',
+        workspaceMount: '/ws/x',
+        branchId: 'br_x',
+        ...extra,
+      });
+
+    answer({});
+    expect(await launchReviewerSession(launch, isolation, repo)).toEqual({
+      reviewer: 'reviewer-1',
+      sessionId: 'branch-session-x',
+      execPath: '/ws/x',
+      workingCopy: 'worktree',
+      provider: 'agentharborfs',
+      taskBranch: 'review-M0-i1-r1-reviewer-1',
+      baseCommit: null,
+      cleanupToken: null,
+      snapshotId: 'snap-round',
+      branchId: 'br_x',
+    });
+    expect(vi.mocked(sdk.branchSession)).toHaveBeenLastCalledWith(STARTUP_SESSION, {
+      snapshotId: 'snap-round',
+      name: 'review-M0-i1-r1-reviewer-1',
+      injectedMessage: 'review it',
+      role: 'reviewer',
+      agent: 'claude',
+      metadata: { reviewer: 1 },
+    });
+
+    answer({ snapshotId: 'snap-other' });
+    await expect(launchReviewerSession(launch, isolation, repo)).rejects.toThrow(
+      /was branched from snap-other, not from the round's snapshot snap-round/,
+    );
+    answer({ workspaceMount: undefined });
+    await expect(launchReviewerSession(launch, isolation, repo)).rejects.toThrow(
+      /returned no workspaceMount/,
+    );
+    answer({ id: undefined });
+    await expect(launchReviewerSession(launch, isolation, repo)).rejects.toThrow(
+      /returned no session id/,
+    );
+
+    // Refused before any request: a branch that names no agent, and a launch
+    // slot the branch endpoint has nowhere to carry.
+    const calls = vi.mocked(sdk.branchSession).mock.calls.length;
+    await expect(launchReviewerSession({ ...launch, agent: ' ' }, isolation, repo)).rejects.toThrow(
+      /must name the agent it runs/,
+    );
+    await expect(
+      launchReviewerSession({ ...launch, launchSlot: 'acct' }, isolation, repo),
+    ).rejects.toThrow(/cannot take a launch slot/);
+    expect(vi.mocked(sdk.branchSession).mock.calls.length).toBe(calls);
   });
 });
 

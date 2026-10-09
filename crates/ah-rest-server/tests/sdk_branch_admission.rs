@@ -232,6 +232,7 @@ fn task_request(workspace: &Path, ceiling: Option<f64>) -> CreateTaskRequest {
         parent_session_id: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     }
 }
 
@@ -854,6 +855,125 @@ async fn a_human_forking_a_timeline_needs_no_role_and_is_not_refused_by_the_ceil
         refusal["detail"].as_str().unwrap_or_default().contains("agent"),
         "the refusal must name the field it would otherwise have ignored: {refusal}"
     );
+
+    stop(server).await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// SECURITY: the server-owned launch and workspace labels
+// ---------------------------------------------------------------------------
+
+/// **SECURITY.** `ah.launch.*` / `ah.workspace.*` are the daemon's own record
+/// of a sub-session's launch (its launch-envelope slot) and of the workspace it
+/// provisioned (path, cleanup token, requested branch). No route that turns a
+/// caller's labels into a session's accepts one — `POST /tasks` and
+/// `POST /sessions` answer `400` — and a branch, admitted as work or forked by
+/// a human, never inherits its parent's workspace record: the child works in a
+/// copy of its own, and the parent's cleanup token on the child would let
+/// releasing the child destroy the parent's tree. The parent's launch slot IS
+/// kept: the fork continues the parent's conversation under the same account.
+#[tokio::test]
+async fn no_route_accepts_and_no_branch_inherits_a_server_owned_workspace_label()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let http = Client::new();
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    std::fs::write(workspace.join("tree.txt"), "the campaign checkout\n")?;
+
+    // POST /tasks with a launch label: the multi-tenant refusal and the
+    // envelope validation would both be bypassed if this were accepted.
+    for (key, value) in [
+        (
+            "ah.launch.args",
+            r#"["--no-sandbox","--home-isolation","host"]"#,
+        ),
+        ("ah.launch.slot", "security"),
+        ("ah.workspace.requestedBranch", "--upload-pack=touch /tmp/x"),
+    ] {
+        let mut body = serde_json::to_value(task_request(&workspace, None))?;
+        body["labels"] = json!({ key: value });
+        let response = http.post(server.api_url("/tasks")).json(&body).send().await?;
+        let status = response.status();
+        let text = response.text().await?;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "POST /tasks with {key}: {text}"
+        );
+        assert!(text.contains(key), "the refusal names {key}: {text}");
+    }
+
+    // POST /sessions with a workspace label.
+    let response = http
+        .post(server.api_url("/sessions"))
+        .json(&json!({
+            "prompt": "a session that claims a workspace it was never given",
+            "labels": { "ah.workspace.cleanupToken": "someone-elses-token" },
+        }))
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "POST /sessions: {text}");
+
+    // A parent that the DAEMON gave a workspace record and a launch slot.
+    let (task_id, root) = create_task(&server, &workspace, None).await?;
+    let mut parent = server.session_store.get_session(&root).await?.expect("the root session");
+    for (key, value) in [
+        ("ah.workspace.state", "ready"),
+        ("ah.workspace.path", "/the/parents/worktree"),
+        ("ah.workspace.cleanupToken", "the-parents-token"),
+        ("ah.workspace.requestedBranch", "ah-review/parent"),
+        ("ah.launch.slot", "security"),
+        ("review.focus", "security"),
+    ] {
+        parent.session.task.labels.insert(key.to_string(), value.to_string());
+    }
+    server.session_store.update_session(&root, &parent).await?;
+    let token = server.manager_token(&task_id);
+
+    let human = snapshot_for(&server, &root, "a-human-fork").await?;
+    let (status, forked) = branch_as_human(
+        &http,
+        &server,
+        &root,
+        json!({ "snapshotId": human, "name": "what-if" }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{forked}");
+    let work = snapshot_for(&server, &root, "a-reviewer-branch").await?;
+    let (status, admitted) = branch_as_loop(
+        &http,
+        &server,
+        &token,
+        &root,
+        json!({ "snapshotId": work, "role": "reviewer", "agent": "codex" }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{admitted}");
+
+    for child in [&forked, &admitted] {
+        let id = child["id"].as_str().expect("child session id");
+        let record = read_session(&http, &server, id).await?;
+        let labels = record["task"]["labels"].as_object().cloned().unwrap_or_default();
+        assert!(
+            !labels.keys().any(|key| key.starts_with("ah.workspace.")),
+            "a branch must not inherit its parent's workspace record: {labels:?}"
+        );
+        assert_eq!(
+            labels.get("ah.launch.slot"),
+            Some(&json!("security")),
+            "{labels:?}"
+        );
+        assert_eq!(
+            labels.get("review.focus"),
+            Some(&json!("security")),
+            "{labels:?}"
+        );
+    }
 
     stop(server).await;
     Ok(())

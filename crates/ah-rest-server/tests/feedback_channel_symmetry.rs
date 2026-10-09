@@ -471,6 +471,7 @@ fn task_request(workspace: &Path, origin: Option<ChannelOrigin>) -> CreateTaskRe
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        sub_session_launch: None,
     }
 }
 

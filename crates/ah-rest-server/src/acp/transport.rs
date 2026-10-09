@@ -2874,6 +2874,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         parent_session_id: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     })
 }
 

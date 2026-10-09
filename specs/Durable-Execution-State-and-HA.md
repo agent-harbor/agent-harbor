@@ -213,8 +213,9 @@ write-ahead ownership.
 - `crates/ah-cli/src/agent/workspace.rs`: `WorkspacePrepareArgs::prepare` and
   `WorkspaceCleanupArgs::run` are the shared allocation/cleanup core.
 - `crates/ah-cli/src/agent/start.rs`, `crates/ah-core/src/local_task_manager.rs`,
-  and `crates/ah-cli/src/review/machinery.rs` (`ah review step prepare`) spawn the
-  shared `ah branch create` path.
+  and the REST executor (`crates/ah-rest-server/src/executor.rs`, including the
+  workspaces an orchestration-SDK spawn asks for — `ah review`'s reviewers among
+  them) spawn the shared `ah branch create` path.
 - `crates/ah-fs-snapshots/src/zfs.rs`: immutable allocation plans, fail-closed
   raw allocation, exact cleanup tokens, partial cleanup guard, and retained
   snapshots.

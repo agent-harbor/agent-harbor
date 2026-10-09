@@ -109,8 +109,8 @@ const CLAUDE_CREDENTIAL_PREFLIGHT_ERROR: &str = "The selected Claude credential 
 /// This is a **write** root: AH-managed agent HOMEs hang off it
 /// ([`AgentStartArgs::managed_agent_home_path`]), and launching an agent
 /// materializes seeded configuration and projected credentials underneath —
-/// including `.claude.json`, `.codex/auth.json` and the rest of
-/// [`AgentStartArgs::agent_home_projected_secret_relative_paths`].
+/// including `.claude.json`, `.codex/auth.json` and the agent's other native
+/// credential files.
 ///
 /// The home therefore has to come from [`ah_core::resolve_effective_user_home`]
 /// and not from `dirs::home_dir()`. On Windows `dirs::home_dir()` is
@@ -4636,6 +4636,7 @@ impl AgentStartArgs {
             origin: Some(ah_rest_api_contract::ChannelOrigin::surface(
                 ah_rest_api_contract::builtin_channel::CLI,
             )),
+            sub_session_launch: None,
         })
     }
 
@@ -8596,72 +8597,6 @@ impl AgentStartArgs {
             AgentSoftware::Grok => PathBuf::from(".grok/auth.json"),
             _ => PathBuf::from(format!(".credentials/{}.json", agent.cli_arg())),
         }
-    }
-
-    /// Secret-bearing native files that may be materialized inside an
-    /// AH-managed HOME while launching an agent.
-    ///
-    /// This includes both the canonical account-registry projection and
-    /// launcher-specific derivatives or host credential copies. Keep the list
-    /// deliberately narrower than general agent configuration/state paths so
-    /// callers can retire credentials without discarding non-secret postmortem
-    /// state. `ah review` consumes this list when its private recording daemon
-    /// reaches a terminal path.
-    pub(crate) fn agent_home_projected_secret_relative_paths(agent: AgentSoftware) -> Vec<PathBuf> {
-        let mut paths = vec![Self::agent_home_credential_relative_path(agent)];
-        match agent {
-            AgentSoftware::Claude => paths.extend([
-                PathBuf::from(".claude.json"),
-                PathBuf::from(".config/claude/.credentials.json"),
-                // `ah-agents::claude` derives this raw-token file for Claude
-                // Code's dynamic `apiKeyHelper` from the projected OAuth JSON.
-                PathBuf::from(".claude/agent-harbor-auth-token"),
-            ]),
-            AgentSoftware::Copilot => paths.extend([
-                PathBuf::from(".config/gh/hosts.yml"),
-                PathBuf::from(".copilot/config.json"),
-            ]),
-            AgentSoftware::Gemini => paths.extend([
-                PathBuf::from(".gemini/google_accounts.json"),
-                PathBuf::from(".gemini/oauth_creds.json"),
-                PathBuf::from(".gemini/settings.json"),
-            ]),
-            AgentSoftware::Opencode => {
-                paths.push(PathBuf::from(".local/share/opencode/auth.json"));
-            }
-            AgentSoftware::Qwen => paths.extend([
-                PathBuf::from(".qwen/settings.json"),
-                PathBuf::from(".qwen/oauth_creds.json"),
-            ]),
-            AgentSoftware::CursorCli | AgentSoftware::Cursor => paths.extend([
-                PathBuf::from(".config/cursor/auth.json"),
-                PathBuf::from(".cursor/cli-config.json"),
-                PathBuf::from(".cursor/agent-cli-state.json"),
-                PathBuf::from(".config/cursor/cli-config.json"),
-            ]),
-            AgentSoftware::Goose => paths.extend([
-                PathBuf::from(".config/goose/config.yaml"),
-                PathBuf::from(".config/goose/secrets.yaml"),
-                PathBuf::from(".config/goose/profiles.yaml"),
-            ]),
-            AgentSoftware::Amp => {
-                paths.push(PathBuf::from(".local/share/amp/secrets.json"));
-            }
-            AgentSoftware::AntiGravity => paths.push(PathBuf::from(
-                ".gemini/antigravity-cli/antigravity-oauth-token",
-            )),
-            AgentSoftware::Codex
-            | AgentSoftware::Grok
-            | AgentSoftware::Antigravity
-            | AgentSoftware::Acp
-            | AgentSoftware::CloudCodex
-            | AgentSoftware::CloudCopilot
-            | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => {}
-        }
-        paths.sort();
-        paths.dedup();
-        paths
     }
 
     fn agent_home_credential_path(agent_home: &Path, agent: AgentSoftware) -> PathBuf {
@@ -13664,8 +13599,7 @@ mod tests {
     // ==================================================================
 
     /// Launching an agent materializes an AH-managed HOME and fills it with
-    /// seeded agent configuration and projected credentials
-    /// (`agent_home_projected_secret_relative_paths` — `.claude.json`,
+    /// seeded agent configuration and projected credentials (`.claude.json`,
     /// `.codex/auth.json`, …). A caller that isolated itself must get all of
     /// that inside its own directory.
     ///

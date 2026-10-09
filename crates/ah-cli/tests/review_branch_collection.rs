@@ -46,13 +46,14 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use ah_cli::review::{
-    ReviewTeardownDecision, ReviewerBranchToCollect, review_run_owned_steps,
-    review_teardown_decision,
-};
+use ah_cli::review::{ReviewTeardownDecision, ReviewerBranchToCollect, review_teardown_decision};
 use ah_cli::session_report::finish_report;
 use ah_notification_routing::{FinishedRun, TerminalOutcome, WorkerVerdict, finished_summary};
 use tempfile::TempDir;
+
+#[path = "common/review_run_steps.rs"]
+mod review_run_steps;
+use review_run_steps::review_run_steps_for;
 
 fn ah_bin() -> PathBuf {
     PathBuf::from(option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah"))
@@ -291,7 +292,7 @@ fn a_failed_collection_fails_the_run_and_is_named() {
         ],
         std::time::Duration::from_secs(120),
     )
-    .with_run_steps(review_run_owned_steps(true, false, false));
+    .with_run_steps(review_run_steps_for(true, false, false));
 
     assert_eq!(
         run.outcome,
@@ -326,7 +327,7 @@ fn a_run_whose_merge_failed_does_not_report_succeeded() {
         workers,
         std::time::Duration::from_secs(1916),
     )
-    .with_run_steps(review_run_owned_steps(false, true, false));
+    .with_run_steps(review_run_steps_for(false, true, false));
 
     assert_eq!(
         run.outcome,
@@ -400,12 +401,12 @@ fn cleanup_refuses_to_release_a_workspace_whose_commits_were_not_collected() {
     );
 
     let run_dir = caller.join("target").join("ah-review").join("cleanup-guard");
-    std::fs::create_dir_all(run_dir.join("recording-daemon")).expect("create run dir");
+    std::fs::create_dir_all(&run_dir).expect("create run dir");
 
-    // The run's private `ah`, replaced by a recorder: every workspace release
-    // goes through it, so its log is the ground truth about what was destroyed.
+    // The releasing `ah`, replaced by a recorder: every workspace release goes
+    // through it, so its log is the ground truth about what was destroyed.
     let invocations = root.path().join("workspace-cleanup-invocations.log");
-    let fake_ah = run_dir.join("recording-daemon").join("ah");
+    let fake_ah = root.path().join("workspace-releaser");
     std::fs::write(
         &fake_ah,
         format!(
@@ -452,6 +453,10 @@ fn cleanup_refuses_to_release_a_workspace_whose_commits_were_not_collected() {
         .arg(&run_dir)
         .env("HOME", &home)
         .env("AH_HOME", &home)
+        .env(
+            ah_cli::review::cleanup::WORKSPACE_RELEASER_TEST_ENV,
+            &fake_ah,
+        )
         .output()
         .expect("failed to run ah review cleanup");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();

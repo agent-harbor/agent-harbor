@@ -2246,13 +2246,19 @@ push themselves and must not weaken the shared review harness obligations.
 
 ### Execution & Verification Loop
 
-The system drives code review agents through the configured launch transport,
-typically REST or ACP for orchestrated sessions and direct foreground launchers
-for local `ah review` runs. Both are ah-lib loops: `ah implement`'s review round
-(`ah-lib/loops/milestone-execution.ts` with `review-isolation.ts`) and
-`ah review`'s fan-out (`ah-lib/loops/review-fan-out.ts`, over the
-`ah review step` machinery), sharing one resolution of concurrency, one
-collection step and one run manifest. Workspace preparation happens before launch; the
+The system drives code review agents as daemon sessions: every reviewer, for a
+local `ah review` run as for an orchestrated one, is launched by the daemon
+through the orchestration SDK. Both review drivers are ah-lib loops:
+`ah implement`'s review round (`ah-lib/loops/milestone-execution.ts` with
+`review-isolation.ts`) and `ah review`'s fan-out (`ah-lib/loops/review-fan-out.ts`), sharing one
+resolution of concurrency, one reviewer-launch core (`launchReviewerSession`:
+every reviewer is an orchestration-SDK session the daemon launches), one
+collection step and one run manifest. The operator's launcher flags (sandbox,
+home isolation, accounts) reach every reviewer through the review task's launch
+envelope, stored on the task row and applied by the executor to every session
+of the task, with each reviewer's environment reduced to its own agent's
+credentials (`specs/Task-Orchestration-SDK.md` § "The task's launch envelope").
+Workspace preparation happens before launch; the
 review agent receives an already selected working directory. Structured output
 is still mandatory so results can be mechanically aggregated.
 

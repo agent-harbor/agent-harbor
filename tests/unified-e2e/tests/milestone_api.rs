@@ -178,6 +178,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         task_context_files: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     };
 
     let response = rest_client.create_task(&request).await.expect("Task creation should succeed");

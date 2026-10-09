@@ -543,7 +543,8 @@ The long-horizon spec (`specs/Long-Horizon-Task-Execution.md:984`, `:1113-1116`,
 1. Boot the agent in a controlled session (LocalTaskHarness or AcpClientHarness).
 2. Drive it through one turn that intentionally fails the gate
    (e.g., scripted reviewer writes invalid JSON).
-3. Assert the gate detected the failure (validate_review_report returns Err).
+3. Assert the gate detected the failure (`validateReviewReport` in
+   `ah-lib/loops/review-gates.ts` throws).
 4. Assert a SendPrompt was emitted on the prompt subscriber socket whose body
    contains the documented nudge text (file:line in the spec is the contract).
 5. Drive the agent through one more turn that produces correct output.
@@ -565,7 +566,7 @@ The long-horizon spec (`specs/Long-Horizon-Task-Execution.md:984`, `:1113-1116`,
 
 `ah review` exercises a tall slice of the system: prompt assembly, agent launch, workspace isolation, multiplexer panes, daemon discovery, REST visibility, schema validation, archive, and cleanup. Most regressions are best caught with one of three layered approaches.
 
-**Layer 1 — unit tests of the loop and of its steps.** `ah review`'s loop is the ah-lib loop `ah-lib/loops/review-fan-out.ts`; its decisions — concurrency, the schema gate's nudges, collection, the manifest, the archive, what is kept — are tested against scripted steps in `ah-lib/tests/review-fan-out.test.ts`, `review-collection.test.ts` and `review-fan-out-override.test.ts`. The steps it composes (`ah review step <op>`) are Rust, in `crates/ah-cli/src/review/`: the launcher arg builder, the wrapper-script generator, `validate_review_report`, `review_cleanup_targets_from_plans`, and `cleanup_review_run_resources` are all pure or near-pure functions and should have unit tests for every documented branch. These are the cheapest tests to maintain when the schema or the cleanup contract changes. `crates/ah-cli/tests/review_is_a_workflow.rs` keeps the loop out of Rust.
+**Layer 1 — unit tests of the loop and of what it composes.** `ah review`'s loop is the ah-lib loop `ah-lib/loops/review-fan-out.ts`, an orchestration-SDK consumer; its decisions — concurrency, which tree each reviewer runs in, the schema gate's nudges, collection, the manifest, the archive, what is kept — are tested against a scripted SDK (`ah-lib/tests/review-sdk-double.ts`, which provisions real git worktrees) in `ah-lib/tests/review-fan-out.test.ts`, `review-collection.test.ts` and `review-fan-out-override.test.ts`. The gates and prompts are pure TypeScript (`review-gates.ts`, `review-prompts.ts`) with their own unit tests. What stays in Rust — the launch envelope and its rendering (`ah-rest-api-contract`), the daemon's sub-session workspaces (`ah-rest-server`'s `sub_session_workspace`), the run's record (`crates/ah-cli/src/review/run.rs`), the coordinator merge and `cleanup_review_run_resources` — are pure or near-pure functions and should have unit tests for every documented branch. `crates/ah-cli/tests/review_is_a_workflow.rs` keeps the loop, and any side channel around the SDK, out of Rust.
 
 **Layer 2 — fake-agent integration tests in `tests/e2e-tests/review-harness/`** (to be created — see Issue C). Use a tmpdir `claude` shim that reads a scripted scenario:
 

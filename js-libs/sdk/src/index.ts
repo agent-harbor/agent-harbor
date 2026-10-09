@@ -110,9 +110,64 @@ export interface RequiredFeature {
   attributeConstraints?: Array<Record<string, unknown>>;
 }
 
+/**
+ * The full agent choice a spawn may name instead of a bare agent name — the
+ * agent software plus the operator's model (`--model`) and launcher settings.
+ *
+ * Structural rather than modelled field by field: the server owns the shape
+ * (`AgentChoice` in `ah-domain-types`) and accepts exactly what a task's
+ * `agents[]` accepts.
+ */
+export interface AgentChoiceRequest {
+  agent: string | { software: string; version?: string };
+  model: string;
+  count?: number;
+  settings?: Record<string, unknown>;
+  displayName?: string;
+}
+
+/**
+ * Where a sub-session works, when it should not work in the task's own
+ * workspace.
+ *
+ * - `{ workingCopy }` asks the daemon to provision a workspace of the session's
+ *   own when it starts — `worktree`, `cow-overlay` or `isolated`, through the
+ *   `fsSnapshots` provider when one is named — exactly as it provisions a task
+ *   created with `--working-copy`; `branch` names the branch its checkout
+ *   starts on. The session record then names that workspace
+ *   (`task.labels['ah.workspace.*']`, `workspace.mountPath`), so a loop learns
+ *   where the agent works from the server, never from a prompt.
+ * - `{ sameAs }` starts the session in the workspace another sub-session of the
+ *   same task was provisioned — a continuation working on its predecessor's
+ *   tree.
+ * - `{ path }` starts the session in a directory the caller names, which the
+ *   server accepts only when it is exactly the root of a LINKED git worktree
+ *   of the task's own repository (`git worktree list`) — the coordinator
+ *   worktree a conflict resolver works in. A subdirectory, the main checkout
+ *   and any other path are refused: a task-scoped token must not be able to
+ *   start an agent anywhere on the host.
+ */
+export type SubSessionWorkspace =
+  | { workingCopy: string; fsSnapshots?: string; branch?: string }
+  | { sameAs: string }
+  | { path: string };
+
 export interface SpawnSessionRequest<S extends JsonSchema = JsonSchema> {
   role: SubSessionRole;
   prompt: string;
+  /**
+   * Where this session works; absent, the task's own workspace. See
+   * {@link SubSessionWorkspace}.
+   */
+  workspace?: SubSessionWorkspace;
+  /**
+   * The launch slot this session takes in the task's launch envelope — the
+   * account an operator assigned to it at task creation. A slot the envelope
+   * does not declare is refused; the slot names an assignment the operator
+   * made, never a credential. Without one the session still runs under the
+   * envelope's task-wide flags (sandbox, home isolation, default account).
+   */
+  launchSlot?: string;
   /**
    * The agent CLI this session runs.
    *
@@ -122,7 +177,7 @@ export interface SpawnSessionRequest<S extends JsonSchema = JsonSchema> {
    * this field it could not express it, so every phase it spawned ran the
    * default agent whatever the operator asked for.
    */
-  agent?: string;
+  agent?: string | AgentChoiceRequest;
   /**
    * Extra DAG edges into this session — merge parents, never the spawner's own
    * edge.
@@ -206,6 +261,13 @@ export interface TaskSessionInfo<R = unknown> {
   id: string;
   role?: string;
   status: string;
+  /**
+   * The session's task record. `labels` carries server-owned facts such as the
+   * workspace the executor provisioned (`ah.workspace.*`).
+   */
+  task?: { prompt?: string; labels?: Record<string, string> };
+  /** Where the session works, as its record names it. */
+  workspace?: { mountPath?: string; snapshotProvider?: string };
   parentSessionIds?: string[];
   continuesFrom?: string;
   prompt?: string;

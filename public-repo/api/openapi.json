@@ -3430,6 +3430,17 @@
               }
             ]
           },
+          "sub_session_launch": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SubSessionLaunchEnvelope",
+                "description": "How every sub-session this task's loop spawns is launched — the\noperator's launcher flags, declared once by whoever created the task.\n\nThe orchestration SDK lets a loop say WHAT work to do and, through\n`agent`, which agent does it; it deliberately lets it name no sandbox,\nno home, no account. Those come from the task's envelope, which is what\nkeeps a prompt-injected Manager from widening its own launch. A workflow\ntask (`ah exec`, `ah review`) has no session of its own for a sub-session\nto inherit them from, so they are declared here instead. See\n[`SubSessionLaunchEnvelope`]."
+              }
+            ]
+          },
           "sudo": {
             "oneOf": [
               {
@@ -14340,6 +14351,168 @@
             "description": "Enable request/response logging for debugging.\n\nWhen enabled, full LLM request/response payloads are logged.\nThis is useful for debugging but may generate large log volumes."
           }
         }
+      },
+      "SubSessionLaunchEnvelope": {
+        "type": "object",
+        "description": "The launcher flags every sub-session of a task runs with, as the task's\ncreator declared them (`CreateTaskRequest::sub_session_launch`).\n\nTyped rather than a list of raw arguments, because the server is the one\nthat turns it into a command line and it must be able to say no: every field\nmaps to exactly one launcher flag the direct agent launchers (`ah claude`,\n`ah codex`, …) document, and nothing else can be smuggled through. The\norchestration SDK cannot reach it — a spawn names at most a [`Self::slots`]\nkey, an assignment the creator made, never a credential or a flag.\n\n`ah review` is the first creator: its reviewers used to be launched by the\nCLI with exactly these flags, and now the daemon launches them, so the flags\ntravel to the daemon instead (`crates/ah-cli/src/review/dispatch.rs`).",
+        "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--account`, for a sub-session that names no slot or one without an\naccount of its own."
+          },
+          "allowContainers": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`--allow-containers`."
+          },
+          "allowKvm": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`--allow-kvm`."
+          },
+          "allowNetwork": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`--allow-network`."
+          },
+          "allowVms": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`--allow-vms`."
+          },
+          "homeIsolation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--home-isolation` (`isolated` or `host`)."
+          },
+          "launcherFlags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Flags the agent's own launcher entry carries (`--cloud`,\n`--no-auto-update`); only those two are accepted."
+          },
+          "sandbox": {
+            "type": "boolean",
+            "description": "Whether the launcher sandbox is on. `false` launches with\n`--no-sandbox`, which is also what a sub-session without an envelope\ngets."
+          },
+          "sandboxType": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--sandbox-type`, when not the launcher's `local` default."
+          },
+          "slots": {
+            "type": "object",
+            "description": "Per-sub-session assignments, keyed by the slot name a spawn names\n(`launchSlot`). A spawn that names a slot the envelope does not declare\nis refused.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SubSessionLaunchSlot"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "startingPoint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--starting-point`."
+          },
+          "supervisor": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SubSessionSupervisor",
+                "description": "The session supervising this task's sub-sessions — the agent that ran\nthe command — and the daemon database holding its notification queue.\n\nA sub-session's launcher hands it on as the supervisor channel\n(`AH_SUPERVISOR_SESSION_ID` / `AH_SUPERVISOR_DAEMON_DB_PATH`,\n`specs/Agent-Notification-Channel.md` § \"Whose queue a producer\npublishes to\"), so a finding a sub-session confirms mid-run reaches the\nagent waiting on the command rather than the sub-session's own recording\nid. Declared by the command, because only the command's process still\nsees the supervisor: the daemon that launches the sub-session was started\nby whoever started it first."
+              }
+            ]
+          },
+          "vmGuestOs": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--vm-guest-os`."
+          },
+          "vmName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--vm-name`."
+          },
+          "vmOrchestrator": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--vm-orchestrator`."
+          },
+          "web": {
+            "type": "boolean",
+            "description": "`--web`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SubSessionLaunchSlot": {
+        "type": "object",
+        "description": "One slot of a [`SubSessionLaunchEnvelope`].",
+        "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--account` for the sub-session in this slot."
+          },
+          "collectOutputFiles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`--collect-output-file`, workspace-relative, for a sub-session whose\nsandbox runs remotely and hands files back."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SubSessionSupervisor": {
+        "type": "object",
+        "description": "The supervisor channel of a [`SubSessionLaunchEnvelope`].",
+        "required": [
+          "sessionId"
+        ],
+        "properties": {
+          "database": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The daemon database holding its queue, absolute; absent when the\ncommand could not resolve one (the sub-session falls back to its own)."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The supervising session's id."
+          }
+        },
+        "additionalProperties": false
       },
       "SubmitSuggestionRequest": {
         "type": "object",

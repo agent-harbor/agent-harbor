@@ -478,6 +478,99 @@ pub fn apply_credential_role_to_command(
     }
 }
 
+/// Every environment variable an agent CLI Agent Harbor launches reads a
+/// provider credential from — the union of every agent's credential roles
+/// ([`launch_credential_roles`]) and the further provider keys the
+/// multi-provider agents (Goose, OpenCode) and the CLIs' alternative forms
+/// read — plus the internal credential-storage override a launcher honours.
+///
+/// The SCRUB list: a launch that must hand an agent only ITS OWN credentials
+/// removes every variable here that [`preserved_credential_env_vars`] does not
+/// keep for that agent ([`unrelated_credential_env_vars`]). `ah review` did
+/// this for each reviewer it launched; reviewers now launch through the
+/// daemon, whose environment — for a daemon a CLI auto-started — is the
+/// operator's whole shell.
+pub const AGENT_CREDENTIAL_ENV_VARS: &[&str] = &[
+    "AMP_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_API_KEY_FILE",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CODEX_API_KEY",
+    "COPILOT_GITHUB_TOKEN",
+    "COPILOT_PROVIDER_API_KEY",
+    "CURSOR_API_KEY",
+    "CURSOR_AUTH_TOKEN",
+    "GEMINI_API_KEY",
+    "GH_TOKEN",
+    "GITHUB_COPILOT_TOKEN",
+    "GITHUB_TOKEN",
+    "GOOGLE_API_KEY",
+    "GOOSE_ANTHROPIC_API_KEY",
+    "GOOSE_GEMINI_API_KEY",
+    "GOOSE_GOOGLE_API_KEY",
+    "GOOSE_OPENAI_API_KEY",
+    "GOOSE_OPENROUTER_API_KEY",
+    "GOOSE_PROVIDER__API_KEY",
+    "GROK_CODE_XAI_API_KEY",
+    "OPENAI_API_KEY",
+    "OPENAI_API_KEY_FILE",
+    "OPENCODE_API_KEY",
+    "QWEN_API_KEY",
+    "XAI_API_KEY",
+    // `ah-cli`'s `agent::start::CREDENTIALS_STORAGE_OVERRIDE_ENV`: points a
+    // launcher at a credential store other than the account's own.
+    "_AH_INTERNAL_CREDENTIALS_STORAGE_PATH",
+];
+
+/// The credential variables `agent_name`'s CLI may read, which a scrubbed
+/// launch keeps: every spelling of its credential roles
+/// ([`launch_credential_roles`]) plus the further provider keys a
+/// multi-provider agent selects among.
+#[must_use]
+pub fn preserved_credential_env_vars(agent_name: &str) -> Vec<&'static str> {
+    let mut preserved: Vec<&'static str> = launch_credential_roles(agent_name)
+        .iter()
+        .flat_map(|role| role.vars.iter().chain(role.equivalents.iter()).copied())
+        .collect();
+    let extra: &[&'static str] = match agent_name {
+        "goose" => &[
+            "ANTHROPIC_API_KEY",
+            "GOOGLE_API_KEY",
+            "GEMINI_API_KEY",
+            "GOOSE_OPENAI_API_KEY",
+            "GOOSE_ANTHROPIC_API_KEY",
+            "GOOSE_GOOGLE_API_KEY",
+            "GOOSE_GEMINI_API_KEY",
+            "GOOSE_OPENROUTER_API_KEY",
+            "GOOSE_PROVIDER__API_KEY",
+        ],
+        "opencode" => &["GOOGLE_API_KEY", "GEMINI_API_KEY"],
+        "qwen" => &["QWEN_API_KEY"],
+        "copilot" => &["COPILOT_GITHUB_TOKEN", "GITHUB_COPILOT_TOKEN"],
+        _ => &[],
+    };
+    for name in extra {
+        if !preserved.contains(name) {
+            preserved.push(name);
+        }
+    }
+    preserved
+}
+
+/// The credential variables a launch of `agent_name` removes: every
+/// [`AGENT_CREDENTIAL_ENV_VARS`] entry the agent does not read. An agent with
+/// no known credentials keeps none of them.
+#[must_use]
+pub fn unrelated_credential_env_vars(agent_name: &str) -> Vec<&'static str> {
+    let preserved = preserved_credential_env_vars(agent_name);
+    AGENT_CREDENTIAL_ENV_VARS
+        .iter()
+        .copied()
+        .filter(|name| !preserved.contains(name))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -799,5 +892,62 @@ mod tests {
             "OPENAI_API_KEY",
             "GOOGLE_API_KEY"
         ));
+    }
+
+    /// Every credential an agent reads is kept for it and every other one is
+    /// scrubbed — and the scrub list covers every spelling any agent's role
+    /// table knows, so a credential cannot be added to a role and forgotten
+    /// here.
+    #[test]
+    fn a_scrubbed_launch_keeps_only_the_agents_own_credentials() {
+        let agents = [
+            "claude",
+            "codex",
+            "copilot",
+            "gemini",
+            "amp",
+            "opencode",
+            "goose",
+            "qwen",
+            "grok",
+            "cursor-cli",
+        ];
+        for agent in agents {
+            for role in launch_credential_roles(agent) {
+                for name in role.vars.iter().chain(role.equivalents.iter()) {
+                    assert!(
+                        AGENT_CREDENTIAL_ENV_VARS.contains(name),
+                        "{agent}'s {name} is missing from the scrub list"
+                    );
+                    assert!(
+                        !unrelated_credential_env_vars(agent).contains(name),
+                        "{agent} must keep its own {name}"
+                    );
+                }
+            }
+        }
+        let gemini = unrelated_credential_env_vars("gemini");
+        assert!(!gemini.contains(&"GEMINI_API_KEY"));
+        assert!(!gemini.contains(&"GOOGLE_API_KEY"));
+        for unrelated in [
+            "OPENAI_API_KEY",
+            "GITHUB_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "XAI_API_KEY",
+        ] {
+            assert!(
+                gemini.contains(&unrelated),
+                "gemini must not see {unrelated}"
+            );
+        }
+        let claude = unrelated_credential_env_vars("claude");
+        assert!(!claude.contains(&"CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(claude.contains(&"GH_TOKEN"));
+        assert!(claude.contains(&"_AH_INTERNAL_CREDENTIALS_STORAGE_PATH"));
+        // An agent with no known credential table keeps none.
+        assert_eq!(
+            unrelated_credential_env_vars("cloud-jules").len(),
+            AGENT_CREDENTIAL_ENV_VARS.len()
+        );
     }
 }

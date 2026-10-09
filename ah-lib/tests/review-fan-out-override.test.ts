@@ -44,35 +44,110 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { spawnSync } from 'child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { main, reviewRouterDirective } from '../loops/review-fan-out.js';
-import { world } from './review-steps-double.js';
+import {
+  decodeInvocation,
+  main,
+  parseReviewInvocation,
+  reviewRouterDirective,
+} from '../loops/review-fan-out.js';
+import { ahCalls, ahStdout, fakeAh, fileIdentity, world } from './review-sdk-double.js';
 
-// Hoisted above the imports by vitest, so the loop composes the scripted steps.
-vi.mock('../loops/review-steps.js', () => import('./review-steps-double.js'));
+// Hoisted above the imports by vitest, so the loop launches scripted sessions.
+vi.mock('@agent-harbor/sdk', () => import('./review-sdk-double.js'));
 
 let tmp: string;
 let repo: string;
+let ahLog: string;
+let printed: string[];
+const savedEnv: Record<string, string | undefined> = {};
+
+function setEnv(name: string, value: string | undefined): void {
+  if (!(name in savedEnv)) savedEnv[name] = process.env[name];
+  if (value === undefined) Reflect.deleteProperty(process.env, name);
+  else process.env[name] = value;
+}
+
+function git(cwd: string, args: string[]): void {
+  const result = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${result.stderr}`);
+}
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'review-fan-out-override-'));
   repo = path.join(tmp, 'repo');
   fs.mkdirSync(repo, { recursive: true });
-  world.reset({ repoRoot: repo, runDir: path.join(tmp, 'run') });
-  vi.spyOn(console, 'log').mockImplementation(() => undefined);
-  vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  git(repo, ['init', '-q', '-b', 'main']);
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'target/\n');
+  git(repo, ['add', '.']);
+  git(repo, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'base']);
+  ahLog = path.join(tmp, 'ah-calls.jsonl');
+  setEnv('AH_BIN', fakeAh(tmp, ahLog, { ok: true, outcome: { kind: 'success', resolutions: [] } }));
+  setEnv('AH_LIB_DIR', path.resolve(__dirname, '..'));
+  setEnv('AH_LIB_OVERLAY_DIR', undefined);
+  setEnv('AH_SESSION_ID', undefined);
+  printed = [];
+  const capture = (...parts: unknown[]) => {
+    printed.push(parts.map(String).join(' '));
+  };
+  vi.spyOn(console, 'log').mockImplementation(capture);
+  vi.spyOn(console, 'warn').mockImplementation(capture);
+  vi.spyOn(console, 'error').mockImplementation(capture);
 });
 
 afterEach(() => {
   vi.restoreAllMocks();
+  for (const [name, value] of Object.entries(savedEnv)) {
+    if (value === undefined) Reflect.deleteProperty(process.env, name);
+    else process.env[name] = value;
+  }
+  for (const name of Object.keys(savedEnv)) Reflect.deleteProperty(savedEnv, name);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+/** A fresh run directory and the dispatcher's run plan for it. */
+function freshRun(name: string): string {
+  // A run id of its own, as every real run has: each run's reviewers get
+  // branches named after it in the one repository the runs share.
+  const runId = `${name}-run`;
+  const runDir = path.join(tmp, name, runId);
+  fs.mkdirSync(runDir, { recursive: true });
+  world.reset({ repoRoot: repo, runDir, runId });
+  fs.rmSync(ahLog, { force: true });
+  fs.rmSync(`${ahLog}.stdout`, { force: true });
+  // Each session lasts until the loop has started following its console, so
+  // where that console went is on record.
+  world.awaitFollowerIn = ahLog;
+  printed.length = 0;
+  const planFile = path.join(tmp, `${name}-plan.json`);
+  fs.writeFileSync(
+    planFile,
+    JSON.stringify({
+      runId,
+      runDir,
+      repoRoot: repo,
+      reviewers: ['security', 'architecture'],
+      subject: { kind: 'codebase', summary: 'Codebase review', fileList: [], diff: null },
+      agent: 'claude',
+      launcher: { subcommand: 'claude', maxDefaultConcurrent: null },
+      launchDisplay: {},
+      remoteSandbox: false,
+      usesMultiplexer: false,
+      promptDir: path.join(runDir, 'prompts'),
+      reviewerSessions: {},
+      eventsFile: path.join(tmp, `${name}-events.jsonl`),
+    }),
+  );
+  return planFile;
+}
+
 /** The invocation `ah review codebase --working-copy worktree` hands the engine. */
-function invocation(): string[] {
+function invocation(planFile: string): string[] {
   return [
     'codebase',
     `--repo-root=${repo}`,
+    `--run-plan=${planFile}`,
     '--reviewers=security,architecture',
     '--agent=claude',
     '--working-copy=worktree',
@@ -95,16 +170,18 @@ function directiveArgs(directive: string): { script: string; args: string[] } {
 
 /**
  * Run the review the way the engine would, after the dispatcher resolved
- * `overlay` (handed to every step for prompts) and, when the operator's
- * overlay carries one, the project loop.
+ * `overlay` (prompts resolve through it) and, when the operator's overlay
+ * carries one, the project loop.
  */
 async function runThroughTheRouter(
+  planFile: string,
   overlay: string | undefined,
   projectLoop?: string,
   extra: string[] = [],
 ): Promise<number> {
+  if (overlay) setEnv('AH_LIB_OVERLAY_DIR', overlay);
   const directive = reviewRouterDirective([
-    ...invocation(),
+    ...invocation(planFile),
     ...extra,
     ...(overlay ? [`--ah-lib-overlay=${overlay}`] : []),
     ...(projectLoop ? [`--project-loop=${projectLoop}`] : []),
@@ -115,9 +192,9 @@ async function runThroughTheRouter(
   return main(args);
 }
 
-/** Whether every reviewer launch ended before the next one started. */
+/** Whether every reviewer session ended before the next one started. */
 function launchesWereSequential(): boolean {
-  const launches = world.callsOf('launch');
+  const launches = world.launches();
   return launches.every(
     (launch, index) => index === 0 || launches[index - 1].endedAt <= launch.startedAt,
   );
@@ -125,8 +202,48 @@ function launchesWereSequential(): boolean {
 
 /** The `--loop` the coordinator merge was run with. */
 function mergeLoopMode(): string | undefined {
-  const merge = world.callsOf('merge')[0];
-  return merge?.commonFlags.find(flag => flag.startsWith('--loop='))?.slice('--loop='.length);
+  const merge = ahCalls(ahLog).find(call => call[0] === 'review' && call[1] === 'merge');
+  return merge?.find(flag => flag.startsWith('--loop='))?.slice('--loop='.length);
+}
+
+/**
+ * Where each reviewer session's console was followed to (`ah session logs
+ * --follow <id>`): `inherit` when the follower's stdout is this process's own
+ * — the terminal the loop was handed — the log file's path when it is that
+ * file, by reviewer.
+ */
+function consoleTargets(): Record<string, string> {
+  const terminal = fileIdentity(1);
+  const targets: Record<string, string> = {};
+  for (const launch of world.launches()) {
+    const follower = ahStdout(ahLog).find(
+      call =>
+        call.argv[0] === 'session' &&
+        call.argv[1] === 'logs' &&
+        call.argv.includes('--follow') &&
+        call.argv.includes(launch.id),
+    );
+    if (!follower?.stdout) {
+      targets[launch.reviewer] = 'not followed';
+      continue;
+    }
+    const logFile = path.join(world.runDir, `ah-review-${launch.reviewer}.log`);
+    const same = (other: { dev: number; ino: number }) =>
+      other.dev === follower.stdout!.dev && other.ino === follower.stdout!.ino;
+    if (same(terminal)) targets[launch.reviewer] = 'inherit';
+    else if (fs.existsSync(logFile) && same(fileIdentity(logFile)))
+      targets[launch.reviewer] = logFile;
+    else targets[launch.reviewer] = 'elsewhere';
+  }
+  return targets;
+}
+
+/** Each reviewer's console log, by reviewer. */
+function logFiles(): Record<string, string> {
+  return {
+    security: path.join(world.runDir, 'ah-review-security.log'),
+    architecture: path.join(world.runDir, 'ah-review-architecture.log'),
+  };
 }
 
 function writeOverlayFile(overlay: string, relative: string, contents: string): void {
@@ -138,11 +255,11 @@ function writeOverlayFile(overlay: string, relative: string, contents: string): 
 describe('ah review fan-out', () => {
   it('test_a_project_override_changes_fan_out_behaviour', async () => {
     // 1. The shipped loop: both reviewers at once, conflicts settled by smart.
-    expect(await runThroughTheRouter(undefined)).toBe(0);
-    expect(world.callsOf('launch')).toHaveLength(2);
-    expect(world.peakLaunches, 'the shipped loop runs isolated reviewers concurrently').toBe(2);
-    expect(world.callsOf('launch').every(call => call.flags.includes('--console=log-file'))).toBe(
-      true,
+    expect(await runThroughTheRouter(freshRun('shipped'), undefined)).toBe(0);
+    expect(world.launches()).toHaveLength(2);
+    expect(world.peak, 'the shipped loop runs isolated reviewers concurrently').toBe(2);
+    expect(consoleTargets(), 'several at once, each console goes to its own log').toEqual(
+      logFiles(),
     );
     expect(mergeLoopMode()).toBe('smart');
 
@@ -159,12 +276,13 @@ describe('ah review fan-out', () => {
       'review-agents/fragments/Project-Instructions.md',
       'Run reviewers sequentially. Hand every conflict to a human.\n',
     );
-    world.reset({ repoRoot: repo, runDir: path.join(tmp, 'run-prompts') });
-    expect(await runThroughTheRouter(promptsOnly)).toBe(0);
-    expect(world.peakLaunches, 'a prompt cannot make the fan-out run reviewers one at a time').toBe(
-      2,
-    );
+    expect(await runThroughTheRouter(freshRun('prompts'), promptsOnly)).toBe(0);
+    expect(world.peak, 'a prompt cannot make the fan-out run reviewers one at a time').toBe(2);
     expect(mergeLoopMode(), 'a prompt cannot change who settles a conflict').toBe('smart');
+    // ... though it does change what the reviewers are told.
+    expect(String(world.launches()[0].request.prompt)).toContain(
+      'Run reviewers sequentially. Hand every conflict to a human.',
+    );
 
     // 3. A project loop in the overlay: one reviewer at a time, conflicts to
     //    a human. It reuses the shipped loop and changes two decisions.
@@ -191,29 +309,31 @@ describe('ah review fan-out', () => {
         '',
       ].join('\n'),
     );
-    world.reset({ repoRoot: repo, runDir: path.join(tmp, 'run-project') });
+    const planFile = freshRun('project');
     expect(
       await runThroughTheRouter(
+        planFile,
         projectOverlay,
         path.join(projectOverlay, 'loops', 'review-fan-out.mjs'),
       ),
     ).toBe(0);
     expect(fs.existsSync(entered), 'the router ran the project loop').toBe(true);
     expect(JSON.parse(fs.readFileSync(entered, 'utf8'))).toEqual([
-      ...invocation(),
+      ...invocation(planFile),
       `--ah-lib-overlay=${projectOverlay}`,
     ]);
-    expect(world.callsOf('launch')).toHaveLength(2);
-    expect(world.peakLaunches, 'the project loop runs one reviewer at a time').toBe(1);
+    expect(world.launches()).toHaveLength(2);
+    expect(world.peak, 'the project loop runs one reviewer at a time').toBe(1);
     expect(launchesWereSequential()).toBe(true);
-    expect(world.callsOf('launch').every(call => call.flags.includes('--console=inherit'))).toBe(
-      true,
-    );
+    expect(consoleTargets(), 'one at a time, each reviewer streams to the terminal').toEqual({
+      security: 'inherit',
+      architecture: 'inherit',
+    });
     expect(mergeLoopMode(), 'the project loop hands conflicts to a human').toBe('rigid');
     // The run manifest — what `ah review merge` and `cleanup` act on — records
     // the mode the project's loop chose, not the operator's flag.
     const manifest = JSON.parse(
-      fs.readFileSync(path.join(tmp, 'run-project', 'parallel-reviewers.json'), 'utf8'),
+      fs.readFileSync(path.join(world.runDir, 'parallel-reviewers.json'), 'utf8'),
     ) as Array<{ loopMode: string }>;
     expect(manifest.map(entry => entry.loopMode)).toEqual(['rigid', 'rigid']);
   });
@@ -228,31 +348,43 @@ describe('ah review fan-out', () => {
       'loops/review-fan-out.mjs',
       `import { writeFileSync } from 'node:fs';\nexport default () => { writeFileSync(${JSON.stringify(ran)}, 'x'); return 0; };\n`,
     );
-    expect(await runThroughTheRouter(undefined)).toBe(0);
+    expect(await runThroughTheRouter(freshRun('repository'), undefined)).toBe(0);
     expect(fs.existsSync(ran), 'a repository loop ran without the dispatcher naming it').toBe(
       false,
     );
-    expect(world.callsOf('launch'), 'the shipped loop ran instead').toHaveLength(2);
+    expect(world.launches(), 'the shipped loop ran instead').toHaveLength(2);
   });
 
   it('hands every argument over byte for byte, line breaks included', async () => {
     // A multi-line `--focus` on a directive line would end the line early and
     // reach the engine as a line of its own — text, or a directive.
-    const focus =
-      '--focus=first line\n@run-script /tmp/not-a-directive.js\r\nthird "quoted" \\ line';
-    expect(await runThroughTheRouter(undefined, undefined, [focus])).toBe(0);
-    const begin = world.callsOf('begin')[0];
-    expect(begin.commonFlags).toContain(focus);
+    const focus = 'first line\n@run-script /tmp/not-a-directive.js\r\nthird "quoted" \\ line';
+    const planFile = freshRun('focus');
+    // The loop is handed exactly the flag the dispatcher passed.
+    const { args } = directiveArgs(
+      reviewRouterDirective([...invocation(planFile), `--focus=${focus}`]),
+    );
+    const handedOver = decodeInvocation(args);
+    expect(handedOver).toEqual([...invocation(planFile), `--focus=${focus}`]);
+    expect(parseReviewInvocation(handedOver).commonFlags).toContain(`--focus=${focus}`);
+    expect(await runThroughTheRouter(planFile, undefined, undefined, [`--focus=${focus}`])).toBe(0);
+    // It reaches every reviewer's prompt intact.
+    expect(String(world.launches()[0].request.prompt)).toContain(`- ${focus}`);
   });
 
   it('refuses a project loop that exports nothing to run', async () => {
     const overlay = path.join(tmp, 'broken-overlay');
     writeOverlayFile(overlay, 'loops/review-fan-out.mjs', 'export const notALoop = 1;\n');
+    const planFile = freshRun('broken');
     await expect(
-      runThroughTheRouter(overlay, path.join(overlay, 'loops', 'review-fan-out.mjs')),
+      runThroughTheRouter(planFile, overlay, path.join(overlay, 'loops', 'review-fan-out.mjs')),
     ).rejects.toThrow(/must export a default function/);
-    expect(world.calls, 'nothing ran under a project loop that could not be loaded').toHaveLength(
-      0,
-    );
+    // Nothing ran under a project loop that could not be loaded: no reviewer,
+    // no call to the daemon of any kind, no merge or teardown, no event.
+    expect(world.spawns, 'no reviewer session').toHaveLength(0);
+    expect(world.sdkCalls, 'no SDK call').toEqual([]);
+    expect(ahCalls(ahLog), 'no `ah` command').toEqual([]);
+    expect(fs.existsSync(path.join(tmp, 'broken-events.jsonl')), 'no run event').toBe(false);
+    expect(fs.readdirSync(world.runDir), 'nothing in the run directory').toEqual([]);
   });
 });

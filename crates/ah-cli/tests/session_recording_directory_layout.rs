@@ -146,8 +146,7 @@ fn direct_launcher_records_terminal_stream_into_the_session_recording_directory(
     .current_dir(&workdir)
     .env("AH_HOME", &ah_home)
     .env("AH_CLAUDE_BINARY", &fake_agent)
-    // What the reviewer env-builder in `crates/ah-cli/src/review/machinery.rs` marks an
-    // AH-spawned agent shell with; carried so this run takes the same
+    // What an AH-spawned agent shell (a reviewer among them) is marked with; carried so this run takes the same
     // no-multiplexer, no-human-watching branches a reviewer does.
     .env("IN_AGENT_SHELL", "review")
     // The recordings root must come from AH_HOME alone, and no ambient daemon

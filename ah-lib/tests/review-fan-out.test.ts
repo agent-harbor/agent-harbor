@@ -3,13 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * The decisions `ah review`'s loop makes, held to what they were when the loop
- * was Rust.
+ * was Rust — and what it asks of the SDK now that its reviewers are daemon
+ * sessions.
  *
  * M2 of `milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org`
- * moved the reviewer-driving loop out of `crates/ah-cli/src/review.rs` into
- * `ah-lib/loops/review-fan-out.ts`. The Rust unit tests that pinned the loop's
- * decisions moved with it, and are here — each one naming the Rust test it
- * replaces, so the coverage can be audited across the move:
+ * moved the reviewer-driving loop out of Rust into
+ * `ah-lib/loops/review-fan-out.ts`, and made it an SDK consumer: every reviewer
+ * is a session the daemon launches (`launchReviewerSession`, shared with the
+ * milestone review round). The Rust unit tests that pinned the loop's decisions
+ * moved with it, and are here — each one naming the Rust test it replaces, so
+ * the coverage can be audited across the move:
  *
  * - how `--working-copy` and `--jobs` resolve into a concurrency
  *   (`default_review_execution_runs_in_place_sequentially` and its four
@@ -18,17 +21,14 @@
  *   (`reviewer_gate_*`, `test_a_nudge_attempted_and_not_delivered_is_still_budget_spent`,
  *   the ledger half of `test_attempt_counts_and_the_remaining_budget_are_carried_on_the_run_record`);
  * - the run manifest (`parallel_manifest_records_cleanup_and_archive_paths`,
- *   the manifest half of `test_the_resolved_loop_mode_is_recorded_in_the_manifest_and_report`
- *   and of `review_credential_projection_is_minimal_private_and_ephemeral`);
+ *   the manifest half of `test_the_resolved_loop_mode_is_recorded_in_the_manifest_and_report`);
  * - the report archive (`archive_review_reports_*`);
- * - the multiplexer path's wait on status files
- *   (`parallel_reviewer_wait_collects_invalid_report_and_other_failures`,
- *   `parallel_reviewer_waits_for_delayed_status_file`);
+ * - the concurrent phase's failures (`parallel_reviewer_wait_collects_invalid_report_and_other_failures`);
  * - an interrupted concurrent phase (`parallel_review_phase_sigterm_returns_error_for_cleanup_path`).
  *
- * The steps are scripted (`review-steps-double.ts`); git, where an assertion
- * is about git, is real. What each step does is pinned on the Rust side and,
- * end to end, by `tests/e2e-tests/review-conformance`.
+ * The daemon is scripted (`review-sdk-double.ts`); git, where an assertion is
+ * about git, is real. What the daemon does is pinned on the Rust side and, end
+ * to end, by `tests/e2e-tests/review-conformance`.
  */
 
 import { spawnSync } from 'child_process';
@@ -40,30 +40,49 @@ import {
   AttemptLedger,
   REVIEWER_NUDGE_BUDGET,
   manifestEntries,
+  planShape,
+  reviewerBranch,
   runReviewFanOut,
   runSchemaGate,
+  type ReviewerPlan,
 } from '../loops/review-fan-out.js';
 import {
   archiveReviewReports,
   resolveReviewExecution,
   writeRunManifest,
 } from '../loops/review-isolation.js';
-import { scriptedPlan, world } from './review-steps-double.js';
+import { ahCalls, fakeAh, world } from './review-sdk-double.js';
 
-// Hoisted above the imports by vitest, so the loop composes the scripted steps.
-vi.mock('../loops/review-steps.js', () => import('./review-steps-double.js'));
+// Hoisted above the imports by vitest, so the loop launches scripted sessions.
+vi.mock('@agent-harbor/sdk', () => import('./review-sdk-double.js'));
+
+const AH_LIB_DIR = path.resolve(__dirname, '..');
 
 let tmp: string;
 let repo: string;
 let runDir: string;
+let ahLog: string;
 let printed: string[];
+const savedEnv: Record<string, string | undefined> = {};
+
+function setEnv(name: string, value: string | undefined): void {
+  if (!(name in savedEnv)) savedEnv[name] = process.env[name];
+  if (value === undefined) Reflect.deleteProperty(process.env, name);
+  else process.env[name] = value;
+}
 
 beforeEach(() => {
   tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'review-fan-out-'));
   repo = path.join(tmp, 'repo');
-  runDir = path.join(tmp, 'run');
-  fs.mkdirSync(repo, { recursive: true });
+  runDir = path.join(tmp, 'run', 'scripted-run');
+  fs.mkdirSync(runDir, { recursive: true });
+  initRepo(repo);
   world.reset({ repoRoot: repo, runDir });
+  ahLog = path.join(tmp, 'ah-calls.jsonl');
+  setEnv('AH_BIN', fakeAh(tmp, ahLog, mergeAnswer()));
+  setEnv('AH_LIB_DIR', AH_LIB_DIR);
+  setEnv('AH_LIB_OVERLAY_DIR', undefined);
+  setEnv('AH_SESSION_ID', undefined);
   printed = [];
   const capture = (...parts: unknown[]) => {
     printed.push(parts.map(String).join(' '));
@@ -75,6 +94,11 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  for (const [name, value] of Object.entries(savedEnv)) {
+    if (value === undefined) Reflect.deleteProperty(process.env, name);
+    else process.env[name] = value;
+  }
+  for (const name of Object.keys(savedEnv)) Reflect.deleteProperty(savedEnv, name);
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
@@ -91,6 +115,7 @@ function initRepo(dir: string): string {
   git(dir, ['config', 'user.name', 'Review']);
   git(dir, ['config', 'commit.gpgsign', 'false']);
   fs.writeFileSync(path.join(dir, 'tracked.txt'), 'base\n');
+  fs.writeFileSync(path.join(dir, '.gitignore'), 'target/\n');
   git(dir, ['add', '.']);
   git(dir, ['commit', '-qm', 'base']);
   return git(dir, ['rev-parse', 'HEAD']);
@@ -100,17 +125,74 @@ function modeBits(file: string): number {
   return fs.statSync(file).mode & 0o777;
 }
 
+/** What the scripted `ah review merge --json` answers. */
+function mergeAnswer(answer: Record<string, unknown> = {}): Record<string, unknown> {
+  return { ok: true, outcome: { kind: 'success', resolutions: [] }, ...answer };
+}
+
+/** Re-script the `ah review merge` answer. */
+function scriptMerge(answer: Record<string, unknown>): void {
+  setEnv('AH_BIN', fakeAh(tmp, ahLog, mergeAnswer(answer)));
+}
+
+/** The run plan the dispatcher writes, for `reviewers`. */
+function writePlan(
+  reviewers: string[],
+  overrides: Record<string, unknown> = {},
+): { planFile: string; eventsFile: string } {
+  const eventsFile = path.join(tmp, 'events.jsonl');
+  const plan = {
+    runId: 'scripted-run',
+    runDir,
+    repoRoot: repo,
+    reviewers,
+    subject: {
+      kind: 'codebase',
+      summary: 'Codebase review over all tracked files',
+      fileList: ['tracked.txt'],
+      diff: null,
+    },
+    agent: 'claude',
+    launcher: { subcommand: 'claude', maxDefaultConcurrent: null },
+    launchDisplay: Object.fromEntries(
+      reviewers.map(reviewer => [reviewer, `ah claude --non-interactive --account a-${reviewer}`]),
+    ),
+    remoteSandbox: false,
+    usesMultiplexer: false,
+    promptDir: path.join(runDir, 'prompts'),
+    reviewerSessions: Object.fromEntries(
+      reviewers.map(reviewer => [reviewer, `scripted-run.${reviewer}`]),
+    ),
+    eventsFile,
+    ...overrides,
+  };
+  const planFile = path.join(tmp, 'plan.json');
+  fs.writeFileSync(planFile, JSON.stringify(plan));
+  return { planFile, eventsFile };
+}
+
 /** The invocation the dispatcher hands the loop. */
-function invocation(extra: string[] = []): string[] {
+function invocation(planFile: string, extra: string[] = []): string[] {
   return [
     'codebase',
     `--repo-root=${repo}`,
+    `--run-plan=${planFile}`,
     '--agent=claude',
     '--merge-policy=manual',
     '--push-policy=never',
     '--loop=smart',
     ...extra,
   ];
+}
+
+/** Every event the loop told the dispatcher, in order. */
+function events(file: string): Array<Record<string, unknown>> {
+  if (!fs.existsSync(file)) return [];
+  return fs
+    .readFileSync(file, 'utf8')
+    .split('\n')
+    .filter(line => line.trim())
+    .map(line => JSON.parse(line) as Record<string, unknown>);
 }
 
 // ---------------------------------------------------------------------------
@@ -170,44 +252,41 @@ describe('resolveReviewExecution', () => {
 // ---------------------------------------------------------------------------
 
 describe('the schema gate', () => {
-  /** Steps whose `check` answers from a script and whose `nudge` is recorded. */
-  function gateSteps(checks: Array<string | true>, nudgeFails = false) {
+  /** A check answering from a script, and a nudge that is recorded. */
+  function gate(checks: Array<string | true>, nudgeFails = false) {
     const nudges: Array<{ attempt: number; errors: string }> = [];
     let checked = 0;
     return {
       nudges,
       checked: () => checked,
-      steps: {
-        async run(op: string, _flags: string[] = [], input?: unknown) {
-          if (op === 'check') {
-            const answer = checks[checked++];
-            if (answer === undefined) throw new Error('the gate checked more often than scripted');
-            return answer === true
-              ? { ok: true, valid: true }
-              : { ok: true, valid: false, error: answer };
-          }
-          if (op === 'nudge') {
-            const request = input as { attempt: number; errors: string };
-            nudges.push({ attempt: request.attempt, errors: request.errors });
-            if (nudgeFails) throw new Error('the reviewer session is gone');
-            return { ok: true };
-          }
-          throw new Error(`unexpected step ${op}`);
-        },
-        async try() {
-          throw new Error('the gate uses run()');
-        },
+      check: () => {
+        const answer = checks[checked++];
+        if (answer === undefined) throw new Error('the gate checked more often than scripted');
+        return answer === true
+          ? ({ valid: true } as const)
+          : ({ valid: false, error: answer } as const);
+      },
+      nudge: async (attempt: number, errors: string) => {
+        nudges.push({ attempt, errors });
+        if (nudgeFails) throw new Error('the reviewer session is gone');
       },
     };
   }
-  const plan = scriptedPlan('security', '/run');
 
   it('passes immediately when the first report is valid', async () => {
     // was: reviewer_gate_passes_immediately_when_first_output_is_valid
-    const gate = gateSteps([true]);
+    const scripted = gate([true]);
     const ledger = new AttemptLedger();
-    expect(await runSchemaGate(gate.steps, plan, REVIEWER_NUDGE_BUDGET, ledger)).toBeUndefined();
-    expect(gate.nudges).toHaveLength(0);
+    expect(
+      await runSchemaGate(
+        'security',
+        REVIEWER_NUDGE_BUDGET,
+        ledger,
+        scripted.check,
+        scripted.nudge,
+      ),
+    ).toBeUndefined();
+    expect(scripted.nudges).toHaveLength(0);
     expect(ledger.snapshot()).toEqual([
       { child: 'security', attempts: 1, nudgesSent: 0, budget: REVIEWER_NUDGE_BUDGET },
     ]);
@@ -215,10 +294,18 @@ describe('the schema gate', () => {
 
   it('nudges with the validation errors until the reviewer produces a valid report', async () => {
     // was: reviewer_gate_nudges_until_reviewer_produces_valid_output
-    const gate = gateSteps(['missing verdict', 'blocking_issues is not an array', true]);
+    const scripted = gate(['missing verdict', 'blocking_issues is not an array', true]);
     const ledger = new AttemptLedger();
-    expect(await runSchemaGate(gate.steps, plan, REVIEWER_NUDGE_BUDGET, ledger)).toBeUndefined();
-    expect(gate.nudges).toEqual([
+    expect(
+      await runSchemaGate(
+        'security',
+        REVIEWER_NUDGE_BUDGET,
+        ledger,
+        scripted.check,
+        scripted.nudge,
+      ),
+    ).toBeUndefined();
+    expect(scripted.nudges).toEqual([
       { attempt: 1, errors: 'missing verdict' },
       { attempt: 2, errors: 'blocking_issues is not an array' },
     ]);
@@ -231,22 +318,36 @@ describe('the schema gate', () => {
     const halluc =
       `security-lifecycle reviewer report lists 1 fix path(s) that are not present in the ` +
       `workspace's actual git diff against base abc at /tmp/ws: [${missing}].`;
-    const gate = gateSteps([halluc, true]);
+    const scripted = gate([halluc, true]);
     expect(
-      await runSchemaGate(gate.steps, plan, REVIEWER_NUDGE_BUDGET, new AttemptLedger()),
+      await runSchemaGate(
+        'security',
+        REVIEWER_NUDGE_BUDGET,
+        new AttemptLedger(),
+        scripted.check,
+        scripted.nudge,
+      ),
     ).toBeUndefined();
-    expect(gate.nudges).toHaveLength(1);
-    expect(gate.nudges[0].errors).toContain(missing);
-    expect(gate.nudges[0].errors).toContain("not present in the workspace's actual git diff");
+    expect(scripted.nudges).toHaveLength(1);
+    expect(scripted.nudges[0].errors).toContain(missing);
+    expect(scripted.nudges[0].errors).toContain("not present in the workspace's actual git diff");
   });
 
   it('reports an infrastructure failure once the budget is spent', async () => {
     // was: reviewer_gate_marks_infrastructure_failure_after_three_failed_retries
-    const gate = gateSteps(['bad 1', 'bad 2', 'bad 3', 'bad 4']);
+    const scripted = gate(['bad 1', 'bad 2', 'bad 3', 'bad 4']);
     const ledger = new AttemptLedger();
-    expect(await runSchemaGate(gate.steps, plan, REVIEWER_NUDGE_BUDGET, ledger)).toBe('bad 4');
-    expect(gate.checked()).toBe(REVIEWER_NUDGE_BUDGET + 1);
-    expect(gate.nudges).toHaveLength(REVIEWER_NUDGE_BUDGET);
+    expect(
+      await runSchemaGate(
+        'security',
+        REVIEWER_NUDGE_BUDGET,
+        ledger,
+        scripted.check,
+        scripted.nudge,
+      ),
+    ).toBe('bad 4');
+    expect(scripted.checked()).toBe(REVIEWER_NUDGE_BUDGET + 1);
+    expect(scripted.nudges).toHaveLength(REVIEWER_NUDGE_BUDGET);
     expect(ledger.snapshot()[0]).toMatchObject({
       attempts: REVIEWER_NUDGE_BUDGET + 1,
       nudgesSent: REVIEWER_NUDGE_BUDGET,
@@ -255,9 +356,11 @@ describe('the schema gate', () => {
 
   it('counts a nudge that could not be delivered as budget spent', async () => {
     // was: test_a_nudge_attempted_and_not_delivered_is_still_budget_spent
-    const gate = gateSteps(['bad report'], true);
+    const scripted = gate(['bad report'], true);
     const ledger = new AttemptLedger();
-    await expect(runSchemaGate(gate.steps, plan, REVIEWER_NUDGE_BUDGET, ledger)).rejects.toThrow(
+    await expect(
+      runSchemaGate('security', REVIEWER_NUDGE_BUDGET, ledger, scripted.check, scripted.nudge),
+    ).rejects.toThrow(
       /failed to deliver schema-validation nudge to reviewer session \(attempt 1\): the reviewer session is gone/,
     );
     expect(ledger.snapshot()).toEqual([
@@ -289,36 +392,54 @@ describe('the schema gate', () => {
 // ---------------------------------------------------------------------------
 
 describe('the run manifest', () => {
-  it('records every path cleanup and merge read, and the loop mode, but no credential', () => {
+  it('records every path cleanup and merge read, the session, the verdict and the loop mode', () => {
     // was: parallel_manifest_records_cleanup_and_archive_paths, and the
-    // manifest halves of the loop-mode and credential-projection tests
-    const plan = {
-      ...scriptedPlan('security', runDir),
-      credentialProjection: '/tmp/ah-review-credentials-secret',
-      remotePatchFile: `${runDir}/ah-review-security.patch`,
-    };
-    plan.workspace.taskBranch = 'ah-review-security-1234';
-    plan.workspace.baseCommit = 'abc123';
-    const manifestPath = writeRunManifest(runDir, manifestEntries([plan], 'rigid'));
-    const text = fs.readFileSync(manifestPath, 'utf8');
-    const [entry] = JSON.parse(text) as Array<Record<string, unknown>>;
-    expect(entry).toEqual({
+    // manifest half of the loop-mode test
+    const plan: ReviewerPlan = {
       reviewer: 'security',
-      workspace: plan.workspace.execPath,
+      prompt: 'p',
+      promptFile: path.join(runDir, 'prompts', 'security.prompt.md'),
+      reportPath: 'target/ah-review/scripted-run/ah-review-security.json',
+      archivedOutputFile: path.join(runDir, 'reports', 'ah-review-security.json'),
+      remotePatchPath: 'target/ah-review/scripted-run/ah-review-security.patch',
+      statusFile: path.join(runDir, 'ah-review-security.status'),
+      consoleLog: path.join(runDir, 'ah-review-security.log'),
+      baseCommit: 'abc123',
+      verdict: 'succeeded',
+      session: {
+        reviewer: 'security',
+        sessionId: 'session-7',
+        execPath: '/ws/security',
+        workingCopy: 'worktree',
+        provider: 'git',
+        taskBranch: 'ah-review-security-1234',
+        baseCommit: 'abc123',
+        cleanupToken: 'token-security',
+      },
+    };
+    const unlaunched: ReviewerPlan = { ...plan, reviewer: 'idioms', session: undefined };
+    const manifestPath = writeRunManifest(runDir, manifestEntries([plan, unlaunched], 'rigid'));
+    const text = fs.readFileSync(manifestPath, 'utf8');
+    const entries = JSON.parse(text) as Array<Record<string, unknown>>;
+    expect(entries, 'a reviewer that never got a tree has nothing to clean up').toHaveLength(1);
+    expect(entries[0]).toEqual({
+      reviewer: 'security',
+      sessionId: 'session-7',
+      workspace: '/ws/security',
       cleanupToken: 'token-security',
       workingCopy: 'worktree',
       provider: 'git',
       taskBranch: 'ah-review-security-1234',
       baseCommit: 'abc123',
       promptFile: plan.promptFile,
-      promptArchiveFile: plan.archivedPromptFile,
-      reportFile: plan.outputFile,
+      promptArchiveFile: plan.promptFile,
+      reportFile: '/ws/security/target/ah-review/scripted-run/ah-review-security.json',
       reportArchiveFile: plan.archivedOutputFile,
-      remotePatchFile: plan.remotePatchFile,
+      remotePatchFile: '/ws/security/target/ah-review/scripted-run/ah-review-security.patch',
       statusFile: plan.statusFile,
+      verdict: 'succeeded',
       loopMode: 'rigid',
     });
-    expect(text).not.toContain('ah-review-credentials-secret');
     if (process.platform !== 'win32') expect(modeBits(manifestPath)).toBe(0o600);
   });
 });
@@ -441,197 +562,378 @@ describe('archiveReviewReports', () => {
 });
 
 // ---------------------------------------------------------------------------
-// The loop, end to end against scripted steps
+// The loop, end to end against a scripted daemon
 // ---------------------------------------------------------------------------
 
 describe('the review loop', () => {
   it('runs the default shape one reviewer at a time in the checkout, and cancels the rest on a failure', async () => {
-    world.config!.handlers.accept = call => {
-      const plan = (call.input as { plan: { reviewer: string } }).plan;
-      return plan.reviewer === 'security'
-        ? { ok: true, passing: false, verdict: 'fail', blockingIssues: 2 }
-        : undefined;
-    };
-    world.config!.reviewers = ['security', 'architecture', 'idioms'];
-    const status = await runReviewFanOut(invocation(['--working-copy=in-place']));
+    const reviewers = ['security', 'architecture', 'idioms'];
+    const { planFile, eventsFile } = writePlan(reviewers);
+    world.scripts.security = { report: 'fail' };
+    const status = await runReviewFanOut(invocation(planFile, ['--working-copy=in-place']));
     expect(status).toBe(1);
-    expect(world.callsOf('prepare')[0].flags).toContain('--shape=direct');
-    expect(world.callsOf('launch')).toHaveLength(1);
-    const sessions = world.callsOf('session').map(call => call.input);
-    expect(sessions).toEqual([
-      { event: 'finished', reviewers: ['security'], outcome: 'failed' },
-      { event: 'finished', reviewers: ['architecture', 'idioms'], outcome: 'cancelled' },
+    expect(world.launches()).toHaveLength(1);
+    // In the caller's own checkout: the spawn names no workspace, so the
+    // daemon starts it in the task's.
+    expect(world.launches()[0].request.workspace).toBeUndefined();
+    expect(world.launches()[0].execPath).toBe(repo);
+    const reviewerEvents = events(eventsFile).filter(event => event.event === 'reviewer');
+    expect(
+      reviewerEvents
+        .filter(event => event.state === 'finished')
+        .map(event => [event.reviewer, event.outcome]),
+    ).toEqual([
+      ['security', 'failed'],
+      ['architecture', 'cancelled'],
+      ['idioms', 'cancelled'],
     ]);
     // Nothing was prepared, so nothing is collected, merged or torn down; the
     // run is settled rather than finished.
-    expect(world.ops()).not.toContain('merge');
-    expect(world.ops()).not.toContain('teardown');
-    const settle = world.callsOf('settle')[0];
-    expect(settle.input).toMatchObject({
-      failed: true,
-      reviewers: ['security', 'architecture', 'idioms'],
+    expect(ahCalls(ahLog).some(call => call[0] === 'review')).toBe(false);
+    expect(events(eventsFile).at(-1)).toMatchObject({ event: 'settled', failed: true });
+    expect(printed.join('\n')).toContain('security reviewer failed: 1 blocking issue(s)');
+  });
+
+  it("launches each reviewer as the operator's agent, in its own slot, under its own row", async () => {
+    const { planFile } = writePlan(['security'], {
+      agent: { agent: 'codex', model: 'o5' },
     });
-    expect(printed.join('\n')).toContain('security reviewer failed: 2 blocking issue(s)');
-    // The daemon is stopped before the run is settled.
-    expect(world.ops().indexOf('daemon-stop')).toBeLessThan(world.ops().indexOf('settle'));
+    expect(await runReviewFanOut(invocation(planFile, ['--working-copy=in-place']))).toBe(0);
+    const request = world.launches()[0].request;
+    expect(request).toMatchObject({
+      role: 'reviewer',
+      agent: { agent: 'codex', model: 'o5' },
+      launchSlot: 'security',
+      parentSessionIds: ['scripted-run.security'],
+      metadata: { reviewer: 'security', reviewRun: 'scripted-run' },
+    });
+    // The prompt is the Shared Review Harness, told where to write.
+    expect(String(request.prompt)).toContain(path.join(runDir, 'ah-review-security.json'));
   });
 
-  it('tells a dry run the shape it decided, rather than letting the step re-derive it', async () => {
-    // The plan a dry run prints is the plan the run would take, so the shape
-    // comes from the loop's (overridable) execution, not from the flags again.
-    await runReviewFanOut(invocation(['--working-copy=in-place', '--dry-run']));
-    await runReviewFanOut(invocation(['--working-copy=in-place', '--jobs=2', '--dry-run']));
-    await runReviewFanOut(invocation(['--working-copy=worktree', '--dry-run']));
+  it('prints the plan a dry run would take, in the shape the loop decided, launching and recording nothing', async () => {
+    // The plan a dry run prints is the plan the run would take, so its shape
+    // comes from the loop's (overridable) execution. The shapes differ in where
+    // a prompt is archived: the direct shape writes it to the operator's
+    // `--prompt-dir`, a prepared run to the run directory.
+    const promptDir = path.join(tmp, 'operator-prompts');
+    const preparedPrompts = path.join(runDir, 'prompts');
+    const { planFile, eventsFile } = writePlan(['security', 'architecture'], { promptDir });
+
+    // 1. In place, one at a time: direct.
+    await runReviewFanOut(invocation(planFile, ['--working-copy=in-place', '--dry-run']));
+    const inPlace = printed.join('\n');
+    expect(inPlace).toContain('--- Dry Run ---');
+    expect(inPlace).toContain('with concurrency 1');
+    expect(inPlace).toContain('security: ah claude --non-interactive --account a-security');
+    expect(inPlace).toContain(`prompt: ${path.join(promptDir, 'security.prompt.md')}`);
+    expect(inPlace).not.toContain('workspace: provisioned by the daemon');
+    expect(inPlace).not.toContain('shared-checkout');
+
+    // 2. In place with `--jobs=2`: several reviewers deliberately sharing the
+    //    caller's checkout — prepared, but with no workspace of their own.
+    printed.length = 0;
+    await runReviewFanOut(
+      invocation(planFile, ['--working-copy=in-place', '--jobs=2', '--dry-run']),
+    );
+    const shared = printed.join('\n');
+    expect(shared).toContain('with concurrency 2');
+    expect(shared).toContain('reviewers share one checkout');
+    expect(shared).toContain('deliberate shared-checkout mode');
+    expect(shared).toContain(`prompt: ${path.join(preparedPrompts, 'security.prompt.md')}`);
+    expect(shared).toContain(`report: ${path.join(runDir, 'ah-review-security.json')}`);
+    expect(shared).not.toContain('workspace: provisioned by the daemon');
+
+    // 3. A worktree each: prepared, isolated.
+    printed.length = 0;
+    await runReviewFanOut(invocation(planFile, ['--working-copy=worktree', '--dry-run']));
+    const worktree = printed.join('\n');
+    expect(worktree).toContain(
+      `security workspace: provisioned by the daemon when its session starts (--working-copy worktree) on ${reviewerBranch('scripted-run', 'security')}`,
+    );
+    expect(worktree).toContain(`prompt: ${path.join(preparedPrompts, 'security.prompt.md')}`);
+    expect(worktree).toContain(
+      `report: ${path.join('target', 'ah-review', 'scripted-run', 'ah-review-security.json')}`,
+    );
+    expect(worktree).not.toContain('shared-checkout');
+
     expect(
-      world.callsOf('dry-run').map(call => call.flags.find(f => f.startsWith('--shape='))),
-    ).toEqual(['--shape=direct', '--shape=prepared', '--shape=prepared']);
-    // A dry run launches, prepares and registers nothing.
-    for (const op of ['prepare', 'launch', 'settle', 'finish']) {
-      expect(world.ops(), op).not.toContain(op);
-    }
+      [
+        resolveReviewExecution('in-place', 2),
+        resolveReviewExecution('in-place', 2, 2),
+        resolveReviewExecution('worktree', 2),
+      ].map(planShape),
+    ).toEqual(['direct', 'prepared', 'prepared']);
+    // A dry run launches, prepares and records nothing.
+    expect(world.spawns).toHaveLength(0);
+    expect(world.sdkCalls).toEqual([]);
+    expect(ahCalls(ahLog)).toEqual([]);
+    expect(events(eventsFile)).toEqual([]);
+    expect(fs.existsSync(path.join(runDir, 'parallel-reviewers.json'))).toBe(false);
   });
 
-  it('runs every phase of a prepared run in order, and reports it finished', async () => {
-    const status = await runReviewFanOut(invocation(['--working-copy=worktree']));
+  it('runs every phase of a prepared run in order, and tells the dispatcher it finished', async () => {
+    const { planFile, eventsFile } = writePlan(['security', 'architecture']);
+    world.scripts.security = { commit: true };
+    world.scripts.architecture = { commit: true };
+    const status = await runReviewFanOut(invocation(planFile, ['--working-copy=worktree']));
     expect(status).toBe(0);
-    const ops = world.ops();
-    const order = [
-      'begin',
-      'start',
-      'prepare',
-      'setup',
-      'launch',
-      'merge',
-      'complete',
-      'harvest',
-      'teardown',
-      'finish',
-      'daemon-stop',
-    ];
-    for (let i = 1; i < order.length; i++) {
-      expect(ops.indexOf(order[i - 1]), `${order[i - 1]} before ${order[i]}`).toBeLessThan(
-        ops.indexOf(order[i]),
-      );
+    // Each reviewer in a workspace the daemon provisioned, on its own branch.
+    for (const launch of world.launches()) {
+      expect(launch.request.workspace).toEqual({
+        workingCopy: 'worktree',
+        branch: reviewerBranch('scripted-run', launch.reviewer),
+      });
+      expect(launch.execPath).not.toBe(repo);
     }
-    expect(ops).not.toContain('settle');
-    const finish = world.callsOf('finish')[0].input as Record<string, unknown>;
-    expect(finish.phases).toEqual({
+    // Collected before the merge, merged before the teardown.
+    for (const reviewer of ['security', 'architecture']) {
+      expect(
+        git(repo, ['log', '-1', '--format=%s', reviewerBranch('scripted-run', reviewer)]),
+      ).toBe(`review(${reviewer}): fix`);
+    }
+    const calls = ahCalls(ahLog).filter(call => call[0] === 'review');
+    expect(calls.map(call => call[1])).toEqual(['merge', 'cleanup']);
+    expect(calls[0]).toEqual(
+      expect.arrayContaining([
+        '--json',
+        '--loop=smart',
+        '--merge-policy=manual',
+        '--push-policy=never',
+      ]),
+    );
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(runDir, 'parallel-reviewers.json'), 'utf8'),
+    ) as Array<{ verdict: string; reviewer: string }>;
+    expect(manifest.map(entry => entry.verdict)).toEqual(['succeeded', 'succeeded']);
+    // Archived out of the workspaces before they went.
+    for (const reviewer of ['security', 'architecture']) {
+      expect(fs.existsSync(path.join(runDir, 'reports', `ah-review-${reviewer}.json`))).toBe(true);
+    }
+    const finished = events(eventsFile).find(event => event.event === 'finished')!;
+    expect(finished.phases).toEqual({
       reviewers: 'succeeded',
       collection: 'succeeded',
       merge: 'succeeded',
       'post-completion': 'succeeded',
       archive: 'succeeded',
     });
-    expect(finish.childrenReleased).toBe(true);
-    expect(world.callsOf('setup')[0].flags).toContain(`--owner-pid=${process.pid}`);
-    expect(world.callsOf('prepare')[0].flags).toContain(`--owner-pid=${process.pid}`);
+    expect(finished.childrenReleased).toBe(true);
+    expect(finished.keep).toBe(false);
+    // A prepared run is finished, never merely settled.
+    expect(events(eventsFile).some(event => event.event === 'settled')).toBe(false);
+    expect((finished.verdicts as Array<{ outcome: string }>).map(v => v.outcome)).toEqual([
+      'succeeded',
+      'succeeded',
+    ]);
     expect(printed.join('\n')).toContain(
       'All prepared review agents completed with pass verdicts.',
     );
   });
 
+  it('judges a reviewer by its blocking issues, not by a summary that says it passed', async () => {
+    // was: the verdict half of `review_conflict_side` (and
+    // `review_worker_verdicts`): a report whose `verdict` and prose say pass
+    // but which lists a blocking issue is a FAILED reviewer — in the run's
+    // outcome, and in the manifest the coordinator merge hands its conflict
+    // resolver each side's verdict from.
+    const { planFile, eventsFile } = writePlan(['security', 'architecture']);
+    world.scripts.security = { report: 'pass-with-blocking', commit: true };
+    world.scripts.architecture = { commit: true };
+    const status = await runReviewFanOut(invocation(planFile, ['--working-copy=worktree']));
+    expect(status).toBe(1);
+    expect(printed.join('\n')).toContain('security reviewer failed: 1 blocking issue(s)');
+    // The merge still ran — a sibling's fix is worth landing — and read the
+    // verdicts from the manifest the loop wrote for it.
+    expect(
+      ahCalls(ahLog)
+        .filter(call => call[0] === 'review')
+        .map(call => call[1]),
+    ).toEqual(['merge', 'cleanup']);
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(runDir, 'parallel-reviewers.json'), 'utf8'),
+    ) as Array<{ reviewer: string; verdict: string }>;
+    expect(Object.fromEntries(manifest.map(entry => [entry.reviewer, entry.verdict]))).toEqual({
+      security: 'failed',
+      architecture: 'succeeded',
+    });
+    const finished = events(eventsFile).find(event => event.event === 'finished')!;
+    expect(finished.verdicts).toEqual([
+      // Its own words are kept as its narrative; they do not decide its outcome.
+      { id: 'security', outcome: 'failed', narrative: 'scripted pass: all good, ship it' },
+      { id: 'architecture', outcome: 'succeeded', narrative: 'scripted pass' },
+    ]);
+    // A failure the verdicts explain.
+    expect(finished.unexplainedReviewerFailure).toBe(false);
+    expect((finished.phases as Record<string, string>).reviewers).toBe('failed');
+  });
+
+  it('nudges a reviewer whose report fails the gate in the same tree, and accepts its correction', async () => {
+    const { planFile, eventsFile } = writePlan(['security']);
+    world.scripts.security = { report: 'invalid', nudgedReport: 'pass' };
+    expect(await runReviewFanOut(invocation(planFile, ['--working-copy=worktree']))).toBe(0);
+    expect(world.spawns).toHaveLength(2);
+    const [first, nudge] = world.spawns;
+    expect(nudge.request.continuesFrom).toBe(first.id);
+    expect(nudge.request.workspace).toEqual({ sameAs: first.id });
+    expect(nudge.execPath).toBe(first.execPath);
+    expect(String(nudge.request.prompt)).toContain('# SYSTEM FOLLOW-UP (attempt #1)');
+    // The manifest names the session actually running in the tree: while the
+    // follow-up ran (what a cleanup after a crash would read, and must stop
+    // before releasing the tree) and at the end.
+    const sessionOf = (text: string | null | undefined) =>
+      (JSON.parse(text ?? '[]') as Array<{ reviewer?: string; sessionId?: string }>).find(
+        entry => entry.reviewer === 'security',
+      )?.sessionId;
+    expect(sessionOf(world.manifestDuringFollowUp[nudge.id])).toBe(nudge.id);
+    expect(
+      sessionOf(fs.readFileSync(path.join(world.runDir, 'parallel-reviewers.json'), 'utf8')),
+    ).toBe(nudge.id);
+    const attempts = events(eventsFile)
+      .filter(event => event.event === 'finished')
+      .flatMap(event => event.attempts as unknown[]);
+    expect(attempts).toEqual([
+      { child: 'security', attempts: 2, nudgesSent: 1, budget: REVIEWER_NUDGE_BUDGET },
+    ]);
+  });
+
   it('fails a run whose merge conflicted, keeps its workspaces, and says so', async () => {
-    world.config!.handlers.merge = () => ({
-      ok: true,
+    const { planFile, eventsFile } = writePlan(['security', 'architecture']);
+    scriptMerge({
       outcome: { kind: 'conflict', branch: 'ah-review/scripted-run', conflicts: ['tracked.txt'] },
       failureMessage:
         'coordinator merge into ah-review/scripted-run stopped on conflict (1 file(s)).',
-      originalHead: null,
     });
-    const status = await runReviewFanOut(invocation(['--working-copy=worktree', '--loop=rigid']));
+    const status = await runReviewFanOut(
+      invocation(planFile, ['--working-copy=worktree', '--loop=rigid']),
+    );
     expect(status).toBe(1);
-    expect(world.callsOf('teardown')[0].flags).toContain('--keep');
-    const finish = world.callsOf('finish')[0];
-    expect(finish.flags).toContain('--keep');
-    expect((finish.input as { phases: Record<string, string> }).phases.merge).toBe('failed');
+    const calls = ahCalls(ahLog).filter(call => call[0] === 'review');
+    expect(
+      calls.map(call => call[1]),
+      'kept for a human: no teardown',
+    ).toEqual(['merge']);
+    expect(calls[0]).toContain('--loop=rigid');
+    const finished = events(eventsFile).find(event => event.event === 'finished')!;
+    expect(finished.keep).toBe(true);
+    expect((finished.phases as Record<string, string>).merge).toBe('failed');
     expect(printed.join('\n')).toContain('stopped on conflict');
   });
 
-  it('waits on the panes, gates each reviewer as its status file appears, and collects every failure', async () => {
-    // was: parallel_reviewer_waits_for_delayed_status_file and
-    // parallel_reviewer_wait_collects_invalid_report_and_other_failures
-    world.config!.usesMultiplexer = true;
-    world.config!.reviewers = ['security', 'architecture', 'idioms'];
-    const statuses: Record<string, string> = {
-      security: '0\n',
-      architecture: '0\n',
-      idioms: '7\n',
-    };
-    world.config!.handlers.panes = call => {
-      const plans = (call.input as { plans: Array<{ reviewer: string; statusFile: string }> })
-        .plans;
-      fs.mkdirSync(runDir, { recursive: true });
-      // Status files arrive late, one after the other, the way panes finish.
-      plans.forEach((plan, index) => {
-        setTimeout(
-          () => fs.writeFileSync(plan.statusFile, statuses[plan.reviewer]),
-          50 + index * 50,
-        );
-      });
-      return { ok: true };
-    };
-    world.config!.handlers.accept = call => {
-      const plan = (call.input as { plan: { reviewer: string } }).plan;
-      return plan.reviewer === 'architecture'
-        ? { ok: false, error: 'architecture reviewer did not produce a valid report at /x.json' }
-        : undefined;
-    };
-    const status = await runReviewFanOut(invocation(['--working-copy=worktree', '--jobs=3']));
+  it('gates every reviewer of a concurrent phase and collects every failure', async () => {
+    // was: parallel_reviewer_wait_collects_invalid_report_and_other_failures
+    const { planFile, eventsFile } = writePlan(['security', 'architecture', 'idioms']);
+    world.scripts.architecture = { report: 'invalid', nudgedReport: 'invalid' };
+    world.scripts.idioms = { status: 'failed', report: 'none' };
+    const status = await runReviewFanOut(
+      invocation(planFile, ['--working-copy=worktree', '--jobs=3']),
+    );
     expect(status).toBe(1);
-    expect(world.callsOf('panes')).toHaveLength(1);
-    expect(world.callsOf('launch'), 'panes launch the reviewers, not the loop').toHaveLength(0);
-    const workEnded = world
-      .callsOf('session')
-      .map(call => (call.input as { reviewers: string[] }).reviewers[0]);
-    expect(new Set(workEnded)).toEqual(new Set(['security', 'architecture', 'idioms']));
+    expect(world.peak).toBe(3);
+    // Every reviewer's work ended, the failures included.
+    expect(
+      new Set(
+        events(eventsFile)
+          .filter(event => event.event === 'reviewer' && event.state === 'work-ended')
+          .map(event => event.reviewer),
+      ),
+    ).toEqual(new Set(['security', 'architecture', 'idioms']));
     const output = printed.join('\n');
-    expect(output).toContain('architecture reviewer did not produce a valid report');
-    expect(output).toMatch(/idioms reviewer exited with status 7/);
-    // The reviewer whose pane failed is not gated at all.
-    const gated = world
-      .callsOf('check')
-      .map(call => (call.input as { plan: { reviewer: string } }).plan.reviewer);
+    expect(output).toContain('architecture reviewer exhausted nudge budget');
+    expect(output).toMatch(/idioms reviewer exited with status failed/);
+    // The reviewer whose session failed is not gated at all: never nudged,
+    // and absent from the gate's ledger — while the one with a bad report was
+    // nudged its whole budget.
+    const followUps = (reviewer: string) =>
+      world.spawns.filter(spawn => spawn.reviewer === reviewer && spawn.request.continuesFrom);
+    expect(followUps('idioms')).toHaveLength(0);
+    expect(followUps('security')).toHaveLength(0);
+    expect(followUps('architecture')).toHaveLength(REVIEWER_NUDGE_BUDGET);
+    const finished = events(eventsFile).find(event => event.event === 'finished')!;
+    const gated = (finished.attempts as Array<{ child: string }>).map(entry => entry.child);
     expect(gated).not.toContain('idioms');
-  }, 20000);
+    expect(new Set(gated)).toEqual(new Set(['security', 'architecture']));
+    expect(
+      Object.fromEntries(
+        (finished.verdicts as Array<{ id: string; outcome: string }>).map(v => [v.id, v.outcome]),
+      ),
+    ).toEqual({ security: 'succeeded', architecture: 'failed', idioms: 'failed' });
+    // Each reviewer's console went to its log, not the terminal.
+    expect(output).toContain(`security -> ${path.join(runDir, 'ah-review-security.log')}`);
+  });
+
+  it('lays a watched concurrent phase out in panes, one per reviewer session', async () => {
+    const { planFile } = writePlan(['security', 'architecture'], { usesMultiplexer: true });
+    expect(
+      await runReviewFanOut(
+        invocation(planFile, ['--working-copy=worktree', '--multiplexer=tmux']),
+      ),
+    ).toBe(0);
+    const watched = ahCalls(ahLog).filter(call => call[0] === 'session' && call[1] === 'watch');
+    expect(watched).toHaveLength(2);
+    for (const call of watched) {
+      expect(call).toContain('--multiplexer=tmux');
+      expect(call).toContain('--title=ah-review-scripted-run');
+    }
+    expect(
+      ahCalls(ahLog).some(call => call[0] === 'session' && call[1] === 'logs'),
+      'a reviewer in a pane is not also followed into a log',
+    ).toBe(false);
+  });
 
   it('goes on to collect, archive and tear down after an interrupt, without merging', async () => {
     // was: parallel_review_phase_sigterm_returns_error_for_cleanup_path
-    world.config!.handlers.launch = () => new Promise(() => undefined);
-    const running = runReviewFanOut(invocation(['--working-copy=worktree', '--jobs=2']));
-    await new Promise(resolve => setTimeout(resolve, 50));
+    const { planFile, eventsFile } = writePlan(['security', 'architecture']);
+    world.scripts.security = { hang: true };
+    world.scripts.architecture = { hang: true };
+    const running = runReviewFanOut(invocation(planFile, ['--working-copy=worktree', '--jobs=2']));
+    for (let i = 0; i < 100 && world.launches().length < 2; i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
     process.emit('SIGTERM');
     expect(await running).toBe(1);
-    expect(world.ops()).not.toContain('merge');
-    expect(world.ops()).not.toContain('complete');
-    expect(world.ops()).toContain('teardown');
-    const finish = world.callsOf('finish')[0].input as {
-      phases: Record<string, string>;
-      unexplainedReviewerFailure: boolean;
-    };
-    expect(finish.phases.reviewers).toBe('failed');
-    expect(finish.unexplainedReviewerFailure).toBe(true);
+    expect(world.cancelled.sort()).toEqual(
+      world
+        .launches()
+        .map(launch => launch.id)
+        .sort(),
+    );
+    const calls = ahCalls(ahLog).filter(call => call[0] === 'review');
+    expect(calls.map(call => call[1])).toEqual(['cleanup']);
+    const finished = events(eventsFile).find(event => event.event === 'finished')!;
+    expect((finished.phases as Record<string, string>).reviewers).toBe('failed');
+    // Stopped before they reported, the reviewers never reached a verdict: they
+    // are `cancelled`, which is what explains the reviewer phase's failure.
+    expect((finished.verdicts as Array<{ outcome: string }>).map(v => v.outcome)).toEqual([
+      'cancelled',
+      'cancelled',
+    ]);
+    // ... so the reviewer phase's failure is EXPLAINED, and earns no run step
+    // of its own (`ReviewProgress::run_steps` in `crates/ah-cli/src/review/record.rs`).
+    // This is what the Rust loop reported for an interrupt: its
+    // `review_worker_verdicts` read a reviewer with no status file as
+    // `Cancelled`. (The steps double this test once ran against harvested every
+    // reviewer as `succeeded`, which is why it once asserted `true`.)
+    expect(finished.unexplainedReviewerFailure).toBe(false);
+    expect(fs.existsSync(path.join(runDir, 'ah-review-security.status'))).toBe(false);
+    expect(fs.existsSync(path.join(runDir, 'ah-review-architecture.status'))).toBe(false);
     expect(printed.join('\n')).toContain('parallel reviewers interrupted by SIGTERM');
   });
 
   it('keeps the workspace of a reviewer whose commits could not be collected, and fails the run', async () => {
-    const callerRepo = path.join(tmp, 'caller');
-    initRepo(callerRepo);
-    world.reset({ repoRoot: callerRepo, runDir, reviewers: ['security'] });
-    world.config!.handlers.prepare = () => {
-      const plan = scriptedPlan('security', runDir, path.join(tmp, 'destroyed-clone'));
-      plan.workspace.taskBranch = 'ah-review-security-1';
-      return { ok: true, plans: [plan] };
-    };
-    const status = await runReviewFanOut([
-      ...invocation(['--working-copy=cow-overlay']).map(arg =>
-        arg.startsWith('--repo-root=') ? `--repo-root=${callerRepo}` : arg,
-      ),
-    ]);
+    const { planFile, eventsFile } = writePlan(['security']);
+    world.scripts.security = { commit: true, destroy: true };
+    const status = await runReviewFanOut(invocation(planFile, ['--working-copy=cow-overlay']));
     expect(status).toBe(1);
-    expect(world.callsOf('teardown')[0].flags).toContain('--keep');
     expect(
-      (world.callsOf('finish')[0].input as { phases: Record<string, string> }).phases.collection,
-    ).toBe('failed');
+      ahCalls(ahLog)
+        .filter(call => call[0] === 'review')
+        .map(call => call[1]),
+      "nothing is torn down while a reviewer's work may be in it",
+    ).toEqual(['merge']);
+    const finished = events(eventsFile).find(event => event.event === 'finished')!;
+    expect((finished.phases as Record<string, string>).collection).toBe('failed');
     expect(printed.join('\n')).toContain('reviewer work was not collected');
   });
 });

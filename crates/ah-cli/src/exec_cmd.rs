@@ -127,6 +127,23 @@ pub struct ExecArgs {
     /// runs").
     #[arg(skip = true)]
     pub scripts_from_repository: bool,
+
+    /// The launcher flags every sub-session the workflow spawns runs with —
+    /// the operator's sandbox, home isolation, accounts — declared on the
+    /// workflow's task so the daemon applies them and the loop cannot widen
+    /// them (`ah_rest_api_contract::SubSessionLaunchEnvelope`). `None` for a
+    /// workflow whose sub-sessions run with the launcher defaults.
+    #[arg(skip)]
+    pub sub_session_launch: Option<ah_rest_api_contract::SubSessionLaunchEnvelope>,
+
+    /// Start the local daemon, when it is not running, from THIS build — and
+    /// have it launch the workflow's sessions with this build — whatever an
+    /// ambient `AH_BIN` names. The loop's own `ah` calls are pinned the same
+    /// way (`AH_BIN` for the script is this executable); for a workflow whose
+    /// agents the daemon launches, the daemon is the other half of "a run
+    /// started by a freshly built `ah` must not silently run an older one".
+    #[arg(skip)]
+    pub daemon_from_this_build: bool,
 }
 
 impl ExecArgs {
@@ -138,6 +155,31 @@ impl ExecArgs {
             args,
             no_daemon: false,
             scripts_from_repository: true,
+            sub_session_launch: None,
+            daemon_from_this_build: false,
+        }
+    }
+
+    /// Start the daemon from this build. See
+    /// [`ExecArgs::daemon_from_this_build`].
+    #[must_use]
+    pub fn with_daemon_from_this_build(self) -> Self {
+        Self {
+            daemon_from_this_build: true,
+            ..self
+        }
+    }
+
+    /// Declare the launcher flags this workflow's sub-sessions run with. See
+    /// [`ExecArgs::sub_session_launch`].
+    #[must_use]
+    pub fn with_sub_session_launch(
+        self,
+        envelope: ah_rest_api_contract::SubSessionLaunchEnvelope,
+    ) -> Self {
+        Self {
+            sub_session_launch: Some(envelope),
+            ..self
         }
     }
 
@@ -152,10 +194,8 @@ impl ExecArgs {
         }
     }
 
-    /// Build an invocation for a workflow that will not reach the SDK — a
-    /// `--dry-run` that renders a prompt and exits, or a loop that drives only
-    /// `ah` sub-commands (`ah review`'s fan-out, whose identity is the session
-    /// it registers for itself rather than a workflow task).
+    /// Build an invocation for a workflow that will not reach the SDK: a
+    /// `--dry-run` that renders a prompt, or prints a plan, and exits.
     pub fn without_daemon(workflow: &str, args: Vec<String>) -> Self {
         Self {
             no_daemon: true,
@@ -657,6 +697,7 @@ fn workflow_task_request(
     repo_root: &Path,
     workflow: &str,
     args: &[String],
+    sub_session_launch: Option<ah_rest_api_contract::SubSessionLaunchEnvelope>,
 ) -> ah_rest_api_contract::CreateTaskRequest {
     use ah_rest_api_contract::{
         CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
@@ -731,6 +772,7 @@ fn workflow_task_request(
         origin: Some(ah_rest_api_contract::ChannelOrigin::surface(
             ah_rest_api_contract::builtin_channel::CLI,
         )),
+        sub_session_launch,
     }
 }
 
@@ -860,8 +902,9 @@ impl ExecArgs {
         repo_root: &Path,
         workflow: &str,
         args: &[String],
+        sub_session_launch: Option<ah_rest_api_contract::SubSessionLaunchEnvelope>,
     ) -> Result<(String, String)> {
-        let request = workflow_task_request(repo_root, workflow, args);
+        let request = workflow_task_request(repo_root, workflow, args, sub_session_launch);
         let created = target
             .rest_client()
             .create_task(&request)
@@ -956,7 +999,11 @@ impl ExecArgs {
                 String::new(),
             )
         } else {
-            let target = self.rest.client_or_start_local_daemon(config).await?;
+            let target = if self.daemon_from_this_build {
+                self.rest.client_or_start_local_daemon_from_this_build(config).await?
+            } else {
+                self.rest.client_or_start_local_daemon(config).await?
+            };
             let base_url = target.base_url().clone();
 
             let mut sdk_url = base_url.clone();
@@ -974,8 +1021,14 @@ impl ExecArgs {
             // ask and sub-session it makes is booked against that task. This is
             // also the only way to obtain a credential the SDK accepts: tokens
             // are task-scoped by construction.
-            let (task_id, sdk_token) =
-                Self::open_workflow_task(&target, repo_root, &self.workflow, &self.args).await?;
+            let (task_id, sdk_token) = Self::open_workflow_task(
+                &target,
+                repo_root,
+                &self.workflow,
+                &self.args,
+                self.sub_session_launch.clone(),
+            )
+            .await?;
 
             // From here on the run owns a task AND a live credential for it, so
             // every exit path below has to go through the guard.
@@ -1174,6 +1227,7 @@ mod tests {
             std::path::Path::new("/repo"),
             "spec",
             &["new".to_string(), "--quick".to_string()],
+            None,
         );
 
         assert!(
@@ -1225,7 +1279,8 @@ mod tests {
     // workspace paths rather than anything the operator did.
     #[test]
     fn a_relative_repo_root_becomes_an_absolute_workspace() {
-        let request = super::workflow_task_request(std::path::Path::new("sub/dir"), "plan", &[]);
+        let request =
+            super::workflow_task_request(std::path::Path::new("sub/dir"), "plan", &[], None);
         let workspace = request.workspace_path.expect("a workspace path");
         assert!(
             std::path::Path::new(&workspace).is_absolute(),

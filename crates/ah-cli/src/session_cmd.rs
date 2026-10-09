@@ -67,6 +67,8 @@ pub enum SessionCommands {
     Report(crate::session_report::SessionReportArgs),
     /// Tail or fetch session logs.
     Logs(SessionLogsArgs),
+    /// Follow running sessions in terminal-multiplexer panes, one each.
+    Watch(crate::session_watch::SessionWatchArgs),
     /// Alias for `logs`.
     Tail(SessionLogsArgs),
     /// Send a prompt to an existing REST session.
@@ -949,6 +951,7 @@ pub async fn handle_session_command(
         // Reads the report the run assembled on the caller's side, so it
         // answers after every worker workspace is gone.
         SessionCommands::Report(args) => crate::session_report::run(args, json),
+        SessionCommands::Watch(args) => crate::session_watch::run(args),
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
             if args.follow {
                 follow_session_logs(config, json, args).await

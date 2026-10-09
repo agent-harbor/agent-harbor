@@ -120,6 +120,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         task_context_files: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     };
 
     let response = rest_client.create_task(&request).await.expect("Task creation should succeed");
@@ -354,6 +355,7 @@ async fn test_create_task_response_has_phase_fields() {
         task_context_files: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     };
 
     let response = rest_client.create_task(&request).await.expect("Task creation should succeed");

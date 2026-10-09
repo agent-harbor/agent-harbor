@@ -358,7 +358,6 @@ RUST_TEST_UNIT_FILTER := \
   "| package(ah-agents) & test(/^acp_pool::tests::test_(create|get|multiple|remove)_sessions?$/) " + \
   "| package(ah-cli) & test(/cloud_coding::performance_tests::/) " + \
   "| package(ah-cli) & test(/task::tests::integration_/) " + \
-  "| package(ah-cli) & test(review::tests::reviewer_process_cancelled_session_cleans_up_child_process_tree) " + \
   "| package(ah-cli) & test(use_cmd::desktop::script_runner::tests::desktop_script_defaults_to_root_app_for_tree_sessions) " + \
   "| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer) " + \
   "| package(sandbox-integration)" + \
@@ -2733,9 +2732,10 @@ build-ah-macos-launcher:
 #
 #   * `ah` — `scripts/rust-test-binary-env.sh` unconditionally exports
 #     `AH_CLI_BINARY=<target>/debug/ah`, so the variable is always PRESENT and a
-#     test cannot tell "not provided" from "provided but never built". `ah-cli`'s
-#     `review::tests::remote_review_projects_only_selected_provenance_into_private_child_store`
-#     copies that binary into a private review run and failed with a bare
+#     test cannot tell "not provided" from "provided but never built". A unit
+#     test that used it (`ah-cli`'s since-retired
+#     `review::tests::remote_review_projects_only_selected_provenance_into_private_child_store`,
+#     which copied the binary into a private review run) failed with a bare
 #     `No such file or directory` — a missing artifact reading as a product bug.
 #   * `agentharborfs-fuse-host` — `agentharborfs`'s
 #     `modes::fuse::tests::test_find_fuse_host_binary` proves the host-discovery

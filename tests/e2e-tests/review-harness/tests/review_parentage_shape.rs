@@ -49,7 +49,7 @@ use review_harness::review_run::{
 const REVIEWER: &str = "security";
 
 /// The run directory's name, which `ah review` uses as the RUN ID
-/// (`crates/ah-cli/src/review/machinery.rs`'s `review_run_id`) and which is therefore the
+/// (`crates/ah-cli/src/review/invocation.rs`'s `review_run_id`) and which is therefore the
 /// parent session id the child must name.
 const RUN_ID: &str = "parentage-shape-run";
 
@@ -87,15 +87,15 @@ fn test_review_and_ah_lib_register_through_the_same_path() -> Result<()> {
         jobs: 1,
         enclosing_session: None,
         working_copy: "worktree",
-        run_dir: None,
+        project_loop: None,
     })?;
     assert_llm_traffic_was_mocked(&result)?;
 
     // The run's EXIT STATUS is deliberately not asserted.
     //
     // `ah review` registers the run and its children before the first reviewer
-    // is launched — the review loop's first step, `ah review step begin`
-    // (`begin_run` in `crates/ah-cli/src/review/step.rs`), registers them, so a
+    // is launched — the dispatcher registers them before it hands the run to
+    // the loop (`ReviewRun::begin` in `crates/ah-cli/src/review/run.rs`), so a
     // reader that asks the moment the run starts sees the whole fan-out rather
     // than a parent with no children. The rows
     // this case reads therefore exist whatever verdict the reviewers reach, and
@@ -173,6 +173,33 @@ fn test_review_and_ah_lib_register_through_the_same_path() -> Result<()> {
             log_hint(&result.log)
         );
 
+        // And the reviewer's agent is a session the DAEMON launched for the
+        // loop, through the orchestration SDK, parented under that child row
+        // (`launchReviewerSession` in `ah-lib/loops/review-isolation.ts`) — so
+        // `ah session children` walks from the run to the reviewer's row to
+        // the agent that did the review, and nothing launched it behind the
+        // daemon's back.
+        let launched: Vec<String> = sessions
+            .list()
+            .await
+            .context("list the ledger's sessions")?
+            .into_iter()
+            .filter(|session| {
+                session.id != child_id
+                    && session
+                        .parent_session_ids
+                        .as_deref()
+                        .is_some_and(|parents| parents.contains(&child_id))
+            })
+            .map(|session| session.id)
+            .collect();
+        anyhow::ensure!(
+            !launched.is_empty(),
+            "no session in the ledger is parented under the reviewer's row {child_id}: the \
+             reviewer was not launched as a daemon session spawned for it; {}",
+            log_hint(&result.log)
+        );
+
         // The run's own row is parentless, and parentless in the SAME way a
         // top-level `ah-lib` workflow's spawns are: `Detached`, not an empty
         // array spelled a second way. Two spellings of "no parent" is the same
@@ -242,7 +269,7 @@ fn test_an_in_place_review_registers_its_children_too() -> Result<()> {
         // THE one parameter that differs from the case above, and the one that
         // decided whether any child was registered at all.
         working_copy: "in-place",
-        run_dir: None,
+        project_loop: None,
     })?;
     assert_llm_traffic_was_mocked(&result)?;
 

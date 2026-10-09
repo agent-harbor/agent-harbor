@@ -325,6 +325,80 @@ impl<'a> TaskStore<'a> {
         origin.map(|text| serde_json::from_str(&text)).transpose().map_err(Into::into)
     }
 
+    /// Record the launch envelope a task's sub-sessions run with
+    /// (`CreateTaskRequest.subSessionLaunch`, as JSON).
+    ///
+    /// Written once, right after the task row, by the create-task handler that
+    /// validated it. The executor reads it back ([`Self::sub_session_launch`])
+    /// every time it launches a session of the task, so the envelope survives a
+    /// daemon restart. Returns an error when no task of this tenant has `id`.
+    pub async fn set_sub_session_launch(
+        &self,
+        id: &TaskId,
+        envelope: &serde_json::Value,
+    ) -> crate::Result<()> {
+        let envelope_json = serde_json::to_string(envelope)?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE tasks SET sub_session_launch = {json_expression} \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?"
+            ),
+        );
+        let affected = sqlx::query(&sql)
+            .bind(&envelope_json)
+            .bind(&id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Err(crate::Error::generic(format!(
+                "Cannot record the sub-session launch envelope of task {}: no such task",
+                id.0
+            )));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The launch envelope recorded by [`Self::set_sub_session_launch`].
+    /// `None` when the task does not exist or declared no envelope.
+    pub async fn sub_session_launch(
+        &self,
+        id: &TaskId,
+    ) -> crate::Result<Option<serde_json::Value>> {
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let projection = if is_postgres {
+            "CAST(sub_session_launch AS TEXT)"
+        } else {
+            "sub_session_launch"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection} AS sub_session_launch FROM tasks \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(&id.0)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let envelope: Option<String> = row.try_get(0)?;
+        envelope.map(|text| serde_json::from_str(&text)).transpose().map_err(Into::into)
+    }
+
     /// Create a new task and return the created record.
     ///
     /// The task is automatically assigned to the tenant from the TenantContext.

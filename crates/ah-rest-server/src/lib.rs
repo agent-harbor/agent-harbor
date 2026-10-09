@@ -99,6 +99,7 @@ pub mod share_metering;
 pub mod slack_inbound;
 pub mod starting_point_image_launcher;
 pub mod state;
+pub mod sub_session_workspace;
 pub mod sudo_approvals;
 /// Session-Leadership-Migration M1 — server-side `switch-os` handoff
 /// orchestration: confirm-after-flush, Dormant transition, target-executor

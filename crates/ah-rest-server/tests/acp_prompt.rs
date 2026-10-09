@@ -125,8 +125,8 @@ async fn acp_prompt_round_trip() {
 /// (`specs/Long-Horizon-Task-Execution.md:1915`) through the same
 /// `session/prompt` plumbing a reviewer nudge can travel, and assert the
 /// nudge body lands intact on the prompt subscriber (it is echoed back as a
-/// `session/update` log event). The nudge text is `format_reviewer_nudge` in
-/// `crates/ah-cli/src/review/machinery.rs`; the budget arithmetic is the review
+/// `session/update` log event). The nudge text is `formatReviewerNudge` in
+/// `ah-lib/loops/review-gates.ts`; the budget arithmetic is the review
 /// loop's and is pinned by `ah-lib/tests/review-fan-out.test.ts`; this test
 /// pins the *transport* — that the spec-mandated nudge text survives the
 /// REST → `TaskManagerMessage::SendPrompt` → ACP `session/prompt` round
@@ -170,8 +170,8 @@ async fn acp_prompt_carries_reviewer_schema_nudge_verbatim() {
         .to_string();
 
     // Spec-mandated nudge text (Long-Horizon-Task-Execution.md:1915). Keep
-    // this string in sync with `format_reviewer_nudge` in
-    // `crates/ah-cli/src/review/machinery.rs`.
+    // this string in sync with `formatReviewerNudge` in
+    // `ah-lib/loops/review-gates.ts`.
     let output_file = "/tmp/ah_review_result.json";
     let validation_errors = "missing 'verdict' field";
     let nudge = format!(

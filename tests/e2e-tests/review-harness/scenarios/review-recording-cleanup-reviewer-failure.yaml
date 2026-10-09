@@ -1,8 +1,8 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# The mocked PROVIDER for `review_failure_still_removes_projected_credentials_
-# and_keeps_postmortem_state`. Same seam as the success scenario: the real
+# The mocked PROVIDER for `review_failure_artifacts_carry_no_credentials_and_
+# keep_postmortem_state`. Same seam as the success scenario: the real
 # `claude` binary runs, only the upstream LLM is simulated.
 #
 # HOW THE FAILURE IS PRODUCED, and why this shape.
@@ -38,7 +38,7 @@ server:
   roles:
     # Matches the initial prompt AND all three nudge relaunches: the nudge is
     # appended to the original prompt body
-    # (`deliver_reviewer_nudge`, `crates/ah-cli/src/review/machinery.rs`), so both
+    # (`prepareReviewerNudge`, `ah-lib/loops/review-gates.ts`), so both
     # anchors are still present on every attempt.
     security_reviewer:
       promptContains:

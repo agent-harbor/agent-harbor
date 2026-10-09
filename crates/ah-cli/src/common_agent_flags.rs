@@ -1043,33 +1043,33 @@ pub fn empty_start_refusal(start: EmptyStart) -> Option<String> {
 /// launch of the same command's is not.
 ///
 /// [`AGENT_LAUNCHER_RATIONALE`] is the reason the six per-agent launchers keep
-/// the foreground: Agent Harbor launches agents *by invoking those commands*
-/// inside an `IN_AGENT_SHELL` shell, so the signal cannot also mean "an agent
-/// caller wants a detached sub-session". That argument turns on a measurable
-/// property of Agent Harbor's own launches, and the empty start does not have
-/// it: **every launch Agent Harbor makes carries work**. Enumerated rather than
-/// asserted — ten sites in four families, every one of which carries a prompt:
-/// `ah review`'s five (the in-place plan, the prepared plan, the multiplexer
-/// pane command and the conflict resolver all through
-/// `build_launcher_args{,_with_account}`, whose `prompt_file` is a *required*
-/// parameter pushed unconditionally; the nudge through
-/// `launcher_args_with_prompt_file`, which replaces the flag's value or appends
-/// the flag); `ah implement` and
+/// the foreground: Agent Harbor launches agents *by invoking those commands*,
+/// in an environment that may carry `IN_AGENT_SHELL`, so the signal cannot also
+/// mean "an agent caller wants a detached sub-session". That argument turns on
+/// a measurable property of Agent Harbor's own launches, and the empty start
+/// does not have it: **every launch Agent Harbor makes carries work**.
+/// Enumerated rather than asserted — four families, every one of which carries
+/// a prompt: the daemon's executor, which launches every session it runs (a
+/// review's reviewers and conflict resolver, a workflow task's sub-sessions)
+/// with the session's task prompt as the positional prompt or, when it is too
+/// large for one argument, as `--prompt-file`
+/// (`ah_rest_server::executor`, `large_prompt_file`) — and a session's prompt
+/// cannot be empty, because the REST contract rejects one; `ah implement` and
 /// `ah spec` through `crate::implement::build_agentic_launch_args`, which
 /// pushes `--prompt-file` unconditionally; the detached re-exec
 /// (`hand_off_to_a_detached_child` replays `args_os().skip(1)` verbatim); and
 /// the recorder's `--no-record` re-exec (`build_no_record_command_at` rebuilds
 /// this process's own argv). Nothing outside `crates/` launches one.
 ///
-/// The premise has a **second, structural leg**, which is the one a future
-/// launch site cannot break by accident: there is exactly one writer of
-/// `IN_AGENT_SHELL` in the repository —
-/// `crate::review`'s reviewer environment — and it is the same launch that
-/// always passes `--prompt-file`. A launch site that forgot a prompt tomorrow
-/// would therefore still not detach, because it would not be carrying the
-/// signal. So a launch that is `--non-interactive` with no prompt at all is
-/// never Agent Harbor launching an agent — it is a caller asking for a session
-/// to drive, and `IN_AGENT_SHELL` distinguishes the two.
+/// That leg is the load-bearing one. `IN_AGENT_SHELL` itself is written by no
+/// Agent Harbor launch today: it reaches a process from an agent harness or an
+/// operator that sets it (the session bootstrap meant to export it is
+/// unshipped — `specs/Agent-Notification-Channel.md` § "Lifecycle"), and from
+/// there by inheritance, including into a daemon an agent's command started and
+/// so into every agent that daemon launches. So the signal alone cannot tell the
+/// two callers apart, and the prompt does: a launch that is `--non-interactive`
+/// with no prompt at all is never Agent Harbor launching an agent — it is a
+/// caller asking for a session to drive.
 ///
 /// This is the *one* decision M8's person-versus-agent split is allowed to be,
 /// and it is taken where M4 put it: as the `auto` parameter the command
@@ -1078,27 +1078,29 @@ pub fn empty_start_refusal(start: EmptyStart) -> Option<String> {
 /// agent shell is the foreground, which is the existing behaviour and not a new
 /// branch.
 pub const EMPTY_START_RATIONALE: &str = "an empty start (`--non-interactive` with no prompt) is never how Agent Harbor launches an \
-     agent, for two independent reasons. Every launch it makes carries work: `ah review`'s five \
-     sites through build_launcher_args_with_account's required `--prompt-file` (and the nudge \
-     through args_with_prompt_file, which replaces or appends it), `ah implement` and `ah spec` \
-     through build_agentic_launch_args's unconditional `--prompt-file`, and the detached and \
-     `--no-record` re-execs through the argv they replay. And only ONE site in the repository \
-     writes IN_AGENT_SHELL at all — `ah review`'s reviewer environment, which is exactly the \
-     one that always passes `--prompt-file` — so a launch site that forgot a prompt tomorrow \
-     still could not detach. So here IN_AGENT_SHELL does distinguish `an agent caller wants a \
-     session to drive` from `Agent Harbor is launching this agent`, and an agent caller gets \
-     the session id while a person gets the interactive path";
+     agent: every launch it makes carries work. The daemon's executor launches every session \
+     with the session's task prompt (positional, or `--prompt-file` when it is too large), and \
+     the REST contract rejects an empty one; `ah implement` and `ah spec` launch through \
+     build_agentic_launch_args's unconditional `--prompt-file`; and the detached and \
+     `--no-record` re-execs replay the argv they were given. IN_AGENT_SHELL alone cannot tell \
+     the callers apart — no Agent Harbor launch writes it, and it is inherited from whoever \
+     set it, into the daemon and the agents the daemon launches — but together with the \
+     missing prompt it does: an agent caller gets the session id while a person gets the \
+     interactive path";
 
 /// Why every direct agent launcher's `auto` keeps the foreground.
 ///
 /// One string, because the argument is one argument: Agent Harbor launches
-/// agents **by invoking these commands**, inside a shell it has marked
-/// `IN_AGENT_SHELL`.
-pub const AGENT_LAUNCHER_RATIONALE: &str = "Agent Harbor launches agents by invoking this command inside an IN_AGENT_SHELL shell \
-     (`ah review` builds each reviewer's command line with build_launcher_args_with_account and \
-     gives it IN_AGENT_SHELL=review), so that signal cannot also mean `the caller wants a \
-     detached sub-session`; the parent recorder owns the launched child's lifetime, and \
-     detaching is therefore an explicit request";
+/// agents **by invoking these commands** — the daemon's executor runs `ah
+/// <agent>` for every session it starts, a review's reviewers included — and
+/// the executor's launch inherits the daemon's environment, which carries
+/// `IN_AGENT_SHELL` whenever the daemon was started from an agent's shell.
+pub const AGENT_LAUNCHER_RATIONALE: &str = "Agent Harbor launches agents by invoking this command: the daemon's executor runs `ah \
+     <agent>` for every session it starts (a review's reviewers among them), in the daemon's \
+     environment, which carries IN_AGENT_SHELL whenever the daemon was started from an agent's \
+     shell. So that signal cannot also mean `the caller wants a detached sub-session`; the \
+     executor's recorder owns the launched agent's lifetime, and detaching is therefore an \
+     explicit request";
 
 /// Why a generation or implementation campaign's `auto` is the agent shell and
 /// not the pipe.
@@ -1169,8 +1171,9 @@ pub const DETACH_REVIEW: LaunchingCommand = LaunchingCommand {
 /// * `ah review` and the five workflow commands take [`DetachAuto::AgentShell`].
 /// * The six per-agent launchers take [`DetachAuto::Explicit`], for the reason
 ///   [`AGENT_LAUNCHER_RATIONALE`] states: an `ah claude` that detached on
-///   `IN_AGENT_SHELL` would detach every reviewer of every review, out from
-///   under the recorder that owns its lifetime.
+///   `IN_AGENT_SHELL` would detach every agent a daemon started from an agent's
+///   shell launches — every reviewer of every review among them — out from
+///   under the executor that owns its lifetime.
 /// * [`DetachAuto::AgentShellOrPipe`], the spec's full `auto`, is selected by
 ///   **no** command. Measured rather than assumed: each of the twelve exits
 ///   with something a scripted caller reads — the review verdict, the agent
@@ -1534,7 +1537,7 @@ mod tests {
         assert!(
             !resolve_detach(&in_an_agent_shell, prompted.auto),
             "a prompted `ah claude` in an agent shell stays in the foreground, or every \
-             reviewer of every review detaches out from under its recorder: {}",
+             agent the daemon launches detaches out from under its executor: {}",
             prompted.rationale
         );
         assert!(

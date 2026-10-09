@@ -351,14 +351,19 @@ stderr is the documented default, not a malfunction. Diverting it is one flag,
 and the file is still there when a failure needs reading. `--log-level` and
 `--log-format json` are available on the same struct.
 
-`ah review` also drops the terminal multiplexer when nothing is watching: with
-stdout not a terminal, or `IN_AGENT_SHELL` set (Agent Harbor exports it into the
-shells it spawns, as Nix does `IN_NIX_SHELL`), reviewers run as direct child
-processes with their output in `<run_dir>/ah-review-<reviewer>.log`. Besides the
-quieter output this removes a false health signal: a pane keeps a dead reviewer
-looking alive, while a child process that exits is unambiguous. `AH_REVIEW_NO_MUX`
-forces the decision either way — set it falsy to get panes back for a nested run
-you want to watch.
+`ah review` also drops the terminal multiplexer when nothing is watching. Its
+reviewers are daemon sessions the review loop launches through the SDK, never
+processes it starts itself; what a terminal shows of one is a viewer onto that
+session. With several reviewers at once and a human watching, each gets a pane
+running `ah session watch <session-id>`; with stdout not a terminal, or
+`IN_AGENT_SHELL` set (Agent Harbor exports it into the shells it spawns, as Nix
+does `IN_NIX_SHELL`), there are no panes and each reviewer's console is followed
+(`ah session logs --follow`) into `<run_dir>/ah-review-<reviewer>.log`. A
+reviewer run one at a time streams to the terminal either way. A pane or a log
+is only a view: whether a reviewer is alive is its session's status
+(`ah session show <session-id>` reads it from the daemon), not whether its pane is still open.
+`AH_REVIEW_NO_MUX` forces the decision either way — set it falsy to get panes
+back for a nested run you want to watch.
 
 Filter every read regardless. `capture-pane -S -20 | tail`, `grep -oE` a bounded
 pattern, never a bare `cat` of a coordinator log.

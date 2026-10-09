@@ -523,13 +523,43 @@ export function stripLeadingFrontMatter(doc: string): string {
 }
 
 /**
+ * `Shared-Review-Harness.md`, rendered for one report path: the ONE harness
+ * rendering both the milestone review round ({@link renderReviewHarness}) and
+ * `ah review` (`composeReviewerPrompt` in `./review-prompts.ts`) send.
+ *
+ * The substitution is a literal replace-all of the exact token
+ * `${output_file}`, which is byte-for-byte what the Rust composer did
+ * (`harness.replace("${output_file}", path)`). It deliberately does NOT go
+ * through `renderTemplate`: that helper also rewrites `${ output_file }` (with
+ * inner spaces) and `{{output_file}}`, and its two passes run one after the
+ * other, so a path that itself contained a placeholder spelling could be
+ * substituted twice. An overlay harness authored against the `ah review`
+ * contract must render exactly as it always has, and a report path is opaque
+ * data, never template text.
+ *
+ * The YAML front matter is dropped (see {@link renderReviewHarness} for why a
+ * prompt must never begin with `---`); both callers' prompts now reach the agent
+ * as a session prompt, so both need it gone. The result is trimmed so the join
+ * that follows controls the spacing between the harness and what comes after it.
+ *
+ * This lives here rather than in `./review-prompts.ts` because that module
+ * imports this one; putting it there would make the two import each other.
+ */
+export function renderSharedReviewHarness(outputFile: string): string {
+  const harness = readAhLibAsset('review-agents', 'Shared-Review-Harness.md');
+  return stripLeadingFrontMatter(harness.split('${output_file}').join(outputFile)).trim();
+}
+
+/**
  * Compose a reviewer prompt the way `ah review` composes one.
  *
- * `crates/ah-cli/src/review/machinery.rs`'s `build_reviewer_prompt_with_context` joins
+ * `composeReviewerPrompt` (`./review-prompts.ts`, ported from
+ * `build_reviewer_prompt_with_context` in the retired Rust `ah review`) joins
  * `Shared-Review-Harness.md` (with `${output_file}` substituted) to the
  * per-reviewer ROLE prompt, and the harness ends with the heading
  * "SPECIFIC INSTRUCTIONS FOR YOUR ROLE" that the role prompt fills in. This is
- * the same join, from the loop side.
+ * the same join, from the milestone loop's side, through the same
+ * {@link renderSharedReviewHarness}.
  *
  * It exists so that a milestone reviewer and an `ah review` reviewer read ONE
  * contract. They used to read two: `workflows/milestone-execution/review.md`
@@ -554,10 +584,7 @@ export function stripLeadingFrontMatter(doc: string): string {
  * document anyway, and were never part of what a reviewer is being told.
  */
 export function renderReviewHarness(outputFile: string, rolePrompt: string): string {
-  const harness = renderTemplate(readAhLibAsset('review-agents', 'Shared-Review-Harness.md'), {
-    output_file: outputFile,
-  });
-  return `${stripLeadingFrontMatter(harness).trim()}\n\n${rolePrompt.trimStart()}`;
+  return `${renderSharedReviewHarness(outputFile)}\n\n${rolePrompt.trimStart()}`;
 }
 
 /**

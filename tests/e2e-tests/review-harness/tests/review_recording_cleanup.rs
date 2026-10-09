@@ -1,9 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Higher-layer regression coverage for private review recording-daemon
-//! credential cleanup. This drives the real `ah review` command against the
-//! REAL `claude` binary, with only the upstream LLM provider mocked.
+//! Higher-layer regression coverage for review credential hygiene: what a
+//! review run, whose reviewers its daemon launches, leaves behind. This drives
+//! the real `ah review` command against the REAL `claude` binary, with only the
+//! upstream LLM provider mocked.
 //!
 //! # The seam
 //!
@@ -88,13 +89,11 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String> {
 ///
 /// It does not exercise the fix-without-commit or hallucination guards. Both are
 /// unreachable on this command's path: an in-place single-reviewer run's plans
-/// carry `base_commit: None` (`build_direct_plans` in
-/// `crates/ah-cli/src/review/step.rs`), and both guards return `Ok(())`
-/// whenever `base_commit` is `None`, whatever `fixes_applied` contains
-/// (`validate_workspace_has_commit_for_fixes`,
-/// `validate_workspace_changed_paths_for_fixes`). Arming them requires
-/// `base_commit: Some(..)`, supplied only by the prepared-workspaces path
-/// (`build_prepared_plans`) — a different invocation with a different
+/// carry no base commit (`ah-lib/loops/review-fan-out.ts`, the in-place
+/// shape), and both gates return `Ok(())`
+/// whenever there is no base commit, whatever `fixes_applied` contains
+/// (`ah-lib/loops/review-gates.ts`). Arming them requires a base commit,
+/// supplied only by an isolated reviewer workspace — a different invocation with a different
 /// `run_dir` layout than every credential assertion here is written against.
 /// Guard coverage lives in `review_gate_cells.rs`. Read the assertions below as
 /// evidence about the AGENT, not about the gates.
@@ -151,34 +150,82 @@ fn assert_reviewer_committed_its_fix(
     Ok(())
 }
 
+/// Where the run's reviewers were launched from: the run's own daemon
+/// namespace. `ah review` runs as a workflow task on that daemon, and the
+/// daemon launches every reviewer with the run's launch envelope
+/// (`--home-isolation isolated --account …`), so the managed agent home, the
+/// recordings and the session ledger are the daemon's.
+///
+/// (Until the review became an orchestration-SDK consumer, `ah review` ran a
+/// private recording daemon of its own under
+/// `<run dir>/recording-daemon/review-recording-daemon`; the run's own daemon
+/// namespace is that daemon now, and these assertions moved with it.)
+fn daemon_home(result: &ReviewCommandResult) -> &Path {
+    result.daemon.daemon().home()
+}
+
+/// The credential stays where every isolated launch keeps it, and nowhere a
+/// review leaves behind.
+///
+/// Until the review became an orchestration-SDK consumer, `ah review` gave its
+/// reviewers a PRIVATE agent home inside the run directory — a postmortem
+/// artifact the run keeps — so it had to retire the projected credential from
+/// it on shutdown, and this asserted that it did. The reviewer is now a session
+/// the run's daemon launches with the envelope's `--home-isolation isolated
+/// --account …`, exactly like `ah claude --account …`: the projection lives in
+/// the daemon namespace's managed agent home (`<AH_HOME>/agents/claude`), the
+/// launcher's own store, and the run directory holds no agent home at all. So
+/// the assertions are, in order:
+///
+/// - the projection HAPPENED, in the managed home — without it every absence
+///   below would be vacuous, the trap `apply_mock_provider_env` documents;
+/// - no agent home was put under the run directory;
+/// - no retained review artifact — anything under the run directory, and the
+///   run's log — carries the secret.
 fn assert_secret_material_absent(result: &ReviewCommandResult) -> Result<()> {
-    let daemon_home = result.run_dir.join("recording-daemon/review-recording-daemon");
-    let agent_home = daemon_home.join("agents/claude");
+    let agent_home = daemon_home(result).join("agents/claude");
     let credential_file = agent_home.join(".claude/.credentials.json");
-    let helper_token_file = agent_home.join(".claude/agent-harbor-auth-token");
     let projection_marker = agent_home.join(".agent-harbor/credential-projection.json");
     anyhow::ensure!(
-        !credential_file.exists(),
-        "projected Claude credential survived review shutdown at {}; {}",
-        credential_file.display(),
+        credential_file.is_file() && projection_marker.is_file(),
+        "the launcher did not project the stored account into the managed agent home at {}, \
+         so the absences asserted below would be about a secret that was never in play; {}",
+        agent_home.display(),
         log_hint(&result.log)
     );
     anyhow::ensure!(
-        !helper_token_file.exists(),
-        "derived Claude auth-helper token survived review shutdown at {}; {}",
-        helper_token_file.display(),
+        !result.run_dir.join("recording-daemon").exists(),
+        "the run directory holds a private daemon or agent home again at {}; {}",
+        result.run_dir.join("recording-daemon").display(),
         log_hint(&result.log)
     );
+    let mut stray_homes = Vec::new();
+    collect_files(&result.run_dir, &mut stray_homes).with_context(|| log_hint(&result.log))?;
+    stray_homes.retain(|path| {
+        path.ends_with(".claude/.credentials.json")
+            || path.ends_with(".claude/agent-harbor-auth-token")
+            || path.ends_with(".agent-harbor/credential-projection.json")
+    });
     anyhow::ensure!(
-        !projection_marker.exists(),
-        "credential projection marker survived review shutdown at {}; {}",
-        projection_marker.display(),
+        stray_homes.is_empty(),
+        "credential files were written under the run directory: {stray_homes:?}; {}",
         log_hint(&result.log)
     );
 
     let mut artifact_files = Vec::new();
     collect_files(&result.run_dir, &mut artifact_files).with_context(|| log_hint(&result.log))?;
     artifact_files.push(result.log.clone());
+    // The reviewed repository is retained too — it is the caller's — and an
+    // in-place reviewer works directly in it: its working tree and the
+    // uncompressed parts of its git directory (refs, logs, config, index) are
+    // byte-scanned like the run directory. Git OBJECTS are zlib-compressed, so a
+    // byte scan of them would prove nothing; what they hold is checked below
+    // through git itself.
+    let mut repository_files = Vec::new();
+    collect_files(result.repo.path(), &mut repository_files)
+        .with_context(|| log_hint(&result.log))?;
+    let objects = result.repo.path().join(".git").join("objects");
+    artifact_files.extend(repository_files.into_iter().filter(|path| !path.starts_with(&objects)));
     for path in artifact_files {
         let bytes = fs::read(&path).with_context(|| {
             format!(
@@ -196,14 +243,43 @@ fn assert_secret_material_absent(result: &ReviewCommandResult) -> Result<()> {
             );
         }
     }
+    // Everything git holds for the repository, decompressed: every reachable
+    // and dangling object's content, as `git` itself reads it — so a secret a
+    // reviewer committed (or that leaked into a commit message) is found even
+    // though the object files themselves are compressed.
+    let history = git_stdout(result.repo.path(), &["log", "--all", "--reflog", "-p"])
+        .with_context(|| log_hint(&result.log))?;
+    let unreachable = git_stdout(
+        result.repo.path(),
+        &["fsck", "--unreachable", "--no-progress"],
+    )
+    .with_context(|| log_hint(&result.log))?;
+    let mut object_texts = vec![history];
+    for line in unreachable.lines() {
+        if let Some(id) = line.split_whitespace().nth(2) {
+            object_texts.push(
+                git_stdout(result.repo.path(), &["cat-file", "-p", id])
+                    .with_context(|| log_hint(&result.log))?,
+            );
+        }
+    }
+    for text in &object_texts {
+        for secret in [SECRET, REFRESH_SECRET] {
+            anyhow::ensure!(
+                !text.contains(secret),
+                "secret material reached the reviewed repository's git objects; {}",
+                log_hint(&result.log)
+            );
+        }
+    }
     Ok(())
 }
 
 fn assert_postmortem_artifacts_remain(result: &ReviewCommandResult) -> Result<()> {
-    let daemon_home = result.run_dir.join("recording-daemon/review-recording-daemon");
+    let daemon_home = daemon_home(result);
     anyhow::ensure!(
         daemon_home.join("daemon.sqlite").is_file(),
-        "private daemon database must remain inspectable; {}",
+        "the daemon database must remain inspectable; {}",
         log_hint(&result.log)
     );
     anyhow::ensure!(
@@ -226,15 +302,15 @@ fn assert_postmortem_artifacts_remain(result: &ReviewCommandResult) -> Result<()
     Ok(())
 }
 
-/// The real review command must retire the credential capability when its
-/// private recording daemon stops, without deleting the resulting report,
-/// daemon database, or AHR recording.
+/// The real review command leaves no credential in anything it retains — its
+/// run directory, its log — while the report, the daemon database and the AHR
+/// recording stay inspectable.
 ///
 /// @tag review
 /// @tag security
 /// @tag e2e
 #[test]
-fn review_shutdown_removes_projected_credentials_but_keeps_recording_artifacts() -> Result<()> {
+fn review_artifacts_carry_no_credentials_but_keep_recordings() -> Result<()> {
     require_host!();
     let result = run_review_command(&ReviewRunOptions {
         scenario: "review-recording-cleanup-success.yaml",
@@ -244,7 +320,7 @@ fn review_shutdown_removes_projected_credentials_but_keeps_recording_artifacts()
         jobs: 1,
         enclosing_session: None,
         working_copy: "in-place",
-        run_dir: None,
+        project_loop: None,
     })?;
     assert_llm_traffic_was_mocked(&result)?;
     anyhow::ensure!(
@@ -288,14 +364,14 @@ fn review_shutdown_removes_projected_credentials_but_keeps_recording_artifacts()
 }
 
 /// Reviewer failure is a separately owned terminal path: the command must
-/// preserve the failure while still retiring projected credentials and keeping
-/// the daemon's diagnostic state.
+/// preserve the failure while still keeping credentials out of everything it
+/// retains, and keeping the daemon's diagnostic state.
 ///
 /// @tag review
 /// @tag security
 /// @tag e2e
 #[test]
-fn review_failure_still_removes_projected_credentials_and_keeps_postmortem_state() -> Result<()> {
+fn review_failure_artifacts_carry_no_credentials_and_keep_postmortem_state() -> Result<()> {
     require_host!();
     let result = run_review_command(&ReviewRunOptions {
         scenario: "review-recording-cleanup-reviewer-failure.yaml",
@@ -305,7 +381,7 @@ fn review_failure_still_removes_projected_credentials_and_keeps_postmortem_state
         jobs: 1,
         enclosing_session: None,
         working_copy: "in-place",
-        run_dir: None,
+        project_loop: None,
     })?;
     assert_llm_traffic_was_mocked(&result)?;
     anyhow::ensure!(

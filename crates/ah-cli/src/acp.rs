@@ -1810,6 +1810,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         parent_session_id: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     })
 }
 

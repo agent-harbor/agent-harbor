@@ -143,8 +143,9 @@ pub enum ChildSessionStatus {
     /// here: those rows still read `running`, and the sweep settles a live
     /// row as `cancelled`, which is the true verdict for work that never
     /// happened. And every child that *did* enter the fan-out carries an
-    /// outcome, because `review::review_worker_verdicts` maps every plan onto
-    /// one (a missing status file is `Cancelled`) — so the post-teardown write
+    /// outcome, because the review loop's `verdictOf`
+    /// (`ah-lib/loops/review-fan-out.ts`) maps every plan onto one (a missing
+    /// status file is `cancelled`) — so the post-teardown write
     /// gives each of them a verdict before the sweep sees it.
     ///
     /// The variant, the column value and every vocabulary that classifies it

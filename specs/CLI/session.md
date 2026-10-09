@@ -218,6 +218,24 @@ OPTIONS
   --tail <N>     Show last N lines
 ```
 
+### ah session watch
+
+```text
+ah session watch <SESSION_ID>... [OPTIONS]
+
+DESCRIPTION
+  Follow running sessions in terminal-multiplexer panes, one pane per session,
+  in one window. Each pane runs `ah session logs <SESSION_ID> --follow`, so a
+  pane is a viewer: watching is independent of who runs the work. The window
+  named by --title is opened on the first call and reused by the next, so a
+  loop that launches its sessions one by one (as `ah review` does for its
+  reviewers) still ends up with one window.
+
+OPTIONS
+  --title <TITLE>              Window to add the panes to [default: ah-sessions]
+  --multiplexer <MULTIPLEXER>  Multiplexer to use; detected when omitted
+```
+
 ### ah session pause
 
 ```text

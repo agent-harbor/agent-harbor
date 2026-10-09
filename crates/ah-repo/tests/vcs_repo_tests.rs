@@ -126,7 +126,8 @@ fn test_repository_detection() {
 /// Regression: `find_repo_root` used `Path::canonicalize`, which on Windows
 /// returns the `\\?\C:\...` verbatim form. Nothing else in the tree emits that,
 /// so a record written from a plain `repo_dir.display()` could never be found by
-/// a lookup that went through `VcsRepo` — the failure mode behind
+/// a lookup that went through `VcsRepo` — the failure mode behind the
+/// since-retired `ah review` test
 /// `remote_review_projects_only_selected_provenance_into_private_child_store`.
 ///
 /// Note the sibling `test_find_repo_root_*` cases canonicalize BOTH sides of

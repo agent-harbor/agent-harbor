@@ -35,11 +35,14 @@
  * checkout beside its siblings.
  *
  * M33 recorded the cause as a missing per-session workspace field on
- * `POST /api/v1/tasks/{id}/sub-sessions`. That is true of that ONE endpoint —
- * `crates/ah-rest-server/src/handlers/sdk.rs` resolves a sub-session's
- * workspace from `task.workspace_path` and nothing in the request can vary it —
- * and false of the contract. `POST /api/v1/sessions/{id}/branch` already does
- * the whole job (`handlers/sessions.rs`,
+ * `POST /api/v1/tasks/{id}/sub-sessions`. That was true of that one endpoint
+ * then — it resolved every sub-session's workspace to `task.workspace_path` —
+ * and has since been closed: a `spawnSession` request may now name a
+ * `workspace` (`{ workingCopy }` for one the daemon provisions, `{ sameAs }`
+ * for a predecessor's, `{ path }`), which is how `ah review`'s reviewers get
+ * theirs (below). It was never true of the contract, and the milestone round
+ * still uses the endpoint that pins a whole round to ONE snapshot:
+ * `POST /api/v1/sessions/{id}/branch` (`handlers/sessions.rs`,
  * `create_session_branch_from_request`):
  *
  * 1. `resolve_branch_snapshot` resolves the snapshot from a NAMED PARENT
@@ -63,15 +66,15 @@
  * | step               | owner                                                |
  * |--------------------|------------------------------------------------------|
  * | one snapshot       | `ah --json snapshot create --workspace-path … --session …` |
- * | one workspace each | `sdk.branchSession(parentSessionId, { snapshotId })` |
+ * | one workspace each | `launchReviewerSession` → `sdk.branchSession(parentSessionId, { snapshotId })` |
  * | collect the fixes  | `git fetch <reviewer workspace> HEAD:refs/heads/…`   |
  * | merge them all     | `ah review merge <run-dir>`                          |
  * | release the branch | `ah --json branch delete <branch-id>`                |
  *
  * `ah review merge` reads `parallel-reviewers.json` from the run directory and
  * merges every entry's `taskBranch` into `ah-review/<run-id>` off the single
- * recorded `baseCommit` (`crates/ah-cli/src/review/machinery.rs`
- * `merge_review_branches_from_manifest`). Writing that manifest is therefore
+ * recorded `baseCommit` (`crates/ah-cli/src/review/merge.rs`
+ * `merge_review_branches_from_targets`). Writing that manifest is therefore
  * the whole of this module's merge implementation — a second `git merge` loop
  * here would be the eighth copy of a rule this campaign has spent seven
  * milestones reducing to one.
@@ -143,9 +146,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { spawnSync } from 'child_process';
-import { sdk } from '@agent-harbor/sdk';
+import { sdk, type SpawnSessionRequest } from '@agent-harbor/sdk';
 import { runAh } from './ask.js';
-import { waitForSession } from './utils.js';
+import { spawnOrigin, withRecordedParentage, type SpawnOrigin } from './spawn-parentage.js';
+import { SessionFailedError, waitForSession } from './utils.js';
 
 /** Working-copy modes that mean "give this reviewer its own workspace". */
 export const ISOLATED_WORKING_COPIES = ['auto', 'isolated', 'worktree', 'cow-overlay'];
@@ -309,8 +313,8 @@ async function parentSessionForBranching(): Promise<string | null> {
  * `ah review cleanup` and `ah review cleanup-orphans` read.
  *
  * Field names are the ones those commands parse
- * (`crates/ah-cli/src/review/machinery.rs`, `ReviewWorkspaceCleanupTarget` and
- * `merge_review_branches_from_manifest`); this is a cross-language contract,
+ * (`crates/ah-cli/src/review/cleanup.rs`, `ReviewWorkspaceCleanupTarget`, and
+ * `crates/ah-cli/src/review/merge.rs`, `merge_review_branches_from_targets`); this is a cross-language contract,
  * so it is written from the shape that side reads rather than from a shape
  * invented here. `loopMode` is a run-level fact on every entry, because the
  * manifest is an array and an outcome must be attributable to the `--loop`
@@ -424,6 +428,13 @@ export interface PrepareReviewRoundOptions {
    * one call and entered in another is the briefing shape all over again.
    */
   prompts: string[];
+  /**
+   * The session metadata each reviewer is launched with, in reviewer order —
+   * the same metadata the caller gives a reviewer it launches in place, so a
+   * reviewer's record reads the same whichever isolation it ran under. The
+   * round's `label` is added to each.
+   */
+  metadata?: Array<Record<string, unknown>>;
 }
 
 /**
@@ -436,9 +447,12 @@ export interface PrepareReviewRoundOptions {
  * than assumed — a server that resolved a different snapshot per child would
  * produce exactly the round this rule exists to prevent.
  *
- * The reviewers are RUNNING when this returns. `branchSession` creates the
- * child session queued, and the executor starts it in its own workspace; the
- * caller's job is to wait ({@link awaitBranchedReviewers}), not to launch.
+ * Each reviewer is launched by the one reviewer launch
+ * ({@link launchReviewerSession}, `branch` isolation), which shapes its request
+ * and checks what the server recorded. The reviewers are RUNNING when this
+ * returns: `branchSession` creates the child session queued, and the executor
+ * starts it in its own workspace; the caller's job is to wait
+ * ({@link awaitBranchedReviewers}), not to launch.
  *
  * Returns `null` when isolation could not be arranged. That is a deliberate
  * signal rather than an exception: the caller's answer to "no isolation" is to
@@ -449,7 +463,7 @@ export interface PrepareReviewRoundOptions {
 export async function prepareReviewRound(
   options: PrepareReviewRoundOptions,
 ): Promise<PreparedReviewRound | null> {
-  const { workspace, agent, runDir, workingCopy, label, reportFiles, prompts } = options;
+  const { workspace, agent, runDir, workingCopy, label, reportFiles, prompts, metadata } = options;
   if (!agent || !agent.trim()) {
     // Refused HERE as well as at the server, because the server's refusal
     // arrives after the round's one snapshot has already been taken and the
@@ -529,44 +543,29 @@ export async function prepareReviewRound(
     const reviewer = `reviewer-${index + 1}`;
     const taskBranch = `${label}-${reviewer}`;
     try {
-      // `role` and `agent` are what make this a branch that ADMITS WORK rather
-      // than a human forking a timeline (M35). The server checks the round
-      // against the task's spend ceiling under its per-task admission lock —
-      // the same check `spawnSession` gets — so a reviewer that does not fit
-      // the campaign's budget is refused here rather than quietly spending
-      // outside it.
-      const branched = (await sdk.branchSession(parentSessionId, {
-        snapshotId,
-        name: taskBranch,
-        injectedMessage: prompts[index],
-        role: 'reviewer',
-        agent,
-        metadata: { reviewer: index + 1, label },
-      })) as Record<string, unknown>;
-      const execPath = branched.workspaceMount ?? branched.workspace_mount;
-      if (typeof execPath !== 'string' || !execPath) {
-        throw new Error('`branchSession` returned no workspaceMount');
-      }
-      const recordedSnapshot = branched.snapshotId ?? branched.snapshot_id;
-      if (typeof recordedSnapshot !== 'string' || recordedSnapshot !== snapshotId) {
-        throw new Error(
-          `${reviewer} was branched from ${String(recordedSnapshot)}, not from the round's ` +
-            `snapshot ${snapshotId}`,
-        );
-      }
-      const sessionId = branched.id;
-      if (typeof sessionId !== 'string' || !sessionId) {
-        throw new Error('`branchSession` returned no session id');
-      }
+      // The one reviewer launch every loop uses (`launchReviewerSession`,
+      // below), in its `branch` isolation: role, agent and metadata are shaped
+      // there, and the workspace and recorded snapshot are checked there.
+      const session = await launchReviewerSession(
+        {
+          reviewer,
+          prompt: prompts[index],
+          agent,
+          metadata: { ...(metadata?.[index] ?? { reviewer: index + 1 }), label },
+          branch: taskBranch,
+        },
+        { kind: 'branch', parentSessionId, snapshotId, workingCopy },
+        workspace,
+      );
       workspaces.push({
         reviewer,
-        sessionId,
-        execPath,
+        sessionId: session.sessionId,
+        execPath: session.execPath,
         taskBranch,
-        snapshotId: recordedSnapshot,
-        ...(typeof branched.branchId === 'string' ? { branchId: branched.branchId } : {}),
-        workingCopy,
-        provider: 'agentharborfs',
+        snapshotId: session.snapshotId ?? snapshotId,
+        ...(session.branchId ? { branchId: session.branchId } : {}),
+        workingCopy: session.workingCopy,
+        provider: session.provider,
         reportFile,
       });
     } catch (err) {
@@ -585,13 +584,21 @@ export async function prepareReviewRound(
   return prepared;
 }
 
-/** Wait for every branched reviewer session to finish. */
+/**
+ * Wait for every branched reviewer session to finish, through the one reviewer
+ * wait (`awaitReviewerSession`). Throws the first failure as soon as it
+ * happens, as the milestone round has always had it: a reviewer session that
+ * failed fails the round.
+ */
 export async function awaitBranchedReviewers(
   round: PreparedReviewRound,
   timeoutMs?: number,
 ): Promise<void> {
   await Promise.all(
-    round.workspaces.map(workspace => waitForSession(workspace.sessionId, timeoutMs)),
+    round.workspaces.map(async workspace => {
+      const outcome = await awaitReviewerSession(workspace, timeoutMs);
+      if (!outcome.ok) throw new Error(outcome.error);
+    }),
   );
 }
 
@@ -852,7 +859,7 @@ export async function mergeReviewerBranches(round: PreparedReviewRound): Promise
 /**
  * The branch `ah review merge` collects a round's reviewer branches onto.
  *
- * Mirrors `coordinator_branch_for_run` in `crates/ah-cli/src/review/machinery.rs`: the
+ * Mirrors `coordinator_branch_for_run` in `crates/ah-cli/src/review/merge.rs`: the
  * run directory's basename, under `ah-review/`. Derived rather than parsed out
  * of the command's prose so a change to the naming shows up as a failing merge
  * rather than as a campaign that quietly reviews nothing.
@@ -978,4 +985,438 @@ export function reviewerWorkspaceBriefing(taskBranch: string): string {
     `collected onto the branch \`${taskBranch}\` and merged with every other reviewer's`,
     'afterwards, so a `fixes_applied` entry with no commit is lost work, not a fix.',
   ].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Reviewer sessions: the fan-out core `ah review` and the milestone round share
+// ---------------------------------------------------------------------------
+//
+// Every reviewer either loop runs is a SESSION the daemon launches, through
+// the orchestration SDK — never a process a loop starts itself. That is the
+// property `milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org`
+// M2 exists for: `ah review` used to launch its reviewers, prepare their
+// workspaces and run their recording daemon in a bespoke Rust side channel
+// (`ah review step`), so there were two reviewer-launching implementations and
+// the one the milestone loop did not use was free to drift from the SDK surface
+// ah-lib demonstrates. Now there is ONE launch core, below, and both loops call
+// it, with one of three isolation kinds (`ReviewerIsolation`):
+//
+// - `launchReviewerSession` launches one reviewer —
+//   - `in-place`: `sdk.spawnSession` in the caller's checkout;
+//   - `workspace`: `sdk.spawnSession` with `workspace: { workingCopy }`, in a
+//     workspace of its own that the DAEMON provisions (the executor's own
+//     `ah branch create` path, the same one a task with `--working-copy`
+//     gets) — `ah review`'s isolated reviewers;
+//   - `branch`: `sdk.branchSession` off one AgentHarborFS snapshot of a parent
+//     session — the milestone round's isolated reviewers, every one of them
+//     branched from the SAME snapshot (`prepareReviewRound` takes it, once);
+// - `continueReviewerSession` relaunches a reviewer in the SAME tree, which is
+//   how `ah review`'s schema gate nudges it;
+// - `awaitReviewerSession` waits for one and reports, rather than throws, how
+//   it ended, because a reviewer that failed is a verdict, not a crashed round
+//   (`awaitBranchedReviewers` is the milestone round's fail-fast wrapper);
+// - `runBounded` is the one answer to "how many at once".
+//
+// Whichever kind launched them, reviewers feed the same collection, manifest,
+// merge and cleanup functions above.
+
+/** Labels the daemon's executor records on a sub-session it provisioned a workspace for. */
+export const WORKSPACE_LABELS = {
+  state: 'ah.workspace.state',
+  error: 'ah.workspace.error',
+  path: 'ah.workspace.path',
+  workingCopy: 'ah.workspace.workingCopy',
+  provider: 'ah.workspace.provider',
+  taskBranch: 'ah.workspace.taskBranch',
+  baseCommit: 'ah.workspace.baseCommit',
+  cleanupToken: 'ah.workspace.cleanupToken',
+} as const;
+
+/** Where each reviewer of a round works. */
+export type ReviewerIsolation =
+  /** In the caller's own checkout (one at a time, or deliberately shared). */
+  | { kind: 'in-place' }
+  /**
+   * In a workspace of its own, provisioned by the daemon when the session
+   * starts — `worktree`, `cow-overlay` or `isolated`, through `fsSnapshots`
+   * when the operator named a provider.
+   */
+  | { kind: 'workspace'; workingCopy: string; fsSnapshots?: string }
+  /**
+   * In a workspace of its own, branched from ONE AgentHarborFS snapshot of a
+   * parent session (`sdk.branchSession`): the milestone round's isolation,
+   * where every reviewer must review the same tree. The server materialises
+   * the snapshot into a distinct child workspace and records it on the child
+   * session, so the reviewer starts there. `workingCopy` is the operator's
+   * `--working-copy`, recorded on the reviewer for the manifest.
+   */
+  | { kind: 'branch'; parentSessionId: string; snapshotId: string; workingCopy: string };
+
+/** The agent a reviewer session runs, as the SDK names one. */
+export type ReviewerAgent = NonNullable<SpawnSessionRequest['agent']>;
+
+/** One reviewer to launch. */
+export interface ReviewerLaunch {
+  /** The reviewer's name, for logs and the run's record. */
+  reviewer: string;
+  prompt: string;
+  agent: ReviewerAgent;
+  metadata?: Record<string, unknown>;
+  /**
+   * The session this reviewer's work is recorded under. Absent, the spawn is
+   * parented to the session this process runs as (`spawn-parentage.ts`).
+   */
+  parent?: string;
+  /** The operator-assigned launch slot (an account), resolved by the daemon. */
+  launchSlot?: string;
+  /** The branch an isolated workspace's checkout starts on. */
+  branch?: string;
+}
+
+/** A launched reviewer, and the tree its session record says it works in. */
+export interface ReviewerSession {
+  reviewer: string;
+  sessionId: string;
+  /** Where the reviewer works, as the daemon recorded it — never as a prompt said. */
+  execPath: string;
+  workingCopy: string;
+  provider: string;
+  taskBranch: string | null;
+  baseCommit: string | null;
+  cleanupToken: string | null;
+  /** A branched reviewer's snapshot, as ITS branch recorded it (`branch` isolation only). */
+  snapshotId?: string;
+  /** The AgentHarborFS branch backing a branched reviewer (`branch` isolation only). */
+  branchId?: string;
+}
+
+/** How a reviewer session ended. */
+export type ReviewerSessionOutcome =
+  | { ok: true; status: string }
+  | { ok: false; status: string; error: string; stopped: boolean };
+
+/** Session statuses that mean an operator (or the loop) stopped the session. */
+const STOPPED_STATUSES = new Set(['cancelled', 'canceled', 'stopped']);
+/** Session statuses that end a session. */
+const TERMINAL_STATUSES = new Set([
+  'completed',
+  'succeeded',
+  'done',
+  'finished',
+  'reclaimed',
+  'failed',
+  'error',
+  'cancelled',
+  'canceled',
+  'stopped',
+  'timed_out',
+]);
+
+/** How often a loop polls a session record that is still being provisioned. */
+const PROVISIONING_POLL_MS = 200;
+
+function sessionLabels(session: unknown): Record<string, string> {
+  const record = session as { task?: { labels?: Record<string, string> } };
+  return record?.task?.labels ?? {};
+}
+
+function sessionStatus(session: unknown): string {
+  const status = (session as { status?: unknown })?.status;
+  return typeof status === 'string' ? status.toLowerCase() : '';
+}
+
+function labelOrNull(labels: Record<string, string>, key: string): string | null {
+  const value = labels[key];
+  return typeof value === 'string' && value.trim() !== '' ? value : null;
+}
+
+/**
+ * Wait until the daemon has provisioned the workspace of `sessionId`, and
+ * return it as the session record states it.
+ *
+ * The executor records the workspace on the session before it starts the
+ * agent there, so a reviewer is never collected from, merged from or torn down
+ * by a path a prompt named. A provisioning failure — or a session that ended
+ * before it got a workspace — is an error naming why.
+ */
+export async function awaitProvisionedWorkspace(
+  reviewer: string,
+  sessionId: string,
+): Promise<Omit<ReviewerSession, 'reviewer' | 'sessionId'>> {
+  for (;;) {
+    const session = await sdk.readSession(sessionId);
+    const labels = sessionLabels(session);
+    const state = labels[WORKSPACE_LABELS.state];
+    if (state === 'ready') {
+      const execPath = labelOrNull(labels, WORKSPACE_LABELS.path);
+      if (!execPath) {
+        throw new Error(`${reviewer}'s session ${sessionId} reports a workspace with no path`);
+      }
+      return {
+        execPath,
+        workingCopy: labelOrNull(labels, WORKSPACE_LABELS.workingCopy) ?? 'isolated',
+        provider: labelOrNull(labels, WORKSPACE_LABELS.provider) ?? 'unknown',
+        taskBranch: labelOrNull(labels, WORKSPACE_LABELS.taskBranch),
+        baseCommit: labelOrNull(labels, WORKSPACE_LABELS.baseCommit),
+        cleanupToken: labelOrNull(labels, WORKSPACE_LABELS.cleanupToken),
+      };
+    }
+    if (state === 'failed') {
+      throw new Error(
+        `failed to prepare isolated workspace for ${reviewer}: ` +
+          (labels[WORKSPACE_LABELS.error] ?? 'the daemon gave no reason'),
+      );
+    }
+    const status = sessionStatus(session);
+    if (TERMINAL_STATUSES.has(status)) {
+      throw new Error(
+        `${reviewer}'s session ${sessionId} ended (${status}) before its workspace was ready`,
+      );
+    }
+    await new Promise(resolve => setTimeout(resolve, PROVISIONING_POLL_MS));
+  }
+}
+
+function workspaceRequest(
+  isolation: ReviewerIsolation,
+  branch: string | undefined,
+): SpawnSessionRequest['workspace'] {
+  if (isolation.kind !== 'workspace') return undefined;
+  return {
+    workingCopy: isolation.workingCopy,
+    ...(isolation.fsSnapshots ? { fsSnapshots: isolation.fsSnapshots } : {}),
+    ...(branch ? { branch } : {}),
+  };
+}
+
+/**
+ * Spawn one reviewer session through the SDK and, for an isolated reviewer,
+ * wait for the daemon to provision its workspace.
+ *
+ * `callerCheckout` is where an in-place reviewer works (the task's workspace,
+ * which is where `spawnSession` puts a session that names no workspace).
+ */
+export async function launchReviewerSession(
+  launch: ReviewerLaunch,
+  isolation: ReviewerIsolation,
+  callerCheckout: string,
+): Promise<ReviewerSession> {
+  if (isolation.kind === 'branch') return launchBranchedReviewer(launch, isolation);
+  const request: SpawnSessionRequest = {
+    role: 'reviewer',
+    agent: launch.agent,
+    prompt: launch.prompt,
+    ...(launch.metadata ? { metadata: launch.metadata } : {}),
+    ...(launch.launchSlot ? { launchSlot: launch.launchSlot } : {}),
+  };
+  const workspace = workspaceRequest(isolation, launch.branch);
+  if (workspace) request.workspace = workspace;
+  const origin: SpawnOrigin = launch.parent
+    ? { kind: 'session', sessionId: launch.parent }
+    : spawnOrigin();
+  const spawned = await sdk.spawnSession(withRecordedParentage(request, origin));
+  if (typeof spawned?.id !== 'string' || !spawned.id) {
+    throw new Error(`spawning ${launch.reviewer}'s session returned no session id`);
+  }
+  if (isolation.kind === 'in-place') {
+    return {
+      reviewer: launch.reviewer,
+      sessionId: spawned.id,
+      execPath: callerCheckout,
+      workingCopy: 'in-place',
+      provider: 'none',
+      taskBranch: null,
+      baseCommit: null,
+      cleanupToken: null,
+    };
+  }
+  try {
+    const provisioned = await awaitProvisionedWorkspace(launch.reviewer, spawned.id);
+    return { reviewer: launch.reviewer, sessionId: spawned.id, ...provisioned };
+  } catch (err) {
+    // A session whose workspace never became ready is not left running
+    // somewhere nobody is looking.
+    await sdk.cancelSession(spawned.id).catch(() => undefined);
+    throw err;
+  }
+}
+
+function hasAgent(agent: ReviewerAgent | undefined): boolean {
+  if (typeof agent === 'string') return agent.trim() !== '';
+  return agent !== undefined && agent !== null;
+}
+
+/**
+ * `launchReviewerSession` for `branch` isolation: one `sdk.branchSession` off
+ * the round's snapshot, created WITH its prompt and already queued when it
+ * returns (there is no second call that starts an already-branched session,
+ * and there must not be — a workspace prepared in one call and entered in
+ * another is the briefing shape all over again).
+ *
+ * Every fact the reviewer is later collected from is read from what the
+ * server returned and checked rather than assumed: the child's workspace
+ * (`workspaceMount`, the same string the server wrote into the child session's
+ * `workspace.mount_path`), and the snapshot the child RECORDED, which must be
+ * the round's — a server that resolved a different snapshot per child would
+ * produce N reviews of N trees.
+ *
+ * `role` and `agent` are what make this a branch that ADMITS WORK rather than a
+ * human forking a timeline (M35): the server checks it against the task's spend
+ * ceiling under the same per-task admission lock `spawnSession` takes, so a
+ * reviewer that does not fit the budget is refused (`429`) rather than quietly
+ * spending outside it.
+ */
+async function launchBranchedReviewer(
+  launch: ReviewerLaunch,
+  isolation: Extract<ReviewerIsolation, { kind: 'branch' }>,
+): Promise<ReviewerSession> {
+  if (!hasAgent(launch.agent)) {
+    // A branch that names no agent is refused by the server rather than
+    // resolved to the PARENT session's (M35); refused here too, before a
+    // request that can only fail is sent.
+    throw new Error(
+      `${launch.reviewer}'s branched session must name the agent it runs: a branch that ` +
+        "names none is refused rather than inheriting its parent's",
+    );
+  }
+  if (!launch.branch) {
+    throw new Error(`${launch.reviewer}'s branched session needs a name for its fix branch`);
+  }
+  if (launch.launchSlot) {
+    // `SessionBranchRequest` has no launch slot; dropping one silently would
+    // run the reviewer on an account nobody chose.
+    throw new Error(`${launch.reviewer}: a branched reviewer session cannot take a launch slot`);
+  }
+  const branched = (await sdk.branchSession(isolation.parentSessionId, {
+    snapshotId: isolation.snapshotId,
+    name: launch.branch,
+    injectedMessage: launch.prompt,
+    role: 'reviewer',
+    agent: launch.agent,
+    ...(launch.metadata ? { metadata: launch.metadata } : {}),
+  })) as Record<string, unknown>;
+  const execPath = branched.workspaceMount ?? branched.workspace_mount;
+  if (typeof execPath !== 'string' || !execPath) {
+    throw new Error('`branchSession` returned no workspaceMount');
+  }
+  const recordedSnapshot = branched.snapshotId ?? branched.snapshot_id;
+  if (typeof recordedSnapshot !== 'string' || recordedSnapshot !== isolation.snapshotId) {
+    throw new Error(
+      `${launch.reviewer} was branched from ${String(recordedSnapshot)}, not from the round's ` +
+        `snapshot ${isolation.snapshotId}`,
+    );
+  }
+  const sessionId = branched.id;
+  if (typeof sessionId !== 'string' || !sessionId) {
+    throw new Error('`branchSession` returned no session id');
+  }
+  return {
+    reviewer: launch.reviewer,
+    sessionId,
+    execPath,
+    workingCopy: isolation.workingCopy,
+    provider: 'agentharborfs',
+    taskBranch: launch.branch,
+    baseCommit: null,
+    // Nothing in the LOCAL provider ledger owns a branched workspace — the
+    // server materialised it and the AgentHarborFS branch record owns it.
+    cleanupToken: null,
+    snapshotId: recordedSnapshot,
+    ...(typeof branched.branchId === 'string' ? { branchId: branched.branchId } : {}),
+  };
+}
+
+/**
+ * Relaunch a reviewer in the tree its previous session worked in, with a new
+ * prompt — how `ah review`'s schema gate delivers a nudge.
+ *
+ * The continuation names its predecessor (`continuesFrom`) and asks for the
+ * predecessor's workspace (`workspace.sameAs`), so the daemon starts it in the
+ * very checkout whose report and commits the nudge is about; an in-place
+ * reviewer simply runs in the caller's checkout again.
+ */
+export async function continueReviewerSession(
+  previous: ReviewerSession,
+  launch: ReviewerLaunch,
+): Promise<ReviewerSession> {
+  const request: SpawnSessionRequest = {
+    role: 'reviewer',
+    agent: launch.agent,
+    prompt: launch.prompt,
+    continuesFrom: previous.sessionId,
+    ...(launch.metadata ? { metadata: launch.metadata } : {}),
+    ...(launch.launchSlot ? { launchSlot: launch.launchSlot } : {}),
+  };
+  if (previous.workingCopy !== 'in-place') {
+    request.workspace = { sameAs: previous.sessionId };
+  }
+  const origin: SpawnOrigin = launch.parent
+    ? { kind: 'session', sessionId: launch.parent }
+    : spawnOrigin();
+  const spawned = await sdk.spawnSession(withRecordedParentage(request, origin));
+  if (typeof spawned?.id !== 'string' || !spawned.id) {
+    throw new Error(`relaunching ${previous.reviewer}'s session returned no session id`);
+  }
+  return { ...previous, sessionId: spawned.id };
+}
+
+/**
+ * Wait for a reviewer session to end, and say how — never throwing for a
+ * reviewer that failed or was stopped, because that is the reviewer's verdict
+ * rather than the round's failure.
+ */
+export async function awaitReviewerSession(
+  session: Pick<ReviewerSession, 'sessionId'>,
+  timeoutMs?: number,
+): Promise<ReviewerSessionOutcome> {
+  try {
+    await waitForSession(session.sessionId, timeoutMs);
+    return { ok: true, status: 'completed' };
+  } catch (err) {
+    if (err instanceof SessionFailedError) {
+      let status = '';
+      try {
+        status = sessionStatus(await sdk.readSession(session.sessionId));
+      } catch {
+        // The record is unreadable; the stream's account stands.
+      }
+      const reason = err.message.replace(/^Session \S+ failed: /, '');
+      const finalStatus = status || reason;
+      return {
+        ok: false,
+        status: finalStatus,
+        error: err.message,
+        stopped: STOPPED_STATUSES.has(finalStatus),
+      };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Run `work` over `items`, at most `limit` at a time, returning results in
+ * ITEM order. Unlike `runSessionsConcurrently`, one item's failure does not
+ * stop the others: every item is run and every result returned, because a
+ * review round wants every reviewer's verdict, not the first failure.
+ */
+export async function runBounded<T, R>(
+  items: readonly T[],
+  limit: number,
+  work: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (!(limit >= 1)) {
+    throw new Error(`reviewer concurrency must be at least 1, got ${limit}`);
+  }
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const index = next++;
+      if (index >= items.length) return;
+      results[index] = await work(items[index], index);
+    }
+  };
+  const workers = Math.min(Math.floor(limit), Math.max(1, items.length));
+  await Promise.all(Array.from({ length: workers }, () => worker()));
+  return results;
 }

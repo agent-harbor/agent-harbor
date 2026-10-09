@@ -491,6 +491,7 @@ async fn session_resume_claude_code_from_ahr() -> Result<()> {
         parent_session_id: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     };
 
     let response = client.create_task(&request).await?;
@@ -907,6 +908,7 @@ async fn ahr_to_claude_session_file_structure() -> Result<()> {
         parent_session_id: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     };
 
     let response = client.create_task(&request).await?;

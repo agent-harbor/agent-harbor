@@ -210,12 +210,13 @@ pub enum ReviewConflictResolution {
 /// What launches the resolving agent.
 ///
 /// A trait rather than a hardcoded `Command` for one reason that matters and one
-/// that is convenient. The one that matters: `ah review`'s own fan-out already
-/// knows how to launch a direct foreground agent in a workspace
-/// (`build_launcher_args` + `run_reviewer_process`), and the production
-/// implementation is that call and nothing else — no second launcher, no second
-/// set of sandbox flags. The convenient one: the named tests can pin the
-/// no-launch property and the refusal path with a fake, without an LLM.
+/// that is convenient. The one that matters: the agents a review run starts are
+/// sessions the daemon launches under the run's workflow task, with the task's
+/// launch envelope, and the production implementation
+/// (`super::resolver::SdkConflictResolver`) is one such spawn and nothing else —
+/// no second launcher, no second set of sandbox flags. The convenient one: the
+/// named tests can pin the no-launch property and the refusal path with a fake,
+/// without an LLM.
 #[async_trait::async_trait]
 pub trait ReviewConflictResolverAgent: Send + Sync {
     /// Launch the agent against `request.worktree`, which is in the `MERGING`

@@ -50,12 +50,12 @@
 //!   asked. So its `auto` is the `IN_AGENT_SHELL` clause only.
 //! * A direct agent launcher (`ah claude`, `ah codex`, …) cannot use the
 //!   `IN_AGENT_SHELL` clause at all, because **Agent Harbor launches agents by
-//!   invoking those commands** inside a shell it has marked `IN_AGENT_SHELL`:
-//!   `ah review` builds each reviewer's command line with
-//!   `build_launcher_args_with_account` and hands it
-//!   `IN_AGENT_SHELL=review`. A launcher that detached on that signal would
-//!   detach every reviewer of every review, out from under the recorder that
-//!   owns its lifetime.
+//!   invoking those commands**: the daemon's executor runs `ah <agent>` for
+//!   every session it starts — every reviewer of a review among them — in the
+//!   daemon's own environment, which carries `IN_AGENT_SHELL` whenever the
+//!   daemon was started from an agent's shell. A launcher that detached on that
+//!   signal would detach those agents out from under the executor that owns
+//!   their lifetime.
 //!
 //! So `auto` is a parameter — [`crate::common_agent_flags::DetachAuto`] — and
 //! every command's choice is declared, with its argument, in
@@ -258,6 +258,36 @@ pub fn remove_owner_marker(run_dir: &Path) {
     }
 }
 
+/// Whether `pid` is a parent, grandparent, … of this process.
+///
+/// Walks at most a few dozen levels, which is far deeper than any real process
+/// tree a run builds (`ah review` → `node` loop → `ah review cleanup`), and stops
+/// at a process that has none.
+fn is_an_ancestor_of_this_process(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let mut system = System::new();
+    let mut current = Pid::from_u32(std::process::id());
+    for _ in 0..64 {
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[current]),
+            true,
+            ProcessRefreshKind::new(),
+        );
+        let Some(parent) = system.process(current).and_then(sysinfo::Process::parent) else {
+            return false;
+        };
+        if parent.as_u32() == pid {
+            return true;
+        }
+        if parent == current {
+            return false;
+        }
+        current = parent;
+    }
+    false
+}
+
 /// Whether the process that owns `run_dir` is still running.
 ///
 /// False for a run directory with no marker (every run written before the
@@ -283,10 +313,12 @@ pub fn owner_marker_names_a_live_process(run_dir: &Path) -> bool {
     let Some(pid) = fields.next().and_then(|field| field.parse::<u32>().ok()) else {
         return false;
     };
-    if pid == std::process::id() {
-        // This process is the owner, so whoever is asking is the run itself and
-        // already knows. Answering "live" here would make a run unable to
-        // release its own resources.
+    if pid == std::process::id() || is_an_ancestor_of_this_process(pid) {
+        // This process is the owner, or runs on its behalf — a review run's
+        // ah-lib loop, and the `ah review cleanup` it runs for its own teardown,
+        // are descendants of the `ah review` process that claimed the run — so
+        // whoever is asking is the run itself and already knows. Answering
+        // "live" here would make a run unable to release its own resources.
         return false;
     }
     let recorded_start_time = fields.next().and_then(|field| field.parse::<u64>().ok());
@@ -1305,13 +1337,15 @@ mod tests {
             "a run directory with no owner marker is not live"
         );
 
-        // A live owner, recorded the way production records it. This process's
-        // parent is used rather than this process, because
+        // A live owner, recorded the way production records it. A child of
+        // this process is used rather than this process or its parent, because
         // `owner_marker_names_a_live_process` deliberately answers `false` for
-        // its own pid (a run must be able to release its own resources).
-        let live = parent_pid();
-        let live_start_time = process_start_time(live)
-            .expect("this process's parent is alive, so it has a start time");
+        // its own pid and its ancestors' (a run, and the loop it runs, must be
+        // able to release the run's own resources).
+        let owner = LiveChild::spawn();
+        let live = owner.pid();
+        let live_start_time =
+            process_start_time(live).expect("the owner child is alive, so it has a start time");
         write_owner_marker_for(run_dir, live, Some(live_start_time)).expect("write the marker");
         assert!(
             owner_marker_names_a_live_process(run_dir),
@@ -1352,17 +1386,17 @@ mod tests {
         assert!(!owner_marker_names_a_live_process(run_dir));
     }
 
-    /// This process's parent: a process that is alive for the whole test (the
-    /// test runner) and is not this process.
-    ///
-    /// Read from the same process table `owner_marker_names_a_live_process`
-    /// reads, rather than `std::os::unix::process::parent_id`, because the
-    /// owner marker and its reader are written against `sysinfo` and so hold on
-    /// every host — Windows included — and the case pinning them has to run
-    /// wherever they do.
-    fn parent_pid() -> u32 {
+    /// A run's owner marker names the dispatcher, and the loop it runs — a
+    /// descendant — tears the run down through `ah review cleanup`, a further
+    /// descendant. The run's own processes must be able to release the run's
+    /// resources, so a marker naming this process or any ancestor of it is not
+    /// "somebody else's live run".
+    #[test]
+    fn test_a_run_s_own_descendants_may_release_it() {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let run_dir = dir.path();
         let this = Pid::from_u32(std::process::id());
         let mut system = System::new();
         system.refresh_processes_specifics(
@@ -1370,11 +1404,51 @@ mod tests {
             true,
             ProcessRefreshKind::new(),
         );
-        system
+        let parent = system
             .process(this)
             .and_then(sysinfo::Process::parent)
             .expect("the process table names this process's parent")
-            .as_u32()
+            .as_u32();
+        for (who, pid) in [("this process", std::process::id()), ("its parent", parent)] {
+            write_owner_marker_for(run_dir, pid, process_start_time(pid)).expect("write");
+            assert!(
+                !owner_marker_names_a_live_process(run_dir),
+                "a marker naming {who} must not read as another live owner"
+            );
+        }
+        // And the control: an unrelated live process does.
+        let owner = LiveChild::spawn();
+        write_owner_marker_for(run_dir, owner.pid(), process_start_time(owner.pid()))
+            .expect("write");
+        assert!(owner_marker_names_a_live_process(run_dir));
+    }
+
+    /// A process that is alive for as long as this is held, and is neither this
+    /// process nor one of its ancestors. Killed and reaped on drop.
+    struct LiveChild(std::process::Child);
+
+    impl LiveChild {
+        fn spawn() -> Self {
+            #[cfg(windows)]
+            let spawned = std::process::Command::new("ping")
+                .args(["-n", "120", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn();
+            #[cfg(not(windows))]
+            let spawned = std::process::Command::new("sleep").arg("120").spawn();
+            Self(spawned.expect("spawn a long-lived child"))
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for LiveChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     /// A child that has exited and been waited for, so its pid is not running.

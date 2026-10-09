@@ -3,10 +3,10 @@
 
 //! Production regression for recursive `ah review` executable selection.
 //!
-//! The review command owns a private recording daemon and recursively launches
-//! direct agent subcommands. Those children must remain on the exact CLI build
-//! that started the review, even when an older activated `ah` appears in both
-//! `AH_BIN` and `PATH`.
+//! The review command runs as a workflow task on a daemon it starts, and that
+//! daemon launches the reviewers as direct agent subcommands. Those children
+//! must remain on the exact CLI build that started the review, even when an
+//! older activated `ah` appears in both `AH_BIN` and `PATH`.
 
 #![cfg(unix)]
 
@@ -16,6 +16,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use tempfile::TempDir;
+
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
+use private_daemon::PrivateDaemon;
 
 fn ah_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ah"))
@@ -67,6 +71,9 @@ fn install_running_fixture(temp: &TempDir) -> PathBuf {
 }
 
 struct ReviewFixture {
+    /// The run's own daemon (`ah review` is a workflow task on it), stopped
+    /// before the fixture's directories go.
+    daemon: PrivateDaemon,
     _temp: TempDir,
     repo: PathBuf,
     running_ah: PathBuf,
@@ -133,6 +140,7 @@ JSON
         let path = std::env::join_paths(path_entries).expect("join fixture PATH");
 
         Self {
+            daemon: PrivateDaemon::new(home.clone()),
             review_run: temp.path().join("review run with spaces"),
             _temp: temp,
             repo,
@@ -162,6 +170,10 @@ JSON
                 "AH_TEST_REVIEW_REPORT_FILE",
                 self.review_run.join("ah-review-security.json"),
             );
+        // Fenced, and AFTER `AH_BIN` names the stale `ah`: the daemon the run
+        // starts must not adopt the suite's, and the stale `AH_BIN` is the
+        // ambient condition under test.
+        self.daemon.configure(&mut command);
         command
     }
 
@@ -240,10 +252,13 @@ fn live_review_pins_the_running_ah_when_ambient_path_names_an_older_version() {
 
     let child_ah_bin = fs::read_to_string(&fixture.child_ah_bin_log)
         .expect("fake Codex should record its recursive AH_BIN");
+    // The running build itself: the run's daemon was started from it and
+    // launches the reviewer with it (`ExecArgs::with_daemon_from_this_build`),
+    // where the run once handed its reviewers a private copy of itself.
     assert_eq!(
         Path::new(child_ah_bin.trim()),
-        fixture.review_run.join("recording-daemon/ah"),
-        "review child must receive the run-pinned ah executable; inspect {}",
+        fixture.running_ah,
+        "review child must receive the running ah executable; inspect {}",
         log.display()
     );
     assert_eq!(

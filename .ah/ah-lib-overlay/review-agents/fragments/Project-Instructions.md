@@ -12,7 +12,7 @@
   crate tests that do not spawn Agent Harbor helper binaries from `target/debug`,
   use `just test-rust-package-focused <crate> <test_name> [<test_name>...]`
   with the narrowest useful filters, for example
-  `just test-rust-package-focused ah-cli reviewer_process_success_cleans_up_child_process_tree`.
+  `just test-rust-package-focused ah-cli launch_envelope_allows_network_by_default_for_review_agents`.
   Use `just test-rust-package <crate> ...` when the selected tests may need the
   repository's prebuilt helper binaries. Reserve `just test-in-vm` for validating
   the VM isolation harness or reproducing VM-specific behavior.

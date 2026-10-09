@@ -2527,6 +2527,18 @@ pub struct CreateTaskRequest {
     pub extras: Option<ExtrasRequest>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
+    /// How every sub-session this task's loop spawns is launched — the
+    /// operator's launcher flags, declared once by whoever created the task.
+    ///
+    /// The orchestration SDK lets a loop say WHAT work to do and, through
+    /// `agent`, which agent does it; it deliberately lets it name no sandbox,
+    /// no home, no account. Those come from the task's envelope, which is what
+    /// keeps a prompt-injected Manager from widening its own launch. A workflow
+    /// task (`ah exec`, `ah review`) has no session of its own for a sub-session
+    /// to inherit them from, so they are declared here instead. See
+    /// [`SubSessionLaunchEnvelope`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_session_launch: Option<SubSessionLaunchEnvelope>,
     /// The channel this task arrived on (`specs/Communication-Channels.md`
     /// § "Channel Symmetry").
     ///
@@ -10351,6 +10363,222 @@ pub struct CreateAgentHarborFsBranchTarget {
     pub executor_id: Option<String>,
 }
 
+/// The launcher flags every sub-session of a task runs with, as the task's
+/// creator declared them (`CreateTaskRequest::sub_session_launch`).
+///
+/// Typed rather than a list of raw arguments, because the server is the one
+/// that turns it into a command line and it must be able to say no: every field
+/// maps to exactly one launcher flag the direct agent launchers (`ah claude`,
+/// `ah codex`, …) document, and nothing else can be smuggled through. The
+/// orchestration SDK cannot reach it — a spawn names at most a [`Self::slots`]
+/// key, an assignment the creator made, never a credential or a flag.
+///
+/// `ah review` is the first creator: its reviewers used to be launched by the
+/// CLI with exactly these flags, and now the daemon launches them, so the flags
+/// travel to the daemon instead (`crates/ah-cli/src/review/dispatch.rs`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubSessionLaunchEnvelope {
+    /// Whether the launcher sandbox is on. `false` launches with
+    /// `--no-sandbox`, which is also what a sub-session without an envelope
+    /// gets.
+    #[serde(default)]
+    pub sandbox: bool,
+    /// `--sandbox-type`, when not the launcher's `local` default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_type: Option<String>,
+    /// `--allow-network`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_network: Option<bool>,
+    /// `--allow-containers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_containers: Option<bool>,
+    /// `--allow-vms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_vms: Option<bool>,
+    /// `--allow-kvm`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_kvm: Option<bool>,
+    /// `--vm-orchestrator`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_orchestrator: Option<String>,
+    /// `--vm-guest-os`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_guest_os: Option<String>,
+    /// `--vm-name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_name: Option<String>,
+    /// `--starting-point`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starting_point: Option<String>,
+    /// `--home-isolation` (`isolated` or `host`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_isolation: Option<String>,
+    /// `--web`.
+    #[serde(default)]
+    pub web: bool,
+    /// Flags the agent's own launcher entry carries (`--cloud`,
+    /// `--no-auto-update`); only those two are accepted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub launcher_flags: Vec<String>,
+    /// `--account`, for a sub-session that names no slot or one without an
+    /// account of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Per-sub-session assignments, keyed by the slot name a spawn names
+    /// (`launchSlot`). A spawn that names a slot the envelope does not declare
+    /// is refused.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub slots: std::collections::BTreeMap<String, SubSessionLaunchSlot>,
+    /// The session supervising this task's sub-sessions — the agent that ran
+    /// the command — and the daemon database holding its notification queue.
+    ///
+    /// A sub-session's launcher hands it on as the supervisor channel
+    /// (`AH_SUPERVISOR_SESSION_ID` / `AH_SUPERVISOR_DAEMON_DB_PATH`,
+    /// `specs/Agent-Notification-Channel.md` § "Whose queue a producer
+    /// publishes to"), so a finding a sub-session confirms mid-run reaches the
+    /// agent waiting on the command rather than the sub-session's own recording
+    /// id. Declared by the command, because only the command's process still
+    /// sees the supervisor: the daemon that launches the sub-session was started
+    /// by whoever started it first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor: Option<SubSessionSupervisor>,
+}
+
+/// The supervisor channel of a [`SubSessionLaunchEnvelope`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubSessionSupervisor {
+    /// The supervising session's id.
+    pub session_id: String,
+    /// The daemon database holding its queue, absolute; absent when the
+    /// command could not resolve one (the sub-session falls back to its own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+}
+
+impl SubSessionSupervisor {
+    /// The variable naming the supervising session (`ah-cli`'s
+    /// `session_progress::ENV_SUPERVISOR_SESSION_ID`).
+    pub const SESSION_ENV: &'static str = "AH_SUPERVISOR_SESSION_ID";
+    /// The variable naming its daemon database (`ah-cli`'s
+    /// `session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH`).
+    pub const DATABASE_ENV: &'static str = "AH_SUPERVISOR_DAEMON_DB_PATH";
+
+    /// The environment a sub-session's launcher is started with.
+    #[must_use]
+    pub fn launcher_env(&self) -> Vec<(String, String)> {
+        let mut env = vec![(Self::SESSION_ENV.to_string(), self.session_id.clone())];
+        if let Some(database) = &self.database {
+            env.push((Self::DATABASE_ENV.to_string(), database.clone()));
+        }
+        env
+    }
+}
+
+/// One slot of a [`SubSessionLaunchEnvelope`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubSessionLaunchSlot {
+    /// `--account` for the sub-session in this slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// `--collect-output-file`, workspace-relative, for a sub-session whose
+    /// sandbox runs remotely and hands files back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collect_output_files: Vec<String>,
+}
+
+impl SubSessionLaunchEnvelope {
+    /// The launcher flags this envelope declares that are not the agent
+    /// launcher's own (`--cloud`, `--no-auto-update`).
+    pub const ACCEPTED_LAUNCHER_FLAGS: [&'static str; 2] = ["--cloud", "--no-auto-update"];
+
+    /// The `--sandbox-type` values the direct launchers accept
+    /// (`ah agent start`'s own allow-list).
+    pub const ACCEPTED_SANDBOX_TYPES: [&'static str; 3] = ["local", "devcontainer", "vm"];
+
+    /// Refuse an envelope the server would have to guess about: an unknown
+    /// launcher flag, a value that is not one of the documented spellings, or
+    /// a value that could be read as a flag of its own.
+    ///
+    /// The rules live in [`crate::validation::validate_sub_session_launch_envelope`],
+    /// which the daemon also applies to an envelope it reads back from storage
+    /// before launching anything with it.
+    pub fn validate(&self) -> Result<(), String> {
+        crate::validation::validate_sub_session_launch_envelope(self)
+    }
+
+    /// The launcher flags a sub-session in `slot` is launched with.
+    ///
+    /// The ONE rendering of the envelope as a command line: the daemon's
+    /// executor appends exactly this, and `ah review --dry-run` prints exactly
+    /// this, so a dry run cannot describe a launch the daemon would not make.
+    ///
+    /// `__enable_sandbox` is the executor's sentinel for "remove the
+    /// `--no-sandbox` its baseline command carries" (launchers have no
+    /// `--sandbox` flag; their sandbox is on unless disabled).
+    pub fn launcher_args(&self, slot: Option<&str>) -> Result<Vec<String>, String> {
+        let assignment =
+            match slot {
+                None => None,
+                Some(slot) => Some(self.slots.get(slot).ok_or_else(|| {
+                    format!("this task's launch envelope declares no slot {slot:?}")
+                })?),
+            };
+        let mut args: Vec<String> = self.launcher_flags.clone();
+        if let Some(home) = &self.home_isolation {
+            args.extend(["--home-isolation".to_string(), home.clone()]);
+        }
+        let account = assignment
+            .and_then(|slot| slot.account.clone())
+            .or_else(|| self.account.clone());
+        if let Some(account) = account {
+            args.extend(["--account".to_string(), account]);
+        }
+        if self.sandbox {
+            args.push("__enable_sandbox".to_string());
+            if let Some(kind) = &self.sandbox_type {
+                args.extend(["--sandbox-type".to_string(), kind.clone()]);
+            }
+        }
+        let flags = [
+            ("--allow-network", self.allow_network),
+            ("--allow-containers", self.allow_containers),
+            ("--allow-vms", self.allow_vms),
+            ("--allow-kvm", self.allow_kvm),
+        ];
+        for (flag, value) in flags {
+            if let Some(value) = value {
+                args.extend([flag.to_string(), value.to_string()]);
+            }
+        }
+        let options = [
+            ("--vm-orchestrator", &self.vm_orchestrator),
+            ("--vm-guest-os", &self.vm_guest_os),
+            ("--vm-name", &self.vm_name),
+            ("--starting-point", &self.starting_point),
+        ];
+        for (flag, value) in options {
+            if let Some(value) = value {
+                args.extend([flag.to_string(), value.clone()]);
+            }
+        }
+        if let Some(slot) = assignment {
+            for file in &slot.collect_output_files {
+                args.extend(["--collect-output-file".to_string(), file.clone()]);
+            }
+        }
+        if self.web {
+            args.push("--web".to_string());
+        }
+        Ok(args)
+    }
+}
+
 /// How a caller names the agent a spawned or branched session should run.
 ///
 /// A NAME is accepted beside the full choice because that is all a loop has.
@@ -13431,5 +13659,123 @@ mod tests {
             AnnotationPoint::from_pixels(-5.0, 120.0, 100.0, 100.0).unwrap(),
             AnnotationPoint { x: 0.0, y: 1.0 }
         );
+    }
+
+    /// The envelope is the ONE rendering of the operator's launcher flags as a
+    /// command line: the daemon appends exactly this and `ah review --dry-run`
+    /// prints exactly this. A slot's account wins over the envelope's own, and
+    /// the sandbox switch is the executor's sentinel, not a flag.
+    #[test]
+    fn a_launch_envelope_renders_one_command_line_per_slot() {
+        let envelope: SubSessionLaunchEnvelope = serde_json::from_value(serde_json::json!({
+            "sandbox": true,
+            "sandboxType": "vm",
+            "allowNetwork": false,
+            "vmOrchestrator": "qemu",
+            "startingPoint": "clean",
+            "homeIsolation": "host",
+            "web": true,
+            "launcherFlags": ["--no-auto-update"],
+            "account": "everyone",
+            "slots": {
+                "security": {
+                    "account": "work",
+                    "collectOutputFiles": ["target/ah-review/run/ah-review-security.json"]
+                },
+                "idioms": {}
+            }
+        }))
+        .expect("an envelope");
+        envelope.validate().expect("a valid envelope");
+        assert_eq!(
+            envelope.launcher_args(Some("security")).expect("a declared slot"),
+            vec![
+                "--no-auto-update",
+                "--home-isolation",
+                "host",
+                "--account",
+                "work",
+                "__enable_sandbox",
+                "--sandbox-type",
+                "vm",
+                "--allow-network",
+                "false",
+                "--vm-orchestrator",
+                "qemu",
+                "--starting-point",
+                "clean",
+                "--collect-output-file",
+                "target/ah-review/run/ah-review-security.json",
+                "--web",
+            ]
+        );
+        let idioms = envelope.launcher_args(Some("idioms")).expect("a declared slot");
+        assert!(idioms.windows(2).any(|pair| pair == ["--account", "everyone"]));
+        assert!(envelope.launcher_args(Some("undeclared")).is_err());
+        // Sandbox off: no sentinel, so the executor's baseline `--no-sandbox`
+        // stands.
+        let off = SubSessionLaunchEnvelope::default();
+        assert!(off.launcher_args(None).expect("no slot").is_empty());
+    }
+
+    /// Nothing an envelope carries can be read as a flag of its own, and only
+    /// the two launcher-entry flags are accepted verbatim.
+    #[test]
+    fn a_launch_envelope_refuses_what_it_would_have_to_guess_about() {
+        let refused = [
+            serde_json::json!({ "launcherFlags": ["--mcp-config"] }),
+            serde_json::json!({ "homeIsolation": "everywhere" }),
+            serde_json::json!({ "account": "--no-sandbox" }),
+            serde_json::json!({ "vmName": "" }),
+            serde_json::json!({ "slots": { "-x": {} } }),
+            serde_json::json!({ "slots": { "a": { "account": "--evil" } } }),
+            serde_json::json!({ "slots": { "a": { "collectOutputFiles": ["/etc/passwd"] } } }),
+            serde_json::json!({ "slots": { "a": { "collectOutputFiles": ["../out"] } } }),
+            serde_json::json!({ "supervisor": { "sessionId": "a b" } }),
+            serde_json::json!({ "supervisor": { "sessionId": "" } }),
+            serde_json::json!({ "supervisor": { "sessionId": "s", "database": "relative.db" } }),
+        ];
+        for value in refused {
+            let envelope: SubSessionLaunchEnvelope =
+                serde_json::from_value(value.clone()).expect("well-formed JSON");
+            assert!(envelope.validate().is_err(), "{value} must be refused");
+        }
+        assert!(
+            serde_json::from_value::<SubSessionLaunchEnvelope>(
+                serde_json::json!({ "launcherArgs": ["--anything"] })
+            )
+            .is_err(),
+            "an unknown field is refused, never ignored"
+        );
+    }
+
+    /// The supervisor a command declares reaches each sub-session's launcher as
+    /// the supervisor channel's two variables — the database only when the
+    /// command resolved one.
+    #[test]
+    fn a_launch_envelope_hands_its_supervisor_to_every_launcher() {
+        let envelope: SubSessionLaunchEnvelope = serde_json::from_value(serde_json::json!({
+            "supervisor": { "sessionId": "ses_parent", "database": "/home/u/.ah/daemon.sqlite" }
+        }))
+        .expect("well-formed");
+        envelope.validate().expect("a valid supervisor");
+        assert_eq!(
+            envelope.supervisor.as_ref().map(SubSessionSupervisor::launcher_env),
+            Some(vec![
+                (
+                    "AH_SUPERVISOR_SESSION_ID".to_string(),
+                    "ses_parent".to_string()
+                ),
+                (
+                    "AH_SUPERVISOR_DAEMON_DB_PATH".to_string(),
+                    "/home/u/.ah/daemon.sqlite".to_string()
+                ),
+            ])
+        );
+        let bare = SubSessionSupervisor {
+            session_id: "ses_parent".into(),
+            database: None,
+        };
+        assert_eq!(bare.launcher_env().len(), 1);
     }
 }

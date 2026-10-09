@@ -195,7 +195,9 @@ Body:
     "outputSchema":     JSONSchema?,   // see Structured results
     "outputRepairAttempts": number?,   // default 2
     "requires":         RequiredFeature[]?,  // see Requirements, not resources
-    "tier":             string?              // resolved through the task's agents[]
+    "tier":             string?,             // resolved through the task's agents[]
+    "workspace":        SubSessionWorkspace?, // see Where a sub-session works
+    "launchSlot":       string?              // see The task's launch envelope
   }
 ```
 
@@ -221,6 +223,71 @@ surface on `spawnSession`;** the compaction a continuation performs is
 the continuation's reconstruction text is carried, not what performs it.
 The old spelling stays accepted on the wire so an older client is not
 broken by the rename.
+
+#### Where a sub-session works
+
+`workspace` is absent for a sub-session that works in the task's own
+workspace. Otherwise it is one of:
+
+- `{ "workingCopy": "worktree" | "cow-overlay" | "isolated",
+"fsSnapshots"?, "branch"? }` — the daemon provisions a workspace of the
+  session's own when it starts, through the same `ah branch create` path a
+  task created with `--working-copy` gets. The session record then names it
+  in server-owned `ah.workspace.*` labels (`state`, `path`, `workingCopy`,
+  `provider`, `taskBranch`, `baseCommit`, `cleanupToken`), so a loop learns
+  where its agent works — and how to release the tree — from the server.
+- `{ "sameAs": "<session id>" }` — the workspace another sub-session of the
+  SAME task was provisioned, once it is ready (a continuation working on its
+  predecessor's tree). It does not inherit the predecessor's cleanup token.
+  Membership is checked first and nothing else is looked up: a session of
+  another task — or another tenant — is refused with exactly the answer an id
+  that does not exist gets.
+- `{ "path": "<absolute path>" }` — accepted only when the canonicalized path
+  is exactly the root of a **linked** worktree of the task's repository, as
+  `git worktree list` reports it (the coordinator worktree `ah review merge
+--loop smart` hands its conflict resolver). A subdirectory of a worktree,
+  the repository's main checkout, another repository and anything else on
+  the host are refused; the executor checks the path again right before it
+  launches the session.
+
+#### The task's launch envelope
+
+A workflow task (`ah exec`, `ah review`) has no session of its own for a
+sub-session to inherit sandbox, home isolation or account from, so its
+creator declares them once: `CreateTaskRequest.subSessionLaunch`, a typed
+`SubSessionLaunchEnvelope` (sandbox and `sandboxType` — `local`,
+`devcontainer` or `vm` — the `--allow-*` switches, VM selectors, starting
+point, `homeIsolation`, the two launcher-entry flags `--cloud` /
+`--no-auto-update`, a default `account`, per-reviewer `slots` with an account
+and workspace-relative `collectOutputFiles`, and the `supervisor` channel).
+Every value is validated as a plain launcher value — never readable as a
+flag, no control characters — and a multi-tenant deployment refuses the
+field from a tenant, like a tenant-supplied ACP launch command.
+
+The envelope is stored on the task row (`tasks.sub_session_launch`) and the
+executor renders each session's launch from that stored copy **every time it
+launches a session of the task**: so it survives a daemon restart, and it
+applies to every session of the task — a spawn that names no `launchSlot`
+gets the envelope's task-wide flags and its default account, never the
+launcher defaults. `launchSlot` only selects one of the creator's slots; a
+slot the envelope does not declare is refused at spawn and again at launch,
+and a session that names a slot its task no longer has an envelope for is
+refused rather than launched with defaults. A session launched under an
+envelope is not delegated to a remote executor (which has no copy of it), and
+its environment keeps only its own agent's credential variables: every other
+provider key and token the daemon inherited from whoever started it
+(`GITHUB_TOKEN`, `OPENAI_API_KEY`, …) is removed
+(`ah_agents::llm_credentials::unrelated_credential_env_vars`).
+
+**`ah.launch.*` and `ah.workspace.*` are written only by the server.** The
+session record carries only `ah.launch.slot` — no launcher flag and no
+environment is stored in a label map. A request that names any of these
+labels is refused with `400` on every route that creates a session
+(`POST /tasks`, `POST /sessions`, `spawnSession`); a branch drops its
+parent's `ah.workspace.*` (the child works in a copy of its own, and the
+parent's cleanup token would release the parent's tree) and keeps its
+parent's `ah.launch.slot` (the fork continues the parent's conversation
+under the same account).
 
 #### Who records parentage
 

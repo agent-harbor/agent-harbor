@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! `ah review`'s loop body is an ah-lib workflow, and there is no second one in
-//! Rust.
+//! Rust — not as a loop, and not as a side channel the loop drives.
 //!
 //! M2 of `milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org`
 //! deleted the Rust loop body (`crates/ah-cli/src/review.rs` was ~21,000 lines,
@@ -13,39 +13,56 @@
 //! destroyed — so the guard has to catch the duplicate coming back in any
 //! shape, not only under its old names.
 //!
-//! ## What "the loop body" is, operationally
+//! A first cut of the migration moved the SEQUENCING to TypeScript but kept
+//! every step in Rust behind a bespoke `ah review step <op>` surface: the
+//! review module still prepared workspaces, launched reviewer agents in its
+//! own process groups and panes, ran a private recording daemon and gated the
+//! reports, and the loop only called it. That is a second orchestration
+//! runtime beside the daemon's, and the guard now refuses it too.
 //!
-//! A review run's loop is the code that SEQUENCES the run's lifecycle: prepare
-//! workspaces, launch reviewers, gate their reports, merge their fixes, tear
-//! the run down. Rust still owns each of those as ONE step — `ah review step
-//! <op>`, each op a separate process doing one thing — because that is the
-//! machinery the loop composes. What must not exist is Rust that composes two of
-//! them. So the guard walks this crate's source with `syn`, builds the call
-//! graph by name, and requires:
+//! ## What the guard requires, operationally
 //!
-//! 1. every lifecycle primitive still exists, under the name the guard knows —
-//!    a rename that would let a re-added loop slip past is a deliberate edit to
-//!    this file, not an accident;
-//! 2. the step dispatcher (`run_op`) is a single `match` whose every arm calls
-//!    exactly one distinct `op_*` handler — the shape that makes it a
-//!    dispatcher rather than a sequence;
-//! 3. with the dispatcher treated as opaque, **no function in the crate reaches
-//!    primitives of two different lifecycle phases**. The pre-migration tree
-//!    fails this: `ReviewInvocation::run` reaches workspace preparation, the
-//!    reviewer launches, the gates, the merge and the teardown;
-//! 4. `ah review changes|codebase` dispatches to the workflow engine
-//!    (`ExecArgs::without_daemon("review", …)`), and the dispatch path reaches
-//!    no lifecycle phase at all.
+//! A review run's reviewers are sessions the DAEMON launches, spawned by the
+//! loop through the orchestration SDK (`sdk.spawnSession` with a `workspace`
+//! and a `launchSlot`), exactly as `ah implement`'s are. What remains in Rust
+//! is argument parsing, the hand-off, the run's record, and the public
+//! `merge` / `cleanup` / `cleanup-orphans` / `milestone` commands. So the guard
+//! walks this crate's source with `syn` and requires:
+//!
+//! 1. `ah review` has exactly the subcommands it is known to have. A new one
+//!    is how a side channel comes back (`ah review step` was one), so adding
+//!    one is a deliberate edit to this file;
+//! 2. `ah review changes|codebase` hand off through `dispatch::run`, which runs
+//!    the `review` workflow as a daemon-backed task
+//!    (`ExecArgs::for_workflow(REVIEW_WORKFLOW, …)` with the operator's launch
+//!    envelope, `.with_sub_session_launch(…)`); the daemonless engine
+//!    (`ExecArgs::without_daemon`) appears only under `if …dry_run…`, where
+//!    nothing is launched;
+//! 3. **nothing under `crate::review` launches an agent, prepares a workspace
+//!    or opens a pane itself**: no process is spawned other than `git`, an
+//!    operator's resolution check, and `ah agent workspace cleanup`; no
+//!    argument names an agent or workspace launch (`start`, `step`, `create`,
+//!    a pane-opening multiplexer verb); no multiplexer pane or window is
+//!    opened; and none of the crate's own launch or workspace-preparation
+//!    types (`AgentStartArgs`, `WorkspacePrepareArgs`, …) is used;
+//! 4. the two lifecycle phases Rust still owns — the coordinator merge
+//!    (`merge_review_branches`) and the teardown
+//!    (`cleanup_review_run_resources`) — exist under those names, and no
+//!    function but `ah review`'s own subcommand dispatcher reaches both: they
+//!    are separate public commands the loop composes, never a sequence in
+//!    Rust; and the dispatch path reaches neither.
 //!
 //! And, because a structural argument about source can be wrong about what
-//! runs, the guard also runs the binary:
+//! runs, the guard also runs the binary, against a private daemon:
 //!
 //! 5. `ah review codebase` with an ah-lib overlay (named on the command line)
 //!    that carries a project loop which records its invocation and returns
-//!    without running a single step must do exactly that and nothing else: the
-//!    project loop runs, and no run directory, session or report comes into
-//!    existence. Anything the Rust side did on its own before or after the
-//!    hand-off would leave a trace.
+//!    without spawning anything must do exactly that and nothing else: the
+//!    project loop runs, is handed the invocation and the run plan, and no
+//!    agent is launched (the agent binary is a tripwire), no worktree or branch
+//!    is created, and no reviewer report, prompt or pane exists. Anything the
+//!    Rust side did on its own before or after the hand-off would leave a
+//!    trace.
 //!
 //! `test_a_reviewed_repository_cannot_run_code_through_ah_review` is the other
 //! side of making the loop a script: the repository under review is untrusted,
@@ -60,12 +77,11 @@
 //! `AH_REVIEW_GUARD_SOURCE_ROOT=<path to a crates/ah-cli/src>` points the
 //! structural half at another tree (the behavioural half always runs this
 //! build's binary). Pointed at the pre-migration tree (`cbbdd1093`'s
-//! `crates/ah-cli/src`), the guard fails as it must: it names
-//! `review::ReviewInvocation::run` and `review::ReviewInvocation::run_prepared_reviewers`
-//! as sequencing workspace preparation, reviewer launches, the merge and the
-//! teardown — and, because the old `run` was a method every `.run()` in the
-//! crate could reach, every command dispatcher above it with them — and it
-//! reports the step dispatcher and the per-reviewer primitives missing.
+//! `crates/ah-cli/src`), it names `review::ReviewInvocation::run` as
+//! sequencing the merge and the teardown and the review module as launching
+//! agents and preparing workspaces itself; pointed at the `ah review step`
+//! tree (`26654a5f3`), it names the `Step` subcommand, the daemonless
+//! hand-off, and the launcher spawns in `review::machinery`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -73,33 +89,71 @@ use std::process::{Command, Stdio};
 
 use syn::visit::Visit;
 
-/// The lifecycle phases a review run's loop sequences, and the Rust primitive
-/// that performs each one step. A function that reaches primitives of two
-/// different phases is sequencing the run: it is a loop body.
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
+use private_daemon::PrivateDaemon;
+
+/// The lifecycle phases Rust still owns, each a separate public command the
+/// loop composes (`ah review merge`, `ah review cleanup`), and the primitive
+/// that performs it. A function that reaches both is sequencing the run.
 const PHASES: &[(&str, &[&str])] = &[
-    ("workspace preparation", &["prepare_review_workspace"]),
-    (
-        "reviewer launch",
-        &[
-            "launch_reviewer_once",
-            "deliver_reviewer_nudge",
-            "launch_parallel_review_panes",
-        ],
-    ),
-    (
-        "report gate",
-        &["check_reviewer_report", "accept_reviewer_report"],
-    ),
     ("coordinator merge", &["merge_review_branches"]),
     ("teardown", &["cleanup_review_run_resources"]),
 ];
 
-/// The two dispatchers, each a `match` whose arms run one thing apiece: the
-/// step dispatcher, and `ah review`'s own subcommand dispatch (which reaches
-/// `merge` and `cleanup` as the separate commands they are). Treated as
-/// opaque once their shape has been checked; nothing else is.
-const STEP_DISPATCHER: (&str, Option<&str>) = ("run_op", None);
+/// `ah review`'s own subcommand dispatch, a `match` whose arms run one thing
+/// apiece. Treated as opaque once its shape has been checked; nothing else is.
 const COMMAND_DISPATCHER: (&str, Option<&str>) = ("run", Some("ReviewArgs"));
+
+/// The subcommands `ah review` has. Each is a public command with its own
+/// contract in `specs/CLI/review.md`; a new one is a deliberate edit here.
+const REVIEW_SUBCOMMANDS: &[&str] = &[
+    "Changes",
+    "Codebase",
+    "Cleanup",
+    "CleanupOrphans",
+    "Merge",
+    "Milestone",
+];
+
+/// Arguments that, passed to a process the review module spawns, would mean it
+/// launches an agent, prepares a workspace or opens a pane itself.
+const LAUNCH_WORDS: &[&str] = &[
+    "start",
+    "step",
+    "create",
+    "new-window",
+    "split-window",
+    "respawn-pane",
+    "send-keys",
+    "new-session",
+];
+
+/// Multiplexer operations that open or drive a pane.
+const PANE_METHODS: &[&str] = &[
+    "open_window",
+    "split_pane",
+    "run_command",
+    "send_text",
+    "start_session",
+];
+
+/// The crate's own agent-launch and workspace-preparation surfaces, which the
+/// review module must not use: reviewers are sessions the daemon launches.
+const LAUNCH_TYPES: &[&str] = &[
+    "AgentStartArgs",
+    "WorkspacePrepareArgs",
+    "WorkspacePrepareOutput",
+    "BranchCreateArgs",
+    "TaskExecutor",
+    "TaskExecutorConfig",
+];
+
+/// The processes the review module may spawn: git, the operator's own
+/// resolution check (`--resolution-check`), `ah` itself (only for `agent
+/// workspace cleanup`, by the argument rule), and the multiplexer's binary
+/// (only to close a run's windows, by the same rule).
+const SPAWNABLE: &[&str] = &["\"git\"", "check.program", "ah"];
 
 fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -162,7 +216,7 @@ impl<'ast> Visit<'ast> for CallCollector {
 
     fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
         // Covers both `f(…)` (the callee of an `ExprCall` is an `ExprPath`)
-        // and a function passed by name, `.map(launch_reviewer_once)`.
+        // and a function passed by name, `.map(some_function)`.
         self.called.push(Callee::Path(segments(&path.path)));
         syn::visit::visit_expr_path(self, path);
     }
@@ -384,7 +438,7 @@ impl CallGraph {
                 reached.insert(phase, vec![id.display()]);
             }
         }
-        if id.is(STEP_DISPATCHER) || id.is(COMMAND_DISPATCHER) || !visiting.insert(id.clone()) {
+        if id.is(COMMAND_DISPATCHER) || !visiting.insert(id.clone()) {
             return reached;
         }
         if let Some((_, callees, _)) = self.functions.get(id) {
@@ -433,14 +487,8 @@ fn arm_call(body: &syn::Expr) -> Option<&syn::ExprCall> {
     }
 }
 
-/// Check a dispatcher's shape: one `match`, every arm a single call — for the
-/// step dispatcher, each to a distinct `op_*` handler. Returns what each arm
-/// calls, or what is wrong.
-fn dispatcher_targets(
-    which: &str,
-    block: &syn::Block,
-    handler_prefix: Option<&str>,
-) -> Result<Vec<Vec<String>>, String> {
+/// Check the command dispatcher's shape: one `match`, every arm a single call.
+fn dispatcher_targets(which: &str, block: &syn::Block) -> Result<Vec<Vec<String>>, String> {
     let expr = match block.stmts.as_slice() {
         [syn::Stmt::Expr(expr, None)] => expr,
         _ => return Err(format!("`{which}` must be a single `match` expression")),
@@ -458,30 +506,13 @@ fn dispatcher_targets(
                 "an arm of `{which}` calls something that is not a function"
             ));
         };
-        let target = segments(&path.path);
-        let name = target.last().cloned().unwrap_or_default();
-        if let Some(prefix) = handler_prefix {
-            if !name.starts_with(prefix) {
-                return Err(format!(
-                    "an arm of `{which}` calls `{name}`, not a `{prefix}*` handler"
-                ));
-            }
-        }
-        // Two steps handled by one function would make that function the
-        // sequence. (`ah review changes` and `codebase` share their hand-off on
-        // purpose: one subject or the other, one dispatch.)
-        if handler_prefix.is_some() && targets.contains(&target) {
-            return Err(format!(
-                "`{}` handles two arms of `{which}`",
-                target.join("::")
-            ));
-        }
-        targets.push(target);
+        targets.push(segments(&path.path));
     }
     Ok(targets)
 }
 
-/// Every structural violation of the "no Rust loop body" rule in `src`.
+/// Every structural violation of the "no Rust loop body, no side channel" rule
+/// in `src`.
 fn structural_violations(src: &Path) -> Vec<String> {
     let (graph, unparsed) = call_graph(src);
     let mut violations: Vec<String> = unparsed
@@ -490,10 +521,14 @@ fn structural_violations(src: &Path) -> Vec<String> {
         .collect();
     let mut memo = BTreeMap::new();
 
-    // 3. No function reaches two phases. Checked first: it is the rule.
+    // 3. Nothing under `crate::review` launches anything itself. Checked
+    //    first: it is the rule a side channel breaks.
+    violations.extend(launch_violations(src));
+
+    // 4. No function reaches both phases, and both primitives exist.
     let ids: Vec<FnId> = graph.functions.keys().cloned().collect();
     for id in &ids {
-        if id.is(STEP_DISPATCHER) || id.is(COMMAND_DISPATCHER) {
+        if id.is(COMMAND_DISPATCHER) {
             continue;
         }
         let reached = graph.phases_reached(id, &mut memo, &mut BTreeSet::new());
@@ -512,55 +547,16 @@ fn structural_violations(src: &Path) -> Vec<String> {
             ));
         }
     }
-
-    // 1. Every primitive exists.
     for (phase, primitives) in PHASES {
         for primitive in *primitives {
             if !graph.functions.keys().any(|id| id.name == *primitive && id.owner.is_none()) {
                 violations.push(format!(
-                    "the {phase} primitive `{primitive}` is not defined in crates/ah-cli/src; if a \
-                     step was renamed, update this guard deliberately"
+                    "the {phase} primitive `{primitive}` is not defined in crates/ah-cli/src; if \
+                     it was renamed, update this guard deliberately"
                 ));
             }
         }
     }
-
-    // 2. The dispatchers are dispatchers, and each step is one step.
-    match graph.find(STEP_DISPATCHER) {
-        None => violations.push(
-            "the step dispatcher `run_op` is not defined; `ah review step` must exist for the \
-             ah-lib loop to drive"
-                .to_string(),
-        ),
-        Some((_, block)) => match dispatcher_targets("run_op", block, Some("op_")) {
-            Err(problem) => violations.push(problem),
-            Ok(targets) => {
-                for target in targets {
-                    for id in graph.resolve(&Callee::Path(target.clone())) {
-                        let reached = graph.phases_reached(&id, &mut memo, &mut BTreeSet::new());
-                        if reached.len() > 1 {
-                            violations.push(format!(
-                                "the step `{}` runs {} lifecycle phases; a step is one",
-                                id.display(),
-                                reached.len()
-                            ));
-                        }
-                    }
-                }
-            }
-        },
-    }
-    match graph.find(COMMAND_DISPATCHER) {
-        None => violations.push("`ReviewArgs::run` is not defined".to_string()),
-        Some((_, block)) => {
-            if let Err(problem) = dispatcher_targets("ReviewArgs::run", block, None) {
-                violations.push(problem);
-            }
-        }
-    }
-
-    // 4. The command dispatches to the engine, and the dispatch path runs no
-    //    phase of its own.
     for id in ids.iter().filter(|id| id.module == "review::dispatch") {
         let reached = graph.phases_reached(id, &mut memo, &mut BTreeSet::new());
         if !reached.is_empty() {
@@ -569,6 +565,16 @@ fn structural_violations(src: &Path) -> Vec<String> {
                 id.display(),
                 reached.keys().collect::<Vec<_>>()
             ));
+        }
+    }
+
+    // 1. and 2. The command surface, and the hand-off.
+    match graph.find(COMMAND_DISPATCHER) {
+        None => violations.push("`ReviewArgs::run` is not defined".to_string()),
+        Some((_, block)) => {
+            if let Err(problem) = dispatcher_targets("ReviewArgs::run", block) {
+                violations.push(problem);
+            }
         }
     }
     let review_mod = src.join("review").join("mod.rs");
@@ -591,15 +597,63 @@ fn structural_violations(src: &Path) -> Vec<String> {
                             ));
                         }
                     }
+                    let mut variants = SubcommandFinder::default();
+                    variants.visit_file(&parsed);
+                    match variants.variants {
+                        None => violations.push(
+                            "the `ReviewCommand` enum is not defined in review/mod.rs".to_string(),
+                        ),
+                        Some(found) => {
+                            let known: BTreeSet<String> =
+                                REVIEW_SUBCOMMANDS.iter().map(|name| (*name).to_string()).collect();
+                            for extra in found.difference(&known) {
+                                violations.push(format!(
+                                    "`ah review` has a subcommand `{extra}` this guard does not \
+                                     know. A review-specific command the loop drives is how a \
+                                     side channel around the orchestration SDK comes back (`ah \
+                                     review step` was one); if it is a public command with its \
+                                     own contract, add it to REVIEW_SUBCOMMANDS deliberately"
+                                ));
+                            }
+                            for missing in known.difference(&found) {
+                                violations.push(format!(
+                                    "`ah review {missing}` is gone; update REVIEW_SUBCOMMANDS \
+                                     deliberately"
+                                ));
+                            }
+                        }
+                    }
                 }
                 Err(error) => violations.push(format!("could not parse review/mod.rs: {error}")),
             }
-            if !dispatch.contains("ExecArgs::without_daemon(REVIEW_WORKFLOW")
-                || !dispatch.contains("const REVIEW_WORKFLOW: &str = \"review\";")
+            if !dispatch.contains("const REVIEW_WORKFLOW: &str = \"review\";")
+                || !dispatch.contains("ExecArgs::for_workflow(REVIEW_WORKFLOW")
+                || !dispatch.contains(".with_sub_session_launch(")
             {
                 violations.push(
-                    "the review dispatch must run the `review` workflow on the engine".to_string(),
+                    "the review dispatch must run the `review` workflow as a daemon-backed task \
+                     (`ExecArgs::for_workflow(REVIEW_WORKFLOW, …)`) carrying the operator's \
+                     launch envelope (`.with_sub_session_launch(…)`), so its reviewers are \
+                     sessions the daemon launches"
+                        .to_string(),
                 );
+            }
+            match syn::parse_file(&dispatch) {
+                Ok(parsed) => {
+                    let mut daemonless = DaemonlessFinder::default();
+                    daemonless.visit_file(&parsed);
+                    if daemonless.unguarded > 0 {
+                        violations.push(format!(
+                            "review/dispatch.rs runs the engine without a daemon \
+                             (`ExecArgs::without_daemon`) {} time(s) outside an `if …dry_run…` \
+                             branch; only a dry run, which launches nothing, may",
+                            daemonless.unguarded
+                        ));
+                    }
+                }
+                Err(error) => {
+                    violations.push(format!("could not parse review/dispatch.rs: {error}"))
+                }
             }
         }
         _ => violations.push(
@@ -609,6 +663,254 @@ fn structural_violations(src: &Path) -> Vec<String> {
         ),
     }
     violations
+}
+
+/// Rule 3 over every non-test source file of `crate::review` (and a
+/// `review.rs`, should the module ever be one file again).
+fn launch_violations(src: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    rust_files(&src.join("review"), &mut files);
+    if src.join("review.rs").exists() {
+        files.push(src.join("review.rs"));
+    }
+    files.sort();
+    let mut violations = Vec::new();
+    for file in files {
+        let relative = file.strip_prefix(src).unwrap_or(&file).display().to_string();
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            violations.push(format!("could not read {relative}"));
+            continue;
+        };
+        let Ok(parsed) = syn::parse_file(&text) else {
+            // Reported by the call graph already.
+            continue;
+        };
+        // A whole file compiled only for tests (`#![cfg(test)]`, or a module
+        // declared `#[cfg(test)] mod test_support;`) is the tests' business.
+        if is_test_only(&parsed.attrs) || declared_test_only(src, &file) {
+            continue;
+        }
+        let mut scanner = LaunchScanner::default();
+        scanner.visit_file(&parsed);
+        for finding in scanner.findings {
+            violations.push(format!(
+                "{relative}: {finding}. Reviewers, resolvers and their workspaces are sessions \
+                 the daemon launches through the orchestration SDK; the review module launches \
+                 nothing itself"
+            ));
+        }
+    }
+    violations
+}
+
+fn is_test_only(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr.parse_args::<syn::Ident>().is_ok_and(|ident| ident == "test")
+    })
+}
+
+/// Whether `file` is a module its parent declares under `#[cfg(test)]`.
+fn declared_test_only(src: &Path, file: &Path) -> bool {
+    let Some(stem) = file.file_stem().and_then(|stem| stem.to_str()) else {
+        return false;
+    };
+    let Some(parent) = file.parent() else {
+        return false;
+    };
+    let declaring = if parent == src.join("review") {
+        parent.join("mod.rs")
+    } else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(declaring) else {
+        return false;
+    };
+    let Ok(parsed) = syn::parse_file(&text) else {
+        return false;
+    };
+    parsed.items.iter().any(|item| {
+        matches!(item, syn::Item::Mod(module)
+            if module.ident == stem && module.content.is_none() && is_test_only(&module.attrs))
+    })
+}
+
+/// What, in one file, would mean the review module launches something itself.
+#[derive(Default)]
+struct LaunchScanner {
+    findings: Vec<String>,
+}
+
+impl<'ast> Visit<'ast> for LaunchScanner {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if !is_test_only(&item.attrs) {
+            syn::visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if !is_test_only(&item.attrs) {
+            syn::visit::visit_item_fn(self, item);
+        }
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let syn::Expr::Path(path) = &*call.func {
+            let segments = segments(&path.path);
+            if segments.ends_with(&["Command".to_string(), "new".to_string()]) {
+                let program = call
+                    .args
+                    .first()
+                    .map(|arg| {
+                        let arg = match arg {
+                            syn::Expr::Reference(reference) => &*reference.expr,
+                            other => other,
+                        };
+                        expr_text(arg)
+                    })
+                    .unwrap_or_default();
+                if !SPAWNABLE.contains(&program.as_str()) {
+                    self.findings.push(format!("spawns a process `{program}`"));
+                }
+            }
+        }
+        syn::visit::visit_expr_call(self, call);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        let method = call.method.to_string();
+        if PANE_METHODS.contains(&method.as_str()) {
+            self.findings.push(format!(
+                "opens or drives a multiplexer pane (`.{method}(…)`)"
+            ));
+        }
+        syn::visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_lit_str(&mut self, literal: &'ast syn::LitStr) {
+        let value = literal.value();
+        if LAUNCH_WORDS.contains(&value.as_str()) {
+            self.findings.push(format!(
+                "passes `{value}` as an argument, which names an agent, workspace or pane launch"
+            ));
+        }
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        for segment in &path.segments {
+            let name = segment.ident.to_string();
+            if LAUNCH_TYPES.contains(&name.as_str()) {
+                self.findings.push(format!("uses the crate's own launch surface `{name}`"));
+            }
+        }
+        syn::visit::visit_path(self, path);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        // `vec!["agent", "start"]`: look inside what parses.
+        if let Ok(exprs) = mac.parse_body_with(
+            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated,
+        ) {
+            for expr in &exprs {
+                self.visit_expr(expr);
+            }
+        }
+        syn::visit::visit_macro(self, mac);
+    }
+}
+
+/// Counts `without_daemon` calls in review/dispatch.rs that are not inside an
+/// `if` whose condition mentions a dry run.
+#[derive(Default)]
+struct DaemonlessFinder {
+    dry_run_depth: usize,
+    unguarded: usize,
+}
+
+impl<'ast> Visit<'ast> for DaemonlessFinder {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if !is_test_only(&item.attrs) {
+            syn::visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_expr_if(&mut self, expr: &'ast syn::ExprIf) {
+        self.visit_expr(&expr.cond);
+        let mut mentions = MentionsDryRun::default();
+        mentions.visit_expr(&expr.cond);
+        let guarded = mentions.found;
+        if guarded {
+            self.dry_run_depth += 1;
+        }
+        self.visit_block(&expr.then_branch);
+        if guarded {
+            self.dry_run_depth -= 1;
+        }
+        if let Some((_, otherwise)) = &expr.else_branch {
+            self.visit_expr(otherwise);
+        }
+    }
+
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        if path.segments.last().is_some_and(|segment| segment.ident == "without_daemon")
+            && self.dry_run_depth == 0
+        {
+            self.unguarded += 1;
+        }
+        syn::visit::visit_path(self, path);
+    }
+}
+
+/// The variants of `ReviewCommand`.
+#[derive(Default)]
+struct SubcommandFinder {
+    variants: Option<BTreeSet<String>>,
+}
+
+impl<'ast> Visit<'ast> for SubcommandFinder {
+    fn visit_item_enum(&mut self, item: &'ast syn::ItemEnum) {
+        if item.ident == "ReviewCommand" {
+            self.variants =
+                Some(item.variants.iter().map(|variant| variant.ident.to_string()).collect());
+        }
+    }
+}
+
+/// A spawned program, as written: `"git"`, `ah`, `check.program`.
+fn expr_text(expr: &syn::Expr) -> String {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(literal),
+            ..
+        }) => {
+            format!("{:?}", literal.value())
+        }
+        syn::Expr::Path(path) => segments(&path.path).join("::"),
+        syn::Expr::Field(field) => {
+            let member = match &field.member {
+                syn::Member::Named(ident) => ident.to_string(),
+                syn::Member::Unnamed(index) => index.index.to_string(),
+            };
+            format!("{}.{member}", expr_text(&field.base))
+        }
+        syn::Expr::Reference(reference) => expr_text(&reference.expr),
+        syn::Expr::Paren(inner) => expr_text(&inner.expr),
+        _ => "<an expression>".to_string(),
+    }
+}
+
+/// Whether an `if` condition names a dry run.
+#[derive(Default)]
+struct MentionsDryRun {
+    found: bool,
+}
+
+impl<'ast> Visit<'ast> for MentionsDryRun {
+    fn visit_ident(&mut self, ident: &'ast syn::Ident) {
+        if ident == "dry_run" {
+            self.found = true;
+        }
+    }
 }
 
 /// Finds which `ReviewCommand` arms of `ReviewArgs::run` call `dispatch::run`.
@@ -707,36 +1009,89 @@ fn seed_repository(repo: &Path) {
     git(&["commit", "-q", "-m", "seed"]);
 }
 
+/// `git -C repo <args>`'s output.
+fn git_output(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git").arg("-C").arg(repo).args(args).output().expect("run git");
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+/// Every file under `dir`, relative to it.
+fn files_under(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                found.push(path.strip_prefix(dir).unwrap_or(&path).display().to_string());
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 /// Every behavioural violation: what `ah review` does when the loop does
 /// nothing.
 fn behavioural_violations(log: &Path) -> Vec<String> {
     let mut violations = Vec::new();
-    let scratch = tempfile::TempDir::new().expect("create a scratch directory");
+    // Short: the private daemon's control socket must fit in `sun_path`.
+    let scratch = tempfile::Builder::new()
+        .prefix("rg")
+        .tempdir_in(std::env::temp_dir())
+        .expect("create a scratch directory");
     let repo = scratch.path().join("repo");
     seed_repository(&repo);
     let marker = scratch.path().join("project-loop-entered");
+    let agent_marker = scratch.path().join("an-agent-ran");
     let loops = repo.join(".ah/ah-lib-overlay/loops");
     std::fs::create_dir_all(&loops).expect("create the overlay");
-    // A loop that does NOTHING but record that it ran: no `ah review step`, no
-    // run directory, no session. Whatever the run leaves behind beyond this
-    // file, the Rust side did on its own.
+    // A loop that does NOTHING but record that it ran, and what it was handed:
+    // no session spawned, no `ah review merge` or `cleanup`. Whatever the run
+    // leaves behind beyond the run's record, the Rust side did on its own.
     std::fs::write(
         loops.join("review-fan-out.mjs"),
         format!(
-            "import {{ writeFileSync }} from 'node:fs';\n\
+            "import {{ readFileSync, writeFileSync }} from 'node:fs';\n\
              export default function (argv) {{\n\
-             \x20 writeFileSync({:?}, JSON.stringify(argv));\n\
+             \x20 const planArg = argv.find(arg => arg.startsWith('--run-plan='));\n\
+             \x20 const plan = planArg ? JSON.parse(readFileSync(planArg.slice(11), 'utf8')) : null;\n\
+             \x20 writeFileSync({:?}, JSON.stringify({{ argv, plan }}));\n\
              \x20 return 0;\n\
              }}\n",
             marker.display().to_string()
         ),
     )
     .expect("write the project loop");
-    let home = scratch.path().join("home");
+    // The agent every reviewer would run: a tripwire.
+    let agent = scratch.path().join("tripwire-agent");
+    std::fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\ntouch {:?}\nexit 0\n",
+            agent_marker.display().to_string()
+        ),
+    )
+    .expect("write the tripwire agent");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
+            .expect("make the tripwire executable");
+    }
+    let home = scratch.path().join("h");
     std::fs::create_dir_all(&home).expect("create a fenced home");
-    let database = home.join("daemon.sqlite");
+    let daemon = PrivateDaemon::new(&home);
+    let branches_before = git_output(&repo, &["branch", "--format=%(refname:short)"]);
+    let worktrees_before = git_output(&repo, &["worktree", "list", "--porcelain"]);
     let overlay = repo.join(".ah/ah-lib-overlay");
-    let output = Command::new(env!("CARGO_BIN_EXE_ah"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
+    command
         .current_dir(&repo)
         // Named on the command line: the operator's own overlay, whose loop
         // runs without further consent.
@@ -745,33 +1100,40 @@ fn behavioural_violations(log: &Path) -> Vec<String> {
         .args([
             "review",
             "codebase",
+            "--agent",
+            "claude",
             "--reviewers",
-            "security",
+            "security,idioms",
             "--working-copy",
             "worktree",
             "--focus",
             MULTI_LINE_FOCUS,
+            "--no-sandbox",
             "--no-detach",
         ])
         .env_remove(TRUST_PROJECT_LOOP_ENV)
-        .env("AH_HOME", &home)
-        .env("HOME", &home)
-        .env("AH_DAEMON_DB_PATH", &database)
-        .env_remove("AH_DETACH_AGENTS")
         .env_remove("AH_SESSION_ID")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run ah review");
+        .env_remove("AH_DETACH_AGENTS")
+        .env_remove("IN_AGENT_SHELL")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .env("XDG_DATA_HOME", &home)
+        .env("AH_CLAUDE_BINARY", &agent)
+        .stdin(Stdio::null());
+    daemon.configure(&mut command);
+    let output = command.output().expect("run ah review");
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
     std::fs::write(
         log,
         format!(
-            "status={}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n",
-            output.status
+            "status={}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}\n--- daemon log ---\n{}\n",
+            output.status,
+            std::fs::read_to_string(home.join("daemon.log")).unwrap_or_default()
         ),
     )
     .expect("write the test log");
+    drop(daemon);
 
     if !output.status.success() {
         violations.push(format!(
@@ -780,23 +1142,44 @@ fn behavioural_violations(log: &Path) -> Vec<String> {
             output.status
         ));
     }
+    let mut run_dir = None;
     match std::fs::read_to_string(&marker) {
-        Ok(argv) => {
-            let parsed: Vec<String> = serde_json::from_str(&argv).unwrap_or_default();
-            if !parsed.iter().any(|arg| arg == "codebase")
-                || !parsed.iter().any(|arg| arg == "--working-copy=worktree")
+        Ok(text) => {
+            let entered: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let argv: Vec<String> = entered["argv"]
+                .as_array()
+                .map(|args| {
+                    args.iter().filter_map(|arg| arg.as_str().map(str::to_string)).collect()
+                })
+                .unwrap_or_default();
+            if !argv.iter().any(|arg| arg == "codebase")
+                || !argv.iter().any(|arg| arg == "--working-copy=worktree")
             {
                 violations.push(format!(
-                    "the project loop was not handed the invocation: {argv}"
+                    "the project loop was not handed the invocation: {text}"
                 ));
             }
             // Through the engine's directive line and back, byte for byte: a
             // line break in an argument must not end the directive.
-            if !parsed.iter().any(|arg| arg == &format!("--focus={MULTI_LINE_FOCUS}")) {
+            if !argv.iter().any(|arg| arg == &format!("--focus={MULTI_LINE_FOCUS}")) {
                 violations.push(format!(
-                    "a multi-line --focus did not reach the loop intact: {argv}"
+                    "a multi-line --focus did not reach the loop intact: {text}"
                 ));
             }
+            // The loop launches the reviewers, so it is handed what it needs to:
+            // the reviewers, and each one's session row to parent its session
+            // under.
+            let plan = &entered["plan"];
+            let sessions = plan["reviewerSessions"].as_object();
+            if plan["reviewers"].as_array().map(Vec::len) != Some(2)
+                || sessions.map(serde_json::Map::len) != Some(2)
+            {
+                violations.push(format!(
+                    "the loop was not handed a run plan naming both reviewers and their session \
+                     rows: {text}"
+                ));
+            }
+            run_dir = plan["runDir"].as_str().map(PathBuf::from);
         }
         Err(_) => violations.push(
             "`ah review codebase` never ran the project's review loop from its ah-lib overlay, \
@@ -804,19 +1187,37 @@ fn behavioural_violations(log: &Path) -> Vec<String> {
                 .to_string(),
         ),
     }
-    if repo.join("target").join("ah-review").exists() {
+    if agent_marker.exists() {
         violations.push(
-            "a run directory exists although the loop ran no step: the Rust side ran part of the \
-             review itself"
+            "an agent ran although the loop spawned no session: the Rust side launched a reviewer \
+             itself"
                 .to_string(),
         );
     }
-    if database.exists() {
+    if git_output(&repo, &["branch", "--format=%(refname:short)"]) != branches_before
+        || git_output(&repo, &["worktree", "list", "--porcelain"]) != worktrees_before
+    {
         violations.push(
-            "a session database was written although the loop ran no step: the Rust side \
-             registered the run itself"
+            "a branch or worktree appeared although the loop spawned no session: the Rust side \
+             prepared a reviewer's workspace itself"
                 .to_string(),
         );
+    }
+    if let Some(run_dir) = run_dir {
+        // The run's record (its report, the owner marker) is the dispatcher's;
+        // anything a reviewer would have needed is not.
+        let reviewer_traces: Vec<String> = files_under(&run_dir)
+            .into_iter()
+            .filter(|file| {
+                file.contains("ah-review-") || file.contains("prompt") || file.contains("pane")
+            })
+            .collect();
+        if !reviewer_traces.is_empty() {
+            violations.push(format!(
+                "the run directory holds reviewer artifacts although the loop launched no \
+                 reviewer: {reviewer_traces:?}"
+            ));
+        }
     }
     violations
 }

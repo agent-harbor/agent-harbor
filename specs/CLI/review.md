@@ -26,9 +26,24 @@ COMMANDS
       Review the current tracked codebase without assuming a diff. Use --path
       and --focus to narrow the inspected subsystem or process.
 
+  merge <RUN_DIR> [--loop rigid|smart|agentic] [--resolution-check <CMD>]
+        [--agent <AGENT>] [--model <MODEL>] [--merge-policy manual|on-pass]
+        [--push-policy never|on-pass] [--start-head <COMMIT>] [--json]
+      Merge every reviewer branch recorded in <RUN_DIR>/parallel-reviewers.json
+      onto `ah-review/<run-id>` from the run's recorded base. This is the
+      coordinator merge the review loop runs; `--json` prints the outcome as
+      one JSON object on the last line of stdout (what the loop reads) instead
+      of failing on a conflict. The completion policies apply only when the
+      loop passes them, which it does only when every reviewer passed.
+
   cleanup <RUN_DIR>
       Clean up reviewer workspaces recorded in <RUN_DIR>/parallel-reviewers.json.
-      Also closes tmux review windows whose title matches the review run ID.
+      Every reviewer session the manifest names is cancelled through the daemon
+      and waited for (bounded) before ANY workspace of the run is released; a
+      session that cannot be confirmed stopped keeps every workspace of the run
+      and is named, with `ah session cancel <id>` to retry. Also closes tmux
+      review windows whose title matches the review run ID (they are only
+      `ah session watch` viewers).
       This is normally automatic after a review run reaches its cleanup phase.
       Use it for interrupted or killed review runs, or after a run kept
       workspaces/windows for debugging with --keep-workspaces.
@@ -118,8 +133,9 @@ OPTIONS
                            A clean merge launches nothing in any mode: the cost
                            of `smart` is paid only when a conflict happens.
 
-                           `ah review merge <RUN_DIR>` has no --loop and always
-                           behaves as `rigid`.
+                           `ah review merge <RUN_DIR>` defaults to `rigid`; the
+                           review loop passes the run's mode with
+                           `ah review merge --loop`.
   --resolution-check <COMMAND>
                           The command that proves a `--loop smart` conflict
                            resolution is safe to land, replacing the derived
@@ -197,17 +213,70 @@ THE LOOP IS AN AH-LIB WORKFLOW
   outcome — is decided there. There is no second implementation of it in Rust
   (`crates/ah-cli/tests/review_is_a_workflow.rs` keeps it that way).
 
-  The loop runs on the machinery `ah review step <op>` exposes, one mechanical
-  step per invocation: `begin` (validate, create the run directory, register
-  the run and its reviewers), `start` (the private recording daemon and the
-  banner), `dry-run`, `prepare` (credentials, workspaces, prompts, launch
-  commands), `setup`, `progress`, `launch`, `panes`, `check` and `nudge` (the
-  schema gate's two halves), `accept`, `session`, `slow`, `merge`, `complete`,
-  `harvest`, `teardown`, `finish`, `settle`, `daemon-stop` and `release`. The
-  subcommand is hidden from `--help`: it is a contract with the loop, not a
-  command a person types. Structured input reaches a step on stdin from the
-  loop's memory — never from a file in the run directory, which reviewers can
-  write — and each step writes its result to a file only the loop can read.
+  The run is a daemon-backed workflow task, exactly as `ah implement`'s is,
+  and its loop is an orchestration-SDK consumer
+  ([Task-Orchestration-SDK.md](../Task-Orchestration-SDK.md)). What the
+  dispatcher (`ah review changes|codebase` itself) does, and nothing more:
+
+  - resolves and validates the invocation (reviewers, the subject, the
+    launcher, the trust decision for a project loop below), and prints
+    `No changes to review.` for an empty change set;
+  - registers the run: the run's own session row, one `<run>.<reviewer>`
+    child row per reviewer, and its stored report, so the id it prints
+    resolves at once and `ah session children <run>` answers with the whole
+    fan-out;
+  - declares the operator's launcher flags — sandbox and its type, network,
+    containers, VMs, starting point, home isolation, accounts, remote
+    collect-output files, `--web` — once, as the task's **launch envelope**
+    (`CreateTaskRequest.sub_session_launch`). The daemon stores it on the
+    task row and applies it to every session of the task — a reviewer's by
+    its launch slot, any other session (the conflict resolver, a nudge) with
+    the envelope's task-wide flags — and it survives a daemon restart. The
+    loop cannot widen it, and a spawn request's own labels cannot either: the
+    `ah.launch.*` / `ah.workspace.*` labels are the server's and a request
+    naming one is refused. Each reviewer's environment keeps only its own
+    agent's credentials; every other provider key or token the daemon
+    inherited is removed, as `ah review` always did for the reviewers it
+    launched itself;
+  - runs the `review` workflow on the daemon, hands the loop a private run
+    plan (the reviewers, the subject, the session rows to parent under), and
+    follows the progress and verdicts the loop reports back through a private
+    channel the reviewers cannot write, into the run's report, its rows and
+    its `session.slow` notification;
+  - settles the run when the loop exits — every child the loop never reported
+    on, then the run itself, then its one `session.finished`.
+
+  The loop does the rest through the SDK and through public commands:
+
+  - every reviewer is a session the daemon launches (`sdk.spawnSession`),
+    parented under its `<run>.<reviewer>` row. In place it runs in your
+    checkout; otherwise the spawn asks for a workspace of its own
+    (`workspace: {workingCopy, fsSnapshots, branch}`) and the daemon provisions
+    it through the same `ah branch create` path any task with
+    `--working-copy` gets;
+  - a schema-gate nudge continues that reviewer's session in the SAME tree
+    (`continuesFrom` with `workspace: {sameAs}`);
+  - panes are viewers: `ah session watch <session>` per reviewer, and the
+    reviewer's console in the foreground is `ah session logs --follow`;
+  - the coordinator merge is `ah review merge <run> --json` (whose `--loop
+    smart` resolver is itself a session the daemon launches in the coordinator
+    worktree), and the teardown is `ah review cleanup <run>`.
+
+  There is no review-specific plumbing command: a former hidden
+  `ah review step <op>` surface that prepared workspaces, launched reviewers
+  in its own process groups and ran a private recording daemon is gone, and
+  the guard refuses it coming back.
+
+  What an operator observes as a result: reviewer sessions are ordinary
+  daemon sessions, so they appear in `ah session list` and outlive a
+  dispatcher that crashes until they end or are cancelled (an interrupt of
+  the dispatcher cancels them through the SDK; `ah review cleanup` cancels any
+  still running before it releases their workspaces). A reviewer's account
+  credential is projected by its launcher into the daemon's managed agent home,
+  exactly as for `ah <agent> --account`, and never into the run directory or
+  the reviewed repository. A reviewer's prompt reaches it as the session's
+  prompt (an owner-only prompt file when it exceeds 64 KiB) and is no longer
+  written into its workspace.
 
   A project changes how the fan-out behaves, not only what reviewers are told,
   with its own `loops/review-fan-out.mjs` (or `.js`) in an ah-lib overlay. Its
@@ -230,7 +299,7 @@ THE LOOP IS AN AH-LIB WORKFLOW
 
   The policy hooks are `resolveExecution`, `nudgeBudget`, `conflictLoopMode`
   and `keepWorkspaces`; a project loop may also ignore the shipped loop and
-  drive `ah review step` itself. A project loop that runs is announced
+  drive the SDK and the public commands itself. A project loop that runs is announced
   (`Review loop: <path> (project override)`), and one that exports no function
   is refused before anything runs.
 
@@ -347,8 +416,14 @@ HOW A `--loop smart` RESOLUTION IS VERIFIED AND ATTRIBUTED
 
   The prompt template is `ah-lib/loops/smart/Review-Merge-Conflict.md` and is
   overridable through `--ah-lib` / `--ah-lib-overlay` like every other prompt.
-  The decision to settle a conflict this way is the loop's: the coordinator
-  merge step runs the resolver only when the loop's conflict mode asks for it.
+  The decision to settle a conflict this way is the loop's: it passes its
+  conflict mode to `ah review merge --loop`, which runs the resolver only when
+  that mode asks for it. The resolver is a session the daemon launches for the
+  review's workflow task, through the orchestration SDK, in the coordinator
+  worktree (`workspace: {path}`, accepted only for the exact root of a linked
+  worktree of the reviewed repository) and with the task's launch envelope — never a
+  process `ah review merge` starts itself. Outside a review run's task there is
+  no SDK to launch it through, and `--loop smart` is refused.
 
   The resolved mode is recorded as `loopMode` in
   `<run-dir>/parallel-reviewers.json` and named by `ah session report <run-id>`,

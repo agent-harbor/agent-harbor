@@ -832,6 +832,7 @@ where
             origin: Some(ah_rest_api_contract::ChannelOrigin::surface(
                 ah_rest_api_contract::builtin_channel::CLI,
             )),
+            sub_session_launch: None,
         };
 
         // Make the API call

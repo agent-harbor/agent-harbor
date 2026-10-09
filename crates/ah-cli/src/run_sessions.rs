@@ -424,12 +424,12 @@ impl RunSessions {
 
     /// Know `reviewers` as this run's children without writing their rows.
     ///
-    /// A review run's steps are separate processes, and the one that settles
-    /// the run (`ah review step finish` / `settle`) is not the one that
-    /// registered the children. Telling it the child set is what lets
-    /// [`Self::finish_run`] keep enforcing the ordering — no parent terminal
-    /// over a child still claiming to run — from whichever process writes the
-    /// parent.
+    /// The process that settles a review run is not always the one that
+    /// registered the children — a detached run's settling child, or a
+    /// dispatcher that finishes a run another process began. Telling it the
+    /// child set is what lets [`Self::finish_run`] keep enforcing the ordering
+    /// — no parent terminal over a child still claiming to run — from
+    /// whichever process writes the parent.
     pub fn remember_reviewers(&self, reviewers: &[String]) {
         if let Ok(mut known) = self.reviewers.lock() {
             for reviewer in reviewers {
@@ -1388,8 +1388,8 @@ mod tests {
     ///    reader leaves, outcome-free so nothing reads a verdict out of it.
     /// 3. Release adds the verdict, and does not touch the sibling.
     /// 4. The work-ended transition is monotonic — replaying it over a
-    ///    verdict is a no-op, which is what lets the backstop in
-    ///    `ah review step harvest` call it for every child unconditionally.
+    ///    verdict is a no-op, which is what lets the review run's backstop
+    ///    (`ReviewRun::settle_from`) call it for every child unconditionally.
     ///
     /// @tag fanout
     /// @tag ah-cli
