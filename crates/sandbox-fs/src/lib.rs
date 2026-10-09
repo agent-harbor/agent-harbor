@@ -19,7 +19,10 @@ pub type Result<T> = std::result::Result<T, error::Error>;
 use crate::error::Error;
 
 /// Configuration for filesystem isolation
-#[derive(Debug, Clone)]
+///
+/// Serializable because sandbox-core hands it to the freshly executed
+/// sandbox setup process (see `sandbox_core::process`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FilesystemConfig {
     /// Paths to make read-only
     pub readonly_paths: Vec<String>,

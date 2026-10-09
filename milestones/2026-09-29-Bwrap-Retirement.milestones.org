@@ -82,6 +82,36 @@
       description: SandboxedChild::kill stops every sandbox process, including background ones, as observed from the host /proc; timeout, drop, a cancelled wait, exit-status and output capture have sibling tests in the same file.
       status: passing
 
+    - test_name: launch_survives_a_subscriber_lock_held_at_fork_time
+      file: crates/sandbox-core/tests/fork_safety_e2e.rs
+      description: A session launched from a multithreaded runtime starts and runs while another thread holds the tracing subscriber's lock; the subscriber takes the lock only in a forked copy of the test process, so a launcher that logs between fork and exec hangs deterministically. Fails (launch bound of 20 s, stuck child in futex_wait_queue) on the launcher before the fork-safety fix (2026-10-09).
+      status: passing
+
+    - test_name: concurrent_sessions_survive_threads_hammering_a_slow_subscriber
+      file: crates/sandbox-core/tests/fork_safety_e2e.rs
+      description: Twelve concurrent sessions all start and run while four threads log through a slow, mutex-guarded subscriber and allocate without pause. Nothing is special-cased. Fails on the launcher before the fork-safety fix (2 of 12 children stuck on the copied lock in the proof run).
+      status: passing
+
+    - test_name: the_setup_runs_in_a_freshly_executed_helper
+      file: crates/sandbox-core/tests/fork_safety_e2e.rs
+      description: The sandbox's first child is a fresh image of the supervisor's own binary (argv[0] agent-harbor-sandbox-setup, same /proc/<pid>/exe), and the setup request (AH_SANDBOX_CORE_SETUP_FD) does not reach an inheriting workload, which still gets the supervisor's PATH.
+      status: passing
+
+    - test_name: a_setup_warning_reaches_the_supervisors_subscriber
+      file: crates/sandbox-core/tests/fork_safety_e2e.rs
+      description: A real setup warning raised in the helper process (a static-mode overlay nested in another, skipped) reaches the supervisor's subscriber as a WARN event under sandbox_core::setup, with the sandbox PID and the skipped path, by the time the outcome is reported. Fails with the helper's log forwarding disabled.
+      status: passing
+
+    - test_name: no_setup_descriptor_reaches_the_workload
+      file: crates/sandbox-core/tests/fork_safety_e2e.rs
+      description: A workload launched through exec_as_pid1_status (no close_inherited_fds) lists its /proc/self/fd and holds none of the descriptors handed to the helper across its execve (payload memfd, sync pipes, log pipe, resolver control channel). Fails (resolver socket and log pipe inherited) without the helper re-marking them close-on-exec.
+      status: passing
+
+    - test_name: a_stray_setup_request_is_refused_before_main
+      file: crates/sandbox-core/tests/fork_safety_e2e.rs
+      description: The test binary started with AH_SANDBOX_CORE_SETUP_FD set to a non-number or to a descriptor that is not a sealed memfd exits 1 with one "agent-harbor sandbox:" refusal line on stderr before its main runs (--list prints nothing).
+      status: passing
+
 *** Implementation Details
     Audit: the read-only rootfs already existed as `sandbox-fs` static mode (seal the tree with
     `mount_setattr(RDONLY, AT_RECURSIVE)`, re-open only the planned writable binds, private `/tmp`
@@ -209,6 +239,117 @@
     agents. The host has unprivileged user namespaces (verified); the e2e tests probe that kernel
     capability independently of sandbox-core and record a tracked CI skip only where it is absent.
 
+    Fork safety (2026-10-09). Bubblewrap is a freshly executed, single-threaded process; the
+    native launcher forked its multithreaded caller (the session manager behind the REST
+    server, `ah`, `sbx-helper`; all Tokio) and ran the whole sandbox setup in the child. POSIX
+    allows only async-signal-safe calls there: a lock another thread held at the fork is
+    copied held, and the child blocks on it forever. The std environment lock above was one
+    instance. An audit of the child path (`ProcessManager::launch`, the PID-namespace
+    grandchild fork, and the filtering-resolver fork in `spawn_filtering_resolver`) found
+    many more:
+    - `tracing` events at every step (`info!`/`debug!`/`warn!`/`error!`, the error event in
+      `abort_sandbox_setup`). Subscribers take their own locks (writers, registries).
+    - Allocation and formatting everywhere: `format!`, `String`/`Vec`/`PathBuf` building in
+      `mount_proc`, `write_plan`, the private `/tmp` and `/dev`, `hide_*`, init files, hosts-only
+      staging, `ChildEnv::to_envp`, `exec_with_env` (the `PATH` search and the `ENOEXEC`
+      fallback), and `nix::unistd::execve`, which allocates its pointer arrays.
+    - std filesystem calls that allocate path strings: `std::fs::{read_to_string, write,
+      read_dir, create_dir_all, canonicalize, metadata}`, `read_inside_id_from_proc`,
+      `std::env::set_current_dir` and `current_dir`.
+    - `std::process::Command::spawn`/`output` for `ip` and `nft`, with a `pre_exec` closure.
+    - Second and third `fork`s (the PID-namespace init, the filtering resolver, which then
+      runs a whole resolver with a control thread), and `std::process::exit` (atexit handlers,
+      stdio flush).
+    - Only allocation-free code was safe: `SetupFailureLine`'s stderr line and the raw
+      `prctl`/`setres[ug]id`/`dup2` calls.
+    Allocator: no workspace binary sets a `#[global_allocator]`. glibc's malloc and musl
+    1.2.2+'s (the static `ah` and daemons) take their locks around `fork`, so in practice
+    allocation was not what hung. A library consumer's jemalloc or mimalloc would be, and the
+    other locks remain either way.
+    Making the setup async-signal-safe (the ~560-line child body and the mount, `sandbox-fs`,
+    network and `dns_filter` code it calls) was rejected: it would mean precomputing every mount, path and helper invocation, replacing
+    `Command` and the resolver fork, and it would stay one `debug!` away from regressing.
+    `sbx-helper` is no help either: it is itself a Tokio program calling the same launcher
+    in-process. The fix does what bwrap did. `launch` serializes the manager, the prepared
+    launch (hosts file, compiled seccomp program), the host identity and the sync-pipe and
+    log-pipe numbers into a sealed memfd, and builds the `execve` pointer arrays, all before
+    forking. The child only `dup2`s its standard streams, clears `FD_CLOEXEC` on the memfd,
+    the sync pipes, the log pipe and the resolver control descriptor, and executes
+    `/proc/self/exe` with
+    `AH_SANDBOX_CORE_SETUP_FD=<fd>` (`process/setup_helper.rs`, `SetupExec::exec_in_child`).
+    It allocates nothing and reports failures with a raw `write` and `_exit`. An `.init_array`
+    constructor in sandbox-core (`setup_helper_entry`) recognises the variable before `main`,
+    removes it from the environment, reads the payload and runs the unchanged setup
+    (`run_sandbox_setup`) in that fresh, single-threaded process. Every binary linking
+    sandbox-core is therefore its own helper: the CLI, the servers, `sbx-helper` and the test
+    binaries need no change in `main` and no packaged helper binary. Parent and helper are
+    always the same build. The PID is kept across `exec`, so the uid-map handshake, reaping
+    and kills are unchanged. The unused, equally fork-unsafe `ProcessManager::fork_and_exec`
+    is removed. `acceptance_e2e::test_concurrent_sandboxes`, which forked the test process
+    itself and ran the launcher in that fork, now uses `spawn_captured` with a deadline.
+    `ProcessConfig`, `NamespaceConfig`, `AgentHarborFsOverlayConfig`, `MountNamespaceScope`,
+    `ProcessEnvironmentPolicy` and `sandbox_fs::FilesystemConfig` now derive serde traits.
+
+    Review of the helper boundary (2026-10-09):
+    - Descriptor leak, fixed. The forked child clears `FD_CLOEXEC` on what the helper needs,
+      and nothing set it again, so a workload launched without `close_inherited_fds` (the
+      interactive `exec_as_pid1`/`Sandbox::exec_process` path, which `ah agent start` uses
+      with an egress broker) inherited the resolver control channel: a capability that lets
+      the guest grant itself egress (`ProcessConfig::resolver_control_fd`). The helper now
+      re-marks every inherited descriptor close-on-exec first thing; the resolver still gets
+      its fd through `fork`. `no_setup_descriptor_reaches_the_workload` covers it.
+    - Observability, restored. Each launch has a close-on-exec log pipe. The helper installs
+      a subscriber that writes one line per event (at most `PIPE_BUF`, so the first child, the
+      PID-namespace init and the resolver never interleave), filtered by the supervisor's
+      `LevelFilter::current()`. A forwarder thread re-emits each event under the target
+      `sandbox_core::setup` through the dispatcher current at the launch, with `origin` and
+      `sandbox_pid` fields; `reap` waits (bounded, 2 s) for it to drain, so the diagnostics
+      precede the reported outcome (`process/setup_log.rs`). The first child detaches from the
+      pipe once it only waits for the init.
+    - Security-relevant failures are now fatal instead of warnings: clearing the ambient set
+      (EINVAL, a pre-4.3 kernel without ambient capabilities, excepted), emptying the bounding
+      set and locking the securebits when the helper holds `CAP_SETPCAP` (always, as
+      namespace root; without it, an unprivileged launch with no user namespace, there is
+      nothing to drop and `NO_NEW_PRIVS` stops file capabilities, so it stays a forwarded
+      warning), `setgroups` (unless the namespace's `setgroups` is `deny`, as it is for
+      maps the parent writes directly), `setresgid`, `setresuid` and `NO_NEW_PRIVS`. The
+      bounding-set walk ends at the kernel's last capability (`PR_CAPBSET_READ` EINVAL)
+      instead of a hard-coded 40. Sealing a configured read-only path (dynamic mode) is
+      fatal too: a path the caller asked to protect no longer stays writable after a warning.
+    - Constructor hook. It runs in every program linking sandbox-core, but only acts when
+      `AH_SANDBOX_CORE_SETUP_FD` is set, and unsets it before anything else, so the
+      workload, `ip`/`nft` and a failing setup never pass it on. A payload grants nothing an
+      unprivileged caller could not do itself, except in an image with more privileges than
+      its executor; the helper refuses in an `AT_SECURE` image (set-user-ID, set-group-ID,
+      file capabilities). No binary of this repository is installed that way today (the
+      privileged daemons get their capabilities from systemd, which sets no `AT_SECURE`).
+      The payload memfd is sealed (`F_SEAL_WRITE|SHRINK|GROW|SEAL`) and closed after reading,
+      and the helper refuses a descriptor that is not such a memfd, or a parent that is not
+      the supervisor named in the payload. These are consistency checks, not
+      authentication, since whoever writes the payload controls both. A malformed request
+      fails closed with one stderr line and status 1, before `main`
+      (`a_stray_setup_request_is_refused_before_main`); the setup ends in `execve`,
+      `exit` or `abort_sandbox_setup` and never returns into the host program's `main`.
+    - `/proc/self/exe` names the running inode, so a supervisor whose binary was replaced or
+      deleted (an upgrade, a Nix GC) still re-executes itself (verified with a deleted copy
+      re-executing through it). The supervisor forks before any namespace exists, so the
+      link is resolved in its own mount namespace; a supervisor without `/proc` cannot launch
+      (it fails with a clear error, as the uid-map handshake already needed `/proc`).
+    - Payload completeness: `ProcessManager` (with every option), `PreparedLaunch` (hosts
+      file, compiled seccomp program), `HostIdentity`, supervisor PID and working directory
+      (raw bytes), the sync-pipe and log descriptors. No field holds closures, `Arc`s or
+      parent-only resources other than descriptors that are passed by number.
+
+    Tests: the six `fork_safety_e2e` tests above. The three hazard and mechanism tests were
+    re-proven against the launcher before the fix (that launcher, these tests: all three
+    fail, the two hazard tests at the 20 s bound with 9 of 12 stress children stuck); the
+    observability and descriptor tests fail with forwarding or the close-on-exec re-marking
+    disabled. Unit tests: the payload round trip (seccomp program, a non-UTF-8 working
+    directory, descriptors, level), sealed-payload acceptance and every refusal (unsealed
+    memfd, regular file, closed descriptor, garbage, wrong magic) in `setup_helper.rs`, and
+    the line encoding in `setup_log.rs`. Five consecutive green runs of `fork_safety_e2e` +
+    `session_sandbox_e2e` (33 tests each).
+
 *** Key Source Files
     - crates/sandbox-core/src/lib.rs
     - crates/sandbox-core/src/process/mod.rs
@@ -217,6 +358,9 @@
     - crates/sandbox-core/src/process/fs_policy.rs
     - crates/sandbox-core/src/session.rs
     - crates/sandbox-core/tests/session_sandbox_e2e.rs
+    - crates/sandbox-core/src/process/setup_helper.rs
+    - crates/sandbox-core/src/process/setup_log.rs
+    - crates/sandbox-core/tests/fork_safety_e2e.rs
     - crates/sandbox-seccomp/src/bwrap_filter.rs
     - crates/sandbox-fs/src/lib.rs
     - crates/sandbox-net/src/lib.rs

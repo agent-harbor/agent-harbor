@@ -389,12 +389,12 @@ impl ProcessManager {
             if !path.exists() {
                 continue;
             }
-            match mount_api::bind_onto_itself(path)
+            // Fail closed: a path the caller asked to protect must not stay
+            // writable because sealing it failed.
+            mount_api::bind_onto_itself(path)
                 .and_then(|()| mount_api::set_readonly_recursive(path, true))
-            {
-                Ok(()) => debug!(path = %path.display(), "sealed read-only"),
-                Err(e) => warn!(path = %path.display(), error = %e, "could not seal read-only"),
-            }
+                .map_err(|e| fs_err(&format!("seal {} read-only", path.display()), e))?;
+            debug!(path = %path.display(), "sealed read-only");
         }
         Ok(())
     }
