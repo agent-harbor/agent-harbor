@@ -58,7 +58,7 @@
 //! 404.
 
 // A review run's registration reports to the operator on stderr, on purpose:
-// see `ReviewRunSessions::complain`.
+// see `RunSessions::complain`.
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::HashMap;
@@ -94,20 +94,9 @@ pub fn reviewer_child_session_id(run_id: &str, reviewer: &str) -> String {
 }
 
 /// Handle on the caller's session database, for one review run.
-pub struct ReviewRunSessions {
+pub struct RunSessions {
     db: DatabaseManager,
     run_id: String,
-    /// Whether the parent's terminal state has already been decided.
-    ///
-    /// The fan-out path decides it itself, because only it knows whether every
-    /// child's resources were released; `ReviewInvocation::run` then has to
-    /// finish the parent for every *other* path — a setup failure, an in-place
-    /// review — without overwriting the decision the fan-out already made. One
-    /// flag answers that, rather than the caller re-deriving "did the fan-out
-    /// get far enough?" from the execution mode and the error, which is how the
-    /// parent of a fan-out that died during setup came to be left `running`
-    /// forever.
-    parent_decided: std::sync::atomic::AtomicBool,
     /// The reviewers registered as this run's children.
     ///
     /// Held because the parent's terminal state must not be written over a
@@ -153,7 +142,7 @@ pub struct LaunchRunDescriptor<'a> {
     pub workers: &'a [String],
 }
 
-impl ReviewRunSessions {
+impl RunSessions {
     /// Open the caller's daemon database, creating and migrating it if needed.
     ///
     /// Unlike [`crate::session_progress::ProgressChannel::attach`], which
@@ -188,7 +177,6 @@ impl ReviewRunSessions {
             Ok(db) => Some(Self {
                 db,
                 run_id: run_id.to_string(),
-                parent_decided: std::sync::atomic::AtomicBool::new(false),
                 reviewers: std::sync::Mutex::new(Vec::new()),
             }),
             Err(error) => {
@@ -214,7 +202,6 @@ impl ReviewRunSessions {
             Ok(db) => Some(Self {
                 db,
                 run_id: run_id.to_string(),
-                parent_decided: std::sync::atomic::AtomicBool::new(false),
                 reviewers: std::sync::Mutex::new(Vec::new()),
             }),
             Err(error) => {
@@ -394,9 +381,8 @@ impl ReviewRunSessions {
     /// execution shape passes through, rather than inside one of them.
     ///
     /// It was inside one of them. `register_reviewer` had exactly one call
-    /// site, in `run_prepared_reviewers`, and
-    /// `ReviewExecution::uses_prepared_workspaces` is
-    /// `concurrent_sessions > 1 || working_copy != InPlace`. So a review run
+    /// site, in the prepared-workspaces path, which a run takes only when
+    /// `concurrency > 1 || working_copy != InPlace`. So a review run
     /// with one reviewer in the caller's own checkout — which is
     /// `ah review`'s DEFAULT shape
     /// (`default_review_execution_runs_in_place_sequentially`) — registered the
@@ -433,6 +419,24 @@ impl ReviewRunSessions {
         }
         for reviewer in reviewers {
             self.register_reviewer(reviewer, workspace, None, agent).await;
+        }
+    }
+
+    /// Know `reviewers` as this run's children without writing their rows.
+    ///
+    /// A review run's steps are separate processes, and the one that settles
+    /// the run (`ah review step finish` / `settle`) is not the one that
+    /// registered the children. Telling it the child set is what lets
+    /// [`Self::finish_run`] keep enforcing the ordering — no parent terminal
+    /// over a child still claiming to run — from whichever process writes the
+    /// parent.
+    pub fn remember_reviewers(&self, reviewers: &[String]) {
+        if let Ok(mut known) = self.reviewers.lock() {
+            for reviewer in reviewers {
+                if !known.iter().any(|existing| existing == reviewer) {
+                    known.push(reviewer.clone());
+                }
+            }
         }
     }
 
@@ -650,7 +654,6 @@ impl ReviewRunSessions {
         children_released: bool,
         pending_phases: &[&str],
     ) {
-        self.parent_decided.store(true, std::sync::atomic::Ordering::SeqCst);
         if !pending_phases.is_empty() {
             // Said out loud, because a run that stops here has a caller waiting
             // on a terminal state that is not coming, and the phase names are
@@ -813,13 +816,6 @@ impl ReviewRunSessions {
             Ok(Some(record)) => Some(record.status),
             _ => None,
         }
-    }
-
-    /// Whether the parent's terminal state has already been decided by
-    /// [`Self::finish_run`].
-    #[must_use]
-    pub fn parent_is_decided(&self) -> bool {
-        self.parent_decided.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Record the pid of the process that owns the run, so an operator reading
@@ -1055,7 +1051,7 @@ mod tests {
         }
     }
 
-    /// `ReviewRunSessions` registration calls the shared parentage helper
+    /// `RunSessions` registration calls the shared parentage helper
     /// rather than writing parent ids itself.
     ///
     /// ## Why this is asserted on the call and not only on the result
@@ -1087,10 +1083,9 @@ mod tests {
     async fn test_the_review_registrar_delegates_to_the_shared_spawn_path() {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000002";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
-        let runs =
-            ReviewRunSessions::with_database_path(&directory.path().join("daemon.sqlite"), run_id)
-                .await
-                .expect("open a review run's session database");
+        let runs = RunSessions::with_database_path(&directory.path().join("daemon.sqlite"), run_id)
+            .await
+            .expect("open a review run's session database");
 
         // The registrar's own statement of who spawned a reviewer…
         assert_eq!(
@@ -1127,7 +1122,7 @@ mod tests {
         // a second implementation is INDISTINGUISHABLE today: it writes the same
         // bytes. What a reviewer has to be stopped from doing is adding it back,
         // and that is a property of the text.
-        const SOURCE: &str = include_str!("review_session.rs");
+        const SOURCE: &str = include_str!("run_sessions.rs");
         let body = SOURCE.split("mod tests {").next().expect("the module has a non-test half");
         let offenders: Vec<&str> = body
             .lines()
@@ -1162,7 +1157,7 @@ mod tests {
     /// the loop that finishes the children: the starting point, the launch
     /// validation, the daemon pid, the prompt package, workspace preparation,
     /// and the detached launcher's `DiedImmediately` arm. Each of those
-    /// reaches [`ReviewRunSessions::finish_run`] with children still
+    /// reaches [`RunSessions::finish_run`] with children still
     /// `running`.
     ///
     /// So the invariant is not a property of the happy path and cannot be
@@ -1185,10 +1180,9 @@ mod tests {
     async fn a_run_cannot_go_terminal_over_a_reviewer_still_claiming_to_run() {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000003";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
-        let runs =
-            ReviewRunSessions::with_database_path(&directory.path().join("daemon.sqlite"), run_id)
-                .await
-                .expect("open a review run's session database");
+        let runs = RunSessions::with_database_path(&directory.path().join("daemon.sqlite"), run_id)
+            .await
+            .expect("open a review run's session database");
         let reviewers = vec!["security".to_string(), "idioms".to_string()];
         let workspace = directory.path().join("checkout");
         runs.register_run(
@@ -1271,7 +1265,7 @@ mod tests {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000006";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
         let path = directory.path().join("daemon.sqlite");
-        let runs = ReviewRunSessions::with_database_path(&path, run_id)
+        let runs = RunSessions::with_database_path(&path, run_id)
             .await
             .expect("open a review run's session database");
         let reviewers = vec!["security".to_string()];
@@ -1313,7 +1307,7 @@ mod tests {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000004";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
         let path = directory.path().join("daemon.sqlite");
-        let runs = ReviewRunSessions::with_database_path(&path, run_id)
+        let runs = RunSessions::with_database_path(&path, run_id)
             .await
             .expect("open a review run's session database");
         let reviewers = vec!["security".to_string(), "idioms".to_string()];
@@ -1394,8 +1388,8 @@ mod tests {
     ///    reader leaves, outcome-free so nothing reads a verdict out of it.
     /// 3. Release adds the verdict, and does not touch the sibling.
     /// 4. The work-ended transition is monotonic — replaying it over a
-    ///    verdict is a no-op, which is what lets the backstop loop in
-    ///    `run_prepared_reviewers` call it for every child unconditionally.
+    ///    verdict is a no-op, which is what lets the backstop in
+    ///    `ah review step harvest` call it for every child unconditionally.
     ///
     /// @tag fanout
     /// @tag ah-cli
@@ -1409,7 +1403,7 @@ mod tests {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000005";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
         let ledger = directory.path().join("daemon.sqlite");
-        let runs = ReviewRunSessions::with_database_path(&ledger, run_id)
+        let runs = RunSessions::with_database_path(&ledger, run_id)
             .await
             .expect("open a review run's session database");
         let reviewers = vec!["security".to_string(), "idioms".to_string()];

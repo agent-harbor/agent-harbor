@@ -4,10 +4,11 @@
 //! **The shared detach mechanism**: a launching command spawns its work and
 //! returns its coordinates instead of holding the foreground for an hour.
 //!
-//! The module keeps the name it was born with — `ah review` is where this was
-//! first implemented, and the milestone files, the spec and
-//! `crates/ah-cli/tests/review_detached_launch.rs` all point at it by that
-//! name — but nothing in it is review-specific any more. The *decision* lives
+//! `ah review` is where this was first implemented — it was
+//! `crates/ah-cli/src/review_detach.rs` until M2 of
+//! `milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org` moved
+//! `ah review`'s loop body to ah-lib and gave the module the name of what it
+//! is — and nothing in it is review-specific. The *decision* lives
 //! in [`crate::common_agent_flags`] (the flags, the precedence chain and each
 //! command's `auto`); the *mechanism* lives here, and both have exactly one
 //! implementation.
@@ -83,7 +84,7 @@
 //! time as it always did, and removes it when it is done with its resources.
 //!
 //! The marker and its reader are [`write_owner_marker_for`] and
-//! [`owner_marker_names_a_live_process`], generalized out of `review.rs` so
+//! [`owner_marker_names_a_live_process`], generalized out of `ah review` so
 //! that the orphan protection is not re-derived per command. **Both halves
 //! matter**: a pid alone, recycled into an unrelated process, would make a
 //! finished run look live for ever and turn a safety rule into a leak, so the
@@ -131,7 +132,7 @@ pub use crate::common_agent_flags::{
     DETACH_CONFIG_KEY, DETACH_ENV, DetachAuto, DetachFlags, DetachInputs, DetachPolicy,
     LaunchingCommand, detach_coordinates, detach_coordinates_json, resolve_detach,
 };
-pub use crate::review_session::DETACHED_CHILD_GRACE;
+pub use crate::run_sessions::DETACHED_CHILD_GRACE;
 
 /// Set on the re-exec'd child so it does the work in the foreground.
 ///
@@ -537,7 +538,7 @@ pub struct DetachHandoff<'a> {
 ///
 /// Taking the settler and running it here makes that structural rather than
 /// asked of each caller, the same argument
-/// `ReviewRunSessions::finish_run` makes for the children-before-parent sweep:
+/// `RunSessions::finish_run` makes for the children-before-parent sweep:
 /// the list of callers grows with every `?` added above them, so the
 /// enforcement belongs in the one place they all go through.
 pub async fn hand_off_to_a_detached_child<Settle, Settled>(
@@ -613,10 +614,10 @@ pub struct DetachableWork {
 /// and return its coordinates.
 ///
 /// This is the entry point every launching command except `ah review` uses.
-/// (`ah review` reaches the same mechanism through its own
-/// `ReviewInvocation::launch_detached`, because it has a run directory, a
-/// fan-out and a report of its own to register first; it resolves the decision
-/// through [`detach_requested`] and hands off through
+/// (`ah review` reaches the same mechanism through its dispatcher's own
+/// `launch_detached` (`crates/ah-cli/src/review/dispatch.rs`), because it has a
+/// run directory, a fan-out and a report of its own to register first; it
+/// resolves the decision through [`detach_requested`] and hands off through
 /// [`hand_off_to_a_detached_child`], so there is still one of each.)
 ///
 /// On the detached path the launcher, before it returns:
@@ -701,10 +702,10 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
     // Registered BEFORE the child is spawned, so the id the coordinates name
     // resolves from the moment they are printed rather than whenever the child
     // gets round to it.
-    let sessions = crate::review_session::ReviewRunSessions::open(&session_id).await;
+    let sessions = crate::run_sessions::RunSessions::open(&session_id).await;
     if let Some(sessions) = sessions.as_ref() {
         sessions
-            .register_launch(&crate::review_session::LaunchRunDescriptor {
+            .register_launch(&crate::run_sessions::LaunchRunDescriptor {
                 unit: work.command.name,
                 role: "detached-launch",
                 worker_noun: "workers",
@@ -848,7 +849,7 @@ pub struct DetachedChildSettlement {
     unit: &'static str,
     run_dir: Option<PathBuf>,
     started: Instant,
-    sessions: Option<crate::review_session::ReviewRunSessions>,
+    sessions: Option<crate::run_sessions::RunSessions>,
 }
 
 impl DetachedChildSettlement {
@@ -858,7 +859,7 @@ impl DetachedChildSettlement {
     pub async fn for_this_process(unit: &'static str) -> Option<Self> {
         let session_id = detached_child_session_id()?;
         let run_dir = detached_run_dir(&session_id).ok();
-        let sessions = crate::review_session::ReviewRunSessions::open(&session_id).await;
+        let sessions = crate::run_sessions::RunSessions::open(&session_id).await;
         Some(Self {
             session_id,
             unit,
@@ -917,7 +918,7 @@ struct TerminalDetail<'a> {
 }
 
 async fn publish_terminal_state(
-    sessions: Option<&crate::review_session::ReviewRunSessions>,
+    sessions: Option<&crate::run_sessions::RunSessions>,
     session_id: &str,
     unit: &str,
     outcome: TerminalOutcome,
@@ -986,7 +987,7 @@ async fn publish_terminal_state(
     // which is `issues/2026-09-28-producer-publishes-to-a-session-queue-no-monitor-can-open.org`
     // and not fixable from this side.)
     if let Some(channel) = crate::session_progress::ProgressChannel::attach(
-        sessions.map(crate::review_session::ReviewRunSessions::run_id),
+        sessions.map(crate::run_sessions::RunSessions::run_id),
     )
     .await
     {

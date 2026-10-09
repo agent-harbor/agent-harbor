@@ -5,12 +5,14 @@
 //! campaign findings: `ah review codebase --security-suite --agent claude
 //! --working-copy isolated` must default `--jobs` to a value that doesn't
 //! exhaust the Claude account's rate limit. The unit-layer coverage lives
-//! in `crates/ah-cli/src/review.rs::tests` (`isolated_review_caps_default_concurrency_for_claude_agent`,
-//! `isolated_review_claude_jobs_override_bypasses_cap`); the cells here
+//! in `ah-lib/tests/review-fan-out.test.ts` (`resolveReviewExecution` — the
+//! review loop decides concurrency since M2 of
+//! `milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org`, with
+//! the agent's cap reported by `ah review step begin`); the cells here
 //! drive the actual `ah` binary in dry-run mode and assert that the
 //! concurrency value printed to stdout matches the cap (or the override).
 //!
-//! Dry-run is used because it goes through `resolve_review_execution` and
+//! Dry-run is used because it goes through the loop's concurrency decision and
 //! prints the resolved concurrency before any reviewer would be launched,
 //! so no real or fake `claude` binary is required.
 

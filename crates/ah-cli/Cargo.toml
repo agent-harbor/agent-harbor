@@ -628,6 +628,9 @@ serial_test = "3"
 spiffe = { version = "0.11", default-features = false, features = [
   "workload-api",
 ] }
+# `tests/review_is_a_workflow.rs` walks this crate's own source to prove the
+# review loop body is gone from it; `visit` is the AST walker it uses.
+syn = { workspace = true, features = ["visit"] }
 tempdir = "0.3"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

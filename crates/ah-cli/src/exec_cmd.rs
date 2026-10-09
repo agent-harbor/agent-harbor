@@ -14,8 +14,20 @@
 //! | `@dry-run-prompt [mark]` | Begin a verbatim prompt block (optionally re-marked) |
 //! | `@end-dry-run-prompt`    | End the verbatim prompt block                        |
 //! | `@launch-supervisor <f>` | Launch a supervising agent under the native watchdog |
+//! | `@exec-script <cmd>`     | Hand `<cmd>` the terminal and wait for it            |
 //!
 //! Every other line is forwarded to stdout unchanged.
+//!
+//! `@exec-script` is for a loop that owns its terminal: it runs with this
+//! process's stdout and stdin rather than a pipe, so NOTHING it prints is read
+//! as a directive. `ah review`'s loop needs exactly that. Its reviewers stream
+//! the repository under review to the console, and `--print-prompts` prints
+//! prompts carrying the reviewed diff — text an attacker controls. Through a
+//! `@run-script` pipe a line of that text reading `@run-script …` would be
+//! executed by this engine; through `@exec-script` it is only text. A loop run
+//! this way reports its own failure, so its non-zero exit surfaces as
+//! [`WorkflowScriptFailed`] with `handed_off` set, and the command that
+//! dispatched it exits with the loop's status instead of adding a second error.
 //!
 //! `@launch-supervisor` is the narrow seam an *agentic* loop uses. The loop owns
 //! the part an operator wants to change — which playbook the supervisor is
@@ -36,6 +48,41 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::rest_cli::RestTargetArgs;
+
+/// A workflow script exited unsuccessfully.
+///
+/// Typed so a dispatching command can tell "the loop ran and reported its own
+/// failure" (an `@exec-script` loop, `handed_off`) from an engine failure, and
+/// exit with the loop's status without repeating its error.
+#[derive(Debug)]
+pub struct WorkflowScriptFailed {
+    /// The script that failed.
+    pub script: PathBuf,
+    /// Its exit code, or `None` when a signal ended it.
+    pub code: Option<i32>,
+    /// Whether the script was handed the terminal through `@exec-script`.
+    pub handed_off: bool,
+}
+
+impl WorkflowScriptFailed {
+    /// Whether this is a loop that owned its terminal and printed its own error.
+    #[must_use]
+    pub fn is_handed_off_loop(&self) -> bool {
+        self.handed_off
+    }
+}
+
+impl std::fmt::Display for WorkflowScriptFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let status = self
+            .code
+            .map(|code| format!("exit status: {code}"))
+            .unwrap_or_else(|| "a signal".to_string());
+        write!(f, "script {} failed with {status}", self.script.display())
+    }
+}
+
+impl std::error::Error for WorkflowScriptFailed {}
 
 /// Maximum `@run-script` nesting depth. A workflow yielding to a loop script
 /// that itself yields once more is legitimate; deeper than that is a cycle.
@@ -65,6 +112,21 @@ pub struct ExecArgs {
     /// sub-second preview into a two-minute timeout.
     #[arg(long)]
     pub no_daemon: bool,
+
+    /// Whether scripts may be resolved from the repository the workflow runs
+    /// in — `<repo>/ah-lib/dist/…`, or a relative path that exists under the
+    /// working directory — ahead of the ah-lib this binary was given or built
+    /// from.
+    ///
+    /// True for `ah exec` and the workflows that run in the operator's own
+    /// project, where it is what lets a checkout of Agent Harbor run the loops
+    /// it just compiled. False for a workflow that runs over a tree the
+    /// operator did not write — `ah review`, whose subject is often someone
+    /// else's branch — where that preference would execute whatever the
+    /// reviewed tree put at those paths (`review/dispatch.rs`, "Whose code
+    /// runs").
+    #[arg(skip = true)]
+    pub scripts_from_repository: bool,
 }
 
 impl ExecArgs {
@@ -75,11 +137,25 @@ impl ExecArgs {
             workflow: workflow.to_string(),
             args,
             no_daemon: false,
+            scripts_from_repository: true,
+        }
+    }
+
+    /// Resolve this workflow's scripts only from `--ah-lib`, the packaged
+    /// ah-lib and this build's own checkout, never from the repository it runs
+    /// in. See [`ExecArgs::scripts_from_repository`].
+    #[must_use]
+    pub fn without_repository_scripts(self) -> Self {
+        Self {
+            scripts_from_repository: false,
+            ..self
         }
     }
 
     /// Build an invocation for a workflow that will not reach the SDK — a
-    /// `--dry-run` that renders a prompt and exits.
+    /// `--dry-run` that renders a prompt and exits, or a loop that drives only
+    /// `ah` sub-commands (`ah review`'s fan-out, whose identity is the session
+    /// it registers for itself rather than a workflow task).
     pub fn without_daemon(workflow: &str, args: Vec<String>) -> Self {
         Self {
             no_daemon: true,
@@ -108,6 +184,9 @@ struct ExecContext {
     task_id: String,
     /// Roots tried, in order, for a relative script path.
     script_roots: Vec<PathBuf>,
+    /// Whether a relative script path that exists under the working directory
+    /// is used as-is ([`ExecArgs::scripts_from_repository`]).
+    scripts_from_cwd: bool,
     /// The `ah-lib` directory the compiled workflows were resolved from, passed
     /// to scripts as `AH_LIB_DIR`.
     ah_lib_root: Option<PathBuf>,
@@ -122,13 +201,14 @@ struct ExecContext {
 impl ExecContext {
     /// Resolve a script path emitted by a workflow directive.
     ///
-    /// Absolute paths and paths that exist relative to the process CWD are used
-    /// as-is; otherwise each root is tried in turn. An unresolvable path is
-    /// returned joined to the first root so the spawn failure names a concrete
-    /// location rather than a bare relative string.
+    /// Absolute paths, and — unless the workflow runs over an untrusted tree
+    /// ([`ExecArgs::scripts_from_repository`]) — paths that exist relative to
+    /// the process CWD, are used as-is; otherwise each root is tried in turn.
+    /// An unresolvable path is returned joined to the first root so the spawn
+    /// failure names a concrete location rather than a bare relative string.
     fn resolve_script(&self, spec: &str) -> PathBuf {
         let raw = Path::new(spec);
-        if raw.is_absolute() || raw.exists() {
+        if raw.is_absolute() || (self.scripts_from_cwd && raw.exists()) {
             return raw.to_path_buf();
         }
         for root in &self.script_roots {
@@ -296,6 +376,8 @@ fn pump(child: &mut Child, ctx: &ExecContext, depth: usize) -> Result<()> {
             run_nested(rest, ctx, depth, /* wait */ true)?;
         } else if let Some(rest) = line.strip_prefix("@spawn-script ") {
             run_nested(rest, ctx, depth, /* wait */ false)?;
+        } else if let Some(rest) = line.strip_prefix("@exec-script ") {
+            exec_nested(rest, ctx, depth)?;
         } else if let Some(rest) = line.strip_prefix("@launch-supervisor ") {
             launch_supervisor(rest.trim())?;
         } else {
@@ -340,13 +422,106 @@ fn run_nested(directive: &str, ctx: &ExecContext, depth: usize, wait: bool) -> R
     pump(&mut child, ctx, depth + 1)?;
     let status = child.wait()?;
     if !status.success() {
-        anyhow::bail!(
-            "script {} failed with status {}",
-            script_path.display(),
-            status
-        );
+        return Err(WorkflowScriptFailed {
+            script: script_path,
+            code: status.code(),
+            handed_off: false,
+        }
+        .into());
     }
     Ok(())
+}
+
+/// Handle an `@exec-script` directive: run the script with this process's own
+/// stdin, stdout and stderr, and wait for it.
+///
+/// Nothing the script prints passes through [`pump`], so nothing it prints can
+/// be read as a directive (see the module docs). While it runs this process
+/// ignores the terminal's interrupt and termination signals: the script and the
+/// processes it started receive them too, and it is the script that decides
+/// what an interrupt means — a review loop, for instance, still collects and
+/// tears down what its reviewers left. Exiting under it would hand the terminal
+/// back while the loop was still cleaning up.
+fn exec_nested(directive: &str, ctx: &ExecContext, depth: usize) -> Result<()> {
+    if depth >= MAX_RUN_SCRIPT_DEPTH {
+        anyhow::bail!(
+            "workflow script nesting exceeded {MAX_RUN_SCRIPT_DEPTH} levels at: {directive}"
+        );
+    }
+    let mut parts = split_command_line(directive).into_iter();
+    let Some(script) = parts.next() else {
+        anyhow::bail!("empty script directive: {directive}");
+    };
+    let args: Vec<String> = parts.collect();
+    let script_path = ctx.resolve_script(&script);
+
+    let mut child = ctx
+        .node_command(&script_path, &args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .with_context(|| format!("Failed to spawn script {}", script_path.display()))?;
+    let status = {
+        let _signals = TerminalSignalsDeferred::to_child();
+        child.wait()?
+    };
+    if !status.success() {
+        return Err(WorkflowScriptFailed {
+            script: script_path,
+            code: status.code(),
+            handed_off: true,
+        }
+        .into());
+    }
+    Ok(())
+}
+
+/// Ignores SIGINT, SIGTERM and SIGHUP in this process while alive, restoring
+/// the previous dispositions on drop.
+///
+/// Only this process's disposition changes: the child was spawned before the
+/// guard exists and keeps the default handlers, so an interrupt still reaches
+/// it. On Windows a console Ctrl-C is delivered to every attached process and
+/// the handed-off script handles its own; this process has no cleanup to do
+/// and nothing here changes.
+struct TerminalSignalsDeferred {
+    #[cfg(unix)]
+    previous: Vec<(libc::c_int, libc::sighandler_t)>,
+}
+
+impl TerminalSignalsDeferred {
+    fn to_child() -> Self {
+        #[cfg(unix)]
+        {
+            let previous = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
+                .into_iter()
+                .map(|signal| {
+                    // SAFETY: `signal` installs a process-wide disposition; the
+                    // previous one is recorded and restored in `drop`.
+                    let previous = unsafe { libc::signal(signal, libc::SIG_IGN) };
+                    (signal, previous)
+                })
+                .collect();
+            Self { previous }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+}
+
+impl Drop for TerminalSignalsDeferred {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for (signal, previous) in self.previous.drain(..) {
+            // SAFETY: restores the disposition recorded in `to_child`.
+            unsafe {
+                libc::signal(signal, previous);
+            }
+        }
+    }
 }
 
 /// When the relaunch watchdog should treat an unclean supervisor exit as a
@@ -730,7 +905,9 @@ impl ExecArgs {
                 script_roots.push(parent.to_path_buf());
             }
         }
-        script_roots.push(repo_root.to_path_buf());
+        if self.scripts_from_repository {
+            script_roots.push(repo_root.to_path_buf());
+        }
         script_roots.push(dev_root);
 
         let mut script_path = PathBuf::new();
@@ -745,9 +922,11 @@ impl ExecArgs {
             }
         }
         if script_path.as_os_str().is_empty() {
-            // Not a known workflow name — treat the argument as a script path.
+            // Not a known workflow name — treat the argument as a script path,
+            // unless this workflow must not run scripts from the tree it is in
+            // (a relative path would be resolved against that tree).
             let direct = Path::new(&self.workflow);
-            if !direct.exists() {
+            if !direct.exists() || (!self.scripts_from_repository && !direct.is_absolute()) {
                 anyhow::bail!(
                     "No workflow named '{}' under ah-lib/dist/workflows and no such script \
                      path.\n\nRun `just build-loop-driver` to compile the workflow scripts.",
@@ -824,6 +1003,7 @@ impl ExecArgs {
             sdk_token,
             task_id,
             script_roots,
+            scripts_from_cwd: self.scripts_from_repository,
             ah_lib_root,
             ah_lib_overlay: ah_lib.overlay_path().map(Path::to_path_buf),
             ah_bin: std::env::current_exe().ok(),
@@ -849,7 +1029,12 @@ impl ExecArgs {
 
         let status = child.wait()?;
         if !status.success() {
-            anyhow::bail!("Workflow script failed with status {}", status);
+            return Err(WorkflowScriptFailed {
+                script: script_path.to_path_buf(),
+                code: status.code(),
+                handed_off: false,
+            }
+            .into());
         }
 
         Ok(())

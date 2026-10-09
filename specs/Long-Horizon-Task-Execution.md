@@ -2248,7 +2248,11 @@ push themselves and must not weaken the shared review harness obligations.
 
 The system drives code review agents through the configured launch transport,
 typically REST or ACP for orchestrated sessions and direct foreground launchers
-for local `ah review` runs. Workspace preparation happens before launch; the
+for local `ah review` runs. Both are ah-lib loops: `ah implement`'s review round
+(`ah-lib/loops/milestone-execution.ts` with `review-isolation.ts`) and
+`ah review`'s fan-out (`ah-lib/loops/review-fan-out.ts`, over the
+`ah review step` machinery), sharing one resolution of concurrency, one
+collection step and one run manifest. Workspace preparation happens before launch; the
 review agent receives an already selected working directory. Structured output
 is still mandatory so results can be mechanically aggregated.
 

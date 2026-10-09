@@ -38,10 +38,55 @@ use std::process::Command;
 
 use ah_cli::review::{
     ReviewRunLifetime, ReviewTeardownDecision, ReviewerBranchToCollect, ReviewerSubSession,
-    collect_reviewer_branches, review_run_lifetime, review_run_owner_marker_path,
-    review_teardown_decision, write_review_run_owner_marker_for,
+    review_run_lifetime, review_run_owner_marker_path, review_teardown_decision,
+    write_review_run_owner_marker_for,
 };
 use tempfile::TempDir;
+
+/// Bring each reviewer's HEAD into the caller's repository as its task branch,
+/// the way the review loop's collection step does it
+/// (`collectReviewerBranches` in `ah-lib/loops/review-isolation.ts`, whose own
+/// cells are `ah-lib/tests/review-collection.test.ts`).
+///
+/// A fixture step here, not the subject: since `ah review`'s loop body moved to
+/// ah-lib, collection is the loop's and the teardown is still Rust's, and these
+/// cells are about what the teardown decides once collection has — or has not —
+/// run. The git call is the loop's own, so the state it leaves is the state a
+/// real run leaves.
+fn collect_like_the_review_loop(
+    caller: &Path,
+    reviewers: &[ReviewerBranchToCollect],
+) -> FixtureCollection {
+    let mut failures = Vec::new();
+    for reviewer in reviewers {
+        let Some(branch) = reviewer.task_branch.as_deref() else {
+            continue;
+        };
+        let fetch = Command::new("git")
+            .arg("-C")
+            .arg(caller)
+            .args(["fetch", "--no-tags", "--force"])
+            .arg(&reviewer.exec_path)
+            .arg(format!("HEAD:refs/heads/{branch}"))
+            .output()
+            .expect("failed to run git fetch");
+        if !fetch.status.success() {
+            failures.push(reviewer.reviewer.clone());
+        }
+    }
+    FixtureCollection { failures }
+}
+
+/// What [`collect_like_the_review_loop`] achieved.
+struct FixtureCollection {
+    failures: Vec<String>,
+}
+
+impl FixtureCollection {
+    fn failed(&self) -> bool {
+        !self.failures.is_empty()
+    }
+}
 
 fn ah_bin() -> PathBuf {
     PathBuf::from(option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah"))
@@ -259,7 +304,7 @@ fn no_workspace_is_released_while_a_peer_reviewer_is_still_running() {
 
     // Both are collected, so the content invariant says "release" for both: the
     // lifetime rule is the only thing left that can refuse.
-    let report = collect_reviewer_branches(
+    let report = collect_like_the_review_loop(
         &caller,
         &[
             to_collect("security-secrets", &done, done_branch),
@@ -358,7 +403,7 @@ fn every_workspace_is_released_once_the_run_is_finished() {
     let second = reviewer_workspace(root.path(), &caller, "security-injection", second_branch);
     commit_fix(&second, "fix the injection");
 
-    let report = collect_reviewer_branches(
+    let report = collect_like_the_review_loop(
         &caller,
         &[
             to_collect("security-secrets", &first, first_branch),
@@ -389,7 +434,7 @@ fn every_workspace_is_released_once_the_run_is_finished() {
             },
         ],
     );
-    // A finished run leaves no live owner behind. `run_prepared_reviewers`
+    // A finished run leaves no live owner behind. The run's `finish` step
     // removes the marker once it is done with its resources, and a run that was
     // killed before it got there leaves one naming a process that is gone —
     // which reads the same way, on purpose.
@@ -431,7 +476,7 @@ fn a_recycled_owner_pid_does_not_strand_a_finished_runs_workspaces() {
     let branch = "ah-review-security-secrets-f5082bd8";
     let workspace = reviewer_workspace(root.path(), &caller, "security-secrets", branch);
     commit_fix(&workspace, "fix the secret leak");
-    let report = collect_reviewer_branches(
+    let report = collect_like_the_review_loop(
         &caller,
         &[to_collect("security-secrets", &workspace, branch)],
     );
@@ -496,7 +541,7 @@ fn an_interrupted_run_still_releases_except_where_the_invariant_preserves() {
     );
     let orphaned_fix = commit_fix(&uncollected, "fix the injection");
 
-    let report = collect_reviewer_branches(
+    let report = collect_like_the_review_loop(
         &caller,
         &[to_collect("security-secrets", &collected, collected_branch)],
     );
@@ -591,7 +636,7 @@ fn the_lifetime_rule_and_the_content_invariant_are_independent() {
         uncollected_branch,
     );
     commit_fix(&uncollected, "fix the injection");
-    let report = collect_reviewer_branches(
+    let report = collect_like_the_review_loop(
         &caller,
         &[to_collect("security-secrets", &collected, collected_branch)],
     );
@@ -699,7 +744,7 @@ fn cleanup_orphans_leaves_a_live_run_and_its_collected_branches_alone() {
     let fix = commit_fix(&workspace, "fix the secret leak");
     // Already collected: the branch in the caller is now a copy of the fix, and
     // is exactly what phase 2 would delete.
-    let report = collect_reviewer_branches(
+    let report = collect_like_the_review_loop(
         &caller,
         &[to_collect("security-secrets", &workspace, branch)],
     );

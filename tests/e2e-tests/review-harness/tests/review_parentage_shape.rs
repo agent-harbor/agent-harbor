@@ -10,7 +10,7 @@
 //! their behaviour cannot drift apart*", and then records what happened
 //! instead: "`ah review` ... implements (3) and (4) *for itself*". Parentage
 //! went the same way. `ah review` recorded it with a bespoke registrar
-//! (`crates/ah-cli/src/review_session.rs`), writing
+//! (`crates/ah-cli/src/review_session.rs`, since renamed `run_sessions.rs`), writing
 //! `serde_json::json!([run_id]).to_string()` into the column by hand, while the
 //! REST server's durable store encoded the same fact its own way for every
 //! session an `ah-lib` spawn created.
@@ -49,7 +49,7 @@ use review_harness::review_run::{
 const REVIEWER: &str = "security";
 
 /// The run directory's name, which `ah review` uses as the RUN ID
-/// (`crates/ah-cli/src/review.rs`'s `review_run_id`) and which is therefore the
+/// (`crates/ah-cli/src/review/machinery.rs`'s `review_run_id`) and which is therefore the
 /// parent session id the child must name.
 const RUN_ID: &str = "parentage-shape-run";
 
@@ -94,9 +94,10 @@ fn test_review_and_ah_lib_register_through_the_same_path() -> Result<()> {
     // The run's EXIT STATUS is deliberately not asserted.
     //
     // `ah review` registers the run and its children before the first reviewer
-    // is launched — `crates/ah-cli/src/review.rs`: "Registered before the first
-    // reviewer is launched, so a reader that asks the moment the run starts
-    // sees the whole fan-out rather than a parent with no children". The rows
+    // is launched — the review loop's first step, `ah review step begin`
+    // (`begin_run` in `crates/ah-cli/src/review/step.rs`), registers them, so a
+    // reader that asks the moment the run starts sees the whole fan-out rather
+    // than a parent with no children. The rows
     // this case reads therefore exist whatever verdict the reviewers reach, and
     // requiring a pass would make a parentage test fail for a review gate's
     // reasons — which is exactly how a test comes to be read as evidence about
@@ -198,9 +199,9 @@ const IN_PLACE_RUN_ID: &str = "parentage-in-place-run";
 ///
 /// ## The gap, measured
 ///
-/// `register_reviewer` had exactly one call site, inside
-/// `run_prepared_reviewers`, and `ReviewExecution::uses_prepared_workspaces`
-/// is `concurrent_sessions > 1 || working_copy != InPlace`. So this run shape
+/// `register_reviewer` had exactly one call site, inside the Rust loop body's
+/// prepared-workspaces path, which a run took only when
+/// `concurrent_sessions > 1 || working_copy != InPlace`. So this run shape
 /// — one reviewer, in the caller's own checkout, which is `ah review`'s
 /// DEFAULT (`default_review_execution_runs_in_place_sequentially`) —
 /// registered the run's own session and *no children at all*.

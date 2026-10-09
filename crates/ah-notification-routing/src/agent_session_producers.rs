@@ -209,7 +209,7 @@ impl TerminalOutcome {
     ///     outcome is worse than silence — the caller reads the run's report
     ///     for the verdict.
     ///   * anything asking "has this session ended?" must call
-    ///     `lifecycle_of_status` instead. `ReviewRunSessions::finish_run`'s
+    ///     `lifecycle_of_status` instead. `RunSessions::finish_run`'s
     ///     sweep did ask this question through here, and would have rewritten
     ///     a legitimately `finished` child as `cancelled` — claiming a verdict
     ///     nobody reached, over a row that was already telling the truth.

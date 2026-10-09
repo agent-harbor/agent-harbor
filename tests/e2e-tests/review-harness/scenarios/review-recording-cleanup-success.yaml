@@ -36,12 +36,12 @@
 # ## What this does NOT prove
 #
 # It does NOT arm the fix-without-commit or hallucination guards. Those are
-# structurally unreachable on this command's path: `run_single_reviewer` passes
-# `base_commit: None` (`crates/ah-cli/src/review.rs:837`), and both guards
-# return `Ok(())` when `base_commit` is `None` regardless of what
-# `fixes_applied` holds (`review.rs:6986-6988`, `:7054-7056`). Arming them needs
-# `base_commit: Some(..)`, which only the prepared-workspaces path supplies
-# (`review.rs:4092`, `:4249`) — a different invocation, and a different test.
+# structurally unreachable on this command's path: an in-place run's plans carry
+# `base_commit: None` (`build_direct_plans`, `crates/ah-cli/src/review/step.rs`),
+# and both guards return `Ok(())` when `base_commit` is `None` regardless of what
+# `fixes_applied` holds. Arming them needs `base_commit: Some(..)`, which only
+# the prepared-workspaces path supplies (`build_prepared_plans`) — a different
+# invocation, and a different test.
 # Guard coverage lives in `review_gate_cells.rs`. Do not read the non-empty
 # `fixes_applied` below as guard coverage; it is agent-path coverage.
 #
@@ -58,7 +58,7 @@ server:
     # Two anchors rather than one: the first is unique to the security
     # reviewer's own role file (`ah-lib/review-agents/Security-Reviewer.md:26`),
     # the second is emitted by the review command itself
-    # (`crates/ah-cli/src/review.rs:1457`). Together they cannot match a
+    # (`dynamic_prompt_context`, `crates/ah-cli/src/review/machinery.rs`). Together they cannot match a
     # different reviewer or a different command.
     security_reviewer:
       promptContains:

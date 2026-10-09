@@ -164,12 +164,7 @@ impl DesignArgs {
 
         // A design campaign spawns sub-sessions, so it does need the
         // orchestration daemon.
-        let exec = crate::exec_cmd::ExecArgs {
-            workflow: "design".to_string(),
-            args: exec_args,
-            rest: Default::default(),
-            no_daemon: false,
-        };
+        let exec = crate::exec_cmd::ExecArgs::for_workflow("design", exec_args);
         let repo_root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         exec.run(&repo_root, config, ah_lib).await
     }

@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use ah_cli::review_session::ReviewRunSessions;
+use ah_cli::run_sessions::RunSessions;
 use ah_cli::session_progress::{ProgressChannel, with_slow_detector};
 use ah_cli::session_report::{finish_report, harvest_narrative, start_report};
 use ah_notification_routing::{
@@ -173,7 +173,7 @@ impl ReportFixture {
 
     /// [`Self::record_session`] in a named organization.
     ///
-    /// `ReviewRunSessions` registers under `TenantContext::default()`, and
+    /// `RunSessions` registers under `TenantContext::default()`, and
     /// `ah agent monitor` reads a queue under the organization on the **session
     /// record**, so a case that mixes a hand-recorded session with a
     /// product-registered one has to record both in the same organization or
@@ -222,7 +222,7 @@ impl ReportFixture {
     }
 
     /// [`Self::monitor`] acting inside a named organization, which is what a
-    /// session registered by `ReviewRunSessions` needs: it writes
+    /// session registered by `RunSessions` needs: it writes
     /// `TenantContext::default()` rather than this fixture's `ORG`.
     fn monitor_as(&mut self, org: &str, args: &[&str]) -> std::process::Output {
         let mut command = self.command();
@@ -746,7 +746,7 @@ async fn test_report_answers_while_the_run_is_still_in_flight() {
 // M5: a run that is a session publishes to its own session
 // ---------------------------------------------------------------------------
 
-/// The organization `ReviewRunSessions` registers a run under
+/// The organization `RunSessions` registers a run under
 /// (`TenantContext::default()`), which is therefore the one a monitor reading a
 /// product-registered run has to act inside.
 const REGISTERED_ORG: &str = ah_local_db::DEFAULT_TENANT_ID;
@@ -836,8 +836,8 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLog {
 
 /// Register `run_id` as a session the way a launching command does, and settle
 /// it so a monitor on its queue drains and exits instead of streaming forever.
-async fn registered_run(database: &Path, run_id: &str, workspace: &Path) -> ReviewRunSessions {
-    let sessions = ReviewRunSessions::with_database_path(database, run_id)
+async fn registered_run(database: &Path, run_id: &str, workspace: &Path) -> RunSessions {
+    let sessions = RunSessions::with_database_path(database, run_id)
         .await
         .expect("open the fixture's session database");
     sessions
@@ -981,7 +981,7 @@ async fn test_a_registered_run_publishes_to_itself_without_ah_session_id() {
 /// into everything it launches, and that supervisor is the reader that cannot
 /// poll; a run is also its own session, and since M4 *every* detached launch
 /// registers one and settles it from inside the child
-/// (`review_detach::DetachedChildSettlement`). So a fix that preferred the
+/// (`detach::DetachedChildSettlement`). So a fix that preferred the
 /// run's own registration would not merely be a different choice — it would
 /// redirect every detached child's `session.finished` away from the agent
 /// waiting on it, into a queue that agent's monitor is not attached to, and
@@ -1137,7 +1137,7 @@ async fn serve(database: &Path, recordings: PathBuf) -> RunningServer {
 ///
 /// So this asserts all five against one id, plus the child edge that makes the
 /// parent's terminal state derivable, and it drives the **production**
-/// registration (`ReviewRunSessions`) rather than inserting rows by hand.
+/// registration (`RunSessions`) rather than inserting rows by hand.
 ///
 /// @tag agent-notification-channel
 /// @tag integration
@@ -1189,10 +1189,9 @@ async fn test_session_report_needs_no_run_id_special_case() {
         assert!(status.success(), "git {args:?} failed");
     }
 
-    let sessions =
-        ah_cli::review_session::ReviewRunSessions::with_database_path(&fixture.database, run_id)
-            .await
-            .expect("open the fixture's session database");
+    let sessions = ah_cli::run_sessions::RunSessions::with_database_path(&fixture.database, run_id)
+        .await
+        .expect("open the fixture's session database");
     sessions
         .register_run(
             "Codebase review over all tracked files\nTracked files: 12",
@@ -1281,7 +1280,7 @@ async fn test_session_report_needs_no_run_id_special_case() {
     );
 
     for reviewer in &reviewers {
-        let child_id = ah_cli::review_session::reviewer_child_session_id(run_id, reviewer);
+        let child_id = ah_cli::run_sessions::reviewer_child_session_id(run_id, reviewer);
         let mut command = fixture.command();
         command.env("AH_API_BASE_URL", &server.base_url);
         command.args(["--json", "session", "show", &child_id]);

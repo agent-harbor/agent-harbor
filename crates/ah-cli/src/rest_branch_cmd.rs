@@ -1142,6 +1142,50 @@ impl RestBranchCreateArgs {
     }
 }
 
+/// Names the process that owns a session-owned branch, when that is not the
+/// process that ran `ah branch create`.
+///
+/// The owner is whatever process's liveness keeps the branch: by default the
+/// parent of `ah branch create`, which is right for a launcher that creates a
+/// branch and then works in it. A caller that prepares workspaces from a
+/// short-lived helper on behalf of a longer-lived one — `ah review step
+/// prepare`, run by the review loop — names the longer-lived process here, or
+/// the branch would be reclaimed the moment the helper exited, under a reviewer
+/// about to start in it.
+pub(crate) const BRANCH_OWNER_PID_ENV: &str = "AH_BRANCH_EPHEMERAL_OWNER_PID";
+
+/// The owner [`BRANCH_OWNER_PID_ENV`] names, refused unless it is a running
+/// process: a branch handed to a dead owner would be reclaimed at once.
+fn branch_owner_override() -> Result<Option<sysinfo::Pid>> {
+    branch_owner_from(std::env::var_os(BRANCH_OWNER_PID_ENV).as_deref())
+}
+
+/// [`branch_owner_override`] for a given value of [`BRANCH_OWNER_PID_ENV`].
+fn branch_owner_from(raw: Option<&std::ffi::OsStr>) -> Result<Option<sysinfo::Pid>> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
+
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let raw = raw.to_string_lossy();
+    let pid: u32 = raw
+        .trim()
+        .parse()
+        .with_context(|| format!("{BRANCH_OWNER_PID_ENV}={raw} is not a process id"))?;
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::everything(),
+    );
+    anyhow::ensure!(
+        system.process(pid).is_some(),
+        "{BRANCH_OWNER_PID_ENV}={raw} names no running process to own the branch"
+    );
+    Ok(Some(pid))
+}
+
 async fn spawn_branch_owner_heartbeat(
     branch_id: &str,
     workspace: &WorkspacePrepareOutput,
@@ -1149,16 +1193,21 @@ async fn spawn_branch_owner_heartbeat(
     use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
     let mut system = System::new();
-    let current = Pid::from_u32(std::process::id());
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[current]),
-        true,
-        ProcessRefreshKind::everything(),
-    );
-    let parent = system
-        .process(current)
-        .and_then(|process| process.parent())
-        .ok_or_else(|| anyhow::anyhow!("cannot identify branch owner process"))?;
+    let parent = match branch_owner_override()? {
+        Some(owner) => owner,
+        None => {
+            let current = Pid::from_u32(std::process::id());
+            system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&[current]),
+                true,
+                ProcessRefreshKind::everything(),
+            );
+            system
+                .process(current)
+                .and_then(|process| process.parent())
+                .ok_or_else(|| anyhow::anyhow!("cannot identify branch owner process"))?
+        }
+    };
     system.refresh_processes_specifics(
         ProcessesToUpdate::Some(&[parent]),
         true,
@@ -2899,6 +2948,30 @@ mod tests {
     use super::*;
     use ah_local_db::{PoolConfig, ResourceIntentPlan, ResourceIntentState, ResourceProvider};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `AH_BRANCH_EPHEMERAL_OWNER_PID` hands a session-owned branch to a
+    /// longer-lived process than `ah branch create`'s parent — the review loop,
+    /// whose `prepare` step exits at once. Unset, the default owner applies; a
+    /// running process is accepted; anything else is refused rather than
+    /// handing the branch to an owner whose absence would reclaim it at once.
+    #[test]
+    fn the_branch_owner_override_names_a_running_process_or_is_refused() {
+        assert!(branch_owner_from(None).expect("unset is the default").is_none());
+        let me = std::process::id().to_string();
+        assert_eq!(
+            branch_owner_from(Some(std::ffi::OsStr::new(&me)))
+                .expect("a running process is a valid owner"),
+            Some(sysinfo::Pid::from_u32(std::process::id()))
+        );
+        let not_a_pid = branch_owner_from(Some(std::ffi::OsStr::new("loop")))
+            .expect_err("a non-numeric owner is refused");
+        assert!(format!("{not_a_pid:#}").contains("is not a process id"));
+        // A pid that cannot be running: above Linux's pid_max ceiling (2^22)
+        // and macOS's (99998).
+        let gone = branch_owner_from(Some(std::ffi::OsStr::new("4294967")))
+            .expect_err("an owner that is not running is refused");
+        assert!(format!("{gone:#}").contains("names no running process"));
+    }
 
     fn test_log(name: &str) -> PathBuf {
         let dir =

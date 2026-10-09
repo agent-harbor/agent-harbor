@@ -1,9 +1,22 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Cells for `ah review`'s reviewer-branch collection, the step whose absence
-//! destroyed a real security fix
+//! Cells for what the Rust side of `ah review` decides around reviewer-branch
+//! collection, the step whose absence destroyed a real security fix
 //! (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.org`).
+//!
+//! ## Where collection itself is pinned
+//!
+//! Collection is the review loop's step, and the loop is ah-lib's
+//! (`collectReviewerBranches` in `ah-lib/loops/review-isolation.ts`): what it
+//! brings home, that a reviewer that committed nothing still gets a branch, and
+//! that one failure does not cost the others theirs are pinned by
+//! `ah-lib/tests/review-collection.test.ts` against the same two-repository
+//! fixture as here, and end to end by `tests/e2e-tests/review-conformance`.
+//! What stays here is what Rust still owns: the teardown's content invariant,
+//! the run's outcome when collection or the merge failed, and the refusal
+//! `ah review cleanup` makes. Collection appears in these cells only as fixture
+//! setup ([`collect_like_the_review_loop`]).
 //!
 //! ## Why two throwaway repositories are the right fixture
 //!
@@ -18,12 +31,10 @@
 //!
 //! ## What each cell pins
 //!
-//! * a reviewer that committed has its commit in the **caller's** repository
-//!   after collection, and teardown is refused until that is true;
-//! * a reviewer that committed nothing still gets a branch, which merges as a
-//!   no-op and is distinguishable from a failed fetch;
-//! * one reviewer's failure leaves the others collected and is recorded in the
-//!   run's outcome rather than warned into a log;
+//! * teardown is refused while a reviewer's commit is only in its workspace,
+//!   and allowed once collection has brought it home;
+//! * a workspace nobody committed in stays reclaimable;
+//! * a run that lost a reviewer's work fails, and its summary names collection;
 //! * a run whose merge failed does not report `succeeded`, and its summary
 //!   names the part that failed;
 //! * `ah review cleanup` refuses to release a workspace whose commits are not
@@ -36,8 +47,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use ah_cli::review::{
-    ReviewTeardownDecision, ReviewerBranchToCollect, collect_reviewer_branches,
-    review_run_owned_steps, review_teardown_decision,
+    ReviewTeardownDecision, ReviewerBranchToCollect, review_run_owned_steps,
+    review_teardown_decision,
 };
 use ah_cli::session_report::finish_report;
 use ah_notification_routing::{FinishedRun, TerminalOutcome, WorkerVerdict, finished_summary};
@@ -134,6 +145,29 @@ fn commit_fix(workspace: &Path, message: &str) -> String {
     git(workspace, &["rev-parse", "HEAD"])
 }
 
+/// Bring each reviewer's HEAD into the caller's repository as its task branch,
+/// the way the review loop's collection step does it
+/// (`collectReviewerBranches` in `ah-lib/loops/review-isolation.ts`). A fixture
+/// step: see the module docs for where collection itself is pinned.
+fn collect_like_the_review_loop(caller: &Path, reviewers: &[ReviewerBranchToCollect]) -> bool {
+    let mut collected_all = true;
+    for reviewer in reviewers {
+        let Some(branch) = reviewer.task_branch.as_deref() else {
+            continue;
+        };
+        let fetch = Command::new("git")
+            .arg("-C")
+            .arg(caller)
+            .args(["fetch", "--no-tags", "--force"])
+            .arg(&reviewer.exec_path)
+            .arg(format!("HEAD:refs/heads/{branch}"))
+            .output()
+            .expect("failed to run git fetch");
+        collected_all &= fetch.status.success();
+    }
+    collected_all
+}
+
 fn to_collect(reviewer: &str, workspace: &Path, branch: &str) -> ReviewerBranchToCollect {
     ReviewerBranchToCollect {
         reviewer: reviewer.to_string(),
@@ -142,17 +176,15 @@ fn to_collect(reviewer: &str, workspace: &Path, branch: &str) -> ReviewerBranchT
     }
 }
 
-/// A reviewer's committed fix must be in the caller's repository once
-/// collection has run — and teardown must refuse to touch the workspace until
-/// it is.
+/// Teardown must refuse to touch a workspace whose committed fix is not yet in
+/// the caller's repository, and release it once collection has brought it home.
 ///
-/// The second half is the ordering guarantee. `Preserve` before collection and
-/// `Release` after is the same statement as "collection happens before
-/// teardown", expressed as a property of the workspace rather than as a claim
-/// about the order of two calls, so moving collection after teardown cannot
-/// satisfy it.
+/// `Preserve` before collection and `Release` after is the same statement as
+/// "collection happens before teardown", expressed as a property of the
+/// workspace rather than as a claim about the order of two calls, so a loop
+/// that moved collection after teardown could not satisfy it.
 #[test]
-fn a_committed_fix_reaches_the_callers_repository_and_teardown_waits_for_it() {
+fn teardown_waits_for_a_committed_fix_to_reach_the_callers_repository() {
     let root = TempDir::new().expect("tempdir");
     let caller = caller_repo(root.path());
     let branch = "ah-review-security-secrets-f5082bd8";
@@ -175,14 +207,10 @@ fn a_committed_fix_reaches_the_callers_repository_and_teardown_waits_for_it() {
         "an uncollected workspace must not be releasable, got {before:?}"
     );
 
-    let report = collect_reviewer_branches(&caller, std::slice::from_ref(&reviewer));
-
     assert!(
-        !report.failed(),
-        "collection should have succeeded: {:?}",
-        report.failures
+        collect_like_the_review_loop(&caller, std::slice::from_ref(&reviewer)),
+        "the fixture's collection must succeed"
     );
-    assert_eq!(report.collected, vec!["security-secrets".to_string()]);
     assert!(
         resolves(&caller, branch),
         "the caller's repository must have {branch} after collection; without it the coordinator \
@@ -204,147 +232,55 @@ fn a_committed_fix_reaches_the_callers_repository_and_teardown_waits_for_it() {
     );
 }
 
-/// A reviewer that found nothing to fix must still produce a branch, and that
-/// branch must merge as a no-op.
+/// A workspace nobody has committed in is releasable even though the caller
+/// has no branch for it: it holds the base commit and nothing else.
 ///
-/// The property is not "collect the reviewers that committed". A manifest that
-/// lists only those makes "this reviewer found no defects" and "this reviewer's
-/// fetch failed" the same observation, which is precisely how the original loss
-/// stayed quiet. The second half of this cell pins the distinction: an
-/// unreachable workspace produces a recorded failure and no branch, and the
-/// two cases do not look alike.
+/// A guard that refused here would leak a ZFS clone and its origin snapshot for
+/// every run that failed during preparation or was interrupted before any
+/// reviewer wrote anything. (That such a reviewer still gets a branch from
+/// collection, merging as a no-op, is the loop's property and is pinned with
+/// collection.)
 #[test]
-fn a_reviewer_that_committed_nothing_still_merges_as_a_no_op() {
+fn a_workspace_nobody_committed_in_stays_reclaimable() {
     let root = TempDir::new().expect("tempdir");
     let caller = caller_repo(root.path());
-    let base = git(&caller, &["rev-parse", "HEAD"]);
     let quiet_branch = "ah-review-idioms-0000aaaa";
     let quiet = reviewer_workspace(root.path(), &caller, "idioms", quiet_branch);
-
-    // A workspace nobody has committed in is releasable even though the caller
-    // has no branch for it: it holds the base commit and nothing else. A guard
-    // that refused here would leak a ZFS clone and its origin snapshot for every
-    // run that failed during preparation or was interrupted before any reviewer
-    // wrote anything.
     let quiet_reviewer = to_collect("idioms", &quiet, quiet_branch);
+    assert!(
+        !resolves(&caller, quiet_branch),
+        "the fixture must start with no branch for the quiet reviewer in the caller"
+    );
     assert_eq!(
         review_teardown_decision(&caller, &quiet_reviewer),
         ReviewTeardownDecision::Release,
         "a workspace that holds no commit the caller lacks must stay reclaimable"
     );
 
-    let lost_branch = "ah-review-security-injection-7a7d9073";
-    let lost = ReviewerBranchToCollect {
-        reviewer: "security-injection".to_string(),
-        // A workspace that is already gone: what a destroyed clone looks like.
-        exec_path: root.path().join("destroyed-clone"),
-        task_branch: Some(lost_branch.to_string()),
-    };
-
-    let report = collect_reviewer_branches(&caller, &[quiet_reviewer, lost]);
-
-    assert_eq!(
-        report.collected,
-        vec!["idioms".to_string()],
-        "the reviewer that committed nothing must still be collected"
-    );
-    assert!(
-        resolves(&caller, quiet_branch),
-        "a reviewer that committed nothing must still leave a branch behind, or \"no fixes\" and \
-         \"the fetch failed\" become the same observation"
-    );
-    assert_eq!(
-        git(&caller, &["rev-parse", quiet_branch]),
-        base,
-        "a reviewer that committed nothing fetches its own base commit"
-    );
-
-    // …and that branch merges as a no-op rather than failing.
-    let merge = Command::new("git")
-        .arg("-C")
-        .arg(&caller)
-        .args([
-            "merge",
-            "--no-ff",
-            "-m",
-            "review: merge idioms",
-            quiet_branch,
-        ])
-        .output()
-        .expect("failed to run git merge");
-    assert!(
-        merge.status.success(),
-        "merging a no-fix reviewer's branch must succeed: {}",
-        String::from_utf8_lossy(&merge.stderr)
-    );
-    assert_eq!(
-        git(&caller, &["rev-parse", "HEAD"]),
-        base,
-        "merging a no-fix reviewer's branch must change nothing"
-    );
-
-    // The failed fetch is a different observation, not an absent one.
-    assert_eq!(
-        report.failures.len(),
-        1,
-        "the unreachable reviewer must be recorded"
-    );
-    assert_eq!(report.failures[0].reviewer, "security-injection");
-    assert!(
-        !resolves(&caller, lost_branch),
-        "a failed collection must not leave a branch that looks like a collected one"
-    );
-    let detail = report.failure_detail().expect("a failed collection has a detail");
-    assert!(
-        detail.contains("security-injection") && detail.contains("destroyed-clone"),
-        "the failure must name the reviewer and the workspace holding the only copy: {detail}"
-    );
-}
-
-/// One reviewer's collection failing must not cost the others theirs, and must
-/// not be a warning in a log either: it has to reach the run's outcome.
-///
-/// The failing reviewer is listed **first**, so an implementation that aborts on
-/// the first failure loses the second reviewer's fix and this cell says so.
-#[test]
-fn one_failed_collection_keeps_the_others_and_reaches_the_runs_outcome() {
-    let root = TempDir::new().expect("tempdir");
-    let caller = caller_repo(root.path());
-    let good_branch = "ah-review-security-secrets-f5082bd8";
-    let good = reviewer_workspace(root.path(), &caller, "security-secrets", good_branch);
-    let fix = commit_fix(&good, "fix the secret leak");
-
-    let doomed = ReviewerBranchToCollect {
+    // A workspace that is already gone is not a reason to refuse forever
+    // either: there is nothing left in it to preserve.
+    let destroyed = ReviewerBranchToCollect {
         reviewer: "security-injection".to_string(),
         exec_path: root.path().join("destroyed-clone"),
         task_branch: Some("ah-review-security-injection-7a7d9073".to_string()),
     };
-
-    let report = collect_reviewer_branches(
-        &caller,
-        &[doomed, to_collect("security-secrets", &good, good_branch)],
-    );
-
     assert_eq!(
-        report.collected,
-        vec!["security-secrets".to_string()],
-        "the reviewer after the failing one must still be collected"
+        review_teardown_decision(&caller, &destroyed),
+        ReviewTeardownDecision::Release,
+        "an unreadable workspace has nothing to preserve"
     );
-    assert!(
-        resolves(&caller, good_branch),
-        "the surviving reviewer's branch must exist in the caller's repository"
-    );
-    assert_eq!(
-        git(&caller, &["rev-parse", good_branch]),
-        fix,
-        "the surviving reviewer's fix must be in the caller's repository"
-    );
-    assert!(
-        report.failed(),
-        "the failure must be recorded, not swallowed"
-    );
+}
 
-    // And it must reach the run's terminal state, where a reader will see it.
+/// A run that lost a reviewer's work has not succeeded, whatever its reviewers
+/// reported, and its summary names collection as the part that failed.
+///
+/// A collection failure has to reach the run's outcome, not a log: every
+/// reviewer honestly reports `pass` when its fix is committed, and none of them
+/// can know the commit never left its workspace. (That one reviewer's failed
+/// collection does not cost the others theirs is the loop's property and is
+/// pinned with collection.)
+#[test]
+fn a_failed_collection_fails_the_run_and_is_named() {
     let run = FinishedRun::fan_out(
         "d4c9f1a2",
         "review",
@@ -355,7 +291,7 @@ fn one_failed_collection_keeps_the_others_and_reaches_the_runs_outcome() {
         ],
         std::time::Duration::from_secs(120),
     )
-    .with_run_steps(review_run_owned_steps(report.failed(), false, false));
+    .with_run_steps(review_run_owned_steps(true, false, false));
 
     assert_eq!(
         run.outcome,
@@ -432,7 +368,7 @@ fn a_run_whose_merge_failed_does_not_report_succeeded() {
 /// in the caller's repository, and must still release the ones that are.
 ///
 /// Driven through the real binary because the guard's value is where it is
-/// *wired*: `review.rs` already forced `--keep-workspaces` on a merge failure,
+/// *wired*: the Rust loop body that ran `ah review` until M2 already forced `--keep-workspaces` on a merge failure,
 /// commented "the unmerged reviewer commits would otherwise be unrecoverable",
 /// and the ZFS clones were destroyed anyway. Releasing a workspace is
 /// irreversible, so the decision belongs to the workspace's own state, and this
@@ -455,11 +391,13 @@ fn cleanup_refuses_to_release_a_workspace_whose_commits_were_not_collected() {
     );
     commit_fix(&uncollected, "fix the injection");
 
-    let report = collect_reviewer_branches(
-        &caller,
-        &[to_collect("security-secrets", &collected, collected_branch)],
+    assert!(
+        collect_like_the_review_loop(
+            &caller,
+            &[to_collect("security-secrets", &collected, collected_branch)],
+        ),
+        "the fixture's collection must succeed"
     );
-    assert!(!report.failed(), "the fixture's collection must succeed");
 
     let run_dir = caller.join("target").join("ah-review").join("cleanup-guard");
     std::fs::create_dir_all(run_dir.join("recording-daemon")).expect("create run dir");

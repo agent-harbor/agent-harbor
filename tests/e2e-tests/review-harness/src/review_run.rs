@@ -194,7 +194,7 @@ pub struct ReviewCommandResult {
     pub output: Output,
     pub log: PathBuf,
     /// The run's id, which IS its run directory's name
-    /// (`crates/ah-cli/src/review.rs`'s `review_run_id`). Carried so a caller
+    /// (`crates/ah-cli/src/review/machinery.rs`'s `review_run_id`). Carried so a caller
     /// does not re-derive it and get it subtly wrong.
     pub run_id: String,
     /// The ledger this run registered its sessions in.
@@ -358,16 +358,15 @@ pub struct ReviewRunOptions<'a> {
     pub enclosing_session: Option<&'a str>,
     /// `--working-copy`.
     ///
-    /// Selects the run's execution shape:
-    /// `ReviewExecution::uses_prepared_workspaces`
-    /// (`crates/ah-cli/src/review.rs`) takes the prepared-workspaces path only
-    /// when the working copy is not `in-place` or more than one reviewer runs
-    /// at once, so `in-place` with one reviewer is the OTHER path — and
+    /// Selects the run's execution shape: the review loop
+    /// (`ah-lib/loops/review-fan-out.ts`) takes the prepared-workspaces path
+    /// only when the working copy is not `in-place` or more than one reviewer
+    /// runs at once, so `in-place` with one reviewer is the OTHER path — and
     /// `ah review`'s default one.
     ///
     /// It used to be load-bearing for anything about the run's SESSIONS,
-    /// because `register_reviewer` was reached only from inside
-    /// `run_prepared_reviewers`: an `in-place` single-reviewer run registered
+    /// because `register_reviewer` was reached only from inside the Rust loop
+    /// body's prepared path: an `in-place` single-reviewer run registered
     /// the run and no children at all. Milestone M2 moved the registration to
     /// a point before the execution shape is branched on, so both values now
     /// register the same children —
@@ -710,10 +709,10 @@ pub struct ScriptedReviewOptions<'a> {
     /// `"worktree"` takes the prepared-workspaces path, where each reviewer
     /// gets a workspace with a `baseCommit` and the fix-without-commit guard
     /// applies. `"in-place"` with `jobs: 1` is the OTHER path and
-    /// `ah review`'s **default**: `ReviewExecution::uses_prepared_workspaces`
-    /// is `jobs > 1 || working_copy != in-place`, so that combination reaches
-    /// `run_single_reviewer`, a different gate call site with no workspace and
-    /// no base commit.
+    /// `ah review`'s **default**: the loop prepares workspaces only when
+    /// `jobs > 1 || working_copy != in-place`, so that combination reaches the
+    /// direct shape, whose plans have no workspace of their own and no base
+    /// commit.
     pub working_copy: &'a str,
     /// Name the report path for the shim with `FAKE_CLAUDE_REPORT_PATH`,
     /// instead of leaving it to find the path in the prompt.

@@ -1576,7 +1576,7 @@ slow-timeout = { period = "300s", terminate-after = 4, grace-period = "30s" }
 # live in another package. Each runs one `ah review codebase` with a review
 # recording daemon and the real `claude` binary against the mocked provider, and
 # the reviewer-failure case relaunches that agent four times to exhaust the
-# schema-gate nudge budget (REVIEWER_NUDGE_BUDGET, `crates/ah-cli/src/review.rs`).
+# schema-gate nudge budget (REVIEWER_NUDGE_BUDGET, `ah-lib/loops/review-fan-out.ts`).
 # Measured alone they take 26s and 39s, so they fit the 60s default ceiling with
 # room; what killed them both at exactly 60s in the full run was being scheduled
 # shoulder-to-shoulder with each other and with the rest of the real-agent

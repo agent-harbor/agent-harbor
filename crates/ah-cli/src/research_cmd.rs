@@ -593,7 +593,7 @@ impl DiscoverArgs {
         // re-execs this same argv with `AH_DETACHED_CHILD` set, which is what
         // stops it detaching again, and it settles the session this launcher
         // registered and printed.
-        let work = crate::review_detach::DetachableWork {
+        let work = crate::detach::DetachableWork {
             command: crate::common_agent_flags::DETACH_RESEARCH,
             flags: self.detach,
             repo_root: std::env::current_dir().ok(),
@@ -605,7 +605,7 @@ impl DiscoverArgs {
             json: self.json,
             branch: None,
         };
-        crate::review_detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
+        crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }
 
     async fn run_in_this_process(self, config: &Config, ah_lib: &AhLib) -> Result<()> {

@@ -1812,7 +1812,7 @@ impl AgentLaunch {
         // agent run. The child re-execs this same argv with
         // `AH_DETACHED_CHILD` set, which is what stops it detaching
         // again.
-        let work = crate::review_detach::DetachableWork {
+        let work = crate::detach::DetachableWork {
             // The person-versus-agent split, and the ONLY place it is
             // taken: `auto` is the parameter M4 made it, and an empty
             // start supplies a different one. See
@@ -1839,7 +1839,7 @@ impl AgentLaunch {
             json,
             branch: self.common.branch.clone(),
         };
-        crate::review_detach::run_detachable(work, self.run_in_this_process()).await
+        crate::detach::run_detachable(work, self.run_in_this_process()).await
     }
 
     async fn run_in_this_process(self) -> anyhow::Result<()> {
@@ -1936,7 +1936,7 @@ impl AgentLaunch {
         // This is the same pinning `DETACHED_RUN_DIR_ENV` exists for in
         // `ah review`, whose documentation calls an unpinned child "the single
         // worst outcome available here".
-        let session_id = crate::review_detach::detached_child_session_id()
+        let session_id = crate::detach::detached_child_session_id()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         // `subcommand_words`, not a hard-coded 1: `--no-record` has to land
         // after the whole subcommand path, and `ah session new` is two

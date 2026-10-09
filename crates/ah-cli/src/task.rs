@@ -1250,7 +1250,7 @@ impl TaskCreateArgs {
         // child re-execs this same argv with `AH_DETACHED_CHILD` set, which is
         // what stops it detaching again, and it settles the session this
         // launcher registered and printed.
-        let work = crate::review_detach::DetachableWork {
+        let work = crate::detach::DetachableWork {
             command: crate::common_agent_flags::DETACH_TASK,
             flags: self.detach,
             // `--repo` when given, else this process's directory, so the
@@ -1269,7 +1269,7 @@ impl TaskCreateArgs {
             json,
             branch: None,
         };
-        crate::review_detach::run_detachable(
+        crate::detach::run_detachable(
             work,
             self.run_in_this_process(global_config, repo_override.clone(), fs_snapshots, json),
         )

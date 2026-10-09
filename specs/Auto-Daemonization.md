@@ -703,7 +703,7 @@ against a real remote server (`--api-base-url`).
 flags, the precedence chain and each command's `auto` — is
 `crates/ah-cli/src/common_agent_flags.rs`; the mechanism — the re-exec, the
 owner marker with its start-time guard, the settlement and the coordinate block
-— is `crates/ah-cli/src/review_detach.rs`, whose module documentation carries
+— is `crates/ah-cli/src/detach.rs`, whose module documentation carries
 the whole argument, including what keeps a detached run from becoming an orphan.
 All twelve commands resolve through the one helper, and all twelve carry
 `--detach` / `--no-detach` from the one `clap` struct.

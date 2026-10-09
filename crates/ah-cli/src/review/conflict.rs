@@ -77,22 +77,25 @@ pub const RESOLVED_BY_TRAILER: &str = "Ah-Review-Loop";
 /// Reject the one mode `ah review` cannot offer.
 ///
 /// `program` means "the Manager is handed the SDK and authors a deterministic
-/// loop, which then runs" (§ Axis A). `ah review`'s loop body is still Rust
-/// (`milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org`),
-/// so there is no loop-driver workspace to hand an authoring Manager and
-/// nothing for it to write. Refused **naming that**, rather than accepted and
-/// silently behaving as `rigid`: a mode that is accepted and ignored makes the
-/// A/B comparison § Axis A asks for report a difference of zero for the wrong
+/// loop, which then runs" (§ Axis A). `ah review`'s loop body is an ah-lib loop
+/// (`ah-lib/loops/review-fan-out.ts`), and a project can already replace it
+/// with one of its own through its ah-lib overlay; what does not exist is a
+/// Manager *authoring* step for the review fan-out, so there is nothing to run
+/// `program` with. Refused **naming that**, rather than accepted and silently
+/// behaving as `rigid`: a mode that is accepted and ignored makes the A/B
+/// comparison § Axis A asks for report a difference of zero for the wrong
 /// reason.
 pub fn validate_review_loop_mode(mode: LoopMode) -> anyhow::Result<LoopMode> {
     if matches!(mode, LoopMode::Program) {
         anyhow::bail!(
             "--loop program is not available for `ah review`: `program` means the Manager is \
-             handed the orchestration SDK and authors the loop it then runs, and `ah review`'s \
-             loop body is still Rust rather than an ah-lib loop program, so there is no loop \
-             driver for it to author. Use --loop rigid (stop on a reviewer conflict and hand it \
-             to you) or --loop smart (an agent resolves it, and the resolution is verified \
-             before it lands)."
+             handed the orchestration SDK and authors the loop it then runs, and the review \
+             fan-out has no authoring step for it to run. The review loop is an ah-lib loop a \
+             project replaces with its own `loops/review-fan-out.mjs` in an ah-lib overlay \
+             (named with --ah-lib-overlay, or the repository's `.ah/ah-lib-overlay` with \
+             AH_REVIEW_TRUST_PROJECT_LOOP=1). Use --loop rigid (stop on a reviewer conflict and \
+             hand it to you) or --loop smart (an agent resolves it, and the resolution is \
+             verified before it lands)."
         );
     }
     Ok(mode)

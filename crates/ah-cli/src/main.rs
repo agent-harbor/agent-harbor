@@ -392,6 +392,12 @@ async fn run() -> Result<()> {
         // `ah threads` prints thread lists / conversation content to stdout; keep
         // the browser-automation logs quiet so that output stays clean.
         Some(Commands::Threads(_)) => CliLogLevel::Warn,
+        // `ah review step` is the review loop's plumbing: one run makes a few
+        // dozen of these invocations, and each one's start-up INFO lines on the
+        // operator's terminal would bury the run's own output. Warnings and
+        // errors still reach the terminal, as they did when the loop was one
+        // process.
+        Some(Commands::Review(ref args)) if args.is_step() => CliLogLevel::Warn,
         _ => default_level,
     };
     let mut logging_args = config_result.config.logging().to_cli_logging_args();
@@ -438,6 +444,13 @@ async fn run() -> Result<()> {
 
     // Construct the AhLib loader once, before the match moves cli.command.
     let ah_lib = cli.ah_lib_with_config(config_result.config.ah_lib_config.as_ref());
+    // What the operator named on THIS command line, kept apart from what a
+    // configuration file (repository scope included) contributed: `ah review`
+    // runs loop code only from the former (`review::CommandLineAhLib`).
+    let command_line_ah_lib = ah_cli::review::CommandLineAhLib {
+        base: cli.ah_lib.as_ref().map(std::path::PathBuf::from),
+        overlay: cli.ah_lib_overlay.as_ref().map(std::path::PathBuf::from),
+    };
 
     match cli.command {
         None => match config_result.config.startup().ui.as_deref().unwrap_or("tui") {
@@ -895,7 +908,17 @@ async fn run() -> Result<()> {
 
         // Workflow commands
         Some(Commands::Code(args)) => args.run().await,
-        Some(Commands::Review(args)) => args.run(&ah_lib).await,
+        Some(Commands::Review(args)) => {
+            match args.run(&ah_lib, &config_result.config, &command_line_ah_lib).await {
+                // The review loop printed the run's error itself; exit with its
+                // status rather than adding a second, vaguer line under it.
+                Err(error) => match error.downcast_ref::<ah_cli::review::LoopExit>() {
+                    Some(exit) => std::process::exit(exit.code),
+                    None => Err(error),
+                },
+                Ok(()) => Ok(()),
+            }
+        }
         Some(Commands::Implement(ref args)) => {
             let repo_root =
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
