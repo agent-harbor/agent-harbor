@@ -26,7 +26,7 @@
 // The Windows counterpart of this file lives at
 // `sandbox_workspace_agentharborfs_windows.rs` and asserts the same
 // filesystem-isolation property in a way that's tractable on Windows:
-// it invokes `ah agent sandbox` and checks host workspace state
+// it invokes `ah sandbox` and checks host workspace state
 // after the sandbox exits.
 //
 // Future maintainers: please do NOT try to remove this gate. Removing
@@ -96,7 +96,6 @@ fn test_sandbox_workspace_git() {
     // Test 1: Git snapshot provider explicitly requested
     let mut cmd = Command::new(&binary_path);
     cmd.args([
-        "agent",
         "sandbox",
         "--fs-snapshots",
         "git",
@@ -105,7 +104,7 @@ fn test_sandbox_workspace_git() {
         "git provider test",
     ]);
 
-    let output = cmd.output().expect("Failed to run ah agent sandbox with git snapshot provider");
+    let output = cmd.output().expect("Failed to run ah sandbox with git snapshot provider");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -116,7 +115,7 @@ fn test_sandbox_workspace_git() {
 
     assert!(
         output.status.success(),
-        "Expected `ah agent sandbox --fs-snapshots git -- ...` to succeed.\nstdout:\n{}\nstderr:\n{}",
+        "Expected `ah sandbox --fs-snapshots git -- ...` to succeed.\nstdout:\n{}\nstderr:\n{}",
         stdout,
         stderr
     );
@@ -138,9 +137,8 @@ fn test_sandbox_workspace_git() {
         "disable test",
     ]);
 
-    let output_disable = cmd_disable
-        .output()
-        .expect("Failed to run ah agent sandbox with disable command");
+    let output_disable =
+        cmd_disable.output().expect("Failed to run ah sandbox with disable command");
     let stdout_disable = String::from_utf8_lossy(&output_disable.stdout);
     let stderr_disable = String::from_utf8_lossy(&output_disable.stderr);
 
@@ -151,7 +149,7 @@ fn test_sandbox_workspace_git() {
 
     assert!(
         output_disable.status.success(),
-        "Expected `ah agent sandbox --fs-snapshots disable -- ...` to succeed.\nstdout:\n{}\nstderr:\n{}",
+        "Expected `ah sandbox --fs-snapshots disable -- ...` to succeed.\nstdout:\n{}\nstderr:\n{}",
         stdout_disable,
         stderr_disable
     );
@@ -203,7 +201,6 @@ echo "GIT_SANDBOX_SCRIPT_EXECUTED"
 
     let mut cmd = Command::new(&binary_path);
     cmd.args([
-        "agent",
         "sandbox",
         "--fs-snapshots",
         "git",
@@ -261,7 +258,6 @@ fn test_macos_sandbox_integration() {
     info!("Test 1: Basic sandbox execution");
     let mut cmd = Command::new(&binary_path);
     cmd.args([
-        "agent",
         "sandbox",
         "--type",
         "local",
@@ -298,7 +294,6 @@ fn test_macos_sandbox_integration() {
     info!("Test 2: Sandbox with network access enabled");
     let mut cmd_network = Command::new(&binary_path);
     cmd_network.args([
-        "agent",
         "sandbox",
         "--type",
         "local",
@@ -337,7 +332,6 @@ fn test_macos_sandbox_integration() {
     info!("Test 3: Sandbox with custom filesystem allowances");
     let mut cmd_fs = Command::new(&binary_path);
     cmd_fs.args([
-        "agent",
         "sandbox",
         "--type",
         "local",
@@ -408,7 +402,6 @@ echo "FILESYSTEM_RESTRICTION_TEST_PASSED"
 
     let mut cmd_fs_restrict = Command::new(&binary_path);
     cmd_fs_restrict.args([
-        "agent",
         "sandbox",
         "--type",
         "local",
@@ -759,7 +752,6 @@ fn test_sandbox_agentharborfs_daemon_reuse() {
                 info!("Testing sandbox with --agentharborfs-socket flag and filesystem operations");
                 let mut sandbox_cmd = Command::new(&binary_path);
                 sandbox_cmd.args([
-                    "agent",
                     "sandbox",
                     "--fs-snapshots",
                     "agentharborfs",
@@ -861,7 +853,6 @@ fn test_sandbox_agentharborfs_daemon_reuse() {
                     // Run second sandbox command to verify overlay persistence
                     let mut verify_cmd = Command::new(&binary_path);
                     verify_cmd.args([
-                        "agent",
                         "sandbox",
                         "--fs-snapshots",
                         "agentharborfs",
@@ -965,8 +956,7 @@ fn test_sandbox_workspace_agentharborfs_managed() {
             "agentharborfs managed test",
         ]);
 
-        let output =
-            cmd.output().expect("Failed to run ah agent sandbox with managed agentharborfs");
+        let output = cmd.output().expect("Failed to run ah sandbox with managed agentharborfs");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 

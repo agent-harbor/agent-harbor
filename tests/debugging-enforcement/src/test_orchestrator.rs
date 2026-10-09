@@ -12,7 +12,7 @@
 //!   the marker, so an "isolated" verdict cannot come from a blind probe.
 //!
 //! Not covered here: denying ptrace in "normal" (non-debug) mode. That relies
-//! on the seccomp policy (§19), which the `ah agent sandbox` path does not
+//! on the seccomp policy (§19), which the `ah sandbox` path does not
 //! install yet; asserting it would test a mechanism the product does not use.
 //!
 //! Helper binaries are resolved as siblings of this orchestrator (they are

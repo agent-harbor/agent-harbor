@@ -23,7 +23,7 @@ use std::path::PathBuf;
 /// to choose and enter an existing branch.
 ///
 /// Branches provide isolated filesystem views (copy-on-write overlays) for
-/// agent coding sessions. They are stackable with `ah agent sandbox` — enter
+/// agent coding sessions. They are stackable with `ah sandbox` — enter
 /// a branch first, then launch a sandbox inside the branch shell for full
 /// process + filesystem isolation.
 #[derive(Args, Clone)]

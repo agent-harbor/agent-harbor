@@ -19,10 +19,16 @@ server:
   roles:
     implementation:
       llmApiStyle: anthropic
-      promptContains: 'Editor M46 heartbeat kickoff'
+      promptContains: '# Implementation Task'
+    coordinator:
+      llmApiStyle: anthropic
+      promptContains: '# Coordinator Review Task'
+    reviewer:
+      llmApiStyle: anthropic
+      promptContains: '# code-quality Review Task'
     supervisor:
       llmApiStyle: anthropic
-      promptContains: 'You are the heartbeat supervisor'
+      promptContains: '# Supervisor Decision Task'
 
 timeline:
   - role: implementation
@@ -58,17 +64,84 @@ timeline:
           linesAdded: 2
           linesRemoved: 0
       verifyWrite: true
+
+  - role: coordinator
+    userInputs:
+      - relativeTime: 860
+        input: '# Coordinator Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 865
+            content: 'Coordinator selected the code-quality reviewer for the anti-halting result.'
+  - role: coordinator
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: heartbeat-coordinator-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_coordinator_output.json
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "Review the artifact produced once the agent resumed.",
+            "abandoned": false
+          }
+      result: 'coordinator output written'
+      status: ok
+
+  - role: reviewer
+    userInputs:
+      - relativeTime: 880
+        input: '# code-quality Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 885
+            content: 'Review approved the anti-halting result with no blocking issues.'
+  - role: reviewer
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: heartbeat-reviewer-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+      result: 'reviewer output written'
+      status: ok
+
   - role: supervisor
     userInputs:
       - relativeTime: 900
-        input: 'You are the heartbeat supervisor. Verify the late response did not halt.'
+        input: '# Supervisor Decision Task'
         expectedResponse:
-          stopReason: end_turn
+          stopReason: tool_use
   - role: supervisor
     llmResponse:
       - assistant:
           - relativeTime: 930
             content: 'Supervisor verified heartbeat recovery and completed the task.'
+  - role: supervisor
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: heartbeat-supervisor-decision
+      args:
+        path: .ah/loop-state/agent-outputs/m1_supervisor_decision.json
+        content: |
+          {
+            "decision": "DEVELOPMENT_COMPLETE",
+            "reasoning": "The agent resumed without halting and the review is clean."
+          }
+      result: 'supervisor decision written'
+      status: ok
   - complete: true
 
 editorAssertions:

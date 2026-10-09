@@ -80,6 +80,21 @@ fn claude_tool_use(tool_name: &str, tool_id: &str, parent_uuid: &str) -> String 
     )
 }
 
+/// The `uuid` a generated Claude fixture entry carries, so the next entry can
+/// be threaded onto it.
+///
+/// A real Claude transcript is a `parentUuid` chain, and the watcher's
+/// `ParentChainGate` holds a record whose parent it has never seen (that is
+/// how it restores causal order when Claude flushes a turn's batches out of
+/// order), so a fixture with invented parents is not a transcript it can
+/// order.
+fn claude_entry_uuid(json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(json).expect("fixture entry is JSON")["uuid"]
+        .as_str()
+        .expect("fixture entry carries a uuid")
+        .to_string()
+}
+
 /// Generate a Codex session_meta header.
 fn codex_session_meta() -> String {
     r#"{"timestamp":"2025-01-15T12:00:00.000Z","type":"session_meta","payload":{"meta":{"id":"test-session-001","timestamp":"2025-01-15T12:00:00.000Z","cwd":"/workspace","originator":"codex-cli","cli_version":"0.1.0"},"git":{"branch":"main"}}}"#.to_string()
@@ -476,7 +491,7 @@ async fn test_session_file_watcher_detects_writes_claude_code() {
         .await
         .expect("Failed to open file for append");
 
-    let entry2 = claude_assistant_message("Response", "parent-uuid");
+    let entry2 = claude_assistant_message("Response", &claude_entry_uuid(&entry1));
     file.write_all(format!("{}\n", entry2).as_bytes())
         .await
         .expect("Failed to append");
@@ -509,7 +524,7 @@ async fn test_session_file_watcher_start_from_end_claude_code() {
 
     // Create file with multiple entries
     let entry1 = claude_user_message("Old message 1", None);
-    let entry2 = claude_assistant_message("Old message 2", "uuid-1");
+    let entry2 = claude_assistant_message("Old message 2", &claude_entry_uuid(&entry1));
     fs::write(&session_path, format!("{}\n{}\n", entry1, entry2))
         .await
         .expect("Failed to write initial file");
@@ -529,7 +544,7 @@ async fn test_session_file_watcher_start_from_end_claude_code() {
         .await
         .expect("Failed to open file");
 
-    let entry3 = claude_user_message("New message", Some("uuid-2"));
+    let entry3 = claude_user_message("New message", Some(&claude_entry_uuid(&entry2)));
     file.write_all(format!("{}\n", entry3).as_bytes())
         .await
         .expect("Failed to append");
@@ -567,14 +582,13 @@ async fn test_session_file_watcher_batched_claude_code() {
     let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
     let mut rx = watcher.start(false).await.expect("Failed to start watcher");
 
-    // Write multiple entries at once
-    let entries = [
-        claude_user_message("Message 1", None),
-        claude_assistant_message("Response 1", "uuid-1"),
-        claude_user_message("Message 2", None),
-        claude_assistant_message("Response 2", "uuid-2"),
-        claude_tool_use("Read", "toolu_001", "uuid-3"),
-    ];
+    // Write multiple entries at once, threaded as a real transcript is.
+    let first = claude_user_message("Message 1", None);
+    let second = claude_assistant_message("Response 1", &claude_entry_uuid(&first));
+    let third = claude_user_message("Message 2", Some(&claude_entry_uuid(&second)));
+    let fourth = claude_assistant_message("Response 2", &claude_entry_uuid(&third));
+    let fifth = claude_tool_use("Read", "toolu_001", &claude_entry_uuid(&fourth));
+    let entries = [first, second, third, fourth, fifth];
 
     let content = entries.join("\n") + "\n";
     fs::write(&session_path, content).await.expect("Failed to write");

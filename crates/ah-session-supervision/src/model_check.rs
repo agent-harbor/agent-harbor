@@ -11,6 +11,8 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -24,6 +26,15 @@ pub const TLA2TOOLS_SHA256: &str =
 const MODEL_RELATIVE_PATH: &str =
     "specs/Public/Formal/Agent-Session-Supervision/AgentSessionSupervision.tla";
 const FORMAL_RELATIVE_DIR: &str = "specs/Public/Formal/Agent-Session-Supervision";
+
+/// How many TLC processes the suite runs at once.
+///
+/// Four, derived rather than picked: the twenty tracked cases sum to about 41s
+/// of single-worker TLC, and `SafetyOnly` alone is 14.8s of that, so a fifth
+/// concurrent JVM cannot pull the wall below the heaviest single model
+/// (41/4 = 10.3s is already under it). Running more would only take cores from
+/// the rest of the test suite for no gain.
+const MODEL_SUITE_CONCURRENCY: usize = 4;
 
 const TOOL_ERROR_MARKERS: &[&str] = &[
     "Exception in thread",
@@ -231,16 +242,56 @@ pub fn run_model_suite(
         None => create_unique_native_directory("ah-session-supervision-tlc-evidence")?,
     };
 
+    // The tracked cases are independent: each gets its own evidence directory,
+    // its own Java temp directory (which is where TLC unpacks the standard
+    // modules it needs) and its own TLC metadir, and TLC only ever reads the
+    // model and the config out of `formal_dir`. Running them one after another
+    // therefore cost the SUM of all twenty — 41s measured on a 24-core box,
+    // against the test suite's 60s per-test budget, which is why the assurance
+    // gate reported a timeout instead of a result. Spread across threads the
+    // wall is the heaviest single model (14.8s) rather than the sum, and that
+    // is the only bound that survives new controls being registered — which
+    // they will be, since the count is asserted and every new `.cfg` has to be
+    // added here.
+    //
+    // Results are collected by index so the report preserves the declared case
+    // order, and the first failure in that order is the one returned: an
+    // expected-failure control that stops failing must be reported as itself,
+    // not as whichever thread happened to finish first.
+    let slots: Vec<Mutex<Option<Result<ModelCaseReport>>>> =
+        ModelSuite::CASES.iter().map(|_| Mutex::new(None)).collect();
+    let next_case = AtomicUsize::new(0);
+    let worker_count = MODEL_SUITE_CONCURRENCY.min(ModelSuite::CASES.len()).max(1);
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                loop {
+                    let index = next_case.fetch_add(1, Ordering::Relaxed);
+                    let Some(case) = ModelSuite::CASES.get(index) else {
+                        break;
+                    };
+                    let outcome = run_case(
+                        &java,
+                        &jar_path,
+                        &formal_dir,
+                        &model_path,
+                        &evidence_root,
+                        *case,
+                    );
+                    *slots[index].lock().expect("model case slot poisoned") = Some(outcome);
+                }
+            });
+        }
+    });
     let mut cases = Vec::with_capacity(ModelSuite::CASES.len());
-    for case in ModelSuite::CASES {
-        cases.push(run_case(
-            &java,
-            &jar_path,
-            &formal_dir,
-            &model_path,
-            &evidence_root,
-            case,
-        )?);
+    for (index, slot) in slots.into_iter().enumerate() {
+        let outcome = slot.into_inner().expect("model case slot poisoned").with_context(|| {
+            format!(
+                "model case {} was never run",
+                ModelSuite::CASES[index].config
+            )
+        })?;
+        cases.push(outcome?);
     }
 
     let report = ModelCheckReport {

@@ -24,6 +24,50 @@ local M = {}
 -- general policy on workspace-load-sensitive deadlines.
 M.default_timeout_ms = 5000
 
+-- A probe's budget must bound the probe.
+--
+-- `M.health` walks three candidate URLs and `M.probe` then asks for
+-- capabilities, and each of those calls used to be handed the FULL `timeout_ms`
+-- independently: a probe documented as spending at most `M.default_timeout_ms`
+-- could block its caller for four times that. `daemon.start_monitor` runs this
+-- probe *synchronously* from a libuv timer whose period is
+-- `daemon.poll_interval_ms` (100 ms in the editor e2e suites), so an unbounded
+-- probe owns Neovim's main loop for as long as it runs. That is how a
+-- `vim.wait(15000, …)` convergence loop in `scenario_neovim_share_task` was
+-- measured still polling 38.7 s after it started, and why the panel's own
+-- asynchronous fetches expired against their 5 s ceiling while the loop was
+-- blocked and never loaded a task.
+--
+-- Give a probe one deadline and spend the *remaining* budget on each call, so
+-- `timeout_ms` bounds the whole probe rather than each of its parts. This only
+-- tightens an operation to its own declared bound; no budget grows.
+local PROBE_MIN_CALL_TIMEOUT_MS = 250
+
+-- Monotonic milliseconds. Deliberately `hrtime` and not `uv.now()`: the loop
+-- clock is refreshed once per loop iteration, so it does not advance across a
+-- blocking `vim.system(...):wait()` — exactly the interval a deadline here has
+-- to measure.
+local function monotonic_ms()
+  local uv = vim.uv or vim.loop
+  return math.floor(uv.hrtime() / 1e6)
+end
+
+local function deadline_from(opts)
+  opts = opts or {}
+  return opts.deadline_ms or (monotonic_ms() + (opts.timeout_ms or M.default_timeout_ms))
+end
+
+-- `opts` with `timeout_ms` reduced to whatever is left of `deadline_ms`, never
+-- below a floor: a nearly-exhausted budget still issues a bounded call rather
+-- than a zero or negative one, so the remaining candidates are still tried.
+local function within_deadline(opts, deadline_ms)
+  local remaining = deadline_ms - monotonic_ms()
+  if remaining < PROBE_MIN_CALL_TIMEOUT_MS then
+    remaining = PROBE_MIN_CALL_TIMEOUT_MS
+  end
+  return vim.tbl_extend("force", opts or {}, { timeout_ms = remaining })
+end
+
 local function trim(value)
   return (value:gsub("^%s+", ""):gsub("%s+$", ""))
 end
@@ -354,7 +398,13 @@ function M.delete_json(url, opts)
   return M.json_request("DELETE", url, nil, opts)
 end
 
+-- Probe the daemon's health, trying each documented endpoint in turn.
+--
+-- The three candidates share one budget (see `PROBE_MIN_CALL_TIMEOUT_MS`): an
+-- unreachable daemon must cost the caller `timeout_ms`, not three times it.
 function M.health(base_url, opts)
+  opts = opts or {}
+  local deadline = deadline_from(opts)
   local normalized = M.normalize_url(base_url)
   local candidates = {
     normalized .. "/api/v1/healthz",
@@ -363,7 +413,7 @@ function M.health(base_url, opts)
   }
   local last_error
   for _, url in ipairs(candidates) do
-    local ok, response = pcall(M.get_json, url, opts)
+    local ok, response = pcall(M.get_json, url, within_deadline(opts, deadline))
     if ok then
       return response
     end
@@ -373,16 +423,21 @@ function M.health(base_url, opts)
 end
 
 function M.capabilities(base_url, opts)
-  return M.get_json(M.api_base_url(base_url) .. "/platform/capabilities", opts)
+  opts = opts or {}
+  local call_opts = opts.deadline_ms and within_deadline(opts, opts.deadline_ms) or opts
+  return M.get_json(M.api_base_url(base_url) .. "/platform/capabilities", call_opts)
 end
 
+-- Health plus capabilities, bounded as a whole by `timeout_ms`.
 function M.probe(base_url, opts)
+  opts = opts or {}
   local normalized = M.normalize_url(base_url)
+  local budgeted = vim.tbl_extend("force", opts, { deadline_ms = deadline_from(opts) })
   return {
     baseUrl = normalized,
     apiBaseUrl = M.api_base_url(normalized),
-    health = M.health(normalized, opts),
-    capabilities = M.capabilities(normalized, opts),
+    health = M.health(normalized, budgeted),
+    capabilities = M.capabilities(normalized, budgeted),
     probedAt = os.date("!%Y-%m-%dT%H:%M:%SZ"),
   }
 end

@@ -28,18 +28,23 @@ server:
     manager_agent:
       llmApiStyle: anthropic
       promptContains: 'Editor M2 manager kickoff'
+      promptExcludes:
+        - '# Implementation Task'
+        - '# Coordinator Review Task'
+        - '# code-quality Review Task'
+        - '# Supervisor Decision Task'
     implementation:
       llmApiStyle: anthropic
-      promptContains: 'You are an Implementation Agent'
+      promptContains: '# Implementation Task'
     coordinator:
       llmApiStyle: anthropic
-      promptContains: 'You are a Coordinator Agent'
+      promptContains: '# Coordinator Review Task'
     reviewer:
       llmApiStyle: anthropic
-      promptContains: 'You are a Review Agent'
+      promptContains: '# code-quality Review Task'
     supervisor:
       llmApiStyle: anthropic
-      promptContains: 'You are the Supervisor Agent'
+      promptContains: '# Supervisor Decision Task'
 
 timeline:
   - role: manager_agent
@@ -57,7 +62,7 @@ timeline:
   - role: implementation
     userInputs:
       - relativeTime: 80
-        input: 'You are an Implementation Agent. Complete M0 greeting for ide-task-two-milestone-fleet.'
+        input: '# Implementation Task'
         expectedResponse:
           stopReason: tool_use
   - role: implementation
@@ -87,7 +92,7 @@ timeline:
   - role: supervisor
     userInputs:
       - relativeTime: 180
-        input: 'You are the Supervisor Agent. Continue to M1 after M0 approval.'
+        input: '# Supervisor Decision Task'
         expectedResponse:
           stopReason: end_turn
   - role: supervisor
@@ -100,7 +105,7 @@ timeline:
   - role: implementation
     userInputs:
       - relativeTime: 280
-        input: 'You are an Implementation Agent. Complete M1 farewell for ide-task-two-milestone-fleet.'
+        input: '# Implementation Task'
         expectedResponse:
           stopReason: tool_use
   - role: implementation
@@ -130,25 +135,80 @@ timeline:
   - role: coordinator
     userInputs:
       - relativeTime: 380
-        input: 'You are a Coordinator Agent. Summarize M0 and M1 fleet evidence.'
+        input: '# Coordinator Review Task'
         expectedResponse:
-          stopReason: end_turn
+          stopReason: tool_use
   - role: coordinator
     llmResponse:
       - assistant:
           - relativeTime: 400
             content: 'Coordinator saw both fleet command attempts recorded, with no matched follower hosts available locally.'
+  - role: coordinator
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: fleet-coordinator-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_coordinator_output.json
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "Review both milestone artifacts and the recorded fleet attempts.",
+            "abandoned": false
+          }
+      result: 'coordinator output written'
+      status: ok
+
   - role: reviewer
     userInputs:
       - relativeTime: 460
-        input: 'You are a Review Agent. Review two milestone outputs.'
+        input: '# code-quality Review Task'
         expectedResponse:
-          stopReason: end_turn
+          stopReason: tool_use
   - role: reviewer
     llmResponse:
       - assistant:
           - relativeTime: 480
             content: 'Review approved both milestone artifacts and fleet evidence.'
+  - role: reviewer
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: fleet-reviewer-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+      result: 'reviewer output written'
+      status: ok
+
+  - role: supervisor
+    userInputs:
+      - relativeTime: 540
+        input: '# Supervisor Decision Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 560
+            content: 'Supervisor accepted the greeting and farewell artifacts and completed the task.'
+  - role: supervisor
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: fleet-supervisor-decision
+      args:
+        path: .ah/loop-state/agent-outputs/m1_supervisor_decision.json
+        content: |
+          {
+            "decision": "DEVELOPMENT_COMPLETE",
+            "reasoning": "Both milestone artifacts are present and the review is clean."
+          }
+      result: 'supervisor decision written'
+      status: ok
   - status: milestone_m1_completed
   - complete: true
 

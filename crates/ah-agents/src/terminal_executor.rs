@@ -621,7 +621,7 @@ impl TerminalCommandExecutor {
     /// Build command and arguments for sandbox-wrapped execution (Linux only).
     ///
     /// When sandbox_config is provided on Linux, this wraps the original command
-    /// to execute inside a sandboxed environment using the `ah agent sandbox` CLI.
+    /// to execute inside a sandboxed environment using the `ah sandbox` CLI.
     /// This approach ensures proper namespace isolation while maintaining PTY support
     /// through PassthroughRecorder.
     ///
@@ -852,7 +852,7 @@ impl TerminalCommandExecutor {
         );
 
         // Build the effective command and args. For LOCAL execution we may wrap
-        // the command with `ah agent sandbox` (Linux). For REMOTE execution the
+        // the command with `ah sandbox` (Linux). For REMOTE execution the
         // daemon's command-exec service owns process/filesystem isolation on the
         // remote host. Normalize ACP's command-line form before choosing either
         // route so local and remote terminals implement the same semantics.

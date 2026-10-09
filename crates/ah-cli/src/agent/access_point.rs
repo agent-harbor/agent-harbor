@@ -696,7 +696,7 @@ impl SessionEntry {
             // No sandbox config: Access Point sessions rely on workspace isolation
             // via prepare_workspace_with_fallback() above. Terminal commands execute
             // in isolated workspaces but are not sandboxed. For sandbox enforcement,
-            // run the agent itself under `ah agent sandbox` or configure sandbox
+            // run the agent itself under `ah sandbox` or configure sandbox
             // settings in the agent's launch command.
             .sandbox_config(None)
             .max_backlog(1000)

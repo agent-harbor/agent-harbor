@@ -813,6 +813,43 @@ fn is_terminal_task_status(status: &str) -> bool {
     matches!(status, "completed" | "failed" | "cancelled" | "stopped")
 }
 
+/// The statuses a task can never leave.
+///
+/// `stopped` is deliberately absent even though [`is_terminal_task_status`]
+/// counts it: the specified lifecycle is `stopping -> stopped -> completed |
+/// failed | cancelled` (`specs/REST-Service/API.md:544`), so a
+/// `stopped` task is still on its way somewhere.
+fn is_final_task_status(status: &str) -> bool {
+    matches!(status, "completed" | "failed" | "cancelled")
+}
+
+/// What one poll of a task's status means for a caller waiting on
+/// `expected`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatusPoll {
+    /// The task reached the status the caller is waiting for.
+    Reached,
+    /// The task may still reach it.
+    Pending,
+    /// The task reached a DIFFERENT final status, so waiting is pointless.
+    UnexpectedFinal,
+}
+
+/// Classify one observed status against the one a caller is waiting for.
+///
+/// Split out from the polling loop so the decision can be tested without a
+/// daemon: it is the whole difference between a precise failure and a
+/// two-minute timeout.
+pub fn classify_task_status(observed: &str, expected: &str) -> TaskStatusPoll {
+    if observed == expected {
+        TaskStatusPoll::Reached
+    } else if is_final_task_status(observed) {
+        TaskStatusPoll::UnexpectedFinal
+    } else {
+        TaskStatusPoll::Pending
+    }
+}
+
 pub async fn task_history_until(
     harness: &ScenarioHarness,
     task_id: &str,
@@ -1093,8 +1130,20 @@ pub async fn task_status_until(
             .json()
             .await
             .with_context(|| format!("parsing task {task_id}"))?;
-        if task.get("status").and_then(Value::as_str) == Some(expected_status) {
-            return Ok(task);
+        let observed = task.get("status").and_then(Value::as_str).unwrap_or_default();
+        match classify_task_status(observed, expected_status) {
+            TaskStatusPoll::Reached => return Ok(task),
+            // A final status never changes again: the REST contract says a
+            // terminal task "keeps the status it reached"
+            // (`specs/REST-Service/API.md:1424`), so polling on
+            // would only burn the deadline and then report a timeout instead
+            // of the status the run actually produced.
+            TaskStatusPoll::UnexpectedFinal => bail!(
+                "task {task_id} reached final status {observed:?} while waiting for \
+                 {expected_status:?}; evidence={}; last={task}",
+                harness.evidence_dir().display()
+            ),
+            TaskStatusPoll::Pending => {}
         }
         if Instant::now() >= deadline {
             bail!("timed out waiting for task {task_id} status {expected_status}; last={task}");
@@ -2357,10 +2406,12 @@ async fn run_neovim_json(
                 &stderr,
             )?;
             bail!(
-                "Neovim timed out after {:?}; killed process; log: {} ({} bytes)",
+                "Neovim timed out after {:?}; killed process; log: {} ({} bytes){}{}",
                 NEOVIM_HARNESS_TIMEOUT,
                 log.display(),
-                std::fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0)
+                std::fs::metadata(&log).map(|metadata| metadata.len()).unwrap_or(0),
+                ide_e2e_harness::editor_output_excerpt("Neovim stderr", &stderr),
+                ide_e2e_harness::editor_output_excerpt("Neovim stdout", &stdout)
             );
         }
     };

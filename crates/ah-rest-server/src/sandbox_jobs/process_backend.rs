@@ -5,7 +5,7 @@
 //!
 //! The process is described by an argv *builder*, so the same machinery
 //! serves the real `local-sandbox` substrate (the daemon installs a builder
-//! that wraps the job in `ah agent sandbox …`, see
+//! that wraps the job in `ah sandbox …`, see
 //! `ah_cli::sandbox_jobs`) and tests of the manager itself.
 //!
 //! Containment (spec § Crash and restart, § cleanupToken):
@@ -13,7 +13,7 @@
 //! - The launcher is the leader of a fresh process group, so teardown can
 //!   signal the whole tree.
 //! - On Linux it gets `PR_SET_PDEATHSIG(SIGTERM)`: if the serving process dies,
-//!   the launcher is told to shut down (the `ah agent sandbox` supervisor
+//!   the launcher is told to shut down (the `ah sandbox` supervisor
 //!   forwards that into its delegated cgroup scope). The spawn happens on one
 //!   dedicated, never-exiting thread because the parent-death signal fires
 //!   when the *forking thread* exits, and runtime worker threads may be
