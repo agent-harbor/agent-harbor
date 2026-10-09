@@ -1495,8 +1495,11 @@ async fn test_a_handed_off_task_returns_its_requests_on_the_originating_channel(
     // ...but the remote server has no channel of the user's to deliver on.
     assert_eq!(delivery(&raised)["state"], "failed", "{raised}");
 
-    // The originating server relays it onto the user's task.
-    let mirror = eventually("the relayed request", || {
+    // The originating server relays it onto the user's task. A relay pass
+    // creates the mirror and then delivers it, and the mirror is readable in
+    // between with no delivery recorded yet -- the state of every request
+    // before its delivery is attempted -- so wait for the pass to finish.
+    let mirror = eventually("the relayed request and its delivery", || {
         let server = &server;
         let task_id = task_id.clone();
         async move {
@@ -1510,7 +1513,10 @@ async fn test_a_handed_off_task_returns_its_requests_on_the_originating_channel(
                 .await?
                 .json()
                 .await?;
-            Ok(list["items"].as_array().and_then(|items| items.first().cloned()))
+            Ok(list["items"]
+                .as_array()
+                .and_then(|items| items.first().cloned())
+                .filter(|mirror| mirror["delivery"].is_object()))
         }
     })
     .await?;

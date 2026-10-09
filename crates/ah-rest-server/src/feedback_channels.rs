@@ -22,10 +22,11 @@
 //!    surfaces (launcher, tray, WebUI, CLI, REST API) read their deliveries
 //!    from the per-channel feed (`GET /api/v1/feedback-deliveries`);
 //!    third-party channels are sent to through the [`ChannelRouter`].
-//! 3. **Retracting on withdrawal.** [`retract`] removes the delivery from
-//!    whichever channel carried it: the platform message is deleted where the
-//!    platform allows it, a withdrawal notice is posted where it does not, and
-//!    a surface feed reports the delivery as retracted.
+//! 3. **Retracting on withdrawal.** [`withdraw`] removes the delivery from
+//!    whichever channel carried it -- the platform message is deleted where
+//!    the platform allows it, a withdrawal notice is posted where it does not,
+//!    and a surface feed reports the delivery as retracted -- and records the
+//!    withdrawal and the retraction together.
 //!
 //! Delivery depends on the task's origin only, never on where the session
 //! runs: a request raised by a session on another executor is delivered by
@@ -395,21 +396,73 @@ pub async fn deliver(
         .map_err(|error| ServerError::Internal(format!("failed to record delivery: {error}")))
 }
 
-/// Retract a withdrawn request's delivery from the channel that carried it,
-/// and record the retraction. Returns the updated record, or the record
-/// unchanged when there was nothing on a channel to retract.
-pub async fn retract(
+/// Withdraw a pending request, taking its delivery off the channel that
+/// carried it, and record both in one write. Returns the withdrawn record.
+///
+/// The retraction happens *before* the request is marked withdrawn, and the
+/// withdrawal and the retraction's outcome are written together
+/// ([`FeedbackRequestStore::withdraw_with_channel_delivery`]). Marking the
+/// request withdrawn first and recording the retraction afterwards -- the
+/// channel call takes a network round trip in between -- would let any
+/// reader (a surface's feed, the relay's poll, a client reading the request)
+/// observe a withdrawn request whose delivery still claims to be live, and an
+/// interruption in that window would leave it so for good, the message still
+/// on the channel: a withdrawn request is never revisited. In this order an
+/// interruption leaves the request pending, so the next withdrawal attempt
+/// (a retried `DELETE`, the relay's next pass) retracts it again.
+///
+/// When the request can no longer be withdrawn (it was answered, withdrawn by
+/// a concurrent caller, or reserved for answer delivery in the meantime) the
+/// store's refusal is returned. If this call had already taken the delivery
+/// off the channel and nobody else withdrew the request, that retraction is
+/// still recorded, so the record does not claim a message that is gone.
+pub async fn withdraw(
     ctx: &FeedbackDeliveryContext,
     tenant_ctx: &TenantContext,
     record: FeedbackRequestRecord,
 ) -> ServerResult<FeedbackRequestRecord> {
-    let Some(mut delivery) = recorded_delivery(&record) else {
-        return Ok(record);
-    };
-    if delivery.state != FeedbackDeliveryState::Delivered {
-        return Ok(record);
+    let store = FeedbackRequestStore::for_database(ctx.db(), tenant_ctx);
+    let retracted = retracted_delivery(ctx, tenant_ctx, &record).await;
+    let encoded = retracted.as_ref().map(encode_delivery).transpose()?;
+    match store.withdraw_with_channel_delivery(record.id, encoded.as_ref()).await {
+        Ok(withdrawn) => Ok(withdrawn),
+        Err(refusal) => {
+            let took_it_off_the_channel = retracted
+                .as_ref()
+                .is_some_and(|delivery| delivery.state == FeedbackDeliveryState::Retracted);
+            if let (true, Some(delivery)) = (took_it_off_the_channel, encoded.as_ref()) {
+                // A concurrent withdrawal records its own retraction; any
+                // other end state (an answer) does not, so record ours.
+                let current = store.get(record.id).await.map_err(|error| {
+                    ServerError::Internal(format!("failed to read feedback request: {error}"))
+                })?;
+                if current.is_some_and(|current| {
+                    !matches!(current.status, ah_local_db::FeedbackStatus::Withdrawn)
+                }) {
+                    store.set_channel_delivery(record.id, delivery).await.map_err(|error| {
+                        ServerError::Internal(format!("failed to record retraction: {error}"))
+                    })?;
+                }
+            }
+            Err(refusal.into())
+        }
     }
-    let origin = recorded_origin(&record);
+}
+
+/// Take a request's delivery off the channel that carried it, and return the
+/// delivery as it now stands: retracted, or still delivered with the reason
+/// the retraction failed. `None` when there is nothing on a channel to
+/// retract (no delivery recorded, or one that never reached the channel).
+async fn retracted_delivery(
+    ctx: &FeedbackDeliveryContext,
+    tenant_ctx: &TenantContext,
+    record: &FeedbackRequestRecord,
+) -> Option<FeedbackChannelDelivery> {
+    let mut delivery = recorded_delivery(record)?;
+    if delivery.state != FeedbackDeliveryState::Delivered {
+        return None;
+    }
+    let origin = recorded_origin(record);
 
     let retraction = if is_surface_channel(&delivery.channel) {
         Ok(FeedbackRetraction::Feed)
@@ -474,10 +527,7 @@ pub async fn retract(
             delivery.error = Some(format!("retraction failed: {error}"));
         }
     }
-    FeedbackRequestStore::for_database(ctx.db(), tenant_ctx)
-        .set_channel_delivery(record.id, &encode_delivery(&delivery)?)
-        .await
-        .map_err(|error| ServerError::Internal(format!("failed to record retraction: {error}")))
+    Some(delivery)
 }
 
 #[cfg(test)]

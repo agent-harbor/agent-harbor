@@ -324,8 +324,7 @@ impl HandoffFeedbackRelay {
         // Withdrawn or expired: the agent no longer waits for an answer, so the
         // question comes off whichever channel carried it, as a local
         // withdrawal does.
-        let withdrawn = store.withdraw(mirror.id).await?;
-        feedback_channels::retract(&self.ctx, tenant, withdrawn).await?;
+        feedback_channels::withdraw(&self.ctx, tenant, mirror).await?;
         Ok(())
     }
 }

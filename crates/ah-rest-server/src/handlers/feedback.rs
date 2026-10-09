@@ -1280,13 +1280,12 @@ pub async fn withdraw_feedback(
         )));
     }
 
-    let record = store.withdraw(fid).await?;
     // A stale announcement sends the user to a request that no longer exists:
-    // take it off whichever channel carried it.
-    let record = crate::feedback_channels::retract(
+    // take it off whichever channel carried it, recorded with the withdrawal.
+    let record = crate::feedback_channels::withdraw(
         &crate::feedback_channels::FeedbackDeliveryContext::from_state(&state),
         &tenant_ctx,
-        record,
+        existing,
     )
     .await?;
 

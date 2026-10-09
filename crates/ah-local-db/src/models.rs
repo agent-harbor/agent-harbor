@@ -3873,6 +3873,24 @@ impl<'a> FeedbackRequestStore<'a> {
 
     /// Withdraw a feedback request (set status to withdrawn).
     pub async fn withdraw(&self, id: FeedbackRequestId) -> crate::Result<FeedbackRequestRecord> {
+        self.withdraw_with_channel_delivery(id, None).await
+    }
+
+    /// Withdraw a feedback request and, in the same write, record what became
+    /// of its channel delivery (the JSON `FeedbackChannelDelivery`, normally
+    /// its retraction). `None` leaves the recorded delivery as it is.
+    ///
+    /// One write rather than [`Self::withdraw`] followed by
+    /// [`Self::set_channel_delivery`], so no reader can see the request
+    /// withdrawn while its delivery still claims to be live on the channel,
+    /// and an interruption between the two cannot leave it that way for
+    /// good: nothing revisits a withdrawn request to retract it.
+    pub async fn withdraw_with_channel_delivery(
+        &self,
+        id: FeedbackRequestId,
+        delivery: Option<&serde_json::Value>,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        let delivery_json = delivery.map(serde_json::to_string).transpose()?;
         let mut tx = self.begin_operation().await?;
         let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
         let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
@@ -3882,17 +3900,26 @@ impl<'a> FeedbackRequestStore<'a> {
             "?"
         };
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let delivery_assignment = if delivery_json.is_some() {
+            format!(", channel_delivery = {json_expression}")
+        } else {
+            String::new()
+        };
         let sql = portable_conn(
             tx.as_mut(),
             &format!(
                 "UPDATE feedback_requests SET status = 'withdrawn', \
-                 updated_at = {timestamp_expression} \
+                 updated_at = {timestamp_expression}{delivery_assignment} \
                  WHERE id = ? AND org_id = {org_expression} AND status = 'pending' \
                    AND delivery_operation_id IS NULL"
             ),
         );
-        let affected = sqlx::query(&sql)
-            .bind(&now)
+        let mut query = sqlx::query(&sql).bind(&now);
+        if let Some(delivery_json) = &delivery_json {
+            query = query.bind(delivery_json);
+        }
+        let affected = query
             .bind(id.0)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
@@ -7025,6 +7052,58 @@ mod tests {
         let withdrawn = feedback_store.withdraw(feedback.id).await.unwrap();
         assert_eq!(withdrawn.status, FeedbackStatus::Withdrawn);
         assert!(withdrawn.is_terminal());
+    }
+
+    /// Withdrawing a request and recording what became of its channel
+    /// delivery is one write: the withdrawn record already carries the
+    /// retraction, and a refused withdrawal records nothing.
+    #[tokio::test]
+    async fn test_feedback_request_withdraw_records_its_retraction_in_the_same_write() {
+        let db = setup_test_db().await;
+        insert_test_task(&db, "test-task").await;
+        let tenant_ctx = TenantContext::default();
+        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let feedback = feedback_store
+            .create(&CreateFeedbackRequestParams {
+                task_id: "test-task".to_string(),
+                feedback_type: FeedbackType::Question,
+                question: "Keep the guest checkout?".to_string(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        let delivered = serde_json::json!({ "channel": "telegram", "state": "delivered" });
+        feedback_store.set_channel_delivery(feedback.id, &delivered).await.unwrap();
+
+        let retracted = serde_json::json!({
+            "channel": "telegram",
+            "state": "retracted",
+            "retraction": "deleted"
+        });
+        let withdrawn = feedback_store
+            .withdraw_with_channel_delivery(feedback.id, Some(&retracted))
+            .await
+            .unwrap();
+        assert_eq!(withdrawn.status, FeedbackStatus::Withdrawn);
+        assert_eq!(withdrawn.channel_delivery.as_ref(), Some(&retracted));
+
+        // Already withdrawn: refused, and the recorded delivery is untouched.
+        let again = serde_json::json!({ "channel": "telegram", "state": "delivered" });
+        assert!(
+            feedback_store
+                .withdraw_with_channel_delivery(feedback.id, Some(&again))
+                .await
+                .is_err()
+        );
+        let stored = feedback_store.get(feedback.id).await.unwrap().unwrap();
+        assert_eq!(stored.channel_delivery.as_ref(), Some(&retracted));
     }
 
     #[tokio::test]
