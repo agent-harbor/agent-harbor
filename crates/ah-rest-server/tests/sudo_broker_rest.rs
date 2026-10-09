@@ -148,6 +148,7 @@ fn task_request(prompt: &str, sudo: Option<SudoConfig>) -> CreateTaskRequest {
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     }
 }
 

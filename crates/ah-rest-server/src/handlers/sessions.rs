@@ -1255,7 +1255,7 @@ pub(crate) async fn require_tenant_session(
 /// route is still safe to use here because the session row is the authority.
 /// A router that does carry ownership metadata never gets the legacy fallback,
 /// so a conflicting or foreign binding remains fail-closed.
-async fn route_verified_session(
+pub(crate) async fn route_verified_session(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,
@@ -5378,7 +5378,7 @@ async fn try_dispatch_session_files(
     }))
 }
 
-async fn resolve_session_file_dispatch<'a>(
+pub(crate) async fn resolve_session_file_dispatch<'a>(
     state: &AppState,
     route: &'a crate::executor_routing::ExecutorRoute,
     scope: &crate::executor_presence::PresenceScope,

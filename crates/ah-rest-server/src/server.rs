@@ -968,6 +968,12 @@ impl Server {
                 "/feedback-client.js",
                 get(handlers::feedback::serve_feedback_client_js),
             )
+            // GET /feedback-deliveries?channel= - the feedback feed of one of
+            // Agent Harbor's own surfaces (launcher, tray, WebUI, CLI)
+            .route(
+                "/feedback-deliveries",
+                get(handlers::feedback::list_feedback_deliveries),
+            )
             // Interactive login requests (Interactive-Login-Requests M0):
             // a top-level durable resource mirroring the feedback resource.
             // POST /login-requests - create a top-level login request

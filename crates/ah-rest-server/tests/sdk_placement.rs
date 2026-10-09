@@ -197,6 +197,7 @@ async fn create_task(
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,
+        origin: None,
     };
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let created: CreateTaskResponse = client.create_task(&request).await?;

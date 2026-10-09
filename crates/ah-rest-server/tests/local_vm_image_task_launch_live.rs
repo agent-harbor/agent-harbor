@@ -976,6 +976,7 @@ fn create_live_task_request(
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     }
 }
 

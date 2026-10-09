@@ -2053,6 +2053,7 @@ impl RestClient {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         };
 
         // If draft_id is "draft-123" (placeholder), this is a new draft, so POST to create

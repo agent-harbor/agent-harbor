@@ -77,6 +77,16 @@ async fn test_oss_question_response_attributes_responder_user_id() {
         })
         .await
         .expect("seed task");
+    // `create_task` records the channel a task arrived on, and feedback
+    // requests are refused for a task without one; record it here as the
+    // REST task-creation path would.
+    TaskStore::for_database(harness.db.as_ref(), &tenant)
+        .set_origin(
+            &TaskId(task_id.to_string()),
+            &json!({ "channel": "rest_api" }),
+        )
+        .await
+        .expect("record task origin");
 
     // Create a task-scoped (session-less) user question. A session-less feedback
     // request takes the durable `store.respond` path, which is the branch that

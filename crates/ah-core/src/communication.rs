@@ -26,7 +26,15 @@ pub enum Urgency {
 }
 
 /// Capabilities declared by a communication channel.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+///
+/// Every field defaults to `false`: a channel that does not state a
+/// capability does not have it. In particular [`annotation`](Self::annotation)
+/// is never inferred from [`rich_content`](Self::rich_content) — Slack, email
+/// and Telegram all render rich content and none of them lets a user draw on a
+/// design — because whether an annotated request is deliverable on a channel
+/// is exactly the question this field answers
+/// (`specs/Communication-Channels.md` § "Channel Capabilities").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelCapabilities {
     /// Supports rich content (markdown, images, code blocks)
     pub rich_content: bool,
@@ -36,6 +44,176 @@ pub struct ChannelCapabilities {
     pub threading: bool,
     /// Supports file attachments
     pub file_attachments: bool,
+    /// Lets the user draw on an attachment and anchor comments to a location
+    /// on it (`specs/Agent-Feedback.md` § "Annotations").
+    #[serde(default)]
+    pub annotation: bool,
+    /// Hosts agent-authored interactive HTML (the sandboxed iframe of
+    /// `specs/Agent-Feedback.md` § "Iframe rendering").
+    #[serde(default)]
+    pub interactive_html: bool,
+    /// Shows several candidate designs side by side, each annotatable on its
+    /// own, with one expressed preference.
+    #[serde(default)]
+    pub variant_comparison: bool,
+    /// Lets the user answer a feedback request where it appears.
+    #[serde(default)]
+    pub inline_reply: bool,
+}
+
+impl ChannelCapabilities {
+    /// A channel with every capability: the full feedback surface.
+    pub const fn full() -> Self {
+        Self {
+            rich_content: true,
+            real_time: true,
+            threading: true,
+            file_attachments: true,
+            annotation: true,
+            interactive_html: true,
+            variant_comparison: true,
+            inline_reply: true,
+        }
+    }
+
+    /// Whether the channel has `capability`.
+    pub fn supports(&self, capability: ChannelCapability) -> bool {
+        match capability {
+            ChannelCapability::RichContent => self.rich_content,
+            ChannelCapability::Attachments => self.file_attachments,
+            ChannelCapability::Annotation => self.annotation,
+            ChannelCapability::InteractiveHtml => self.interactive_html,
+            ChannelCapability::VariantComparison => self.variant_comparison,
+            ChannelCapability::InlineReply => self.inline_reply,
+        }
+    }
+
+    /// The capabilities in `needs` this channel lacks, in canonical order.
+    ///
+    /// Empty means the channel can serve a request with those needs in full;
+    /// anything else means the request must be announced on the channel with
+    /// a link to a surface that can serve it, never flattened to fit.
+    pub fn unmet(&self, needs: &[ChannelCapability]) -> Vec<ChannelCapability> {
+        let mut unmet: Vec<ChannelCapability> =
+            needs.iter().copied().filter(|need| !self.supports(*need)).collect();
+        unmet.sort();
+        unmet.dedup();
+        unmet
+    }
+
+    /// Whether this channel serves a request with `needs` in full.
+    pub fn serves(&self, needs: &[ChannelCapability]) -> bool {
+        self.unmet(needs).is_empty()
+    }
+}
+
+pub use ah_rest_api_contract::channels::{ChannelCapability, builtin_channel};
+
+/// Capabilities of Agent Harbor's own surfaces.
+///
+/// These are the capabilities the surfaces actually have today:
+///
+/// - **CLI** — Markdown in the terminal and interactive prompts; no inline
+///   media, no drawing, no HTML.
+/// - **WebUI** — the full feedback renderer: attachments, annotation over
+///   images and rendered HTML, `custom_form` iframes, variant comparison.
+/// - **REST API** — the structured request itself, with content links and the
+///   `respond` endpoint; whatever the client renders, nothing is lost on the
+///   way to it.
+/// - **Launcher** — the keyboard-shortcut prompt box
+///   (`specs/Slint-Tier1-Launcher-PRD.md`). It is local, interactive and
+///   graphical, and a request returning to it is served by the Agent Harbor
+///   app's feedback surface (the same renderer as the WebUI), so it has every
+///   capability. The expected dominant entry point is also the most capable
+///   one, and the model says so rather than averaging it away.
+/// - **Tray** — the tray icon's menu: a short text line and a link. It cannot
+///   show media, host HTML, let the user draw or take an answer, so every
+///   request delivered to it is an announcement linking to the app.
+pub const fn builtin_channel_capabilities(channel: &str) -> Option<ChannelCapabilities> {
+    // `match` on `&str` is not const-stable; compare bytes instead.
+    const fn eq(a: &str, b: &str) -> bool {
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+    if eq(channel, builtin_channel::CLI) {
+        Some(ChannelCapabilities {
+            rich_content: true,
+            real_time: true,
+            threading: false,
+            file_attachments: false,
+            annotation: false,
+            interactive_html: false,
+            variant_comparison: false,
+            inline_reply: true,
+        })
+    } else if eq(channel, builtin_channel::WEBUI) {
+        Some(ChannelCapabilities {
+            threading: false,
+            ..ChannelCapabilities::full()
+        })
+    } else if eq(channel, builtin_channel::REST_API) {
+        Some(ChannelCapabilities::full())
+    } else if eq(channel, builtin_channel::LAUNCHER) {
+        Some(ChannelCapabilities {
+            threading: false,
+            ..ChannelCapabilities::full()
+        })
+    } else if eq(channel, builtin_channel::TRAY) {
+        Some(ChannelCapabilities {
+            rich_content: false,
+            real_time: true,
+            threading: false,
+            file_attachments: false,
+            annotation: false,
+            interactive_html: false,
+            variant_comparison: false,
+            inline_reply: false,
+        })
+    } else {
+        None
+    }
+}
+
+/// The built-in channel set: Agent Harbor's own surfaces with their
+/// capabilities, in a stable order.
+pub fn builtin_channels() -> Vec<(&'static str, ChannelCapabilities)> {
+    [
+        builtin_channel::CLI,
+        builtin_channel::WEBUI,
+        builtin_channel::REST_API,
+        builtin_channel::LAUNCHER,
+        builtin_channel::TRAY,
+    ]
+    .into_iter()
+    .map(|channel| {
+        let capabilities = builtin_channel_capabilities(channel)
+            .expect("every built-in channel has declared capabilities");
+        (channel, capabilities)
+    })
+    .collect()
+}
+
+/// What a channel reports about one delivered message, so the message can be
+/// retracted later.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelReceipt {
+    /// The Agent Harbor message id the delivery was sent under.
+    pub message_id: MessageId,
+    /// The platform's own id for the message (Telegram `message_id`, Slack
+    /// `ts`, ...), when the transport reports one.
+    pub platform_message_id: Option<String>,
+    /// The conversation the message was posted in.
+    pub conversation: Option<ConversationContext>,
 }
 
 /// Unique message identifier for delivery tracking.
@@ -97,7 +275,7 @@ impl ChatKind {
 }
 
 /// Conversation context for threading messages.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConversationContext {
     /// Unique conversation identifier.
     pub conversation_id: String,
@@ -199,6 +377,10 @@ pub enum ChannelError {
     ConfigError(String),
     #[error("Channel error: {0}")]
     Other(String),
+    /// The channel cannot perform the operation at all (for example, an
+    /// incoming webhook cannot delete a message it posted).
+    #[error("Unsupported by channel: {0}")]
+    Unsupported(String),
 }
 
 /// A message to be sent through a communication channel.
@@ -257,6 +439,34 @@ pub trait CommunicationChannel: Send + Sync {
     /// Send a message through the channel. Returns a message ID for tracking.
     fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError>;
 
+    /// Send a message and report what the platform knows about it, so the
+    /// message can be retracted later.
+    ///
+    /// The default delegates to [`send`](Self::send) and reports no platform
+    /// id; transports whose platform returns one (Telegram) override it.
+    fn send_tracked(&self, message: &ChannelMessage) -> Result<ChannelReceipt, ChannelError> {
+        let message_id = self.send(message)?;
+        Ok(ChannelReceipt {
+            message_id,
+            platform_message_id: None,
+            conversation: message.conversation.clone(),
+        })
+    }
+
+    /// Remove a previously delivered message from the channel.
+    ///
+    /// The default is [`ChannelError::Unsupported`]: a transport that cannot
+    /// delete (an incoming webhook) must say so, and the caller then posts a
+    /// retraction notice instead (`specs/Communication-Channels.md`
+    /// § "Withdrawal retracts the delivery").
+    fn retract(&self, receipt: &ChannelReceipt) -> Result<(), ChannelError> {
+        let _ = receipt;
+        Err(ChannelError::Unsupported(format!(
+            "channel '{}' cannot delete delivered messages",
+            self.channel_type()
+        )))
+    }
+
     /// Subscribe to inbound messages. Returns None if the channel doesn't support receiving.
     fn subscribe(&self) -> Option<tokio::sync::mpsc::Receiver<InboundMessage>> {
         None // Default: no inbound support
@@ -276,16 +486,12 @@ pub struct CliChannel;
 
 impl CommunicationChannel for CliChannel {
     fn channel_type(&self) -> &str {
-        "cli"
+        builtin_channel::CLI
     }
 
     fn capabilities(&self) -> ChannelCapabilities {
-        ChannelCapabilities {
-            rich_content: true, // Terminal supports ANSI + markdown rendering
-            real_time: true,
-            threading: false,
-            file_attachments: false,
-        }
+        // Terminal: ANSI + markdown rendering and interactive prompts.
+        builtin_channel_capabilities(builtin_channel::CLI).expect("the CLI is a built-in channel")
     }
 
     fn status(&self) -> ChannelStatus {
@@ -300,6 +506,57 @@ impl CommunicationChannel for CliChannel {
         Ok(message.id.clone())
     }
 }
+
+/// Declares one of Agent Harbor's own surfaces as a [`CommunicationChannel`].
+///
+/// The launcher, the tray and the REST API are reached through the server's
+/// durable per-channel feedback feed (`GET /api/v1/feedback-deliveries`), which
+/// the surface reads; `send` here only records the message in the process log,
+/// exactly as [`CliChannel`] does. What these types contribute is the honest
+/// capability declaration that decides how a request is delivered to them.
+macro_rules! surface_channel {
+    ($(#[$doc:meta])* $name:ident, $id:expr) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, Default)]
+        pub struct $name;
+
+        impl CommunicationChannel for $name {
+            fn channel_type(&self) -> &str {
+                $id
+            }
+
+            fn capabilities(&self) -> ChannelCapabilities {
+                builtin_channel_capabilities($id).expect("declared built-in channel")
+            }
+
+            fn status(&self) -> ChannelStatus {
+                ChannelStatus::Connected
+            }
+
+            fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
+                info!(channel = $id, category = ?message.category, "{}", message.content);
+                Ok(message.id.clone())
+            }
+        }
+    };
+}
+
+surface_channel!(
+    /// The keyboard-shortcut prompt box (`specs/Slint-Tier1-Launcher-PRD.md`),
+    /// answered through the Agent Harbor app's feedback surface.
+    LauncherChannel,
+    builtin_channel::LAUNCHER
+);
+surface_channel!(
+    /// The Agent Harbor app's tray icon: announcements with a link.
+    TrayChannel,
+    builtin_channel::TRAY
+);
+surface_channel!(
+    /// Programmatic REST API clients, which receive the structured request.
+    RestApiChannel,
+    builtin_channel::REST_API
+);
 
 /// Registry mapping conversations to task sessions.
 ///
@@ -442,6 +699,47 @@ impl ChannelRouter {
                 ChannelError::NotConnected(format!("no connected channel of type '{channel_type}'"))
             })?;
         channel.send(message)
+    }
+
+    /// Capabilities of the connected channel of `channel_type`, if the router
+    /// carries one.
+    pub fn capabilities_of(&self, channel_type: &str) -> Option<ChannelCapabilities> {
+        self.channels
+            .iter()
+            .find(|c| c.channel_type() == channel_type && c.status() == ChannelStatus::Connected)
+            .map(|c| c.capabilities())
+    }
+
+    /// Deliver a message to the connected channel of `channel_type` and
+    /// return its receipt (see [`CommunicationChannel::send_tracked`]).
+    pub fn deliver_to_channel(
+        &self,
+        channel_type: &str,
+        message: &ChannelMessage,
+    ) -> Result<ChannelReceipt, ChannelError> {
+        self.connected_channel(channel_type)?.send_tracked(message)
+    }
+
+    /// Retract a delivery from the connected channel of `channel_type`.
+    pub fn retract_on_channel(
+        &self,
+        channel_type: &str,
+        receipt: &ChannelReceipt,
+    ) -> Result<(), ChannelError> {
+        self.connected_channel(channel_type)?.retract(receipt)
+    }
+
+    fn connected_channel(
+        &self,
+        channel_type: &str,
+    ) -> Result<&dyn CommunicationChannel, ChannelError> {
+        self.channels
+            .iter()
+            .find(|c| c.channel_type() == channel_type && c.status() == ChannelStatus::Connected)
+            .map(|c| c.as_ref())
+            .ok_or_else(|| {
+                ChannelError::NotConnected(format!("no connected channel of type '{channel_type}'"))
+            })
     }
 
     /// Route a message to the most appropriate channel.
@@ -1125,6 +1423,195 @@ mod tests {
         };
 
         assert!(router.route_inbound(msg).is_none());
+    }
+
+    /// The concrete channel implementations, built the way the router builds
+    /// them, so the capability assertions below are about the real types.
+    fn concrete_channels() -> Vec<Box<dyn CommunicationChannel>> {
+        vec![
+            Box::new(CliChannel),
+            Box::new(crate::webui_channel::WebUiChannel::with_capacity(4).0),
+            Box::new(RestApiChannel),
+            Box::new(LauncherChannel),
+            Box::new(TrayChannel),
+            Box::new(crate::slack_channel::SlackChannel::new(
+                "https://hooks.slack.invalid/services/T/B/X".to_string(),
+            )),
+            Box::new(crate::telegram_channel::TelegramChannel::from_api(
+                std::sync::Arc::new(ah_bot_manager::MockTelegramApiClient::new()),
+                "-1001".to_string(),
+            )),
+            Box::new(crate::email_channel::EmailChannel::new(
+                "smtp.invalid".to_string(),
+                "agent@harbor.invalid".to_string(),
+                "user@harbor.invalid".to_string(),
+            )),
+        ]
+    }
+
+    /// An annotated feedback request: one mockup image, which the WebUI offers
+    /// a drawing surface over.
+    fn annotated_request_needs() -> Vec<ChannelCapability> {
+        let request: ah_rest_api_contract::CreateFeedbackRequest =
+            serde_json::from_value(serde_json::json!({
+                "type": "question",
+                "question": "Is this the checkout you meant?",
+                "attachments": [{ "id": "checkout", "type": "image", "src": "assets/checkout.png" }]
+            }))
+            .expect("annotated request parses");
+        request.surface_needs()
+    }
+
+    /// ChannelCapabilities carries annotation alongside rich content and
+    /// attachments, and a channel that lacks it reports so rather than
+    /// defaulting to true.
+    ///
+    /// Asserted over every concrete channel: each one's declared annotation
+    /// capability decides whether it serves an annotated request, and the
+    /// channels that render rich content without a drawing surface (Slack,
+    /// Telegram, email, the terminal) refuse it with exactly `annotation`
+    /// unmet. A capability set that never mentions annotation — the default,
+    /// or a payload serialized before the field existed — has none. Fails if
+    /// deliverability is guessed from `supports_rich_content`, which is true
+    /// of channels that cannot let a user draw.
+    ///
+    /// @tag ah-rest-server
+    /// @spec specs/Communication-Channels.md
+    #[test]
+    fn test_channel_capabilities_express_annotation() {
+        let needs = annotated_request_needs();
+        assert!(
+            needs.contains(&ChannelCapability::Annotation),
+            "an image attachment makes the request annotated: {needs:?}"
+        );
+
+        // Absent means absent: neither the default nor a legacy payload
+        // without the field grants annotation.
+        let default = ChannelCapabilities::default();
+        assert!(!default.annotation);
+        assert!(!default.supports(ChannelCapability::Annotation));
+        let legacy: ChannelCapabilities = serde_json::from_value(serde_json::json!({
+            "rich_content": true, "real_time": true, "threading": true, "file_attachments": true
+        }))
+        .expect("pre-annotation capability payloads still parse");
+        assert!(legacy.rich_content && !legacy.annotation);
+        assert_eq!(
+            legacy.unmet(&[ChannelCapability::Annotation]),
+            vec![ChannelCapability::Annotation]
+        );
+
+        let mut rich_without_annotation = Vec::new();
+        let mut annotating = Vec::new();
+        for channel in concrete_channels() {
+            let caps = channel.capabilities();
+            let id = channel.channel_type().to_string();
+            assert_eq!(
+                caps.supports(ChannelCapability::Annotation),
+                caps.annotation,
+                "{id}: supports() must read the declared field"
+            );
+            // Deliverability of the annotation half of the request follows
+            // the annotation field and nothing else.
+            assert_eq!(
+                caps.unmet(&needs).contains(&ChannelCapability::Annotation),
+                !caps.annotation,
+                "{id}: annotation decides whether annotation is unmet"
+            );
+            if caps.annotation {
+                annotating.push(id);
+            } else if caps.rich_content {
+                // The case a rich_content heuristic gets wrong.
+                assert!(
+                    !caps.serves(&needs),
+                    "{id} cannot serve an annotated request"
+                );
+                rich_without_annotation.push(id);
+            }
+        }
+        rich_without_annotation.sort();
+        annotating.sort();
+        assert_eq!(
+            rich_without_annotation,
+            vec!["cli", "email", "slack", "telegram"],
+            "rich content without a drawing surface"
+        );
+        assert_eq!(annotating, vec!["launcher", "rest_api", "webui"]);
+    }
+
+    /// The launcher and the tray appear in the channel set with the
+    /// capabilities they actually have, asserted over the set rather than for
+    /// one of them.
+    ///
+    /// The built-in set is exactly CLI, WebUI, REST API, launcher and tray;
+    /// each entry agrees with its concrete channel type; the launcher, whose
+    /// requests the Agent Harbor app serves, has every feedback capability,
+    /// and the tray, a menu line and a link, has none of them. Fails if the
+    /// expected dominant entry point is absent from the model that decides how
+    /// to answer it.
+    ///
+    /// @tag ah-rest-server
+    /// @spec specs/Communication-Channels.md
+    /// @spec specs/Slint-Tier1-Launcher-PRD.md
+    #[test]
+    fn test_the_launcher_and_the_tray_are_capability_modelled_channels() {
+        let set = builtin_channels();
+        let ids: Vec<&str> = set.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec!["cli", "webui", "rest_api", "launcher", "tray"]);
+
+        // Every built-in entry is the declaration of a real channel type.
+        let concrete: HashMap<String, ChannelCapabilities> = concrete_channels()
+            .iter()
+            .map(|channel| (channel.channel_type().to_string(), channel.capabilities()))
+            .collect();
+        for (id, caps) in &set {
+            assert_eq!(
+                concrete.get(*id),
+                Some(caps),
+                "{id}: the built-in set and the channel type disagree"
+            );
+            assert_eq!(builtin_channel_capabilities(id).as_ref(), Some(caps));
+        }
+        assert_eq!(builtin_channel_capabilities("slack"), None);
+
+        // Feedback capabilities per channel, over the whole set.
+        let expected: HashMap<&str, Vec<ChannelCapability>> = HashMap::from([
+            (
+                "cli",
+                vec![
+                    ChannelCapability::RichContent,
+                    ChannelCapability::InlineReply,
+                ],
+            ),
+            ("webui", ChannelCapability::ALL.to_vec()),
+            ("rest_api", ChannelCapability::ALL.to_vec()),
+            ("launcher", ChannelCapability::ALL.to_vec()),
+            ("tray", vec![]),
+        ]);
+        for (id, caps) in &set {
+            let supported: Vec<ChannelCapability> = ChannelCapability::ALL
+                .into_iter()
+                .filter(|capability| caps.supports(*capability))
+                .collect();
+            assert_eq!(&supported, &expected[id], "{id}");
+        }
+
+        // The richest request there is: a variant comparison of annotatable
+        // mockups with an interactive page.
+        let richest = ChannelCapability::ALL;
+        let launcher = &set.iter().find(|(id, _)| *id == "launcher").expect("launcher").1;
+        let tray = &set.iter().find(|(id, _)| *id == "tray").expect("tray").1;
+        assert!(launcher.serves(&richest), "the launcher is served in full");
+        assert_eq!(
+            tray.unmet(&richest),
+            richest.to_vec(),
+            "the tray only announces"
+        );
+        assert!(
+            tray.real_time,
+            "the tray is live: it shows announcements as they arrive"
+        );
+        assert_eq!(LauncherChannel.status(), ChannelStatus::Connected);
+        assert_eq!(TrayChannel.channel_type(), builtin_channel::TRAY);
     }
 
     #[test]

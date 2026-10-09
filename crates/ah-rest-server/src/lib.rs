@@ -50,6 +50,7 @@ pub mod executor_presence;
 pub mod executor_routing;
 pub mod extras_consume;
 pub mod extras_entitlement;
+pub mod feedback_channels;
 pub mod fleet_assignment;
 pub mod fleet_feed;
 pub mod gateway_event_ingest;

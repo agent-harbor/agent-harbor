@@ -67,12 +67,12 @@ impl CommunicationChannel for WebUiChannel {
     }
 
     fn capabilities(&self) -> ChannelCapabilities {
-        ChannelCapabilities {
-            rich_content: true,
-            real_time: true,
-            threading: false,
-            file_attachments: false,
-        }
+        // The full feedback renderer: attachments, annotation, custom-form
+        // iframes and variant comparison (specs/Communication-Channels.md).
+        crate::communication::builtin_channel_capabilities(
+            crate::communication::builtin_channel::WEBUI,
+        )
+        .expect("the WebUI is a built-in channel")
     }
 
     fn status(&self) -> ChannelStatus {

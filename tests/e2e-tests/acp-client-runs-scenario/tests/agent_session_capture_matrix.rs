@@ -355,6 +355,7 @@ async fn create_task_with_scenario(
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;
@@ -1280,6 +1281,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;

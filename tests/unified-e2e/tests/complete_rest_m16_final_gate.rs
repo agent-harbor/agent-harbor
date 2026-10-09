@@ -476,6 +476,7 @@ fn sample_task_request(workspace: &Path) -> Result<CreateTaskRequest> {
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     })
 }
 
@@ -636,6 +637,7 @@ async fn create_feedback(
             content_dir: None,
             timeout: Some("10m".to_string()),
             expires_at: None,
+            origin: None,
         })
         .send()
         .await

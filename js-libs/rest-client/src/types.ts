@@ -280,6 +280,12 @@ export interface CreateTaskRequest {
   budget?: TaskBudget;
   /** Custom labels for categorization */
   labels?: Record<string, string>;
+  /**
+   * The channel this task arrived on. Its feedback requests are delivered
+   * back on it (`specs/Communication-Channels.md` § "Channel Symmetry").
+   * Omitted: the task arrived on the REST API channel.
+   */
+  origin?: ChannelOrigin;
   /** Webhook configurations for notifications */
   webhooks?: Array<{
     /** Event type to trigger the webhook */
@@ -5023,6 +5029,11 @@ export interface CreateFeedbackRequest {
   timeout?: string;
   /** Optional expiration timestamp */
   expiresAt?: string;
+  /**
+   * The channel to deliver on. Normally omitted: the request returns on the
+   * channel its task arrived on; a request with neither is refused.
+   */
+  origin?: ChannelOrigin;
 }
 
 /**
@@ -5037,6 +5048,74 @@ export interface CreateFeedbackResponse {
   status: FeedbackStatus;
   /** Links to related resources */
   links: FeedbackLinks;
+  /** The channel recorded on the request: the one its task arrived on */
+  origin?: ChannelOrigin;
+  /** How the request was delivered on that channel */
+  delivery?: FeedbackChannelDelivery;
+}
+
+// =============================================================================
+// Channel symmetry (specs/Communication-Channels.md § "Channel Symmetry")
+// =============================================================================
+
+/** Channel identifiers of Agent Harbor's own surfaces. */
+export type BuiltinChannel = 'cli' | 'webui' | 'rest_api' | 'launcher' | 'tray';
+
+/**
+ * The channel a task arrived on: a built-in surface, or a third-party
+ * channel type (`telegram`, `slack`, ...) with the conversation and thread.
+ */
+export interface ChannelOrigin {
+  channel: BuiltinChannel | (string & {});
+  conversationId?: string;
+  threadId?: string;
+}
+
+/** One thing a surface can do for a feedback request. */
+export type ChannelCapability =
+  | 'rich_content'
+  | 'attachments'
+  | 'annotation'
+  | 'interactive_html'
+  | 'variant_comparison'
+  | 'inline_reply';
+
+/**
+ * How a request was delivered on its origin channel: served in full
+ * (`request`) or announced with a link to a surface that can serve it
+ * (`announcement`) — never flattened to fit.
+ */
+export interface FeedbackChannelDelivery {
+  channel: string;
+  mode: 'request' | 'announcement';
+  /** What the request needs from a surface */
+  needs: ChannelCapability[];
+  /** The part of `needs` the channel lacks; empty exactly for `request` */
+  unmet: ChannelCapability[];
+  /** A surface that serves the request in full */
+  link: string;
+  state: 'delivered' | 'retracted' | 'failed';
+  platformMessageId?: string;
+  deliveredAt: string;
+  retractedAt?: string;
+  retraction?: 'deleted' | 'notice' | 'feed';
+  error?: string;
+}
+
+/** One entry of a surface's feed (`GET /api/v1/feedback-deliveries`). */
+export interface FeedbackDeliveryFeedItem {
+  feedbackId: string;
+  taskId: string;
+  type: FeedbackType;
+  question: string;
+  status: FeedbackStatus;
+  delivery: FeedbackChannelDelivery;
+}
+
+/** `GET /api/v1/feedback-deliveries?channel=` response. */
+export interface FeedbackDeliveryFeed {
+  channel: string;
+  items: FeedbackDeliveryFeedItem[];
 }
 
 /**
@@ -5080,6 +5159,10 @@ export interface FeedbackResponseItem {
   expiresAt?: string;
   /** Links to related resources */
   links: FeedbackLinks;
+  /** The channel recorded on the request when it was created */
+  origin?: ChannelOrigin;
+  /** How the request was delivered on its origin channel */
+  delivery?: FeedbackChannelDelivery;
 }
 
 /**

@@ -1,7 +1,7 @@
 ---
 title: Communication Channels
 status: Draft
-last_updated: 2026-06-07
+last_updated: 2026-10-09
 ---
 
 # Communication Channels
@@ -28,6 +28,7 @@ Communication Channels provides a unified abstraction for all interactions betwe
 - Support channel-specific capabilities (rich content, real-time interaction, attachments) without leaking them into the core abstraction.
 - Enable user-configurable routing: different message types go to different channels based on urgency and user preference.
 - Integrate cleanly with the existing Human Feedback mechanism from [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md).
+- Ask the user where they are: a feedback request returns on the channel its task arrived on, and the channel's capabilities are modelled well enough to decide what can be asked there ([Channel Symmetry](#channel-symmetry)).
 - Allow new channels to be added without modifying existing code.
 
 ## Non-Goals
@@ -68,6 +69,10 @@ interface ChannelCapabilities {
   supports_attachments: boolean; // files, images
   supports_realtime: boolean; // bidirectional, low-latency
   supports_threading: boolean; // message threads/replies
+  supports_annotation: boolean; // user can draw on an attachment / anchor comments
+  supports_interactive_html: boolean; // hosts agent-authored HTML (sandboxed iframe)
+  supports_variant_comparison: boolean; // several candidates side by side, annotated independently
+  supports_inline_reply: boolean; // user can answer a feedback request where it appears
   max_message_length?: number; // character limit (null = unlimited)
   content_formats: ContentFormat[]; // "text" | "markdown" | "html"
 }
@@ -117,7 +122,23 @@ type SendResult = { success: true; delivery_id: string } | { success: false; err
 type Unsubscribe = () => void;
 ```
 
+Every capability defaults to `false`: a channel that does not state a capability does not have it. In particular `supports_annotation` is never inferred from `supports_rich_content` — Slack, email and Telegram render rich content and none of them lets a user draw on a design — because whether an annotated request is deliverable on a channel is exactly what the field decides. The Rust model is `ChannelCapabilities` in `crates/ah-core/src/communication.rs` (fields `rich_content`, `file_attachments`, `real_time`, `threading`, `annotation`, `interactive_html`, `variant_comparison`, `inline_reply`); the shared wire vocabulary for a single capability is `ChannelCapability` in `crates/ah-rest-api-contract/src/channels.rs`.
+
+A channel that can delete what it posted reports the platform's message id when it sends (`send_tracked`) and implements `retract`; one that cannot (an incoming webhook) reports `Unsupported`, and the caller posts a withdrawal notice instead (see [Withdrawal retracts the delivery](#withdrawal-retracts-the-delivery)).
+
 ## Built-in Channels
+
+The built-in channels are Agent Harbor's own surfaces: CLI, WebUI, REST API, the launcher and the tray. Their capabilities are declared once, in `builtin_channel_capabilities` (`crates/ah-core/src/communication.rs`), and the channel types (`CliChannel`, `WebUiChannel`, `RestApiChannel`, `LauncherChannel`, `TrayChannel`) report exactly those. Summary of the feedback-relevant capabilities:
+
+| Channel  | Rich content | Attachments | Annotation | Interactive HTML | Variant comparison | Inline reply |
+| -------- | ------------ | ----------- | ---------- | ---------------- | ------------------ | ------------ |
+| CLI      | Yes          | No          | No         | No               | No                 | Yes          |
+| WebUI    | Yes          | Yes         | Yes        | Yes              | Yes                | Yes          |
+| REST API | Yes          | Yes         | Yes        | Yes              | Yes                | Yes          |
+| Launcher | Yes          | Yes         | Yes        | Yes              | Yes                | Yes          |
+| Tray     | No           | No          | No         | No               | No                 | No           |
+
+The built-in surfaces read their feedback deliveries from the server's per-channel feed, `GET /api/v1/feedback-deliveries?channel=<id>` ([REST-Service/API.md §Feedback](REST-Service/API.md#feedback)).
 
 ### CLI Channel
 
@@ -129,6 +150,8 @@ The existing terminal/TUI interface, wrapped as a `CommunicationChannel`.
 | Attachments  | No (file paths only)                        |
 | Real-time    | Yes (interactive TUI session)               |
 | Threading    | No                                          |
+| Annotation   | No                                          |
+| Inline reply | Yes (interactive prompts)                   |
 
 **Behavior**: Messages appear in the TUI activity feed. Feedback requests create interactive prompts. When no TUI session is active, messages queue until the next `ah` CLI invocation.
 
@@ -136,27 +159,64 @@ The existing terminal/TUI interface, wrapped as a `CommunicationChannel`.
 
 The existing web interface, wrapped as a `CommunicationChannel`.
 
-| Capability   | Value                               |
-| ------------ | ----------------------------------- |
-| Rich content | HTML, Markdown                      |
-| Attachments  | Yes (inline images, file downloads) |
-| Real-time    | Yes (WebSocket)                     |
-| Threading    | Yes (task-scoped threads)           |
+| Capability         | Value                                                |
+| ------------------ | ---------------------------------------------------- |
+| Rich content       | HTML, Markdown                                       |
+| Attachments        | Yes (inline images, file downloads)                  |
+| Real-time          | Yes (WebSocket)                                      |
+| Threading          | Task-scoped activity, not message threads            |
+| Annotation         | Yes (drawing surface over images and rendered HTML)  |
+| Interactive HTML   | Yes (`custom_form` and `url` attachments in iframes) |
+| Variant comparison | Yes (each candidate annotated independently)         |
+| Inline reply       | Yes                                                  |
 
-**Behavior**: Messages appear in the WebUI notification panel and task activity feed. Supports rich formatting, inline diffs, and interactive feedback forms.
+**Behavior**: Messages appear in the WebUI notification panel and task activity feed. Supports rich formatting, inline diffs, and interactive feedback forms. Tasks started from the WebUI declare `origin: { "channel": "webui" }`.
 
 ### REST API Channel
 
 For programmatic integrations and custom UIs.
 
-| Capability   | Value                   |
-| ------------ | ----------------------- |
-| Rich content | JSON-structured         |
-| Attachments  | Yes (URLs)              |
-| Real-time    | Via webhooks or polling |
-| Threading    | Yes (via thread_id)     |
+| Capability   | Value                                                      |
+| ------------ | ---------------------------------------------------------- |
+| Rich content | JSON-structured                                            |
+| Attachments  | Yes (URLs)                                                 |
+| Real-time    | Via webhooks or polling                                    |
+| Threading    | Yes (via thread_id)                                        |
+| Feedback     | The structured request itself, content links and `respond` |
 
-**Behavior**: Messages are delivered via webhook POST or queued for polling. Enables custom dashboards, mobile apps, and third-party integrations.
+**Behavior**: Messages are delivered via webhook POST or queued for polling. Enables custom dashboards, mobile apps, and third-party integrations. A feedback request reaches a REST client as the structured request, so nothing it needs is lost on the way; the REST API channel therefore declares every feedback capability. A task created over REST without an `origin` arrived on this channel and is recorded as `rest_api`.
+
+### Launcher Channel
+
+The keyboard-shortcut prompt box ([Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md)), expected to be how most users start work.
+
+| Capability         | Value |
+| ------------------ | ----- |
+| Rich content       | Yes   |
+| Attachments        | Yes   |
+| Real-time          | Yes   |
+| Threading          | No    |
+| Annotation         | Yes   |
+| Interactive HTML   | Yes   |
+| Variant comparison | Yes   |
+| Inline reply       | Yes   |
+
+**Behavior**: A task the launcher submits declares `origin: { "channel": "launcher" }`. The launcher is a local, interactive, graphical channel, and a request returning to it is served by the Agent Harbor app's feedback surface — the same renderer as the WebUI — with interactive HTML, annotation and variant comparison. The expected common case is also the most capable one, and the model exploits that rather than averaging it away. The Agent Harbor app reads the launcher's deliveries from `GET /api/v1/feedback-deliveries?channel=launcher` (`electron-app/src/main/tray-feedback-feed.ts`, the same poller as the tray) and raises a notification for each new request that opens it in the app window.
+
+### Tray Channel
+
+The Agent Harbor app's tray icon (`electron-app/src/main/tray.ts`).
+
+| Capability   | Value                                 |
+| ------------ | ------------------------------------- |
+| Rich content | No (a native menu line)               |
+| Attachments  | No                                    |
+| Real-time    | Yes (the feed is polled continuously) |
+| Threading    | No                                    |
+| Annotation   | No                                    |
+| Inline reply | No (a menu cannot take an answer)     |
+
+**Behavior**: The tray can show a short label and open a link, nothing more, so every feedback request delivered to it is an **announcement**: the question, what it needs that the tray cannot show, and a link that opens the Agent Harbor app at the request. New announcements also raise an OS notification that opens the request in the app; a withdrawn request leaves the menu. The tray reads `GET /api/v1/feedback-deliveries?channel=tray` (`electron-app/src/main/tray-feedback-feed.ts`; rendering in `tray-activity.ts`). It refuses to show a delivery without an http(s) link, and shows even a delivery recorded as served in full as an announcement, because the tray cannot take an answer in place.
 
 ## Future Channels
 
@@ -272,17 +332,52 @@ For example:
 - A feedback request sent to Slack gets interactive buttons.
 - A progress update sent to email gets formatted as a digest paragraph.
 
+## Channel Symmetry
+
+A feedback request goes back **on the channel the task arrived on**. A user who started a task from the launcher is asked there; one who started it in a Telegram chat is asked in that chat, under the message that started it. Reaching for a different surface because it is richer makes the request arrive somewhere the user is not looking ([Design-First-Product-Development.md §Answer on the channel the task arrived on](Design-First-Product-Development.md#answer-on-the-channel-the-task-arrived-on)).
+
+### Recording the origin
+
+The origin is recorded, never inferred later:
+
+1. The surface that creates a task declares the channel in `CreateTaskRequest.origin` — a `ChannelOrigin` of `channel` plus, for a chat channel, `conversationId` and `threadId`. The server validates it and records it on the task (`tasks.origin`). A task created over REST without one arrived on the REST API channel and is recorded as `rest_api`.
+2. When the task raises a feedback request, the server copies the task's origin onto the request (`feedback_requests.origin`) at creation. Delivery, the surface feeds and retraction read that stored value; a later change to the task does not move a request already raised.
+3. A request whose task has no recorded origin, and which names none itself (`CreateFeedbackRequest.origin`), is refused with `400`. It is not defaulted to some channel: a defaulted request is a guess about where the user is.
+
+### Delivering what the request needs
+
+A request states what it needs from a surface (`feedback_surface_needs`): every request needs an inline reply; any attachment needs attachments; an annotatable attachment (image or rendered HTML) makes it an **annotated request**, which needs annotation; a `custom_form`, a content directory or a `url` attachment needs interactive HTML; and an `options` request with two or more candidates that carry attachments is a variant comparison. The server compares the needs with the origin channel's capabilities:
+
+- **Served in full** (`mode: "request"`) when the channel has every capability the request needs.
+- **Announced** (`mode: "announcement"`) otherwise. The channel carries the question, a plain statement of what it needs that this channel cannot show, and a link to a surface that serves it in full (the Agent Harbor app / WebUI task page, focused on the request). The request is **never silently flattened**: no reduced version of it is presented as the request, so the user is not asked a question they cannot actually answer where it appears.
+
+The delivery is recorded on the request as a `FeedbackChannelDelivery` (`channel`, `mode`, `needs`, `unmet`, `link`, `state`, `platformMessageId`, `deliveredAt`, and on withdrawal `retractedAt` / `retraction`) and returned with the request. Agent Harbor's own surfaces read their deliveries from `GET /api/v1/feedback-deliveries?channel=<id>`; third-party channels are sent to through the channels the task's tenant has connected (a `ChannelRouter` built for the request from the channel store, as `send_notification` does — never a server-wide router, which would carry other tenants' bots). A channel that is not available records the delivery as `failed`, with the reason, and the request stays pending and reachable at its link — nothing pretends the user was told.
+
+### Remote sessions
+
+Delivery is independent of where the session runs. The user is at a workstation; the session may be on an executor on another machine. The request is delivered by the server that owns the task and its channels, on the task's origin channel, with a link to that server's surface. Content follows [Agent-Feedback.md §Content directory](Agent-Feedback.md#content-directory): when the asking session is on another executor (or the task has no workspace on the server), uploads (`PUT .../content/{path}`) go to a server-held store rather than to a path that only exists on the executor, and a content file the agent wrote in its own workspace there is served by reading it through that executor (`ReadSessionFile`), with the server's own content type and CSP. The agent authoring the request does not need to know where it runs.
+
+### Withdrawal retracts the delivery
+
+Withdrawing a pending request (`DELETE /api/v1/tasks/{taskId}/feedback/{feedbackId}`) retracts its delivery from whichever channel carried it, because a stale announcement sends the user to a request that no longer exists:
+
+- a platform that can delete messages has the announcement deleted (Telegram `deleteMessage` for the recorded message id);
+- a platform that cannot (an incoming webhook) gets a withdrawal notice in the same conversation and thread;
+- an Agent Harbor surface's feed reports the delivery as `retracted`, so the surface removes it.
+
+The retraction is recorded on the request (`state: "retracted"`, `retraction: "deleted" | "notice" | "feed"`). If retraction fails, the delivery stays `delivered` with the error, rather than claiming a retraction that did not happen.
+
 ## Integration with Human Feedback
 
 The [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) spec defines a Human Feedback mechanism where agents can request user input without blocking execution. Communication Channels extends this:
 
 1. **Feedback requests** are `Message` objects with `category: "feedback_request"`.
-2. The Channel Router delivers them to the user's preferred channel.
+2. They are delivered on the channel the task arrived on ([Channel Symmetry](#channel-symmetry)), served in full or announced with a link according to the channel's capabilities; preference routing does not move a feedback request away from its origin.
 3. User responses arrive back through `receive()` or `subscribe()` on whichever channel they used.
 4. The response is stored in the Feedback API (existing Agent Harbor REST endpoint).
 5. The next agent session picks up the feedback.
 
-This means a user could receive a feedback request on Slack, respond there, and the agent picks up the response — even though the agent runs in a terminal workspace.
+This means a user who started a task in a chat could receive its feedback request in that chat, open the request from the link, respond, and the agent picks up the response — even though the agent runs in a terminal workspace, possibly on another machine.
 
 > [Notification Routing](Notification-Routing.md) generalizes this:
 > feedback requests become `NotificationKind::FeedbackRequest` and the

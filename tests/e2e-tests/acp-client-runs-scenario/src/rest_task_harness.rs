@@ -1241,6 +1241,7 @@ impl RestTaskHarness {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         };
 
         // Create task via REST API

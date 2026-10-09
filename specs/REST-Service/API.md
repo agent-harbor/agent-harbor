@@ -727,9 +727,12 @@ Request (current `CreateTaskRequest` contract):
   },
   "requires": [{ "feature": "gpu.cuda", "versionReq": ">=12.0" }],
   "labels": { "priority": "p2" },
+  "origin": { "channel": "launcher" },
   "webhooks": []
 }
 ```
+
+**Declaring where the task came from** is the `origin` field: the channel the task arrived on, as a `ChannelOrigin` (`channel`, plus `conversationId` / `threadId` for a chat channel). The server records it on the task, and every feedback request the task raises is delivered back on that channel ([Communication-Channels.md §Channel Symmetry](../Communication-Channels.md#channel-symmetry)). Agent Harbor's own surfaces declare themselves (`launcher`, `tray`, `webui`, `cli`); a request that omits the field arrived on the REST API channel and is recorded as `rest_api`. A malformed origin (an empty or non-identifier `channel`, a blank reference, an unknown key) is `400`.
 
 **Declaring what the work needs** is done through the top-level `requires` array, which is separate from `fleet`. `fleet` picks how many hosts of which OS and which hosts by name; `requires` constrains what any host running this task must be able to **do**, in the capability vocabulary executors already advertise ([Executor-Enrollment.md §Capability advertisement](../Executor-Enrollment.md)). Without it a caller could say "give me a macOS host" or "give me host X" but not "this task needs a CUDA executor".
 
@@ -1927,6 +1930,12 @@ A feedback request flows through four stages:
     channel.
   - `context` _(optional)_: free-form JSON the WebUI uses for grouping
     and display hints (e.g. milestone id, related file paths).
+  - `origin` _(optional)_: the channel to deliver on. Normally omitted:
+    the server copies the origin recorded on the task, so the request
+    returns on the channel the task arrived on. A task with no recorded
+    origin (one created before origins were recorded) and no `origin` on
+    the request is refused with `400`, never defaulted to another channel.
+    See [Communication-Channels.md §Channel Symmetry](../Communication-Channels.md#channel-symmetry).
 
   Response `201 Created`:
 
@@ -1938,14 +1947,34 @@ A feedback request flows through four stages:
     "type": "options",
     "status": "pending",
     "question": "Which dashboard layout should we implement?",
-    "attachments": [/* echoed */],
-    "options": [/* echoed */],
+    "attachments": [
+      /* echoed */
+    ],
+    "options": [
+      /* echoed */
+    ],
     "createdAt": "2026-05-12T10:00:00Z",
     "expiresAt": "2026-05-13T10:00:00Z",
     "links": {
       "self": "/api/v1/tasks/01HVZ6.../feedback/fb-01HVZ6...",
       "respond": "/api/v1/tasks/01HVZ6.../feedback/fb-01HVZ6.../respond",
       "content": "/api/v1/tasks/01HVZ6.../feedback/fb-01HVZ6.../content/"
+    },
+    "origin": { "channel": "launcher" },
+    "delivery": {
+      "channel": "launcher",
+      "mode": "request",
+      "needs": [
+        "attachments",
+        "annotation",
+        "interactive_html",
+        "variant_comparison",
+        "inline_reply"
+      ],
+      "unmet": [],
+      "link": "https://ah.example/tasks/01HVZ6...?feedback=fb-01HVZ6...",
+      "state": "delivered",
+      "deliveredAt": "2026-05-12T10:00:00.000Z"
     }
   }
   ```
@@ -1953,6 +1982,22 @@ A feedback request flows through four stages:
   The `content` link is present when the request type is `custom_form`,
   when any attachment has a relative `src`, or when the agent has
   uploaded files via the content endpoints (below). Otherwise it is omitted.
+
+  `origin` is the channel recorded on the request and `delivery` the
+  `FeedbackChannelDelivery` made on it: `mode: "request"` when the channel
+  has every capability the request `needs`, `mode: "announcement"` (with
+  the missing capabilities in `unmet`) when it does not, in which case the
+  channel carries a notice that links to `link` instead of a reduced
+  request. `state` is `delivered`, `retracted` (after withdrawal) or
+  `failed` (with `error`; the request stays pending and reachable at
+  `link`). `platformMessageId` is kept when the channel reports one. The
+  same two fields appear on `GET .../feedback/{feedbackId}` and in the
+  list. See [Communication-Channels.md §Channel Symmetry](../Communication-Channels.md#channel-symmetry).
+
+  When the asking session (`sessionId`) runs on another executor, or the
+  task has no workspace on this server, uploaded content is kept in a
+  server-held store, and a content file the agent wrote in its own
+  workspace on the executor is served by reading it through that executor.
 
 ##### Manage the content directory
 
@@ -2181,6 +2226,46 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
 
   ```json
   { "id": "fb-01HVZ6...", "status": "withdrawn", "withdrawnAt": "2026-05-12T10:02:00Z" }
+  ```
+
+  Withdrawal also retracts the request's delivery from the channel that
+  carried it: the platform message is deleted where the platform allows
+  it, a withdrawal notice is posted in the same conversation where it does
+  not, and an Agent Harbor surface's feed reports the delivery as
+  `retracted`. The request's `delivery.retraction` records which
+  (`deleted`, `notice`, `feed`).
+
+- `GET /api/v1/feedback-deliveries?channel={channel}&limit={n}`
+
+  The feedback feed of one of Agent Harbor's own surfaces (`launcher`,
+  `tray`, `webui`, `cli`): the deliveries live on that channel
+  (`delivered` or `failed`, on a pending request) plus retracted ones, so a
+  surface that shows an announcement also learns it was withdrawn. Newest
+  first; `limit` defaults to 100 and may not exceed 500. `channel` is
+  required.
+
+  ```json
+  {
+    "channel": "tray",
+    "items": [
+      {
+        "feedbackId": "fb-01HVZ6...",
+        "taskId": "01HVZ6...",
+        "type": "question",
+        "question": "Is this the checkout you had in mind?",
+        "status": "pending",
+        "delivery": {
+          "channel": "tray",
+          "mode": "announcement",
+          "needs": ["attachments", "annotation", "inline_reply"],
+          "unmet": ["attachments", "annotation", "inline_reply"],
+          "link": "https://ah.example/tasks/01HVZ6...?feedback=fb-01HVZ6...",
+          "state": "delivered",
+          "deliveredAt": "2026-05-12T10:00:00.000Z"
+        }
+      }
+    ]
+  }
   ```
 
 #### Milestone Progress

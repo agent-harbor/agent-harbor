@@ -342,6 +342,20 @@ pub trait TelegramApiClient: Send + Sync {
     /// Used as a sidecar to `getChatAdministrators` so callers can
     /// report `N admins / M members`.
     async fn get_chat_members_count(&self, chat_id: i64) -> Result<u32, TelegramApiError>;
+
+    /// `deleteMessage` — remove a message the bot sent. Used to retract the
+    /// announcement of a withdrawn feedback request
+    /// (`specs/Communication-Channels.md` § "Withdrawal retracts the
+    /// delivery"); see <https://core.telegram.org/bots/api#deletemessage>.
+    ///
+    /// The default refuses, so a client that has not implemented deletion
+    /// reports it rather than pretending the message is gone.
+    async fn delete_message(&self, chat_id: &str, message_id: i64) -> Result<(), TelegramApiError> {
+        let _ = (chat_id, message_id);
+        Err(TelegramApiError::Invalid(
+            "deleteMessage is not implemented by this Telegram client".to_string(),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +461,21 @@ impl TelegramApiClient for RealTelegramApiClient {
         // Telegram returns the full Message; we only need message_id.
         let message_id = value.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
         Ok(message_id)
+    }
+
+    async fn delete_message(&self, chat_id: &str, message_id: i64) -> Result<(), TelegramApiError> {
+        let url = self.endpoint("deleteMessage");
+        let body = serde_json::json!({ "chat_id": chat_id, "message_id": message_id });
+        let resp = self.client.post(&url).json(&body).send().await?;
+        // `result` is `true` on success; anything else is a refusal.
+        let deleted: bool = Self::decode_response(resp).await?;
+        if deleted {
+            Ok(())
+        } else {
+            Err(TelegramApiError::Invalid(format!(
+                "deleteMessage returned false for message {message_id} in chat {chat_id}"
+            )))
+        }
     }
 
     async fn set_webhook(
@@ -721,6 +750,8 @@ struct MockState {
     chat_administrators: Mutex<std::collections::HashMap<i64, Vec<ChatMember>>>,
     /// M7 Slice 2: scripted `getChatMembersCount` responses keyed by `chat_id`.
     chat_members_count: Mutex<std::collections::HashMap<i64, u32>>,
+    /// Every `delete_message` call, as `(chat_id, message_id)`, in order.
+    deleted: Mutex<Vec<(String, i64)>>,
 }
 
 impl MockTelegramApiClient {
@@ -738,6 +769,11 @@ impl MockTelegramApiClient {
     /// Snapshot of every `send_message` payload received so far.
     pub fn outbox(&self) -> Vec<SendMessage> {
         self.inner.outbox.lock().expect("mock outbox lock").clone()
+    }
+
+    /// Every `delete_message` call captured so far, as `(chat_id, message_id)`.
+    pub fn deleted_messages(&self) -> Vec<(String, i64)> {
+        self.inner.deleted.lock().expect("mock deleted lock").clone()
     }
 
     /// Drain the outbox, returning every captured `send_message` payload.
@@ -908,6 +944,15 @@ impl TelegramApiClient for MockTelegramApiClient {
         let id = (outbox.len() as i64) + 1;
         outbox.push(msg.clone());
         Ok(id)
+    }
+
+    async fn delete_message(&self, chat_id: &str, message_id: i64) -> Result<(), TelegramApiError> {
+        self.inner
+            .deleted
+            .lock()
+            .expect("mock deleted lock")
+            .push((chat_id.to_string(), message_id));
+        Ok(())
     }
 
     async fn set_webhook(

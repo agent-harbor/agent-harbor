@@ -258,6 +258,73 @@ impl<'a> TaskStore<'a> {
         row.as_ref().map(Self::map_row).transpose()
     }
 
+    /// Record the channel a task arrived on (`specs/Communication-Channels.md`
+    /// § "Channel Symmetry").
+    ///
+    /// `origin` is the JSON `ChannelOrigin` the creating surface declared. It
+    /// is written once, right after the task row, and every feedback request
+    /// the task raises copies it. Returns an error when no task of this
+    /// tenant has `id`.
+    pub async fn set_origin(&self, id: &TaskId, origin: &serde_json::Value) -> crate::Result<()> {
+        let origin_json = serde_json::to_string(origin)?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE tasks SET origin = {json_expression} \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?"
+            ),
+        );
+        let affected = sqlx::query(&sql)
+            .bind(&origin_json)
+            .bind(&id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Err(crate::Error::generic(format!(
+                "Cannot record the origin of task {}: no such task",
+                id.0
+            )));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The channel a task arrived on, as recorded by [`Self::set_origin`].
+    /// `None` when the task does not exist or predates recorded origins.
+    pub async fn origin(&self, id: &TaskId) -> crate::Result<Option<serde_json::Value>> {
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let projection = if is_postgres {
+            "CAST(origin AS TEXT)"
+        } else {
+            "origin"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection} AS origin FROM tasks \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(&id.0)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let origin: Option<String> = row.try_get(0)?;
+        origin.map(|text| serde_json::from_str(&text)).transpose().map_err(Into::into)
+    }
+
     /// Create a new task and return the created record.
     ///
     /// The task is automatically assigned to the tenant from the TenantContext.
@@ -3109,9 +3176,21 @@ pub struct FeedbackRequestRecord {
     /// human answered. Platform-Analytics PM0 attributes human-response latency
     /// to the RESPONDER via this column (not the task owner).
     pub responder_user_id: Option<String>,
+    /// The channel the request is delivered on: the JSON `ChannelOrigin` its
+    /// task arrived on, copied when the request was created. `None` only on
+    /// requests created before origins were recorded.
+    pub origin: Option<serde_json::Value>,
+    /// The JSON `FeedbackChannelDelivery` describing how the request was
+    /// delivered on its origin channel and whether that was retracted.
+    pub channel_delivery: Option<serde_json::Value>,
 }
 
 impl FeedbackRequestRecord {
+    /// The channel id of [`Self::origin`], when one is recorded.
+    pub fn origin_channel(&self) -> Option<&str> {
+        self.origin.as_ref()?.get("channel")?.as_str()
+    }
+
     /// Check if the feedback request is in a terminal state
     pub fn is_terminal(&self) -> bool {
         matches!(
@@ -3149,6 +3228,10 @@ pub struct CreateFeedbackRequestParams {
     pub timeout: Option<String>,
     /// Optional expiration timestamp
     pub expires_at: Option<String>,
+    /// The JSON `ChannelOrigin` the request is delivered on. The REST handler
+    /// refuses to create a request without one; it is optional here only so
+    /// the store can be exercised directly.
+    pub origin: Option<serde_json::Value>,
 }
 
 /// Parameters for updating a feedback request.
@@ -3169,6 +3252,8 @@ pub struct UpdateFeedbackRequestParams {
 /// Filter options for listing feedback requests.
 #[derive(Debug, Clone, Default)]
 pub struct FeedbackRequestFilter {
+    /// Filter by the channel the request is delivered on (its origin).
+    pub origin_channel: Option<String>,
     /// Filter by task ID
     pub task_id: Option<String>,
     /// Filter by status
@@ -3237,11 +3322,14 @@ impl<'a> FeedbackRequestStore<'a> {
              CAST(created_at AS TEXT) AS created_at, \
              CAST(updated_at AS TEXT) AS updated_at, \
              CAST(expires_at AS TEXT) AS expires_at, \
-             responder_user_id, delivery_operation_id"
+             responder_user_id, delivery_operation_id, \
+             CAST(origin AS TEXT) AS origin, \
+             CAST(channel_delivery AS TEXT) AS channel_delivery"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
-             created_at, updated_at, expires_at, responder_user_id, delivery_operation_id"
+             created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
+             origin, channel_delivery"
         }
     }
 
@@ -3315,6 +3403,13 @@ impl<'a> FeedbackRequestStore<'a> {
         let attachments_json =
             params.attachments.as_ref().map(serde_json::to_string).transpose()?;
         let context_json = params.context.as_ref().map(serde_json::to_string).transpose()?;
+        let origin_json = params.origin.as_ref().map(serde_json::to_string).transpose()?;
+        let origin_channel = params
+            .origin
+            .as_ref()
+            .and_then(|origin| origin.get("channel"))
+            .and_then(|channel| channel.as_str())
+            .map(str::to_string);
 
         let mut transaction = self.begin_operation().await?;
         let is_postgres = crate::db_time::conn_is_postgres(transaction.as_mut());
@@ -3333,11 +3428,13 @@ impl<'a> FeedbackRequestStore<'a> {
             INSERT INTO feedback_requests (
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
-                status, created_at, updated_at, expires_at
+                status, created_at, updated_at, expires_at,
+                origin, origin_channel
             )
             VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
                     {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
-                    {timestamp_expression}, {timestamp_expression})
+                    {timestamp_expression}, {timestamp_expression},
+                    {json_expression}, ?)
             RETURNING {projection},
                       NULL AS delivery_operation_state
             "#,
@@ -3357,6 +3454,8 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(&now)
             .bind(&now)
             .bind(&params.expires_at)
+            .bind(&origin_json)
+            .bind(&origin_channel)
             .fetch_one(&mut *transaction)
             .await?;
 
@@ -3532,7 +3631,11 @@ impl<'a> FeedbackRequestStore<'a> {
             sql.push_str(" AND session_id = ?");
         }
 
-        sql.push_str(" ORDER BY created_at DESC");
+        if filter.origin_channel.is_some() {
+            sql.push_str(" AND origin_channel = ?");
+        }
+
+        sql.push_str(" ORDER BY created_at DESC, id DESC");
 
         // LIMIT/OFFSET cannot use prepared statement parameters (database limitation)
         // Validate explicitly to prevent SQL injection
@@ -3570,6 +3673,10 @@ impl<'a> FeedbackRequestStore<'a> {
 
         if let Some(ref session_id) = filter.session_id {
             query = query.bind(session_id);
+        }
+
+        if let Some(ref origin_channel) = filter.origin_channel {
+            query = query.bind(origin_channel);
         }
 
         let rows = query.fetch_all(tx.as_mut()).await?;
@@ -3653,6 +3760,51 @@ impl<'a> FeedbackRequestStore<'a> {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Record how the request was delivered on its origin channel (the JSON
+    /// `FeedbackChannelDelivery`), replacing any earlier record.
+    ///
+    /// Independent of the request's status and of any durable answer-delivery
+    /// reservation: the channel delivery is the announcement side of the
+    /// request, and a retraction must be recordable on a request that was
+    /// just withdrawn.
+    pub async fn set_channel_delivery(
+        &self,
+        id: FeedbackRequestId,
+        delivery: &serde_json::Value,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        let delivery_json = serde_json::to_string(delivery)?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET channel_delivery = {json_expression} \
+                 WHERE id = ? AND org_id = {org_expression}"
+            ),
+        );
+        let affected = sqlx::query(&sql)
+            .bind(&delivery_json)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Err(crate::Error::generic(format!(
+                "Cannot record the channel delivery of feedback request {id}: no such request"
+            )));
+        }
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Delivered feedback request disappeared"))?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// Withdraw a feedback request (set status to withdrawn).
@@ -3796,7 +3948,7 @@ impl<'a> FeedbackRequestStore<'a> {
     /// id, task_id, feedback_type, question, options, attachments, context,
     /// session_id, content_dir, timeout, status, response, response_comment,
     /// created_at, updated_at, expires_at, responder_user_id,
-    /// delivery_operation_id, delivery_operation_state
+    /// delivery_operation_id, origin, channel_delivery, delivery_operation_state
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -3804,6 +3956,8 @@ impl<'a> FeedbackRequestStore<'a> {
         let context_str: Option<String> = row.try_get(6)?;
         let status_str: String = row.try_get(10)?;
         let response_str: Option<String> = row.try_get(11)?;
+        let origin_str: Option<String> = row.try_get(18)?;
+        let channel_delivery_str: Option<String> = row.try_get(19)?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -3825,7 +3979,9 @@ impl<'a> FeedbackRequestStore<'a> {
             expires_at: row.try_get(15)?,
             responder_user_id: row.try_get(16)?,
             delivery_operation_id: row.try_get(17)?,
-            delivery_operation_state: row.try_get(18)?,
+            origin: origin_str.and_then(|s| serde_json::from_str(&s).ok()),
+            channel_delivery: channel_delivery_str.and_then(|s| serde_json::from_str(&s).ok()),
+            delivery_operation_state: row.try_get(20)?,
         })
     }
 }
@@ -6156,6 +6312,7 @@ mod tests {
                 content_dir: Some("test/content".to_string()),
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6607,6 +6764,7 @@ mod tests {
                     content_dir: None,
                     timeout: None,
                     expires_at: None,
+                    origin: None,
                 })
                 .await
                 .unwrap_or_else(|err| {
@@ -6673,6 +6831,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6703,6 +6862,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6750,6 +6910,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6789,6 +6950,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6822,6 +6984,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6837,6 +7000,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6854,6 +7018,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6890,6 +7055,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6905,6 +7071,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6920,6 +7087,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6961,6 +7129,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -6976,6 +7145,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -7033,6 +7203,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .unwrap();
@@ -7069,6 +7240,8 @@ mod tests {
             responder_user_id: None,
             delivery_operation_id: None,
             delivery_operation_state: None,
+            origin: None,
+            channel_delivery: None,
         };
 
         assert!(!record.is_terminal());

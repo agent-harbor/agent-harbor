@@ -328,6 +328,7 @@ async fn record_ahr_session(
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     };
 
     let response = client.create_task(&request).await?;

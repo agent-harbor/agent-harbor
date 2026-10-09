@@ -11,8 +11,8 @@
 //! touching `api.telegram.org`.
 
 use crate::communication::{
-    ChannelCapabilities, ChannelError, ChannelMessage, ChannelStatus, CommunicationChannel,
-    ConversationContext, InboundMessage, MessageId, Urgency,
+    ChannelCapabilities, ChannelError, ChannelMessage, ChannelReceipt, ChannelStatus,
+    CommunicationChannel, ConversationContext, InboundMessage, MessageId, Urgency,
 };
 use ah_bot_manager::{
     RealTelegramApiClient, SendMessage, TelegramApiClient, TelegramApiError, Update,
@@ -301,6 +301,18 @@ impl TelegramChannel {
         messages
     }
 
+    /// Run one Bot API call to completion from the synchronous
+    /// [`CommunicationChannel`] surface.
+    fn block_on_api<T>(
+        &self,
+        call: impl std::future::Future<Output = Result<T, TelegramApiError>>,
+    ) -> Result<T, TelegramApiError> {
+        let rt = tokio::runtime::Handle::try_current().map_err(|_| {
+            TelegramApiError::Invalid("No tokio runtime available for Telegram HTTP request".into())
+        })?;
+        tokio::task::block_in_place(|| rt.block_on(call))
+    }
+
     /// Start background polling for inbound messages via `getUpdates`.
     pub fn start_polling(&self) -> (mpsc::Receiver<InboundMessage>, tokio::task::JoinHandle<()>) {
         let (tx, rx) = mpsc::channel(100);
@@ -334,6 +346,28 @@ impl TelegramChannel {
     }
 }
 
+/// Map a Bot API failure onto the channel error vocabulary.
+fn telegram_error_to_channel_error(operation: &str, error: TelegramApiError) -> ChannelError {
+    match error {
+        TelegramApiError::Http(err) => {
+            ChannelError::DeliveryFailed(format!("Telegram HTTP ({operation}): {err}"))
+        }
+        TelegramApiError::BotApi {
+            status,
+            description,
+        } => ChannelError::DeliveryFailed(format!(
+            "Telegram API returned {status} ({operation}): {description}"
+        )),
+        TelegramApiError::Invalid(err) => ChannelError::ConfigError(err),
+        // Sends should never observe Conflict (HTTP 409 is a
+        // `getUpdates`-only response); treat it as a delivery failure for
+        // diagnostic clarity.
+        TelegramApiError::Conflict(err) => ChannelError::DeliveryFailed(format!(
+            "Telegram getUpdates conflict surfaced on {operation}: {err}"
+        )),
+    }
+}
+
 impl CommunicationChannel for TelegramChannel {
     fn channel_type(&self) -> &str {
         "telegram"
@@ -345,6 +379,12 @@ impl CommunicationChannel for TelegramChannel {
             real_time: false,
             threading: false,
             file_attachments: false,
+            // Bot messages are formatted text; replies reach the chat
+            // dispatcher, not the feedback request.
+            annotation: false,
+            interactive_html: false,
+            variant_comparison: false,
+            inline_reply: false,
         }
     }
 
@@ -356,37 +396,49 @@ impl CommunicationChannel for TelegramChannel {
     }
 
     fn send(&self, message: &ChannelMessage) -> Result<MessageId, ChannelError> {
+        self.send_tracked(message).map(|receipt| receipt.message_id)
+    }
+
+    /// Send and keep Telegram's `message_id`, which is what
+    /// [`retract`](Self::retract) deletes.
+    fn send_tracked(&self, message: &ChannelMessage) -> Result<ChannelReceipt, ChannelError> {
         let payload = self.format_send_message(message);
         let api = self.api.clone();
-        let msg_id = message.id.clone();
-
-        let rt = tokio::runtime::Handle::try_current().map_err(|_| {
-            ChannelError::Other("No tokio runtime available for Telegram HTTP request".to_string())
-        })?;
-
-        tokio::task::block_in_place(|| {
-            rt.block_on(async {
-                match api.send_message(&payload).await {
-                    Ok(_) => Ok(msg_id),
-                    Err(TelegramApiError::Http(err)) => Err(ChannelError::DeliveryFailed(format!(
-                        "Telegram HTTP: {err}"
-                    ))),
-                    Err(TelegramApiError::BotApi {
-                        status,
-                        description,
-                    }) => Err(ChannelError::DeliveryFailed(format!(
-                        "Telegram API returned {status}: {description}"
-                    ))),
-                    Err(TelegramApiError::Invalid(err)) => Err(ChannelError::ConfigError(err)),
-                    // M3 sends should never observe Conflict (HTTP 409 is
-                    // a `getUpdates`-only response); treat it as a
-                    // delivery failure for diagnostic clarity.
-                    Err(TelegramApiError::Conflict(err)) => Err(ChannelError::DeliveryFailed(
-                        format!("Telegram getUpdates conflict surfaced on send: {err}"),
-                    )),
-                }
-            })
+        let chat_id = payload.chat_id.clone();
+        let platform_message_id = self
+            .block_on_api(async move { api.send_message(&payload).await })
+            .map_err(|error| telegram_error_to_channel_error("send", error))?;
+        let mut conversation = message.conversation.clone().unwrap_or_default();
+        conversation.conversation_id = chat_id;
+        conversation.channel_type = "telegram".to_string();
+        Ok(ChannelReceipt {
+            message_id: message.id.clone(),
+            platform_message_id: Some(platform_message_id.to_string()),
+            conversation: Some(conversation),
         })
+    }
+
+    /// Delete the message a receipt names (`deleteMessage`).
+    fn retract(&self, receipt: &ChannelReceipt) -> Result<(), ChannelError> {
+        let message_id = receipt
+            .platform_message_id
+            .as_deref()
+            .ok_or_else(|| {
+                ChannelError::Other("Telegram retraction needs the platform message id".to_string())
+            })?
+            .parse::<i64>()
+            .map_err(|error| {
+                ChannelError::Other(format!("Telegram message id is not numeric: {error}"))
+            })?;
+        let chat_id = receipt
+            .conversation
+            .as_ref()
+            .map(|conversation| conversation.conversation_id.clone())
+            .filter(|chat| !chat.is_empty())
+            .unwrap_or_else(|| self.chat_id.clone());
+        let api = self.api.clone();
+        self.block_on_api(async move { api.delete_message(&chat_id, message_id).await })
+            .map_err(|error| telegram_error_to_channel_error("delete", error))
     }
 
     fn subscribe(&self) -> Option<mpsc::Receiver<InboundMessage>> {

@@ -145,6 +145,12 @@ impl CommunicationChannel for SlackChannel {
             real_time: false,
             threading: true,
             file_attachments: false,
+            // An incoming webhook posts text: no drawing surface, no hosted
+            // HTML, and no route that turns a reply into a feedback answer.
+            annotation: false,
+            interactive_html: false,
+            variant_comparison: false,
+            inline_reply: false,
         }
     }
 

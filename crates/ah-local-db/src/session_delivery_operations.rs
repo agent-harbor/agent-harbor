@@ -2809,6 +2809,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: Some("1970-01-01T00:00:00.000Z".to_string()),
+                origin: None,
             })
             .await
             .expect("create feedback source");
@@ -3229,6 +3230,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .expect("create projection feedback request");
@@ -3915,6 +3917,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await
             .expect("create DB-failure feedback request");

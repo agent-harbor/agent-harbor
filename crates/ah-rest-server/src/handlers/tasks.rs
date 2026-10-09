@@ -993,6 +993,11 @@ pub async fn create_task(
     // was dropped", so every other guard stayed sound and none of them fired.
     crate::budget::refuse_unknown_agent_harbor_labels(&request.labels)
         .map_err(ServerError::BadRequest)?;
+    // The channel this task arrived on (`specs/Communication-Channels.md`
+    // § "Channel Symmetry"). Validated before any side effect; recorded on the
+    // task row right after it exists, and copied onto every feedback request
+    // the task raises so the request returns where the user started the work.
+    let task_origin = crate::feedback_channels::task_origin_from_request(request.origin.as_ref())?;
     let ceiling =
         crate::budget::BudgetCeiling::from_request(request.budget.as_ref()).map_err(|detail| {
             ServerError::BadRequest(format!("the task's spend ceiling is unusable: {detail}"))
@@ -1283,6 +1288,8 @@ pub async fn create_task(
         tracing::error!(error = %e, task_id = %task_id, "Failed to create task record");
         ServerError::Internal(format!("Failed to create task: {}", e))
     })?;
+    crate::feedback_channels::record_task_origin(&state, &tenant_ctx, &task_id, &task_origin)
+        .await?;
 
     // Register task-associated context files (the new typed listing,
     // distinct from the prompt-context `contextFiles` field). The

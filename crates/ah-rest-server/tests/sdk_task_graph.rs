@@ -190,6 +190,7 @@ async fn create_task(server: &RunningServer, workspace: &Path) -> anyhow::Result
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     };
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
     let created: CreateTaskResponse = client.create_task(&request).await?;

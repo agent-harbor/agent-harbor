@@ -744,6 +744,7 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     };
 
     let response = client.create_task(&request).await?;
@@ -1122,6 +1123,7 @@ async fn cross_client_resume_claude_to_grok() -> Result<()> {
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     };
 
     let response = client.create_task(&request).await?;

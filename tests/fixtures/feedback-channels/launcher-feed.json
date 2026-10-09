@@ -1,0 +1,27 @@
+{
+  "channel": "launcher",
+  "items": [
+    {
+      "feedbackId": "FEEDBACK_ID",
+      "taskId": "TASK_ID",
+      "type": "options",
+      "question": "Which checkout layout should we build?",
+      "status": "pending",
+      "delivery": {
+        "channel": "launcher",
+        "mode": "request",
+        "needs": [
+          "attachments",
+          "annotation",
+          "interactive_html",
+          "variant_comparison",
+          "inline_reply"
+        ],
+        "unmet": [],
+        "link": "http://ah.test/tasks/TASK_ID?feedback=FEEDBACK_ID",
+        "state": "delivered",
+        "deliveredAt": "<deliveredAt>"
+      }
+    }
+  ]
+}

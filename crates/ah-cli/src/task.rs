@@ -919,6 +919,28 @@ fn launched_workspace_path(planned_path: &Path, launched_working_dirs: &[PathBuf
         .unwrap_or_else(|| planned_path.to_path_buf())
 }
 
+/// Record that a task whose row the CLI writes itself (a local `ah task`
+/// launch, an `ah review` run) arrived on the CLI channel.
+///
+/// Tasks created over REST record their origin in the server's `create_task`
+/// handler. A row written straight into the local database never passes
+/// through it, and a task without a recorded origin cannot raise feedback
+/// requests: the server refuses them rather than guess where the user is
+/// (`specs/Communication-Channels.md` § "Channel Symmetry").
+pub(crate) async fn record_cli_task_origin(
+    tasks: &ah_local_db::TaskStore<'_>,
+    task_id: &ah_local_db::TaskId,
+) -> Result<()> {
+    let origin = serde_json::to_value(ah_rest_api_contract::ChannelOrigin::surface(
+        ah_rest_api_contract::builtin_channel::CLI,
+    ))
+    .context("Failed to encode the CLI task origin")?;
+    tasks
+        .set_origin(task_id, &origin)
+        .await
+        .with_context(|| format!("Failed to record the origin of task {}", task_id.0))
+}
+
 impl TaskCreateArgs {
     const BROWSER_AUTOMATION_DISABLED_ERROR: &'static str =
         "Browser automation is disabled for this release; this path is intentionally blocked";
@@ -1116,6 +1138,11 @@ impl TaskCreateArgs {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            // Tasks started here arrived on the CLI channel, so their
+            // feedback requests return to it (Communication-Channels.md).
+            origin: Some(ah_rest_api_contract::ChannelOrigin::surface(
+                ah_rest_api_contract::builtin_channel::CLI,
+            )),
         }
     }
 
@@ -1818,6 +1845,7 @@ impl TaskCreateArgs {
                 })
                 .await
                 .context("Failed to create task record")?;
+            record_cli_task_origin(&task_store, &task_id).await?;
             task_store
                 .update(
                     &task_id,

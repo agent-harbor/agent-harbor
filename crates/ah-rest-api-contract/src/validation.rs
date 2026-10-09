@@ -185,6 +185,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
@@ -244,6 +245,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         };
 
         assert!(validate_create_task_request(&request).is_err());
@@ -352,6 +354,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -649,6 +652,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());

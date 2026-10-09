@@ -2311,6 +2311,46 @@
         ],
         "description": "One structured scope atom, never a glob, shell command, or arbitrary JSON.\n\nProject paths use portable, case-sensitive `/` components. Absolute paths,\ndot components, backslashes, device names, and platform-ambiguous characters\nare rejected instead of being rewritten into a potentially broader grant."
       },
+      "ChannelCapability": {
+        "type": "string",
+        "description": "One thing a surface can do for a feedback request.\n\nA channel declares the capabilities it has; a request needs some of them.\nA request is served in full on a channel only when the channel has every\ncapability the request needs.",
+        "enum": [
+          "rich_content",
+          "attachments",
+          "annotation",
+          "interactive_html",
+          "variant_comparison",
+          "inline_reply"
+        ]
+      },
+      "ChannelOrigin": {
+        "type": "object",
+        "description": "The channel a task arrived on.\n\n`channel` is the channel identifier (one of [`builtin_channel`] or a\nthird-party `channel_type()`); `conversationId` / `threadId` locate the\nconversation on a chat channel so the request returns to the same chat and\nthread rather than to the channel at large.",
+        "required": [
+          "channel"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "Channel identifier, e.g. `launcher`, `webui`, `telegram`."
+          },
+          "conversationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Platform conversation the task arrived in (a Telegram chat id, a Slack\nchannel id, ...). Absent for Agent Harbor's own surfaces."
+          },
+          "threadId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Platform thread or message the task arrived on, so the request is\nthreaded under it."
+          }
+        },
+        "additionalProperties": false
+      },
       "Concurrency": {
         "type": "object",
         "description": "Bounded process concurrency. Cross-session sharing is not expressible.",
@@ -2721,6 +2761,17 @@
             },
             "description": "Options for multiple choice (required when type is \"options\")"
           },
+          "origin": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChannelOrigin",
+                "description": "The channel to deliver the request on. Normally omitted: the request\nis routed back to the channel its task arrived on, which the server\ncopies onto the request at creation. An explicit origin is for a task\nwhose origin was never recorded; a request with neither is refused,\nnever defaulted (`specs/Communication-Channels.md` § \"Channel\nSymmetry\")."
+              }
+            ]
+          },
           "question": {
             "type": "string",
             "description": "The question or message to present to the user"
@@ -2755,6 +2806,17 @@
           "links"
         ],
         "properties": {
+          "delivery": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackChannelDelivery",
+                "description": "How the request was delivered on that channel."
+              }
+            ]
+          },
           "id": {
             "type": "string",
             "description": "Unique identifier for the created feedback request"
@@ -2762,6 +2824,17 @@
           "links": {
             "$ref": "#/components/schemas/FeedbackLinks",
             "description": "Links to related resources"
+          },
+          "origin": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChannelOrigin",
+                "description": "The channel recorded on the request: the channel its task arrived on."
+              }
+            ]
           },
           "status": {
             "$ref": "#/components/schemas/FeedbackStatus",
@@ -3278,6 +3351,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "origin": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChannelOrigin",
+                "description": "The channel this task arrived on (`specs/Communication-Channels.md`\n§ \"Channel Symmetry\").\n\nThe surface that submitted the task declares itself here — the\nlauncher, the WebUI, the CLI, or a chat channel together with the\nconversation the task came from. It is recorded on the task and copied\nonto every feedback request the task raises, so the request returns\nwhere the user started the work. A request that omits it arrived on\nthe REST API channel and is recorded as `rest_api`.\n\n```json\n{ \"origin\": { \"channel\": \"telegram\", \"conversationId\": \"-1001\", \"threadId\": \"42\" } }\n```"
+              }
             ]
           },
           "output": {
@@ -4992,6 +5076,87 @@
           "url"
         ]
       },
+      "FeedbackChannelDelivery": {
+        "type": "object",
+        "description": "The record of a feedback request's delivery on its origin channel.",
+        "required": [
+          "channel",
+          "mode",
+          "needs",
+          "unmet",
+          "link",
+          "state",
+          "deliveredAt"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "The channel that carried the delivery (always the origin channel)."
+          },
+          "deliveredAt": {
+            "type": "string",
+            "description": "When the delivery was made (ISO 8601)."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why delivery (or retraction) failed."
+          },
+          "link": {
+            "type": "string",
+            "description": "A surface that serves the request in full (the Agent Harbor app /\nWebUI task page, focused on this request)."
+          },
+          "mode": {
+            "$ref": "#/components/schemas/FeedbackDeliveryMode",
+            "description": "Served in full, or announced with a link."
+          },
+          "needs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChannelCapability"
+            },
+            "description": "What the request needs from a surface (see [`feedback_surface_needs`])."
+          },
+          "platformMessageId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Platform message id of the delivery, when the channel reports one;\nthis is what a retraction deletes."
+          },
+          "retractedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the delivery was retracted (ISO 8601)."
+          },
+          "retraction": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackRetraction",
+                "description": "How the retraction removed the delivery."
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/FeedbackDeliveryState",
+            "description": "Delivery lifecycle state."
+          },
+          "unmet": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ChannelCapability"
+            },
+            "description": "The subset of `needs` the channel lacks. Empty exactly when `mode` is\n`request`."
+          }
+        }
+      },
       "FeedbackContentFile": {
         "type": "object",
         "description": "Metadata for a file stored under a feedback content directory.",
@@ -5080,6 +5245,103 @@
             "description": "Stored file metadata."
           }
         }
+      },
+      "FeedbackDeliveryFeed": {
+        "type": "object",
+        "description": "`GET /api/v1/feedback-deliveries?channel=...` response: what one of Agent\nHarbor's own surfaces (launcher, tray, WebUI, CLI) has to show.",
+        "required": [
+          "channel",
+          "items"
+        ],
+        "properties": {
+          "channel": {
+            "type": "string",
+            "description": "The channel the feed belongs to."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FeedbackDeliveryFeedItem"
+            },
+            "description": "Deliveries that are live (`delivered` or `failed` on a pending\nrequest) or `retracted`, newest first."
+          }
+        }
+      },
+      "FeedbackDeliveryFeedItem": {
+        "type": "object",
+        "description": "One entry of a channel's feedback feed.",
+        "required": [
+          "feedbackId",
+          "taskId",
+          "type",
+          "question",
+          "status",
+          "delivery"
+        ],
+        "properties": {
+          "delivery": {
+            "$ref": "#/components/schemas/FeedbackChannelDelivery",
+            "description": "The delivery on this channel."
+          },
+          "feedbackId": {
+            "type": "string",
+            "description": "Feedback request id."
+          },
+          "question": {
+            "type": "string",
+            "description": "The question, as the agent wrote it."
+          },
+          "status": {
+            "$ref": "#/components/schemas/FeedbackStatus",
+            "description": "Current request status."
+          },
+          "taskId": {
+            "type": "string",
+            "description": "Task that raised the request."
+          },
+          "type": {
+            "$ref": "#/components/schemas/FeedbackType",
+            "description": "Request type."
+          }
+        }
+      },
+      "FeedbackDeliveryFeedQuery": {
+        "type": "object",
+        "description": "Query for `GET /api/v1/feedback-deliveries`.",
+        "properties": {
+          "channel": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Channel identifier (required)."
+          },
+          "limit": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Maximum number of items (default 100, at most 500)."
+          }
+        }
+      },
+      "FeedbackDeliveryMode": {
+        "type": "string",
+        "description": "How a request was put in front of the user on its origin channel.",
+        "enum": [
+          "request",
+          "announcement"
+        ]
+      },
+      "FeedbackDeliveryState": {
+        "type": "string",
+        "description": "Lifecycle of a delivery on its channel.",
+        "enum": [
+          "delivered",
+          "retracted",
+          "failed"
+        ]
       },
       "FeedbackFilterQuery": {
         "type": "object",
@@ -5256,6 +5518,17 @@
             "type": "string",
             "description": "Timestamp when this request was created (ISO 8601 format)"
           },
+          "delivery": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackChannelDelivery",
+                "description": "How the request was delivered on its origin channel, and whether that\ndelivery has been retracted."
+              }
+            ]
+          },
           "delivery_operation_id": {
             "type": [
               "string",
@@ -5295,6 +5568,17 @@
             },
             "description": "Options for multiple choice (if type is \"options\")"
           },
+          "origin": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ChannelOrigin",
+                "description": "The channel recorded on the request when it was created: the channel\nits task arrived on. Absent only on requests created before origins\nwere recorded."
+              }
+            ]
+          },
           "question": {
             "type": "string",
             "description": "The question or message presented to the user"
@@ -5333,6 +5617,15 @@
             "description": "Timestamp when this request was last updated (ISO 8601 format)"
           }
         }
+      },
+      "FeedbackRetraction": {
+        "type": "string",
+        "description": "How a retraction removed a delivery from its channel.",
+        "enum": [
+          "deleted",
+          "notice",
+          "feed"
+        ]
       },
       "FeedbackStatus": {
         "type": "string",

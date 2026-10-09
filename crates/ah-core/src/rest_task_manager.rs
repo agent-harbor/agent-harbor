@@ -827,6 +827,11 @@ where
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            // Tasks started here arrived on the CLI channel, so their
+            // feedback requests return to it (Communication-Channels.md).
+            origin: Some(ah_rest_api_contract::ChannelOrigin::surface(
+                ah_rest_api_contract::builtin_channel::CLI,
+            )),
         };
 
         // Make the API call

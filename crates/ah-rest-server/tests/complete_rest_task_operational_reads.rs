@@ -430,6 +430,7 @@ fn task_request(workspace: &Path, budget_total: Option<f64>) -> CreateTaskReques
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     }
 }
 

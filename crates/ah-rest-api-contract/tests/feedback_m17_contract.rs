@@ -58,6 +58,7 @@ fn test_feedback_contract_round_trips_all_types() {
             content_dir: None,
             timeout: Some("30m".to_string()),
             expires_at: Some("2026-05-14T12:30:00Z".to_string()),
+            origin: None,
         },
         CreateFeedbackRequest {
             feedback_type: FeedbackType::Options,
@@ -69,6 +70,7 @@ fn test_feedback_contract_round_trips_all_types() {
             content_dir: None,
             timeout: Some("24h".to_string()),
             expires_at: Some("2026-05-15T12:00:00Z".to_string()),
+            origin: None,
         },
         CreateFeedbackRequest {
             feedback_type: FeedbackType::Confirmation,
@@ -80,6 +82,7 @@ fn test_feedback_contract_round_trips_all_types() {
             content_dir: None,
             timeout: None,
             expires_at: None,
+            origin: None,
         },
         CreateFeedbackRequest {
             feedback_type: FeedbackType::Information,
@@ -91,6 +94,7 @@ fn test_feedback_contract_round_trips_all_types() {
             content_dir: None,
             timeout: None,
             expires_at: None,
+            origin: None,
         },
         CreateFeedbackRequest {
             feedback_type: FeedbackType::CustomForm,
@@ -102,6 +106,7 @@ fn test_feedback_contract_round_trips_all_types() {
             content_dir: Some("custom-form".to_string()),
             timeout: Some("PT45M".to_string()),
             expires_at: Some("2026-05-14T13:00:00Z".to_string()),
+            origin: None,
         },
     ];
 
@@ -138,6 +143,8 @@ fn test_feedback_contract_round_trips_all_types() {
             respond: "/api/v1/tasks/task-1/feedback/fb-1/respond".to_string(),
             content: Some("/api/v1/tasks/task-1/feedback/fb-1/content/".to_string()),
         },
+        origin: None,
+        delivery: None,
     };
     let response_json = serde_json::to_value(&response).expect("serialize feedback response");
     assert_eq!(response_json["taskId"], "task-1");
@@ -312,6 +319,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
         content_dir: Some("compare".to_string()),
         timeout: None,
         expires_at: None,
+        origin: None,
     };
     create.validate_contract().expect("variant comparison request is valid");
     let create_json = serde_json::to_value(&create).unwrap();
@@ -419,6 +427,8 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
             respond: "/api/v1/tasks/task-1/feedback/fb-1/respond".to_string(),
             content: Some("/api/v1/tasks/task-1/feedback/fb-1/content/".to_string()),
         },
+        origin: None,
+        delivery: None,
     };
     let recorded_round_trip: FeedbackResponse =
         serde_json::from_value(serde_json::to_value(&recorded).unwrap()).unwrap();

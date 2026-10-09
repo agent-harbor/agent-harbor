@@ -2527,6 +2527,21 @@ pub struct CreateTaskRequest {
     pub extras: Option<ExtrasRequest>,
     #[serde(skip_serializing_if = "HashMap::is_empty", default)]
     pub labels: HashMap<String, String>,
+    /// The channel this task arrived on (`specs/Communication-Channels.md`
+    /// § "Channel Symmetry").
+    ///
+    /// The surface that submitted the task declares itself here — the
+    /// launcher, the WebUI, the CLI, or a chat channel together with the
+    /// conversation the task came from. It is recorded on the task and copied
+    /// onto every feedback request the task raises, so the request returns
+    /// where the user started the work. A request that omits it arrived on
+    /// the REST API channel and is recorded as `rest_api`.
+    ///
+    /// ```json
+    /// { "origin": { "channel": "telegram", "conversationId": "-1001", "threadId": "42" } }
+    /// ```
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub origin: Option<crate::channels::ChannelOrigin>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub webhooks: Vec<WebhookConfig>,
     /// Fleet configuration for multi-OS execution.
@@ -7890,9 +7905,29 @@ pub struct CreateFeedbackRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub expires_at: Option<String>,
+
+    /// The channel to deliver the request on. Normally omitted: the request
+    /// is routed back to the channel its task arrived on, which the server
+    /// copies onto the request at creation. An explicit origin is for a task
+    /// whose origin was never recorded; a request with neither is refused,
+    /// never defaulted (`specs/Communication-Channels.md` § "Channel
+    /// Symmetry").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::channels::ChannelOrigin>,
 }
 
 impl CreateFeedbackRequest {
+    /// What this request needs from the surface that serves it
+    /// ([`crate::channels::feedback_surface_needs`]).
+    pub fn surface_needs(&self) -> Vec<crate::channels::ChannelCapability> {
+        crate::channels::feedback_surface_needs(
+            self.feedback_type,
+            self.attachments.as_deref(),
+            self.options.as_deref(),
+            self.content_dir.as_deref(),
+        )
+    }
+
     /// Validate feedback-type-specific request fields that cannot be expressed
     /// with field-level validators alone.
     pub fn validate_contract(&self) -> Result<(), String> {
@@ -7941,6 +7976,10 @@ impl CreateFeedbackRequest {
                     return Err(format!("Duplicate feedback attachment id: {id}"));
                 }
             }
+        }
+
+        if let Some(origin) = &self.origin {
+            origin.validate()?;
         }
 
         Ok(())
@@ -8511,6 +8550,12 @@ pub struct CreateFeedbackResponse {
     pub status: FeedbackStatus,
     /// Links to related resources
     pub links: FeedbackLinks,
+    /// The channel recorded on the request: the channel its task arrived on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::channels::ChannelOrigin>,
+    /// How the request was delivered on that channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<crate::channels::FeedbackChannelDelivery>,
 }
 
 /// Links for feedback request resources.
@@ -8598,6 +8643,15 @@ pub struct FeedbackResponse {
     pub expires_at: Option<String>,
     /// Links to related resources
     pub links: FeedbackLinks,
+    /// The channel recorded on the request when it was created: the channel
+    /// its task arrived on. Absent only on requests created before origins
+    /// were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::channels::ChannelOrigin>,
+    /// How the request was delivered on its origin channel, and whether that
+    /// delivery has been retracted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<crate::channels::FeedbackChannelDelivery>,
 }
 
 /// Response body for listing feedback requests.

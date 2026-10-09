@@ -585,6 +585,7 @@ fn remote_rest_create_task_request_for_session(
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     })
 }
 
@@ -10094,6 +10095,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -10219,6 +10221,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -10407,6 +10410,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -10603,6 +10607,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -10711,6 +10716,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
         let cleanup_launcher = RecordingCleanupImageLauncher::new();
@@ -11304,6 +11310,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         }
     }
 
@@ -11817,6 +11824,7 @@ mod tests {
                 content_dir: None,
                 timeout: None,
                 expires_at: None,
+                origin: None,
             })
             .await?;
 
@@ -14408,6 +14416,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         };
 
         // Create a session (mimicking what the REST handler does).
@@ -14617,6 +14626,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id: None,
             requires: Vec::new(),
+            origin: None,
         }
     }
 

@@ -154,6 +154,7 @@ fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     }
 }
 

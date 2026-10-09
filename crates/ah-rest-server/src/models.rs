@@ -4305,6 +4305,7 @@ mod tests {
             allow_desktop_sharing: false,
             parent_session_id,
             requires: Vec::new(),
+            origin: None,
         }
     }
 

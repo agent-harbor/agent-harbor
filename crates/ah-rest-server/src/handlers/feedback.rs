@@ -14,6 +14,10 @@
 //! - GET /api/v1/tasks/{id}/feedback/{fid}/content - List feedback content
 //! - GET/PUT/DELETE /api/v1/tasks/{id}/feedback/{fid}/content/*path - Manage feedback content
 //! - GET /api/v1/feedback-client.js - Serve custom-form iframe helper
+//! - GET /api/v1/feedback-deliveries?channel= - A surface's feedback feed
+//!
+//! Every request is delivered on the channel its task arrived on, and its
+//! delivery is retracted when it is withdrawn; see [`crate::feedback_channels`].
 
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::file_content::raw_file_response;
@@ -26,9 +30,11 @@ use ah_local_db::{
 };
 use ah_rest_api_contract::{
     CreateFeedbackRequest, CreateFeedbackResponse, FeedbackAttachment, FeedbackContentFile,
-    FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackFilterQuery, FeedbackLinks,
-    FeedbackListResponse, FeedbackResponse, FeedbackType, RespondToFeedbackRequest,
-    RespondToFeedbackResponse, SessionEvent, SessionLogLevel, WithdrawFeedbackResponse,
+    FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackDeliveryFeed,
+    FeedbackDeliveryFeedItem, FeedbackDeliveryFeedQuery, FeedbackDeliveryState,
+    FeedbackFilterQuery, FeedbackLinks, FeedbackListResponse, FeedbackResponse, FeedbackType,
+    RespondToFeedbackRequest, RespondToFeedbackResponse, SessionEvent, SessionLogLevel,
+    WithdrawFeedbackResponse,
 };
 use axum::{
     Extension, Json,
@@ -217,6 +223,8 @@ fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResponse {
         updated_at: record.updated_at.clone(),
         expires_at: record.expires_at.clone(),
         links,
+        origin: crate::feedback_channels::recorded_origin(record),
+        delivery: crate::feedback_channels::recorded_delivery(record),
     }
 }
 
@@ -390,12 +398,83 @@ fn response_with_feedback_client_headers(mut response: Response) -> Response {
     response
 }
 
+/// Where a feedback request's content lives.
+///
+/// Agent-Feedback § "Two ways to populate the directory": an agent that shares
+/// this server's filesystem writes into its workspace's
+/// `.ah/feedback/{taskId}/{feedbackId}/`, and a remote agent uploads with
+/// `PUT .../content/{path}`. Delivery must not depend on where the session
+/// runs (`specs/Communication-Channels.md` § "Remote sessions"), so when the
+/// asking session is on another executor — or the task has no workspace on
+/// this server at all — uploads go to a server-held store instead of a path
+/// that only means something on the executor, and files the agent wrote in
+/// its own workspace there are read through the executor.
+struct FeedbackContentLocation {
+    /// Directory on this server's filesystem that holds the content.
+    root: PathBuf,
+    /// The asking session, when it runs on another executor. Files missing
+    /// from `root` are read from that session's workspace.
+    remote_session_id: Option<String>,
+}
+
+/// The server-held feedback content store: beside the server's SQLite
+/// database, or beside its recordings when the database is not a file.
+fn server_feedback_content_store(state: &AppState) -> ServerResult<PathBuf> {
+    let configured = state.config.database_path.trim();
+    let database_file = configured
+        .strip_prefix("sqlite://")
+        .or_else(|| configured.strip_prefix("sqlite:"))
+        .unwrap_or(configured);
+    let is_file = !database_file.is_empty()
+        && database_file != ":memory:"
+        && !database_file.contains("://")
+        && !database_file.starts_with("postgres");
+    if is_file {
+        if let Some(parent) = FsPath::new(database_file).parent() {
+            if !parent.as_os_str().is_empty() {
+                return Ok(parent.join("feedback-content"));
+            }
+        }
+    }
+    if let Some(recordings) = state.config.recordings_dir.as_ref() {
+        return Ok(recordings
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(|parent| parent.join("feedback-content"))
+            .unwrap_or_else(|| recordings.join("feedback-content")));
+    }
+    Err(ServerError::NotImplemented(
+        "feedback content for a session without a workspace on this server needs a persistent \
+         server data directory (a file database_path or recordings_dir)"
+            .to_string(),
+    ))
+}
+
+/// The asking session's id when it is routed to another executor.
+async fn remote_feedback_session(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    record: &FeedbackRequestRecord,
+) -> Option<String> {
+    let session_id = record.session_id.as_deref()?;
+    state.executor_session_router.as_ref()?;
+    // The router's legacy fallback trusts its caller to have established
+    // ownership; a feedback row's session id is agent-supplied, so check it.
+    crate::handlers::sessions::require_tenant_session(state, tenant_ctx, session_id)
+        .await
+        .ok()?;
+    match crate::handlers::sessions::route_verified_session(state, tenant_ctx, session_id).await? {
+        crate::executor_routing::ExecutorRoute::Executor { .. } => Some(session_id.to_string()),
+        crate::executor_routing::ExecutorRoute::Local => None,
+    }
+}
+
 async fn feedback_content_root(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
     feedback_id: &str,
-) -> ServerResult<(FeedbackRequestRecord, PathBuf)> {
+) -> ServerResult<(FeedbackRequestRecord, FeedbackContentLocation)> {
     let fid = parse_feedback_id(feedback_id)?;
     let feedback_store = FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx);
     let record = feedback_store
@@ -412,16 +491,121 @@ async fn feedback_content_root(
         .get(&TaskId(task_id.to_string()))
         .await?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))?;
-    let workspace_path = task.workspace_path.ok_or_else(|| {
-        ServerError::BadRequest("Feedback content requires a task workspace_path".to_string())
-    })?;
+    let remote_session_id = remote_feedback_session(state, tenant_ctx, &record).await;
+    let base = match (&remote_session_id, task.workspace_path) {
+        (None, Some(workspace_path)) => PathBuf::from(workspace_path).join(".ah").join("feedback"),
+        _ => server_feedback_content_store(state)?.join(tenant_ctx.org_id().as_str()),
+    };
+    let root = base.join(task_id).join(feedback_id);
+    Ok((
+        record,
+        FeedbackContentLocation {
+            root,
+            remote_session_id,
+        },
+    ))
+}
 
-    let root = PathBuf::from(workspace_path)
-        .join(".ah")
-        .join("feedback")
-        .join(task_id)
-        .join(feedback_id);
-    Ok((record, root))
+/// Serve a content file the agent wrote in its own workspace on another
+/// executor, through that executor (`ReadSessionFile`).
+///
+/// The content type comes from this server's trusted extension table, never
+/// from the executor, and the same CSP applies as for local content.
+async fn serve_remote_feedback_content(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    task_id: &str,
+    feedback_id: &str,
+    raw_path: &str,
+    headers: &HeaderMap,
+) -> ServerResult<Response> {
+    let relative = normalize_feedback_content_path(raw_path)?;
+    let content_type = feedback_content_type(&relative)?;
+    let route = crate::handlers::sessions::route_verified_session(state, tenant_ctx, session_id)
+        .await
+        .ok_or_else(|| ServerError::NotFound("Feedback content not found".to_string()))?;
+    let scope = crate::executor_presence::PresenceScope::for_request(
+        state.config.deployment_mode,
+        tenant_ctx.org_id().as_str(),
+    );
+    let Some(crate::executor_routing::DispatchDecision::Dispatch {
+        executor_id,
+        executor_session_id,
+        client,
+    }) = crate::handlers::sessions::resolve_session_file_dispatch(state, &route, &scope).await?
+    else {
+        return Err(ServerError::NotFound(
+            "Feedback content not found".to_string(),
+        ));
+    };
+    let workspace_relative = format!(
+        ".ah/feedback/{task_id}/{feedback_id}/{}",
+        relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")
+    );
+    let payload = client
+        .read_session_file(executor_session_id, workspace_relative)
+        .await
+        .map_err(|error| {
+            crate::handlers::sessions::map_pull_error("read_session_file", &executor_id, error)
+        })?;
+    if payload.size_bytes > FEEDBACK_CONTENT_FILE_LIMIT_BYTES {
+        return Err(ServerError::PayloadTooLarge(format!(
+            "Feedback content file exceeds {FEEDBACK_CONTENT_FILE_LIMIT_BYTES} bytes"
+        )));
+    }
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    let bytes = B64.decode(&payload.bytes_b64).map_err(|error| {
+        ServerError::Internal(format!(
+            "executor {executor_id} returned non-base64 feedback content: {error}"
+        ))
+    })?;
+    if bytes.len() as u64 > FEEDBACK_CONTENT_FILE_LIMIT_BYTES {
+        return Err(ServerError::PayloadTooLarge(format!(
+            "Feedback content file exceeds {FEEDBACK_CONTENT_FILE_LIMIT_BYTES} bytes"
+        )));
+    }
+    let size = bytes.len() as u64;
+    let etag = format!("W/\"{size}-{}\"", payload.snapshot_id);
+    let response = raw_file_response(headers, bytes, content_type, size, &[("etag", etag)])?;
+    Ok(response_with_feedback_content_headers(
+        response,
+        FEEDBACK_CONTENT_CACHE_CONTROL,
+    ))
+}
+
+/// Serve `raw_path` from the request's content: the local root first, then,
+/// for a session on another executor, that session's workspace.
+async fn serve_feedback_content_from(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    feedback_id: &str,
+    location: FeedbackContentLocation,
+    raw_path: String,
+    headers: HeaderMap,
+) -> ServerResult<Response> {
+    let local = serve_feedback_content_path_blocking(
+        headers.clone(),
+        location.root.clone(),
+        raw_path.clone(),
+    )
+    .await;
+    match (local, location.remote_session_id) {
+        (Err(ServerError::NotFound(_)), Some(session_id)) => {
+            serve_remote_feedback_content(
+                state,
+                tenant_ctx,
+                &session_id,
+                task_id,
+                feedback_id,
+                &raw_path,
+                &headers,
+            )
+            .await
+        }
+        (result, _) => result,
+    }
 }
 
 fn io_to_server_error(err: std::io::Error, action: &str) -> ServerError {
@@ -605,6 +789,20 @@ pub async fn create_feedback_for_task(
 ) -> ServerResult<Json<CreateFeedbackResponse>> {
     request.validate_contract().map_err(ServerError::BadRequest)?;
 
+    // The request returns on the channel its task arrived on. The origin is
+    // resolved now and stored on the request, so delivery and retraction read
+    // a recorded fact; a task with no recorded origin is refused rather than
+    // given one (specs/Communication-Channels.md § "Channel Symmetry").
+    let origin = crate::feedback_channels::resolve_feedback_origin(
+        &state,
+        &tenant_ctx,
+        &task_id,
+        request.origin.as_ref(),
+    )
+    .await?;
+    let origin_json = serde_json::to_value(&origin)
+        .map_err(|e| ServerError::Internal(format!("Failed to serialize origin: {e}")))?;
+
     // Convert options from Vec<FeedbackOption> to serde_json::Value
     let options_json = serialize_optional_json(request.options.as_ref(), "options")?;
     let attachments_json = serialize_optional_json(request.attachments.as_ref(), "attachments")?;
@@ -620,10 +818,19 @@ pub async fn create_feedback_for_task(
         content_dir: request.content_dir.clone(),
         timeout: request.timeout.clone(),
         expires_at: request.expires_at.clone(),
+        origin: Some(origin_json),
     };
 
     let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
     let record = store.create(&params).await?;
+    let record = crate::feedback_channels::deliver(
+        &state,
+        &tenant_ctx,
+        &record,
+        &origin,
+        request.surface_needs(),
+    )
+    .await?;
 
     let id_str = record.id.0.to_string();
     let attachments = request.attachments.as_deref();
@@ -640,6 +847,8 @@ pub async fn create_feedback_for_task(
         task_id,
         status: db_to_contract_status(&record.status),
         links,
+        origin: Some(origin),
+        delivery: crate::feedback_channels::recorded_delivery(&record),
     }))
 }
 
@@ -670,6 +879,7 @@ pub async fn list_feedback_for_task(
         status: status_filter,
         feedback_type: type_filter,
         session_id: filters.session_id.clone(),
+        origin_channel: None,
         limit: filters.limit,
         offset: filters.offset,
     };
@@ -964,6 +1174,9 @@ pub async fn withdraw_feedback(
     }
 
     let record = store.withdraw(fid).await?;
+    // A stale announcement sends the user to a request that no longer exists:
+    // take it off whichever channel carried it.
+    let record = crate::feedback_channels::retract(&state, &tenant_ctx, record).await?;
 
     Ok(Json(WithdrawFeedbackResponse {
         id: record.id.0.to_string(),
@@ -971,6 +1184,68 @@ pub async fn withdraw_feedback(
         status: db_to_contract_status(&record.status),
         message: Some("Feedback request withdrawn successfully".to_string()),
     }))
+}
+
+/// Default and maximum page sizes of a surface feed.
+const FEEDBACK_FEED_DEFAULT_LIMIT: i64 = 100;
+const FEEDBACK_FEED_MAX_LIMIT: i64 = 500;
+
+/// The feedback feed of one channel: what that surface has to show.
+///
+/// GET /api/v1/feedback-deliveries?channel=tray
+///
+/// Agent Harbor's own surfaces (launcher, tray, WebUI, CLI) read their
+/// deliveries here. Items are the deliveries live on the channel — delivered
+/// or failed, on a pending request — plus retracted ones, so a surface that
+/// shows an announcement also learns that it was withdrawn and removes it.
+/// Deliveries of answered or expired requests are omitted.
+pub async fn list_feedback_deliveries(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Query(query): Query<FeedbackDeliveryFeedQuery>,
+) -> ServerResult<Json<FeedbackDeliveryFeed>> {
+    let channel = query
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .filter(|channel| !channel.is_empty())
+        .ok_or_else(|| ServerError::BadRequest("the 'channel' query parameter is required".into()))?
+        .to_string();
+    ah_rest_api_contract::ChannelOrigin::surface(&channel)
+        .validate()
+        .map_err(ServerError::BadRequest)?;
+    let limit = query.limit.unwrap_or(FEEDBACK_FEED_DEFAULT_LIMIT);
+    if !(1..=FEEDBACK_FEED_MAX_LIMIT).contains(&limit) {
+        return Err(ServerError::BadRequest(format!(
+            "limit must be between 1 and {FEEDBACK_FEED_MAX_LIMIT}"
+        )));
+    }
+
+    let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
+    let records = store
+        .list(&FeedbackRequestFilter {
+            origin_channel: Some(channel.clone()),
+            limit: Some(limit),
+            ..FeedbackRequestFilter::default()
+        })
+        .await?;
+    let items = records
+        .iter()
+        .filter_map(|record| {
+            let delivery = crate::feedback_channels::recorded_delivery(record)?;
+            let live = record.is_pending() && delivery.state != FeedbackDeliveryState::Retracted;
+            let retracted = delivery.state == FeedbackDeliveryState::Retracted;
+            (live || retracted).then(|| FeedbackDeliveryFeedItem {
+                feedback_id: record.id.0.to_string(),
+                task_id: record.task_id.clone(),
+                feedback_type: db_to_contract_feedback_type(&record.feedback_type),
+                question: record.question.clone(),
+                status: db_to_contract_status(&record.status),
+                delivery,
+            })
+        })
+        .collect();
+    Ok(Json(FeedbackDeliveryFeed { channel, items }))
 }
 
 /// List files in a feedback content directory.
@@ -981,9 +1256,9 @@ pub async fn list_feedback_content(
     State(state): State<AppState>,
     Path((task_id, feedback_id)): Path<(String, String)>,
 ) -> ServerResult<Response> {
-    let (_record, root) =
+    let (_record, location) =
         feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
-    let list = content_list_response_blocking(task_id, feedback_id, root).await?;
+    let list = content_list_response_blocking(task_id, feedback_id, location.root).await?;
     let response = Json(list).into_response();
     Ok(response_with_feedback_content_headers(
         response,
@@ -1014,11 +1289,11 @@ pub async fn serve_feedback_content_index(
     Path((task_id, feedback_id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    let (_record, root) =
+    let (_record, location) =
         feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
     let accept = headers.get(ACCEPT).and_then(|value| value.to_str().ok()).unwrap_or_default();
     if accept.contains("application/json") {
-        let list = content_list_response_blocking(task_id, feedback_id, root).await?;
+        let list = content_list_response_blocking(task_id, feedback_id, location.root).await?;
         let response = Json(list).into_response();
         return Ok(response_with_feedback_content_headers(
             response,
@@ -1026,7 +1301,16 @@ pub async fn serve_feedback_content_index(
         ));
     }
 
-    serve_feedback_content_path_blocking(headers, root, "index.html".to_string()).await
+    serve_feedback_content_from(
+        &state,
+        &tenant_ctx,
+        &task_id,
+        &feedback_id,
+        location,
+        "index.html".to_string(),
+        headers,
+    )
+    .await
 }
 
 /// Serve one feedback content file.
@@ -1038,9 +1322,18 @@ pub async fn serve_feedback_content(
     Path((task_id, feedback_id, path)): Path<(String, String, String)>,
     headers: HeaderMap,
 ) -> ServerResult<Response> {
-    let (_record, root) =
+    let (_record, location) =
         feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
-    serve_feedback_content_path_blocking(headers, root, path).await
+    serve_feedback_content_from(
+        &state,
+        &tenant_ctx,
+        &task_id,
+        &feedback_id,
+        location,
+        path,
+        headers,
+    )
+    .await
 }
 
 /// Run the blocking stat + read for [`serve_feedback_content_path`] on a
@@ -1094,8 +1387,9 @@ pub async fn put_feedback_content(
     Path((task_id, feedback_id, path)): Path<(String, String, String)>,
     body: Bytes,
 ) -> ServerResult<Json<FeedbackContentPutResponse>> {
-    let (_record, root) =
+    let (_record, location) =
         feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
+    let root = location.root;
     let (relative_path, absolute_path) = content_file_path(&root, &path)?;
     feedback_content_type(&absolute_path)?;
 
@@ -1162,9 +1456,9 @@ pub async fn delete_feedback_content(
     State(state): State<AppState>,
     Path((task_id, feedback_id, path)): Path<(String, String, String)>,
 ) -> ServerResult<StatusCode> {
-    let (_record, root) =
+    let (_record, location) =
         feedback_content_root(&state, &tenant_ctx, &task_id, &feedback_id).await?;
-    let (_relative_path, absolute_path) = content_file_path(&root, &path)?;
+    let (_relative_path, absolute_path) = content_file_path(&location.root, &path)?;
     // The stat + unlink are blocking fs I/O; run them on a blocking thread so
     // the async worker is not stalled.
     tokio::task::spawn_blocking(move || {
@@ -1188,4 +1482,189 @@ pub async fn serve_feedback_client_js() -> Response<Body> {
     )
         .into_response();
     response_with_feedback_client_headers(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_local_db::{CreateTaskParams, TaskId, TaskStore};
+    use ah_rest_api_contract::{ChannelOrigin, FeedbackDeliveryMode, builtin_channel};
+
+    /// A server state over an in-memory database with two tasks: one that
+    /// recorded the launcher as its origin when it was created, and one
+    /// created before origins were recorded.
+    async fn origin_fixture() -> (AppState, TenantContext) {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let state = deps.into_state();
+        let tenant = TenantContext::default();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Origin org', 'origin-org', \
+             'active') ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .expect("seed org");
+        let tasks = TaskStore::for_database(state.db.as_ref(), &tenant);
+        for task_id in ["task-from-launcher", "task-without-origin"] {
+            tasks
+                .create(&CreateTaskParams {
+                    id: Some(TaskId(task_id.to_string())),
+                    prompt: "origin fixture".to_string(),
+                    workspace_path: None,
+                    created_by_user_id: None,
+                })
+                .await
+                .expect("create task");
+        }
+        crate::feedback_channels::record_task_origin(
+            &state,
+            &tenant,
+            "task-from-launcher",
+            &ChannelOrigin::surface(builtin_channel::LAUNCHER),
+        )
+        .await
+        .expect("record the launcher origin");
+        (state, tenant)
+    }
+
+    fn question(origin: Option<ChannelOrigin>) -> CreateFeedbackRequest {
+        let mut request: CreateFeedbackRequest = serde_json::from_value(serde_json::json!({
+            "type": "question",
+            "question": "Which layout did you mean?",
+        }))
+        .expect("question request parses");
+        request.origin = origin;
+        request
+    }
+
+    async fn create(
+        state: &AppState,
+        tenant: &TenantContext,
+        task_id: &str,
+        request: CreateFeedbackRequest,
+    ) -> ServerResult<CreateFeedbackResponse> {
+        create_feedback_for_task(
+            Extension(tenant.clone()),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(request),
+        )
+        .await
+        .map(|Json(response)| response)
+    }
+
+    async fn feed(state: &AppState, tenant: &TenantContext, channel: &str) -> Vec<String> {
+        let Json(feed) = list_feedback_deliveries(
+            Extension(tenant.clone()),
+            State(state.clone()),
+            Query(FeedbackDeliveryFeedQuery {
+                channel: Some(channel.to_string()),
+                limit: None,
+            }),
+        )
+        .await
+        .expect("feed");
+        feed.items.into_iter().map(|item| item.feedback_id).collect()
+    }
+
+    /// Creating a feedback request stores the channel the task arrived on, and
+    /// a request created with no origin is refused rather than defaulted.
+    ///
+    /// The accepted request carries its task's recorded origin on the stored
+    /// row and is delivered on that channel's feed. The task's origin is then
+    /// changed underneath it, and the request still reports — and is still
+    /// delivered on — the origin it recorded at creation. The refused case is
+    /// the same call on a task with no recorded origin: `400`, and no row is
+    /// written. Fails if the origin is reconstructed at delivery time, where
+    /// the information has already been lost.
+    ///
+    /// @tag ah-rest-server
+    /// @spec specs/Communication-Channels.md
+    /// @spec specs/Agent-Feedback.md
+    #[tokio::test]
+    async fn test_the_originating_channel_is_recorded_on_the_request_rather_than_inferred() {
+        let (state, tenant) = origin_fixture().await;
+        let launcher = ChannelOrigin::surface(builtin_channel::LAUNCHER);
+
+        let created = create(&state, &tenant, "task-from-launcher", question(None))
+            .await
+            .expect("a task with a recorded origin accepts feedback requests");
+        assert_eq!(created.origin.as_ref(), Some(&launcher));
+        let delivery = created.delivery.as_ref().expect("the request was delivered");
+        assert_eq!(delivery.channel, builtin_channel::LAUNCHER);
+        assert_eq!(delivery.mode, FeedbackDeliveryMode::Request);
+
+        // Recorded on the request row itself.
+        let fid = parse_feedback_id(&created.id).expect("numeric feedback id");
+        let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant);
+        let row = store.get(fid).await.expect("read").expect("row exists");
+        assert_eq!(row.origin_channel(), Some(builtin_channel::LAUNCHER));
+
+        // The task's origin changes after the request was raised. A request
+        // that looked its origin up at delivery time would follow the change;
+        // the recorded one does not.
+        crate::feedback_channels::record_task_origin(
+            &state,
+            &tenant,
+            "task-from-launcher",
+            &ChannelOrigin::surface(builtin_channel::WEBUI),
+        )
+        .await
+        .expect("change the task origin");
+        let Json(read_back) = get_feedback(
+            Extension(tenant.clone()),
+            State(state.clone()),
+            Path(("task-from-launcher".to_string(), created.id.clone())),
+        )
+        .await
+        .expect("get feedback");
+        assert_eq!(read_back.origin.as_ref(), Some(&launcher));
+        assert_eq!(
+            feed(&state, &tenant, builtin_channel::LAUNCHER).await,
+            vec![created.id.clone()]
+        );
+        assert!(feed(&state, &tenant, builtin_channel::WEBUI).await.is_empty());
+
+        // Same call, a task with no recorded origin: refused, nothing written.
+        let refused = create(&state, &tenant, "task-without-origin", question(None)).await;
+        assert!(
+            matches!(&refused, Err(ServerError::BadRequest(message)) if message.contains("no recorded origin")),
+            "a request with no origin must be refused, got {refused:?}"
+        );
+        assert!(store.list_by_task("task-without-origin").await.expect("list").is_empty());
+
+        // The refusal is about the missing origin and nothing else: naming one
+        // explicitly is accepted and recorded as given.
+        let tray = ChannelOrigin::surface(builtin_channel::TRAY);
+        let explicit = create(
+            &state,
+            &tenant,
+            "task-without-origin",
+            question(Some(tray.clone())),
+        )
+        .await
+        .expect("an explicit origin is accepted");
+        assert_eq!(explicit.origin, Some(tray));
+    }
+
+    /// A request for a task the tenant does not have is `404`, with or
+    /// without an explicit origin, and writes nothing: the missing thing is
+    /// the task, not its channel.
+    #[tokio::test]
+    async fn a_request_for_an_unknown_task_is_not_found_rather_than_originless() {
+        let (state, tenant) = origin_fixture().await;
+        for origin in [None, Some(ChannelOrigin::surface(builtin_channel::TRAY))] {
+            let result = create(&state, &tenant, "no-such-task", question(origin.clone())).await;
+            assert!(
+                matches!(&result, Err(ServerError::TaskNotFound(id)) if id == "no-such-task"),
+                "origin={origin:?}: expected TaskNotFound, got {result:?}"
+            );
+        }
+        let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant);
+        assert!(store.list_by_task("no-such-task").await.expect("list").is_empty());
+    }
 }

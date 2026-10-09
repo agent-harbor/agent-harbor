@@ -98,6 +98,12 @@ mod channel_impl {
                 real_time: true,
                 threading: false,
                 file_attachments: false,
+                annotation: false,
+                interactive_html: false,
+                variant_comparison: false,
+                // `send` is a TTS stub and spoken answers are not bound to
+                // feedback requests, so a request cannot be answered here.
+                inline_reply: false,
             }
         }
 

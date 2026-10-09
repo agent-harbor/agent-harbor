@@ -841,6 +841,7 @@ async fn rest_feedback_rejection_keeps_response_and_history_pending_atomically()
             content_dir: None,
             timeout: None,
             expires_at: None,
+            origin: None,
         })
         .await
         .expect("create feedback request");
@@ -948,6 +949,7 @@ async fn concurrent_exact_feedback_response_reports_the_in_flight_operation() {
             content_dir: None,
             timeout: None,
             expires_at: None,
+            origin: None,
         })
         .await
         .expect("create feedback request");

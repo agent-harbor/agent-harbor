@@ -368,6 +368,17 @@ host (the typical hosted-platform setup), the agent uploads files via
 REST: `PUT /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/{path}`.
 The server writes them to the on-disk path and serves them the same way.
 
+**Where the server keeps content.** For a local session the content root is
+the task workspace's `.ah/feedback/{taskId}/{feedbackId}/`. When the asking
+session (`sessionId`) runs on another executor, or the task has no workspace
+on the server, that path means nothing on the server, so uploads go to a
+server-held store instead (beside the server's database), and a file the
+agent wrote filesystem-direct in its own workspace on the executor is served
+by reading it through the executor (`ReadSessionFile`), with the server's own
+content type and CSP. Either way the request's content is reachable from the
+user's surface without the agent knowing where it runs
+([Communication-Channels.md §Remote sessions](Communication-Channels.md#remote-sessions)).
+
 The TaskOrchestrationSDK (and AgentHarborSDK) hides the distinction — callers always pass a local
 path or an inline string; the SDK uploads if needed.
 
@@ -519,13 +530,29 @@ above.
                                                 milestone file audit trail
 ```
 
+**Delivery on the originating channel.** Creation records the request's
+origin: the channel its task arrived on, copied from the task (or given
+explicitly as `origin`). A request with neither is refused, never defaulted.
+The server then delivers the request on that channel — in full when the
+channel has every capability the request needs, otherwise as an announcement
+that names what is missing and links to a surface that serves the request
+(the WebUI / Agent Harbor app task page) — and records the delivery on the
+request (`delivery`). An annotated request on a channel without a drawing
+surface is therefore announced with a link, not shown as a picture the user
+cannot mark. See
+[Communication-Channels.md §Channel Symmetry](Communication-Channels.md#channel-symmetry).
+
 Error / timeout branches:
 
 - The agent supplies a `timeout` when creating the request. After it
   elapses, the server transitions the request to `expired` and emits a
   `feedback_expired` SSE event.
 - The agent (or supervisor) can withdraw a pending request via
-  `DELETE /api/v1/tasks/{taskId}/feedback/{feedbackId}`.
+  `DELETE /api/v1/tasks/{taskId}/feedback/{feedbackId}`. Withdrawal retracts
+  the delivery from the channel that carried it — the platform message is
+  deleted where possible, a withdrawal notice is posted where not, and an
+  Agent Harbor surface's feed marks it retracted — so no announcement is left
+  pointing at a request that no longer exists.
 - The user can dismiss the iframe (`ah.feedback.cancel`) without
   submitting. The request stays `pending` and can be answered later.
 
@@ -562,7 +589,8 @@ Content-Type: application/json
   "contentDir"?: "string (workspace-relative path)",
   "timeout"?: "24h" | "30m" | ISO-8601 duration,
   "sessionId"?: "01HVZ6...",
-  "context"?: { /* arbitrary JSON the WebUI can use for grouping */ }
+  "context"?: { /* arbitrary JSON the WebUI can use for grouping */ },
+  "origin"?: { "channel": "launcher" }   // normally omitted: copied from the task
 }
 
 → 201 Created
@@ -577,9 +605,15 @@ Content-Type: application/json
     "content": "/api/v1/tasks/{tid}/feedback/{fid}/content/"  // present iff contentDir is set or type is custom_form
   },
   "createdAt": "2026-05-12T10:00:00Z",
-  "expiresAt": "2026-05-13T10:00:00Z"
+  "expiresAt": "2026-05-13T10:00:00Z",
+  "origin": { "channel": "launcher" },        // the channel recorded on the request
+  "delivery": { "channel": "launcher", "mode": "request", "needs": [...], "unmet": [], "link": "...", "state": "delivered", ... }
 }
 ```
+
+`origin` and `delivery` are described in
+[Communication-Channels.md §Channel Symmetry](Communication-Channels.md#channel-symmetry);
+a task with no recorded origin and a request without `origin` is `400`.
 
 ### 2. Upload content files (optional, remote agents)
 
@@ -811,9 +845,10 @@ it as a timeline.
 - [Long-Horizon-Task-Execution.md §Human Feedback Integration](Long-Horizon-Task-Execution.md#human-feedback-integration)
   — where in the loop driver feedback is created and consumed; rich
   content preparation guidelines.
-- [Communication-Channels.md](Communication-Channels.md) — how feedback
-  notifications are routed to the user's active channel (Slack, Telegram,
-  voice).
+- [Communication-Channels.md](Communication-Channels.md) — channel
+  symmetry: a request returns on the channel its task arrived on, served in
+  full or announced with a link according to the channel's capabilities,
+  and retracted on withdrawal.
 - [Task-Orchestration-SDK.md](Task-Orchestration-SDK.md) — the SDK
   surface that exposes `feedback.ask` / `feedback.queue` to the Manager
   Agent.

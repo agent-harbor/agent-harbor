@@ -217,6 +217,7 @@ async fn create_task(
         context_files: None,
         task_context_files: None,
         requires: Vec::new(),
+        origin: None,
     };
 
     let response = rest_client
@@ -424,6 +425,7 @@ async fn create_task_with_parent(
         context_files: None,
         task_context_files: None,
         requires: Vec::new(),
+        origin: None,
     };
 
     let response = rest_client
@@ -1069,6 +1071,7 @@ async fn create_agent_harbor_task(
         context_files: None,
         task_context_files: None,
         requires: Vec::new(),
+        origin: None,
     };
 
     let response = rest_client

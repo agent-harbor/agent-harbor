@@ -1,0 +1,62 @@
+{
+  "announced": {
+    "channel": "tray",
+    "items": [
+      {
+        "feedbackId": "FEEDBACK_ID",
+        "taskId": "TASK_ID",
+        "type": "question",
+        "question": "Is this the checkout you had in mind?",
+        "status": "pending",
+        "delivery": {
+          "channel": "tray",
+          "mode": "announcement",
+          "needs": [
+            "attachments",
+            "annotation",
+            "inline_reply"
+          ],
+          "unmet": [
+            "attachments",
+            "annotation",
+            "inline_reply"
+          ],
+          "link": "http://ah.test/tasks/TASK_ID?feedback=FEEDBACK_ID",
+          "state": "delivered",
+          "deliveredAt": "<deliveredAt>"
+        }
+      }
+    ]
+  },
+  "retracted": {
+    "channel": "tray",
+    "items": [
+      {
+        "feedbackId": "FEEDBACK_ID",
+        "taskId": "TASK_ID",
+        "type": "question",
+        "question": "Is this the checkout you had in mind?",
+        "status": "withdrawn",
+        "delivery": {
+          "channel": "tray",
+          "mode": "announcement",
+          "needs": [
+            "attachments",
+            "annotation",
+            "inline_reply"
+          ],
+          "unmet": [
+            "attachments",
+            "annotation",
+            "inline_reply"
+          ],
+          "link": "http://ah.test/tasks/TASK_ID?feedback=FEEDBACK_ID",
+          "state": "retracted",
+          "deliveredAt": "<deliveredAt>",
+          "retractedAt": "<retractedAt>",
+          "retraction": "feed"
+        }
+      }
+    ]
+  }
+}

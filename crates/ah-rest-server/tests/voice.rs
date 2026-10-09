@@ -2369,6 +2369,7 @@ fn seed_session_request(workspace_path: &str) -> CreateTaskRequest {
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     }
 }
 

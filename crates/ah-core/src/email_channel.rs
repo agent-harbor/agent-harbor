@@ -104,6 +104,12 @@ impl CommunicationChannel for EmailChannel {
             real_time: false,
             threading: true,
             file_attachments: true,
+            // Mail clients render HTML and attachments but run no scripts and
+            // offer no drawing surface; replies are not bound to feedback.
+            annotation: false,
+            interactive_html: false,
+            variant_comparison: false,
+            inline_reply: false,
         }
     }
 

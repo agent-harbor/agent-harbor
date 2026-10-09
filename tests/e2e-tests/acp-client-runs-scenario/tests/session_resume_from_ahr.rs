@@ -490,6 +490,7 @@ async fn session_resume_claude_code_from_ahr() -> Result<()> {
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     };
 
     let response = client.create_task(&request).await?;
@@ -905,6 +906,7 @@ async fn ahr_to_claude_session_file_structure() -> Result<()> {
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     };
 
     let response = client.create_task(&request).await?;

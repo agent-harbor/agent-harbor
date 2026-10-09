@@ -2180,6 +2180,7 @@ fn timeline_task_request(org_id: &str, workspace: &std::path::Path) -> CreateTas
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     }
 }
 

@@ -210,6 +210,7 @@ fn make_request() -> CreateTaskRequest {
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
+        origin: None,
     }
 }
 
@@ -266,6 +267,7 @@ async fn seed_session_and_feedback(
             content_dir: None,
             timeout: None,
             expires_at: None,
+            origin: None,
         })
         .await
         .expect("create feedback")

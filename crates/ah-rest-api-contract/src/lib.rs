@@ -7,6 +7,7 @@
 //! as specified in REST-Service.md. These types are shared between
 //! the mock server, production server, and REST client implementations.
 
+pub mod channels;
 pub mod cross_agent_messaging;
 pub mod domain;
 pub mod error;
@@ -24,6 +25,7 @@ pub mod types;
 pub mod validation;
 
 pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
+pub use channels::*;
 pub use cross_agent_messaging::*;
 pub use domain::*;
 pub use error::*;
@@ -264,6 +266,15 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackContentFile,
             FeedbackContentListResponse,
             FeedbackContentPutResponse,
+            ChannelOrigin,
+            ChannelCapability,
+            FeedbackDeliveryMode,
+            FeedbackDeliveryState,
+            FeedbackRetraction,
+            FeedbackChannelDelivery,
+            FeedbackDeliveryFeedItem,
+            FeedbackDeliveryFeed,
+            FeedbackDeliveryFeedQuery,
             suggestions::SuggestionStatus,
             suggestions::Suggestion,
             suggestions::SubmitSuggestionRequest,

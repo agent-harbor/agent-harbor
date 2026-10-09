@@ -303,7 +303,20 @@ impl ReviewRunSessions {
                 })
                 .await
             {
-                Ok(_) => Some(self.run_id.clone()),
+                Ok(_) => {
+                    // A run arrived on the CLI channel; without a recorded
+                    // origin its reviewers could not raise feedback requests.
+                    if let Err(error) = crate::task::record_cli_task_origin(&tasks, &task_id).await
+                    {
+                        warn!(
+                            component = "ah-cli",
+                            operation = "review_session",
+                            run_id = %self.run_id,
+                            "could not record the review run's origin channel: {error:#}"
+                        );
+                    }
+                    Some(self.run_id.clone())
+                }
                 Err(error) => {
                     // Not fatal, and not silent: the session row is still worth
                     // writing without a task, because the id resolving matters
@@ -1239,6 +1252,47 @@ mod tests {
                  `specs/Task-Resource-Management.md` §6 forbids"
             );
         }
+    }
+
+    /// A run's task row records that it arrived on the CLI channel.
+    ///
+    /// The row is written straight into the local database, never through
+    /// the REST `create_task` handler that records an origin for REST-created
+    /// tasks. Without one, the server refuses every feedback request the
+    /// run's agents raise, because a request is delivered on the channel its
+    /// task arrived on and is never defaulted to another
+    /// (`specs/Communication-Channels.md` § "Channel Symmetry"). Fails if a
+    /// CLI-written task row has no recorded origin.
+    ///
+    /// @tag ah-cli
+    /// @spec specs/Communication-Channels.md
+    #[tokio::test]
+    async fn a_cli_run_records_the_cli_as_its_task_origin() {
+        let run_id = "6f1e5b0e-0000-4000-8000-000000000006";
+        let directory = tempfile::tempdir().expect("a temp dir for the session database");
+        let path = directory.path().join("daemon.sqlite");
+        let runs = ReviewRunSessions::with_database_path(&path, run_id)
+            .await
+            .expect("open a review run's session database");
+        let reviewers = vec!["security".to_string()];
+        runs.register_run(
+            "Codebase review over all tracked files",
+            &directory.path().join("checkout"),
+            AgentSoftware::Claude,
+            &reviewers,
+        )
+        .await;
+
+        let tenant = TenantContext::default();
+        let database =
+            ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("reopen the ledger");
+        let origin = TaskStore::new(database.pool(), &tenant)
+            .origin(&TaskId::from_string(run_id.to_string()))
+            .await
+            .expect("read the task origin");
+        assert_eq!(origin, Some(serde_json::json!({ "channel": "cli" })));
     }
 
     /// The sweep settles only what is unsettled: a reviewer that already
