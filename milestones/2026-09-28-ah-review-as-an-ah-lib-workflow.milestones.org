@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 is done: `ah review changes|codebase` is the ah-lib loop ah-lib/loops/review-fan-out.ts, driven through `ah exec review` and the hidden `ah review step <op>` plumbing; a project overrides it with loops/review-fan-out.mjs in an ah-lib overlay the operator names (--ah-lib-overlay) or trusts (AH_REVIEW_TRUST_PROJECT_LOOP=1 for the repository's .ah/ah-lib-overlay), and a reviewed repository can run no code through it unasked; the Rust loop body is gone (crates/ah-cli/tests/review_is_a_workflow.rs). The conformance suite passes 7 of 7 against it (`just test-rust-package review-conformance`, AH_REVIEW_CONFORMANCE_REQUIRE_COW=1 on hosts with the ZFS dataset and privileged snapshots daemon). Start M3: give the loop-mode matrix an isolated-working-copy scenario (tests/loop-modes/review_isolated.rs) that fails when collection is removed — now a one-place mutation, `collectBranches` in ah-lib/loops/review-isolation.ts. No CI lane runs the conformance suite on Linux yet.
+  :next_steps: M2 is done: `ah review changes|codebase` is the ah-lib loop ah-lib/loops/review-fan-out.ts, run as a daemon-backed workflow task whose reviewers it launches through the orchestration SDK (no review-specific plumbing command remains); a project overrides it with loops/review-fan-out.mjs in an ah-lib overlay the operator names (--ah-lib-overlay) or trusts (AH_REVIEW_TRUST_PROJECT_LOOP=1 for the repository's .ah/ah-lib-overlay), and a reviewed repository can run no code through it unasked; the Rust loop body is gone (crates/ah-cli/tests/review_is_a_workflow.rs). The conformance suite passes 7 of 7 against it (`just test-rust-package review-conformance`, AH_REVIEW_CONFORMANCE_REQUIRE_COW=1 on hosts with the ZFS dataset and privileged snapshots daemon). Start M3: give the loop-mode matrix an isolated-working-copy scenario (tests/loop-modes/review_isolated.rs) that fails when collection is removed — now a one-place mutation, `collectBranches` in ah-lib/loops/review-isolation.ts. No CI lane runs the conformance suite on Linux yet.
   :last_updated: 2026-10-09
   :current_milestone: M3
   :executive_summary: Finishes the M8-M11 ah-lib migration by moving `ah review`'s reviewer-driving loop out of Rust, which is the last such loop still implemented twice and which had already drifted -- losing reviewer branch collection -- exactly as the spec warns a second implementation will.
@@ -189,9 +189,10 @@
       =ah-lib/workflows/review.ts= hands the terminal to
       =ah-lib/loops/review-fan-out.ts=
     - [X] Reviewer prompts and overlays keep working exactly as now, since projects
-      already depend on =.ah/ah-lib-overlay= — prompts are still rendered by the
-      same =AhLib= code (now behind =ah review step prepare=), with the project
-      overlay resolved by the dispatcher and handed to every step
+      already depend on =.ah/ah-lib-overlay= — prompts are rendered by the loop
+      (=ah-lib/loops/review-prompts.ts=, ported with its tests from the Rust
+      renderer) through the same overlay chain, resolved by the dispatcher and
+      handed to the loop
     - [X] The loop is overridable per project, which is the property the migration
       exists to deliver — =loops/review-fan-out.mjs= in an ah-lib overlay the
       operator names (=--ah-lib-overlay=) or trusts (the repository's
@@ -199,6 +200,12 @@
       with the shipped loop's policy hooks and building blocks handed to it
     - [X] The Rust loop body is deleted, not left beside it — a dormant duplicate is
       how the drift recurs; guarded by =crates/ah-cli/tests/review_is_a_workflow.rs=
+    - [X] And no side channel replaces it: the run is a daemon-backed workflow task
+      (=ExecArgs::for_workflow=) whose reviewers the loop launches through the
+      orchestration SDK (=sdk.spawnSession=, the fan-out core shared with
+      =ah implement='s review round); the hidden =ah review step= plumbing and the
+      17,168-line =review/machinery.rs= are deleted, the SDK and daemon gained
+      the launch envelope, spawn workspaces and the supervisor channel they needed
     - [X] =ah review merge=, =cleanup= and =cleanup-orphans= keep their contracts
       (unchanged commands; the conformance suite's conflict case drives
       =ah review cleanup= against a manifest the TypeScript loop wrote)
@@ -206,7 +213,7 @@
 *** Verification
     - test_name: test_the_conformance_suite_passes_against_the_ah_lib_loop
       description: The M1 suite, unchanged, against the migrated command. This is the migration's definition of done
-      status: passing 2026-10-09; 7 of 7 cases (in-place, worktree x5, cow-overlay on ZFS, run with AH_REVIEW_CONFORMANCE_REQUIRE_COW=1). No case, expectation or checker in =cases.rs= / =run.rs= changed; =subject.rs= gained the =ah_lib_loop()= constructor and a precondition probe
+      status: passing 2026-10-09 against the SDK architecture (reviewers launched by the daemon); 2 tests, 7 of 7 cases (in-place, worktree x5, cow-overlay on ZFS, run with AH_REVIEW_CONFORMANCE_REQUIRE_COW=1). No case, expectation or checker in =cases.rs= changed; =run.rs= gained only fixture plumbing — each run starts a daemon of its own in its fenced home (=review_harness::PrivateDaemon=, stopped on drop), because the daemon now launches the reviewers with the environment it was started with; =subject.rs= keeps the =ah_lib_loop()= constructor and precondition probe
       file: tests/e2e-tests/review-conformance/mod.rs
       vacuity_guard: Before any case runs, =ReviewImplementation::assert_is_the_ah_lib_loop= runs =ah --ah-lib-overlay <scratch>/.ah/ah-lib-overlay review codebase --dry-run= in a scratch repository whose =loops/review-fan-out.mjs= there records its argv and delegates to the shipped loop, and requires both the record and the shipped loop's plan in the output — so a binary whose review never reaches the ah-lib loop fails by name instead of passing the suite about the wrong implementation. M1's per-case guards (every reviewer ran exactly once, scripted commits moved HEAD, the cow-overlay object store differs from the caller's) are unchanged
 
@@ -217,10 +224,10 @@
       falsifying_mutation: Re-run by the M2 review, each mutation of =ah-lib/loops/review-fan-out.ts= restored byte-identically (sha256 checked). (1) The loop entry ignores the project loop the dispatcher named (=main= drops =--project-loop=): the test fails ("the router ran the project loop: expected false to be true"), and so does "refuses a project loop that exports nothing to run". (2) =runReviewFanOut= ignores the policy it is handed: the test fails on "the project loop runs one reviewer at a time: expected 2 to be 1". The control half of the same test runs a prompts-only overlay (reviewer prompt and project fragment both demanding sequential review and human-settled conflicts) and asserts it changes neither concurrency (peak 2) nor the conflict mode (=smart=)
 
     - test_name: test_no_rust_review_loop_body_remains
-      description: The command's loop body is gone from crates/ah-cli, leaving argument parsing and dispatch. Guards against the duplication this plan exists to remove
+      description: The command's loop body is gone from crates/ah-cli, leaving argument parsing, dispatch, the run's record and the public merge/cleanup/milestone commands — and no side channel replaces it: no review-specific subcommand beyond the known six, a daemon-backed hand-off (=ExecArgs::for_workflow= with the launch envelope; =without_daemon= only under =if …dry_run…=), and nothing under =crate::review= launching an agent, preparing a workspace or opening a pane itself. Guards against the duplication this plan exists to remove
       status: passing 2026-10-09
       file: crates/ah-cli/tests/review_is_a_workflow.rs
-      falsifying_mutation: Pointed at the pre-migration tree (=cbbdd1093='s =crates/ah-cli/src=, through =AH_REVIEW_GUARD_SOURCE_ROOT=) the guard fails (715 violations: the old =review::*= functions sequencing four lifecycle phases, and — because the call graph resolves a method call to every method of that name — much of the crate above them; the step dispatcher and the per-reviewer primitives reported missing). Targeted, as re-run by the M2 review: a copy of the current tree with one added =review::dispatch= function calling =launch_reviewer_once= and =cleanup_review_run_resources= fails with exactly two violations naming it ("sequences 2 lifecycle phases", "the hand-off to the workflow engine runs review phases itself"). Not a size check: it builds the crate's call graph with =syn= and forbids any function other than the two checked dispatchers from reaching primitives of two lifecycle phases, and it runs the binary with a project loop (in an overlay named by =--ah-lib-overlay=) that does nothing, to show the Rust side creates no run directory and registers no session on its own and that a multi-line =--focus= reaches the loop byte for byte
+      falsifying_mutation: Re-run 2026-10-09 after the SDK correction, through =AH_REVIEW_GUARD_SOURCE_ROOT=. (1) The =ah review step= tree (=26654a5f3='s =crates/ah-cli/src=) fails with 744 violations: =review::step::run_op= and =review::step::run= sequence the coordinator merge and the teardown (and, through the generous method resolution, much of the crate above them), the =Step= subcommand is unknown, the hand-off runs the engine without a daemon outside a dry run and is not =for_workflow=, and =review/machinery.rs= passes =start= / =create= to a spawned =ah=, uses =AgentStartArgs= / =WorkspacePrepareOutput=, and opens multiplexer panes. (2) The pre-migration tree (=cbbdd1093=) fails with 718, naming =review.rs= for the same launches. (3) A copy of the current tree with three targeted mutations — a hidden =Step= variant on =ReviewCommand=, the real hand-off switched to =ExecArgs::without_daemon=, and a =review/run.rs= function spawning =ah agent start= — fails with exactly 4 violations, one per mutation plus the missing =for_workflow=. Behaviourally, against a private daemon: a project loop (named by =--ah-lib-overlay=) that records its argv and run plan and spawns nothing must run, be handed both reviewers' session rows, and leave no agent launched (the agent binary is a tripwire), no new branch or worktree, and no reviewer report, prompt or pane in the run directory; a multi-line =--focus= reaches it byte for byte
 
     - test_name: test_a_reviewed_repository_cannot_run_code_through_ah_review
       description: Moving the loop into JavaScript made =ah review= a command that runs code, over a repository that is untrusted input. A project loop in the reviewed repository's =.ah/ah-lib-overlay= (or in an overlay its config names) does not run without =AH_REVIEW_TRUST_PROJECT_LOOP=1= — the =.ah/ah-lib-overlay= one is refused by name — and runs with it; =ah-lib/dist/workflows/review.js= and =ah-lib/dist/loops/review-fan-out.js= planted in the reviewed tree never run
@@ -232,190 +239,340 @@
     (M1), was retired with its subject: see "What happened to the Rust baseline".
 
 *** Implementation Details
-    **The split.** The loop — everything that SEQUENCES a review run — is
-    =ah-lib/loops/review-fan-out.ts=: which shape the run takes and how many
-    reviewers run at once, the schema gate's nudge loop and its accounting,
-    collection, the conflict mode handed to the merge, completion policy, what is
-    archived and what is kept, and the run's outcome (the conjunction of every
-    verdict and every phase). The decisions it shares with the milestone review
-    round live once, in =ah-lib/loops/review-isolation.ts=:
-    =resolveReviewExecution= (now with the agent's concurrency cap),
-    =collectBranches= (now with the Rust step's semantics: same-checkout and
-    worktree-identity skips, failures returned rather than warned), the run
-    manifest (=writeRunManifest=, owner-only, with =loopMode= and every path
-    =cleanup=/=merge= read) and =archiveReviewReports= (with the report
-    enrichment). What Rust keeps is the machinery a loop cannot reach any other
-    way, exposed one mechanical step per process as the hidden plumbing command
-    =ah review step <op>= (=crates/ah-cli/src/review/step.rs=): =begin=, =start=,
-    =dry-run=, =prepare=, =setup=, =progress=, =launch=, =panes=, =check=,
-    =nudge=, =accept=, =session=, =slow=, =merge=, =complete=, =harvest=,
-    =teardown=, =finish=, =settle=, =daemon-stop=, =release=. This is the same
-    shape =review-isolation.ts= already used for =ah review merge= and
-    =ah review cleanup=, extended to the steps the fan-out needs. Structured input
-    reaches a step on stdin from the loop's memory — never from a file in the run
-    directory, which reviewers can write, so a reviewer cannot rewrite the launch
-    command it is relaunched with on a nudge — and each step writes its result to
-    a file in a directory only the loop can read.
+    **The split, as corrected.** M2 as first landed moved the SEQUENCING to
+    =ah-lib/loops/review-fan-out.ts= but kept every step in Rust behind a hidden,
+    review-specific =ah review step <op>= surface (=begin=, =start=, =prepare=,
+    =launch=, =panes=, =check=, =nudge=, …, ~1,700 lines in =review/step.rs= over a
+    17,168-line =review/machinery.rs=): the review module still prepared
+    workspaces, launched reviewer agents in process groups and panes, ran a
+    private recording daemon and gated reports, and the loop only called it. That
+    was a second orchestration runtime beside the daemon's — the drift this plan
+    exists to remove, one level down. The correction makes =ah review= an
+    orchestration-SDK consumer exactly like =ah implement=:
 
-    **Dispatch.** =crates/ah-cli/src/review/mod.rs= is argument parsing and
-    dispatch; =dispatch.rs= forwards every =ReviewCommonArgs= flag (round-trip
-    tested against the clap definition, so a new flag cannot be silently dropped)
-    to =ah exec review= without a daemon — the loop never reaches the SDK, and a
-    review run's identity is the session it registers itself. The foreground or
-    detached decision is made there, by the shared resolver; a detached launch runs
-    the loop's own first step in-process (=begin_run=) so the printed id resolves,
-    then re-execs exactly as the Rust loop body did. The engine gained
-    =@exec-script=, which runs the loop with the terminal rather than through the
-    directive pipe: a reviewer's console and =--print-prompts= carry text from the
-    reviewed repository, and through =@run-script= a line of it reading
-    =@run-script …= would have been executed by the engine. The router hands the
-    invocation over as one base64url-encoded JSON argument (=--invocation=), so
-    no flag value can split the directive line either: the engine splits on
-    whitespace and honours only =\"= and =\\= inside quotes, so a multi-line
-    =--focus= used to end the directive early and reach the engine as lines of
-    its own. The loop prints the run's error itself, and the command exits with
-    the loop's status (=LoopExit=).
+    - *Dispatch* (=review/dispatch.rs=) resolves and validates the invocation
+      (reviewers, subject, launcher, the trust decision for a project loop),
+      registers the run (=review/run.rs=, =ReviewRun::begin=: the run's session,
+      one =<run>.<reviewer>= child row per reviewer, its report), builds the
+      **launch envelope** from the operator's launcher flags, writes a private run
+      plan, and runs the =review= workflow as a daemon-backed task
+      (=ExecArgs::for_workflow(REVIEW_WORKFLOW, …).with_sub_session_launch(envelope)
+      .with_daemon_from_this_build().without_repository_scripts()=). It follows the
+      progress, verdicts and attempt counts the loop reports through a private
+      channel (=RunChannel=: an owner-only temporary directory holding =plan.json=
+      and =events.jsonl=, outside the run directory reviewers can write) into the
+      report, the rows and =session.slow=, and settles the run when the loop exits
+      (=ReviewRun::settle_from=: the loop's =finished= event, else a failed
+      settlement — every child the loop never reported on, then the parent, then
+      one =session.finished=). A dry run alone stays daemonless
+      (=ExecArgs::without_daemon=, under =if common.dry_run=).
+    - *The loop* (=review-fan-out.ts=) launches every reviewer through the SDK —
+      =launchReviewerSession= in =review-isolation.ts=, the one fan-out core it
+      shares with the milestone review round (every =milestone-execution.ts=
+      reviewer launches through it too: in place, and — for an isolated round —
+      as a =branch= isolation kind that =sdk.branchSession=s each reviewer from
+      the round's one snapshot of the implementing session, waited through the
+      same =awaitReviewerSession=): =sdk.spawnSession= with the reviewer's launch slot,
+      parented under its =<run>.<reviewer>= row (=withRecordedParentage=), in the
+      caller's checkout or — for =worktree= / =cow-overlay= — in a workspace the
+      DAEMON provisions (=workspace: {workingCopy, fsSnapshots, branch}=). A
+      schema-gate nudge continues that session in the same tree
+      (=continuesFrom= + =workspace: {sameAs}=). Gates (=review-gates.ts=) and
+      prompts (=review-prompts.ts=) are TypeScript, ported from the deleted Rust
+      with their tests. Panes are viewers (=ah session watch <session>=), the
+      foreground console is =ah session logs --follow=, the coordinator merge is
+      the public =ah review merge <run> --json= (the loop chooses =--loop=, and
+      passes =--merge-policy= / =--push-policy= / =--start-head= only when every
+      reviewer passed), the teardown is the public =ah review cleanup <run>=.
+    - *What remains in Rust* under =crates/ah-cli/src/review/=: argument parsing
+      (=mod.rs=), dispatch (=dispatch.rs=), the run's record (=run.rs=,
+      =record.rs=), shared resolution (=invocation.rs=, =subject.rs=), and the
+      public commands with their shared functions: =merge.rs= + =conflict.rs= +
+      =resolver.rs= (=ah review merge=, whose =--loop smart= resolver is itself a
+      session the daemon launches through the SDK, =SdkConflictResolver=, in the
+      coordinator worktree), =cleanup.rs= (=cleanup=, =cleanup-orphans=) and
+      =milestone.rs=. Nothing there launches an agent, prepares a workspace or
+      opens a pane, and the guard enforces it.
 
-    **Overriding the loop.** The dispatcher looks for =loops/review-fan-out.mjs=
-    (or =.js=) in the ah-lib overlay prompts resolve through and, when it is
-    allowed to run (below), names it to the shipped entry as =--project-loop=;
-    the shipped entry imports it and calls its default export with the
-    invocation and =reviewLoopLibrary= (=runReviewFanOut=,
-    =defaultReviewFanOutPolicy= with its hooks =resolveExecution= /
-    =nudgeBudget= / =conflictLoopMode= / =keepWorkspaces=, =planShape=, and the
-    building blocks). The other migrated loops are overridable only by
-    replacing the whole ah-lib (=--ah-lib=) or by repository-root shadowing of
-    =ah-lib/dist/loops/*.js=; the overlay hook is the review loop's addition,
-    because the overlay is where projects already customise review.
+    **SDK and daemon extensions.** Each is general, not review-specific:
 
-    **Whose code runs.** Moving the loop into JavaScript made =ah review= a
-    command that runs code, and its subject — often a branch someone else
-    pushed — is untrusted input (=specs/Configuration.md=, "Security-critical
-    keys and the monotonic policy floor"). The implementation as first written
-    ran the reviewed repository's =.ah/ah-lib-overlay/loops/review-fan-out.mjs=
-    unasked, on the host and outside any sandbox (even under =--dry-run=), and,
-    through the engine's repository-root shadowing, any
-    =ah-lib/dist/workflows/review.js= or =ah-lib/dist/loops/review-fan-out.js=
-    the reviewed tree contained. The M2 review closed both, in the dispatcher
-    rather than the router, because whether to trust a script cannot be
-    delegated to a script (=review/dispatch.rs=, "Whose code runs"):
-    =project_review_loop= runs a project loop from the overlay named on the
-    command line (=CommandLineAhLib=, threaded from =main=) and refuses — never
-    silently skips — one from the repository's =.ah/ah-lib-overlay= or a
-    config-named overlay unless =AH_REVIEW_TRUST_PROJECT_LOOP=1= is set (the
-    same shape as =AH_BRANCH_TRUST_REPO_HOOKS= for repository branch hooks); and
-    =ExecArgs::without_repository_scripts= keeps the engine from resolving the
-    router or the loop from the reviewed tree, its working directory, or a
-    configuration file's =[ah-lib] path=. Prompts from the same overlays are
-    honoured as before: they are text a sandboxed reviewer reads.
+    - =CreateTaskRequest.sub_session_launch= (=SubSessionLaunchEnvelope=,
+      =ah-rest-api-contract=): the launcher flags every sub-session of a task runs
+      with — sandbox and type, network, containers, VMs and their selectors,
+      starting point, home isolation, =--web=, the launcher's own =--cloud= /
+      =--no-auto-update=, a default account, per-slot accounts and remote
+      collect-output files, and the =supervisor= channel (below). Validated (an
+      unknown flag, a value that could read as a flag, a non-relative collect path
+      or a malformed supervisor is refused; =sandboxType= is one of =local=,
+      =devcontainer=, =vm=), refused in multi-tenant mode, persisted on the task
+      row (=tasks.sub_session_launch=, migration =20261009000003=) and rendered by
+      ONE function (=launcher_args(slot)=) both into the executor's command line
+      and into =ah review --dry-run='s display. The executor reads it from the
+      task on EVERY launch of every session of the task — spawned, branched
+      (=branchSession=) or resumed — so its task-wide flags govern sessions that
+      name no slot too, and it fails closed: an undeclared slot, a slot on a task
+      with no envelope, or an unreadable stored envelope refuses the launch (a
+      daemon restart cannot drop it). A session carries only =ah.launch.slot=;
+      flags and environment never travel in labels, and every intake path
+      (=POST /tasks=, =POST /sessions=, the SDK spawn) refuses a client-written
+      =ah.launch.*= / =ah.workspace.*= label; a branch drops its parent's
+      =ah.workspace.*= (keeping the slot), and remote dispatch neither forwards
+      them nor delegates an envelope-governed session. An envelope-launched
+      session also gets only its own agent's credential variables
+      (=ah_agents::llm_credentials::unrelated_credential_env_vars=), the
+      guarantee the deleted reviewer environment gave.
+    - =SpawnSessionRequest.workspace= (=sub_session_workspace.rs=):
+      ={workingCopy, fsSnapshots?, branch?}= provisions a workspace of the
+      session's own through the executor's existing =ah branch create --task-id=
+      path; ={sameAs}= continues in a ready sibling's tree (a session of the same
+      task only, refused with one error whether or not the id exists elsewhere);
+      ={path}= names a linked worktree ROOT of the task's repository — exactly a
+      =git worktree list= entry, never a subdirectory or the main checkout, and
+      re-checked at launch (the smart resolver's coordinator worktree). The executor records =ah.workspace.*= labels (state,
+      path, working copy, provider, task branch, base commit, cleanup token,
+      error) and does not release a spawner-requested workspace on stop: the loop
+      collects and releases it through =ah review cleanup=.
+    - Prompts over 64 KiB reach a direct launcher as an owner-only
+      =--prompt-file= rather than argv: created =create_new= + =O_NOFOLLOW= at
+      0600 in a 0700 directory the daemon refuses to reuse unless it owns it
+      with no group/other bits, and deleted when the session ends.
+    - The supervisor channel: =ah review= declares the agent supervising the run
+      (=AH_SESSION_ID= / the channel it inherited, and its ledger) in the envelope;
+      the daemon starts each reviewer's launcher with =AH_SUPERVISOR_SESSION_ID= /
+      =AH_SUPERVISOR_DAEMON_DB_PATH= (read from the stored envelope and validated
+      on every read), because the daemon's own environment names whoever started
+      it first.
+    - =ExecArgs::with_daemon_from_this_build= (=LocalDaemonEnsureMode::ThisBuild=):
+      a daemon the run has to start is started from this executable, and told to
+      launch sessions with it, whatever a stale ambient =AH_BIN= names — the
+      daemon-side half of "a run started by a freshly built =ah= must not run an
+      older one".
+    - =ah session watch <session>=: a generic live viewer (the pane command).
+    - =ah review merge= gained =--loop=, =--resolution-check=, =--agent=,
+      =--model=, =--merge-policy=, =--push-policy=, =--start-head= and =--json=;
+      conflict sides now carry the reviewer's verdict from the manifest.
+    - JS SDK types (=js-libs/sdk=): =SpawnSessionRequest.workspace= /
+      =launchSlot=, =SubSessionWorkspace=, the agent-choice union, and
+      =TaskSessionInfo.task= / =workspace=.
+
+    **Run ownership.** The owner marker names the dispatcher; the loop and its
+    =ah review cleanup= are its descendants, and =detach.rs= reads a marker naming
+    the reading process or any ancestor of it as "this run's own tree", not as
+    another live owner (=test_a_run_s_own_descendants_may_release_it=). A debug
+    build's =AH_TEST_REVIEW_WORKSPACE_RELEASER= stands a recorder in for the
+    releasing =ah= (=review/cleanup.rs=), replacing the former private-binary seam
+    in the run directory.
+
+    **Dispatch details kept from the first cut.** Every =ReviewCommonArgs= flag is
+    forwarded (round-trip tested against the clap definition); the router hands
+    the invocation over as one base64url-encoded argument (=--invocation=), so a
+    multi-line =--focus= cannot split the engine's directive line; =@exec-script=
+    gives the loop the terminal; the loop prints the run's error and the command
+    exits with its status (=LoopExit=). The detach decision is the shared
+    resolver's; a detached launch registers the run in-process
+    (=ReviewRun::begin=), prints its coordinates and re-execs.
+
+    **Overriding the loop** and **whose code runs** are unchanged from the first
+    cut: =loops/review-fan-out.mjs= in an overlay named with =--ah-lib-overlay=
+    runs; one in the repository's =.ah/ah-lib-overlay= or a config-named overlay
+    runs only with =AH_REVIEW_TRUST_PROJECT_LOOP=1= and is otherwise refused by
+    name, never skipped; =ExecArgs::without_repository_scripts= keeps the router
+    and loop from resolving out of the reviewed tree. A project loop now composes
+    the SDK and the public commands; =reviewLoopLibrary= hands it the shipped
+    loop's policy hooks (=resolveExecution=, =nudgeBudget=, =conflictLoopMode=,
+    =keepWorkspaces=) and building blocks.
 
     **Behaviour inventory** — every behaviour of the deleted loop body, and where
-    it lives now:
+    it lives now. Re-mapped rows say what changed and why the behaviour holds.
     | behaviour | now |
     |---|---|
-    | every =ah review changes/codebase= flag | =review/mod.rs= (unchanged clap surface); forwarded by =dispatch::forward_common_flags= |
-    | subject (diff fallback order, pathspecs, empty changeset, codebase inventory) | =machinery::review_subject= via =begin= / =prepare= / =dry-run= |
-    | reviewer selection, shortcut flags, security suite, validation | =begin= |
-    | refusals that cost nothing: =--jobs 0=, VM selectors, completion policy, =--loop program= | =begin=, before the run directory exists |
-    | concurrency: in-place 1, isolated all (agent cap), =--jobs= override, shared checkout | =resolveReviewExecution= via the loop's policy |
-    | run directory, run id, detached pinning | =begin= |
-    | run session + children before any execution shape | =begin=; prepared children re-registered with workspace and console log by =prepare= |
-    | detach (resolver, parent registration, report, owner marker naming the child, grace, died-immediately settlement) | =dispatch::launch_detached= + =crate::detach= |
-    | private recording daemon, pinned pid, private =ah= binary, starting-point provenance, mux validation, credential scrub on teardown | =start= / =daemon-stop=; errors combined by the loop as before |
-    | banner, spawn announcement, verbose coordinates | =start= |
-    | report started, live phase, retry counts | =start=, =setup=, =progress= |
-    | =--dry-run=, =--print-prompts=, =--prompt-dir= | =dry-run= (told the plan shape by the loop's =planShape=, not re-deriving it); =prepare= (direct) / =setup= (prepared) print prompts |
-    | per-reviewer account fan-out, credential projection | =prepare=; projections persisted across steps and removed by =release= |
-    | workspace preparation (=ah branch create=), prompts in the workspace, archived prompts, remote patch hand-off, collect-output files | =prepare --shape=prepared=; the loop process now owns session-owned clones (=AH_BRANCH_EPHEMERAL_OWNER_PID=) because the preparing step exits at once |
-    | manifest (=parallel-reviewers.json=, =loopMode=, owner-only) | =writeRunManifest= |
-    | owner marker before the first reviewer, removed when done | =setup= (owner = the loop's process) / =finish= |
-    | sequential, concurrent-without-mux and multiplexer-pane layouts; status files; work-ended per reviewer | the loop's =reviewerPhase=; =launch=, =panes=, =session= |
-    | interrupt during a concurrent phase (skip the merge, still collect and tear down) | =withInterrupts= in the loop; each =launch= stops its reviewer's process group |
-    | cancellation through the session row, process-group cleanup | =launch= / =nudge= (unchanged machinery) |
-    | schema gate: budget 3, record-before-nudge, spec nudge text, backups, attempt context | budget and decisions in =runSchemaGate=; =check= / =nudge= |
-    | fix-artifact gates (commit presence, hallucinated paths incl. submodules, security verification, remote patch) | =check= / =accept= |
-    | =session.slow= | the loop's slow detector + =slow= |
+    | every =ah review changes/codebase= flag | =review/mod.rs= (unchanged clap surface); forwarded by =dispatch::forward_common_flags=; launcher flags travel in the launch envelope |
+    | subject (diff fallback order, pathspecs, empty changeset, codebase inventory) | =subject.rs= in the dispatcher, handed to the loop in the run plan; "No changes to review." before anything is registered |
+    | reviewer selection, shortcut flags, security suite, validation | =dispatch::resolve= (=invocation.rs=) |
+    | refusals that cost nothing: =--jobs 0=, VM selectors, completion policy, =--loop program= | =dispatch::resolve=, before the run directory exists |
+    | concurrency: in-place 1, isolated all (agent cap), =--jobs= override, shared checkout | =resolveReviewExecution= via the loop's policy (=runBounded=) |
+    | run directory, run id, detached pinning | dispatcher |
+    | run session + children before any execution shape | =ReviewRun::begin=; each reviewer's SDK session is parented under its =<run>.<reviewer>= row |
+    | detach (resolver, registration, report, owner marker, grace, died-immediately settlement) | =dispatch::launch_detached= + =crate::detach= |
+    | private recording daemon, pinned pid, private =ah= binary | *re-mapped*: the run is a task on the local daemon, which launches and records every reviewer; =with_daemon_from_this_build= pins the build (=review_recursive_executable.rs=) |
+    | starting-point provenance, mux validation | *re-mapped*: =--starting-point= travels in the envelope and the launcher resolves it from the shared store; panes need no validation beyond =ah session watch= |
+    | credential scrub on teardown | *re-mapped*: the scrub existed because the private agent home lived inside the run directory, a kept artifact. A reviewer is now launched like any =ah <agent> --account= session, so its projection lives in the daemon's managed agent home (=<AH_HOME>/agents/<agent>=) and is not retired per run; nothing a run keeps holds a credential: =review-harness= =review_recording_cleanup.rs= asserts the projection happened, then byte-scans the run directory, the log and the reviewed repository (working tree, uncompressed git metadata, and every object through =git= itself) for both secrets |
+    | banner, spawn announcement, verbose coordinates | dispatcher (announcement) and loop (banner) |
+    | report started, live phase, retry counts | =ReviewRun::begin= / =follow=, from the loop's =progress= events |
+    | =--dry-run=, =--print-prompts=, =--prompt-dir= | the loop (daemonless engine); the launch line is =launcher_args= of the same envelope the daemon applies |
+    | per-reviewer account fan-out, credential projection | envelope slots (=resolve_per_reviewer_accounts=); projection by the launcher |
+    | workspace preparation (=ah branch create=), archived prompts, remote patch hand-off, collect-output files | the daemon, on =spawnSession= =workspace=; collect files are envelope slot entries; prompts no longer written inside the workspace (they reach the launcher as the session prompt, or a private prompt file over 64 KiB) |
+    | manifest (=parallel-reviewers.json=, =loopMode=, owner-only) | =writeRunManifest=, from the sessions' =ah.workspace.*= labels |
+    | owner marker before the first reviewer, removed when done | dispatcher pid, written before the hand-off, removed by =settle_from=; descendants may tear down |
+    | sequential, concurrent and multiplexer-pane layouts; status files; work-ended per reviewer | the loop's =reviewerPhase=; panes run =ah session watch=; status files written by the loop from the session's terminal status |
+    | interrupt during a concurrent phase (skip the merge, still collect and tear down) | =withInterrupts= cancels live sessions through the SDK (=cancelSession=), verdicts =cancelled= |
+    | cancellation through the session row, process-group cleanup | the daemon's session cancellation |
+    | schema gate: budget 3, record-before-nudge, spec nudge text, backups, attempt context | =runSchemaGate= + =review-gates.ts= (=prepareReviewerNudge=); the nudge is a continuation session in the same tree |
+    | fix-artifact gates (commit presence, hallucinated paths incl. submodules, security verification, remote patch) | =review-gates.ts= |
+    | =session.slow= | dispatcher's follower (=ReviewRun::follow=) |
     | collection before anything can destroy it | =collectBranches= |
-    | coordinator merge, submodule guard, =--loop smart= resolver with verification and attribution, template fallback to rigid | =merge= (the loop chooses the conflict mode) |
-    | =--merge-policy on-pass= landing, =--push-policy=, push gitlink guard | =complete= |
-    | keep workspaces on =--keep-workspaces=, collection, merge or completion failure | =keepWorkspaces= policy |
-    | verdict harvesting before teardown, work-ended backstop | =harvest= |
+    | coordinator merge, submodule guard, =--loop smart= resolver with verification and attribution, template fallback to rigid | =ah review merge --json= (resolver as an SDK session) |
+    | =--merge-policy on-pass= landing, =--push-policy=, push gitlink guard | =ah review merge= when every reviewer passed |
+    | keep workspaces on =--keep-workspaces=, collection, merge or completion failure | =keepWorkspaces= policy → =ah review cleanup --keep= semantics |
+    | verdict harvesting before teardown, work-ended backstop | the loop's =finished= event; =settle_from= backstop |
     | archive with enrichment | =archiveReviewReports= |
-    | teardown: stop panes, preserve kept workspaces past the process, content invariant, branch deletion | =teardown= (unchanged =cleanup_review_run_resources=) |
-    | terminal state: child rows by both axes, disposition, finished report, one =session.finished=, pending phases and held resources keep the parent open | =finish= |
-    | runs that end before =finish= (in-place, setup failure) | =settle= |
+    | teardown: stop panes, preserve kept workspaces past the process, content invariant, branch deletion | =ah review cleanup= (=cleanup_review_run_resources=) |
+    | terminal state: child rows by both axes, disposition, finished report, one =session.finished=, pending phases and held resources keep the parent open | =ReviewRun::finish= (=finish_run_with_phases=) |
+    | runs that end before a =finished= event (in-place, setup failure, loop death) | =ReviewRun::settle= (=review_terminal_taxonomy.rs= loop-death cell) |
+    | supervisor notification channel for reviewers | envelope =supervisor= → =AH_SUPERVISOR_*= on each reviewer's launcher (=launched_sub_session_notifications.rs=) |
     | exit status is the verdict; error composition and precedence | the loop; =LoopExit= |
-    | =ah review merge=, =cleanup=, =cleanup-orphans=, =milestone= | unchanged Rust commands |
+    | =ah review merge=, =cleanup=, =cleanup-orphans=, =milestone= | Rust commands; =merge= gained the flags above, contracts otherwise unchanged |
 
-    Deliberate differences, all observable only in edge cases: an in-place run's
-    reviewers now get a status file too (the direct shape writes one like the
-    prepared shape); an in-place run's credential projections are created for
-    every reviewer before the first one runs, rather than one at a time; the
-    concurrent no-multiplexer layout marks each reviewer's work ended as it
-    finishes rather than when its chunk does; a project loop announces itself;
-    the step processes log at =warn= by default (a run makes a few dozen of
-    them); and the loop survives SIGINT for the whole reviewer phase, settling the
-    run, where the Rust process could die outside a reviewer launch.
+    Deliberate differences, observable only in edge cases: reviewer sessions are
+    the daemon's, so they appear in =ah session list= and survive a dispatcher
+    crash until settled — and =ah review cleanup= / =cleanup-orphans= therefore
+    cancel every reviewer session the manifest names (the loop rewrites the
+    manifest whenever a reviewer's session changes, nudge continuations
+    included) and wait for it to be terminal before releasing any workspace of
+    the run, keeping them all when one cannot be confirmed stopped; a
+    reviewer's credential projection is the launcher's, in the daemon's managed
+    agent home, as for any =ah <agent> --account= launch; a reviewer's prompt
+    is not written into its workspace;
+    an in-place reviewer gets a status file like an isolated one; the
+    =review-harness= =a_recording_daemon_that_will_not_start…= cell, whose subject
+    (the private daemon) is gone, became
+    =a_loop_that_dies_before_launching_still_settles_the_registered_children=.
+
+    **Deletions.** =review/machinery.rs= (17,168 lines) and =review/step.rs=
+    (1,714) are gone; what is still used was split into =subject.rs=,
+    =invocation.rs=, =record.rs=, =merge.rs=, =cleanup.rs=, =milestone.rs= and
+    =test_support.rs= (171 dead items, ~4,250 production lines, deleted with their
+    tests — the private daemon, process groups, shell wrappers, panes, prompt
+    rendering, gates, launcher argument building, credential projection). Also
+    gone: =ah-lib/loops/review-steps.ts= (166) and its test double (223), the
+    =AH_BRANCH_EPHEMERAL_OWNER_PID= override (only =ah review step prepare= set
+    it), =agent_home_projected_secret_relative_paths=, and the review-only
+    wrappers =review_run_owned_steps=, =review_run_owner_marker_path=,
+    =write_review_run_owner_marker_for= and the test-only
+    =ReviewRunProgress::{resolve_failed, is_complete, outcome}=.
 
     **What happened to the Rust baseline.** M1's
     =test_the_conformance_suite_passes_against_the_rust_implementation= ran the
     catalogue against the Rust loop body and passed 7 of 7 on 2026-10-09; that
     result is recorded under M1 and stands as the baseline. M2 deleted its
-    subject, so the test was removed rather than kept: kept, it would have run the
-    same binary as the ah-lib test under a name claiming a different
-    implementation — a test passing against nothing it is named for. The catalogue
-    it ran is the one =test_the_conformance_suite_passes_against_the_ah_lib_loop=
-    runs, case for case, and =test_the_suite_covers_an_isolated_working_copy= now
-    runs its collection-dependent cases against the ah-lib loop too. Both carry
-    the precondition probe that makes "the ah-lib loop" checkable rather than
-    assumed.
+    subject, so the test was removed rather than kept. The catalogue it ran is the
+    one =test_the_conformance_suite_passes_against_the_ah_lib_loop= runs, case for
+    case, now against reviewers the daemon launches; =cases.rs= is unchanged, and
+    =run.rs= gives each run a daemon of its own (=review_harness::PrivateDaemon=),
+    because the daemon launches the reviewers with the environment it was started
+    with.
 
-    **Moved tests.** The Rust unit tests of the deleted functions moved with
-    them: concurrency resolution, the schema gate and its ledger, the manifest,
-    the archive, the pane wait and the interrupted phase to
-    =ah-lib/tests/review-fan-out.test.ts=; collection to
-    =ah-lib/tests/review-collection.test.ts= (same two-repository fixture). Each
-    moved cell names the Rust test it replaces. Rust tests of retained machinery
-    stayed and were adapted where an API changed (=validate_review_configuration=
-    takes the args alone; a plan names its credential projection rather than
-    owning a =TempDir=). =crates/ah-cli/tests/review_branch_collection.rs= and
-    =review_workspace_lifetime.rs= keep their teardown cells and use a fixture
-    step that performs the loop's exact =git fetch=;
-    =review_loop_modes.rs='s manifest assertion moved to the TypeScript side.
-
-    **Review fixes.** Besides "Whose code runs" above, the M2 review removed
-    what only the deleted loop body had used — =ReviewManifestEntry= and
-    =review_manifest_document= (the manifest is =writeRunManifest='s now) and
-    =RunSessions::parent_is_decided= with the flag behind it (one process per
-    step makes an in-process flag meaningless) — made =dry-run= take the plan
-    shape from the loop instead of re-deriving it from the flags, and gave
-    =AH_BRANCH_EPHEMERAL_OWNER_PID= a unit test
-    (=the_branch_owner_override_names_a_running_process_or_is_refused=).
-
-    **Module renames.** =review_detach.rs= and =review_session.rs= were never the
-    review loop: they are the detach mechanism and session registrar every
-    launching command shares. They are now =crates/ah-cli/src/detach.rs= and
-    =run_sessions.rs= (=RunSessions=). =review_loop.rs= — the =--loop smart=
-    resolver the merge step runs — is =review/conflict.rs=.
+    **Module renames.** =review_detach.rs= and =review_session.rs= are
+    =crates/ah-cli/src/detach.rs= and =run_sessions.rs= (=RunSessions=);
+    =review_loop.rs= is =review/conflict.rs=.
 
     **Where it runs.** The loop needs Node.js and =ah-lib/dist=, so
     =test-rust-package=, =test-rust-single=, =test-rust-verbose= and
-    =test-rust-shard= now depend on =build-loop-driver= (=test-rust= already did).
+    =test-rust-shard= depend on =build-loop-driver=. Tests that run a real review
+    fence a daemon of their own (=crates/ah-cli/tests/common/private_daemon.rs=,
+    =review_harness::PrivateDaemon=).
+
+    **A lost =session.finished=, found and fixed.** The corrected architecture
+    first shipped with
+    =test_a_run_publishes_session_finished_only_after_every_child_is_terminal=
+    failing intermittently: the run settled, but no =session.finished= reached
+    the ledger. Reproduced at 2 of 40 runs with four copies of the cell running
+    at once (0 of 40 at =0a46624e4=, so the correction introduced it); each
+    failing run's kept daemon log (=<test log>.daemon.log=) named it — "could not
+    open the notification store … (code: 5) database is locked", 200 ms after a
+    burst of the daemon's own writes, far inside the 5 s busy timeout. The
+    dispatcher now publishes into the ledger the daemon writes constantly (the
+    private recording daemon used to keep reviewer traffic off it), and
+    =NotificationStore::run_migrations= opened its transaction with
+    =CREATE TABLE IF NOT EXISTS= — on an existing table a schema READ — so the
+    following =INSERT= had to promote a read snapshot, which SQLite refuses at
+    once, without the busy handler, while another connection holds or has just
+    committed the writer lock. =AgentEventQueue::retract= (SELECT, then UPDATE)
+    had the same shape. Both now take the writer lock with their first
+    statement, the ordering =ah-local-db= and the admin API already use;
+    =genesis_schema.rs::migrations_over_a_current_database_wait_for_an_unrelated_writer=
+    and =agent_session_queue.rs::test_a_retraction_waits_for_a_concurrent_writer=
+    fail on the old code with the production error and pass on the new, and
+    the cell then passed 48 of 48 runs of the same stress, with no lock
+    warning in any run's daemon log.
+
+    **The correction's own review** (2026-10-09) found and fixed, beyond the
+    lost event above:
+    - *Daemon surfaces.* Launch flags and environment travelled in
+      client-writable session labels, so =POST /tasks=, =POST /sessions=, a
+      branch or a remote dispatch could set =ah.launch.args= (e.g.
+      =--no-sandbox=) past the envelope's validation and its multi-tenant
+      refusal; and the envelope lived only in memory, so after a daemon
+      restart a spawn without a slot launched with defaults. Now: the
+      envelope is persisted on the task and read on every launch (spawn,
+      branch, resume), labels carry only =ah.launch.slot=, every intake
+      refuses server-owned labels, launches fail closed, ={path}= must be a
+      linked worktree root, ={sameAs}= no longer reveals foreign session ids,
+      the large-prompt file is created exclusively in a private directory and
+      removed at session end, and envelope launches get only their own
+      agent's credential variables again (the deleted reviewer environment's
+      guarantee, regressed by the first cut). Tests in =sub_session_workspace=,
+      =handlers::sdk=, =executor= (incl.
+      =a_tasks_stored_launch_envelope_governs_every_session_across_a_restart=,
+      =a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope=,
+      =an_envelope_launch_scrubs_credentials_unrelated_to_its_agent=),
+      =sdk_branch_admission.rs=, =ah-rest-api-contract= and =ah-agents=.
+    - *Teardown under a live reviewer.* =ah review cleanup= only closed tmux
+      windows — viewers now — so after a crashed dispatcher it released
+      workspaces under running reviewer sessions. It now cancels and awaits
+      every session the manifest names first (=review_workspace_lifetime.rs=
+      =a_killed_runs_live_reviewer_session_is_stopped_before_its_workspace_is_released=),
+      and the loop rewrites the manifest whenever a reviewer's session
+      changes, so a nudge's continuation is the one named
+      (=review-fan-out.test.ts= nudge case). The =--loop smart= resolver's wait
+      is bounded (=--resolver-timeout=, default 1 h).
+    - *One launch core.* The milestone round's isolated reviewers launched
+      through their own =branchSession= path; they now go through
+      =launchReviewerSession= as a third isolation kind.
+    - *Tests weakened in the first cut, restored:* the launch-envelope
+      argument tests (six, ported to =dispatch.rs=), the sandboxed supervisor
+      cell's "nowhere else" direction, the loop tests' dropped assertions
+      (dry-run shared-checkout shape, ungated failed reviewer, interrupt
+      accounting, no-call project loop, inherited consoles, verdict from
+      blocking issues), the terminal-taxonomy exemption narrowed to a
+      never-launched (=cancelled=) reviewer, the credential test extended to
+      the reviewed repository and its git objects, and the conformance
+      fixture's daemon now stops before its home is deleted.
+
+    Verified 2026-10-09 on the final tree: =review-conformance= 2/2 (7 cases,
+    =AH_REVIEW_CONFORMANCE_REQUIRE_COW=1=); =review-harness= 18/18 in four
+    full runs; ah-lib 339; test-sdk 19; loop-modes 118; ah-cli 3752 of 3761
+    (the 9 known baseline failures); ah-rest-server 2182 of 2183 and ah-tui
+    2044 of 2047, every failure also failing at =0a46624e4= (the platform
+    flake input / submodule pin mismatch, three snapshot-indicator agent
+    cells); ah-rest-api-contract 262, ah-local-db 458, ah-agents 1213,
+    ah-core 761, ah-notification-routing 204, ah-rest-client 25, ah-repo 51;
+    the packages whose tests changed only mechanically: acp-client-runs-scenario
+    1429 of 1432, unified-e2e 66 of 68 (every failure also failing at
+    =0a46624e4=), ide-e2e-harness 36, launcher-commands-e2e 24; the platform
+    workspace 1317 of 1319 (one failure also at =0a46624e4=, one timing cell
+    that passes alone on both trees); clippy =-D warnings= on both workspaces
+    and prek clean.
 
 *** Key Source Files
-    - crates/ah-cli/src/review/mod.rs - =ah review= argument parsing and dispatch
-    - crates/ah-cli/src/review/dispatch.rs - Flag forwarding, detach, which project loop may run, the hand-off to =ah exec review=
-    - crates/ah-cli/src/review/step.rs - =ah review step <op>=, the surface the loop drives
-    - crates/ah-cli/src/review/machinery.rs - The retained machinery: launcher, daemon, credentials, gates, merge, teardown
-    - crates/ah-cli/src/review/conflict.rs - The =--loop smart= resolver the merge step runs
-    - crates/ah-cli/src/exec_cmd.rs - =@exec-script=, =WorkflowScriptFailed= and =without_repository_scripts=
+    - crates/ah-cli/src/review/mod.rs - =ah review= argument parsing and subcommand dispatch
+    - crates/ah-cli/src/review/dispatch.rs - Resolution, trust decision, launch envelope, run plan, the daemon-backed hand-off
+    - crates/ah-cli/src/review/run.rs - The run's record: registration, the loop's event channel, settlement
+    - crates/ah-cli/src/review/merge.rs, conflict.rs, resolver.rs - =ah review merge=, its submodule guard and the SDK-launched =--loop smart= resolver
+    - crates/ah-cli/src/review/cleanup.rs - =ah review cleanup= / =cleanup-orphans=, the lifetime rule and content invariant
+    - crates/ah-cli/src/review/invocation.rs, subject.rs, record.rs - Shared resolution, the reviewed subject, the phase ledger
+    - crates/ah-cli/src/exec_cmd.rs - =for_workflow=, =with_sub_session_launch=, =with_daemon_from_this_build=, =@exec-script=, =without_repository_scripts=
+    - crates/ah-cli/src/session_watch.rs - =ah session watch=
+    - crates/ah-rest-api-contract/src/types.rs - =SubSessionLaunchEnvelope=, =SubSessionSupervisor=
+    - crates/ah-rest-server/src/sub_session_workspace.rs - Spawn workspaces and launch labels
+    - crates/ah-rest-server/src/handlers/sdk.rs, executor.rs, placement.rs - Spawn handling, provisioning, envelope storage
     - ah-lib/workflows/review.ts - The router
     - ah-lib/loops/review-fan-out.ts - The loop, its policy and the project-override entry
-    - ah-lib/loops/review-steps.ts - The step client
-    - ah-lib/loops/review-isolation.ts - Concurrency, collection, manifest and archive shared with =ah implement=
-    - ah-lib/tests/review-fan-out-override.test.ts, ah-lib/tests/review-fan-out.test.ts, ah-lib/tests/review-collection.test.ts - The loop's tests
+    - ah-lib/loops/review-isolation.ts - The fan-out core shared with =ah implement=: reviewer sessions, concurrency, collection, manifest, archive
+    - ah-lib/loops/review-gates.ts, review-prompts.ts - Report gates and reviewer prompts
+    - ah-lib/tests/review-sdk-double.ts, review-fan-out.test.ts, review-fan-out-override.test.ts, review-collection.test.ts, review-gates.test.ts, review-prompts.test.ts - The loop's tests
     - crates/ah-cli/tests/review_is_a_workflow.rs - The guard, and the untrusted-repository test
-    - tests/e2e-tests/review-conformance/subject.rs - =ah_lib_loop()= and the precondition probe
+    - tests/e2e-tests/review-conformance/subject.rs, run.rs - =ah_lib_loop()=, the precondition probe, each run's own daemon
 
 ** M3: The loop-mode matrix covers isolated review
    :PROPERTIES:

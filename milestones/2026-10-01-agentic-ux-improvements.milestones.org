@@ -1938,8 +1938,8 @@
       status: passing
       file: crates/ah-cli/tests/review_detached_launch.rs
 
-    - test_name: a_recording_daemon_that_will_not_start_still_settles_the_registered_children
-      description: A run whose recording-daemon cleanup anchor refuses its run directory settles every child it had registered and carries the failure itself. Fails if the guard's construction moves back above the review's async block, which is the state M3 fixed and could not prove. The run directory is a symlink to a directory, which ReviewCleanupRoot::open refuses under O_NOFOLLOW, named through the ReviewRunOptions::run_dir seam this milestone adds
+    - test_name: a_loop_that_dies_before_launching_still_settles_the_registered_children
+      description: A run whose loop dies after the run registered its children and before it launched any of them settles every child and carries the failure itself. Re-mapped by M2 of milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org from a_recording_daemon_that_will_not_start_still_settles_the_registered_children: the private recording daemon whose refusal to start was the only failure a fixture could place between registration and the first launch is gone (the run is a task on the local daemon), so the failure is produced where the hand-off happens — a trusted project loop that throws. Fails if the dispatcher stops settling the run after the loop exits (ReviewRun::settle_from).
       status: passing
       file: tests/e2e-tests/review-harness/tests/review_terminal_taxonomy.rs
 
@@ -2722,8 +2722,8 @@
       status: passing
       file: crates/ah-cli/tests/launched_sub_session_notifications.rs
 
-    - test_name: a_reviewer_reaches_its_supervisor_across_the_runs_own_daemon_database
-      description: A real `ah review changes` fan-out whose reviewer confirms an issue mid-run, asserted in both directions: one issue.confirmed in the supervisor's monitor stream, and none in the run's own private daemon.sqlite, whose existence is asserted first so the second database is a fact of the run and not of the fixture. Fails if the reviewer environment stops carrying the pair -- the right recipient named in a ledger no supervisor monitor has open is the same silence, and is what the filed defect satisfied
+    - test_name: a_reviewer_the_runs_daemon_launched_reaches_its_supervisor
+      description: A real `ah review changes` fan-out whose reviewer — a session the run's daemon launches for the loop through the orchestration SDK — confirms an issue mid-run; the reviewer must be handed the supervisor channel (AH_SUPERVISOR_SESSION_ID and its ledger, declared by the run in its launch envelope because the daemon's own environment names whoever started it), and the confirmation must reach the supervisor's monitor and nowhere else in the ledger. Re-mapped by M2 of milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org from a_reviewer_reaches_its_supervisor_across_the_runs_own_daemon_database, whose subject (the run's private daemon database) no longer exists
       status: passing
       file: crates/ah-cli/tests/launched_sub_session_notifications.rs
 

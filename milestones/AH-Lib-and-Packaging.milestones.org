@@ -106,10 +106,10 @@
     - test_name: desktop_skill_from_ahlib
       description: Desktop automation skill file is loaded from ah-lib
       status: passed
-    - test_name: codebase_prompt_uses_repo_local_ah_lib_overlay_by_convention
-      description: ah review includes project review fragments from .ah/ah-lib-overlay when no explicit overlay is configured
+    - test_name: uses the repo-local ah-lib overlay by convention
+      description: ah review includes project review fragments from .ah/ah-lib-overlay when no explicit overlay is configured (the TypeScript port of the retired Rust cell codebase_prompt_uses_repo_local_ah_lib_overlay_by_convention, now that the reviewer prompt is composed by the ah-lib review loop)
       status: passed
-      file: crates/ah-cli/src/review.rs
+      file: ah-lib/tests/review-prompts.test.ts
 
 ** M2: Package consolidation — retire CLI/GUI split
    :PROPERTIES:
