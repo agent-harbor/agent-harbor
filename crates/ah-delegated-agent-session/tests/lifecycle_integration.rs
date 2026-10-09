@@ -7,6 +7,18 @@
 //! SQLite database, a real [`Materializer`] (with stub
 //! resolver-traits from [`ah_delegated_agent_workspace::stubs`]),
 //! and the [`StubSandboxProvisioner`].
+//!
+//! Why the stubs are justified: these tests verify the manager's state
+//! machine and its calls into the provisioner, so a recording
+//! provisioner that launches nothing is what they need (the production
+//! provisioner is exercised against real sandboxes in
+//! `native_session_restart_integration.rs` and the crate's unit tests);
+//! the materializer's resolvers are never consulted by the literal
+//! `AGENTS.md` template.  `TerminatingOnAdopt` wraps the stub to commit
+//! a concurrent termination at the one point a real race could, which
+//! no real provisioner can be made to do deterministically.  Store
+//! failures are injected with real SQLite triggers on the real
+//! database, not with a mocked store.
 
 use std::sync::Arc;
 
@@ -35,6 +47,11 @@ use ah_local_db::{
 use chrono::Utc;
 use tempfile::TempDir;
 
+use ah_delegated_agent_session::{
+    SANDBOX_ADOPTION_REFUSED_AUDIT_KIND, SandboxError, SandboxHandle, SandboxProvisioner,
+};
+use ah_delegated_agent_workspace::MaterializedWorkspace;
+
 const TENANT: &str = "00000000-0000-0000-0000-00000000000a";
 
 /// Wrap up everything a test needs: DB, manager, recording stub
@@ -46,6 +63,15 @@ struct Harness {
     pool: sqlx::AnyPool,
     _db_dir: TempDir,
     _workspace_dir: TempDir,
+}
+
+fn stub_materializer() -> Arc<Materializer> {
+    Arc::new(Materializer::new(
+        Arc::new(StubSecretResolver::new(Vec::<(&str, &[u8])>::new())),
+        Arc::new(StubKbResolver::default()),
+        Arc::new(StubGitRunner::default()),
+        Arc::new(StubHttpFetcher::new(Vec::<(&str, &[u8])>::new())),
+    ))
 }
 
 async fn build_harness() -> Harness {
@@ -66,12 +92,7 @@ async fn build_harness() -> Harness {
 
     let ws_dir = tempfile::tempdir().expect("ws tempdir");
 
-    let materializer = Arc::new(Materializer::new(
-        Arc::new(StubSecretResolver::new(Vec::<(&str, &[u8])>::new())),
-        Arc::new(StubKbResolver::default()),
-        Arc::new(StubGitRunner::default()),
-        Arc::new(StubHttpFetcher::new(Vec::<(&str, &[u8])>::new())),
-    ));
+    let materializer = stub_materializer();
     let provisioner = Arc::new(StubSandboxProvisioner::new());
 
     let manager = SessionManager::new(
@@ -297,6 +318,21 @@ async fn get_or_create_finds_existing_active_session() {
     // The sandbox provisioner was called exactly once (only the
     // first call provisions; the second reuses).
     assert_eq!(h.provisioner.provisions().len(), 1);
+    // Reuse re-admits the persisted handle with the agent's profile
+    // and the manager's workspace root.
+    let adoptions = h.provisioner.adoptions();
+    assert_eq!(adoptions.len(), 1);
+    assert_eq!(adoptions[0].handle_id, first.sandbox.id);
+    assert_eq!(adoptions[0].sandbox_profile_id, agent.sandbox_profile_id);
+    assert_eq!(
+        Some(adoptions[0].workspace_root.as_path()),
+        first
+            .session
+            .workspace_path
+            .as_str()
+            .rsplit_once('/')
+            .map(|(root, _)| std::path::Path::new(root))
+    );
 }
 
 #[tokio::test]
@@ -2108,4 +2144,212 @@ async fn outbound_dispatcher_mutates_pii_redact_mode() {
     );
     let byte_range = m.get("byte_range").and_then(|v| v.as_array()).expect("byte_range");
     assert_eq!(byte_range.len(), 2);
+}
+
+// ===================================================================
+// Sandbox handle lifecycle: reuse, refusal, failure cleanup
+// ===================================================================
+
+async fn session_on(
+    manager: &SessionManager,
+    agent: &ah_domain_types::delegated_agent::DelegatedAgent,
+    thread: &str,
+) -> Result<ah_delegated_agent_session::SessionHandle, SessionError> {
+    let scope_key = compute_scope_key(agent, inputs(thread));
+    manager
+        .get_or_create_session(
+            agent,
+            SessionLookupKey {
+                delegated_agent_id: &agent.id,
+                org_id: TENANT,
+                scope_key: &scope_key,
+                provision_inputs: Some(inputs(thread)),
+            },
+        )
+        .await
+}
+
+/// Make every statement of `event` (`INSERT` or `UPDATE`) on the
+/// session table fail, as a database error would.
+async fn fail_session_writes(pool: &sqlx::AnyPool, event: &str) {
+    sqlx::query(&format!(
+        "CREATE TRIGGER fail_session_{event} BEFORE {event} ON delegated_agent_sessions \
+         BEGIN SELECT RAISE(ABORT, 'injected {event} failure'); END"
+    ))
+    .execute(pool)
+    .await
+    .expect("create failure-injection trigger");
+}
+
+/// A session row that cannot be inserted after the sandbox was
+/// provisioned leaves no handle behind: the manager tears it down.
+#[tokio::test]
+async fn failed_session_insert_tears_down_the_provisioned_sandbox() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    fail_session_writes(&h.pool, "INSERT").await;
+
+    let err = session_on(&h.manager, &agent, "th-insert").await.unwrap_err();
+    assert!(
+        matches!(&err, SessionError::Store(m) if m.contains("injected INSERT failure")),
+        "{err:?}"
+    );
+    assert_eq!(h.provisioner.provisions().len(), 1);
+    let teardowns = h.provisioner.teardowns();
+    assert_eq!(
+        teardowns.len(),
+        1,
+        "the orphaned handle must be torn down: {teardowns:?}"
+    );
+}
+
+/// `terminate` marks the row terminal before it tears the sandbox
+/// down, so a failed state update leaves a consistent, usable session.
+#[tokio::test]
+async fn terminate_tears_down_only_after_the_row_is_terminal() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let session = session_on(&h.manager, &agent, "th-term").await.expect("create");
+    fail_session_writes(&h.pool, "UPDATE").await;
+
+    let err = h
+        .manager
+        .terminate(&session.session.id, TerminationReason::OperatorPaused, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, SessionError::Store(_)), "{err:?}");
+    assert!(
+        h.provisioner.teardowns().is_empty(),
+        "nothing may be torn down while the row is still active"
+    );
+}
+
+/// A persisted handle that does not decode is retired like a refused
+/// one (terminated, audited) instead of failing every later inbound on
+/// the scope.
+#[tokio::test]
+async fn undecodable_session_handle_is_retired_and_replaced() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let first = session_on(&h.manager, &agent, "th-garbled").await.expect("create");
+    sqlx::query("UPDATE delegated_agent_sessions SET sandbox_handle = ? WHERE id = ?")
+        .bind(b"not json".to_vec())
+        .bind(&first.session.id)
+        .execute(&h.pool)
+        .await
+        .expect("garble the handle");
+
+    let fresh = session_on(&h.manager, &agent, "th-garbled").await.expect("replace");
+    assert!(fresh.created && fresh.session.id != first.session.id);
+    let store = DelegatedAgentsStore::new(&h.pool);
+    let old = store.get_session(&first.session.id).await.unwrap().unwrap();
+    assert_eq!(old.state, SessionState::Terminated);
+    let audit = store
+        .list_audit_log(&AuditLogFilter {
+            delegated_agent_id: agent.id.clone(),
+            session_id: Some(first.session.id.clone()),
+            since: None,
+            until: None,
+            kind: Some(SANDBOX_ADOPTION_REFUSED_AUDIT_KIND.to_string()),
+            limit: 10,
+            page_cursor: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(audit.entries.len(), 1, "{:?}", audit.entries);
+    let payload = &audit.entries[0].payload;
+    assert!(payload["sandbox_handle_id"].is_null(), "{payload}");
+    assert!(
+        payload["error"].as_str().is_some_and(|e| e.contains("decode SandboxHandle")),
+        "{payload}"
+    );
+    assert!(
+        h.provisioner.adoptions().is_empty(),
+        "an undecodable handle is never offered for adoption"
+    );
+}
+
+/// The stub, except that `adopt` commits a termination of the session
+/// row named in `terminate_on_adopt` before it returns: the
+/// interleaving of an operator (or reaper) termination that lands
+/// between the manager's lookup of the active row and its adoption.
+struct TerminatingOnAdopt {
+    inner: StubSandboxProvisioner,
+    pool: sqlx::AnyPool,
+    terminate_on_adopt: std::sync::Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl SandboxProvisioner for TerminatingOnAdopt {
+    async fn provision(
+        &self,
+        sandbox_profile_id: &str,
+        workspace: &MaterializedWorkspace,
+    ) -> Result<SandboxHandle, SandboxError> {
+        self.inner.provision(sandbox_profile_id, workspace).await
+    }
+
+    async fn adopt(
+        &self,
+        handle: &SandboxHandle,
+        sandbox_profile_id: &str,
+        workspace_root: &std::path::Path,
+    ) -> Result<(), SandboxError> {
+        self.inner.adopt(handle, sandbox_profile_id, workspace_root).await?;
+        let session_id = self.terminate_on_adopt.lock().unwrap().take();
+        if let Some(session_id) = session_id {
+            DelegatedAgentsStore::new(&self.pool)
+                .update_session_state(&session_id, &SessionState::Terminated)
+                .await
+                .expect("terminate the row concurrently");
+        }
+        Ok(())
+    }
+
+    async fn teardown(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
+        self.inner.teardown(handle).await
+    }
+}
+
+/// A session terminated while it is being reused is not resurrected:
+/// the manager re-reads the row after adopting the handle, tears the
+/// just-adopted handle down again and provisions a fresh session.
+#[tokio::test]
+async fn session_terminated_during_reuse_is_not_resurrected() {
+    let h = build_harness().await;
+    let id = seed_agent(&h.pool, 5, 3600, SessionScope::Thread).await;
+    let agent = load_agent(&h.pool, &id).await;
+    let ws_dir = tempfile::tempdir().expect("ws tempdir");
+    let provisioner = Arc::new(TerminatingOnAdopt {
+        inner: StubSandboxProvisioner::new(),
+        pool: h.pool.clone(),
+        terminate_on_adopt: std::sync::Mutex::new(None),
+    });
+    let manager = SessionManager::new(
+        Arc::new(h.pool.clone()),
+        stub_materializer(),
+        provisioner.clone(),
+        ws_dir.path().to_path_buf(),
+        "executor-test".into(),
+    );
+
+    let first = session_on(&manager, &agent, "th-race").await.expect("create");
+    *provisioner.terminate_on_adopt.lock().unwrap() = Some(first.session.id.clone());
+    let next = session_on(&manager, &agent, "th-race").await.expect("next inbound");
+
+    assert!(
+        next.created && next.session.id != first.session.id,
+        "a terminated session must not be handed out again"
+    );
+    assert_eq!(provisioner.inner.adoptions().len(), 1);
+    let torn_down: Vec<String> =
+        provisioner.inner.teardowns().into_iter().map(|t| t.handle_id).collect();
+    assert_eq!(
+        torn_down,
+        vec![first.sandbox.id.clone()],
+        "the re-admitted handle must be released again"
+    );
 }

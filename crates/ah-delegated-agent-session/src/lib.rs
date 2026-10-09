@@ -82,7 +82,8 @@ pub use engagement::{
 };
 pub use error::{SessionError, TerminationReason};
 pub use manager::{
-    InboundOutcome, SessionBootstrap, SessionHandle, SessionLookupKey, SessionManager,
+    InboundOutcome, SANDBOX_ADOPTION_REFUSED_AUDIT_KIND, SessionBootstrap, SessionHandle,
+    SessionLookupKey, SessionManager,
 };
 pub use outbound::{
     ApiNativeSender, Attachment, DraftEnqueuer, DraftEnqueuerError, InstallEndpoint,
@@ -111,8 +112,8 @@ pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper, reap_idle_sessions};
 #[allow(deprecated)] // Kept exported until Bwrap-Retirement M4 removes it.
 pub use sandbox::LinuxBwrapSandboxProvisioner;
 pub use sandbox::{
-    DEFAULT_TIGHT_PROFILE, MASTODON_EGRESS_PROFILE, ProvisionCall, SandboxError, SandboxHandle,
-    SandboxProvisioner, StubSandboxProvisioner, TeardownCall,
+    AdoptCall, DEFAULT_TIGHT_PROFILE, MASTODON_EGRESS_PROFILE, ProvisionCall, SandboxError,
+    SandboxHandle, SandboxProvisioner, StubSandboxProvisioner, TeardownCall,
 };
 #[cfg(target_os = "linux")]
 pub use sandbox::{LINUX_NATIVE_HANDLE_KIND_PREFIX, LinuxSandboxProvisioner};

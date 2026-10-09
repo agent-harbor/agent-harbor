@@ -236,7 +236,7 @@
 *** Verification
     - test_name: cargo nextest run -p ah-delegated-agent-session --lib sandbox
       description: Verifies LinuxSandboxProvisioner constructs, provisions, and tears down session handles cleanly. (`cargo test` is disabled in the dev shell; nextest through `scripts/run-test-suite.sh` is its sanctioned equivalent.)
-      status: passing (10 passed; whole crate including integration tests 166 passed, sandbox-core 126 passed + 1 pre-existing #[ignore]; 2026-10-09)
+      status: passing (14 passed; whole crate including integration tests 176 passed, sandbox-core 126 passed + 1 pre-existing #[ignore], ah-rest-server delegated-agent tests 38 passed; 2026-10-09)
 
     - test_name: native_profiles_map_to_isolated_configs_with_the_bwrap_read_view
       file: crates/ah-delegated-agent-session/src/sandbox.rs
@@ -273,6 +273,56 @@
       description: Unknown profiles and missing workspaces fail provisioning with the profile and path in the error; a never-issued handle and an issued handle with an altered workspace do not run; tearing down a foreign handle is Ok.
       status: passing
 
+    - test_name: native_persisted_handle_is_adopted_after_restart_with_an_identical_boundary
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: For both Wave F profiles, a handle provisioned by one provisioner instance, serialized as the session row stores it and decoded in a fresh instance is refused until adopted, then adopted (idempotently) with the provisioned configuration and a probe reporting the same facts as before the restart (workspace writable and shared with the host, /nix write refused, the /var/tmp host marker hidden, only lo, mastodon.social resolving to 127.0.0.1 only for mastodon-egress, example.com never); after teardown the handle is forgotten (not live, refused by run), leaving re-admission to the session row.
+      status: passing
+
+    - test_name: native_adopt_refuses_tampered_handles
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: Adoption fails closed, with the reason in the error, for a bwrap or mis-cased kind, an empty, padded, unknown or wider profile than the agent's, a workspace outside the root, equal to it, nested below it, missing, a file, a symlink (into or out of the root), a dot-dot or relative path, a mismatched or missing root, `/` as the root, and a non-UUID or non-canonical UUID id; each refused handle stays unusable and the genuine one is still adoptable. Once it is live, another id naming its workspace is refused, and under its id a different workspace or kind is refused for adopt, run and teardown (a forged teardown leaves the session live). Sabotage-checked: dropping the root-containment check, or the workspace-in-use check, fails it.
+      status: passing
+
+    - test_name: native_concurrent_teardowns_each_wait_for_the_kills
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: On a current-thread runtime, a first teardown is polled once by hand (it retires the handle and waits for a running command), then adoption of the retiring handle is refused and a second teardown runs; when the second returns, every process of the command is dead or has SIGKILL pending, both teardowns are Ok and the run fails as torn down. Fails (processes unsignalled) when a teardown that finds the handle retiring returns at once, the behaviour before the fix.
+      status: passing
+
+    - test_name: native_active_session_is_reused_after_a_restart
+      file: crates/ah-delegated-agent-session/tests/native_session_restart_integration.rs
+      description: A SessionManager with the native provisioner creates a mastodon-egress session; manager and provisioner are dropped and rebuilt over the same SQLite database and workspace root; the next inbound reuses the Active row with the same handle, which the fresh provisioner now serves with the profile's configuration and the same probe facts; terminate tears it down. Fails without the manager's adopt call.
+      status: passing
+
+    - test_name: tampered_session_row_is_retired_after_a_restart
+      file: crates/ah-delegated-agent-session/tests/native_session_restart_integration.rs
+      description: After a restart, Active rows whose persisted handle was rewritten in the database (kind widened to mastodon-egress; workspace moved outside the workspace root) are never run: each is terminated with a session_sandbox_handle_refused audit row naming the refusal, and a fresh default-tight session under the root is provisioned and runs. Fails without the manager's adopt call.
+      status: passing
+
+    - test_name: native_workspace_replaceable_by_other_users_is_refused
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: With the workspace root's mode set to 0777, 0770 or 0757 (another user could rename the workspace and swap in a symlink before the next launch bind-mounts it by path), provision and adopt are both refused with the reason; with 1777 (sticky) both succeed. Sabotage-checked: dropping the mode check fails it.
+      status: passing
+
+    - test_name: failed_session_insert_tears_down_the_provisioned_sandbox
+      file: crates/ah-delegated-agent-session/tests/lifecycle_integration.rs
+      description: A SQLite trigger makes the session-row insert fail after provision; get_or_create returns the store error and the provisioned handle is torn down. Fails without the teardown.
+      status: passing
+
+    - test_name: terminate_tears_down_only_after_the_row_is_terminal
+      file: crates/ah-delegated-agent-session/tests/lifecycle_integration.rs
+      description: With session-row updates failing (SQLite trigger), terminate returns the store error and has torn nothing down, so the session stays consistent and usable. Fails when the teardown precedes the state update.
+      status: passing
+
+    - test_name: undecodable_session_handle_is_retired_and_replaced
+      file: crates/ah-delegated-agent-session/tests/lifecycle_integration.rs
+      description: An Active row whose sandbox_handle bytes are not a handle is terminated with a session_sandbox_handle_refused audit row (null handle id, decode error) and a fresh session is created, instead of every later inbound on the scope failing; nothing is offered for adoption.
+      status: passing
+
+    - test_name: session_terminated_during_reuse_is_not_resurrected
+      file: crates/ah-delegated-agent-session/tests/lifecycle_integration.rs
+      description: A termination committed between the manager's lookup of the Active row and its adoption (injected by a stub wrapper, justified in the file header) makes the manager tear the just-adopted handle down and provision a fresh session rather than hand out the terminated one. Fails without the re-read after adoption.
+      status: passing
+
 *** Implementation Details
     `LinuxSandboxProvisioner` (Linux only, exported from the crate root) is a thin adapter over
     `sandbox_core::SessionSandbox`:
@@ -291,8 +341,59 @@
       `linux-native:<profile>`.
     - `run(handle, SessionCommand, timeout)` runs one command in a fresh sandbox of the handle
       (sandboxes stay per command, as with bwrap) and returns sandbox-core's `SandboxOutput`; a
-      handle that is not live, or whose `workspace_path` differs from the provisioned one, is
-      refused. `SessionCommand` and `SandboxOutput` are re-exported from the crate root.
+      handle that is not live, or whose `kind` or `workspace_path` differs from the issued one,
+      is refused. `SessionCommand` and `SandboxOutput` are re-exported from the crate root.
+    - `adopt(handle, sandbox_profile_id, workspace_root)` is a new `SandboxProvisioner` method
+      that re-admits a handle a session row persisted. The native provisioner re-derives the
+      configuration from the handle as strictly as `provision` derives it: the id must be a
+      hyphenated lower-case UUID, the kind `linux-native:<profile>` with `<profile>` equal to the
+      agent's current profile and a known Wave F profile, and `workspace_path` an existing
+      directory that is already canonical and a direct child of the canonical workspace root
+      (the materializer's layout; `SessionSandbox::new` re-canonicalizes and must agree; a root
+      of `/` is refused), not live under another handle id. The adopted handle runs exactly the
+      sandbox a fresh provision of that profile and workspace would. Anything else fails closed
+      with the reason, and the handle stays unusable. The DB row is treated as input, not
+      authority: a tampered row cannot widen the profile (both Wave F profiles are valid, so the
+      profile is checked against the agent's, not only against the table), point the writable
+      bind outside the root, or share another live session's workspace. Adopting a live handle
+      verifies it (idempotent); adopting a handle whose teardown is running is refused. A
+      completed teardown forgets the handle, so the provisioner's memory is bounded by the live
+      sessions; whether a torn-down session may run again is decided by its session row (the
+      manager adopts only non-terminal rows, see below), which is also the only record that
+      survives a restart. The stub records adopt calls and accepts only `stub` handles; the
+      deprecated bwrap provisioner (stateless, as before) accepts a handle whose kind is
+      `linux-bwrap:<expected profile>` and whose workspace is under the root, and refuses ids it
+      retired (its pre-existing retired-id set is removed with it in M4).
+    - Workspace trust: sandbox-core bind-mounts the workspace by path at every launch, so the
+      path is resolved again long after validation, and whoever can rename the workspace or an
+      ancestor could swap in a symlink and redirect the only writable bind. `provision` and
+      `adopt` therefore refuse a workspace not owned by the server's effective user, or with an
+      ancestor owned by another user than it or root, or writable by group or others without the
+      sticky bit (OpenSSH `StrictModes` style; ACLs are not inspected). That leaves the window
+      only to principals that already hold the server's authority; closing it outright means
+      sandbox-core mounting the workspace from a descriptor opened at validation, outside this
+      milestone.
+    - `SessionManager::get_or_create_session` adopts an unexpired Active row's handle (against
+      the agent's `sandbox_profile_id` and the manager's `workspace_root`) before touching and
+      returning it, so a session survives a process restart. A refused (or undecodable) handle is
+      never handed out: the row is terminated (`TerminationReason::Failed`, state `Terminated`),
+      a `session_sandbox_handle_refused` audit row (`SANDBOX_ADOPTION_REFUSED_AUDIT_KIND`)
+      records the handle and the reason, and a fresh session is provisioned. Only the server
+      writes session rows, so a refusal cannot be provoked from inside a sandbox (it can write
+      inside its workspace but not the workspace's entry in the root) and costs at most the session's continuity, never a lockout.
+      After a successful adoption the row is read again; if a concurrent termination committed
+      meanwhile, the just-adopted handle is torn down and a fresh session provisioned, so a
+      terminated session is never resurrected. `terminate` correspondingly marks the row
+      terminal before tearing the sandbox down (a failed state update now leaves the session
+      untouched), and tolerates a handle that does not decode. If the session row cannot be
+      inserted after `provision`, the manager tears the provisioned handle down (best effort,
+      logged). The Delegated-Agent-Layer spec reuses an active, unexpired session and resolves
+      the profile at creation; it says nothing about profile changes, so the following is an
+      extension, not a contradiction. Because adoption runs on every reuse, a change of the agent's
+      sandbox profile now takes effect on the next inbound (the old session is retired) instead
+      of when the session expires. Adoption is explicit rather than lazy in `run` so that the
+      manager, which knows the expected profile and the workspace root, supplies them; `run`
+      never resurrects a handle on its own.
     - `teardown` removes the handle, signals every running command of it (each drops its
       `SandboxedChild`, whose kill-on-drop sends `SIGKILL` to the PID-namespace init and its
       process group; the run returns an error), and returns once every such run has sent that
@@ -301,8 +402,14 @@
       namespace down and sandbox-core reaps it asynchronously: the processes are gone moments
       after teardown returns, not strictly before (as for sandbox-core's own `kill`). Sandbox
       mounts live only in the sandbox's mount namespace and the session API creates nothing on
-      the host. Teardown is idempotent, and an unknown handle tears down as `Ok(())`; a second
-      teardown racing the first returns at once without waiting for the first one's kills.
+      the host. Teardown is idempotent, and an unknown handle tears down as `Ok(())`. Every
+      teardown call waits for the kills: the handle moves Live -> Retiring -> forgotten, and a
+      teardown that finds it Retiring waits on the same session's `in_flight` lock (the shared
+      completion signal), so a second teardown racing the first returns only after the runs
+      have killed their sandboxes; whichever teardown is granted the lock first removes the
+      handle (the first may have been cancelled). A teardown whose handle names a live id with
+      another kind or workspace is refused, so a forged handle cannot tear down another
+      session's sandbox.
     - sandbox-core errors become `SandboxError`s carrying what the provisioner was doing (profile
       and workspace, or argv and handle id) followed by the sandbox-core error.
 
@@ -332,14 +439,21 @@
     the only non-deprecated one; wiring a session runtime into the REST server stays with the
     F-track.
 
+    Gap closure (2026-10-09): the review's two documented gaps are closed, not deferred.
+    Persisted handles are served after a restart through `adopt` (above), proven by a restart
+    test per profile with an identical boundary, a tampered-handle test and two manager-level
+    tests over a real SQLite database; concurrent teardowns all wait for the kills, proven by a
+    test that fails when the wait is reverted.
+
+    Strict review (2026-10-09): torn-down handle ids were remembered for the provisioner's
+    lifetime, an unbounded set in a long-running server that a restart empties anyway; the row
+    state is now the authority (terminal before teardown, re-read after adoption) and completed
+    teardowns are forgotten. Added the workspace-trust check above, refusal of a workspace live
+    under another handle and of `/` as the root, retirement of undecodable handles, and the
+    teardown of a handle whose session row fails to insert. Each is proven by a test that fails
+    when the fix is reverted.
+
     Deviations:
-    - Handles are held in memory only; a handle persisted by an earlier process is not live, and
-      `run` refuses it (fail closed) rather than re-deriving a sandbox from the persisted `kind`.
-      `SessionManager::get_or_create_session` reuses an Active row's persisted handle, so after a
-      restart such a session cannot run commands until it expires; the F-track wiring that
-      first calls `run` must re-provision (or reconcile) live rows at boot. Likewise a handle
-      whose session row fails to insert after `provision` stays in memory until teardown (a
-      validated configuration, no process).
     - The unit tests treat unprivileged user namespaces as a hard requirement (the crate's
       `sandbox_boundary_integration` convention for the production provisioner) instead of the
       tracked skip the sandbox-core e2e tests record.
@@ -348,8 +462,11 @@
 
 *** Key Source Files
     - crates/ah-delegated-agent-session/src/sandbox.rs
+    - crates/ah-delegated-agent-session/src/manager.rs
     - crates/ah-delegated-agent-session/src/lib.rs
     - crates/ah-delegated-agent-session/Cargo.toml
+    - crates/ah-delegated-agent-session/tests/native_session_restart_integration.rs
+    - crates/ah-delegated-agent-session/tests/lifecycle_integration.rs
     - crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
 
 ** M3: Delegated Agent Session Test Suite Migration
