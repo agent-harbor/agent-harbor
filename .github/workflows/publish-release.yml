@@ -48,6 +48,10 @@ on:
         description: 'Workflow run ID for Linux / macOS artifacts'
         required: true
         default: '35569817305'
+      macos_run_id:
+        description: 'Workflow run ID for the macOS artifacts, when they come from a different run than run_id (empty: run_id)'
+        required: false
+        default: ''
       windows_run_id:
         description: 'Workflow run ID for Windows artifacts'
         required: true
@@ -87,6 +91,7 @@ jobs:
         env:
           TAG: ${{ inputs.tag }}
           RUN_ID: ${{ inputs.run_id }}
+          MACOS_RUN_ID: ${{ inputs.macos_run_id }}
           WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
           PUBLIC_REPO: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor-public' }}
         run: |
@@ -103,6 +108,10 @@ jobs:
           fi
           if [[ ! "${RUN_ID}" =~ ${run_id_re} ]]; then
             echo "::error::run_id must be a numeric workflow run ID"
+            status=1
+          fi
+          if [[ -n "${MACOS_RUN_ID}" && ! "${MACOS_RUN_ID}" =~ ${run_id_re} ]]; then
+            echo "::error::macos_run_id must be empty or a numeric workflow run ID"
             status=1
           fi
           if [[ ! "${WINDOWS_RUN_ID}" =~ ${run_id_re} ]]; then
@@ -155,6 +164,7 @@ jobs:
           R2_ONLY: ${{ inputs.r2_only }}
           ALLOW_MISSING_ARM64: ${{ inputs.allow_missing_arm64 }}
           RUN_ID: ${{ inputs.run_id }}
+          MACOS_RUN_ID: ${{ inputs.macos_run_id }}
           WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
         run: |
           set -euo pipefail
@@ -201,16 +211,27 @@ jobs:
             fi
           }
 
+          # The run each Linux/macOS artifact comes from. The macOS pair may
+          # come from its own run (macos_run_id), e.g. when the Linux build of
+          # the release run failed and was rebuilt by a separate run while its
+          # notarized macOS build is still the one to ship.
+          source_run() {
+            case "$1" in
+              macos-cli-tarball | macos-dmg) echo "${MACOS_RUN_ID:-${RUN_ID}}" ;;
+              *) echo "${RUN_ID}" ;;
+            esac
+          }
+
           mkdir -p dist
           if [[ "${R2_ONLY}" == "true" ]]; then
             echo "R2-only mode: Downloading the Linux portable and macOS artifacts R2 serves..."
             for name in "${r2_artifacts[@]}"; do
-              download "${RUN_ID}" "${name}"
+              download "$(source_run "${name}")" "${name}"
             done
           else
-            echo "Downloading artifacts from Linux/macOS run ${RUN_ID}..."
+            echo "Downloading artifacts from Linux/macOS run ${RUN_ID} (macOS: run ${MACOS_RUN_ID:-${RUN_ID}})..."
             for name in "${linux_macos_artifacts[@]}"; do
-              download "${RUN_ID}" "${name}"
+              download "$(source_run "${name}")" "${name}"
             done
 
             echo "Downloading Windows artifacts from run ${WINDOWS_RUN_ID}..."
