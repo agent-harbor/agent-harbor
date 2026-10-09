@@ -10,6 +10,8 @@
 #   - macOS Info.plist files (CFBundleShortVersionString and CFBundleVersion)
 #   - The lockfiles of both first-party Cargo workspaces: the root Cargo.lock
 #     and platform/Cargo.lock (via scripts/refresh-cargo-locks.py)
+#   - The published OpenAPI contract, public-repo/api/openapi.json, whose
+#     info.version is the workspace version (see regenerate_openapi below)
 #
 # The lockfile step is not optional bookkeeping. `platform/` is a separate Cargo
 # workspace that depends on root crates by relative path, so the workspace
@@ -338,6 +340,56 @@ refresh_cargo_locks() {
   success "  Refreshed the root and platform/ Cargo.lock files"
 }
 
+# The published OpenAPI contract, relative to PROJECT_ROOT.
+OPENAPI_GOLDEN="public-repo/api/openapi.json"
+
+# Regenerate the published OpenAPI contract from the contract crate.
+#
+# utoipa fills `info.version` from CARGO_PKG_VERSION, so the generated schema
+# carries the workspace version, and the golden tests in
+# crates/ah-rest-api-contract/tests/public_contract_tests.rs require the
+# committed file to equal the generated one exactly. The version is meaningful
+# there: it is what API consumers read to learn which release the contract
+# describes. A bump that leaves the file alone turns those tests red on the
+# very next run (this happened at 0.6.1 -> 0.6.4 and again at 0.6.4 -> 0.6.5).
+#
+# The `dump_openapi` example calls the same `openapi_schema()` with the same
+# pretty-printing as `ah server --dump-openapi` (the command the public sync
+# workflow uses), so the output is byte-identical, but it compiles only the
+# contract crate instead of the whole CLI.
+#
+# `--locked` is correct because this runs after refresh_cargo_locks. The output
+# goes to a temporary file first so that a failed build cannot truncate the
+# committed contract.
+#
+# A root without the golden file has nothing to keep in sync, so the step is
+# skipped there (the lockfile-refresh test fixture is such a root). Where the
+# file exists, failure is fatal, for the same reason the lock refresh is.
+regenerate_openapi() {
+  local golden="${PROJECT_ROOT}/${OPENAPI_GOLDEN}"
+  if [[ ! -f "$golden" ]]; then
+    warn "  ${OPENAPI_GOLDEN} does not exist; skipping OpenAPI regeneration"
+    return
+  fi
+
+  info "Regenerating ${OPENAPI_GOLDEN}..."
+  local tmp_file
+  tmp_file=$(mktemp)
+  if ! cargo run --quiet --locked --example dump_openapi -p ah-rest-api-contract >"$tmp_file"; then
+    rm -f "$tmp_file"
+    error "OpenAPI regeneration failed — the version bump is INCOMPLETE."
+    error "${OPENAPI_GOLDEN} still carries the old version, so the"
+    error "ah-rest-api-contract golden tests will fail. Fix the problem above"
+    error "and re-run, or revert with: git checkout -- ."
+    exit 1
+  fi
+  # Copy rather than mv: mktemp creates the file 0600, and mv would carry that
+  # mode onto the committed contract.
+  cat "$tmp_file" >"$golden"
+  rm -f "$tmp_file"
+  success "  Regenerated ${OPENAPI_GOLDEN}"
+}
+
 # Main logic
 main() {
   if [[ $# -lt 1 ]]; then
@@ -403,6 +455,9 @@ main() {
 
   # Must run AFTER update_cargo_toml: it re-resolves against the new version.
   refresh_cargo_locks
+
+  # Must run AFTER refresh_cargo_locks: it builds with --locked.
+  regenerate_openapi
 
   echo ""
   success "Version bumped to ${new_version}"

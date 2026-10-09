@@ -90,6 +90,7 @@ The version is maintained in multiple locations that must be kept in sync:
 | `adapters/macos/.../Info.plist`           | `CFBundleVersion`            | Build num |
 | `Cargo.lock`                              | root workspace crate pins    | `X.Y.Z`   |
 | `platform/Cargo.lock`                     | root workspace crate pins    | `X.Y.Z`   |
+| `public-repo/api/openapi.json`            | `info.version`               | `X.Y.Z`   |
 
 #### Both lockfiles, always together
 
@@ -116,6 +117,18 @@ already agree, and it fails (rather than skipping the platform leg) when the
 submodule is not checked out. `just check-cargo-lock` — the
 `cargo-lock-is-locked` prek hook — is the gate that refuses a commit where the
 two have drifted apart.
+
+#### The published OpenAPI contract
+
+`public-repo/api/openapi.json` is generated from
+`ah_rest_api_contract::openapi_schema()`, and utoipa fills its `info.version`
+from the crate version, which is the workspace version. The golden tests in
+`crates/ah-rest-api-contract/tests/public_contract_tests.rs` require the
+committed file to equal the generated schema exactly, version included, because
+the version is how API consumers tell which release a contract describes.
+`scripts/bump-version.sh` therefore regenerates the file after refreshing the
+lockfiles, using the crate's `dump_openapi` example (the same output as
+`ah server --dump-openapi`), and fails the bump if it cannot.
 
 ### Derived Versions
 

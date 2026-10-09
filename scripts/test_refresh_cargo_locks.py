@@ -588,6 +588,53 @@ class RefreshCargoLocksTests(LoggedRefresherTestCase):
             self.detail("the bump printed its success epilogue after failing"),
         )
 
+    def test_a_failed_openapi_regeneration_fails_the_version_bump(self) -> None:
+        """A bump that cannot regenerate the published contract must not succeed.
+
+        `public-repo/api/openapi.json` carries the workspace version in
+        `info.version` and is compared verbatim by the contract golden tests, so
+        the bump regenerates it. The fixture has the golden file but not the
+        `ah-rest-api-contract` crate that generates it, which makes the
+        regeneration fail after both locks were refreshed. The bump must report
+        that, and must leave the committed contract intact rather than truncate
+        it with the failed build's empty output.
+        """
+
+        fixture = self._fixture()
+        golden = fixture.root / "public-repo" / "api" / "openapi.json"
+        golden.parent.mkdir(parents=True)
+        original = '{"info": {"version": "%s"}}\n' % INITIAL_VERSION
+        golden.write_text(original, encoding="utf-8", newline="\n")
+
+        result = fixture.run_bump("minor")
+        self.record("bump-version.sh minor without the contract crate", result)
+        self.assertNotEqual(
+            result.returncode,
+            0,
+            self.detail("a bump that left the OpenAPI contract stale reported success"),
+        )
+        for lock in (fixture.root_lock, fixture.platform_lock):
+            self.assertEqual(
+                _locked_version(lock, "shared"),
+                BUMPED_VERSION,
+                self.detail("the bump failed before the lockfile refresh, not at the OpenAPI step"),
+            )
+        self.assertIn(
+            "OpenAPI regeneration failed",
+            result.stderr,
+            self.detail("the bump did not report the OpenAPI regeneration as the cause"),
+        )
+        self.assertEqual(
+            golden.read_text(encoding="utf-8"),
+            original,
+            self.detail("the failed regeneration overwrote the committed contract"),
+        )
+        self.assertNotIn(
+            "Next steps",
+            result.stdout,
+            self.detail("the bump printed its success epilogue after failing"),
+        )
+
     def test_the_bump_is_spawned_by_a_path_bash_resolves_on_every_platform(self) -> None:
         r"""The fixture must not hand bash a host-native absolute path.
 
