@@ -520,6 +520,52 @@ filter = 'package(=ah-vm-recipe) & kind(lib) & test(/(layer3|carrier|frozen_sour
 slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# The `agent_harbor_recipe` INTEGRATION tests that capture a dependency context
+# over the REAL repository.
+#
+# Same work as the `kind(lib)` family above — `capture_layer3_source_plan` and
+# its ~47 serial `git` spawns per capture — but against this checkout instead of
+# an 18-file fixture, so each capture moves the whole tracked tree rather than a
+# handful of files. The entry above cannot reach them: it is scoped
+# `kind(lib)`, and these are `kind(test)`.
+#
+# That scoping is why they were rediscovered the hard way, which is exactly what
+# the comment above hoped to avoid. Both had been reported green during
+# stabilisation, verified through `just test-rust-package-focused` — which
+# passes `--profile single`, i.e. a 600s slow-timeout. The default profile gives
+# 60s, so a focused pass proved the logic and said nothing about the budget.
+# They then timed out in the full run and, when re-measured, timed out at 60s
+# ALONE on an otherwise idle host (`1 test run, 25373 skipped`), which rules out
+# contention: the work simply does not fit.
+#
+# Measured, both tests together under `--profile single`, host 1-minute load
+# 17-53:
+#
+#   dependency_context_carries_the_vendored_yarn_release        > 60s, passed
+#   production_recipe_dependency_inputs_match_tracked_files     > 60s, passed
+#   => 384.1s wall for the pair, i.e. ~150-230s each.
+#
+# 720s = 12 x 60s matches the sibling family's budget and leaves ~3-4.8x over
+# the observed cost, which covers the 3.5-7x contention factor that family
+# measured for the same capture path. The period stays 60s so a genuinely
+# wedged `git` child is still reported SLOW every minute long before it is
+# killed.
+#
+# `[profile.single]` needs no mirror: its 600s default is what the 384s
+# measurement above ran under.
+#
+# Selector is a pattern, not the two names, so a further dependency-context
+# integration test inherits the budget. Verify the match with
+# `cargo nextest list -p ah-vm-recipe --test agent_harbor_recipe -E '<filter>'`.
+#
+# THE REAL FIX IS NOT THIS, and it is the same one the sibling records: stop
+# paying ~47 `git` process spawns per capture. Over this repository that cost is
+# multiplied by the tracked-file count, which is why these two are the slowest
+# members of the family.
+filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(/dependency_(context|inputs)/)'
+slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real
 # platform server, an auth proxy and a per-user daemon, then drive the wizard
 # through the device grant on a pty and wait for the machine to appear in the
