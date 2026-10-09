@@ -3900,8 +3900,8 @@ mod tests {
         let server = Server::new(config).await.expect("construct production dependencies");
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            6,
-            "local Server::new must own the executor, durable-delivery recovery, three legacy global sweepers, and scheduled runner"
+            7,
+            "local Server::new must own the executor, durable-delivery recovery, four legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper), and scheduled runner"
         );
         let handles = server.dependency_tasks.handles.clone();
         assert!(
@@ -4041,8 +4041,8 @@ mod tests {
 
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            5,
-            "injected local state must own three legacy global sweepers, the scheduled runner, and branch maintenance"
+            6,
+            "injected local state must own four legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper), the scheduled runner, and branch maintenance"
         );
         let handles = server.dependency_tasks.handles.clone();
         let branch_handle = handles.last().expect("branch handle is registered last").clone();
