@@ -5,13 +5,13 @@
 
 #![cfg(target_os = "linux")]
 
-pub mod bwrap_filter;
+pub mod deny_risky_filter;
 pub mod error;
 pub mod filter;
 pub mod notify;
 pub mod path_resolver;
 
-pub use bwrap_filter::{BwrapSeccompProgram, build_bwrap_seccomp_program};
+pub use deny_risky_filter::{DenyRiskySeccompProgram, build_deny_risky_seccomp_program};
 pub use filter::{FilterBuilder, SeccompFilter};
 pub use notify::{NotificationHandler, SupervisorClient};
 pub use path_resolver::PathResolver;

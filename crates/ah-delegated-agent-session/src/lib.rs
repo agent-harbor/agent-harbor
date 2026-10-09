@@ -34,8 +34,6 @@
 //! - `LinuxSandboxProvisioner` (Linux only) - the production
 //!   provisioner: native sandbox-core sandboxes for the Wave F
 //!   profiles ([`DEFAULT_TIGHT_PROFILE`], [`MASTODON_EGRESS_PROFILE`]).
-//!   It replaces the deprecated bubblewrap-based
-//!   `LinuxBwrapSandboxProvisioner`.
 //! - [`SessionReaper`] - the background TTL reaper.
 //!
 //! # Production provisioners
@@ -108,9 +106,6 @@ pub use quota_gate::{
     per_target_day_bucket_key,
 };
 pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper, reap_idle_sessions};
-#[cfg(target_os = "linux")]
-#[allow(deprecated)] // Kept exported until Bwrap-Retirement M4 removes it.
-pub use sandbox::LinuxBwrapSandboxProvisioner;
 pub use sandbox::{
     AdoptCall, DEFAULT_TIGHT_PROFILE, MASTODON_EGRESS_PROFILE, ProvisionCall, SandboxError,
     SandboxHandle, SandboxProvisioner, StubSandboxProvisioner, TeardownCall,

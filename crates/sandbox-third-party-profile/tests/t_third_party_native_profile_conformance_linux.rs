@@ -49,8 +49,8 @@ use ah_sandbox::grant_router::{
     GrantRouterPolicy, HostFacts, ProfileSelection, RoutingDecision, StrongerExecutor,
     gate_native_routing, route_third_party_grant,
 };
-use ah_sandbox_linux::landlock::LandlockAbi;
-use ah_sandbox_linux::third_party_profile::{SECCOMP_DENIED_SYSCALLS, default_readonly_runtime};
+use sandbox_landlock::LandlockAbi;
+use sandbox_third_party_profile::{SECCOMP_DENIED_SYSCALLS, default_readonly_runtime};
 
 /// `=1` turns a missing Landlock LSM into a **failure** rather than a recorded skip.
 ///
@@ -59,7 +59,7 @@ use ah_sandbox_linux::third_party_profile::{SECCOMP_DENIED_SYSCALLS, default_rea
 /// running, and its green tick is indistinguishable from coverage.
 const REQUIRE_LANDLOCK_ENV: &str = "AH_REQUIRE_LANDLOCK_FIXTURE";
 
-const PROBE_BIN: &str = env!("CARGO_BIN_EXE_ah-sandbox-linux-conformance-probe");
+const PROBE_BIN: &str = env!("CARGO_BIN_EXE_third-party-profile-conformance-probe");
 
 /// The marker the probe looks for in its own environment.
 const OWN_MARKER_ENV: &str = "AH_M19_PROBE_OWN_MARKER";
@@ -1074,7 +1074,7 @@ fn the_confined_witness_reports_every_mechanism_it_claims() {
     // asserting the intent.
     for path in default_readonly_runtime() {
         assert!(
-            !ah_sandbox_linux::third_party_profile::grants_access_to_home(&path),
+            !sandbox_third_party_profile::grants_access_to_home(&path),
             "{} is under $HOME",
             path.display()
         );

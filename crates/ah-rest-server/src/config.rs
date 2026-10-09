@@ -791,7 +791,8 @@ pub struct ExecutionConfig {
     /// See `WorkingCopyMode` for available options.
     pub default_working_copy_mode: Option<String>,
 
-    /// Enable sandbox execution (firejail, bubblewrap, etc.)
+    /// Enable sandbox execution (the native namespace sandbox on Linux,
+    /// firejail, etc.)
     pub sandbox_enabled: bool,
 
     /// Enable filesystem snapshot support (ZFS, Btrfs, etc.)

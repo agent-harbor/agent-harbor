@@ -1,8 +1,9 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 """Probe for the argument-conditioned denials of the deny-risky seccomp filter
-(sandbox_seccomp::build_bwrap_seccomp_program), run with python3 inside a
-sandbox by the sandbox-core session and bubblewrap provider e2e tests.
+(sandbox_seccomp::build_deny_risky_seccomp_program), run with python3 under
+the filter by deny_risky_filter_enforcement.rs and inside a sandbox by the
+sandbox-core session e2e tests.
 
 The raw system calls go through ctypes so the upper half of the 64-bit
 argument register can be set (the CVE-2019-10063 bypass of a filter that

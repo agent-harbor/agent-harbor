@@ -7,7 +7,7 @@
 //! Every test here launches real sandboxes through the public
 //! [`SessionSandbox`] API (the API the native `LinuxSandboxProvisioner` of
 //! milestone M2 adapts) and asserts one boundary the bubblewrap provider
-//! gives the delegated agent layer today:
+//! gave the delegated agent layer before M4 retired it:
 //!
 //! - the root filesystem is read-only (`EROFS`) outside the single writable
 //!   workspace, and the host is left untouched;
@@ -1260,7 +1260,7 @@ async fn session_dev_is_minimal_with_private_pseudo_terminals() {
 }
 
 /// A workspace below `/dev/shm` (where test harnesses put fast scratch
-/// workspaces; the bubblewrap provider has a regression test for it) stays
+/// workspaces; the bubblewrap provider had a regression test for it) stays
 /// at its path and writable across the minimal `/dev` and the private
 /// `/dev/shm`, which hides everything else there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1398,7 +1398,7 @@ async fn session_without_working_dir_starts_in_the_workspace() {
 // Review fixes outside the session API (2026-10-09)
 // =============================================================================
 
-/// The seccomp argument probe shared with the bubblewrap provider's e2e test;
+/// The seccomp argument probe the retired bubblewrap provider's e2e test shared;
 /// see the script's docstring for what it prints and why.
 const SECCOMP_ARGUMENT_PROBE: &str =
     include_str!("../../sandbox-seccomp/tests/fixtures/seccomp_argument_probe.py");

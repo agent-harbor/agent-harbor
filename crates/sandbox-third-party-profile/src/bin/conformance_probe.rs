@@ -33,7 +33,7 @@
 //!   **succeed** here, or the attempt is not measuring what it claims.
 //! - `confined` — the profile established. The same attempts must be refused.
 //!
-//! One variable between them: whether [`third_party_profile::establish`] ran. That pairing
+//! One variable between them: whether [`sandbox_third_party_profile::establish`] ran. That pairing
 //! is what licenses the word "denied"; a `confined`-only run would license nothing.
 //!
 //! There are also controls **inside** the confinement, because "everything fails" is not
@@ -67,9 +67,10 @@ mod probe {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    use ah_sandbox_linux::landlock::LandlockAbi;
-    use ah_sandbox_linux::third_party_profile::{
-        self, NamespaceFacts, ProfileRequest, SECCOMP_DENIED_SYSCALLS, default_readonly_runtime,
+    use sandbox_landlock::LandlockAbi;
+    use sandbox_third_party_profile::{
+        self as third_party_profile, NamespaceFacts, ProfileRequest, SECCOMP_DENIED_SYSCALLS,
+        default_readonly_runtime,
     };
 
     /// The default TCP port the profile grants, standing in for the credential broker's.

@@ -50,9 +50,18 @@ license: 'AGPL-3.0-only'
 section: 'devel'
 priority: 'optional'
 
-# Hard dependencies. codex shells out to ripgrep (rg) and sandboxes with
-# bubblewrap (bwrap) — the Nix build provided these via the wrapper's PATH prefix;
-# the portable repackaging relies on the system packages instead.
+# Hard dependencies, both for the packaged Codex CLI; the Nix build provided them
+# through the wrapper's PATH prefix, the portable repackaging relies on the
+# system packages instead.
+#   - ripgrep: codex shells out to rg.
+#   - bubblewrap: ONLY for Codex's own command sandbox. Agent Harbor's own
+#     sandbox is native and runs no bwrap (Bwrap-Retirement M4). Codex prefers
+#     a system bwrap on PATH. The Codex packaged here (0.128.0) can fall back
+#     to a bubblewrap linked into its binary, but then warns on every
+#     sandboxed session to install bubblewrap; from 0.129.0 on, Codex links
+#     none and needs a system bwrap or a `codex-resources/bwrap` next to its
+#     executable, which this repackaging does not ship. The packaged codex-acp
+#     links its own vendored bubblewrap (`bwrap_main`) and does not need it.
 depends:
   - ripgrep
   - bubblewrap

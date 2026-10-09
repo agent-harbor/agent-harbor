@@ -4,10 +4,10 @@
 //! Session sandboxes: the execution API delegated agent sessions run on.
 //!
 //! A [`SessionSandbox`] is the native replacement for the bubblewrap
-//! provider (`ah_sandbox_linux::BwrapSandboxProvider` with its
-//! `SandboxPolicy`) that the delegated agent layer drives today. Its
-//! configuration mirrors that policy one to one, so a provisioner built on it
-//! is a thin adapter:
+//! provider (`BwrapSandboxProvider` with its `SandboxPolicy`) that the
+//! delegated agent layer drove until Bwrap-Retirement M4 removed it. Its
+//! configuration mirrors that policy one to one, so the provisioner built on
+//! it is a thin adapter:
 //!
 //! | bubblewrap `SandboxPolicy`             | [`SessionSandboxConfig`]                      |
 //! |----------------------------------------|-----------------------------------------------|
@@ -47,8 +47,8 @@
 //!   and GID to themselves, written directly to `/proc/<pid>/{uid,gid}_map`:
 //!   no setuid helper (`newuidmap`, `bwrap`) is involved.
 //! - **Privileges.** No capabilities, `NO_NEW_PRIVS`, and the same
-//!   deny-risky syscall filter bubblewrap gets. Like bubblewrap's provider,
-//!   a session fails closed when the filter is unavailable (sandbox-core
+//!   deny-risky syscall filter the bubblewrap provider installed. Like that
+//!   provider, a session fails closed when the filter is unavailable (sandbox-core
 //!   built without its `seccomp` feature).
 //! - **Process.** PID, UTS and IPC namespaces; a new session (no controlling
 //!   terminal); the sandbox dies with its supervisor; the environment is

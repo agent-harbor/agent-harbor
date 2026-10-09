@@ -4,7 +4,7 @@
 
 - Status: Implemented (`✓`)
 - Cross-platform sandbox provider abstraction: `✓` ([`crates/ah-sandbox`](../../crates/ah-sandbox))
-- Platform implementations (Linux, macOS, Windows): `✓` ([`crates/ah-sandbox-linux`](../../crates/ah-sandbox-linux), [`crates/ah-sandbox-macos`](../../crates/ah-sandbox-macos), [`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows))
+- Platform implementations (Linux, macOS, Windows): `✓` ([`crates/sandbox-core`](../../crates/sandbox-core), [`crates/ah-sandbox-macos`](../../crates/ah-sandbox-macos), [`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows))
 - CLI Interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
 
 ---
@@ -87,7 +87,7 @@
 ## Implementation
 
 - [`crates/ah-sandbox`](../../crates/ah-sandbox): Cross-platform path classification, policy builder, and provider traits.
-- [`crates/ah-sandbox-linux`](../../crates/ah-sandbox-linux): Linux sandboxing implementation.
+- [`crates/sandbox-core`](../../crates/sandbox-core): Linux sandboxing implementation (native namespaces, mounts, cgroups, seccomp).
 - [`crates/ah-sandbox-macos`](../../crates/ah-sandbox-macos): macOS Seatbelt sandboxing implementation.
 - [`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows): Windows AppContainer, Job Object, and token sandboxing implementation.
 - [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs): `ah sandbox` command implementation.

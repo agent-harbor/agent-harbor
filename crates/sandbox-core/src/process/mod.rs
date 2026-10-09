@@ -124,7 +124,7 @@ struct LaunchOptions {
     /// names (see [`hosts_only`]). `None` leaves name resolution alone.
     hosts_only_resolution: Option<Vec<String>>,
     /// Install the deny-risky seccomp filter on the workload right before it
-    /// execs (the filter the bubblewrap provider installs).
+    /// execs (the filter the retired bubblewrap provider installed).
     deny_risky_syscalls: bool,
     /// Put the first child in a new session (`setsid`): no controlling
     /// terminal for the workload (the `bwrap --new-session` TIOCSTI
@@ -140,8 +140,8 @@ struct LaunchOptions {
     /// inheritable; a supervisor running many sessions on many threads
     /// cannot vouch for every descriptor a library opened without
     /// `O_CLOEXEC` (or a descriptor deliberately made inheritable for a
-    /// different child, such as the memfd `bwrap --seccomp` reads), so the
-    /// captured-execution API closes the hole at the boundary itself.
+    /// different child), so the captured-execution API closes the hole at
+    /// the boundary itself.
     close_inherited_fds: bool,
     /// Replace the host's `/dev` with a minimal one, as `bwrap --dev` does:
     /// the harmless character devices (`null`, `zero`, `full`, `random`,
@@ -1173,8 +1173,8 @@ impl ProcessManager {
     /// Restrict name resolution to a synthesized `/etc/hosts` that maps each
     /// of `names` (and `localhost`) to the loopback address.
     ///
-    /// This is the name-resolution boundary the bubblewrap provider gives an
-    /// offline delegated-agent session: `getaddrinfo()` succeeds only for the
+    /// This is the name-resolution boundary the retired bubblewrap provider
+    /// gave an offline delegated-agent session: `getaddrinfo()` succeeds only for the
     /// listed names, and nothing else resolves. The guest additionally gets
     /// an empty `/etc/resolv.conf`, an `/etc/nsswitch.conf` whose `hosts:`
     /// line is `files`, and no access to a host `nscd` socket. See
@@ -1193,9 +1193,9 @@ impl ProcessManager {
 
     /// Install the deny-risky seccomp filter (kernel keyring, `bpf`,
     /// `io_uring`, `ptrace`, the mount and namespace APIs, module loading,
-    /// ...) on the workload immediately before it execs: the same filter the
-    /// bubblewrap provider hands to `bwrap --seccomp`. See
-    /// `sandbox_seccomp::build_bwrap_seccomp_program`. The launch fails
+    /// ...) on the workload immediately before it execs: the filter the
+    /// retired bubblewrap provider handed to `bwrap --seccomp`. See
+    /// `sandbox_seccomp::build_deny_risky_seccomp_program`. The launch fails
     /// closed if the filter cannot be compiled or installed, including when
     /// sandbox-core is built without its `seccomp` feature (the option is
     /// deliberately available either way, so a caller asking for the filter
@@ -1395,7 +1395,7 @@ impl ProcessManager {
     /// Compile the deny-risky seccomp filter into cBPF instructions.
     #[cfg(feature = "seccomp")]
     fn compile_syscall_filter() -> Result<Vec<nix::libc::sock_filter>> {
-        sandbox_seccomp::build_bwrap_seccomp_program()
+        sandbox_seccomp::build_deny_risky_seccomp_program()
             .and_then(|program| program.instructions())
             .map_err(|e| {
                 Error::Execution(format!(

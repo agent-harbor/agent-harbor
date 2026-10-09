@@ -4,8 +4,8 @@
 //! Hosts-only name resolution for offline sandboxes.
 //!
 //! This is the name-resolution boundary the bubblewrap provider
-//! (`crates/ah-sandbox-linux`, `SandboxPolicy::network_egress_allowlist`)
-//! gives an offline delegated-agent session, rebuilt on sandbox-core's own
+//! (`SandboxPolicy::network_egress_allowlist`, retired in Bwrap-Retirement
+//! M4) gave an offline delegated-agent session, rebuilt on sandbox-core's own
 //! mount namespace:
 //!
 //! - `/etc/hosts` is replaced by a synthesized file mapping `localhost` and

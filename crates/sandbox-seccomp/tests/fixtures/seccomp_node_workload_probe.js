@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Node.js workload for the deny-risky seccomp filter
-// (sandbox_seccomp::build_bwrap_seccomp_program), run with `node -e` under
-// the filter by bwrap_filter_enforcement.rs.
+// (sandbox_seccomp::build_deny_risky_seccomp_program), run with `node -e` under
+// the filter by deny_risky_filter_enforcement.rs.
 //
 // The filter answers every clone3(2) with ENOSYS, so glibc's pthread_create
 // and process creation must fall back to clone(2). Node exercises both on

@@ -5,7 +5,7 @@
 - Overall Status: In Progress (`🚧`)
 - Custom in-house namespaces (`unshare`), cgroups v2, and seccomp supervisor: `🚧` ([`crates/sandbox-core`](../../crates/sandbox-core), [`crates/sandbox-seccomp`](../../crates/sandbox-seccomp), [`crates/sandbox-cgroups`](../../crates/sandbox-cgroups))
 - Path policy compiler and classifier: `✓` ([`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs), [`crates/ah-sandbox/src/path_classifier.rs`](../../crates/ah-sandbox/src/path_classifier.rs))
-- Interim Bubblewrap fallback provider: `✓` ([`crates/ah-sandbox-linux/src/lib.rs`](../../crates/ah-sandbox-linux/src/lib.rs)) (planned for retirement once in-house custom sandbox fulfills all requirements)
+- Interim Bubblewrap fallback provider: retired ([Bwrap-Retirement M4](../../milestones/2026-09-29-Bwrap-Retirement.milestones.org); delegated agent sessions run on [`crates/sandbox-core`](../../crates/sandbox-core))
 - CLI interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
 
 ---
@@ -565,7 +565,6 @@ Binding `\/var\/run\/docker.sock` into the sandbox hands the sandboxed process *
 - [`crates/sandbox-seccomp`](../../crates/sandbox-seccomp): Seccomp BPF filter compiler and user-notification supervisor.
 - [`crates/sandbox-cgroups`](../../crates/sandbox-cgroups): Cgroups v2 subtree resource limits management.
 - [`crates/sandbox-net`](../../crates/sandbox-net): Network namespace and unprivileged slirp4netns integration.
-- [`crates/ah-sandbox-linux`](../../crates/ah-sandbox-linux): Interim Bubblewrap fallback provider (`BwrapSandboxProvider`).
 - [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs): CLI entry point for `ah sandbox`.
 
 ## Key Integration Tests
