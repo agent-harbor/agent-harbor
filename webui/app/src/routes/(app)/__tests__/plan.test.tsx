@@ -108,6 +108,10 @@ describe('Plan page', () => {
     // The simpler architecture emits no special mode/bundle.
     expect(executor['mode']).toBeUndefined();
     expect(executor['iterativePlanning']).toBeUndefined();
+    // Started from the WebUI, so the task declares the WebUI as its origin and
+    // its feedback requests return there (Communication-Channels.md
+    // § "Channel Symmetry").
+    expect(body['origin']).toEqual({ channel: 'webui' });
 
     expect(navigateMock).toHaveBeenCalledWith('/tasks/session-abc');
   });

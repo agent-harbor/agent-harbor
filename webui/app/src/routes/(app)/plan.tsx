@@ -143,7 +143,12 @@ export default function PlanPage(): JSX.Element {
       // the standard task-creation contract; we cast to `never` here
       // because the typed CreateTaskRequest interface is not exhaustive
       // for our small extension surface.
-      const response = await apiClient.createTask(body as never);
+      // Started from the WebUI, so its feedback returns to the WebUI
+      // (specs/Communication-Channels.md § "Channel Symmetry").
+      const response = await apiClient.createTask({
+        ...(body as object),
+        origin: { channel: 'webui' },
+      } as never);
       const sessionId = response.session_ids[0] ?? response.task_id;
       navigate(`/tasks/${sessionId}`);
     } catch (error) {

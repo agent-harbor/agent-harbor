@@ -515,8 +515,13 @@ export class LiveStore {
     taskData: CreateTaskRequest,
   ): Effect.Effect<CreateTaskResponse, Error> {
     return Effect.gen(this, function* () {
-      // Create the task via API
-      const response = yield* this.apiClient.createTask(taskData);
+      // Create the task via API. A task started here arrived on the WebUI
+      // channel, so its feedback requests return to the WebUI
+      // (specs/Communication-Channels.md § "Channel Symmetry").
+      const response = yield* this.apiClient.createTask({
+        ...taskData,
+        origin: taskData.origin ?? { channel: 'webui' },
+      });
 
       // Automatically remove the draft after successful task creation
       yield* this.removeDraft(draftId);

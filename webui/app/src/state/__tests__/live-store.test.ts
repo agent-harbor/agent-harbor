@@ -613,6 +613,41 @@ describe('LiveStore', () => {
     });
   });
 
+  describe('test_live_store_create_task_declares_the_webui_origin', () => {
+    // A task started here arrived on the WebUI channel, so its feedback
+    // requests return to the WebUI (specs/Communication-Channels.md
+    // § "Channel Symmetry"). Without the declaration the server would record
+    // the REST API as the origin.
+    it('sends origin webui unless the caller already named one', async () => {
+      const createTask = vi.fn().mockResolvedValue({
+        task_id: 'task-1',
+        session_ids: ['session-1'],
+        status: 'queued',
+        links: {},
+      });
+      const deleteDraft = vi.fn().mockResolvedValue(undefined);
+      const services = await createTestRuntime({
+        mockApiClient: { createTask, deleteDraft } as never,
+      });
+      const store = new LiveStore(services);
+      store.initialize({ sessions: [], drafts: [] });
+
+      const request = { prompt: 'design the checkout' } as never;
+      await Effect.runPromise(store.createTask('draft-1', request));
+      expect(createTask.mock.calls[0]![0]).toMatchObject({
+        prompt: 'design the checkout',
+        origin: { channel: 'webui' },
+      });
+
+      const declared = {
+        prompt: 'from the launcher',
+        origin: { channel: 'launcher' },
+      } as never;
+      await Effect.runPromise(store.createTask('draft-2', declared));
+      expect(createTask.mock.calls[1]![0]).toMatchObject({ origin: { channel: 'launcher' } });
+    });
+  });
+
   describe('test_live_store_footer_shortcuts_draft_focused', () => {
     it('should show correct shortcuts when draft textarea focused', async () => {
       const services = await createTestRuntime();
