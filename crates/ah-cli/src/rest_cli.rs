@@ -616,8 +616,14 @@ async fn restart_local_daemon_from_pid_file(pid_file_path: &Path) -> Result<()> 
                 .with_context(|| format!("sending SIGTERM to local daemon pid {}", pid_file.pid))?;
             wait_for_local_daemon_to_exit(pid_file.pid).await;
             // Deleting a still-running daemon's coordinates leaves it running,
-            // unreachable, beside its replacement.
-            if ah_server::pidfile::daemon_is_running(pid_file_path, pid_file.pid) {
+            // unreachable, beside its replacement. "Running" here excludes a
+            // zombie: it has exited and only awaits its parent's `wait`, and a
+            // pid probe alone (`daemon_is_running`) cannot tell it from a live
+            // daemon, so a stopped daemon whose parent had not reaped it yet
+            // was refused as "did not exit" after the full grace period.
+            if ah_server::pidfile::daemon_instance_running(pid_file_path)
+                || local_daemon_process_is_running(pid_file.pid)
+            {
                 bail!(
                     "local daemon pid {} did not exit after SIGTERM; not starting a second daemon beside it",
                     pid_file.pid
@@ -675,8 +681,15 @@ async fn wait_for_local_daemon_to_exit(pid: u32) {
     force_kill_local_daemon_process(pid);
 }
 
+/// Whether `pid` is a process that has not exited: alive to a pid probe and
+/// not a zombie awaiting its parent's `wait` (Linux reads `/proc`, macOS asks
+/// `proc_pidinfo`).
 fn local_daemon_process_is_running(pid: u32) -> bool {
     if !crate::daemon::is_pid_alive(pid) {
+        return false;
+    }
+
+    if ah_server::pidfile::is_zombie(pid) {
         return false;
     }
 

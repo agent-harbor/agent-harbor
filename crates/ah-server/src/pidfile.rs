@@ -262,6 +262,34 @@ pub(crate) fn is_lock_contention(error: &std::io::Error) -> bool {
     false
 }
 
+/// Whether `pid` has exited and only awaits reaping by its parent
+/// (`/proc/<pid>/stat` state `Z`). Linux-only; elsewhere `false`.
+///
+/// [`is_pid_alive`] answers `true` for such a process, because `kill(pid, 0)`
+/// succeeds until the parent reaps it. Code that waits for a daemon it asked to
+/// stop must not mistake that for a daemon still running: a daemon spawned by
+/// the waiting process's own parent (a test harness, a supervisor that has not
+/// reaped yet) stays a zombie for as long as the waiter keeps it unreaped.
+pub fn is_zombie(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                // `pid (comm) S ...`: comm may contain spaces, so split after
+                // the last ')'.
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next().map(|s| s == "Z"))
+            })
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// Liveness check for daemon PID files.
 ///
 /// Unix uses `kill(pid, 0)` and treats `EPERM` as alive (the process
@@ -312,6 +340,31 @@ pub fn is_pid_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An exited, unreaped child is alive to a pid probe but is a zombie; once
+    /// reaped it is neither. This is the state a daemon stopped by its own
+    /// parent's child is in, which `ah session list`'s restart must treat as
+    /// exited.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_exited_unreaped_child_is_a_zombie_not_a_running_process() {
+        let mut child = std::process::Command::new("true").spawn().expect("spawn `true`");
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !is_zombie(pid) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "child {pid} never became a zombie"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            is_pid_alive(pid),
+            "a pid probe cannot see that a zombie exited"
+        );
+        child.wait().expect("reap the child");
+        assert!(!is_zombie(pid));
+    }
 
     #[test]
     fn pid_file_round_trip() {

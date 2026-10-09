@@ -31,7 +31,7 @@ use tokio::time::Instant;
 use tracing::{debug, warn};
 
 use crate::pidfile::{
-    daemon_instance_running, is_lock_contention, is_pid_alive, read_pid_file_opt,
+    daemon_instance_running, is_lock_contention, is_pid_alive, is_zombie, read_pid_file_opt,
 };
 
 /// Environment variable that, when set to a truthy value, forces tests to
@@ -750,28 +750,6 @@ async fn ensure_daemon_stopped(pid_file: &Path, pid: u32, deadline: Instant) -> 
             );
         }
         tokio::time::sleep(POLL_INTERVAL).await;
-    }
-}
-
-/// Whether `pid` has exited and only awaits reaping by its parent
-/// (`/proc/<pid>/stat` state `Z`). Linux-only; elsewhere `false`.
-fn is_zombie(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .ok()
-            .and_then(|stat| {
-                // `pid (comm) S ...`: comm may contain spaces, so split after
-                // the last ')'.
-                stat.rsplit_once(')')
-                    .and_then(|(_, rest)| rest.split_whitespace().next().map(|s| s == "Z"))
-            })
-            .unwrap_or(false)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        false
     }
 }
 
