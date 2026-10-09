@@ -1,7 +1,7 @@
 ---
 title: Task Orchestration SDK
 status: Draft
-last_updated: 2026-08-18
+last_updated: 2026-10-09
 ---
 
 # Task Orchestration SDK
@@ -195,7 +195,9 @@ Body:
     "outputSchema":     JSONSchema?,   // see Structured results
     "outputRepairAttempts": number?,   // default 2
     "requires":         RequiredFeature[]?,  // see Requirements, not resources
-    "tier":             string?              // resolved through the task's agents[]
+    "tier":             string?,             // resolved through the task's agents[]
+    "workingCopy":      "in-place" | "isolated" | "worktree" | "cow-overlay"
+                        | "inherit" ?        // see Working copies of sub-sessions
   }
 ```
 
@@ -203,6 +205,33 @@ The server constructs the full `CreateSessionRequest` by merging this
 body with the parent task's `agents`, `sandbox`, `fleet`, `runtime`,
 `output`, `llmProvider`, and `delivery` fields. Returns the
 `SessionInfo` shape from [REST-Service/API.md §Get Task Sessions (DAG)](REST-Service/API.md#get-task-sessions-dag).
+
+#### Working copies of sub-sessions
+
+`workingCopy` says how a sub-session's workspace is isolated from its
+siblings'. Absent, the session inherits the working-copy mode of the task's
+first session — in place for a task that has none, which is what an `ah exec`
+workflow run is. Siblings that must not see each other's edits — speculative
+research exploring answers that exclude one another
+([Design-First-Product-Development.md](Design-First-Product-Development.md)
+§ "How a speculation runs") — each ask for their own (`isolated`, `worktree`,
+`cow-overlay`); the daemon provisions it when the session starts and holds it
+until the session is stopped or cancelled, including after the agent's turn has
+ended. That is what makes cancelling a branch release its workspace.
+
+`inherit` continues the session named by `continuesFrom` in the workspace it
+holds, and takes over holding it: stopping or cancelling the continuation then
+releases the workspace, and stopping or cancelling the predecessor no longer
+does. The predecessor must be a session of the same task (`400` otherwise) whose
+turn has ended (`409` while it is still running — two live agents in one
+working tree is the interference isolation exists to prevent), and `inherit`
+without `continuesFrom` is `400`. A workspace is handed over **once**: a second
+`inherit` from the same predecessor is `409`, because the first continuation
+holds that workspace and may be working in it — the work goes on by continuing
+the continuation. The server records the hand-over on the continuation in the
+server-owned label `sdk.inheritedWorkspaceFrom`, which a spawner cannot write.
+A one-turn session's work is continued this way: the next turn starts where
+the last one's files are, not from a fresh copy of the task.
 
 `role` is required and is the _one_ discriminator the Manager cares
 about — it picks the prompt template, the timeout class, and the
@@ -483,6 +512,11 @@ solicit human input. The SDK exposes:
   Manager can check later.
 - `feedback.get(feedbackId)` — read current state.
 - `feedback.withdraw(feedbackId)` — cancel a still-pending request.
+- `feedback.explore(feedbackId, exploration)` — record the speculative
+  exploration of an `options` request's candidate answers: which answers are
+  being researched, the session exploring each, the bound in force, and what
+  the answer did to them
+  ([Agent-Feedback.md](Agent-Feedback.md) § "Speculative exploration").
 
 The request body is unchanged from the REST contract (`type`,
 `question`, `attachments`, `options`, `contentDir`, `timeout`); the

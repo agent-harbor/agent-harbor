@@ -2248,6 +2248,39 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   `retracted`. The request's `delivery.retraction` records which
   (`deleted`, `notice`, `feed`).
 
+- `PUT /api/v1/tasks/{taskId}/feedback/{feedbackId}/exploration`
+
+  Record the speculative exploration of an `options` request's candidate
+  answers, replacing the stored record
+  ([Agent-Feedback.md §Speculative exploration](../Agent-Feedback.md#speculative-exploration)).
+  The body is a `FeedbackExploration`; the response is the request, which
+  carries the stored record as `exploration` from then on (on `GET` and in the
+  list too).
+
+  ```json
+  {
+    "maxConcurrent": 2,
+    "answers": [
+      { "answer": "solo", "sessionId": "01HVZ7...", "state": "exploring" },
+      { "answer": "team", "sessionId": "01HVZ8...", "state": "exploring" },
+      { "answer": "family", "state": "queued" }
+    ]
+  }
+  ```
+
+  `state` is `queued`, `exploring`, `kept` or `pruned`; a `kept` answer may
+  name the session continuing its research under the narrowed brief
+  (`continuationId`). Refusals: `400` for a request that is not `options`, an
+  answer that is not one of its options, a malformed record (duplicate ids, an
+  `exploring`/`kept` answer without its session, a `queued` one with one, more
+  `exploring` than `maxConcurrent`, a `continuationId` off a `kept` answer), a
+  record the request's lifecycle contradicts (anything `kept` while pending;
+  on an answered request, a `kept` answer the response did not select or a
+  `pruned` one it did, or anything still `queued`/`exploring`; on a withdrawn or
+  expired one, anything not `pruned`), and a session that is not the task's;
+  `409` for a record that drops an answer, revives a pruned one or changes an
+  answer's session, and for a concurrent update; `422` for an unknown field.
+
 - `GET /api/v1/feedback-deliveries?channel={channel}&limit={n}`
 
   The feedback feed of one of Agent Harbor's own surfaces (`launcher`,

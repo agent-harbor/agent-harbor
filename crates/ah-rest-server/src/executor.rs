@@ -1473,6 +1473,12 @@ pub struct TaskExecutor {
     /// Cleanup ownership returned by local workspace provisioning, retained
     /// until an explicit stop/cancel releases the task's isolated workspace.
     provisioned_workspace_cleanups: Arc<Mutex<HashMap<String, ProvisionedWorkspaceCleanup>>>,
+    /// Sessions whose provisioned workspace was handed over to a continuation
+    /// ([`Self::transfer_provisioned_workspace`]). A workspace is handed over
+    /// once: a second continuation of the same predecessor would be a second
+    /// agent in a tree the first continuation is working in. Only touched
+    /// while holding [`Self::provisioned_workspace_cleanups`].
+    handed_over_workspaces: Arc<Mutex<HashSet<String>>>,
     max_concurrent_tasks: usize,
     /// The starting point provider for workspace provisioning and snapshot management.
     /// This replaces the old SnapshotCache and provides a unified API for creating,
@@ -1671,6 +1677,7 @@ impl TaskExecutor {
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
             resuming_tasks: Arc::new(std::sync::Mutex::new(HashSet::new())),
             provisioned_workspace_cleanups: Arc::new(Mutex::new(HashMap::new())),
+            handed_over_workspaces: Arc::new(Mutex::new(HashSet::new())),
             max_concurrent_tasks: 5, // Default max concurrent tasks
             starting_point_provider,
             launch_layer4_build_service: None,
@@ -1837,6 +1844,7 @@ impl TaskExecutor {
             running_tasks: Arc::clone(&self.running_tasks),
             resuming_tasks: Arc::clone(&self.resuming_tasks),
             provisioned_workspace_cleanups: Arc::clone(&self.provisioned_workspace_cleanups),
+            handed_over_workspaces: Arc::clone(&self.handed_over_workspaces),
             max_concurrent_tasks: self.max_concurrent_tasks,
             starting_point_provider: Arc::clone(&self.starting_point_provider),
             launch_layer4_build_service: self.launch_layer4_build_service.clone(),
@@ -5417,6 +5425,51 @@ impl TaskExecutor {
         Ok(true)
     }
 
+    /// Move the release of the workspace `from` holds to `to`.
+    ///
+    /// The workspace itself does not move: `to` was created to run in it
+    /// (`workingCopy: "inherit"`). Only the cleanup token changes hands, so the
+    /// workspace is released by the lifecycle of the session working in it.
+    ///
+    /// `Ok(false)` when `from` holds no provisioned workspace and never handed
+    /// one over (a session in the task's shared workspace). Refused with
+    /// [`crate::dependencies::WorkspaceTransferRefused`] when `from` already
+    /// handed its workspace to another continuation, which is working in it,
+    /// or when `to` already holds one, which would otherwise be leaked. Handing
+    /// a workspace back to the session it came from (undoing a hand-over whose
+    /// continuation was never created) is allowed.
+    pub async fn transfer_provisioned_workspace(&self, from: &str, to: &str) -> Result<bool> {
+        let mut cleanups = self.provisioned_workspace_cleanups.lock().await;
+        let mut handed_over = self.handed_over_workspaces.lock().await;
+        if cleanups.contains_key(to) {
+            return Err(crate::dependencies::WorkspaceTransferRefused(format!(
+                "session '{to}' already holds a provisioned workspace; it cannot also inherit \
+                 session '{from}''s"
+            ))
+            .into());
+        }
+        if handed_over.contains(from) {
+            return Err(crate::dependencies::WorkspaceTransferRefused(format!(
+                "session '{from}' already handed its workspace over to a continuation, which is \
+                 working in it; continue that session instead"
+            ))
+            .into());
+        }
+        let Some(cleanup) = cleanups.remove(from) else {
+            return Ok(false);
+        };
+        info!(
+            from_session = %from,
+            to_session = %to,
+            workspace = %cleanup.exec_path.display(),
+            "Handed a provisioned workspace over to the session continuing in it"
+        );
+        cleanups.insert(to.to_string(), cleanup);
+        handed_over.insert(from.to_string());
+        handed_over.remove(to);
+        Ok(true)
+    }
+
     async fn cleanup_session_snapshots(&self, session: &Session) -> Result<()> {
         let workspace = Path::new(&session.workspace.mount_path);
         let deleted = crate::auto_snapshot::cleanup_session_snapshots(&session.id, workspace)
@@ -8893,6 +8946,82 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// A provisioned workspace is handed over to exactly one continuation.
+    ///
+    /// The release token moves from the explorer to its continuation; a second
+    /// continuation of the same explorer is refused (it would be a second agent
+    /// in the tree the first one works in, and cancelling the first would
+    /// delete it from under the second), as is a hand-over to a session that
+    /// already holds a workspace of its own. Handing the workspace back — the
+    /// undo when the continuation's row could not be created — restores the
+    /// explorer as the holder, which may then hand it over again. A session
+    /// that never held a workspace has nothing to hand over.
+    ///
+    /// @tag fanout
+    /// @tag ah-rest-server
+    /// @spec specs/Task-Orchestration-SDK.md
+    #[tokio::test]
+    async fn a_provisioned_workspace_is_handed_over_to_one_continuation() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(db, store, None);
+        let cleanup = |path: &str| ProvisionedWorkspaceCleanup {
+            exec_path: PathBuf::from(path),
+            cleanup_token: format!("token-{path}"),
+            provider: "git_worktree".to_string(),
+            workspace_cache_home: None,
+        };
+        {
+            let mut cleanups = executor.provisioned_workspace_cleanups.lock().await;
+            cleanups.insert("explorer".to_string(), cleanup("/wt/explorer"));
+            cleanups.insert("other".to_string(), cleanup("/wt/other"));
+        }
+        let holder = |executor: &TaskExecutor, path: &'static str| {
+            let cleanups = Arc::clone(&executor.provisioned_workspace_cleanups);
+            async move {
+                cleanups
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|(_, cleanup)| cleanup.exec_path == Path::new(path))
+                    .map(|(session, _)| session.clone())
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        assert!(executor.transfer_provisioned_workspace("explorer", "first").await?);
+        assert_eq!(holder(&executor, "/wt/explorer").await, vec!["first"]);
+
+        let second = executor
+            .transfer_provisioned_workspace("explorer", "second")
+            .await
+            .expect_err("a workspace already handed over cannot be inherited again");
+        assert!(
+            second.is::<crate::dependencies::WorkspaceTransferRefused>(),
+            "{second:#}"
+        );
+        assert_eq!(holder(&executor, "/wt/explorer").await, vec!["first"]);
+
+        let occupied = executor
+            .transfer_provisioned_workspace("first", "other")
+            .await
+            .expect_err("a session holding a workspace cannot take another");
+        assert!(
+            occupied.is::<crate::dependencies::WorkspaceTransferRefused>(),
+            "{occupied:#}"
+        );
+
+        // Undo: the continuation was never created, so the explorer holds its
+        // workspace again and may hand it over once more.
+        assert!(executor.transfer_provisioned_workspace("first", "explorer").await?);
+        assert_eq!(holder(&executor, "/wt/explorer").await, vec!["explorer"]);
+        assert!(executor.transfer_provisioned_workspace("explorer", "retry").await?);
+        assert_eq!(holder(&executor, "/wt/explorer").await, vec!["retry"]);
+
+        assert!(!executor.transfer_provisioned_workspace("in-place", "next").await?);
+        Ok(())
     }
 
     #[tokio::test]

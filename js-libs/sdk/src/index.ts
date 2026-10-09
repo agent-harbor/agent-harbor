@@ -200,6 +200,55 @@ export interface SpawnSessionRequest<S extends JsonSchema = JsonSchema> {
    * returns says which agent or model a tier resolved to.
    */
   tier?: string;
+  /**
+   * How this session's workspace is isolated from its siblings'.
+   *
+   * Absent, the session inherits the working-copy mode of the task's first
+   * session — in place for a task that has none, which is what an `ah exec`
+   * workflow run is. Siblings that must not see each other's edits (speculative
+   * research exploring answers that exclude one another) ask for their own
+   * workspace here; the daemon releases it when the session is stopped or
+   * cancelled, which is what makes cancelling a branch release it. `inherit`
+   * continues `continuesFrom`'s work where its files are.
+   */
+  workingCopy?: WorkingCopyMode;
+}
+
+/**
+ * The working-copy modes a sub-session may request: the CLI's `--working-copy`
+ * values, plus `inherit`, which continues the session named by `continuesFrom`
+ * in the workspace it holds (that session must have ended its turn) and takes
+ * over holding it.
+ */
+export type WorkingCopyMode = 'in-place' | 'isolated' | 'worktree' | 'cow-overlay' | 'inherit';
+
+/** What became of one candidate answer's speculative exploration. */
+export type ExplorationState = 'queued' | 'exploring' | 'kept' | 'pruned';
+
+/** One candidate answer under exploration (`specs/Agent-Feedback.md` § "Speculative exploration"). */
+export interface ExploredAnswer {
+  /** The id of one of the request's options. */
+  answer: string;
+  /** The session exploring it; absent while queued. */
+  sessionId?: string;
+  state: ExplorationState;
+  /**
+   * On a kept answer: the session continuing its research under the narrowed
+   * brief, in the workspace the explorer held.
+   */
+  continuationId?: string;
+}
+
+/**
+ * The speculation a pending feedback request carries: every candidate answer
+ * under exploration, the session exploring each, and the bound in force.
+ *
+ * Recorded on the request rather than implied by which sessions are running,
+ * so it stays readable after those sessions exit — pruning cancels them.
+ */
+export interface FeedbackExploration {
+  maxConcurrent: number;
+  answers: ExploredAnswer[];
 }
 
 export interface TaskSessionInfo<R = unknown> {
@@ -903,6 +952,21 @@ export class TaskOrchestrationSDK {
         {
           method: 'POST',
           body: JSON.stringify(response),
+        },
+      );
+    },
+    /**
+     * Record the speculative exploration of a request's candidate answers,
+     * replacing the stored record. The server refuses a record the request or
+     * its answer contradicts, and one that revives a pruned direction.
+     */
+    explore: async (feedbackId: string, exploration: FeedbackExploration): Promise<unknown> => {
+      const taskId = await this.taskId();
+      return this.request<unknown>(
+        `/tasks/${encodeURIComponent(taskId)}/feedback/${encodeURIComponent(feedbackId)}/exploration`,
+        {
+          method: 'PUT',
+          body: JSON.stringify(exploration),
         },
       );
     },

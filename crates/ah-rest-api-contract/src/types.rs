@@ -9067,6 +9067,13 @@ pub struct FeedbackResponse {
     /// delivery has been retracted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<crate::channels::FeedbackChannelDelivery>,
+    /// The speculative exploration of this request's candidate answers: which
+    /// answers are being researched while the user thinks, which session
+    /// explores each, and what the answer did to them
+    /// (`specs/Agent-Feedback.md` § "Speculative exploration"). Recorded on
+    /// the request so it stays readable after the sessions it names exit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exploration: Option<crate::speculation::FeedbackExploration>,
 }
 
 /// Response body for listing feedback requests.

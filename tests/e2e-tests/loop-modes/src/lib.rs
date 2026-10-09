@@ -737,9 +737,19 @@ fn install_private_rest_server_launcher(
 }
 
 impl LoopModeTest {
-    /// Prepare a workspace whose provider is `scenario_file`, driving `agent`'s
-    /// real binary.
+    /// Prepare a workspace whose provider is `scenario_file` (a file in this
+    /// crate's `scenarios/`), driving `agent`'s real binary.
     pub fn new(agent: &str, scenario_file: &str) -> Result<Self> {
+        Self::with_scenario_path(agent, &scenarios_dir().join(scenario_file))
+    }
+
+    /// The same, for a scenario that lives with ANOTHER suite.
+    ///
+    /// A suite outside the loop-mode matrix that drives a real agent against
+    /// the mocked provider gets exactly this harness's fence rather than a
+    /// re-derivation of it, while keeping its scenarios beside its own tests
+    /// (`tests/unified-e2e/scenarios/`, say).
+    pub fn with_scenario_path(agent: &str, scenario_path: &Path) -> Result<Self> {
         let ah = ah_binary().context("the `ah` binary has not been built")?;
         anyhow::ensure!(
             agent_binary(agent).is_some(),
@@ -823,7 +833,7 @@ impl LoopModeTest {
         // directory"), so a real-agent harness needs one before it can start.
         init_git_repo(&workspace)?;
 
-        let scenario_path = scenarios_dir().join(scenario_file);
+        let scenario_path = scenario_path.to_path_buf();
         anyhow::ensure!(
             scenario_path.exists(),
             "scenario {} does not exist",
@@ -1285,6 +1295,97 @@ impl LoopModeTest {
             String::from_utf8_lossy(&output.stderr).into_owned(),
             output.status.success(),
         )
+    }
+
+    /// Start `ah <args>` in the background, with `extra` on top of the
+    /// hermetic environment, and return the running child.
+    ///
+    /// For a case that has to act WHILE the command runs — answer the
+    /// question a speculating loop is waiting on, say — rather than only read
+    /// what it left behind. Both streams go to files under the test root (the
+    /// returned paths), so a long run cannot stall on a full pipe and its full
+    /// output survives for a failure message.
+    pub fn spawn_ah_with_env(
+        &self,
+        args: &[&str],
+        extra: &[(&str, &str)],
+    ) -> Result<(std::process::Child, PathBuf, PathBuf)> {
+        let root = self.root.as_ref().context("the test root is still owned by the harness")?;
+        let stamp = format!(
+            "{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()
+        );
+        let stdout_path = root.path().join(format!("ah-{stamp}.stdout"));
+        let stderr_path = root.path().join(format!("ah-{stamp}.stderr"));
+        let mut command = std::process::Command::new(&self.ah);
+        command
+            .args(args)
+            .current_dir(&self.workspace)
+            .stdout(std::fs::File::create(&stdout_path)?)
+            .stderr(std::fs::File::create(&stderr_path)?);
+        self.configure_command(&mut command);
+        for (key, value) in extra {
+            command.env(key, value);
+        }
+        let child = command.spawn().context("spawn ah in the background")?;
+        Ok((child, stdout_path, stderr_path))
+    }
+
+    /// Give the workspace repository a first commit.
+    ///
+    /// A git worktree is cut from a commit, and the harness's repository is
+    /// created empty. A case whose sessions run in `--working-copy worktree`
+    /// therefore needs one, exactly as a real project has one.
+    pub fn commit_workspace_baseline(&self) -> Result<()> {
+        std::fs::write(self.workspace.join("README.md"), "# Loop-mode workspace\n")?;
+        for args in [
+            &["add", "README.md"][..],
+            &["commit", "--quiet", "-m", "baseline"][..],
+        ] {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&self.workspace)
+                .output()
+                .with_context(|| format!("running `git {}`", args.join(" ")))?;
+            anyhow::ensure!(
+                output.status.success(),
+                "`git {}` failed: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        Ok(())
+    }
+
+    /// `GET /api/v1{path}` on the private daemon: the status and the JSON body
+    /// (`Null` when the body is not JSON, as for a bare `404`).
+    ///
+    /// A non-2xx status is returned rather than raised, because "the daemon no
+    /// longer has this session" is an answer a case asserts on.
+    pub fn rest_get(&self, path: &str) -> Result<(u16, serde_json::Value)> {
+        match ureq::get(&self.rest_url(path)?).call() {
+            Ok(response) => Ok((response.status(), response.into_json().unwrap_or_default())),
+            Err(ureq::Error::Status(code, response)) => {
+                Ok((code, response.into_json().unwrap_or_default()))
+            }
+            Err(error) => Err(error).with_context(|| format!("GET {path}")),
+        }
+    }
+
+    /// `POST /api/v1{path}` with a JSON body, returning status and JSON body as
+    /// [`Self::rest_get`] does.
+    pub fn rest_post(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value)> {
+        match ureq::post(&self.rest_url(path)?).send_json(body) {
+            Ok(response) => Ok((response.status(), response.into_json().unwrap_or_default())),
+            Err(ureq::Error::Status(code, response)) => {
+                Ok((code, response.into_json().unwrap_or_default()))
+            }
+            Err(error) => Err(error).with_context(|| format!("POST {path}")),
+        }
     }
 
     /// Run `ah <args>` and stop it — and everything it started — as soon as

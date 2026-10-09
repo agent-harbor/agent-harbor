@@ -149,6 +149,7 @@ fn test_feedback_contract_round_trips_all_types() {
         },
         origin: None,
         delivery: None,
+        exploration: None,
     };
     let response_json = serde_json::to_value(&response).expect("serialize feedback response");
     assert_eq!(response_json["taskId"], "task-1");
@@ -438,6 +439,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
         },
         origin: None,
         delivery: None,
+        exploration: None,
     };
     let recorded_round_trip: FeedbackResponse =
         serde_json::from_value(serde_json::to_value(&recorded).unwrap()).unwrap();
@@ -805,6 +807,306 @@ fn test_the_derived_marker_and_its_disclaimer_are_one_field_pair_on_the_wire() {
     );
     assert!(
         schemas["FeedbackAttachment"]["properties"]["derived"].is_object(),
+        "{}",
+        log.hint()
+    );
+}
+
+/// A pending feedback request records which candidate answers are under
+/// exploration and which session is exploring each.
+///
+/// The record is a field of the request itself (`exploration`), so it is read
+/// back with the request — from `GET .../feedback/{fid}` — rather than
+/// inferred from whichever sessions happen to be alive. The test builds the
+/// pending variant-comparison request four directions are being explored for,
+/// with the bound holding the fourth in the queue, and reads every answer's
+/// session back off the wire. It then follows the same record through the
+/// answer: the chosen direction is kept, the rest pruned, and the record still
+/// names the session each pruned direction had although those sessions are
+/// gone. Every refusal uses the same scaffolding plus one change: an exploring
+/// answer that names no session (the implicit speculation this field exists to
+/// replace), an answer that is not one of the request's options, a record on a
+/// request that has no options, more exploring answers than the bound, a kept
+/// answer while the request is still pending, a record that keeps a direction
+/// the response excluded, an un-pruned direction, and an unknown field. Fails if
+/// the speculation is implicit in which sessions happen to be running, which is
+/// unreadable the moment one of them exits.
+///
+/// @tag fanout
+/// @tag ah-rest-api-contract
+/// @spec specs/Design-First-Product-Development.md
+/// @spec specs/Agent-Feedback.md
+#[test]
+fn test_a_pending_request_carries_the_set_of_answers_being_explored() {
+    use ah_rest_api_contract::{
+        ExplorationState, ExploredAnswer, FeedbackExploration, MAX_SPECULATIVE_SESSIONS,
+    };
+
+    let log = ContractLog::new("pending-request-carries-exploration");
+    let directions = ["solo", "team", "family", "enterprise"];
+    let options: Vec<FeedbackOption> = directions.iter().map(|id| sample_option(id)).collect();
+    let explored =
+        |state_of: &dyn Fn(&str) -> (Option<String>, ExplorationState)| FeedbackExploration {
+            max_concurrent: 3,
+            answers: directions
+                .iter()
+                .map(|answer| {
+                    let (session_id, state) = state_of(answer);
+                    ExploredAnswer {
+                        answer: answer.to_string(),
+                        session_id,
+                        state,
+                        continuation_id: None,
+                    }
+                })
+                .collect(),
+        };
+    // Three exploring under a bound of three; the fourth waits for a slot.
+    let pending = explored(&|answer| match answer {
+        "enterprise" => (None, ExplorationState::Queued),
+        other => (Some(format!("ses-{other}")), ExplorationState::Exploring),
+    });
+
+    let request = FeedbackResponse {
+        id: "fb-speculate".to_string(),
+        task_id: "task-1".to_string(),
+        session_id: None,
+        feedback_type: FeedbackType::Options,
+        question: "Who is this product for?".to_string(),
+        options: Some(options.clone()),
+        attachments: None,
+        context: None,
+        content_dir: None,
+        status: FeedbackStatus::Pending,
+        delivery_operation_id: None,
+        delivery_operation_state: None,
+        response: None,
+        comment: None,
+        timeout: None,
+        created_at: "2026-10-09T12:00:00Z".to_string(),
+        updated_at: "2026-10-09T12:00:05Z".to_string(),
+        expires_at: None,
+        links: ah_rest_api_contract::FeedbackLinks {
+            self_link: "/api/v1/tasks/task-1/feedback/fb-speculate".to_string(),
+            respond: "/api/v1/tasks/task-1/feedback/fb-speculate/respond".to_string(),
+            content: None,
+        },
+        origin: None,
+        delivery: None,
+        exploration: Some(pending.clone()),
+    };
+
+    // --- The wire carries every answer and the session exploring it. -------
+    let wire = serde_json::to_value(&request).expect("serialize the pending request");
+    log.record(format!("pending={wire}"));
+    assert_eq!(
+        wire["exploration"],
+        json!({
+            "maxConcurrent": 3,
+            "answers": [
+                { "answer": "solo", "sessionId": "ses-solo", "state": "exploring" },
+                { "answer": "team", "sessionId": "ses-team", "state": "exploring" },
+                { "answer": "family", "sessionId": "ses-family", "state": "exploring" },
+                { "answer": "enterprise", "state": "queued" }
+            ]
+        }),
+        "the exploration is part of the request a reader GETs {}",
+        log.hint()
+    );
+    let read: FeedbackResponse = serde_json::from_value(wire).expect("deserialize");
+    assert_eq!(read, request);
+    let exploration = read.exploration.as_ref().expect("the request carries its exploration");
+    exploration
+        .validate_for_request(
+            read.feedback_type,
+            read.options.as_deref(),
+            read.status,
+            read.response.as_ref(),
+        )
+        .expect("a pending exploration of the request's own options is valid");
+    for answer in ["solo", "team", "family"] {
+        assert_eq!(
+            exploration.session_for(answer),
+            Some(format!("ses-{answer}").as_str()),
+            "{}",
+            log.hint()
+        );
+    }
+    assert_eq!(exploration.session_for("enterprise"), None);
+    assert_eq!(exploration.in_state(ExplorationState::Queued).count(), 1);
+
+    // --- After the answer: kept and pruned, sessions still named. ----------
+    // The kept direction's research continues in a session of its own, under
+    // the narrowed brief, and the record names it beside the explorer.
+    let mut answered = explored(&|answer| match answer {
+        "team" => (Some("ses-team".to_string()), ExplorationState::Kept),
+        "enterprise" => (None, ExplorationState::Pruned),
+        other => (Some(format!("ses-{other}")), ExplorationState::Pruned),
+    });
+    answered.answers[1].continuation_id = Some("ses-team-narrowed".to_string());
+    assert_eq!(
+        serde_json::to_value(&answered.answers[1]).unwrap(),
+        json!({
+            "answer": "team",
+            "sessionId": "ses-team",
+            "state": "kept",
+            "continuationId": "ses-team-narrowed"
+        }),
+        "{}",
+        log.hint()
+    );
+    let response = json!({ "selectedOptions": ["team"] });
+    answered
+        .validate_for_request(
+            FeedbackType::Options,
+            Some(&options),
+            FeedbackStatus::Answered,
+            Some(&response),
+        )
+        .expect("the answer keeps the chosen direction and prunes the rest");
+    answered.validate_successor_of(&pending).expect("pruning follows exploring");
+    assert_eq!(
+        answered.session_for("solo"),
+        Some("ses-solo"),
+        "a pruned direction still names the session that explored it {}",
+        log.hint()
+    );
+
+    // --- Refusals: the accepted record plus one change each. ---------------
+    let refuse = |label: &str, result: Result<(), String>, needle: &str| {
+        let error = result.expect_err(label);
+        log.record(format!("{label}: {error}"));
+        assert!(
+            error.contains(needle),
+            "{label}: expected a refusal naming '{needle}', got '{error}' {}",
+            log.hint()
+        );
+    };
+    let pending_check = |record: &FeedbackExploration| {
+        record.validate_for_request(
+            FeedbackType::Options,
+            Some(&options),
+            FeedbackStatus::Pending,
+            None,
+        )
+    };
+
+    let mut implicit = pending.clone();
+    implicit.answers[0].session_id = None;
+    refuse(
+        "an exploring answer without its session",
+        pending_check(&implicit),
+        "names no session",
+    );
+
+    let mut stranger = pending.clone();
+    stranger.answers[1].answer = "pets".to_string();
+    refuse(
+        "an answer that is not an option",
+        pending_check(&stranger),
+        "not one of the request's options",
+    );
+
+    refuse(
+        "a request without options",
+        pending.validate_for_request(FeedbackType::Question, None, FeedbackStatus::Pending, None),
+        "only an options request",
+    );
+
+    let mut unbounded = pending.clone();
+    unbounded.answers[3] = ExploredAnswer {
+        answer: "enterprise".to_string(),
+        session_id: Some("ses-enterprise".to_string()),
+        state: ExplorationState::Exploring,
+        continuation_id: None,
+    };
+    refuse(
+        "more exploring than the bound",
+        pending_check(&unbounded),
+        "above the bound",
+    );
+    let mut zero_bound = pending.clone();
+    zero_bound.max_concurrent = 0;
+    refuse("a zero bound", pending_check(&zero_bound), "maxConcurrent");
+    let mut huge_bound = pending.clone();
+    huge_bound.max_concurrent = MAX_SPECULATIVE_SESSIONS + 1;
+    refuse(
+        "an unbounded bound",
+        pending_check(&huge_bound),
+        "maxConcurrent",
+    );
+
+    refuse(
+        "a kept answer before the answer arrived",
+        pending_check(&answered),
+        "has not been answered",
+    );
+
+    let mut kept_excluded = answered.clone();
+    kept_excluded.answers[0].state = ExplorationState::Kept;
+    refuse(
+        "keeping a direction the response excluded",
+        kept_excluded.validate_for_request(
+            FeedbackType::Options,
+            Some(&options),
+            FeedbackStatus::Answered,
+            Some(&response),
+        ),
+        "excluded it",
+    );
+    refuse(
+        "a still-exploring record on an answered request",
+        pending.validate_for_request(
+            FeedbackType::Options,
+            Some(&options),
+            FeedbackStatus::Answered,
+            Some(&response),
+        ),
+        "after the request was answered",
+    );
+
+    let mut continued_pruned = answered.clone();
+    continued_pruned.answers[0].continuation_id = Some("ses-solo-narrowed".to_string());
+    refuse(
+        "continuing a pruned direction",
+        continued_pruned.validate_shape(),
+        "only a kept answer",
+    );
+
+    let mut revived = answered.clone();
+    revived.answers[0].state = ExplorationState::Exploring;
+    refuse(
+        "reviving a pruned direction",
+        revived.validate_successor_of(&answered),
+        "pruning is final",
+    );
+    let mut forgotten = pending.clone();
+    forgotten.answers.remove(0);
+    refuse(
+        "dropping an explored answer",
+        forgotten.validate_successor_of(&pending),
+        "can only add answers",
+    );
+
+    let mut extra = serde_json::to_value(&pending).expect("serialize");
+    extra["answers"][0]["note"] = json!("free text");
+    assert!(
+        serde_json::from_value::<FeedbackExploration>(extra).is_err(),
+        "an unknown field is refused rather than ignored {}",
+        log.hint()
+    );
+
+    // --- The published contract carries the field. -------------------------
+    let openapi = serde_json::to_value(ah_rest_api_contract::openapi_schema()).expect("openapi");
+    let schemas = &openapi["components"]["schemas"];
+    assert!(
+        schemas["FeedbackResponse"]["properties"]["exploration"].is_object(),
+        "{}",
+        log.hint()
+    );
+    assert_eq!(
+        schemas["ExplorationState"]["enum"],
+        json!(["queued", "exploring", "kept", "pruned"]),
         "{}",
         log.hint()
     );

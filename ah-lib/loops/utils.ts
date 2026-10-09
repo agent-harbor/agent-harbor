@@ -317,6 +317,25 @@ export async function runSession(
   request: SpawnSessionRequest,
   timeoutMs?: number,
 ): Promise<TaskSessionInfo> {
+  const session = await spawnSession(label, request);
+  await waitForSession(session.id, timeoutMs);
+  return session;
+}
+
+/**
+ * Spawn a session and return as soon as the daemon has accepted it, without
+ * waiting for it to finish.
+ *
+ * The half of {@link runSession} a loop needs when the session's END is not
+ * what it waits for — speculative research launches its branches and then
+ * waits for the user's answer, not for the branches. It records parentage
+ * exactly as `runSession` does, because it is the same spawn: there is one
+ * path into `sdk.spawnSession` in `ah-lib`, and this is it.
+ */
+export async function spawnSession(
+  label: string,
+  request: SpawnSessionRequest,
+): Promise<TaskSessionInfo> {
   console.log(`  -> ${label}`);
   const origin = spawnOrigin();
   const session = await sdk.spawnSession(withRecordedParentage(request, origin));
@@ -325,7 +344,6 @@ export async function runSession(
       origin.kind === 'session' ? ` (child of ${origin.sessionId})` : ''
     }`,
   );
-  await waitForSession(session.id, timeoutMs);
   return session;
 }
 

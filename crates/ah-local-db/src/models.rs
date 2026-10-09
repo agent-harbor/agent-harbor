@@ -3188,6 +3188,10 @@ pub struct FeedbackRequestRecord {
     /// hand-off and relayed here for delivery on the task's origin channel.
     /// `None` for every request raised on this server.
     pub relayed_from: Option<serde_json::Value>,
+    /// The JSON `FeedbackExploration`: the candidate answers being explored
+    /// speculatively while the request is pending, the session exploring each,
+    /// and what the answer did to them. `None` when nothing is explored.
+    pub exploration: Option<serde_json::Value>,
 }
 
 impl FeedbackRequestRecord {
@@ -3330,12 +3334,13 @@ impl<'a> FeedbackRequestStore<'a> {
              responder_user_id, delivery_operation_id, \
              CAST(origin AS TEXT) AS origin, \
              CAST(channel_delivery AS TEXT) AS channel_delivery, \
-             CAST(relayed_from AS TEXT) AS relayed_from"
+             CAST(relayed_from AS TEXT) AS relayed_from, \
+             CAST(exploration AS TEXT) AS exploration"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
-             origin, channel_delivery, relayed_from"
+             origin, channel_delivery, relayed_from, exploration"
         }
     }
 
@@ -3871,6 +3876,71 @@ impl<'a> FeedbackRequestStore<'a> {
         Ok(record)
     }
 
+    /// Record the speculative exploration of this request's candidate answers
+    /// (the JSON `FeedbackExploration`), replacing the earlier record.
+    ///
+    /// `expected` is the record the caller validated the new one against
+    /// (`None` when there was none). The write is conditional on it still
+    /// being the stored record, so two explorers updating concurrently cannot
+    /// silently overwrite each other's decisions: the loser gets `Ok(None)`,
+    /// writes nothing, and re-reads. The successor rules themselves (pruning
+    /// is final, answers are only added) are the caller's, because they are
+    /// part of the wire contract rather than of storage.
+    pub async fn set_exploration(
+        &self,
+        id: FeedbackRequestId,
+        expected: Option<&serde_json::Value>,
+        exploration: &serde_json::Value,
+    ) -> crate::Result<Option<FeedbackRequestRecord>> {
+        let exploration_json = serde_json::to_string(exploration)?;
+        let mut tx = self.begin_operation().await?;
+        let current = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic(format!("No feedback request {id}")))?;
+        if current.exploration.as_ref() != expected {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        }
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET exploration = {json_expression}, \
+                 updated_at = {timestamp_expression} \
+                 WHERE id = ? AND org_id = {org_expression}"
+            ),
+        );
+        let affected = sqlx::query(&sql)
+            .bind(&exploration_json)
+            .bind(&now)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Err(crate::Error::generic(format!(
+                "Cannot record the exploration of feedback request {id}: no such request"
+            )));
+        }
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Explored feedback request disappeared"))?;
+        tx.commit().await?;
+        Ok(Some(record))
+    }
+
     /// Withdraw a feedback request (set status to withdrawn).
     pub async fn withdraw(&self, id: FeedbackRequestId) -> crate::Result<FeedbackRequestRecord> {
         self.withdraw_with_channel_delivery(id, None).await
@@ -4040,7 +4110,7 @@ impl<'a> FeedbackRequestStore<'a> {
     /// session_id, content_dir, timeout, status, response, response_comment,
     /// created_at, updated_at, expires_at, responder_user_id,
     /// delivery_operation_id, origin, channel_delivery, relayed_from,
-    /// delivery_operation_state
+    /// exploration, delivery_operation_state
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -4051,6 +4121,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let origin_str: Option<String> = row.try_get(18)?;
         let channel_delivery_str: Option<String> = row.try_get(19)?;
         let relayed_from_str: Option<String> = row.try_get(20)?;
+        let exploration_str: Option<String> = row.try_get(21)?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -4075,7 +4146,8 @@ impl<'a> FeedbackRequestStore<'a> {
             origin: origin_str.and_then(|s| serde_json::from_str(&s).ok()),
             channel_delivery: channel_delivery_str.and_then(|s| serde_json::from_str(&s).ok()),
             relayed_from: relayed_from_str.and_then(|s| serde_json::from_str(&s).ok()),
-            delivery_operation_state: row.try_get(21)?,
+            exploration: exploration_str.and_then(|s| serde_json::from_str(&s).ok()),
+            delivery_operation_state: row.try_get(22)?,
         })
     }
 }
@@ -7389,6 +7461,7 @@ mod tests {
             origin: None,
             channel_delivery: None,
             relayed_from: None,
+            exploration: None,
         };
 
         assert!(!record.is_terminal());

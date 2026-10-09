@@ -87,6 +87,51 @@ describe('TaskOrchestrationSDK', () => {
     });
   });
 
+  it('speculation reaches the server: isolation, the exploration record and the continuation', async () => {
+    const calls: Array<{ method: string; url: string; body: unknown }> = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      calls.push({
+        method: init?.method ?? 'GET',
+        url,
+        body: init?.body === undefined ? undefined : JSON.parse(String(init.body)),
+      });
+      if (url.endsWith('/sub-sessions')) return json({ id: 'ses-a', status: 'queued' }, 201);
+      if (url.endsWith('/exploration')) return json({ id: '7', exploration: {} });
+      throw new Error(`unexpected URL ${url}`);
+    });
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    await sdk.spawnSession({ role: 'research', prompt: 'explore a', workingCopy: 'worktree' });
+    await sdk.feedback.explore('7', {
+      maxConcurrent: 2,
+      answers: [{ answer: 'a', sessionId: 'ses-a', state: 'exploring' }],
+    });
+    await sdk.spawnSession({
+      role: 'research',
+      prompt: 'narrowed brief',
+      continuesFrom: 'ses-a',
+      workingCopy: 'inherit',
+    });
+
+    expect(calls.map(call => `${call.method} ${call.url}`)).toEqual([
+      'POST http://localhost:3001/api/v1/tasks/task-1/sub-sessions',
+      'PUT http://localhost:3001/api/v1/tasks/task-1/feedback/7/exploration',
+      'POST http://localhost:3001/api/v1/tasks/task-1/sub-sessions',
+    ]);
+    expect(calls[0].body).toMatchObject({ workingCopy: 'worktree' });
+    expect(calls[1].body).toEqual({
+      maxConcurrent: 2,
+      answers: [{ answer: 'a', sessionId: 'ses-a', state: 'exploring' }],
+    });
+    expect(calls[2].body).toMatchObject({ continuesFrom: 'ses-a', workingCopy: 'inherit' });
+  });
+
   it('cancelSession accepts the empty 200 the server answers a DELETE with', async () => {
     // `DELETE /sessions/{id}` answers `200` with no body. Parsing that as JSON
     // made every cancellation throw after the daemon had already cancelled.

@@ -705,6 +705,77 @@ Error / timeout branches:
 - The user can dismiss the iframe (`ah.feedback.cancel`) without
   submitting. The request stays `pending` and can be answered later.
 
+## Speculative exploration
+
+While a request is pending, the agent may research every answer it might
+receive and let the answer prune that research
+([Design-First-Product-Development.md](Design-First-Product-Development.md)
+§ "Speculative research, pruned by answers"). The speculation is **recorded on
+the request**, not left implicit in which sessions happen to be running: the
+moment one of those sessions exits, "which directions were being explored, and
+by whom" would otherwise be unanswerable — and pruning cancels sessions, whose
+rows the daemon then deletes.
+
+```typescript
+interface FeedbackExploration {
+  /** At most this many answers are `exploring` at once; the excess is `queued`. */
+  maxConcurrent: number; // 1..64
+  /** The candidate answers, in the order the explorer took them up. */
+  answers: ExploredAnswer[];
+}
+
+interface ExploredAnswer {
+  /** The id of one of the request's options. */
+  answer: string;
+  /** The session exploring it. Absent while queued. */
+  sessionId?: string;
+  state: 'queued' | 'exploring' | 'kept' | 'pruned';
+  /** On a kept answer: the session continuing its research under the
+   *  narrowed brief, in the workspace the explorer held. */
+  continuationId?: string;
+}
+```
+
+The record is returned as `exploration` on the request (`GET .../feedback/{fid}`
+and the list), and written whole with:
+
+```
+PUT /api/v1/tasks/{taskId}/feedback/{feedbackId}/exploration
+Content-Type: application/json
+
+FeedbackExploration
+
+→ 200 FeedbackResponse   (the request, carrying the stored exploration)
+```
+
+Only an `options` request can be explored: its options are the candidate
+answers, which is what makes "the answer excludes this direction" decidable.
+Every write is checked before it is stored:
+
+- **Against the request** (`400`). Every explored answer is one of the request's
+  options, answer and session ids are distinct, an `exploring` or `kept` answer
+  names its session and a `queued` one has none, a `continuationId` appears only
+  on a `kept` answer, and no more answers are `exploring` than `maxConcurrent`
+  allows. The record agrees with the request's lifecycle: while it is
+  **pending** nothing is `kept`; once it is **answered**, every answer is `kept`
+  or `pruned`, and an answer is `kept` exactly when the response's
+  `selectedOptions` chose it; once it is **withdrawn** or **expired**, every
+  answer is `pruned`.
+- **Against the stored record** (`409`). Answers are only ever added, pruning is
+  final, and an answer keeps the session (and the continuation) it was given. A
+  write whose stored record changed since the writer read it is also `409`.
+- **Against the task** (`400`). Every session the record newly names belongs to
+  the request's task in the caller's tenant. A session the stored record already
+  named is not re-checked once it is pruned, because cancelling it deleted its
+  row — which is why the record exists.
+
+The record is stored in `feedback_requests.exploration`; the TaskOrchestrationSDK
+writes it with `feedback.explore(feedbackId, exploration)`. `ah exec speculate`
+(`ah-lib/loops/speculative-research.ts`) is the loop that maintains it: it
+records the speculation before the first branch launches and after every
+change, cancels the excluded sessions when the answer arrives (releasing their
+workspaces), and records the continuation that carries each kept direction on.
+
 ## Status enum
 
 ```
@@ -986,6 +1057,10 @@ durable audit trail; the database row is the index.
 A subsequent agent session that reads the milestone file sees the full
 history; the supervisor can quote it in its prompt; the WebUI can render
 it as a timeline.
+
+A request's speculative exploration (see "Speculative exploration") is part of
+the database row and is returned with the request, so it outlives the sessions
+it names.
 
 ## Cross-references
 
