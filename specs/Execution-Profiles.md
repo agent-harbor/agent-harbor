@@ -34,36 +34,62 @@ repositories = ["frontend", "shared"]
 sandbox-profile = "restricted-container"
 starting-point = "clean-build"
 capabilities = ["issues.read", "issues.comment"]
-credential-refs = ["issue-service"]
+credential-refs = ["issue-tracker-bot"]
 agent = "triage-agent"
-max-concurrency = 2
-max-cost = "5 USD"
+budget = { unit = "usd", total = 5.0 }
 max-runtime = "30m"
 
 [triggers.new-issue]
-source = "issue-service"
+enabled = true
+source = "http-webhook"
+mode = "per-event"
 workflow = "triage"
 revision = "published-revision-id"
 execution-profile = "issue-triage"
-enabled = true
+credential = "issue-tracker-webhook"
+concurrency = "queue"
 ```
+
+`workspace` names an enrolled workspace by its ID or by its name within the team;
+the stored revision records the ID. `budget` has the shape of the existing
+`TaskBudget` (`unit` is `tokens` or `usd`, default `tokens`). `max-runtime`
+subsumes the scheduled-task `timeout_secs` and the task timeout. The trigger's
+`credential` authenticates the event source and belongs to the binding
+([Trigger Bindings](Trigger-Bindings.md#definition-and-configuration)); the
+profile's `credential-refs` are released to the run. The two are never
+interchangeable.
+
+**Concurrency is owned by the caller, not the profile.** A profile describes one
+run; how many runs may overlap depends on what starts them. Trigger bindings keep
+`concurrency`, schedules keep `concurrency_policy`, delegated agents keep
+`session_max_concurrent`, and persistent agents have exactly one session by
+definition ([Persistent Agents](Persistent-Agents.md#lifecycle)).
+
+The capability vocabulary (`issues.read`, …) does not exist yet. WA4 defines it,
+scoped to the operations that connectors and integration bridges already expose,
+and rejects unknown capability names.
 
 Names select effective configuration; publication stores an immutable normalized
 profile revision and resolved sandbox/workspace/workflow asset references.
 Durable bindings pin that revision. Edits create drafts; activating an update
-records a new binding revision. Graph nodes may narrow the run's resources but
-cannot widen its envelope. Budget accounting includes child operations/sessions.
+records a new binding revision. Graph nodes and child sessions may narrow the run's resources but
+cannot widen its envelope: repositories, capabilities, credential references and
+network allowances must be subsets of the parent's; executor requirements may only
+be added; a child budget is carved out of the parent's remaining budget, and
+`max-runtime` cannot exceed the parent's remaining runtime. Budget accounting
+includes child operations/sessions. Today only per-task budgets exist
+(`ah-rest-server/src/budget.rs`); binding-level and cross-run budgets are new.
 
 ### Shared launch contract
 
 | Fields                                               | Contract                                                                                                                                                                                  |
 | ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Workspace, projects, repositories                    | Explicit membership and access modes; resolve materializer dependency closure and starting-point selection. Workspace may be omitted for workflows needing only tools or accounting data. |
-| Sandbox profile, starting point, working-copy mode   | Reuse the existing catalogs and filesystem providers; never downgrade silently when placement fails.                                                                                      |
+| Sandbox profile, starting point, working-copy mode   | Reuse the sandbox-profile catalog ([Sandbox Profiles](Sandbox-Profiles.md), SBP-M2) and filesystem providers; never downgrade silently when placement fails.                              |
 | Agent, model, prompt/policy resources                | Versioned references using normal prompt assembly and enabled practices.                                                                                                                  |
 | Capabilities, credentials references, network policy | Requested tools, data resources, operations, and egress; credentials references carry no secret values.                                                                                   |
 | Executor requirements, fleet, resource limits        | Existing placement matcher and execution isolation envelope.                                                                                                                              |
-| Runtime/cost/concurrency limits                      | Per-run and binding-level limits with shared child accounting; exhausted budgets leave unfinished obligations visible.                                                                    |
+| Runtime and cost limits                              | Per-run `max-runtime` and `budget`, with shared child accounting; exhausted budgets leave unfinished obligations visible. Concurrency stays with the caller (above).                      |
 | Delivery and approvals                               | Existing branch/PR/artifact delivery and action-specific approval policies; no grant implied by delivery settings.                                                                        |
 
 Projects describe materialization; repository grants bound what is visible and
@@ -89,11 +115,19 @@ explicitly migrate at a safe checkpoint with changed evidence recorded.
 
 | Caller                        | Owns outside the execution profile                                                                      |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------- |
-| Webhook/event binding         | Connection, source authentication, filter/mapping, delivery identity and backlog.                       |
-| Scheduled task                | Calendar, timezone, misfire and occurrence identity.                                                    |
-| Persistent agent/controller   | Feed/condition, context/checkpoint policy, ownership lease, restart and convergence rules.              |
-| Messaging/email/issue handler | Install, sender identity binding, attention rules, thread context, reply destination and session reuse. |
 | Manual task/workflow          | Explicit invocation input and user-selected per-run overrides.                                          |
+| Scheduled task                | Calendar, timezone, misfire and occurrence identity; includes practice-owned schedules.                 |
+| Delegated agent               | Template, owner, monthly cost budget and session concurrency.                                           |
+| Messaging/email/issue handler | Install, sender identity binding, attention rules, thread context, reply destination and session reuse. |
+| Webhook/event binding         | Connection, source authentication, filter/mapping, delivery identity and backlog.                       |
+| Persistent agent              | Feed, consumption checkpoint, ownership lease, aliases, fork mode and retirement.                       |
+
+The first four exist today and are adapted first (WA5). Webhook bindings
+([Trigger Bindings](Trigger-Bindings.md), GW8), workflow operations (GW1/GW2) and
+persistent agents ([Persistent Agents](Persistent-Agents.md), EP11) are themselves
+planned; each adopts the profile when it lands (WA5b). Until then a practice-owned
+schedule or persistent agent launches with its Extension's principal and the
+default task profile, as [Enabled Practices](Enabled-Practices.md) states.
 
 A message sender's authenticated network identity is resolved through existing
 conversation bindings before execution; it cannot supply a profile, tenant,
@@ -127,10 +161,17 @@ which bindings use a profile before activating a revision.
 
 ### Compatibility and implementation
 
-Factor the existing task-create launch fields into one versioned contract rather
-than adding another launch engine. Adapt scheduled-task launch settings,
-delegated-agent templates, conversation dispatch, persistent controllers, workflow
-operations, and manual CLI/REST creation. Preserve existing APIs: old inline fields
+Unify the existing launch paths into one versioned contract rather than adding
+another launch engine. Today there are at least six, with different field sets:
+`CreateTaskRequest` (REST), `CreateSessionRequest` and the SDK's sub-session
+creation, the CLI's `TaskCreateArgs` and the local `CreateTaskParams`, scheduled
+tasks (which store a `CreateTaskRequest` as opaque JSON), delegated-agent templates,
+and conversation dispatch. Conversation dispatch (`RealAgentHandler` behind
+`MessageHandler` in `ah-rest-server/src/channel_inbound.rs`) starts an agent process
+directly and never creates a task, so adapting it means moving it onto ordinary
+task creation, not adding a field. Adapt manual CLI/REST creation, scheduled-task
+launch settings, delegated-agent templates and conversation dispatch first; adapt
+workflow operations, trigger bindings and persistent agents as those land. Preserve existing APIs: old inline fields
 normalize into an anonymous resolved profile. Ambiguous inline/profile duplicates
 are rejected unless the command explicitly defines them as overrides.
 
@@ -139,6 +180,33 @@ new automations or convert personal credentials to organizational credentials.
 Advertise capability support; clients reject unsupported profile references before
 resources are created. The product owns schema/resolution/admission; the platform
 owns hosted connections, delegation, managed ingress, and its editor integration.
+
+## Key Integration Tests
+
+Planned; no coverage is claimed. The campaign file lists each test with its
+assurance fields.
+
+- Property tests over the resolver: security grants (repositories, capabilities,
+  credential references) are intersected and never accumulated by merging layers;
+  collection fields follow their declared replace/narrow rule.
+- Inline-field normalization: every existing `CreateTaskRequest`, scheduled-task
+  payload and delegated-agent template in the test corpus normalizes to an
+  anonymous profile whose resolved contract launches identically.
+- Preview purity: preview against a server with counters on cloning, script
+  execution, token release, subscriptions and task creation leaves every counter
+  at zero (and a control call that does launch moves them).
+- One admission-parity test per caller, comparing its resolved contract with the
+  manual launch of the same settings.
+- Negative tests: message text naming a profile, tenant or credential; a child
+  requesting a wider repository or capability set; a grant revoked while a launch
+  waits.
+
+## Open Questions
+
+- Is the capability vocabulary owned by the product, or contributed per connector
+  by Extensions with the product owning only the namespace rules?
+- Should a binding-level budget reset per period (like delegated agents' monthly
+  budget) or be a lifetime ceiling with explicit top-ups?
 
 ## Acceptance Criteria
 
@@ -159,4 +227,6 @@ owns hosted connections, delegation, managed ingress, and its editor integration
 - [External Conversation Routing](External-Conversation-Routing.md)
 - [Delegated Agent Layer](Delegated-Agent-Layer.md)
 - [Server-Initiated Workflows](Server-Initiated-Workflows.md)
+- [Persistent Agents](Persistent-Agents.md)
+- [Sandbox Profiles](Sandbox-Profiles.md)
 - [Implementation campaign](../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org)

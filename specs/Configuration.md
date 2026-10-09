@@ -2259,11 +2259,18 @@ CLI previews do not register automation. See
 ## Planned Changes: Workspace Sources and Shared Execution Profiles
 
 ☐ Add explicitly selected workspace-repository configuration in
-`.agents/workspace.toml`, above DB workspace scope and below repo scope. Keep
-repository config distinct, preserve pins/security policy, and migrate legacy
-local workspace overrides explicitly. Add versioned `[execution-profiles]` using
+`.agents/workspace.toml` as a new **workspace-file scope**, placed below the User
+scope and above the DB team scope in the ordinary-preference order above (it
+becomes item 9; DB team, DB org and System move to 10–12). Committed workspace
+content therefore never overrides a developer's User configuration, and DB
+workspace values override it without pins. Its `Scope::trust_tier` is untrusted,
+like Repo scope, until a source revision is enrolled; the enrolled revision is
+configured. Keep repository config distinct, preserve pins/security policy, and
+migrate legacy DB workspace values explicitly. This change also wires the DB
+workspace scope into production (today no path selects it, and the client's
+`load_config` injects no DB layers). Add versioned `[execution-profiles]` using
 this resolver for every task-launch source. See
-[Workspace Repositories](Workspace-Repositories.md) and
+[Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence) and
 [Execution Profiles](Execution-Profiles.md).
 
 ## Planned Changes: Named Sandbox Profiles

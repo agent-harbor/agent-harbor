@@ -33,7 +33,7 @@
   Workspace-and-Execution-Profiles (WA4/WA5) campaigns no longer depend on an EP
   controller engine; generic level-triggered bindings, if needed, belong to
   Trigger Bindings. Execution Profiles apply to scheduled workflow runs and
-  persistent agents once WA5 lands; until then they launch with the owning
+  persistent agents once WA5b lands; until then they launch with the owning
   Extension's principal and the default task profile.
 
   The =ah-lib/extensions/= asset directory (formerly =ah-lib/extras/=) hosts the
