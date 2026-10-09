@@ -124,7 +124,7 @@ const FEEDBACK_CLIENT_JS: &str = r#"(function () {
 // =============================================================================
 
 /// Convert contract FeedbackType to db FeedbackType
-fn contract_to_db_feedback_type(
+pub(crate) fn contract_to_db_feedback_type(
     ft: &ah_rest_api_contract::FeedbackType,
 ) -> ah_local_db::FeedbackType {
     match ft {
@@ -415,6 +415,10 @@ struct FeedbackContentLocation {
     /// The asking session, when it runs on another executor. Files missing
     /// from `root` are read from that session's workspace.
     remote_session_id: Option<String>,
+    /// The remote request a relayed (mirrored) request stands for. Files
+    /// missing from `root` are read from that request on the server the task
+    /// was handed off to (`crate::feedback_relay`).
+    relayed: Option<crate::feedback_relay::RelayedFeedback>,
 }
 
 /// The server-held feedback content store: beside the server's SQLite
@@ -492,8 +496,13 @@ async fn feedback_content_root(
         .await?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))?;
     let remote_session_id = remote_feedback_session(state, tenant_ctx, &record).await;
+    let relayed = crate::feedback_relay::RelayedFeedback::of_record(&record);
     let base = match (&remote_session_id, task.workspace_path) {
-        (None, Some(workspace_path)) => PathBuf::from(workspace_path).join(".ah").join("feedback"),
+        // A relayed request's content lives on the hand-off target, never in
+        // the source workspace here.
+        (None, Some(workspace_path)) if relayed.is_none() => {
+            PathBuf::from(workspace_path).join(".ah").join("feedback")
+        }
         _ => server_feedback_content_store(state)?.join(tenant_ctx.org_id().as_str()),
     };
     let root = base.join(task_id).join(feedback_id);
@@ -502,6 +511,7 @@ async fn feedback_content_root(
         FeedbackContentLocation {
             root,
             remote_session_id,
+            relayed,
         },
     ))
 }
@@ -574,6 +584,50 @@ async fn serve_remote_feedback_content(
     ))
 }
 
+/// Serve a content file of a relayed request, read from the request it mirrors
+/// on the server the task was handed off to.
+///
+/// As for an executor's file, the content type comes from this server's
+/// trusted extension table and the same CSP applies: the remote server's
+/// headers are not forwarded.
+async fn serve_relayed_feedback_content(
+    state: &AppState,
+    relayed: &crate::feedback_relay::RelayedFeedback,
+    raw_path: &str,
+    headers: &HeaderMap,
+) -> ServerResult<Response> {
+    let relative = normalize_feedback_content_path(raw_path)?;
+    let content_type = feedback_content_type(&relative)?;
+    let controller = state.task_controller.as_ref().ok_or_else(|| {
+        ServerError::ServiceUnavailable(
+            "relayed feedback content needs the task executor that made the hand-off".to_string(),
+        )
+    })?;
+    let path = relative.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/");
+    let bytes = controller
+        .read_relayed_feedback_content(relayed, &path)
+        .await
+        .map_err(crate::feedback_relay::RemoteFeedbackError::into_server_error)?
+        .ok_or_else(|| ServerError::NotFound("Feedback content not found".to_string()))?;
+    if bytes.len() as u64 > FEEDBACK_CONTENT_FILE_LIMIT_BYTES {
+        return Err(ServerError::PayloadTooLarge(format!(
+            "Feedback content file exceeds {FEEDBACK_CONTENT_FILE_LIMIT_BYTES} bytes"
+        )));
+    }
+    let size = bytes.len() as u64;
+    let digest = {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(&bytes);
+        hash.iter().take(8).map(|byte| format!("{byte:02x}")).collect::<String>()
+    };
+    let etag = format!("W/\"{size}-{digest}\"");
+    let response = raw_file_response(headers, bytes, content_type, size, &[("etag", etag)])?;
+    Ok(response_with_feedback_content_headers(
+        response,
+        FEEDBACK_CONTENT_CACHE_CONTROL,
+    ))
+}
+
 /// Serve `raw_path` from the request's content: the local root first, then,
 /// for a session on another executor, that session's workspace.
 async fn serve_feedback_content_from(
@@ -591,8 +645,11 @@ async fn serve_feedback_content_from(
         raw_path.clone(),
     )
     .await;
-    match (local, location.remote_session_id) {
-        (Err(ServerError::NotFound(_)), Some(session_id)) => {
+    match (local, location.remote_session_id, location.relayed) {
+        (Err(ServerError::NotFound(_)), _, Some(relayed)) => {
+            serve_relayed_feedback_content(state, &relayed, &raw_path, &headers).await
+        }
+        (Err(ServerError::NotFound(_)), Some(session_id), None) => {
             serve_remote_feedback_content(
                 state,
                 tenant_ctx,
@@ -604,7 +661,7 @@ async fn serve_feedback_content_from(
             )
             .await
         }
-        (result, _) => result,
+        (result, _, _) => result,
     }
 }
 
@@ -793,8 +850,9 @@ pub async fn create_feedback_for_task(
     // resolved now and stored on the request, so delivery and retraction read
     // a recorded fact; a task with no recorded origin is refused rather than
     // given one (specs/Communication-Channels.md § "Channel Symmetry").
+    let delivery_ctx = crate::feedback_channels::FeedbackDeliveryContext::from_state(&state);
     let origin = crate::feedback_channels::resolve_feedback_origin(
-        &state,
+        &delivery_ctx,
         &tenant_ctx,
         &task_id,
         request.origin.as_ref(),
@@ -824,7 +882,7 @@ pub async fn create_feedback_for_task(
     let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
     let record = store.create(&params).await?;
     let record = crate::feedback_channels::deliver(
-        &state,
+        &delivery_ctx,
         &tenant_ctx,
         &record,
         &origin,
@@ -1004,6 +1062,55 @@ pub async fn respond_to_feedback(
         )));
     }
 
+    // A relayed request mirrors one raised on the server the task was handed
+    // off to, where the agent waits. The answer goes there first; it is
+    // recorded here only once that server accepted it, so this server never
+    // reports an answer the agent will not receive (`crate::feedback_relay`).
+    if let Some(relayed) = crate::feedback_relay::RelayedFeedback::of_record(&existing) {
+        let controller = state.task_controller.as_ref().ok_or_else(|| {
+            ServerError::ServiceUnavailable(
+                "answering a relayed feedback request needs the task executor that made the \
+                 hand-off"
+                    .to_string(),
+            )
+        })?;
+        controller
+            .respond_to_relayed_feedback(&relayed, &request)
+            .await
+            .map_err(crate::feedback_relay::RemoteFeedbackError::into_server_error)?;
+        let record = match store
+            .respond(
+                fid,
+                response_payload.clone(),
+                comment.clone(),
+                responder_user_id.clone(),
+            )
+            .await
+        {
+            Ok(record) => record,
+            // The relay may have settled the mirror with this very answer
+            // between the forward and this write; that is success, not a
+            // conflict.
+            Err(error) => match store.get(fid).await? {
+                Some(current) if current.status == ah_local_db::FeedbackStatus::Answered => current,
+                _ => return Err(error.into()),
+            },
+        };
+        return Ok(Json(RespondToFeedbackResponse {
+            id: record.id.0.to_string(),
+            task_id: record.task_id,
+            status: db_to_contract_status(&record.status),
+            delivery_operation_id: None,
+            delivery_operation_state: None,
+            message: Some(
+                "Feedback response delivered to the server running the task and recorded"
+                    .to_string(),
+            ),
+            response: response_payload,
+            comment,
+        }));
+    }
+
     let Some(session_id) = existing.session_id.as_deref() else {
         let record = store
             .respond(
@@ -1176,7 +1283,12 @@ pub async fn withdraw_feedback(
     let record = store.withdraw(fid).await?;
     // A stale announcement sends the user to a request that no longer exists:
     // take it off whichever channel carried it.
-    let record = crate::feedback_channels::retract(&state, &tenant_ctx, record).await?;
+    let record = crate::feedback_channels::retract(
+        &crate::feedback_channels::FeedbackDeliveryContext::from_state(&state),
+        &tenant_ctx,
+        record,
+    )
+    .await?;
 
     Ok(Json(WithdrawFeedbackResponse {
         id: record.id.0.to_string(),

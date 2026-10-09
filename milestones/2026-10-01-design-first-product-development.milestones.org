@@ -348,6 +348,11 @@
       status: passing 2026-10-09
       file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
 
+    - test_name: test_a_handed_off_task_returns_its_requests_on_the_originating_channel
+      description: A task started in a chat and handed off to another full Agent Harbor server (provider-native remote launch) still asks the user in that chat. The hand-off carries the origin to the remote task, the originating server relays the remote request onto the user's task and delivers it in the chat with a link to itself, serves its content from the remote request, forwards the user's answer to the remote request the agent waits on, retracts a request the remote agent withdraws, and relays nothing twice. Fails if a handed-off task's feedback stays on the server running it, which has none of the user's channels
+      status: passing 2026-10-09
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
     - test_name: test_withdrawal_retracts_the_announcement_that_carried_it
       description: Withdrawing a pending request removes its announcement from whichever channel delivered it. Fails if a user can act on an announcement for a request that no longer exists
       status: passing 2026-10-09
@@ -423,6 +428,35 @@
     (=ReadSessionFile= on =.ah/feedback/<task>/<fid>/<path>=) with the
     server's own content type and CSP.
 
+    Provider-native hand-off: a task whose image-backed starting point is
+    launched behind another full Agent Harbor server is created there over
+    REST, and its agent raises feedback on THAT server, which has none of the
+    user's channels. The hand-off request now carries the source task's
+    origin (=remote_rest_create_task_request_for_session= reads =tasks.origin=;
+    an unreadable one fails the hand-off rather than guessing), so the remote
+    task records the user's channel instead of =rest_api=. The originating
+    server relays (=crates/ah-rest-server/src/feedback_relay.rs=): the
+    hand-off cleanup monitor, which already polls the remote sessions, runs a
+    =HandoffFeedbackRelay::sync= pass on every poll (and once more after the
+    sessions end) that lists the remote task's requests and mirrors each
+    pending one onto the source task — same question, options, attachments,
+    context, content directory and expiry, =session_id= empty — recording the
+    remote request in =feedback_requests.relayed_from= with a unique
+    =relay_key=, then delivers the mirror through the same =deliver= a request
+    handler uses (=FeedbackDeliveryContext=, the database + tenant channel
+    store + public origin slice of =AppState=, so the executor can deliver
+    without holding the server state). =POST .../respond= on a mirror forwards
+    the answer through the executor's =RemoteRestTaskDispatcher= (the
+    hand-off's own credentials) and records it only after the remote server
+    accepted it (a refusal keeps its status class, an unreachable target is
+    =503=); a mirror's content is read from the remote request; a remote
+    request answered, withdrawn or expired there settles its mirror (answer
+    recorded, or withdrawn and retracted). The originating server pulls
+    because it is the side known to reach the other. Migration
+    =20261009000002_feedback_relay= (SQLite and PostgreSQL) adds the two
+    columns and the unique index; =ah-rest-client= gained
+    =list_task_feedback=, =respond_to_feedback= and =read_feedback_content=.
+
     The tray had no feed of entries (only the token-rate SSE). It now polls
     the tray feed (=tray-feedback-feed.ts=), shows announcements as menu rows
     that open the app at the request, raises an OS notification for new ones
@@ -459,6 +493,9 @@
     - crates/ah-rest-server/src/feedback_channels.rs - origin recording and resolution, delivery, retraction, links
     - crates/ah-rest-server/src/handlers/feedback.rs - origin at creation, delivery, retraction on withdrawal, the surface feed endpoint, executor-aware content, the origin-recording test
     - crates/ah-rest-server/src/handlers/tasks.rs - records the task origin
+    - crates/ah-rest-server/src/feedback_relay.rs - the hand-off feedback relay: mirroring, settling, remote error mapping
+    - crates/ah-rest-server/src/executor.rs - origin on the hand-off request, the relay pass in the hand-off monitor, the dispatcher's feedback calls
+    - crates/ah-local-db/migrations/20261009000002_feedback_relay.*.sql - =relayed_from= / =relay_key= (SQLite and PostgreSQL)
     - crates/ah-cli/src/task.rs, crates/ah-cli/src/review_session.rs - CLI-written task rows record the CLI origin (=record_cli_task_origin=)
     - crates/ah-rest-server/tests/feedback_channel_symmetry.rs - symmetry, annotation, launcher, remote executor and withdrawal tests
     - crates/ah-local-db/src/models.rs - =TaskStore::set_origin=/=origin=, origin and delivery columns on feedback requests

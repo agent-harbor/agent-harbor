@@ -6,6 +6,7 @@
 //! This module implements the task lifecycle state machine:
 //! queued → provisioning → running → completed/failed
 
+use crate::feedback_relay::{HandoffFeedbackRelay, RelayedFeedback, RemoteFeedbackError};
 use crate::models::{DatabaseSessionStore, InternalSession, SessionStore};
 use crate::starting_point_image_launcher::{
     ProviderNativeImageLaunchHandoff, ProviderNativeImageLaunchOutcome,
@@ -202,6 +203,42 @@ pub trait RemoteRestTaskDispatcher: Send + Sync {
     ) -> Result<SessionStatus> {
         anyhow::bail!("remote REST session status reads are not supported by this dispatcher")
     }
+
+    /// The feedback requests of a handed-off task, for the feedback relay
+    /// (`crate::feedback_relay`).
+    async fn list_task_feedback(
+        &self,
+        _target_rest_url: &str,
+        _remote_task_id: &str,
+    ) -> std::result::Result<Vec<ah_rest_api_contract::FeedbackResponse>, RemoteFeedbackError> {
+        Err(RemoteFeedbackError::Unavailable(
+            "this dispatcher does not relay feedback".to_string(),
+        ))
+    }
+
+    /// Answer a relayed feedback request on the server it was raised on.
+    async fn respond_to_feedback(
+        &self,
+        _relayed: &RelayedFeedback,
+        _request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> std::result::Result<ah_rest_api_contract::RespondToFeedbackResponse, RemoteFeedbackError>
+    {
+        Err(RemoteFeedbackError::Unavailable(
+            "this dispatcher does not relay feedback".to_string(),
+        ))
+    }
+
+    /// Read a content file of a relayed feedback request from the server it
+    /// was raised on; `Ok(None)` when that server has no such file.
+    async fn read_feedback_content(
+        &self,
+        _relayed: &RelayedFeedback,
+        _path: &str,
+    ) -> std::result::Result<Option<Vec<u8>>, RemoteFeedbackError> {
+        Err(RemoteFeedbackError::Unavailable(
+            "this dispatcher does not relay feedback".to_string(),
+        ))
+    }
 }
 
 /// Production remote-task dispatcher backed by `ah-rest-client`.
@@ -249,6 +286,65 @@ impl RemoteRestTaskDispatcher for RestClientRemoteRestTaskDispatcher {
             )
         })?;
         Ok(session.status)
+    }
+
+    async fn list_task_feedback(
+        &self,
+        target_rest_url: &str,
+        remote_task_id: &str,
+    ) -> std::result::Result<Vec<ah_rest_api_contract::FeedbackResponse>, RemoteFeedbackError> {
+        let client = self.feedback_client(target_rest_url)?;
+        client
+            .list_task_feedback(remote_task_id)
+            .await
+            .map(|list| list.items)
+            .map_err(RemoteFeedbackError::from_rest_client)
+    }
+
+    async fn respond_to_feedback(
+        &self,
+        relayed: &RelayedFeedback,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> std::result::Result<ah_rest_api_contract::RespondToFeedbackResponse, RemoteFeedbackError>
+    {
+        let client = self.feedback_client(&relayed.target_rest_url)?;
+        client
+            .respond_to_feedback(
+                &relayed.remote_task_id,
+                &relayed.remote_feedback_id,
+                request,
+            )
+            .await
+            .map_err(RemoteFeedbackError::from_rest_client)
+    }
+
+    async fn read_feedback_content(
+        &self,
+        relayed: &RelayedFeedback,
+        path: &str,
+    ) -> std::result::Result<Option<Vec<u8>>, RemoteFeedbackError> {
+        let client = self.feedback_client(&relayed.target_rest_url)?;
+        client
+            .read_feedback_content(&relayed.remote_task_id, &relayed.remote_feedback_id, path)
+            .await
+            .map_err(RemoteFeedbackError::from_rest_client)
+    }
+}
+
+impl RestClientRemoteRestTaskDispatcher {
+    /// A client for the hand-off target, with the credentials the task was
+    /// created there with.
+    fn feedback_client(
+        &self,
+        target_rest_url: &str,
+    ) -> std::result::Result<ah_rest_client::RestClient, RemoteFeedbackError> {
+        ah_rest_client::RestClient::from_url(target_rest_url, self.auth_config.clone()).map_err(
+            |error| {
+                RemoteFeedbackError::Unavailable(format!(
+                    "create REST client for target access point '{target_rest_url}': {error}"
+                ))
+            },
+        )
     }
 }
 
@@ -523,9 +619,17 @@ enum LaunchLayer4BuildOutcome {
     Unavailable(String),
 }
 
+/// The task request that hands `session` off to another Agent Harbor server.
+///
+/// `origin` is the channel the source task arrived on. It is forwarded so the
+/// remote task records where the work came from (a task created over REST
+/// without one would be recorded as `rest_api`, which is false); the feedback
+/// the remote agent raises is still delivered by THIS server, which mirrors it
+/// (`crate::feedback_relay`), because only this server has the user's channels.
 fn remote_rest_create_task_request_for_session(
     session: &Session,
     target_workspace_identity: &str,
+    origin: Option<ah_rest_api_contract::ChannelOrigin>,
 ) -> Result<CreateTaskRequest> {
     let mut agent = session.agent.clone();
     agent.count = 1;
@@ -585,7 +689,7 @@ fn remote_rest_create_task_request_for_session(
         allow_desktop_sharing: false,
         parent_session_id: None,
         requires: Vec::new(),
-        origin: None,
+        origin,
     })
 }
 
@@ -1392,6 +1496,10 @@ pub struct TaskExecutor {
     /// Boundary for delegating task execution to a provider-native workspace
     /// exposed by another REST executor.
     remote_rest_task_dispatcher: Option<Arc<dyn RemoteRestTaskDispatcher>>,
+    /// Relays the feedback a handed-off task raises on the remote server back
+    /// onto the source task, for delivery on its origin channel. `None` leaves
+    /// such feedback on the remote server, where no channel of the user's is.
+    handoff_feedback_relay: Option<Arc<HandoffFeedbackRelay>>,
     /// Source sessions whose retained provider-native launches are owned by a
     /// successful remote REST handoff cleanup monitor.
     remote_rest_handoff_cleanup_sessions: Arc<RwLock<HashSet<String>>>,
@@ -1571,6 +1679,7 @@ impl TaskExecutor {
             remote_rest_task_dispatcher: Some(Arc::new(
                 RestClientRemoteRestTaskDispatcher::default(),
             )),
+            handoff_feedback_relay: None,
             remote_rest_handoff_cleanup_sessions: Arc::new(RwLock::new(HashSet::new())),
             remote_rest_handoff_cleanup_poll_interval: REMOTE_REST_HANDOFF_CLEANUP_POLL_INTERVAL,
             provisioning_lock: Arc::new(Mutex::new(())),
@@ -1697,8 +1806,20 @@ impl TaskExecutor {
         self
     }
 
-    #[cfg(test)]
-    fn with_remote_rest_handoff_cleanup_poll_interval(mut self, poll_interval: Duration) -> Self {
+    /// Relay the feedback requests of handed-off tasks back onto their source
+    /// tasks (see `crate::feedback_relay`).
+    pub fn with_handoff_feedback_relay(mut self, relay: HandoffFeedbackRelay) -> Self {
+        self.handoff_feedback_relay = Some(Arc::new(relay));
+        self
+    }
+
+    /// How often a remote REST hand-off is polled, both for its sessions'
+    /// status and for the feedback the relay mirrors. Production keeps the
+    /// default; tests shorten it so a relayed request arrives promptly.
+    pub fn with_remote_rest_handoff_cleanup_poll_interval(
+        mut self,
+        poll_interval: Duration,
+    ) -> Self {
         self.remote_rest_handoff_cleanup_poll_interval = poll_interval;
         self
     }
@@ -1722,6 +1843,7 @@ impl TaskExecutor {
             provider_native_image_launcher: self.provider_native_image_launcher.clone(),
             source_only_delta_applier: self.source_only_delta_applier.clone(),
             remote_rest_task_dispatcher: self.remote_rest_task_dispatcher.clone(),
+            handoff_feedback_relay: self.handoff_feedback_relay.clone(),
             remote_rest_handoff_cleanup_sessions: Arc::clone(
                 &self.remote_rest_handoff_cleanup_sessions,
             ),
@@ -2317,6 +2439,17 @@ impl TaskExecutor {
         let mut status_read_failure_warned = false;
 
         loop {
+            // Relay first: a question the remote agent raised reaches the user
+            // on every poll, whatever the remote sessions' status turns out to
+            // be.
+            executor
+                .relay_handoff_feedback(
+                    dispatcher.as_ref(),
+                    &source_session_id,
+                    &target_rest_url,
+                    &remote_task_id,
+                )
+                .await;
             let mut all_terminal = true;
             let mut status_read_failed = false;
 
@@ -2376,6 +2509,16 @@ impl TaskExecutor {
             }
 
             if all_terminal && !status_read_failed {
+                // A final pass after the sessions ended, so a request the agent
+                // withdrew on its way out is retracted here too.
+                executor
+                    .relay_handoff_feedback(
+                        dispatcher.as_ref(),
+                        &source_session_id,
+                        &target_rest_url,
+                        &remote_task_id,
+                    )
+                    .await;
                 match executor
                     .cleanup_completed_remote_rest_handoff_launch(
                         &source_session_id,
@@ -3636,9 +3779,30 @@ impl TaskExecutor {
         target_rest_url: String,
         target_workspace_identity: String,
     ) -> Result<()> {
+        let origin = match self.source_task_origin(session_id).await {
+            Ok(origin) => origin,
+            Err(error) => {
+                // Without the origin the remote task would record a channel
+                // the user never used; refuse the hand-off rather than guess.
+                let error = error.context(format!(
+                    "read the channel origin of the task handed off by session {session_id}"
+                ));
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    internal_session,
+                    working_copy_mode_str,
+                    needs_async_provisioning,
+                    &error,
+                )
+                .await?;
+                self.record_remote_rest_dispatch_error(session_id, &error).await?;
+                return Err(error);
+            }
+        };
         let target_request = match remote_rest_create_task_request_for_session(
             &internal_session.session,
             &target_workspace_identity,
+            origin,
         ) {
             Ok(request) => request,
             Err(error) => {
@@ -3778,6 +3942,144 @@ impl TaskExecutor {
         .await;
 
         Ok(())
+    }
+
+    /// Forward an answer given on a relayed feedback request to the hand-off
+    /// target, through the dispatcher (and credentials) the task was created
+    /// there with.
+    pub async fn respond_to_relayed_feedback(
+        &self,
+        relayed: &RelayedFeedback,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> std::result::Result<ah_rest_api_contract::RespondToFeedbackResponse, RemoteFeedbackError>
+    {
+        self.relay_dispatcher()?.respond_to_feedback(relayed, request).await
+    }
+
+    /// Read a content file of a relayed feedback request from the hand-off
+    /// target. `Ok(None)` when the target has no such file.
+    pub async fn read_relayed_feedback_content(
+        &self,
+        relayed: &RelayedFeedback,
+        path: &str,
+    ) -> std::result::Result<Option<Vec<u8>>, RemoteFeedbackError> {
+        self.relay_dispatcher()?.read_feedback_content(relayed, path).await
+    }
+
+    fn relay_dispatcher(
+        &self,
+    ) -> std::result::Result<&Arc<dyn RemoteRestTaskDispatcher>, RemoteFeedbackError> {
+        self.remote_rest_task_dispatcher.as_ref().ok_or_else(|| {
+            RemoteFeedbackError::Unavailable(
+                "this executor has no remote REST task dispatcher".to_string(),
+            )
+        })
+    }
+
+    /// The tenant and task a session belongs to, or `None` when the session
+    /// row (or its task link) is absent.
+    async fn session_task_identity(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(TenantContext, String)>> {
+        let org_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
+        let tenant = match org_id.as_deref() {
+            Some(org_id) => TenantContext::new(
+                TenantId::new(org_id)
+                    .map_err(|err| anyhow::anyhow!("invalid session tenant id: {err}"))?,
+            ),
+            None => TenantContext::default(),
+        };
+        let Some(record) = DbSessionStore::new(self.db.pool(), &tenant).get(session_id).await?
+        else {
+            return Ok(None);
+        };
+        Ok(record.task_id.map(|task_id| (tenant, task_id)))
+    }
+
+    /// The channel origin recorded on the task `session_id` belongs to.
+    ///
+    /// `Ok(None)` for a session with no task, or a task created before
+    /// origins were recorded; an unreadable recorded origin is an error rather
+    /// than silently dropped.
+    async fn source_task_origin(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<ah_rest_api_contract::ChannelOrigin>> {
+        let Some((tenant, task_id)) = self.session_task_identity(session_id).await? else {
+            return Ok(None);
+        };
+        let Some(recorded) =
+            TaskStore::new(self.db.pool(), &tenant).origin(&TaskId(task_id.clone())).await?
+        else {
+            return Ok(None);
+        };
+        serde_json::from_value(recorded)
+            .map(Some)
+            .with_context(|| format!("task '{task_id}' has an unreadable channel origin"))
+    }
+
+    /// One feedback relay pass for the hand-off made by `source_session_id`.
+    ///
+    /// Failures are logged and retried on the next poll: the relay must never
+    /// stop the cleanup monitor that drives it.
+    async fn relay_handoff_feedback(
+        &self,
+        dispatcher: &dyn RemoteRestTaskDispatcher,
+        source_session_id: &str,
+        target_rest_url: &str,
+        remote_task_id: &str,
+    ) {
+        let Some(relay) = self.handoff_feedback_relay.as_ref() else {
+            return;
+        };
+        let identity = match self.session_task_identity(source_session_id).await {
+            Ok(Some(identity)) => identity,
+            Ok(None) => {
+                debug!(
+                    session_id = %source_session_id,
+                    "Handed-off session has no task; nothing to relay feedback onto"
+                );
+                return;
+            }
+            Err(error) => {
+                warn!(
+                    session_id = %source_session_id,
+                    error = %error,
+                    "Failed to resolve the task of a handed-off session for feedback relay; retrying"
+                );
+                return;
+            }
+        };
+        let (tenant, task_id) = identity;
+        match relay
+            .sync(
+                dispatcher,
+                &tenant,
+                &task_id,
+                target_rest_url,
+                remote_task_id,
+            )
+            .await
+        {
+            Ok(report) if report.mirrored > 0 || report.settled > 0 => info!(
+                session_id = %source_session_id,
+                task_id = %task_id,
+                remote_task_id = %remote_task_id,
+                mirrored = report.mirrored,
+                settled = report.settled,
+                "Relayed feedback requests from the remote REST hand-off"
+            ),
+            Ok(_) => {}
+            Err(error) => warn!(
+                session_id = %source_session_id,
+                task_id = %task_id,
+                target_rest_url = %target_rest_url,
+                remote_task_id = %remote_task_id,
+                error = %error,
+                "Feedback relay pass for the remote REST hand-off failed; retrying"
+            ),
+        }
     }
 
     async fn record_remote_rest_dispatch_error(
@@ -15958,6 +16260,7 @@ mod tests {
         let server_default_delegation = remote_rest_create_task_request_for_session(
             &server_default_session,
             &target_workspace_identity,
+            None,
         )?;
         assert!(
             server_default_delegation.llm_provider.is_none(),

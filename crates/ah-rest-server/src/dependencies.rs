@@ -396,6 +396,37 @@ pub trait TaskController: Send + Sync {
             "PTY subscription not supported by this TaskController"
         ))
     }
+
+    /// Forward an answer given on a relayed feedback request to the server
+    /// the task was handed off to (`crate::feedback_relay`).
+    ///
+    /// Only a controller that performs provider-native hand-offs has relayed
+    /// requests; any other refuses, which the handler reports as unavailable
+    /// rather than recording an answer the agent will never receive.
+    async fn respond_to_relayed_feedback(
+        &self,
+        _relayed: &crate::feedback_relay::RelayedFeedback,
+        _request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> Result<
+        ah_rest_api_contract::RespondToFeedbackResponse,
+        crate::feedback_relay::RemoteFeedbackError,
+    > {
+        Err(crate::feedback_relay::RemoteFeedbackError::Unavailable(
+            "this task controller performs no remote hand-offs".to_string(),
+        ))
+    }
+
+    /// Read a content file of a relayed feedback request from the server the
+    /// task was handed off to. `Ok(None)` when that server has no such file.
+    async fn read_relayed_feedback_content(
+        &self,
+        _relayed: &crate::feedback_relay::RelayedFeedback,
+        _path: &str,
+    ) -> Result<Option<Vec<u8>>, crate::feedback_relay::RemoteFeedbackError> {
+        Err(crate::feedback_relay::RemoteFeedbackError::Unavailable(
+            "this task controller performs no remote hand-offs".to_string(),
+        ))
+    }
 }
 
 #[async_trait]
@@ -493,6 +524,25 @@ impl TaskController for TaskExecutor {
         broadcast::Receiver<TaskManagerMessage>,
     )> {
         TaskExecutor::subscribe_pty(self, session_id).await
+    }
+
+    async fn respond_to_relayed_feedback(
+        &self,
+        relayed: &crate::feedback_relay::RelayedFeedback,
+        request: &ah_rest_api_contract::RespondToFeedbackRequest,
+    ) -> Result<
+        ah_rest_api_contract::RespondToFeedbackResponse,
+        crate::feedback_relay::RemoteFeedbackError,
+    > {
+        TaskExecutor::respond_to_relayed_feedback(self, relayed, request).await
+    }
+
+    async fn read_relayed_feedback_content(
+        &self,
+        relayed: &crate::feedback_relay::RelayedFeedback,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, crate::feedback_relay::RemoteFeedbackError> {
+        TaskExecutor::read_relayed_feedback_content(self, relayed, path).await
     }
 }
 
@@ -3102,27 +3152,7 @@ impl DefaultServerDependencies {
             background_abort_handles.push(projection_recovery.abort_handle());
         }
 
-        let (task_controller, executor_abort_handle): (
-            Option<Arc<dyn TaskController>>,
-            Option<tokio::task::AbortHandle>,
-        ) = if start_executor {
-            let task_executor = Arc::new(build_default_task_executor(
-                Arc::clone(&background_db),
-                Arc::clone(&background_session_store),
-                &config,
-                background_database_path,
-                Arc::clone(&branch_maintenance_service),
-            ));
-            let executor_abort_handle = task_executor.start();
-            let task_controller: Arc<dyn TaskController> = task_executor.clone();
-            (Some(task_controller), Some(executor_abort_handle))
-        } else {
-            (None, None)
-        };
-        background_abort_handles.extend(executor_abort_handle);
-
         let session_store_trait: Arc<dyn SessionStore> = session_store.clone();
-        let background_session_store_trait: Arc<dyn SessionStore> = background_session_store;
 
         // For now, use the baked-in default catalog; once remote discovery is wired,
         // this can be constructed from configuration.
@@ -3167,6 +3197,41 @@ impl DefaultServerDependencies {
         } else {
             Arc::clone(&channel_store)
         };
+        let (task_controller, executor_abort_handle): (
+            Option<Arc<dyn TaskController>>,
+            Option<tokio::task::AbortHandle>,
+        ) = if start_executor {
+            // The feedback relay delivers through the same tenant-scoped
+            // channel store a request handler uses, on the worker database
+            // the executor runs on; this is why the executor is built after
+            // the channel stores.
+            let feedback_relay = crate::feedback_relay::HandoffFeedbackRelay::new(
+                crate::feedback_channels::FeedbackDeliveryContext::new(
+                    Arc::clone(&background_db),
+                    Arc::clone(&background_channel_store),
+                    &config,
+                    None,
+                ),
+            );
+            let task_executor = Arc::new(
+                build_default_task_executor(
+                    Arc::clone(&background_db),
+                    Arc::clone(&background_session_store),
+                    &config,
+                    background_database_path,
+                    Arc::clone(&branch_maintenance_service),
+                )
+                .with_handoff_feedback_relay(feedback_relay),
+            );
+            let executor_abort_handle = task_executor.start();
+            let task_controller: Arc<dyn TaskController> = task_executor.clone();
+            (Some(task_controller), Some(executor_abort_handle))
+        } else {
+            (None, None)
+        };
+        background_abort_handles.extend(executor_abort_handle);
+        let background_session_store_trait: Arc<dyn SessionStore> = background_session_store;
+
         let channel_router = if real_hosted {
             let registry = build_channel_registry_snapshot(background_channel_store.as_ref())
                 .await

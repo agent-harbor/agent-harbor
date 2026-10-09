@@ -1420,6 +1420,70 @@ impl RestClient {
         self.get(url.as_ref()).await
     }
 
+    /// List a task's feedback requests (`GET /api/v1/tasks/{id}/feedback`).
+    pub async fn list_task_feedback(
+        &self,
+        task_id: &str,
+    ) -> RestClientResult<FeedbackListResponse> {
+        let url = format!("/api/v1/tasks/{}/feedback", encode_path_segment(task_id));
+        self.get(&url).await
+    }
+
+    /// Answer a feedback request
+    /// (`POST /api/v1/tasks/{id}/feedback/{fid}/respond`).
+    pub async fn respond_to_feedback(
+        &self,
+        task_id: &str,
+        feedback_id: &str,
+        request: &RespondToFeedbackRequest,
+    ) -> RestClientResult<RespondToFeedbackResponse> {
+        let url = format!(
+            "/api/v1/tasks/{}/feedback/{}/respond",
+            encode_path_segment(task_id),
+            encode_path_segment(feedback_id)
+        );
+        self.post(&url, request).await
+    }
+
+    /// Read one content file of a feedback request
+    /// (`GET /api/v1/tasks/{id}/feedback/{fid}/content/{path}`).
+    ///
+    /// Returns `Ok(None)` when the server reports the file absent (`404`), so a
+    /// caller can tell "no such file" from a transport or server failure.
+    pub async fn read_feedback_content(
+        &self,
+        task_id: &str,
+        feedback_id: &str,
+        path: &str,
+    ) -> RestClientResult<Option<Vec<u8>>> {
+        let url = self
+            .base_url
+            .join(&format!(
+                "/api/v1/tasks/{}/feedback/{}/content/{}",
+                encode_path_segment(task_id),
+                encode_path_segment(feedback_id),
+                encode_file_path(path)
+            ))?
+            .to_string();
+        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        let response = self.http_client.get(&url).headers(auth_headers).send().await?;
+        let status = response.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let text = response.text().await?;
+            return match serde_json::from_str::<ProblemDetails>(&text) {
+                Ok(problem) => Err(RestClientError::ServerError {
+                    status,
+                    details: Box::new(problem),
+                }),
+                Err(_) => Err(RestClientError::UnexpectedResponse(text)),
+            };
+        }
+        Ok(Some(response.bytes().await?.to_vec()))
+    }
+
     /// Get a specific session
     pub async fn get_session(&self, session_id: &str) -> RestClientResult<Session> {
         let url = format!("/api/v1/sessions/{}", session_id);
@@ -2406,6 +2470,22 @@ fn append_session_file_query(url: &mut Url, query: Option<&SessionFileQuery>) {
             url.query_pairs_mut().append_pair("snapshotId", snapshot_id);
         }
     }
+}
+
+/// Percent-encode one path segment (RFC 3986 unreserved characters pass
+/// through; everything else, including `/`, is escaped), so an identifier can
+/// never address a different route.
+fn encode_path_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                encoded.push(*byte as char)
+            }
+            other => encoded.push_str(&format!("%{other:02X}")),
+        }
+    }
+    encoded
 }
 
 fn encode_file_path(path: &str) -> String {

@@ -2155,6 +2155,15 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   and emits a `feedback_responded` SSE event on the task's session
   stream.
 
+  **A relayed request is answered where the agent waits.** A request this
+  server relayed from a task it handed off to another Agent Harbor server
+  ([Communication-Channels.md §Hand-off to another Agent Harbor server](../Communication-Channels.md#hand-off-to-another-agent-harbor-server))
+  is answered by forwarding the response to the request it mirrors on that
+  server, and recorded here only once that server accepted it. A refusal
+  there keeps its meaning (`409 Conflict` for an answer the remote request no
+  longer accepts, `400` for one it rejects as invalid); a server that cannot
+  be reached is `503 Service Unavailable`, and nothing is recorded.
+
   **Session-bound feedback is finalized by the durable inbox, so `200 OK`
   does not always mean `answered`.** When the feedback request carries a
   `sessionId`, the response is delivered through the durable session

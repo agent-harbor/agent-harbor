@@ -3183,6 +3183,11 @@ pub struct FeedbackRequestRecord {
     /// The JSON `FeedbackChannelDelivery` describing how the request was
     /// delivered on its origin channel and whether that was retracted.
     pub channel_delivery: Option<serde_json::Value>,
+    /// The JSON `RelayedFeedback` this request mirrors, when it was raised on
+    /// another Agent Harbor server that runs this task after a provider-native
+    /// hand-off and relayed here for delivery on the task's origin channel.
+    /// `None` for every request raised on this server.
+    pub relayed_from: Option<serde_json::Value>,
 }
 
 impl FeedbackRequestRecord {
@@ -3324,12 +3329,13 @@ impl<'a> FeedbackRequestStore<'a> {
              CAST(expires_at AS TEXT) AS expires_at, \
              responder_user_id, delivery_operation_id, \
              CAST(origin AS TEXT) AS origin, \
-             CAST(channel_delivery AS TEXT) AS channel_delivery"
+             CAST(channel_delivery AS TEXT) AS channel_delivery, \
+             CAST(relayed_from AS TEXT) AS relayed_from"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
-             origin, channel_delivery"
+             origin, channel_delivery, relayed_from"
         }
     }
 
@@ -3398,6 +3404,62 @@ impl<'a> FeedbackRequestStore<'a> {
         &self,
         params: &CreateFeedbackRequestParams,
     ) -> crate::Result<FeedbackRequestRecord> {
+        self.create_with_relay(params, None).await
+    }
+
+    /// Create a request that mirrors one raised on another Agent Harbor server
+    /// (a provider-native hand-off target), recording which one.
+    ///
+    /// `relay_key` is the mirrored request's identity as one string; the
+    /// `(org_id, relay_key)` unique index makes a second mirror of the same
+    /// remote request fail rather than duplicate it, so a caller that loses a
+    /// race reads the winner with [`Self::find_by_relay_key`].
+    pub async fn create_relayed(
+        &self,
+        params: &CreateFeedbackRequestParams,
+        relayed_from: &serde_json::Value,
+        relay_key: &str,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        self.create_with_relay(params, Some((relayed_from, relay_key))).await
+    }
+
+    /// The mirror of a relayed request, by its relay key.
+    pub async fn find_by_relay_key(
+        &self,
+        relay_key: &str,
+    ) -> crate::Result<Option<FeedbackRequestRecord>> {
+        self.recover_expired_delivery_leases().await?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let projection = Self::row_projection(is_postgres);
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection}, \
+                   (SELECT state FROM session_delivery_operations delivery \
+                     WHERE delivery.operation_id = feedback_requests.delivery_operation_id) \
+                     AS delivery_operation_state \
+                 FROM feedback_requests WHERE relay_key = ? AND org_id = {org_expression}"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(relay_key)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?;
+        let record = row.as_ref().map(Self::map_row).transpose()?;
+        tx.commit().await?;
+        Ok(record)
+    }
+
+    async fn create_with_relay(
+        &self,
+        params: &CreateFeedbackRequestParams,
+        relay: Option<(&serde_json::Value, &str)>,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        let relayed_from_json = relay.map(|(value, _)| serde_json::to_string(value)).transpose()?;
+        let relay_key = relay.map(|(_, key)| key.to_string());
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
         let options_json = params.options.as_ref().map(serde_json::to_string).transpose()?;
         let attachments_json =
@@ -3429,12 +3491,12 @@ impl<'a> FeedbackRequestStore<'a> {
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at,
-                origin, origin_channel
+                origin, origin_channel, relayed_from, relay_key
             )
             VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
                     {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
                     {timestamp_expression}, {timestamp_expression},
-                    {json_expression}, ?)
+                    {json_expression}, ?, {json_expression}, ?)
             RETURNING {projection},
                       NULL AS delivery_operation_state
             "#,
@@ -3456,6 +3518,8 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(&params.expires_at)
             .bind(&origin_json)
             .bind(&origin_channel)
+            .bind(&relayed_from_json)
+            .bind(&relay_key)
             .fetch_one(&mut *transaction)
             .await?;
 
@@ -3948,7 +4012,8 @@ impl<'a> FeedbackRequestStore<'a> {
     /// id, task_id, feedback_type, question, options, attachments, context,
     /// session_id, content_dir, timeout, status, response, response_comment,
     /// created_at, updated_at, expires_at, responder_user_id,
-    /// delivery_operation_id, origin, channel_delivery, delivery_operation_state
+    /// delivery_operation_id, origin, channel_delivery, relayed_from,
+    /// delivery_operation_state
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -3958,6 +4023,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let response_str: Option<String> = row.try_get(11)?;
         let origin_str: Option<String> = row.try_get(18)?;
         let channel_delivery_str: Option<String> = row.try_get(19)?;
+        let relayed_from_str: Option<String> = row.try_get(20)?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -3981,7 +4047,8 @@ impl<'a> FeedbackRequestStore<'a> {
             delivery_operation_id: row.try_get(17)?,
             origin: origin_str.and_then(|s| serde_json::from_str(&s).ok()),
             channel_delivery: channel_delivery_str.and_then(|s| serde_json::from_str(&s).ok()),
-            delivery_operation_state: row.try_get(20)?,
+            relayed_from: relayed_from_str.and_then(|s| serde_json::from_str(&s).ok()),
+            delivery_operation_state: row.try_get(21)?,
         })
     }
 }
@@ -7242,6 +7309,7 @@ mod tests {
             delivery_operation_state: None,
             origin: None,
             channel_delivery: None,
+            relayed_from: None,
         };
 
         assert!(!record.is_terminal());

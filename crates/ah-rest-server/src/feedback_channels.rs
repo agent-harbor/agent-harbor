@@ -38,7 +38,9 @@ use ah_core::communication::{
     ChannelCapabilities, ChannelError, ChannelMessage, ChannelReceipt, ChannelRouter,
     ConversationContext, MessageId, Urgency, builtin_channel_capabilities,
 };
-use ah_local_db::{FeedbackRequestRecord, FeedbackRequestStore, TaskId, TaskStore, TenantContext};
+use ah_local_db::{
+    Database, FeedbackRequestRecord, FeedbackRequestStore, TaskId, TaskStore, TenantContext,
+};
 use ah_rest_api_contract::{
     ChannelCapability, ChannelOrigin, FeedbackChannelDelivery, FeedbackDeliveryMode,
     FeedbackDeliveryState, FeedbackRetraction, builtin_channel,
@@ -49,6 +51,62 @@ use std::sync::Arc;
 pub const FEEDBACK_REQUEST_CATEGORY: &str = "feedback_request";
 /// `ChannelMessage::category` of a withdrawal notice.
 pub const FEEDBACK_WITHDRAWN_CATEGORY: &str = "feedback_withdrawn";
+
+/// What delivering, retracting and resolving a feedback request needs from the
+/// server: its database, the channel store the tenant's connected channels are
+/// built from, and the public origin links are minted against.
+///
+/// Narrower than [`AppState`] on purpose. The REST handlers build one from the
+/// state; the executor holds one for the feedback relay of a provider-native
+/// hand-off (`crate::feedback_relay`), which runs outside any request and must
+/// deliver exactly as a request handler would, without owning the whole server
+/// state (that would be a reference cycle: the state holds the executor).
+#[derive(Clone)]
+pub struct FeedbackDeliveryContext {
+    db: Arc<Database>,
+    channel_store: Arc<dyn ah_bot_manager::ChannelStore>,
+    app_origin: String,
+}
+
+impl FeedbackDeliveryContext {
+    /// A context over `db` and `channel_store`, minting links against the
+    /// public origin `config` resolves to (`server_port` when the bound port is
+    /// known, the configured bind port otherwise).
+    pub fn new(
+        db: Arc<Database>,
+        channel_store: Arc<dyn ah_bot_manager::ChannelStore>,
+        config: &crate::config::ServerConfig,
+        server_port: Option<u16>,
+    ) -> Self {
+        let app_origin = ah_rest_api_contract::sharing::resolve_origins(
+            config.public_base_url.as_deref(),
+            config.sharing.share_base_url.as_deref(),
+            server_port.unwrap_or_else(|| config.bind_addr.port()),
+        )
+        .map(|origins| origins.app_origin().as_str().to_string())
+        .unwrap_or_default();
+        Self {
+            db,
+            channel_store,
+            app_origin,
+        }
+    }
+
+    /// The context a request handler delivers through.
+    pub fn from_state(state: &AppState) -> Self {
+        Self::new(
+            Arc::clone(&state.db),
+            Arc::clone(&state.channel_store),
+            &state.config,
+            state.server_port,
+        )
+    }
+
+    /// The database feedback requests live in.
+    pub fn db(&self) -> &Database {
+        self.db.as_ref()
+    }
+}
 
 fn now_iso8601() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
@@ -92,12 +150,12 @@ pub async fn record_task_origin(
 /// and a guess is exactly how a question ends up where the user is not
 /// looking.
 pub async fn resolve_feedback_origin(
-    state: &AppState,
+    ctx: &FeedbackDeliveryContext,
     tenant_ctx: &TenantContext,
     task_id: &str,
     explicit: Option<&ChannelOrigin>,
 ) -> ServerResult<ChannelOrigin> {
-    let tasks = TaskStore::for_database(state.db.as_ref(), tenant_ctx);
+    let tasks = TaskStore::for_database(ctx.db(), tenant_ctx);
     let task = TaskId(task_id.to_string());
     // A request for a task this tenant does not have is a 404, not a missing
     // origin: the task, not its channel, is what is absent.
@@ -150,9 +208,12 @@ pub fn channel_capabilities(router: &ChannelRouter, channel: &str) -> Option<Cha
 /// tenant's bot and would miss a channel connected after startup. This is the
 /// same tenant-scoped construction `send_notification` and the channel test
 /// endpoint use.
-async fn tenant_router(state: &AppState, tenant_ctx: &TenantContext) -> Arc<ChannelRouter> {
+async fn tenant_router(
+    ctx: &FeedbackDeliveryContext,
+    tenant_ctx: &TenantContext,
+) -> Arc<ChannelRouter> {
     crate::dependencies::build_tenant_channel_router_from_store(
-        state.channel_store.as_ref(),
+        ctx.channel_store.as_ref(),
         tenant_ctx,
     )
     .await
@@ -167,16 +228,10 @@ pub fn is_surface_channel(channel: &str) -> bool {
 /// A surface that serves a request in full: the Agent Harbor app / WebUI task
 /// page, focused on the request. Absolute against this server's public origin,
 /// so the link works wherever the announcement is read.
-pub fn feedback_link(state: &AppState, task_id: &str, feedback_id: &str) -> String {
-    let base = ah_rest_api_contract::sharing::resolve_origins(
-        state.config.public_base_url.as_deref(),
-        state.config.sharing.share_base_url.as_deref(),
-        state.server_port.unwrap_or_else(|| state.config.bind_addr.port()),
-    )
-    .map(|origins| origins.app_origin().as_str().to_string())
-    .unwrap_or_default();
+pub fn feedback_link(ctx: &FeedbackDeliveryContext, task_id: &str, feedback_id: &str) -> String {
     format!(
-        "{base}/tasks/{}?feedback={}",
+        "{}/tasks/{}?feedback={}",
+        ctx.app_origin,
         urlencoding::encode(task_id),
         urlencoding::encode(feedback_id)
     )
@@ -260,20 +315,20 @@ pub fn recorded_origin(record: &FeedbackRequestRecord) -> Option<ChannelOrigin> 
 /// stays answerable through its link; the delivery is recorded as `failed`
 /// with the reason, so nothing pretends the user was told.
 pub async fn deliver(
-    state: &AppState,
+    ctx: &FeedbackDeliveryContext,
     tenant_ctx: &TenantContext,
     record: &FeedbackRequestRecord,
     origin: &ChannelOrigin,
     needs: Vec<ChannelCapability>,
 ) -> ServerResult<FeedbackRequestRecord> {
     let feedback_id = record.id.0.to_string();
-    let link = feedback_link(state, &record.task_id, &feedback_id);
+    let link = feedback_link(ctx, &record.task_id, &feedback_id);
     // Agent Harbor's own surfaces need no router: their delivery is this
     // record, read from the surface's feed.
     let router = if is_surface_channel(&origin.channel) {
         None
     } else {
-        Some(tenant_router(state, tenant_ctx).await)
+        Some(tenant_router(ctx, tenant_ctx).await)
     };
     let capabilities = match &router {
         None => builtin_channel_capabilities(&origin.channel),
@@ -334,7 +389,7 @@ pub async fn deliver(
     // A surface channel's delivery *is* this record: the surface reads it
     // from its feed.
 
-    FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx)
+    FeedbackRequestStore::for_database(ctx.db(), tenant_ctx)
         .set_channel_delivery(record.id, &encode_delivery(&delivery)?)
         .await
         .map_err(|error| ServerError::Internal(format!("failed to record delivery: {error}")))
@@ -344,7 +399,7 @@ pub async fn deliver(
 /// and record the retraction. Returns the updated record, or the record
 /// unchanged when there was nothing on a channel to retract.
 pub async fn retract(
-    state: &AppState,
+    ctx: &FeedbackDeliveryContext,
     tenant_ctx: &TenantContext,
     record: FeedbackRequestRecord,
 ) -> ServerResult<FeedbackRequestRecord> {
@@ -359,7 +414,7 @@ pub async fn retract(
     let retraction = if is_surface_channel(&delivery.channel) {
         Ok(FeedbackRetraction::Feed)
     } else {
-        let router = tenant_router(state, tenant_ctx).await;
+        let router = tenant_router(ctx, tenant_ctx).await;
         let receipt = ChannelReceipt {
             message_id: MessageId::new(),
             platform_message_id: delivery.platform_message_id.clone(),
@@ -419,7 +474,7 @@ pub async fn retract(
             delivery.error = Some(format!("retraction failed: {error}"));
         }
     }
-    FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx)
+    FeedbackRequestStore::for_database(ctx.db(), tenant_ctx)
         .set_channel_delivery(record.id, &encode_delivery(&delivery)?)
         .await
         .map_err(|error| ServerError::Internal(format!("failed to record retraction: {error}")))

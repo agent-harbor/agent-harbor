@@ -5,7 +5,7 @@
 //! arrived on (`specs/Communication-Channels.md` § "Channel Symmetry").
 //!
 //! Every test boots the real REST server over a real SQLite database and
-//! drives it over HTTP. Two things are not Agent Harbor:
+//! drives it over HTTP. Three things are stand-ins:
 //!
 //! - **The chat platform.** Telegram stands in for "a chat channel". Its Bot
 //!   API is a `wiremock` server. The channel is connected the way a user
@@ -21,6 +21,12 @@
 //!   established in-test executor of `session_diff_executor_routing.rs`. It
 //!   answers `ReadSessionFile` from the files "its" agent wrote, which is the
 //!   only part of an executor this behaviour touches.
+//!
+//! - **The provider-native image launcher** in the hand-off case
+//!   ([`HandoffTargetLauncher`]): it reports a second, real Agent Harbor
+//!   server as the launched environment's access point instead of starting a
+//!   container around it. Everything after the launch — the hand-off request,
+//!   the remote task, the relay of its feedback — runs for real.
 //!
 //! The launcher, the tray and the WebUI are Agent Harbor's own surfaces; they
 //! read their deliveries from the server's per-channel feed
@@ -38,9 +44,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ah_domain_types::starting_point::{
+    StartingPointArchitecture, StartingPointArtifactKind, StartingPointExecutionEnvironment,
+    StartingPointExecutionEnvironmentKind,
+};
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_executor_control_proto::{
     PullRpcError, PullRpcRequest, PullRpcResponse, SessionFilePayload,
+};
+use ah_local_db::{
+    RecordLayer4BranchStartingPointArtifactParams, StartingPointStore, TenantContext,
 };
 use ah_rest_api_contract::{
     ChannelCapability, ChannelOrigin, CreateTaskRequest, FeedbackDeliveryMode,
@@ -50,10 +63,18 @@ use ah_rest_api_contract::{
 use ah_rest_client::{AuthConfig, RestClient};
 use ah_rest_server::{
     Server, ServerConfig,
-    dependencies::DefaultServerDependencies,
+    dependencies::{DefaultServerDependencies, TaskController},
+    executor::{RestClientRemoteRestTaskDispatcher, TaskExecutor},
     executor_presence::{ExecutorPresenceRegistry, PresenceConfig},
     executor_routing::{
         ExecutorPullClient, ExecutorSessionRouter, PullClientError, StaticExecutorRouter,
+    },
+    feedback_channels::FeedbackDeliveryContext,
+    feedback_relay::HandoffFeedbackRelay,
+    models::{DatabaseSessionStore, SessionStore},
+    starting_point_image_launcher::{
+        ProviderNativeImageLaunchOutcome, ProviderNativeImageLaunchRequest,
+        ProviderNativeImageLauncher,
     },
     state::AppState,
 };
@@ -306,12 +327,19 @@ async fn wait_for_health(base_url: &str) {
 /// Server state over a per-test SQLite file, with links minted against
 /// [`PUBLIC_BASE_URL`].
 async fn server_state(temp: &Path) -> anyhow::Result<AppState> {
+    server_state_at(temp, PUBLIC_BASE_URL).await
+}
+
+/// [`server_state`] for a server whose links are minted against
+/// `public_base_url` (the hand-off test runs two servers and tells their links
+/// apart by origin).
+async fn server_state_at(temp: &Path, public_base_url: &str) -> anyhow::Result<AppState> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,
         database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
         recordings_dir: Some(temp.join("recordings")),
         enable_cors: true,
-        public_base_url: Some(PUBLIC_BASE_URL.to_string()),
+        public_base_url: Some(public_base_url.to_string()),
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config).await?;
@@ -1215,5 +1243,403 @@ async fn test_withdrawal_retracts_the_announcement_that_carried_it() -> anyhow::
     );
 
     server.stop().await;
+    Ok(())
+}
+
+// =============================================================================
+// Provider-native hand-off to another Agent Harbor server
+// =============================================================================
+
+/// Public origin of the hand-off target, distinct from [`PUBLIC_BASE_URL`] so
+/// a link to the wrong server is unmistakable.
+const REMOTE_PUBLIC_BASE_URL: &str = "http://remote.test";
+/// Repository and commit the image-backed starting point was built from.
+const HANDOFF_REPO_URL: &str = "https://example.test/handoff-feedback.git";
+const HANDOFF_COMMIT: &str = "handoff-feedback-commit";
+
+/// The provider-native image launcher: materializes nothing and reports the
+/// hand-off target as the launched environment's REST access point.
+///
+/// Standing in for the devcontainer / VM launcher is justified: what this test
+/// covers starts AFTER the launch — the hand-off request, the remote task and
+/// the relay of its feedback — and the launched environment's whole
+/// observable contract to the executor is "a full Agent Harbor server is at
+/// this URL". The second server is real; only the container around it is not.
+/// The real launchers have their own live tests
+/// (`devcontainer_image_task_launch_live.rs`, `local_vm_image_task_launch_live.rs`).
+struct HandoffTargetLauncher {
+    target_rest_url: String,
+    /// The workspace inside the launched environment (`/workspace` in a real
+    /// container); a directory the target server can write here.
+    target_workspace: PathBuf,
+}
+
+#[async_trait]
+impl ProviderNativeImageLauncher for HandoffTargetLauncher {
+    async fn launch_image_starting_point(
+        &self,
+        _request: ProviderNativeImageLaunchRequest,
+    ) -> anyhow::Result<ProviderNativeImageLaunchOutcome> {
+        Ok(ProviderNativeImageLaunchOutcome::remote_rest_access_point(
+            self.target_rest_url.clone(),
+            self.target_workspace.to_string_lossy().to_string(),
+        ))
+    }
+}
+
+/// Record the Layer-4 image starting point the hand-off launches from.
+async fn record_handoff_starting_point(state: &AppState) -> anyhow::Result<()> {
+    let tenant = TenantContext::default();
+    StartingPointStore::new(state.db.pool(), &tenant)
+        .record_layer4_branch_starting_point_artifact(
+            &RecordLayer4BranchStartingPointArtifactParams {
+                repo_url: HANDOFF_REPO_URL.to_string(),
+                resolved_source_commit: HANDOFF_COMMIT.to_string(),
+                source_ref: Some("refs/heads/main".to_string()),
+                recipe_cache_key: "handoff-feedback-recipe".to_string(),
+                recipe_name: "handoff-feedback".to_string(),
+                mode: "clean".to_string(),
+                parent_artifact_identity: "handoff-feedback-parent".to_string(),
+                artifact_kind: StartingPointArtifactKind::OciImage,
+                provider: "docker".to_string(),
+                provider_reference: "agent-harbor-handoff-feedback:test".to_string(),
+                provider_metadata: Default::default(),
+                execution_environment: StartingPointExecutionEnvironment {
+                    kind: StartingPointExecutionEnvironmentKind::Devcontainer,
+                    name: "devcontainer".to_string(),
+                },
+                architecture: StartingPointArchitecture::current(),
+                size_bytes: 4096,
+                actual_size_bytes: Some(2048),
+                logical_size_bytes: Some(4096),
+                build_duration: Duration::from_millis(10),
+                created_at: chrono::Utc::now(),
+            },
+        )
+        .await?;
+    Ok(())
+}
+
+/// The task the user starts: image-backed, so the executor hands it off.
+fn handoff_task_request(workspace: &Path, origin: ChannelOrigin) -> CreateTaskRequest {
+    let mut request = task_request(workspace, Some(origin));
+    request.repo = RepoConfig {
+        mode: RepoMode::Git,
+        url: Some(url::Url::parse(HANDOFF_REPO_URL).expect("valid repo URL")),
+        branch: Some("main".to_string()),
+        commit: Some(HANDOFF_COMMIT.to_string()),
+    };
+    request.runtime = RuntimeConfig {
+        runtime_type: RuntimeType::Devcontainer,
+        devcontainer_path: None,
+        resources: None,
+    };
+    request.from_snapshot = Some("clean".to_string());
+    request
+}
+
+/// Poll `probe` until it yields a value, or fail with `what` after 20 s.
+async fn eventually<T, F, Fut>(what: &str, mut probe: F) -> anyhow::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<Option<T>>>,
+{
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(value) = probe().await? {
+            return Ok(value);
+        }
+        anyhow::ensure!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A task handed off to another Agent Harbor server still asks the user where
+/// they are.
+///
+/// The user starts the task in a Telegram chat on the originating server. Its
+/// starting point is an image, so the executor launches it and hands the task
+/// to the full Agent Harbor server inside (a second real server here) over
+/// REST. The agent there raises a feedback request — on the remote server,
+/// which has no Telegram bot of this tenant's: its own delivery fails. The
+/// test asserts that:
+///
+/// - the hand-off carried the task's origin, so the remote task (and the
+///   request it raised) records the Telegram chat rather than `rest_api`;
+/// - the originating server relays the request onto the user's task and
+///   delivers it in that chat and thread, announced with a link to the
+///   originating server;
+/// - the request's content is served by the originating server, read from the
+///   remote request;
+/// - the user's answer on the originating server reaches the remote request
+///   the agent waits on;
+/// - a request the remote agent withdraws is retracted from the chat;
+/// - nothing is relayed twice.
+///
+/// Fails if a handed-off task's feedback stays on the server running it, which
+/// is where M2's "delivery is independent of where the session runs" breaks
+/// for a provider-native remote launch.
+///
+/// @tag ah-rest-server
+/// @spec specs/Communication-Channels.md
+/// @spec specs/Agent-Feedback.md
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_handed_off_task_returns_its_requests_on_the_originating_channel()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("handoff-relay");
+    let telegram = fake_telegram().await;
+
+    // The hand-off target: a full Agent Harbor server of its own.
+    let remote_temp = tempfile::tempdir()?;
+    let remote =
+        start_server(server_state_at(remote_temp.path(), REMOTE_PUBLIC_BASE_URL).await?).await?;
+    let remote_workspace = remote_temp.path().join("workspace");
+    fs::create_dir_all(&remote_workspace)?;
+
+    // The originating server, whose executor hands image-backed tasks off.
+    let temp = tempfile::tempdir()?;
+    let mut state = server_state(temp.path()).await?;
+    record_handoff_starting_point(&state).await?;
+    // One session store for the REST handlers and the executor: the store
+    // caches what a create request asked for (the starting-point selector
+    // among it), and an executor reading through a second instance would see
+    // only the database row.
+    let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+    state.session_store = session_store.clone() as Arc<dyn SessionStore>;
+    state.background_session_store = session_store.clone() as Arc<dyn SessionStore>;
+    let executor = Arc::new(
+        TaskExecutor::new(Arc::clone(&state.db), Arc::clone(&session_store), None)
+            .with_provider_native_image_launcher(Arc::new(HandoffTargetLauncher {
+                target_rest_url: remote.base_url.clone(),
+                target_workspace: remote_workspace.clone(),
+            }))
+            .with_remote_rest_task_dispatcher(Arc::new(RestClientRemoteRestTaskDispatcher::new(
+                AuthConfig::default(),
+            )))
+            .with_handoff_feedback_relay(HandoffFeedbackRelay::new(
+                FeedbackDeliveryContext::from_state(&state),
+            ))
+            .with_remote_rest_handoff_cleanup_poll_interval(Duration::from_millis(100)),
+    );
+    state.task_controller = Some(executor.clone() as Arc<dyn TaskController>);
+    let server = start_server(state).await?;
+    server.connect_telegram(&telegram).await?;
+
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client.create_task(&handoff_task_request(&workspace, telegram_origin())).await?;
+    let task_id = task.task_id.clone();
+    let session_id = task.session_ids.first().cloned().expect("session id");
+    log.record(format!("task={task_id} session={session_id}"));
+    executor.start_task(&session_id).await?;
+
+    // The hand-off created the task on the remote server.
+    let remote_task_id = eventually("the hand-off delegation", || {
+        let session_store = Arc::clone(&session_store);
+        let session_id = session_id.clone();
+        async move {
+            let events = session_store.get_session_events(&session_id).await?;
+            Ok(events.iter().find_map(|event| match event {
+                ah_rest_api_contract::SessionEvent::Delegation(delegation) => delegation
+                    .payload
+                    .as_deref()
+                    .and_then(|payload| serde_json::from_slice::<Value>(payload).ok())
+                    .and_then(|payload| payload["remoteTaskId"].as_str().map(str::to_string)),
+                _ => None,
+            }))
+        }
+    })
+    .await;
+    let remote_task_id = match remote_task_id {
+        Ok(id) => id,
+        Err(error) => {
+            let events = session_store.get_session_events(&session_id).await?;
+            panic!("{error}; source session events: {events:?}");
+        }
+    };
+    log.record(format!("remote task={remote_task_id}"));
+
+    // The agent on the remote server raises a request with a mockup it
+    // uploaded there.
+    let raised = remote
+        .create_feedback(
+            &remote_task_id,
+            json!({
+                "type": "question",
+                "question": "Does the handed-off checkout match the mockup?",
+                "attachments": [
+                    { "id": "mockup", "type": "image", "src": "assets/mockup.png" }
+                ]
+            }),
+        )
+        .await?;
+    log.record(format!("remote raised={raised}"));
+    let remote_fid = id_of(&raised);
+    remote
+        .put_content(
+            &remote_task_id,
+            &remote_fid,
+            "assets/mockup.png",
+            "image/png",
+            FIXTURE_PNG.to_vec(),
+        )
+        .await?;
+    // The origin travelled with the hand-off...
+    let remote_origin: ChannelOrigin = serde_json::from_value(raised["origin"].clone())?;
+    assert_eq!(
+        remote_origin,
+        telegram_origin(),
+        "the remote task must record the channel the user started from: {raised}"
+    );
+    // ...but the remote server has no channel of the user's to deliver on.
+    assert_eq!(delivery(&raised)["state"], "failed", "{raised}");
+
+    // The originating server relays it onto the user's task.
+    let mirror = eventually("the relayed request", || {
+        let server = &server;
+        let task_id = task_id.clone();
+        async move {
+            let list: Value = server
+                .http
+                .get(format!(
+                    "{}/api/v1/tasks/{task_id}/feedback",
+                    server.base_url
+                ))
+                .send()
+                .await?
+                .json()
+                .await?;
+            Ok(list["items"].as_array().and_then(|items| items.first().cloned()))
+        }
+    })
+    .await?;
+    log.record(format!("mirror={mirror}"));
+    let fid = id_of(&mirror);
+    assert_eq!(
+        mirror["question"],
+        "Does the handed-off checkout match the mockup?"
+    );
+    assert_eq!(mirror["status"], "pending");
+    let relayed_delivery = delivery(&mirror);
+    assert_eq!(relayed_delivery["channel"], "telegram");
+    assert_eq!(relayed_delivery["state"], "delivered", "{mirror}");
+    assert_eq!(
+        relayed_delivery["mode"], "announcement",
+        "Telegram cannot draw on the mockup: {mirror}"
+    );
+    assert_eq!(relayed_delivery["link"], link_for(&task_id, &fid));
+
+    // Delivered in the chat and thread the task arrived on, linking here.
+    let sent = telegram_calls(&telegram, "sendMessage").await;
+    log.record(format!("telegram sendMessage: {sent:?}"));
+    assert_eq!(sent.len(), 1, "one relayed request, one message");
+    assert_eq!(sent[0]["chat_id"], TELEGRAM_CHAT);
+    assert_eq!(
+        sent[0]["reply_to_message_id"],
+        TELEGRAM_THREAD.parse::<i64>()?
+    );
+    let text = sent[0]["text"].as_str().expect("message text");
+    assert!(
+        text.contains("Does the handed-off checkout match the mockup?"),
+        "{text}"
+    );
+    assert!(text.contains(&link_for(&task_id, &fid)), "{text}");
+    assert!(!text.contains(REMOTE_PUBLIC_BASE_URL), "{text}");
+
+    // The mockup is served here, read from the remote request.
+    let served = server.get_content(&task_id, &fid, "assets/mockup.png").await?;
+    assert_eq!(served.status(), StatusCode::OK);
+    assert_eq!(
+        served.headers().get("content-type").and_then(|value| value.to_str().ok()),
+        Some("image/png")
+    );
+    assert_eq!(served.bytes().await?.as_ref(), FIXTURE_PNG);
+
+    // The user answers where they were asked; the agent's request is answered.
+    let answered = server
+        .http
+        .post(format!(
+            "{}/api/v1/tasks/{task_id}/feedback/{fid}/respond",
+            server.base_url
+        ))
+        .json(&json!({ "response": { "text": "Yes, ship it" }, "comment": "from the chat" }))
+        .send()
+        .await?;
+    let status = answered.status();
+    let answered: Value = answered.json().await?;
+    log.record(format!("answered status={status} body={answered}"));
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    assert_eq!(answered["status"], "answered");
+    let remote_answered = remote.get_feedback(&remote_task_id, &remote_fid).await?;
+    log.record(format!("remote after answer={remote_answered}"));
+    assert_eq!(remote_answered["status"], "answered");
+    assert_eq!(remote_answered["response"]["text"], "Yes, ship it");
+    assert_eq!(remote_answered["comment"], "from the chat");
+
+    // A request the remote agent withdraws comes off the chat.
+    let second = remote
+        .create_feedback(
+            &remote_task_id,
+            json!({ "type": "question", "question": "Keep the guest checkout?" }),
+        )
+        .await?;
+    let second_remote_fid = id_of(&second);
+    let second_fid = eventually("the second relayed request", || {
+        let server = &server;
+        let task_id = task_id.clone();
+        async move {
+            let list: Value = server
+                .http
+                .get(format!(
+                    "{}/api/v1/tasks/{task_id}/feedback",
+                    server.base_url
+                ))
+                .send()
+                .await?
+                .json()
+                .await?;
+            Ok(list["items"].as_array().and_then(|items| {
+                items
+                    .iter()
+                    .find(|item| item["question"] == "Keep the guest checkout?")
+                    .map(id_of)
+            }))
+        }
+    })
+    .await?;
+    remote.withdraw(&remote_task_id, &second_remote_fid).await?;
+    let withdrawn = eventually("the relayed withdrawal", || {
+        let server = &server;
+        let task_id = task_id.clone();
+        let second_fid = second_fid.clone();
+        async move {
+            let mirror = server.get_feedback(&task_id, &second_fid).await?;
+            Ok((mirror["status"] == "withdrawn").then_some(mirror))
+        }
+    })
+    .await?;
+    log.record(format!("withdrawn mirror={withdrawn}"));
+    assert_eq!(delivery(&withdrawn)["state"], "retracted", "{withdrawn}");
+    assert_eq!(delivery(&withdrawn)["retraction"], "deleted", "{withdrawn}");
+    assert_eq!(telegram_calls(&telegram, "deleteMessage").await.len(), 1);
+
+    // Later polls relay nothing twice.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let list: Value = server
+        .http
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/feedback",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(list["items"].as_array().map(Vec::len), Some(2), "{list}");
+    assert_eq!(telegram_calls(&telegram, "sendMessage").await.len(), 2);
+
+    server.stop().await;
+    remote.stop().await;
     Ok(())
 }
