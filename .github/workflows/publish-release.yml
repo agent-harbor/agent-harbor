@@ -28,6 +28,12 @@
 #   (release.yml) will not publish unless its Homebrew staging succeeded; a
 #   manual promotion is held to the same bar. The tap credential is checked
 #   before anything is published, and a staging failure fails the job.
+# * `allow_missing_arm64` is the one sanctioned exception to "every expected
+#   artifact must download", and it is opt-in and reported. release.yml
+#   already treats the arm64 builds as best-effort (see its publish job);
+#   with this set, an arm64 artifact that is absent is named in a warning and
+#   left out, so its `latest` alias stays on the previous release. Every
+#   other artifact must still download.
 
 name: Publish Release Assets (Manual)
 
@@ -52,6 +58,10 @@ on:
         default: false
       r2_only:
         description: 'Only upload to Cloudflare R2: Linux portable tarballs and macOS CLI tarball + DMG (skips GitHub releases, Homebrew & other package downloads)'
+        type: boolean
+        default: false
+      allow_missing_arm64:
+        description: 'Publish without arm64 artifacts that did not build (Linux portable aarch64, Electron Linux arm64, Electron Windows arm64); each one left out is reported as a warning'
         type: boolean
         default: false
 
@@ -143,6 +153,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           R2_ONLY: ${{ inputs.r2_only }}
+          ALLOW_MISSING_ARM64: ${{ inputs.allow_missing_arm64 }}
           RUN_ID: ${{ inputs.run_id }}
           WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
         run: |
@@ -172,11 +183,21 @@ jobs:
           )
           windows_artifacts=(electron-windows-x64 electron-windows-arm64)
 
+          # The arm64 builds are best-effort (release.yml's publish job says
+          # why). Only with allow_missing_arm64 may one of these be absent,
+          # and each one that is gets named in a warning below.
+          arm64_artifacts=" portable-linux-aarch64 electron-linux-arm64 electron-windows-arm64 "
+
           missing=()
+          skipped=()
           download() {
             local run_id="$1" name="$2"
             if ! gh run download "${run_id}" --repo agent-harbor/agent-harbor -n "${name}" --dir dist; then
-              missing+=("${name} (run ${run_id})")
+              if [[ "${ALLOW_MISSING_ARM64}" == "true" && "${arm64_artifacts}" == *" ${name} "* ]]; then
+                skipped+=("${name} (run ${run_id})")
+              else
+                missing+=("${name} (run ${run_id})")
+              fi
             fi
           }
 
@@ -205,6 +226,9 @@ jobs:
             echo "::error::${#missing[@]} expected release artifact(s) failed to download; nothing was published"
             printf '  missing: %s\n' "${missing[@]}"
             exit 1
+          fi
+          if ((${#skipped[@]} > 0)); then
+            echo "::warning::publishing without ${#skipped[@]} arm64 artifact(s) (allow_missing_arm64); their latest aliases stay on the previous release: ${skipped[*]}"
           fi
 
       - name: Exclude oversized assets from GitHub Release
