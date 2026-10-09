@@ -16,7 +16,11 @@
 param(
   [string]$AhBin = "ah.exe",
   [int]$Port = 18099,
-  [int]$MaxWaitSecs = 30
+  # Matches ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT: a cold start
+  # on a loaded Windows runner runs migrations and binds its sockets before
+  # the REST listener comes up, and can take well over 30s while still
+  # making progress.
+  [int]$MaxWaitSecs = 120
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,21 +33,54 @@ if (-not (Get-Command $AhBin -ErrorAction SilentlyContinue) -and -not (Test-Path
 }
 
 # Isolate runtime state so this never collides with a real install / daemon.
-$testHome = Join-Path $env:TEMP ("ah-webui-assert-" + [System.Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Force -Path $testHome | Out-Null
+$testHome = Join-Path ([System.IO.Path]::GetTempPath()) ("ah-webui-assert-" + [System.Guid]::NewGuid().ToString("N"))
+$socketDir = Join-Path $testHome "sockets"
+New-Item -ItemType Directory -Force -Path $socketDir | Out-Null
+$outLog = Join-Path $testHome "out.log"
+$errLog = Join-Path $testHome "err.log"
+# The server's own tracing log. Without --log-file it lands in
+# %APPDATA%\agent-harbor, outside $testHome, and a failure shows nothing.
+$serverLog = Join-Path $testHome "server.log"
 
 Write-Host "[assert-webui] Using ah binary: $AhBin"
-Write-Host "[assert-webui] Starting 'ah webui' on ${base} (embedded assets; AH_WEBUI_DIR unset)..."
+Write-Host "[assert-webui] Starting server on ${base} (embedded assets; AH_WEBUI_DIR unset)..."
 
 # Force embedded assets: clear any AH_WEBUI_DIR override for the child process.
+# Start-Process inherits this process's environment, and this script runs in
+# its own powershell process, so these assignments do not leak to the caller.
 $env:AH_WEBUI_DIR = $null
 $env:AH_HOME = $testHome
+$env:AH_SOCKET_DIR = $socketDir
 
-$proc = Start-Process -FilePath $AhBin `
-  -ArgumentList @("webui", "--port", "$Port", "--host", $host_ip) `
-  -PassThru -WindowStyle Hidden `
-  -RedirectStandardOutput (Join-Path $testHome "out.log") `
-  -RedirectStandardError (Join-Path $testHome "err.log")
+# Run the server in the foreground, as scripts/assert-ah-webui-embedded.sh
+# does. `ah webui` is a thin launcher: it spawns a detached daemon with ACP
+# and recording enabled, so $proc would track the launcher rather than the
+# server, and the daemon's output would go nowhere this script can read.
+# ACP and recording are irrelevant to whether the embedded assets are served.
+$startArgs = @{
+  FilePath               = $AhBin
+  ArgumentList           = @("--log-file", $serverLog, "server", "start", "--no-access-point-loop", "--no-acp", "--no-recording",
+    "--rest-port", "$Port", "--rest-host", $host_ip)
+  PassThru               = $true
+  RedirectStandardOutput = $outLog
+  RedirectStandardError  = $errLog
+}
+# -WindowStyle exists only on Windows. Leaving it out elsewhere lets the
+# script be exercised with pwsh on Linux against a Linux ah build.
+# ($IsWindows is undefined in Windows PowerShell 5.1, the Desktop edition.)
+if ($PSVersionTable.PSEdition -eq "Desktop" -or $IsWindows) { $startArgs.WindowStyle = "Hidden" }
+$proc = Start-Process @startArgs
+
+function Show-ServerOutput {
+  foreach ($log in @($outLog, $errLog, $serverLog)) {
+    if (Test-Path $log) {
+      Write-Host "--- $log ---"
+      Get-Content $log -Tail 200 -ErrorAction SilentlyContinue | Write-Host
+    } else {
+      Write-Host "--- $log (not created) ---"
+    }
+  }
+}
 
 function Stop-Webui {
   try {
@@ -64,22 +101,32 @@ function Stop-Webui {
   try { Remove-Item -Recurse -Force $testHome -ErrorAction SilentlyContinue } catch {}
 }
 
+function Test-Listening {
+  foreach ($probe in @("/api/v1/healthz", "/health")) {
+    try {
+      Invoke-WebRequest -Uri "$base$probe" -TimeoutSec 5 -UseBasicParsing | Out-Null
+      return $true
+    } catch { }
+  }
+  return $false
+}
+
 try {
   # Wait for the HTTP listener.
   $up = $false
   $deadline = (Get-Date).AddSeconds($MaxWaitSecs)
   while ((Get-Date) -lt $deadline) {
-    foreach ($probe in @("/api/v1/healthz", "/health")) {
-      try {
-        Invoke-WebRequest -Uri "$base$probe" -TimeoutSec 5 -UseBasicParsing | Out-Null
-        $up = $true; break
-      } catch { }
+    if (Test-Listening) { $up = $true; break }
+    # If the server process died, fail fast instead of waiting out the deadline.
+    if ($proc.HasExited -and -not (Test-Listening)) {
+      Show-ServerOutput
+      Write-Error "[assert-webui] FAIL: server process exited (code $($proc.ExitCode)) and nothing is listening on $base"
+      exit 1
     }
-    if ($up) { break }
-    Start-Sleep -Milliseconds 300
+    Start-Sleep -Milliseconds 500
   }
   if (-not $up) {
-    Get-Content (Join-Path $testHome "out.log"), (Join-Path $testHome "err.log") -ErrorAction SilentlyContinue | Write-Host
+    Show-ServerOutput
     Write-Error "[assert-webui] FAIL: server did not become reachable at $base within ${MaxWaitSecs}s"
     exit 1
   }
