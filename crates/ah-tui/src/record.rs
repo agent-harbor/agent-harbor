@@ -402,7 +402,7 @@ fn monitoring_capabilities_record_payload(
             target_session_id: session_id.map(|id| id.as_bytes().to_vec()),
             description: Some(b"Agent Harbor monitoring capability profile".to_vec()),
             payload: Some(serde_json::to_vec(&payload)?),
-            timestamp: chrono::Utc::now().timestamp() as u64,
+            timestamp: recorder_event_timestamp(),
         });
     Ok(serde_json::to_vec(&event)?)
 }
@@ -443,6 +443,24 @@ fn terminal_status_for_exit_success(success: bool) -> ah_rest_api_contract::type
     } else {
         ah_rest_api_contract::types::SessionStatus::Failed
     }
+}
+
+/// The timestamp the recorder stamps on every event it sends the daemon:
+/// Unix **milliseconds**, the unit the daemon's own events use.
+///
+/// The daemon reads a value below 10^10 as seconds (`event_timestamp_to_datetime`
+/// in `ah-rest-server`), so a seconds stamp is not misread, but it is floored
+/// to the whole second, and a session's start is the earliest of its events.
+/// The recorder used to send seconds, so every recorded session reported a
+/// `started_at` up to a second earlier than it began, and two sessions could
+/// not be ordered against each other's start and end at all within a second.
+fn recorder_event_timestamp() -> u64 {
+    u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or_default()
+}
+
+/// The lifecycle status event the recorder sends the daemon, stamped now.
+fn recorder_status_event(status: ah_domain_types::TaskState) -> SessionEvent {
+    SessionEvent::status(status.into(), recorder_event_timestamp())
 }
 
 fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
@@ -513,7 +531,7 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
             target_session_id: args.session_id.as_ref().map(|id| id.as_bytes().to_vec()),
             description: Some(b"Agent Harbor foreground session metadata".to_vec()),
             payload: serde_json::to_vec(&payload).ok(),
-            timestamp: chrono::Utc::now().timestamp() as u64,
+            timestamp: recorder_event_timestamp(),
         },
     ))
 }
@@ -947,7 +965,7 @@ fn feed_session_file_event_into_fusion(
 mod session_metadata_tests {
     use super::{
         CliGutterPosition, RecordArgs, SessionEvent, detected_recording_terminal_dimensions,
-        explicit_recording_terminal_dimensions, session_metadata_event,
+        explicit_recording_terminal_dimensions, recorder_status_event, session_metadata_event,
         terminal_status_for_exit_success, validate_runtime_pty_event,
     };
     use ah_recorder::PtyEvent;
@@ -1135,6 +1153,43 @@ mod session_metadata_tests {
             terminal_status_for_exit_success(false),
             SessionStatus::Failed
         ));
+    }
+
+    /// The recorder stamps its events in milliseconds, so the daemon reads a
+    /// recorded session's start and end at full resolution.
+    ///
+    /// A seconds stamp floored every recorded session's `started_at` (and
+    /// `createdAt`) to the whole second, because a session's start is the
+    /// earliest of its events, so sessions started within the same second
+    /// could not be ordered by their start. Fails if any of the events the
+    /// recorder sends the daemon is stamped in a coarser unit.
+    #[test]
+    fn recorder_events_are_stamped_in_milliseconds() {
+        let before = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        let mut args = minimal_record_args();
+        args.agent_software = Some("claude".to_string());
+        args.agent_model = Some("default".to_string());
+        let SessionEvent::Orchestration(metadata) =
+            session_metadata_event(&args).expect("metadata event must be emitted")
+        else {
+            panic!("expected an Orchestration event");
+        };
+        let SessionEvent::Status(running) =
+            recorder_status_event(ah_domain_types::TaskState::Running)
+        else {
+            panic!("expected a Status event");
+        };
+        let after = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap();
+        for (what, stamp) in [
+            ("session_metadata", metadata.timestamp),
+            ("running status", running.timestamp),
+        ] {
+            assert!(
+                (before..=after).contains(&stamp),
+                "the {what} event is stamped {stamp}, not a millisecond instant in \
+                 {before}..={after}"
+            );
+        }
     }
 
     /// Bug C: `session_metadata_event` must carry `workspace_path` in the
@@ -6666,12 +6721,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Send initial status event if SSE streaming is enabled
     if daemon_client.is_some() {
-        use ah_domain_types::TaskState;
-        use ah_rest_api_contract::types::SessionEvent;
-        let status_event = SessionEvent::status(
-            TaskState::Running.into(),
-            chrono::Utc::now().timestamp() as u64,
-        );
+        let status_event = recorder_status_event(ah_domain_types::TaskState::Running);
         debug!(
             "Sending initial status event via DaemonSessionClient: {:?}",
             status_event
@@ -7858,17 +7908,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
                         // Send exit status event if SSE streaming is enabled
                         if daemon_client.is_some() {
-                            use ah_rest_api_contract::types::SessionEvent;
                             use ah_domain_types::TaskState;
-                            let status = if code == Some(0) {
+                            let status_event = recorder_status_event(if code == Some(0) {
                                 TaskState::Completed
                             } else {
                                 TaskState::Failed
-                            };
-                            let status_event = SessionEvent::status(
-                                status.into(),
-                                chrono::Utc::now().timestamp() as u64,
-                            );
+                            });
                             if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
                                 warn!("Failed to send exit status event: {}", e);
                             }
