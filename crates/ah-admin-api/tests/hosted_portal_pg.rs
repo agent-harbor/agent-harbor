@@ -138,7 +138,8 @@ async fn hosted_admin_portal_lifecycle_is_postgres_native_and_cross_org_closed()
 
     run_migration(MigrationConfig {
         migration_database_url: url.clone(),
-        org_context_signer: ah_platform_api::test_support::org_context_signer_for_tests(),
+        org_context_key: ah_platform_api::test_support::org_context_key_for_tests(),
+        hosted_migrator: ah_platform_api::test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })

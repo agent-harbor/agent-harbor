@@ -716,7 +716,8 @@ impl HostedCell {
         let fixture = HostedFixture::with_database(&log_dir, &admin_url, &dbname, &names);
         run_migration(MigrationConfig {
             migration_database_url: url.clone(),
-            org_context_signer: test_support::org_context_signer_for_tests(),
+            org_context_key: test_support::org_context_key_for_tests(),
+            hosted_migrator: test_support::hosted_migrator_for_tests(),
             phase: MigrationPhase::FullCurrent,
             platform_names: Some(names.clone()),
         })

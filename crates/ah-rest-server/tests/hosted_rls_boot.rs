@@ -233,7 +233,8 @@ fn guard_hosted_fixture(admin_url: &str, dbname: &str, names: &PgNames) -> Hoste
 async fn prepare_hosted_database(db_url: &str, names: &PgNames) -> (String, String, String) {
     run_migration(MigrationConfig {
         migration_database_url: db_url.to_string(),
-        org_context_signer: test_support::org_context_signer_for_tests(),
+        org_context_key: test_support::org_context_key_for_tests(),
+        hosted_migrator: test_support::hosted_migrator_for_tests(),
         phase: MigrationPhase::FullCurrent,
         platform_names: Some(names.clone()),
     })
