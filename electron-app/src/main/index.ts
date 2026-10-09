@@ -27,7 +27,7 @@ import {
 } from './tray';
 import { createTrayMetricsFeed } from './tray-metrics-feed';
 import { createTrayFeedbackFeed } from './tray-feedback-feed';
-import { appFeedbackEntries, LAUNCHER_CHANNEL } from './tray-activity';
+import { appFeedbackEntries, feedbackNotification, LAUNCHER_CHANNEL } from './tray-activity';
 import {
   getWebuiConfig,
   getWebuiConfigValue,
@@ -267,10 +267,8 @@ const trayFeedbackFeed = !isAutomationMode
   ? createTrayFeedbackFeed((entries, change) => {
       updateTrayFeedback(entries);
       for (const entry of change.announced) {
-        const needs = entry.missing.length > 0 ? ` It needs ${entry.missing.join(', ')}.` : '';
         showNotification({
-          title: 'Agent Harbor needs your input',
-          body: `${entry.question}${needs} Open it from the tray.`,
+          ...feedbackNotification(entry, 'Open it from the tray.'),
           onClick: () => openFeedbackInApp(entry.link),
         });
       }
@@ -285,8 +283,7 @@ const launcherFeedbackFeed = !isAutomationMode
       (_entries, change) => {
         for (const entry of change.announced) {
           showNotification({
-            title: 'Agent Harbor needs your input',
-            body: entry.question,
+            ...feedbackNotification(entry),
             onClick: () => openFeedbackInApp(entry.link),
           });
         }

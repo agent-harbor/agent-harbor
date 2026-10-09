@@ -1918,7 +1918,11 @@ A feedback request flows through four stages:
   - `question` _(required)_: Markdown text rendered above the controls.
   - `attachments` _(optional)_: array of [`MediaAttachment`](../Agent-Feedback.md#attachment-data-model).
     Allowed for every type. Cumulative limit per request: 50 MiB across
-    all attachments and content files combined.
+    all attachments and content files combined. A mockup derived from the
+    user's own product carries `derived: { disclaimer }` with the exact
+    contract text (implied by `sourceCapture`); a marker without that
+    disclaimer, or a `disclaimer` outside `derived`, is refused with `422`
+    ([Agent-Feedback.md §Derived mockups](../Agent-Feedback.md#derived-mockups)).
   - `options` _(required for `type: "options"`, ignored otherwise)_:
     array of [`FeedbackOption`](../Agent-Feedback.md#options) entries.
     Each option can carry its own `attachments`.
@@ -2251,7 +2255,10 @@ headers described in [Agent-Feedback.md §CSP applied to served content](../Agen
   (`delivered` or `failed`, on a pending request) plus retracted ones, so a
   surface that shows an announcement also learns it was withdrawn. Newest
   first; `limit` defaults to 100 and may not exceed 500. `channel` is
-  required.
+  required. An item whose request shows a mockup derived from the user's
+  own product carries `derived` (`{ "disclaimer": "..." }`, the same marker
+  as on the attachment), and the surface shows that disclaimer with the
+  request ([Agent-Feedback.md §Derived mockups](../Agent-Feedback.md#derived-mockups)).
 
   ```json
   {

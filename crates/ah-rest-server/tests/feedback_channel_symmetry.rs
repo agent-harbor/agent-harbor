@@ -32,8 +32,9 @@
 //! read their deliveries from the server's per-channel feed
 //! (`GET /api/v1/feedback-deliveries`), which the tests read the same way. The
 //! tray's rendering of that feed runs for real in
-//! `electron-app/src/main/__tests__/tray-activity.test.ts`, against the feed
-//! this file records in `tests/fixtures/feedback-channels/tray-feed.json`.
+//! `electron-app/src/main/__tests__/tray-activity.test.ts`, against the feeds
+//! this file records in `tests/fixtures/feedback-channels/` (`tray-feed.json`,
+//! and `tray-derived-feed.json` for a request about a derived mockup).
 
 use std::{
     collections::HashMap,
@@ -102,6 +103,9 @@ const TRAY_FEED_FIXTURE: &str = "tests/fixtures/feedback-channels/tray-feed.json
 /// Where the launcher's recorded feed lives (shared with the Electron test of
 /// the app's launcher feed consumer).
 const LAUNCHER_FEED_FIXTURE: &str = "tests/fixtures/feedback-channels/launcher-feed.json";
+/// Where the tray's recorded feed for a request about a derived mockup lives
+/// (shared with the Electron test of the tray's disclaimer).
+const TRAY_DERIVED_FEED_FIXTURE: &str = "tests/fixtures/feedback-channels/tray-derived-feed.json";
 
 /// A 2x1 RGBA PNG, standing in for a mockup.
 const FIXTURE_PNG: &[u8] = &[
@@ -1239,6 +1243,114 @@ async fn test_withdrawal_retracts_the_announcement_that_carried_it() -> anyhow::
             "announced": normalize_feed(&announced_feed, &tray_task, &tray_fid),
             "retracted": normalize_feed(&retracted_feed, &tray_task, &tray_fid),
         }),
+        &mut log,
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+/// A request about a mockup derived from the user's own product is announced
+/// with the mockup's disclaimer on every channel, the tray included.
+///
+/// The request is the forgetful agent's: its mockup names the captured screen
+/// it was built from and sets no derived marker, which the capture link
+/// implies. On the tray, which cannot show the mockup, the feed lists the
+/// request with the disclaimer (`derived`), and that feed is recorded for the
+/// Electron test of the tray's rendering
+/// (`test_the_tray_popup_shows_the_disclaimer_on_a_derived_mockup`). On
+/// Telegram the announcement text carries the disclaimer under the question.
+/// An ordinary request on the same channels carries neither. Fails if the
+/// disclaimer stops at the surfaces that render the mockup and the
+/// announcement path drops it.
+///
+/// @tag agent-question
+/// @tag ah-rest-server
+/// @spec specs/Design-First-Product-Development.md
+/// @spec specs/Communication-Channels.md
+/// @spec specs/Agent-Feedback.md
+#[tokio::test(flavor = "multi_thread")]
+async fn a_derived_mockup_is_announced_with_its_disclaimer_on_every_channel() -> anyhow::Result<()>
+{
+    let mut log = TestLog::new("derived-mockup-announced");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let telegram = fake_telegram().await;
+    let server = start_server(server_state(temp.path()).await?).await?;
+    server.connect_telegram(&telegram).await?;
+
+    let derived_question = json!({
+        "type": "question",
+        "question": "Is this the change you want on the settings screen?",
+        "attachments": [{
+            "id": "mockup-settings",
+            "type": "image",
+            "src": "assets/mockup-settings.png",
+            "width": 968,
+            "height": 644,
+            "sourceCapture": {
+                "screen": "fixture-settings",
+                "src": "assets/captures/fixture-settings.png"
+            }
+        }]
+    });
+
+    // The tray: the feed lists the request with its disclaimer.
+    let (tray_task, _) = server
+        .create_task(
+            &workspace,
+            Some(ChannelOrigin::surface(builtin_channel::TRAY)),
+        )
+        .await?;
+    let tray_request = server.create_feedback(&tray_task, derived_question.clone()).await?;
+    let tray_fid = id_of(&tray_request);
+    let plain = server.create_feedback(&tray_task, plain_question()).await?;
+    let feed = server.feed(builtin_channel::TRAY).await?;
+    log.record(format!("tray feed={feed}"));
+    let items = feed["items"].as_array().expect("items");
+    let item_for = |fid: &str| {
+        items
+            .iter()
+            .find(|item| item["feedbackId"] == fid)
+            .unwrap_or_else(|| panic!("no feed item for {fid}: {feed}"))
+            .clone()
+    };
+    let derived_item = item_for(&tray_fid);
+    assert_eq!(
+        derived_item["derived"],
+        json!({ "disclaimer": ah_rest_api_contract::DERIVED_MOCKUP_DISCLAIMER }),
+        "the tray lists a derived mockup's request with its disclaimer: {derived_item}"
+    );
+    assert!(
+        item_for(&id_of(&plain)).get("derived").is_none(),
+        "an ordinary request carries no disclaimer"
+    );
+
+    // Telegram: the announcement carries the disclaimer under the question.
+    let (chat_task, _) = server.create_task(&workspace, Some(telegram_origin())).await?;
+    server.create_feedback(&chat_task, derived_question).await?;
+    server.create_feedback(&chat_task, plain_question()).await?;
+    let sent = telegram_calls(&telegram, "sendMessage").await;
+    log.record(format!("telegram sendMessage: {sent:?}"));
+    let texts: Vec<&str> = sent.iter().filter_map(|call| call["text"].as_str()).collect();
+    assert_eq!(texts.len(), 2, "two deliveries: {texts:?}");
+    assert!(
+        texts[0].contains(&format!(
+            "Is this the change you want on the settings screen?\n\n{}\n\n",
+            ah_rest_api_contract::DERIVED_MOCKUP_DISCLAIMER
+        )),
+        "the chat announcement carries the disclaimer under the question: {}",
+        texts[0]
+    );
+    assert!(!texts[1].contains(ah_rest_api_contract::DERIVED_MOCKUP_DISCLAIMER));
+
+    // Record the tray's view of the derived request for the Electron test.
+    let mut recorded = feed.clone();
+    recorded["items"] = json!([derived_item]);
+    check_feed_fixture(
+        TRAY_DERIVED_FEED_FIXTURE,
+        &normalize_feed(&recorded, &tray_task, &tray_fid),
         &mut log,
     );
 

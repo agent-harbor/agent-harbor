@@ -43,8 +43,9 @@ use ah_local_db::{
     Database, FeedbackRequestRecord, FeedbackRequestStore, TaskId, TaskStore, TenantContext,
 };
 use ah_rest_api_contract::{
-    ChannelCapability, ChannelOrigin, FeedbackChannelDelivery, FeedbackDeliveryMode,
-    FeedbackDeliveryState, FeedbackRetraction, builtin_channel,
+    ChannelCapability, ChannelOrigin, DerivedMockup, FeedbackAttachment, FeedbackChannelDelivery,
+    FeedbackDeliveryMode, FeedbackDeliveryState, FeedbackOption, FeedbackRetraction,
+    builtin_channel,
 };
 use std::sync::Arc;
 
@@ -255,23 +256,55 @@ fn conversation_for(origin: &ChannelOrigin) -> Option<ConversationContext> {
 ///
 /// An announcement says plainly what the request needs that this channel
 /// cannot show, and links to where it can be answered; it does not
-/// reproduce a reduced version of the request.
-fn delivery_text(question: &str, delivery: &FeedbackChannelDelivery) -> String {
+/// reproduce a reduced version of the request. A request about a mockup
+/// derived from the user's own product carries the mockup's disclaimer
+/// right under the question, on every channel and in either mode, so the
+/// user meets the mockup already knowing it is one (Design-First M4).
+fn delivery_text(
+    question: &str,
+    delivery: &FeedbackChannelDelivery,
+    derived: Option<DerivedMockup>,
+) -> String {
+    let disclaimer = derived
+        .map(|derived| format!("\n\n{}", derived.disclaimer()))
+        .unwrap_or_default();
     match delivery.mode {
         FeedbackDeliveryMode::Request => {
-            format!("{question}\n\nAnswer here or open: {}", delivery.link)
+            format!(
+                "{question}{disclaimer}\n\nAnswer here or open: {}",
+                delivery.link
+            )
         }
         FeedbackDeliveryMode::Announcement => {
             let missing: Vec<&str> =
                 delivery.unmet.iter().map(|capability| capability.describe()).collect();
             format!(
-                "{question}\n\nThis request needs {}, which this channel cannot show. \
+                "{question}{disclaimer}\n\nThis request needs {}, which this channel cannot show. \
                  Answer it here: {}",
                 missing.join(", "),
                 delivery.link
             )
         }
     }
+}
+
+/// The derived-mockup marker a stored request's attachments call for (any
+/// attachment of the request or of one of its options), read from the
+/// recorded row. See [`ah_rest_api_contract::feedback_derived_mockup`].
+///
+/// The row was written through the contract types, so it parses; a row that
+/// does not is treated as carrying no attachments, exactly as reading the
+/// request back does, and therefore shows no mockup to disclaim.
+pub fn recorded_derived_mockup(record: &FeedbackRequestRecord) -> Option<DerivedMockup> {
+    let attachments = record
+        .attachments
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<Vec<FeedbackAttachment>>(value.clone()).ok());
+    let options = record
+        .options
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<Vec<FeedbackOption>>(value.clone()).ok());
+    ah_rest_api_contract::feedback_derived_mockup(attachments.as_deref(), options.as_deref())
 }
 
 /// Run a synchronous [`ChannelRouter`] operation off the async workers.
@@ -367,7 +400,7 @@ pub async fn deliver(
     } else if let Some(router) = router {
         let message = ChannelMessage {
             id: MessageId::new(),
-            content: delivery_text(&record.question, &delivery),
+            content: delivery_text(&record.question, &delivery, recorded_derived_mockup(record)),
             urgency: Urgency::High,
             title: Some("Agent Harbor needs your input".to_string()),
             category: Some(FEEDBACK_REQUEST_CATEGORY.to_string()),
@@ -567,11 +600,42 @@ mod tests {
                     ChannelCapability::InlineReply,
                 ],
             ),
+            None,
         );
         assert!(text.starts_with("Which checkout?"));
         assert!(text.contains("drawing on the design"));
         assert!(text.contains("answering in place"));
         assert!(text.ends_with("https://ah.example/tasks/t?feedback=1"));
+        assert!(!text.contains(ah_rest_api_contract::DERIVED_MOCKUP_DISCLAIMER));
+    }
+
+    /// A request about a derived mockup carries the disclaimer under the
+    /// question in both delivery modes, so a chat user meets it before the
+    /// link to the mockup.
+    #[test]
+    fn a_derived_mockup_delivery_carries_the_disclaimer_under_the_question() {
+        for mode in [
+            FeedbackDeliveryMode::Request,
+            FeedbackDeliveryMode::Announcement,
+        ] {
+            let unmet = match mode {
+                FeedbackDeliveryMode::Request => vec![],
+                FeedbackDeliveryMode::Announcement => vec![ChannelCapability::Annotation],
+            };
+            let text = delivery_text(
+                "Which checkout?",
+                &delivery(mode, unmet),
+                Some(DerivedMockup::new()),
+            );
+            assert!(
+                text.starts_with(&format!(
+                    "Which checkout?\n\n{}\n\n",
+                    ah_rest_api_contract::DERIVED_MOCKUP_DISCLAIMER
+                )),
+                "{mode:?}: {text}"
+            );
+            assert!(text.ends_with("https://ah.example/tasks/t?feedback=1"));
+        }
     }
 
     #[test]

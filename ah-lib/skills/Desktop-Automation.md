@@ -99,7 +99,10 @@ does none of those things.
    `sourceCapture` to the value the manifest gives for the screen it was built
    from. The user's marks on the mockup then come back carrying that same
    `sourceCapture`, so you can relate every annotation to the real screen and
-   the route that reaches it.
+   the route that reaches it. Naming the capture also marks the mockup as
+   derived from the user's product, so every surface shows it with the
+   mockup disclaimer (the Design-First skill, "Always mark a derived
+   mockup").
 
 **When capture fails, the pass says why — fix the cause.** It refuses a
 display it cannot capture (no display, a compositor that is gone, on macOS no

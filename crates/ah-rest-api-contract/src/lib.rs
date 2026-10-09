@@ -253,6 +253,8 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackAttachmentType,
             FeedbackAttachment,
             SourceCapture,
+            DerivedMockup,
+            MockupDisclaimer,
             AnnotationPoint,
             AnnotationMark,
             FeedbackAnnotation,

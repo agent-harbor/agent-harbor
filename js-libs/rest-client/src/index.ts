@@ -183,6 +183,7 @@ export type {
   AnnotationMark,
   FeedbackAnnotation,
   SourceCapture,
+  DerivedMockup,
   FeedbackOption,
   FeedbackRequest,
   FeedbackResponse,
@@ -638,6 +639,9 @@ export type {
   OptionFormField,
   OptionValidationErrors,
 } from './extras-options-form.js';
+
+// The disclaimer every derived mockup carries (Design-First M4)
+export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';
 
 // Re-export type guards for session events
 export {

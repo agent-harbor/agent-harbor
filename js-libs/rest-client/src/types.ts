@@ -2471,6 +2471,34 @@ export interface FeedbackAttachment {
    * § "Captured screens".
    */
   sourceCapture?: SourceCapture;
+  /**
+   * Marks a mockup derived from the user's own product, inseparably from the
+   * disclaimer every surface shows with it. The server refuses the marker
+   * without its exact disclaimer, refuses a `disclaimer` outside it, and adds
+   * it to any attachment that names a `sourceCapture` (such an attachment is
+   * derived by definition). See specs/Agent-Feedback.md § "Derived mockups".
+   */
+  derived?: DerivedMockup;
+}
+
+/**
+ * The disclaimer a mockup derived from the user's own product carries, and
+ * every surface shows with it: both that it is a mockup rather than a
+ * rendering of the real product, and that differences are artifacts of the
+ * mockup rather than proposed changes. The contract fixes the text; this is
+ * the TypeScript mirror of `DERIVED_MOCKUP_DISCLAIMER` in
+ * `crates/ah-rest-api-contract/src/types.rs`, checked against the published
+ * OpenAPI document (`MockupDisclaimer`).
+ */
+export const DERIVED_MOCKUP_DISCLAIMER =
+  'This is a visual mockup, not a rendering of your actual product. Differences from your real screens are artifacts of the mockup, not proposed changes.' as const;
+
+/**
+ * The derived-mockup marker. It has no spelling without its disclaimer:
+ * `derived: true`, `derived: {}` and any other disclaimer text are refused.
+ */
+export interface DerivedMockup {
+  disclaimer: typeof DERIVED_MOCKUP_DISCLAIMER;
 }
 
 /**
@@ -5130,6 +5158,11 @@ export interface FeedbackDeliveryFeedItem {
   question: string;
   status: FeedbackStatus;
   delivery: FeedbackChannelDelivery;
+  /**
+   * Present when the request shows a mockup derived from the user's own
+   * product: a surface that lists the request shows this disclaimer with it.
+   */
+  derived?: DerivedMockup;
 }
 
 /** `GET /api/v1/feedback-deliveries?channel=` response. */

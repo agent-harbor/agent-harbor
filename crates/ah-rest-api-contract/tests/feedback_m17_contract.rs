@@ -17,6 +17,7 @@ fn sample_attachment() -> FeedbackAttachment {
         height: Some(360),
         caption: Some("Preview".to_string()),
         source_capture: None,
+        derived: None,
     }
 }
 
@@ -41,6 +42,7 @@ fn test_feedback_contract_round_trips_all_types() {
             height: None,
             caption: Some("External details".to_string()),
             source_capture: None,
+            derived: None,
         },
     ];
     let context = json!({
@@ -267,6 +269,7 @@ fn candidate(id: &str) -> FeedbackOption {
             height: Some(800),
             caption: None,
             source_capture: None,
+            derived: None,
         }]),
     }
 }
@@ -313,6 +316,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
         height: Some(720),
         caption: Some("Checkout flow".to_string()),
         source_capture: None,
+        derived: None,
     }];
     let create = CreateFeedbackRequest {
         feedback_type: FeedbackType::Options,
@@ -557,4 +561,251 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
     clashing.options.as_mut().unwrap()[2].attachments.as_mut().unwrap()[0].id =
         Some("candidate-a".to_string());
     assert!(clashing.validate_contract().is_err());
+}
+
+/// Append-only log for one test, in the system temp directory. Its path is in
+/// every assertion message, so a failure names the file to open rather than
+/// printing the payloads inline.
+struct ContractLog {
+    path: std::path::PathBuf,
+}
+
+impl ContractLog {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("ah-contract-{name}-{}.log", std::process::id()));
+        std::fs::write(&path, "").expect("create log file");
+        Self { path }
+    }
+
+    fn record(&self, line: impl AsRef<str>) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .expect("open log file");
+        writeln!(file, "{}", line.as_ref()).expect("write log line");
+    }
+
+    fn hint(&self) -> String {
+        format!("(log: {})", self.path.display())
+    }
+}
+
+/// A derived attachment cannot be serialized without its disclaimer text, and
+/// a payload carrying one without the other fails to deserialize.
+///
+/// The marker is `derived: { disclaimer }`, a single value: the Rust type has
+/// no way to build the marker without the disclaimer, so every derived
+/// attachment written to the wire carries the full text — including one whose
+/// only sign of being derived is the `sourceCapture` it names, which is
+/// derived by definition. Reading goes the other way: on an otherwise valid
+/// attachment, the marker without a disclaimer (`true`, `{}`), a disclaimer
+/// that is empty or reworded so that it drops a half, a disclaimer outside the
+/// marker, and an unknown field beside it are all deserialization errors,
+/// whether the attachment stands alone or sits on a request's option. The
+/// published OpenAPI document offers exactly one disclaimer value. Fails if
+/// the marker is a loose boolean a renderer may ignore.
+///
+/// @tag agent-question
+/// @tag ah-rest-api-contract
+/// @spec specs/Design-First-Product-Development.md
+/// @spec specs/Agent-Feedback.md
+#[test]
+fn test_the_derived_marker_and_its_disclaimer_are_one_field_pair_on_the_wire() {
+    use ah_rest_api_contract::{DERIVED_MOCKUP_DISCLAIMER, DerivedMockup, SourceCapture};
+
+    let log = ContractLog::new("derived-marker-one-field-pair");
+
+    // The disclaimer states both halves the specification requires.
+    assert!(
+        DERIVED_MOCKUP_DISCLAIMER.contains("visual mockup, not a rendering of your actual product"),
+        "the disclaimer must say this is a mockup, not the product"
+    );
+    assert!(
+        DERIVED_MOCKUP_DISCLAIMER.contains("artifacts of the mockup, not proposed changes"),
+        "the disclaimer must say differences are mockup artifacts, not proposals"
+    );
+
+    // --- Writing: a derived attachment always carries its disclaimer. -----
+    let marked = FeedbackAttachment {
+        id: Some("mockup-checkout".to_string()),
+        caption: Some("Proposed checkout".to_string()),
+        derived: Some(DerivedMockup::new()),
+        ..sample_attachment()
+    };
+    let wire = serde_json::to_value(&marked).expect("serialize");
+    log.record(format!("marked={wire}"));
+    assert_eq!(
+        wire["derived"],
+        json!({ "disclaimer": DERIVED_MOCKUP_DISCLAIMER }),
+        "the marker is written with the full disclaimer {}",
+        log.hint()
+    );
+    assert!(
+        wire.get("disclaimer").is_none(),
+        "no loose disclaimer {}",
+        log.hint()
+    );
+
+    // An attachment that names the capture it was built from is derived by
+    // definition: written with the marker although its author never set it.
+    let from_capture = FeedbackAttachment {
+        id: Some("mockup-settings".to_string()),
+        source_capture: Some(SourceCapture {
+            screen: "fixture-settings".to_string(),
+            src: "assets/captures/fixture-settings.png".to_string(),
+        }),
+        ..sample_attachment()
+    };
+    assert_eq!(from_capture.derived, None);
+    assert_eq!(from_capture.derived_mockup(), Some(DerivedMockup::new()));
+    let capture_wire = serde_json::to_value(&from_capture).expect("serialize");
+    log.record(format!("from_capture={capture_wire}"));
+    assert_eq!(
+        capture_wire["derived"]["disclaimer"],
+        DERIVED_MOCKUP_DISCLAIMER,
+        "a capture-derived mockup is written disclaimed {}",
+        log.hint()
+    );
+
+    // ...and an ordinary attachment carries neither.
+    let plain = serde_json::to_value(sample_attachment()).expect("serialize");
+    assert!(plain.get("derived").is_none() && plain.get("disclaimer").is_none());
+
+    // --- Reading: the pair is accepted only whole. ------------------------
+    let read = |value: serde_json::Value| serde_json::from_value::<FeedbackAttachment>(value);
+    let round_trip = read(wire.clone()).expect("the written marker reads back");
+    assert_eq!(round_trip, marked);
+    assert_eq!(
+        round_trip.derived.map(|d| d.disclaimer()),
+        Some(DERIVED_MOCKUP_DISCLAIMER)
+    );
+    let capture_read = read(json!({
+        "type": "image",
+        "src": "assets/mockup-settings.png",
+        "sourceCapture": { "screen": "fixture-settings", "src": "assets/captures/fixture-settings.png" }
+    }))
+    .expect("a capture-derived mockup without the marker reads");
+    assert_eq!(
+        capture_read.derived,
+        Some(DerivedMockup::new()),
+        "reading a sourceCapture implies the marker {}",
+        log.hint()
+    );
+
+    let base = json!({ "id": "mockup-checkout", "type": "image", "src": "assets/checkout.png" });
+    let with = |patch: serde_json::Value| {
+        let mut value = base.clone();
+        for (key, field) in patch.as_object().expect("patch object") {
+            value[key] = field.clone();
+        }
+        value
+    };
+    // The accepted case is the scaffolding every refusal below changes once.
+    read(with(
+        json!({ "derived": { "disclaimer": DERIVED_MOCKUP_DISCLAIMER } }),
+    ))
+    .expect("the whole pair reads");
+
+    let reworded = "This is a visual mockup, not a rendering of your actual product.";
+    let refused = [
+        ("marker as a bare boolean", json!({ "derived": true })),
+        ("marker without its disclaimer", json!({ "derived": {} })),
+        (
+            "empty disclaimer",
+            json!({ "derived": { "disclaimer": "" } }),
+        ),
+        (
+            "disclaimer missing its second half",
+            json!({ "derived": { "disclaimer": reworded } }),
+        ),
+        (
+            "an unknown field beside the disclaimer",
+            json!({ "derived": { "disclaimer": DERIVED_MOCKUP_DISCLAIMER, "hidden": true } }),
+        ),
+        (
+            "disclaimer without the marker",
+            json!({ "disclaimer": DERIVED_MOCKUP_DISCLAIMER }),
+        ),
+        (
+            "disclaimer beside the marker rather than in it",
+            json!({ "derived": {}, "disclaimer": DERIVED_MOCKUP_DISCLAIMER }),
+        ),
+    ];
+    for (label, patch) in refused {
+        let payload = with(patch);
+        let alone = read(payload.clone());
+        log.record(format!("{label}: {payload} -> {alone:?}"));
+        assert!(
+            alone.is_err(),
+            "{label}: an attachment must not deserialize {}",
+            log.hint()
+        );
+
+        // The same attachment on a request's option is refused with the request.
+        let request = serde_json::from_value::<CreateFeedbackRequest>(json!({
+            "type": "options",
+            "question": "Which checkout?",
+            "options": [{ "id": "a", "label": "A", "attachments": [payload] }]
+        }));
+        assert!(
+            request.is_err(),
+            "{label}: the request must not deserialize {}",
+            log.hint()
+        );
+    }
+
+    // A reworded disclaimer is told the exact text to send.
+    let message = read(with(json!({ "derived": { "disclaimer": reworded } })))
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        message.contains(DERIVED_MOCKUP_DISCLAIMER),
+        "the refusal names the disclaimer to send: {message} {}",
+        log.hint()
+    );
+
+    // --- The request names the marker it calls for. -----------------------
+    let request: CreateFeedbackRequest = serde_json::from_value(json!({
+        "type": "options",
+        "question": "Which checkout?",
+        "options": [
+            { "id": "a", "label": "A", "attachments": [base.clone()] },
+            { "id": "b", "label": "B", "attachments": [with(json!({
+                "id": "mockup-b",
+                "derived": { "disclaimer": DERIVED_MOCKUP_DISCLAIMER }
+            }))] }
+        ]
+    }))
+    .expect("request reads");
+    assert_eq!(request.derived_mockup(), Some(DerivedMockup::new()));
+    let undisclaimed: CreateFeedbackRequest = serde_json::from_value(json!({
+        "type": "question",
+        "question": "Which checkout?",
+        "attachments": [base.clone()]
+    }))
+    .expect("request reads");
+    assert_eq!(undisclaimed.derived_mockup(), None);
+
+    // --- The published contract offers exactly one disclaimer. ------------
+    let openapi = serde_json::to_value(ah_rest_api_contract::openapi_schema()).expect("openapi");
+    let schemas = &openapi["components"]["schemas"];
+    assert_eq!(
+        schemas["MockupDisclaimer"]["enum"],
+        json!([DERIVED_MOCKUP_DISCLAIMER]),
+        "{}",
+        log.hint()
+    );
+    assert_eq!(
+        schemas["DerivedMockup"]["required"],
+        json!(["disclaimer"]),
+        "{}",
+        log.hint()
+    );
+    assert!(
+        schemas["FeedbackAttachment"]["properties"]["derived"].is_object(),
+        "{}",
+        log.hint()
+    );
 }

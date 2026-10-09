@@ -129,6 +129,17 @@ interface MediaAttachment {
    *  capture it was built from (see "Captured screens"). Only an `image` or
    *  `url` attachment may carry one, and never naming itself. */
   sourceCapture?: SourceCapture;
+
+  /** Marks a mockup derived from the user's own product, inseparably from
+   *  the disclaimer every surface shows with it (see "Derived mockups").
+   *  Implied by `sourceCapture`. */
+  derived?: DerivedMockup;
+}
+
+/** The derived-mockup marker. There is no spelling of it without its
+ *  disclaimer, and the disclaimer has exactly one allowed text. */
+interface DerivedMockup {
+  disclaimer: 'This is a visual mockup, not a rendering of your actual product. Differences from your real screens are artifacts of the mockup, not proposed changes.';
 }
 
 /** A captured screen, as the capture manifest names it. */
@@ -148,6 +159,75 @@ available width, and switches to a horizontal carousel with prev/next
 controls otherwise. Sizing hints (`width` / `height`) make the choice
 deterministic. Two 600 px wide screenshots show side-by-side on a desktop;
 a single 1200 px panoramic mockup forces the carousel.
+
+### Derived mockups
+
+A mockup derived from the user's own product looks almost right, so every
+place it approximates reads as a defect or as a redesign nobody asked for, and
+the feedback the user gives is about the wrong thing
+([Design-First-Product-Development.md](Design-First-Product-Development.md)
+§ "The disclaimer is mandatory"). Such an attachment is therefore **marked
+derived**, and the disclaimer is part of the attachment rather than a habit of
+whoever wrote the request:
+
+```json
+{
+  "id": "mockup-settings",
+  "type": "image",
+  "src": "assets/mockup-settings.png",
+  "derived": {
+    "disclaimer": "This is a visual mockup, not a rendering of your actual product. Differences from your real screens are artifacts of the mockup, not proposed changes."
+  }
+}
+```
+
+**One field pair on the wire.** The marker is `derived`, and its only content
+is the disclaimer. The text is fixed by the contract
+(`DERIVED_MOCKUP_DISCLAIMER` in `crates/ah-rest-api-contract` and in
+`@agent-harbor/rest-client`; the OpenAPI schema `MockupDisclaimer` allows that
+one value), so every derived mockup states both halves — that it is a mockup
+rather than a rendering of the real product, and that differences are mockup
+artifacts rather than proposed changes. The marker cannot be written without
+the disclaimer, and a payload with one but not the other does not deserialize:
+`"derived": true`, `"derived": {}`, an empty or reworded disclaimer, a field
+beside it, and a `disclaimer` outside `derived` are all refused.
+
+**`sourceCapture` implies it.** An attachment that names the capture it was
+built from (see "Captured screens") is derived by definition. The server reads
+and writes such an attachment with the marker whether or not the agent set it,
+and every renderer treats it as derived too, so an agent that names the
+capture and forgets the marker is still covered. A derived mockup built from
+something other than a capture — a screenshot the user supplied, the agent's
+knowledge of the product — must set `derived` itself.
+
+**Refused at creation.** `POST .../feedback` rejects a request whose
+attachment, its own or an option's, carries the marker without its exact
+disclaimer (a `422` naming the disclaimer, from the request body's
+deserialization), and stores nothing.
+
+**Refused at render.** Every surface presents attachments through the shared
+viewmodel (`webui/shared/src/viewmodel/mockup-disclaimer-vm.ts`), which
+re-checks the marker independently of the server: a derived attachment is
+handed to a renderer only together with its disclaimer, in a frozen
+presentation, and one whose marker lost its disclaimer is refused — the
+surface shows the refusal in place of the request, never the mockup bare.
+
+**Shown on every surface.**
+
+- _WebUI and the Agent Harbor app_ — a note (`role="note"`) in the mockup's
+  own figure, above the mockup, stating both halves.
+- _Editor extensions_ — the VS Code sidebar's feedback banner states both
+  halves under the question of a request that shows a derived mockup.
+- _Tray_ — the tray cannot show the mockup, but it is what the user glances at
+  first: the feed (`GET /api/v1/feedback-deliveries`) lists such a request with
+  `derived`, and the tray marks its menu row `[Mockup]` with both halves on the
+  rows beneath it, and puts the disclaimer in the notification, right after
+  the question. A feed whose marker arrived without its disclaimer is refused.
+- _Third-party channels_ — the announcement or message carries the disclaimer
+  under the question.
+
+Agents are told to mark derived mockups (the Design-First skill); the
+enforcement above does not depend on their doing so.
 
 ## Annotations
 
@@ -406,7 +486,8 @@ in the order first reached, with:
 - `attachment` — the capture as a `MediaAttachment` (`id: "capture-{screen}"`),
   usable on a request as it stands;
 - `sourceCapture` — the `{ screen, src }` pair a mockup derived from this screen
-  carries.
+  carries. Naming it makes the mockup derived (see "Derived mockups"): it is
+  shown with the mockup disclaimer on every surface.
 
 **Provenance.** A mockup built from a capture names it in its attachment's
 `sourceCapture`. Request creation validates the pair (`400` for an empty screen,

@@ -5858,6 +5858,18 @@ test-loop-modes:
 test-ah-lib:
     cd ah-lib && node ../node_modules/vitest/vitest.mjs run
 
+# Run the VS Code extension's unit tests (vitest, no editor).
+#
+# Includes the editor surface of the derived-mockup disclaimer (Design-First
+# M4): `src/webview/feedback-banner.test.ts` renders the sidebar's feedback
+# banner -- the component the webview mounts -- from the shared ReplyInputVM.
+# The extension consumes `@agent-harbor/webui-shared` (and through it
+# `@agent-harbor/rest-client`) as built packages, exactly as its bundle does,
+# so their `dist/` is built first; the editor-launching WebdriverIO suites are
+# separate (`yarn workspace agent-harbor-vscode-extension run test:wdio`).
+test-vscode-extension: webui-build-libs
+    cd ide-plugins/vscode && node ../../node_modules/vitest/vitest.mjs run
+
 # Run the .milestones.org parser/writer tests.
 #
 # `tests/campaign-plans.test.ts` runs against every plan in `specs/`
@@ -5897,11 +5909,16 @@ test-milestones-file:
 #
 # The WebUI and Electron TypeScript suites are NOT here; they need browsers and
 # a display server and have their own targets (`just webui-test-all`,
-# `just electron-test-all`) and their own workflows.
+# `just electron-test-all`) and their own workflows. The VS Code extension's
+# unit suite is here (it needs neither); its editor-driving WebdriverIO suites
+# are not.
 #
 # Ordered cheapest-first, so the aggregate reports a broken suite in seconds
 # where it can. Measured wall-clock on one developer machine: workflow-sdk <1s,
-# sdk ~13s, loop-driver ~1min, ah-lib ~8min, milestones-file ~20min.
+# sdk ~13s, loop-driver ~1min, ah-lib ~8min, milestones-file ~20min. The VS
+# Code extension runs last although it is quick, because its recipe builds the
+# WebUI libraries (rest-client among them) and no suite may be running while a
+# `dist/` it reads is rewritten.
 test-typescript: build-loop-driver
     just test-workflow-sdk
     just test-embed-protocol
@@ -5910,6 +5927,7 @@ test-typescript: build-loop-driver
     just test-loop-driver
     just test-ah-lib
     just test-milestones-file
+    just test-vscode-extension
 
 # Run loop driver CLI
 # Usage: just run-loop-driver --help

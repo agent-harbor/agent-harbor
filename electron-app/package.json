@@ -11,12 +11,13 @@
   "scripts": {
     "generate-build-info": "node scripts/generate-build-info.mjs",
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && electron-builder",
-    "build:dev": "vite build || true && vite build --config vite.onboarding.config.ts",
+    "build:libs": "yarn workspace @agent-harbor/rest-client build && yarn workspace @agent-harbor/sse-client build && yarn workspace @agent-harbor/webui-shared build",
+    "build": "yarn run build:libs && tsc --noEmit && vite build && electron-builder",
+    "build:dev": "yarn run build:libs && (vite build || true) && vite build --config vite.onboarding.config.ts",
     "preview": "vite preview",
     "lint": "node scripts/check-eslint-coverage.mjs && eslint . --ext ts,tsx --report-unused-disable-directives --max-warnings 0",
     "format": "prettier --write \"src/**/*.{ts,tsx,json}\"",
-    "type-check": "tsc --noEmit",
+    "type-check": "yarn run build:libs && tsc --noEmit",
     "pretest": "npm run build:dev",
     "test": "node ../node_modules/playwright/cli.js test",
     "test:headed": "node ../node_modules/playwright/cli.js test --headed",
@@ -31,6 +32,7 @@
     "solid-js": "^1.8.15"
   },
   "devDependencies": {
+    "@agent-harbor/webui-shared": "workspace:*",
     "@playwright/test": "1.59.1",
     "@types/node": "^22.10.2",
     "@typescript-eslint/eslint-plugin": "^8.18.1",

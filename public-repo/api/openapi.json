@@ -3682,6 +3682,20 @@
           "patch"
         ]
       },
+      "DerivedMockup": {
+        "type": "object",
+        "description": "The derived-mockup marker: present exactly when an attachment is a mockup\nderived from the user's own product, and inseparable from the disclaimer\nevery surface shows with it.\n\nOn the wire it is `{\"disclaimer\": \"<DERIVED_MOCKUP_DISCLAIMER>\"}`. There is\nno way to spell the marker without the disclaimer: `\"derived\": true`,\n`\"derived\": {}` and a disclaimer with any other text all fail to\ndeserialize, and unknown fields are refused.",
+        "required": [
+          "disclaimer"
+        ],
+        "properties": {
+          "disclaimer": {
+            "$ref": "#/components/schemas/MockupDisclaimer",
+            "description": "The disclaimer shown with the mockup ([`DERIVED_MOCKUP_DISCLAIMER`])."
+          }
+        },
+        "additionalProperties": false
+      },
       "DevcontainerInfo": {
         "type": "object",
         "description": "Devcontainer information",
@@ -5030,7 +5044,7 @@
       },
       "FeedbackAttachment": {
         "type": "object",
-        "description": "Rich feedback attachment metadata.",
+        "description": "Rich feedback attachment metadata.\n\nA mockup derived from the user's own product always travels with its\ndisclaimer (`derived`); a `disclaimer` outside `derived` is refused; and an\nattachment that names a `sourceCapture` is derived by definition, so it\ncarries the marker even when its author omitted it\n(`specs/Agent-Feedback.md` § \"Derived mockups\").",
         "required": [
           "type",
           "src"
@@ -5042,6 +5056,17 @@
               "null"
             ],
             "description": "Optional caption for display."
+          },
+          "derived": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DerivedMockup",
+                "description": "Marks this attachment as a mockup *derived from the user's own\nproduct* (Design-First Product Development M4), together with the\ndisclaimer every surface must show with it.\n\nThe marker and the disclaimer are one value: [`DerivedMockup`] cannot\nexist without its disclaimer text, so a derived attachment cannot be\nserialized without it, and a payload carrying one without the other\nfails to deserialize. An attachment with a `sourceCapture` is derived\nby definition: it is given this marker when it is read and when it is\nwritten, whether or not its author set it."
+              }
+            ]
           },
           "height": {
             "type": [
@@ -5304,6 +5329,17 @@
           "delivery": {
             "$ref": "#/components/schemas/FeedbackChannelDelivery",
             "description": "The delivery on this channel."
+          },
+          "derived": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DerivedMockup",
+                "description": "Present when the request shows a mockup derived from the user's own\nproduct (Design-First M4): a surface that lists the request — the\ntray, which cannot show the mockup itself — shows this disclaimer with\nit, so the user meets the mockup already knowing what it is."
+              }
+            ]
           },
           "feedbackId": {
             "type": "string",
@@ -7313,6 +7349,13 @@
           "allow",
           "deny-with-allowlist",
           "deny"
+        ]
+      },
+      "MockupDisclaimer": {
+        "type": "string",
+        "description": "The disclaimer a derived mockup carries: that it is a mockup rather than a rendering of the real product, and that differences are artifacts of the mockup rather than proposed changes. Exactly this text.",
+        "enum": [
+          "This is a visual mockup, not a rendering of your actual product. Differences from your real screens are artifacts of the mockup, not proposed changes."
         ]
       },
       "ModalityTokenUsage": {

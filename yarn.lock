@@ -10348,6 +10348,7 @@ __metadata:
   version: 0.0.0-use.local
   resolution: "agent-harbor-gui@workspace:electron-app"
   dependencies:
+    "@agent-harbor/webui-shared": "workspace:*"
     "@playwright/test": "npm:1.59.1"
     "@types/node": "npm:^22.10.2"
     "@typescript-eslint/eslint-plugin": "npm:^8.18.1"

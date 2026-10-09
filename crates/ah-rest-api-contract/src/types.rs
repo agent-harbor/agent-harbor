@@ -7928,6 +7928,12 @@ impl CreateFeedbackRequest {
         )
     }
 
+    /// The derived-mockup marker this request's attachments call for
+    /// ([`feedback_derived_mockup`]).
+    pub fn derived_mockup(&self) -> Option<DerivedMockup> {
+        feedback_derived_mockup(self.attachments.as_deref(), self.options.as_deref())
+    }
+
     /// Validate feedback-type-specific request fields that cannot be expressed
     /// with field-level validators alone.
     pub fn validate_contract(&self) -> Result<(), String> {
@@ -8036,8 +8042,17 @@ pub enum FeedbackAttachmentType {
 }
 
 /// Rich feedback attachment metadata.
+///
+/// A mockup derived from the user's own product always travels with its
+/// disclaimer (`derived`); a `disclaimer` outside `derived` is refused; and an
+/// attachment that names a `sourceCapture` is derived by definition, so it
+/// carries the marker even when its author omitted it
+/// (`specs/Agent-Feedback.md` § "Derived mockups").
+// Every attachment is read and written through `FeedbackAttachmentWire`,
+// which is where those cross-field rules are enforced in both directions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(try_from = "FeedbackAttachmentWire", into = "FeedbackAttachmentWire")]
 pub struct FeedbackAttachment {
     /// Stable identifier annotations use to name this attachment
     /// (`FeedbackAnnotation::attachment_id`). Unique within one request. When
@@ -8071,6 +8086,247 @@ pub struct FeedbackAttachment {
         skip_serializing_if = "Option::is_none"
     )]
     pub source_capture: Option<SourceCapture>,
+    /// Marks this attachment as a mockup *derived from the user's own
+    /// product* (Design-First Product Development M4), together with the
+    /// disclaimer every surface must show with it.
+    ///
+    /// The marker and the disclaimer are one value: [`DerivedMockup`] cannot
+    /// exist without its disclaimer text, so a derived attachment cannot be
+    /// serialized without it, and a payload carrying one without the other
+    /// fails to deserialize. An attachment with a `sourceCapture` is derived
+    /// by definition: it is given this marker when it is read and when it is
+    /// written, whether or not its author set it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived: Option<DerivedMockup>,
+}
+
+/// The disclaimer every derived mockup carries and every surface shows with
+/// it, in full (Design-First Product Development M4).
+///
+/// It states both halves the specification requires: that this is a mockup
+/// rather than a rendering of the real product, and that differences from
+/// the real screens are artifacts of the mockup rather than proposed changes
+/// (`specs/Design-First-Product-Development.md` § "The disclaimer is
+/// mandatory"). The text is fixed by the contract rather than written by each
+/// agent, so no request can carry a disclaimer that drops a half; the
+/// TypeScript mirror is `DERIVED_MOCKUP_DISCLAIMER` in
+/// `@agent-harbor/rest-client`, checked against the published OpenAPI
+/// document, which carries this text as the only value of
+/// [`MockupDisclaimer`].
+pub const DERIVED_MOCKUP_DISCLAIMER: &str = "This is a visual mockup, not a rendering of your \
+     actual product. Differences from your real screens are artifacts of the mockup, not \
+     proposed changes.";
+
+/// The disclaimer text of a derived mockup, as a value: it serializes as
+/// [`DERIVED_MOCKUP_DISCLAIMER`] and deserializes from exactly that string
+/// and nothing else, so an altered, truncated or empty disclaimer is a
+/// deserialization error rather than something a renderer might show.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct MockupDisclaimer;
+
+impl MockupDisclaimer {
+    /// The disclaimer text.
+    pub const fn text(self) -> &'static str {
+        DERIVED_MOCKUP_DISCLAIMER
+    }
+}
+
+impl Serialize for MockupDisclaimer {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(DERIVED_MOCKUP_DISCLAIMER)
+    }
+}
+
+impl<'de> Deserialize<'de> for MockupDisclaimer {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text == DERIVED_MOCKUP_DISCLAIMER {
+            Ok(Self)
+        } else {
+            Err(serde::de::Error::invalid_value(
+                serde::de::Unexpected::Str(&text),
+                &DisclaimerExpectation,
+            ))
+        }
+    }
+}
+
+/// The `expected` half of a refused disclaimer's error message: the exact
+/// text, so an agent that got it wrong is told what to send.
+struct DisclaimerExpectation;
+
+impl serde::de::Expected for DisclaimerExpectation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the derived-mockup disclaimer, exactly: \"{DERIVED_MOCKUP_DISCLAIMER}\""
+        )
+    }
+}
+
+// The published schema is a string whose only allowed value is the
+// disclaimer, so a client generated from the OpenAPI document (and the
+// TypeScript mirror's test) sees the same single text the server accepts.
+#[cfg(feature = "utoipa")]
+impl utoipa::PartialSchema for MockupDisclaimer {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        utoipa::openapi::schema::ObjectBuilder::new()
+            .schema_type(utoipa::openapi::schema::Type::String)
+            .enum_values(Some([DERIVED_MOCKUP_DISCLAIMER]))
+            .description(Some(
+                "The disclaimer a derived mockup carries: that it is a mockup rather than a \
+                 rendering of the real product, and that differences are artifacts of the \
+                 mockup rather than proposed changes. Exactly this text.",
+            ))
+            .into()
+    }
+}
+
+#[cfg(feature = "utoipa")]
+impl utoipa::ToSchema for MockupDisclaimer {}
+
+/// The derived-mockup marker: present exactly when an attachment is a mockup
+/// derived from the user's own product, and inseparable from the disclaimer
+/// every surface shows with it.
+///
+/// On the wire it is `{"disclaimer": "<DERIVED_MOCKUP_DISCLAIMER>"}`. There is
+/// no way to spell the marker without the disclaimer: `"derived": true`,
+/// `"derived": {}` and a disclaimer with any other text all fail to
+/// deserialize, and unknown fields are refused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+// `expecting` makes a marker of the wrong shape (`"derived": true`) name what
+// is missing -- the disclaimer -- instead of a Rust type name.
+#[serde(
+    deny_unknown_fields,
+    expecting = "the derived-mockup marker: an object carrying the mockup's disclaimer, \
+                 {\"disclaimer\": \"<the derived-mockup disclaimer>\"}"
+)]
+pub struct DerivedMockup {
+    /// The disclaimer shown with the mockup ([`DERIVED_MOCKUP_DISCLAIMER`]).
+    pub disclaimer: MockupDisclaimer,
+}
+
+impl DerivedMockup {
+    /// The marker, with its disclaimer.
+    pub const fn new() -> Self {
+        Self {
+            disclaimer: MockupDisclaimer,
+        }
+    }
+
+    /// The disclaimer text every surface shows with the mockup.
+    pub const fn disclaimer(&self) -> &'static str {
+        self.disclaimer.text()
+    }
+}
+
+/// The wire shape of [`FeedbackAttachment`], through which every attachment
+/// is read and written.
+///
+/// It exists to enforce, at the one place every payload passes, the two rules
+/// a field attribute cannot express because they involve more than one
+/// field:
+///
+/// - a `disclaimer` outside `derived` is refused rather than ignored, so a
+///   payload cannot look disclaimed to its author while carrying no marker a
+///   renderer would act on;
+/// - an attachment naming a `sourceCapture` is a mockup derived from a
+///   captured screen of the real product, so it carries the derived marker
+///   whether or not its author set it. Making the capture link imply the
+///   marker covers the agent that forgets it, which is the agent this
+///   milestone exists for.
+#[derive(Serialize, Deserialize)]
+struct FeedbackAttachmentWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(rename = "type")]
+    attachment_type: FeedbackAttachmentType,
+    src: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    caption: Option<String>,
+    #[serde(
+        rename = "sourceCapture",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    source_capture: Option<SourceCapture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    derived: Option<DerivedMockup>,
+    /// Only read, to refuse it: the disclaimer belongs inside `derived`.
+    #[serde(default, skip_serializing)]
+    disclaimer: Option<serde_json::Value>,
+}
+
+impl TryFrom<FeedbackAttachmentWire> for FeedbackAttachment {
+    type Error = String;
+
+    fn try_from(wire: FeedbackAttachmentWire) -> Result<Self, Self::Error> {
+        if wire.disclaimer.is_some() {
+            return Err(format!(
+                "attachment '{}': a mockup disclaimer travels inside the derived marker \
+                 (\"derived\": {{\"disclaimer\": ...}}), never on its own",
+                wire.id.as_deref().unwrap_or(&wire.src)
+            ));
+        }
+        let derived = implied_derived_marker(wire.derived, wire.source_capture.as_ref());
+        Ok(Self {
+            id: wire.id,
+            attachment_type: wire.attachment_type,
+            src: wire.src,
+            width: wire.width,
+            height: wire.height,
+            caption: wire.caption,
+            source_capture: wire.source_capture,
+            derived,
+        })
+    }
+}
+
+impl From<FeedbackAttachment> for FeedbackAttachmentWire {
+    fn from(attachment: FeedbackAttachment) -> Self {
+        let derived = attachment.derived_mockup();
+        Self {
+            id: attachment.id,
+            attachment_type: attachment.attachment_type,
+            src: attachment.src,
+            width: attachment.width,
+            height: attachment.height,
+            caption: attachment.caption,
+            source_capture: attachment.source_capture,
+            derived,
+            disclaimer: None,
+        }
+    }
+}
+
+/// The derived marker an attachment carries: the one it declares, or — for a
+/// mockup that names the capture it was built from — the marker that link
+/// implies.
+fn implied_derived_marker(
+    declared: Option<DerivedMockup>,
+    source_capture: Option<&SourceCapture>,
+) -> Option<DerivedMockup> {
+    declared.or_else(|| source_capture.map(|_| DerivedMockup::new()))
+}
+
+/// The derived-mockup marker a request's attachments call for: present when
+/// any attachment, the request's own or an option's, is a derived mockup.
+///
+/// A surface that cannot show the mockup itself (a tray announcement, a chat
+/// message) still says that the request is about one, with the same
+/// disclaimer.
+pub fn feedback_derived_mockup(
+    attachments: Option<&[FeedbackAttachment]>,
+    options: Option<&[FeedbackOption]>,
+) -> Option<DerivedMockup> {
+    request_attachments_with_owner(attachments, options)
+        .into_iter()
+        .find_map(|(attachment, _)| attachment.derived_mockup())
 }
 
 /// Feedback content directory path where a capture pass writes its screens
@@ -8164,6 +8420,13 @@ pub fn validate_feedback_content_path(path: &str) -> Result<(), String> {
 }
 
 impl FeedbackAttachment {
+    /// The derived-mockup marker this attachment carries, if it is a mockup
+    /// derived from the user's own product: the declared one, or the one its
+    /// `sourceCapture` implies.
+    pub fn derived_mockup(&self) -> Option<DerivedMockup> {
+        implied_derived_marker(self.derived, self.source_capture.as_ref())
+    }
+
     /// The key annotations use to address this attachment: its `id` when the
     /// agent supplied one, otherwise its `src`.
     pub fn annotation_key(&self) -> &str {

@@ -353,6 +353,12 @@ pub struct FeedbackDeliveryFeedItem {
     pub status: crate::types::FeedbackStatus,
     /// The delivery on this channel.
     pub delivery: FeedbackChannelDelivery,
+    /// Present when the request shows a mockup derived from the user's own
+    /// product (Design-First M4): a surface that lists the request — the
+    /// tray, which cannot show the mockup itself — shows this disclaimer with
+    /// it, so the user meets the mockup already knowing what it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived: Option<crate::types::DerivedMockup>,
 }
 
 /// `GET /api/v1/feedback-deliveries?channel=...` response: what one of Agent

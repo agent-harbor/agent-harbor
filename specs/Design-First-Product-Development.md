@@ -170,6 +170,20 @@ from the real screens are artifacts of the mockup rather than proposed changes.
 This is a requirement of the artifact, not a courtesy: without it the feedback the
 user gives is about the wrong thing.
 
+So it is enforced on the artifact rather than requested of its author
+([Agent-Feedback.md](Agent-Feedback.md) § "Derived mockups"). A derived mockup's
+attachment is marked `derived`, and the marker's only content is the disclaimer,
+whose text the contract fixes — it states both halves, and no request can carry
+a version that drops one. A mockup that names the capture it was built from
+(`sourceCapture`) is derived by definition and carries the marker whether or not
+the agent set it. The marker without its disclaimer is refused when the request
+is created, and refused again by the shared renderer every surface draws through,
+so neither the server nor any one surface is the last line of defence. The
+disclaimer is shown, impossible to miss, wherever the request appears: on the mockup in
+the WebUI and the Agent Harbor app, under the question in the editor
+extensions' feedback banner, on the tray's menu and in its notification, and in
+the message a chat channel receives.
+
 ## Delivery, and why it must be sophisticated
 
 ### Answer on the channel the task arrived on
@@ -248,6 +262,10 @@ Already specified and built out:
   variant comparison ([Agent-Feedback.md](Agent-Feedback.md) § "Annotations").
 - Channel symmetry and capability modelling, the launcher and tray included
   ([Communication-Channels.md](Communication-Channels.md) § "Channel Symmetry").
+- The disclaimer as an enforced property of a derived mockup: one field pair on
+  the wire, implied by `sourceCapture`, refused at creation and at render, and
+  shown on every surface ([Agent-Feedback.md](Agent-Feedback.md) § "Derived
+  mockups").
 - Component-isolation workspaces as a choice among equivalents
   (`ah-lib/guides/Visual-Design-Iteration.md` § "Component Isolation for Visual
   Testing"), and mockups in later milestones
@@ -257,9 +275,7 @@ Already specified and built out:
 
 Not specified anywhere, and therefore the work this design still requires:
 
-1. **The disclaimer as an enforced property** of a derived mockup rather than a
-   habit of whoever wrote it.
-2. **Speculative research that prunes.** Nothing expresses "explore all four
+1. **Speculative research that prunes.** Nothing expresses "explore all four
    answers now and cancel three when the user replies".
 
 The delivery plan for the whole design, including what has landed, is

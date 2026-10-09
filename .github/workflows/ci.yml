@@ -669,7 +669,7 @@ jobs:
   # path-filtered workflows do not.
   #
   # One job per suite rather than one job running `just test-typescript`: the
-  # five are independent, and the two slow ones (ah-lib's scripted-provider
+  # suites are independent, and the two slow ones (ah-lib's scripted-provider
   # loops, milestones-file's 450 KB real-plan parses) dominate a serial run.
   # A matrix also names the failing suite in the check list instead of burying
   # it in a combined log.
@@ -703,6 +703,8 @@ jobs:
             target: test-embed
           - name: workflow-sdk
             target: test-workflow-sdk
+          - name: vscode-extension
+            target: test-vscode-extension
 
     steps:
       - uses: actions/checkout@v5

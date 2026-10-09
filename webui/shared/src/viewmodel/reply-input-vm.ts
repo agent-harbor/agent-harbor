@@ -9,6 +9,11 @@ import type {
   FeedbackType,
   RespondToFeedbackRequest,
 } from '../api.js';
+import {
+  MockupDisclaimerError,
+  requestMockupDisclaimer,
+  type MockupDisclaimer,
+} from './mockup-disclaimer-vm.js';
 
 export type ReplyInputMode = 'single-line' | 'multi-line';
 export type ReplyInputState = 'disabled' | 'ready' | 'submitting';
@@ -30,6 +35,18 @@ export interface ReplyInputBanner {
   question: string;
   feedbackId: string;
   feedbackType: FeedbackType;
+  /**
+   * The disclaimer of a mockup derived from the user's own product, when the
+   * request shows one. A surface rendering the banner renders this with the
+   * question (specs/Agent-Feedback.md § "Derived mockups").
+   */
+  mockupDisclaimer?: MockupDisclaimer;
+  /**
+   * Why the request cannot be presented: one of its mockups is marked
+   * derived without its disclaimer. The banner shows this instead of the
+   * question, and replying is disabled.
+   */
+  refusal?: string;
 }
 
 export interface ReplyInputSnapshot {
@@ -157,12 +174,30 @@ export function createReplyInputSnapshot(args: ReplyInputVMArgs): ReplyInputSnap
     };
   }
 
-  const banner = {
+  const banner: ReplyInputBanner = {
     title: feedbackTypeLabel(feedback.type),
     question: feedback.question,
     feedbackId: feedback.id,
     feedbackType: feedback.type,
   };
+
+  // A request about a mockup derived from the user's product is presented
+  // with its disclaimer, or not at all.
+  try {
+    const mockupDisclaimer = requestMockupDisclaimer(feedback);
+    if (mockupDisclaimer) banner.mockupDisclaimer = mockupDisclaimer;
+  } catch (error) {
+    if (!(error instanceof MockupDisclaimerError)) throw error;
+    return {
+      state: 'disabled',
+      enabled: false,
+      placeholder: 'This request cannot be shown',
+      submitLabel: 'Send',
+      banner: { ...banner, refusal: error.message },
+      quickActions: [],
+      validationError: error.message,
+    };
+  }
 
   if (isSubmitting) {
     return {

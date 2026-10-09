@@ -967,4 +967,123 @@ test.describe('Complete REST M17 custom form feedback', () => {
       await rm(workspaceRoot, { recursive: true, force: true });
     }
   });
+  /**
+   * A derived mockup rendered in a real browser shows the disclaimer, and its
+   * text says both that this is a mockup and that differences are artifacts
+   * rather than proposed changes.
+   *
+   * The request goes through the Rust REST server with three images: the
+   * captured screen of the real product, a mockup of it explicitly marked
+   * derived, and a second mockup that names its source capture and forgets
+   * the marker (the server implies it). In the WebUI each mockup shows the
+   * disclaimer as a visible note above the image, inside the same figure, in
+   * both halves; the real capture shows none. Fails if the viewmodel carries
+   * the text and the page does not show it.
+   *
+   * @tag agent-question
+   * @tag e2e
+   * @spec specs/Design-First-Product-Development.md
+   * @spec specs/Agent-Feedback.md
+   */
+  test('test_the_browser_surface_shows_the_disclaimer_and_states_both_halves', async ({ page }) => {
+    const MOCKUP_HALF = 'This is a visual mockup, not a rendering of your actual product.';
+    const DIFFERENCES_HALF =
+      'Differences from your real screens are artifacts of the mockup, not proposed changes.';
+    const workspaceRoot = await mkdtemp(nodePath.join(tmpdir(), 'ah-design-first-m4-e2e-'));
+    const { taskId, sessionId } = await createTask(
+      workspaceRoot,
+      'Design-first M4 derived mockup disclaimer',
+    );
+    const capture = { screen: 'fixture-settings', src: 'assets/captures/fixture-settings.png' };
+    const feedback = await postApi<CreateFeedbackResponse>(`/tasks/${taskId}/feedback`, {
+      type: 'question',
+      question: 'Is this the change you want on the settings screen?',
+      sessionId,
+      attachments: [
+        {
+          id: 'capture-fixture-settings',
+          type: 'image',
+          src: capture.src,
+          width: 400,
+          height: 200,
+          caption: 'Captured screen: Fixture Settings',
+        },
+        {
+          id: 'mockup-marked',
+          type: 'image',
+          src: 'assets/mockup-marked.png',
+          width: 400,
+          height: 200,
+          caption: 'Proposed settings',
+          sourceCapture: capture,
+          derived: { disclaimer: `${MOCKUP_HALF} ${DIFFERENCES_HALF}` },
+        },
+        {
+          id: 'mockup-unmarked',
+          type: 'image',
+          src: 'assets/mockup-unmarked.png',
+          width: 400,
+          height: 200,
+          caption: 'Alternative settings',
+          sourceCapture: capture,
+        },
+      ],
+    });
+    const contentBase = `/tasks/${taskId}/feedback/${feedback.id}/content`;
+    for (const src of [capture.src, 'assets/mockup-marked.png', 'assets/mockup-unmarked.png']) {
+      await requestApi('PUT', `${contentBase}/${src}`, mockupPng(400, 200), {
+        'Content-Type': 'image/png',
+      });
+    }
+    const state: FeedbackState = {
+      taskId,
+      sessionId,
+      feedbackId: feedback.id,
+      workspacePath: workspaceRoot,
+    };
+
+    try {
+      await installRoutes(page, state);
+      await openTaskPage(page, state);
+      await expect(page.getByRole('heading', { name: 'Pending Feedback' })).toBeVisible();
+
+      for (const id of ['mockup-marked', 'mockup-unmarked']) {
+        const note = page.locator(`[data-testid="mockup-disclaimer"][data-attachment-id="${id}"]`);
+        const figure = page.locator('figure', { has: note });
+        const image = figure.locator(
+          `[data-testid="feedback-annotatable"][data-attachment-id="${id}"] img`,
+        );
+        await image.scrollIntoViewIfNeeded();
+        await expect(image).toBeVisible();
+        // The fixture really loaded, so the note sits over a real mockup.
+        await expect
+          .poll(() => image.evaluate(img => (img as HTMLImageElement).naturalWidth))
+          .toBe(400);
+        await note.scrollIntoViewIfNeeded();
+        await expect(note, `${id}: the disclaimer is shown`).toBeVisible();
+        await expect(note).toHaveAttribute('role', 'note');
+        // Both halves, as the user reads them.
+        const shown = (await note.innerText()).replace(/\s+/g, ' ');
+        expect(shown, id).toContain(MOCKUP_HALF);
+        expect(shown, id).toContain(DIFFERENCES_HALF);
+        // On the mockup, above it, and not hidden behind it.
+        const noteBox = await note.boundingBox();
+        const imageBox = await image.boundingBox();
+        if (!noteBox || !imageBox) throw new Error(`${id}: no layout box`);
+        expect(noteBox.height, id).toBeGreaterThan(0);
+        expect(noteBox.y + noteBox.height, id).toBeLessThanOrEqual(imageBox.y + 1);
+        expect(Math.abs(noteBox.x - imageBox.x), id).toBeLessThan(imageBox.width);
+      }
+
+      // The real screen is not a mockup and carries no disclaimer.
+      await expect(
+        page.locator(
+          '[data-testid="mockup-disclaimer"][data-attachment-id="capture-fixture-settings"]',
+        ),
+      ).toHaveCount(0);
+      await expect(page.getByTestId('mockup-disclaimer')).toHaveCount(2);
+    } finally {
+      await rm(workspaceRoot, { recursive: true, force: true });
+    }
+  });
 });

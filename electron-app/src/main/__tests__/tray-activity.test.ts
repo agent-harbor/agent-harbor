@@ -9,7 +9,9 @@
  */
 
 import { test, expect } from '@playwright/test';
-import { readFileSync } from 'fs';
+import { appendFileSync, mkdirSync, readFileSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
 import { createServer } from 'http';
 import type { AddressInfo } from 'net';
 import { fileURLToPath } from 'url';
@@ -17,7 +19,9 @@ import { TrayFeedbackFeed } from '../tray-feedback-feed';
 import {
   appFeedbackEntries,
   feedbackMenuSection,
+  feedbackNotification,
   LAUNCHER_CHANNEL,
+  MOCKUP_ROW_PREFIX,
   parseTrayFeedbackFeed,
   trayFeedbackEntries,
   type TrayFeedbackChange,
@@ -669,6 +673,16 @@ const LAUNCHER_FEED_FIXTURE = fileURLToPath(
 );
 
 /**
+ * The tray feed the daemon served for a request about a mockup derived from
+ * the user's own product (its attachment names the captured screen it was
+ * built from), recorded the same way by
+ * `a_derived_mockup_is_announced_with_its_disclaimer_on_every_channel`.
+ */
+const TRAY_DERIVED_FEED_FIXTURE = fileURLToPath(
+  new URL('../../../../tests/fixtures/feedback-channels/tray-derived-feed.json', import.meta.url),
+);
+
+/**
  * A local HTTP server that answers `GET /api/v1/feedback-deliveries` with the
  * daemon's recorded feeds, one per request, in order, and records each
  * request it received.
@@ -900,6 +914,115 @@ test.describe('tray feedback announcements', () => {
     } finally {
       feed.stop();
       await daemon.close();
+    }
+  });
+  /**
+   * The tray's own rendering of a derived attachment carries the disclaimer.
+   *
+   * The real feed poller reads, over real HTTP, the feed the daemon served
+   * for a request about a derived mockup. The tray cannot show the mockup,
+   * so the disclaimer travels with the request: the entry carries it, the
+   * menu row is marked as a mockup and is followed, in full and never
+   * ellipsized, by both halves -- a mockup, not the product; differences are
+   * mockup artifacts, not proposed changes -- and the notification states it
+   * right after the question. The app's launcher path keeps it too. A feed
+   * whose marker arrived without its disclaimer is refused, so the request
+   * is never listed bare. Fails if the surface a user glances at fastest is
+   * the one that omits it.
+   *
+   * @tag agent-question
+   * @spec specs/Design-First-Product-Development.md
+   * @spec specs/Agent-Feedback.md
+   * @spec specs/Communication-Channels.md
+   */
+  test('test_the_tray_popup_shows_the_disclaimer_on_a_derived_mockup', async () => {
+    const logDir = join(tmpdir(), 'ah-electron-unit-tests');
+    mkdirSync(logDir, { recursive: true });
+    const logPath = join(logDir, `tray-derived-disclaimer-${process.pid}-${Date.now()}.log`);
+    const log = (line: string) => appendFileSync(logPath, `${line}\n`);
+    const MOCKUP_HALF = 'This is a visual mockup, not a rendering of your actual product.';
+    const DIFFERENCES_HALF =
+      'Differences from your real screens are artifacts of the mockup, not proposed changes.';
+
+    const fixture = JSON.parse(readFileSync(TRAY_DERIVED_FEED_FIXTURE, 'utf8')) as {
+      items: Array<Record<string, unknown>>;
+    };
+    log(`fixture=${JSON.stringify(fixture)}`);
+    const daemon = await startFeedReplay([fixture]);
+    const published: TrayFeedbackEntry[][] = [];
+    let firstPoll: () => void = () => {};
+    const firstPollDone = new Promise<void>(resolve => {
+      firstPoll = resolve;
+    });
+    const feed = new TrayFeedbackFeed(
+      entries => {
+        published.push(entries);
+        firstPoll();
+      },
+      { pollIntervalMs: 60_000, logger: silentLogger },
+    );
+    try {
+      feed.start(daemon.baseUrl);
+      await firstPollDone;
+    } finally {
+      feed.stop();
+      await daemon.close();
+    }
+
+    const [entry] = published[0] ?? [];
+    if (!entry) throw new Error(`the tray lists no request (log: ${logPath})`);
+    log(`entry=${JSON.stringify(entry)}`);
+    expect(entry.question).toBe('Is this the change you want on the settings screen?');
+    expect(entry.disclaimer?.mockup, logPath).toBe(MOCKUP_HALF);
+    expect(entry.disclaimer?.differences, logPath).toBe(DIFFERENCES_HALF);
+
+    // The menu: the request row is marked, and the disclaimer follows it in
+    // full on its own rows, which cannot be clicked into a bare request.
+    const rows = feedbackMenuSection([entry]);
+    log(`rows=${JSON.stringify(rows)}`);
+    expect(rows.map(row => row.enabled)).toEqual([false, true, false, false]);
+    expect(rows[1]?.label.startsWith(`${MOCKUP_ROW_PREFIX} `), logPath).toBe(true);
+    expect(rows[1]?.link).toBe(entry.link);
+    expect(rows[2]?.label.trim()).toBe(MOCKUP_HALF);
+    expect(rows[3]?.label.trim()).toBe(DIFFERENCES_HALF);
+
+    // The notification states it right after the question.
+    const notification = feedbackNotification(entry, 'Open it from the tray.');
+    log(`notification=${JSON.stringify(notification)}`);
+    expect(
+      notification.body.startsWith(`${entry.question}\n${MOCKUP_HALF} ${DIFFERENCES_HALF}`),
+      logPath,
+    ).toBe(true);
+
+    // The app's launcher path keeps the disclaimer as well.
+    const launcherFeed = { ...fixture, channel: LAUNCHER_CHANNEL } as typeof fixture & {
+      channel: string;
+    };
+    launcherFeed.items = fixture.items.map(item => ({
+      ...item,
+      delivery: { ...(item['delivery'] as object), channel: LAUNCHER_CHANNEL },
+    }));
+    const [appEntry] = appFeedbackEntries(parseTrayFeedbackFeed(launcherFeed, LAUNCHER_CHANNEL));
+    expect(appEntry?.disclaimer?.text).toBe(`${MOCKUP_HALF} ${DIFFERENCES_HALF}`);
+    expect(feedbackNotification(appEntry!).body).toContain(DIFFERENCES_HALF);
+
+    // An ordinary request is not marked.
+    const plain = JSON.parse(JSON.stringify(fixture)) as typeof fixture;
+    delete plain.items[0]!['derived'];
+    const [plainEntry] = trayFeedbackEntries(parseTrayFeedbackFeed(plain));
+    expect(plainEntry?.disclaimer).toBeUndefined();
+    const plainRows = feedbackMenuSection([plainEntry!]);
+    expect(plainRows).toHaveLength(2);
+    expect(plainRows[1]?.label.startsWith(MOCKUP_ROW_PREFIX)).toBe(false);
+
+    // A marker without its disclaimer refuses the feed rather than listing
+    // the request bare.
+    for (const broken of [{}, true, { disclaimer: 'This is a mockup.' }]) {
+      const stripped = JSON.parse(JSON.stringify(fixture)) as typeof fixture;
+      stripped.items[0]!['derived'] = broken;
+      expect(() => parseTrayFeedbackFeed(stripped), JSON.stringify(broken)).toThrow(
+        /without its disclaimer/,
+      );
     }
   });
 });

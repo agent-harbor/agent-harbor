@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2 and M3 are complete. Start M4: a derived mockup marked as such cannot be shown without its disclaimer -- one field pair on the wire, refused at creation and at render, shown on the WebUI, tray and editor surfaces. M3's `sourceCapture` on an attachment is the natural marker of a derived mockup and its contract and server validation are the place to start. M4's disclaimer must also reach the tray's announcement path (specs/Communication-Channels.md § "Channel Symmetry"). M5 stays last.
+  :next_steps: M1, M2, M3 and M4 are complete. Start M5: a pending feedback request records the answers being explored and the session exploring each, an arriving answer cancels the excluded sessions and releases their workspaces, survivors are re-aimed, and speculation is bounded. The fan-out machinery is in =ah-lib= (loop modes) and =tests/e2e-tests/loop-modes/=; the phase-ordering entry may first need a mockup-producing scenario under =tests/unified-e2e/scenarios/= (see "Known testing limitations").
   :last_updated: 2026-10-09
-  :current_milestone: M4
-  :executive_summary: M1 done -- structured annotations and anchored comments over images and rendered HTML, attributed per candidate. M2 done -- every feedback request records the channel its task arrived on and is delivered there, served in full or announced with a link according to modelled channel capabilities (annotation included), from local and remote sessions alike, and retracted on withdrawal. M3 done -- `ah desktop capture-pass` walks a running application through planned routes and stores one capture per distinct screen with every route that reached it, in the feedback content directory layout, refusing unusable displays and blank frames; a mockup names its source capture and every annotation on it carries that link back. M4 next.
+  :current_milestone: M5
+  :executive_summary: M1 done -- structured annotations and anchored comments over images and rendered HTML, attributed per candidate. M2 done -- every feedback request records the channel its task arrived on and is delivered there, served in full or announced with a link according to modelled channel capabilities (annotation included), from local and remote sessions alike, and retracted on withdrawal. M3 done -- `ah desktop capture-pass` walks a running application through planned routes and stores one capture per distinct screen with every route that reached it, in the feedback content directory layout, refusing unusable displays and blank frames; a mockup names its source capture and every annotation on it carries that link back. M4 done -- a mockup derived from the user's own product is marked =derived= with its contract-fixed disclaimer as one field pair (implied by =sourceCapture=), refused at creation and at render when the pair is broken, and shown on the WebUI, the tray (menu and notification), the VS Code banner and chat announcements. M5 next.
   :END:
 
 * Introduction
@@ -103,11 +103,19 @@
     =aarch64-apple-darwin= from Linux (=cargo clippy --target
     aarch64-apple-darwin -p ah-cli=, with and without the test profile), and
     CI's =aarch64-darwin= Rust shard compiles them on every pull request.
-  - *M4's "editor extensions" surface is covered only transitively.*
-    =ide-plugins/vscode= has its own runner, for which no entry was added; the
-    editor is reached through the shared viewmodel and the M1 =postMessage= parity
-    test. A per-plugin entry is a missing helper worth adding when M4 is
-    implemented.
+  - *M4's "editor extensions" surface was covered only transitively.*
+    Resolved by adding the per-plugin runner entry. The VS Code sidebar's
+    feedback banner was extracted into its own component
+    (=ide-plugins/vscode/src/webview/feedback-banner.tsx=, the one the webview
+    mounts), the extension's vitest config compiles Solid for the server so
+    the component renders to HTML without an editor, and
+    =unit_vscode_feedback_banner_shows_the_derived_mockup_disclaimer= renders
+    it from the shared =ReplyInputVM= through the built
+    =@agent-harbor/webui-shared= the extension bundles. The suite is a =just=
+    target (=just test-vscode-extension=), part of =just test-typescript= and
+    a leg of CI's TypeScript matrix. =test_every_surface_shows_the_disclaimer=
+    additionally renders the same component from source beside the WebUI's
+    feedback component and the tray's menu.
   - *M5's phase-ordering test assumes an artifact that may not exist.*
     =tests/unified-e2e/tests/plan_implement_e2e.rs= may need a mockup-producing
     scenario added under =tests/unified-e2e/scenarios/= before it can assert that
@@ -755,7 +763,7 @@
 
 ** M4: A derived mockup cannot be shown without its disclaimer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: small
    :END:
 
@@ -770,15 +778,15 @@
     carefully.
 
 *** Deliverables
-    - [ ] A mockup attachment is marked as *derived*, and a derived attachment
+    - [x] A mockup attachment is marked as *derived*, and a derived attachment
       renders an unmissable disclaimer in every surface that can show it — WebUI,
       tray popup and editor extensions
-    - [ ] The disclaimer states both halves: that this is a mockup rather than a
+    - [x] The disclaimer states both halves: that this is a mockup rather than a
       rendering of the real product, and that differences are mockup artifacts
       rather than proposed changes
-    - [ ] A derived attachment presented without the disclaimer is a *failure*, not
+    - [x] A derived attachment presented without the disclaimer is a *failure*, not
       a lint warning: the renderer refuses or the request is rejected at creation
-    - [ ] The guidance for agents says to mark it, and the enforcement does not
+    - [x] The guidance for agents says to mark it, and the enforcement does not
       depend on their doing so
 
 *** Verification
@@ -792,33 +800,147 @@
 
     - test_name: test_the_derived_marker_and_its_disclaimer_are_one_field_pair_on_the_wire
       description: A derived attachment cannot be serialized without its disclaimer text, and a payload carrying one without the other fails to deserialize. Fails if the marker is a loose boolean a renderer may ignore
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
 
     - test_name: test_creating_a_derived_request_without_the_disclaimer_is_refused
       description: The handler rejects a feedback request whose attachment is marked derived and carries no disclaimer, using the accepted case's scaffolding plus that one field. Fails if the check is advisory at creation, which leaves every renderer to be the last line of defence
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-server/src/handlers/feedback.rs
 
     - test_name: test_a_derived_attachment_cannot_render_without_its_disclaimer
       description: Attempting to present a derived mockup with the disclaimer suppressed fails. Fails if the disclaimer is advisory, since the whole point is that a well-meaning agent forgetting it corrupts the feedback
-      status: pending
+      status: passing 2026-10-09
       file: webui/shared/src/viewmodel/mockup-disclaimer-vm.test.ts
 
     - test_name: test_every_surface_shows_the_disclaimer
       description: WebUI, tray popup and editor rendering all display it for the same attachment. Fails if the lightweight surface omits it, which is where a user is most likely to glance and misread
-      status: pending
+      status: passing 2026-10-09
       file: webui/shared/src/viewmodel/mockup-disclaimer-vm.test.ts
 
     - test_name: test_the_browser_surface_shows_the_disclaimer_and_states_both_halves
       description: A derived mockup rendered in a real browser shows the disclaimer, and its text says both that this is a mockup and that differences are artifacts rather than proposed changes. Fails if the viewmodel carries the text and the page does not show it
-      status: pending
+      status: passing 2026-10-09
       file: webui/e2e-tests/tests/complete-rest-m17-custom-form-feedback.spec.ts
 
     - test_name: test_the_tray_popup_shows_the_disclaimer_on_a_derived_mockup
       description: The tray's own rendering of a derived attachment carries the disclaimer. Fails if the surface a user glances at fastest is the one that omits it
-      status: pending
+      status: passing 2026-10-09
       file: electron-app/src/main/__tests__/tray-activity.test.ts
+
+*** Implementation Details
+    The marker is one value on the wire: an attachment carries
+    =derived: { disclaimer }=, and =DerivedMockup='s only field is
+    =MockupDisclaimer=, which serializes as =DERIVED_MOCKUP_DISCLAIMER= and
+    deserializes from exactly that string. The contract fixes the text (both
+    halves: a mockup, not a rendering of the real product; differences are
+    mockup artifacts, not proposed changes) rather than letting each agent
+    write one, because a free-text disclaimer cannot be checked for its
+    halves. The OpenAPI schema =MockupDisclaimer= is a string whose only
+    allowed value is that text, and the TypeScript mirror
+    (=DERIVED_MOCKUP_DISCLAIMER= in =@agent-harbor/rest-client=, typed as the
+    literal) is asserted against the published document. A refused text names
+    the exact text to send.
+
+    Cross-field rules live in =FeedbackAttachmentWire=, the private wire shape
+    every attachment is read and written through (=serde(try_from, into)=):
+    a =disclaimer= outside =derived= is refused rather than ignored, and an
+    attachment that names a =sourceCapture= is derived by definition, so it
+    is given the marker when read and when written whether or not its author
+    set it. That decision is the answer to "a well-meaning agent forgets the
+    marker": a capture-derived mockup cannot be shown bare. A mockup derived
+    from anything else (a user's screenshot, the agent's knowledge of the
+    product) must set =derived= itself; the skill says so. =derived= is
+    allowed on any attachment type (a video walkthrough of a mockup is
+    derived too); =sourceCapture= stays image/url-only as in M3.
+
+    Creation: =POST .../feedback= rejects a malformed marker at its own body
+    extraction (=422=, naming the disclaimer) and writes nothing. The
+    handler test drives the handler through a router holding only it, with
+    the accepted body and four one-field variations. Delivery: a request
+    whose attachments (its own or an option's) are derived carries the
+    disclaimer under the question in a third-party channel's message
+    (=delivery_text=), and its surface-feed item carries =derived=
+    (=FeedbackDeliveryFeedItem.derived=, read from the stored row by
+    =recorded_derived_mockup=). The supporting server test
+    =a_derived_mockup_is_announced_with_its_disclaimer_on_every_channel=
+    asserts both over HTTP (Telegram on =wiremock=) and records the tray's
+    feed for the Electron tests in
+    =tests/fixtures/feedback-channels/tray-derived-feed.json=
+    (=AH_UPDATE_FIXTURES=1= regenerates it).
+
+    Render: =webui/shared/src/viewmodel/mockup-disclaimer-vm.ts= re-checks
+    every marker independently of the server. =presentFeedbackAttachment=
+    returns a frozen presentation that carries the disclaimer with a derived
+    attachment and throws =MockupDisclaimerError= for every broken spelling;
+    =requestMockupDisclaimer= refuses a whole request if any attachment is
+    broken; =readDerivedMarker= reads the marker on a feed item;
+    =assertMockupDisclaimerShown= is the gate a surface runs over the text it
+    rendered.
+
+    Surfaces: the WebUI (and the Agent Harbor app, which hosts it) shows a
+    =role="note"= banner with both halves in the mockup's own figure, above
+    the mockup, and shows a refusal instead of the request when the marker is
+    broken. The VS Code banner (=FeedbackBanner=, fed by =ReplyInputVM=, whose
+    banner gained =mockupDisclaimer= and =refusal=) shows both halves under
+    the question, or the refusal in place of the question with replies
+    disabled. The tray marks the menu row =[Mockup]= and puts both halves on
+    the rows beneath it, never ellipsized, and the notification
+    (=feedbackNotification=, now shared by the tray and launcher feeds) states
+    the disclaimer right after the question; both run the render gate, and a
+    feed whose marker lost its disclaimer is refused. =electron-app= gained
+    =@agent-harbor/webui-shared= as a dev dependency (bundled into the main
+    process), and its =build=, =build:dev= and =type-check= scripts build the
+    shared libraries first, as the VS Code extension's already did.
+
+    Tests drive real rendering code: the webui-shared tests render the WebUI's
+    =FeedbackResponse= and the editor's =FeedbackBanner= to HTML (the package's
+    new =vitest.config.ts= keeps Solid's SSR compile and aliases the package
+    and the REST client to source) and run the tray's own functions on the
+    server-recorded feed; the browser test runs the real REST server and the
+    WebUI in Chromium, with one explicitly marked mockup and one that only
+    names its capture.
+
+    The editor-extension limitation is resolved as described under "Known
+    testing limitations" (=just test-vscode-extension=, in
+    =just test-typescript= and CI's TypeScript matrix). The OpenAPI bundle was
+    regenerated (=DerivedMockup=, =MockupDisclaimer=, =derived= on
+    attachments and feed items).
+
+*** Key Source Files
+    - crates/ah-rest-api-contract/src/types.rs - =DERIVED_MOCKUP_DISCLAIMER=, =MockupDisclaimer=, =DerivedMockup=, =derived= on attachments, =FeedbackAttachmentWire= (loose-disclaimer refusal, =sourceCapture= implication), =feedback_derived_mockup=
+    - crates/ah-rest-api-contract/src/channels.rs - =derived= on =FeedbackDeliveryFeedItem=
+    - crates/ah-rest-api-contract/src/lib.rs - the two schemas in the published OpenAPI document
+    - crates/ah-rest-api-contract/tests/feedback_m17_contract.rs - the one-field-pair contract test
+    - crates/ah-rest-server/src/handlers/feedback.rs - =derived= on the surface feed; the creation refusal test
+    - crates/ah-rest-server/src/feedback_channels.rs - the disclaimer in third-party delivery text; =recorded_derived_mockup=
+    - crates/ah-rest-server/tests/feedback_channel_symmetry.rs - the disclaimer on the tray feed and in a chat announcement; records the derived tray feed
+    - tests/fixtures/feedback-channels/tray-derived-feed.json - the tray feed for a derived mockup, shared by the Rust, webui-shared and Electron tests
+    - public-repo/api/openapi.json - regenerated public contract
+    - js-libs/rest-client/src/types.ts - TypeScript =DERIVED_MOCKUP_DISCLAIMER=, =DerivedMockup=, =derived= fields
+    - js-libs/rest-client/src/index.ts - exports of the disclaimer and the marker type
+    - webui/shared/src/viewmodel/mockup-disclaimer-vm.ts - the shared presenter, request check, marker reader and render gate
+    - webui/shared/src/viewmodel/mockup-disclaimer-vm.test.ts - the render-refusal and every-surface tests
+    - webui/shared/src/viewmodel/reply-input-vm.ts - =mockupDisclaimer= and =refusal= on the reply banner
+    - webui/shared/vitest.config.ts - source aliases for tests that drive other surfaces' rendering code
+    - webui/app/src/components/task-details/FeedbackResponse.tsx - the WebUI's disclaimer note and refusal
+    - webui/e2e-tests/tests/complete-rest-m17-custom-form-feedback.spec.ts - the browser disclaimer test
+    - ide-plugins/vscode/src/webview/feedback-banner.tsx - the editor's feedback banner with the disclaimer
+    - ide-plugins/vscode/src/webview/feedback-banner.test.ts - the editor's own runner entry
+    - ide-plugins/vscode/src/webview/index.tsx - mounts =FeedbackBanner=
+    - ide-plugins/vscode/vitest.config.ts - Solid SSR compile for webview component tests
+    - electron-app/src/main/tray-activity.ts - =derived= parsing, the =[Mockup]= rows, =feedbackNotification=
+    - electron-app/src/main/index.ts - tray and launcher notifications through =feedbackNotification=
+    - electron-app/src/main/__tests__/tray-activity.test.ts - the tray disclaimer test
+    - electron-app/package.json - =@agent-harbor/webui-shared= dependency and =build:libs=
+    - Justfile - =test-vscode-extension=, in =test-typescript=
+    - .github/workflows/ci.yml - the =vscode-extension= leg of the TypeScript matrix
+    - specs/Agent-Feedback.md - § "Derived mockups"
+    - specs/Design-First-Product-Development.md - the enforced disclaimer; what remains
+    - specs/Communication-Channels.md - the disclaimer on announcements and the tray
+    - specs/REST-Service/API.md - =derived= on attachments and feed items, the =422=
+    - ah-lib/skills/Design-First-Product-Development.md - "Always mark a derived mockup"
+    - ah-lib/skills/Desktop-Automation.md - naming a =sourceCapture= marks the mockup derived (mirrored in specs/Computer-Use/Skills/Desktop-Automation.md)
 
 ** M5: Research that explores every possible answer and prunes on reply
    :PROPERTIES:
