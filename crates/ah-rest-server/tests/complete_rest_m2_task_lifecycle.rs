@@ -1165,6 +1165,61 @@ async fn e2e_complete_rest_m2_delete_session_routes_to_force_cancel() -> anyhow:
     Ok(())
 }
 
+/// A cancellation that fails does not delete the session.
+///
+/// `DELETE /sessions/{id}` is the call that stops a session's agent and
+/// releases its workspace, and a speculative-research loop records a branch as
+/// pruned only when it succeeds. It used to treat any non-outage cancel
+/// failure as best-effort and delete the session anyway — answering `200` for
+/// a session whose agent might still be running or whose workspace was still
+/// held, and removing the only row a retry could release it from. A failed
+/// cancel now fails the delete and leaves the session in place; once the
+/// cancel can succeed, the same `DELETE` removes it.
+#[tokio::test]
+async fn e2e_complete_rest_m2_delete_session_keeps_a_session_whose_cancel_failed()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("delete-session-cancel-failure");
+    let server = spawn_m2_server().await?;
+    let (_task_id, ids) =
+        create_task_with_sessions(&server.db, &server.store, &[SessionStatus::Running]).await?;
+    let session_id = ids[0].clone();
+    server
+        .harness
+        .fail_session(&session_id, "injected workspace release failure")
+        .await;
+
+    let delete = || {
+        reqwest::Client::new()
+            .delete(format!("{}/api/v1/sessions/{session_id}", server.base_url))
+            .send()
+    };
+    let refused = delete().await?;
+    let status = refused.status();
+    let body = refused.text().await?;
+    log.record(format!("failed cancel: {status} {body}"));
+    assert!(
+        status.is_server_error(),
+        "a delete whose cancellation failed must not report success: {status} {body}"
+    );
+    assert!(
+        server.store.get_session(&session_id).await?.is_some(),
+        "a session whose cancellation failed must not be deleted"
+    );
+
+    server.harness.clear_failures().await;
+    let retried = delete().await?;
+    assert_eq!(retried.status(), reqwest::StatusCode::OK);
+    assert!(server.store.get_session(&session_id).await?.is_none());
+    assert_eq!(
+        server.harness.calls().await,
+        vec![
+            LifecycleCall::Cancel(session_id.clone()),
+            LifecycleCall::Cancel(session_id.clone())
+        ]
+    );
+    Ok(())
+}
+
 fn long_running_child() -> anyhow::Result<Child> {
     #[cfg(unix)]
     {

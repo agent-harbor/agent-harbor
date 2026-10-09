@@ -1335,7 +1335,7 @@ the machine and its last-seen time).
 #### Stop / Cancel
 
 - `POST /api/v1/sessions/{id}/stop` → graceful stop (agent asked to wrap up).
-- `DELETE /api/v1/sessions/{id}` → force terminate and cleanup.
+- `DELETE /api/v1/sessions/{id}` → force terminate and cleanup. The session is deleted only once its cancellation (stopping the agent, releasing its workspace) has succeeded; a cancellation that fails answers `500` and leaves the session in place, so the `DELETE` can be retried rather than reporting a session gone whose workspace is still held.
 
 #### Pause / Resume
 
