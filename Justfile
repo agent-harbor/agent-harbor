@@ -3927,6 +3927,10 @@ test-attic-workflow-contract:
 test-package-store-symlinks:
     @"{{root-dir}}/tests/package-store-symlink-test"
 
+# Validate the Windows WebUI release check's launch, fail-fast and diagnostics.
+test-assert-webui-ps1:
+    @"{{root-dir}}/tests/assert-webui-ps1-test"
+
 # Validate the shared CI repository identity and benchmark workflow boundary.
 test-devops-modules-ci-contract:
     @bash "{{root-dir}}/tests/devops-modules-ci-contract-test"

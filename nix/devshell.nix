@@ -364,6 +364,9 @@
           nfpmWithApkTreeModeFix # Packaging tool for creating .deb/.rpm/.apk files
           # dpkg for post-processing bundled .deb packages (adding symlinks)
           pkgs.dpkg # Provides dpkg-deb for extracting/repacking .deb files
+          # pwsh runs the Windows release scripts' regression tests on Linux
+          # (tests/assert-webui-ps1-test)
+          pkgs.powershell
           # Local-Docs: Linux-only docset tools (M0)
           pkgs.zeal # Offline documentation browser (Qt-based, requires GUI)
           pkgs.man-pages # Linux man pages source (sections 2, 3, 7 for syscall docs)

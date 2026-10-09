@@ -107,6 +107,9 @@ jobs:
       - name: Verify Linux packages reject /nix/store symlinks
         run: just test-package-store-symlinks
 
+      - name: Verify the Windows WebUI release check
+        run: just test-assert-webui-ps1
+
       - name: Verify private submodule checkouts
         run: just test-private-submodule-checkout-contract
 
