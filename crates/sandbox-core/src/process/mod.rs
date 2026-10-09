@@ -236,6 +236,119 @@ pub fn exit_code_for_exec_failure(error: nix::errno::Errno) -> i32 {
     }
 }
 
+/// Abort a sandbox launch from inside the forked child (which never returns
+/// to the caller) without running the command: exit with status 1 after
+/// reporting `message`.
+///
+/// The failure is written to the child's standard error as one
+/// `agent-harbor sandbox: <message>` line, the way bubblewrap reports its own
+/// setup failures (`bwrap: ...`), and then logged through `tracing` for the
+/// supervisor's logs. Once [`apply_child_stdio`] has run, fd 2 is the
+/// caller's capture, so a caller sees why the sandbox did not start even
+/// when no `tracing` subscriber is installed (a library consumer), or one
+/// writes elsewhere; otherwise a setup failure would be indistinguishable
+/// from a command that exited 1 without output. The line is a diagnostic
+/// for people: the exit status is what reports the failure, and nothing
+/// parses the line (a workload could print the same text).
+///
+/// This runs between `fork` and `exec` in a child of a possibly
+/// multithreaded supervisor, so the stderr report avoids anything another
+/// thread may have held locked at fork time: the line is formatted into a
+/// stack buffer (no allocation) and written with a raw `write(2)` (std's
+/// `Stderr` takes a lock). It goes out before the `tracing` event, whose
+/// subscriber may take locks of its own, so the report does not depend on
+/// it.
+fn abort_sandbox_setup(message: std::fmt::Arguments<'_>) -> ! {
+    let mut line = SetupFailureLine::new();
+    // `SetupFailureLine` never fails a write (it truncates instead).
+    let _ = std::fmt::Write::write_fmt(&mut line, message);
+    line.write_to_stderr();
+    error!("{}", message);
+    std::process::exit(1);
+}
+
+/// A fixed-capacity, allocation-free buffer holding one
+/// `agent-harbor sandbox: <message>\n` line for [`abort_sandbox_setup`].
+///
+/// Control characters in the message (a newline in a path, say) are
+/// replaced by `?`, so one setup failure is exactly one line; a message too
+/// long for the buffer is cut at a character boundary and marked with `...`.
+struct SetupFailureLine {
+    buf: [u8; Self::CAPACITY],
+    len: usize,
+    truncated: bool,
+}
+
+impl SetupFailureLine {
+    const PREFIX: &'static [u8] = b"agent-harbor sandbox: ";
+    const ELLIPSIS: &'static [u8] = b"...";
+    /// Room for the prefix, the message, a possible ellipsis and `\n`.
+    const CAPACITY: usize = 1024;
+    /// Where the message must stop so the ellipsis and `\n` still fit.
+    const MESSAGE_END: usize = Self::CAPACITY - Self::ELLIPSIS.len() - 1;
+
+    fn new() -> Self {
+        let mut buf = [0u8; Self::CAPACITY];
+        buf[..Self::PREFIX.len()].copy_from_slice(Self::PREFIX);
+        Self {
+            buf,
+            len: Self::PREFIX.len(),
+            truncated: false,
+        }
+    }
+
+    /// The finished line: the text so far, the ellipsis if cut, and `\n`.
+    fn finish(&mut self) -> &[u8] {
+        if self.truncated {
+            self.buf[self.len..self.len + Self::ELLIPSIS.len()].copy_from_slice(Self::ELLIPSIS);
+            self.len += Self::ELLIPSIS.len();
+            self.truncated = false;
+        }
+        self.buf[self.len] = b'\n';
+        &self.buf[..=self.len]
+    }
+
+    /// Write the finished line to fd 2 with raw `write(2)` calls, retrying
+    /// short writes and `EINTR`. Best effort: the exit status still reports
+    /// the failure if fd 2 is closed or broken.
+    fn write_to_stderr(&mut self) {
+        let mut rest = self.finish();
+        while !rest.is_empty() {
+            // SAFETY: `rest` is a live, initialized buffer of `rest.len()`
+            // bytes.
+            let written = unsafe {
+                nix::libc::write(nix::libc::STDERR_FILENO, rest.as_ptr().cast(), rest.len())
+            };
+            match usize::try_from(written) {
+                Ok(0) => break,
+                Ok(n) => rest = &rest[n..],
+                Err(_) if nix::errno::Errno::last() == nix::errno::Errno::EINTR => {}
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl std::fmt::Write for SetupFailureLine {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        for ch in text.chars() {
+            if self.truncated {
+                break;
+            }
+            let ch = if ch.is_control() { '?' } else { ch };
+            let mut encoded = [0u8; 4];
+            let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+            if self.len + bytes.len() > Self::MESSAGE_END {
+                self.truncated = true;
+                break;
+            }
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        }
+        Ok(())
+    }
+}
+
 /// A one-line human description of how a child ended, for the error that
 /// [`ProcessManager::exec_as_pid1`] returns when the command did not succeed.
 pub fn describe_child_exit(status: std::process::ExitStatus) -> String {
@@ -1557,8 +1670,10 @@ impl ProcessManager {
                 // Redirect the standard streams first, so every diagnostic
                 // of the setup below reaches the caller's capture.
                 if let Err(e) = apply_child_stdio(stdio) {
-                    error!("Failed to redirect the sandbox's standard streams: {}", e);
-                    std::process::exit(1);
+                    abort_sandbox_setup(format_args!(
+                        "Failed to redirect the sandbox's standard streams: {}",
+                        e
+                    ));
                 }
 
                 // The workload's environment, built up locally and handed to
@@ -1572,8 +1687,10 @@ impl ProcessManager {
                 // which the supervisor signals to tear the sandbox down.
                 if self.launch_options.new_session {
                     if let Err(e) = nix::unistd::setsid() {
-                        error!("Failed to start a new session for the sandbox: {}", e);
-                        std::process::exit(1);
+                        abort_sandbox_setup(format_args!(
+                            "Failed to start a new session for the sandbox: {}",
+                            e
+                        ));
                     }
                 }
 
@@ -1592,8 +1709,10 @@ impl ProcessManager {
                     ) {
                         Ok(can_drop) => can_drop,
                         Err(e) => {
-                            error!("Failed to set up namespaces in child: {}", e);
-                            std::process::exit(1);
+                            abort_sandbox_setup(format_args!(
+                                "Failed to set up namespaces in child: {}",
+                                e
+                            ));
                         }
                     }
                 } else {
@@ -1611,12 +1730,15 @@ impl ProcessManager {
                 // the signal will never come: leave on our own.
                 if self.launch_options.die_with_parent {
                     if let Err(e) = arm_parent_death_signal() {
-                        error!("Failed to arm the sandbox's parent-death signal: {}", e);
-                        std::process::exit(1);
+                        abort_sandbox_setup(format_args!(
+                            "Failed to arm the sandbox's parent-death signal: {}",
+                            e
+                        ));
                     }
                     if nix::unistd::getppid() != supervisor_pid {
-                        error!("The sandbox supervisor exited during setup; aborting");
-                        std::process::exit(1);
+                        abort_sandbox_setup(format_args!(
+                            "The sandbox supervisor exited during setup; aborting"
+                        ));
                     }
                 }
 
@@ -1647,8 +1769,10 @@ impl ProcessManager {
                                     std::process::exit(1);
                                 }
                                 Err(e) => {
-                                    error!("Failed to wait for grandchild: {}", e);
-                                    std::process::exit(1);
+                                    abort_sandbox_setup(format_args!(
+                                        "Failed to wait for grandchild: {}",
+                                        e
+                                    ));
                                 }
                             }
                         }
@@ -1664,11 +1788,10 @@ impl ProcessManager {
                             // process-group kill covers the fork-to-prctl gap.
                             if self.launch_options.die_with_parent {
                                 if let Err(e) = arm_parent_death_signal() {
-                                    error!(
+                                    abort_sandbox_setup(format_args!(
                                         "Failed to arm the sandbox init's parent-death signal: {}",
                                         e
-                                    );
-                                    std::process::exit(1);
+                                    ));
                                 }
                             }
 
@@ -1677,11 +1800,10 @@ impl ProcessManager {
                             // NOTE: mount_proc() now handles bind mount setup internally, BEFORE
                             // mounting tmpfs on /tmp, to prevent shadowing of mounts under /tmp
                             if let Err(e) = self.mount_proc(&host, &prepared, &mut child_env) {
-                                error!(
+                                abort_sandbox_setup(format_args!(
                                     "Failed to establish the sandbox's private mount tree: {}",
                                     e
-                                );
-                                std::process::exit(1);
+                                ));
                             }
 
                             // Set up network isolation if network namespace is enabled
@@ -1693,11 +1815,10 @@ impl ProcessManager {
                                     // FAIL CLOSED (agent-harbor#647): a sandbox
                                     // whose network namespace is not set up
                                     // must not run the command.
-                                    error!(
+                                    abort_sandbox_setup(format_args!(
                                         "sandbox network setup failed: {}; refusing to run the command",
                                         e
-                                    );
-                                    std::process::exit(1);
+                                    ));
                                 }
 
                                 // EX8 / EX8b: install the per-host egress
@@ -1733,13 +1854,12 @@ impl ProcessManager {
                                         Ok(())
                                     };
                                     if let Err(e) = outcome {
-                                        error!(
+                                        abort_sandbox_setup(format_args!(
                                             "Failed to install per-host egress allowlist \
                                              firewall: {} — aborting session rather than \
                                              running with unrestricted network",
                                             e
-                                        );
-                                        std::process::exit(1);
+                                        ));
                                     }
                                 }
                             }
@@ -1747,8 +1867,7 @@ impl ProcessManager {
                             // Continue to exec below
                         }
                         Err(e) => {
-                            error!("Second fork failed: {}", e);
-                            std::process::exit(1);
+                            abort_sandbox_setup(format_args!("Second fork failed: {}", e));
                         }
                     }
                 } else {
@@ -1757,11 +1876,10 @@ impl ProcessManager {
                     // mount namespace there is nothing private to initialize.
                     if has_mount_ns {
                         if let Err(e) = self.mount_proc(&host, &prepared, &mut child_env) {
-                            error!(
+                            abort_sandbox_setup(format_args!(
                                 "Failed to establish the sandbox's private mount tree: {}",
                                 e
-                            );
-                            std::process::exit(1);
+                            ));
                         }
                     }
                 }
@@ -1772,8 +1890,7 @@ impl ProcessManager {
                     Ok(Some(dir)) => sync_pwd_with_working_directory(&mut child_env, &dir),
                     Ok(None) => {}
                     Err(e) => {
-                        error!("{}", e);
-                        std::process::exit(1);
+                        abort_sandbox_setup(format_args!("{}", e));
                     }
                 }
 
@@ -2073,8 +2190,10 @@ impl ProcessManager {
                 // below because NO_NEW_PRIVS rules out setuid transitions.
                 if self.launch_options.die_with_parent {
                     if let Err(e) = arm_parent_death_signal() {
-                        error!("Failed to re-arm the sandbox's parent-death signal: {}", e);
-                        std::process::exit(1);
+                        abort_sandbox_setup(format_args!(
+                            "Failed to re-arm the sandbox's parent-death signal: {}",
+                            e
+                        ));
                     }
                 }
 
@@ -2083,12 +2202,11 @@ impl ProcessManager {
                 // the filter denies cannot interfere.
                 if self.launch_options.close_inherited_fds {
                     if let Err(e) = mark_inherited_fds_cloexec() {
-                        error!(
+                        abort_sandbox_setup(format_args!(
                             "Failed to keep inherited descriptors out of the sandbox: {}; \
                              refusing to run the command",
                             e
-                        );
-                        std::process::exit(1);
+                        ));
                     }
                 }
 
@@ -2099,12 +2217,11 @@ impl ProcessManager {
                 // filter was requested.
                 if let Some(filter) = &prepared.syscall_filter {
                     if let Err(e) = install_syscall_filter(filter) {
-                        error!(
+                        abort_sandbox_setup(format_args!(
                             "Failed to install the sandbox's seccomp filter: {}; \
                              refusing to run the command unfiltered",
                             e
-                        );
-                        std::process::exit(1);
+                        ));
                     }
                 }
 
@@ -4251,6 +4368,54 @@ mod tests {
         assert_eq!(rendered, vec!["A=3", "B=2"]);
         env.clear();
         assert!(env.to_envp().is_empty());
+    }
+}
+
+/// The allocation-free setup-failure line of `abort_sandbox_setup`: one line
+/// per failure, whatever the message holds, and bounded. Pure formatting,
+/// so these need no sandbox.
+#[cfg(test)]
+mod setup_failure_line_tests {
+    use super::SetupFailureLine;
+    use std::fmt::Write as _;
+
+    fn line_for(message: &str) -> String {
+        let mut line = SetupFailureLine::new();
+        write!(line, "{message}").expect("never fails");
+        String::from_utf8(line.finish().to_vec()).expect("the line stays UTF-8")
+    }
+
+    #[test]
+    fn a_message_becomes_one_prefixed_line() {
+        assert_eq!(
+            line_for("Failed to mount /work: No such file"),
+            "agent-harbor sandbox: Failed to mount /work: No such file\n"
+        );
+    }
+
+    #[test]
+    fn control_characters_cannot_split_the_line() {
+        let line = line_for("bad path /a\nagent-harbor sandbox: forged\r\x1b[2J");
+        assert_eq!(line.matches('\n').count(), 1, "{line:?}");
+        assert!(line.ends_with('\n'));
+        assert!(!line.contains('\r') && !line.contains('\x1b'), "{line:?}");
+        assert!(line.starts_with("agent-harbor sandbox: bad path /a?agent-harbor"));
+    }
+
+    #[test]
+    fn a_long_message_is_cut_at_a_character_boundary() {
+        // Multi-byte characters straddle the cut for some offset.
+        let message = "\u{00e9}".repeat(SetupFailureLine::CAPACITY);
+        let line = line_for(&message);
+        assert!(line.len() <= SetupFailureLine::CAPACITY, "{}", line.len());
+        assert!(line.ends_with("...\n"), "{line:?}");
+        assert_eq!(line.matches('\n').count(), 1);
+        // Exactly full: no truncation marker.
+        let fits = "x".repeat(SetupFailureLine::MESSAGE_END - SetupFailureLine::PREFIX.len());
+        let line = line_for(&fits);
+        assert!(line.ends_with("x\n") && !line.contains("..."), "{line:?}");
+        let over = format!("{fits}y");
+        assert!(line_for(&over).ends_with("x...\n"));
     }
 }
 

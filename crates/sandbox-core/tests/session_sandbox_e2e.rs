@@ -1310,6 +1310,49 @@ async fn session_workspace_below_dev_shm_stays_writable() {
     );
 }
 
+/// A sandbox that cannot be set up does not run the command and says why on
+/// the captured stderr (`agent-harbor sandbox: ...`, as bubblewrap prints
+/// `bwrap: ...`), even with no `tracing` subscriber installed, as here.
+/// Before the fix the run ended with status 1 and empty output, which a
+/// caller could not tell apart from a command that exited 1 silently. The
+/// failure is provoked by removing the workspace after the configuration
+/// was validated (the workspace is bound again at every launch).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_setup_failure_is_reported_on_stderr() {
+    let mut log = TestLog::new("session_setup_failure_is_reported_on_stderr");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let sandbox = isolated_sandbox(workspace.path(), &[]);
+    let path = sandbox.config().writable_paths[0].clone();
+    std::fs::remove_dir(&path).expect("remove the workspace after validation");
+    let output = sandbox
+        .run(&sh("echo SHOULD_NOT_RUN"), Some(Duration::from_secs(60)))
+        .await
+        .expect("run");
+    log.record("run without its workspace", &output);
+    check!(
+        log,
+        !output.success() && !output.timed_out,
+        "the run must fail"
+    );
+    check!(
+        log,
+        !output.stdout_lossy().contains("SHOULD_NOT_RUN"),
+        "the command must not run"
+    );
+    let stderr = output.stderr_lossy();
+    check!(
+        log,
+        stderr.lines().any(
+            |l| l.starts_with("agent-harbor sandbox: ") && l.contains(&*path.to_string_lossy())
+        ),
+        "stderr must name the setup failure and the missing workspace {}",
+        path.display()
+    );
+}
+
 /// A command without a working directory starts in the workspace, not in
 /// the supervisor's directory: the test process runs from its crate
 /// directory under the hidden `/home`, and an inherited directory there
