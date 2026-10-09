@@ -1643,6 +1643,10 @@ jobs:
   build-windows-arm64:
     name: Build Windows installers (arm64)
     runs-on: eph-win-arm64
+    # No job-level timeout-minutes yet: no arm64 run has completed, so there is
+    # no successful duration to size one from, and the pre-build steps alone
+    # have taken up to ~230 min. The slow setup steps carry their own limits
+    # below. Revisit with a job-level limit once a successful run exists.
     env:
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
@@ -1744,10 +1748,12 @@ jobs:
           }
 
       - name: Install JS dependencies
+        timeout-minutes: 180
         shell: bash
         run: dev-exec node --dns-result-order=ipv4first .yarn/releases/yarn-4.13.0.cjs install --immutable
 
       - name: Verify MSVC and Windows SDK tools
+        timeout-minutes: 120
         shell: bash
         run: |
           echo "=== Verifying MSVC toolchain in dev-exec ==="
