@@ -332,13 +332,13 @@ loops/
 
 ---
 
-## 11. Extensions & Bundles (`extras/`)
+## 11. Extensions & Bundles (`extensions/`)
 
 Self-contained add-on bundles shipped with the standard library:
 
-| Bundle Path                 | Contents                                                     | Purpose                                                                                                                 |
-| :-------------------------- | :----------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------- |
-| `extras/figma-wireframing/` | `extra.toml`<br>`README.md`<br>`skills/figma-wireframing.md` | Built-in Figma wireframing extension providing MCP server definitions, credential requirements, and skill instructions. |
+| Bundle Path                     | Contents                                                     | Purpose                                                                                                                 |
+| :------------------------------ | :----------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------- |
+| `extensions/figma-wireframing/` | `extra.toml`<br>`README.md`<br>`skills/figma-wireframing.md` | Built-in Figma wireframing extension providing MCP server definitions, credential requirements, and skill instructions. |
 
 ---
 
