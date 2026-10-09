@@ -1,0 +1,56 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "review-conformance"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+publish = false
+description = """
+The behavioural conformance suite for `ah review`: what the command does that
+must keep working, pinned through its CLI surface only, so that the same suite
+runs unchanged against the Rust loop body today and against the ah-lib loop
+that replaces it (milestones/2026-09-28-ah-review-as-an-ah-lib-workflow).
+"""
+
+# The scripted reviewer agent. The SAME source file as review-harness's
+# `fake-claude-reviewer`, compiled under a second name so that this package's
+# tests can locate it through `CARGO_BIN_EXE_*` — Cargo exposes that variable
+# only for a package's own binaries — without a second copy of the shim to keep
+# in step with the first.
+[[bin]]
+name = "review-conformance-agent"
+path = "../review-harness/src/bin/fake_claude_reviewer.rs"
+test = false
+
+# The suite itself. `mod.rs` is the path the milestone file cites for both of
+# its verification entries, and the M2 entry
+# (`test_the_conformance_suite_passes_against_the_ah_lib_loop`) is meant to land
+# in the same file, pointed at the migrated command.
+[[test]]
+name = "review_conformance"
+path = "mod.rs"
+harness = true
+
+[dependencies]
+# Only the scripted agent binary above uses it.
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# `TestFilesystemCapabilities::privileged_zfs_daemon_socket_path`: the one place
+# that knows how to find a privileged snapshots daemon that actually authorizes
+# the test dataset, rather than merely one that answers.
+acp-client-runs-scenario = { path = "../acp-client-runs-scenario" }
+# The ZFS test-dataset locator (`test_config::zfs::dataset_path`,
+# `test_config::get_zfs_test_mount_point`), shared with every other suite that
+# needs the dataset `just create-test-filesystems` creates.
+ah-cli = { workspace = true }
+anyhow = { workspace = true }
+# A copy-on-write arm this host cannot run is RECORDED, so `just test-results`
+# shows it; it is never silently absent.
+ci-skip-tracker = { workspace = true }
+# `ah_binary_path` and the scripted agent's environment-variable names.
+review-harness = { path = "../review-harness" }
+serde_json = { workspace = true }
+tempfile = { workspace = true }

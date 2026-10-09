@@ -1771,6 +1771,7 @@ dependencies = [
  "ah-sandbox-linux",
  "async-trait",
  "chrono",
+ "nix 0.30.1",
  "regex",
  "sandbox-core",
  "serde",
@@ -15290,6 +15291,19 @@ dependencies = [
  "tiny-skia",
  "usvg",
  "zune-jpeg 0.4.21",
+]
+
+[[package]]
+name = "review-conformance"
+version = "0.1.0"
+dependencies = [
+ "acp-client-runs-scenario",
+ "ah-cli",
+ "anyhow",
+ "ci-skip-tracker",
+ "review-harness",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

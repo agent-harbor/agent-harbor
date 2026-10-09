@@ -70,6 +70,8 @@ uuid = { workspace = true }
 # Bwrap-Retirement M4 removes together with this dependency.
 [target.'cfg(target_os = "linux")'.dependencies]
 ah-sandbox-linux = { workspace = true }
+# `geteuid` for the native provisioner's workspace ownership check.
+nix = { workspace = true, features = ["user"] }
 sandbox-core = { workspace = true }
 # Lifecycle integration test opens an on-disk sqlite database via
 # ah-local-db; that dependency is already in `[dependencies]`.

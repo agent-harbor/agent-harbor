@@ -5,7 +5,8 @@
 //!
 //! - [`SandboxProvisioner`] is the contract the session manager
 //!   depends on: provision a sandbox for a profile and a materialized
-//!   workspace, tear it down again.
+//!   workspace, re-admit (adopt) a handle a session row persisted, tear
+//!   it down again.
 //! - `LinuxSandboxProvisioner` (Linux only) is the production
 //!   implementation, a thin adapter over sandbox-core's native session
 //!   sandboxes for the Wave F profiles.
@@ -28,7 +29,7 @@
 use ah_delegated_agent_workspace::MaterializedWorkspace;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -76,10 +77,161 @@ pub trait SandboxProvisioner: Send + Sync {
         workspace: &MaterializedWorkspace,
     ) -> Result<SandboxHandle, SandboxError>;
 
+    /// Re-admit a handle that a session row persisted, before the
+    /// session manager hands that row's handle out again.  The handle
+    /// may have been issued by this provisioner instance (it is still
+    /// live: adoption only verifies it) or by an earlier process whose
+    /// in-memory state is gone (adoption re-derives the sandbox from
+    /// the handle, so the session keeps working after a restart).
+    ///
+    /// The persisted row lives in the server's database and is
+    /// therefore input, not authority: an implementation must never
+    /// grant more than [`provision`](Self::provision) would have for
+    /// the same request, and fails closed on anything it cannot verify.
+    ///
+    /// * `sandbox_profile_id` - the profile the owning agent is
+    ///   configured with now; a handle issued for another profile is
+    ///   refused (a profile change takes effect, and a tampered handle
+    ///   cannot switch to a wider profile).
+    /// * `workspace_root` - the directory the caller materializes each
+    ///   session workspace in, as a direct child (the
+    ///   [`Materializer`](ah_delegated_agent_workspace::Materializer)
+    ///   layout); a handle naming a workspace anywhere else is refused.
+    ///
+    /// Adopting a handle that is already live, with the same fields,
+    /// is `Ok(())`.  On `Ok(())` the handle can be used until it is
+    /// torn down.
+    ///
+    /// Whether a session may still run is decided by its session row,
+    /// not here: a provisioner need not remember the handles it tore
+    /// down (that memory would grow with every session and would not
+    /// survive a restart anyway), so the caller adopts only the handles
+    /// of non-terminal rows and must not hand out an adopted handle
+    /// whose row turned terminal meanwhile.
+    async fn adopt(
+        &self,
+        handle: &SandboxHandle,
+        sandbox_profile_id: &str,
+        workspace_root: &Path,
+    ) -> Result<(), SandboxError>;
+
     /// Tear down a previously-provisioned sandbox.  Implementations
     /// should be idempotent: re-tearing-down an already-torn-down
     /// handle returns `Ok(())`.
     async fn teardown(&self, handle: &SandboxHandle) -> Result<(), SandboxError>;
+}
+
+/// Refuse a canonical session workspace that anyone but this process's
+/// effective user (or root) could replace.
+///
+/// The sandbox bind-mounts the workspace by path when each command
+/// starts, so the kernel resolves that path again at every launch,
+/// long after it was validated.  Whoever can rename the workspace
+/// directory or one of its ancestors could swap in a symlink between
+/// validation and launch and redirect the sandbox's only writable bind
+/// (for example to the server's own home directory).  Opening the
+/// workspace once and mounting it by file descriptor would close that
+/// window inside sandbox-core; until then this check limits it to
+/// principals that already hold the server's authority, in the manner
+/// of OpenSSH's `StrictModes`: the workspace must be owned by the
+/// effective user, and every ancestor by that user or root and not
+/// writable by group or others unless it is sticky (in a sticky
+/// directory such as `/tmp` only an entry's owner can rename it; see
+/// <https://man7.org/linux/man-pages/man2/rename.2.html>, `EPERM`).
+/// ACLs are not inspected.
+#[cfg(target_os = "linux")]
+fn ensure_workspace_is_not_replaceable(canonical: &Path) -> Result<(), SandboxError> {
+    use std::os::unix::fs::MetadataExt as _;
+    const GROUP_OR_OTHER_WRITE: u32 = 0o022;
+    const STICKY: u32 = 0o1000;
+    let euid = nix::unistd::geteuid().as_raw();
+    let metadata = |path: &Path| {
+        std::fs::symlink_metadata(path).map_err(|e| {
+            SandboxError::new(format!(
+                "session workspace {}: cannot inspect {}: {e}",
+                canonical.display(),
+                path.display()
+            ))
+        })
+    };
+    let workspace = metadata(canonical)?;
+    if workspace.uid() != euid {
+        return Err(SandboxError::new(format!(
+            "session workspace {} is owned by uid {}, not by this process's uid {euid}",
+            canonical.display(),
+            workspace.uid()
+        )));
+    }
+    for ancestor in canonical.ancestors().skip(1) {
+        let meta = metadata(ancestor)?;
+        if meta.uid() != euid && meta.uid() != 0 {
+            return Err(SandboxError::new(format!(
+                "session workspace {}: its ancestor {} is owned by uid {}, so that user could \
+                 replace the workspace",
+                canonical.display(),
+                ancestor.display(),
+                meta.uid()
+            )));
+        }
+        if meta.mode() & GROUP_OR_OTHER_WRITE != 0 && meta.mode() & STICKY == 0 {
+            return Err(SandboxError::new(format!(
+                "session workspace {}: its ancestor {} is writable by group or others (mode \
+                 {:o}) without the sticky bit, so they could replace the workspace",
+                canonical.display(),
+                ancestor.display(),
+                meta.mode() & 0o7777
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The canonical form of a persisted session workspace, verified to be
+/// an existing directory that is a direct child of the canonical
+/// `workspace_root` (where the materializer creates every session
+/// workspace) and that only this process's user can replace (see
+/// [`ensure_workspace_is_not_replaceable`]).  Shared by the
+/// provisioners' `adopt`; symlinks and `..` are resolved before the
+/// containment check, so neither can lead out of the root.
+#[cfg(target_os = "linux")]
+fn persisted_workspace_under_root(
+    workspace: &Path,
+    workspace_root: &Path,
+) -> Result<PathBuf, SandboxError> {
+    let canonical = std::fs::canonicalize(workspace).map_err(|e| {
+        SandboxError::new(format!(
+            "persisted sandbox workspace {} cannot be resolved: {e}",
+            workspace.display()
+        ))
+    })?;
+    if !canonical.is_dir() {
+        return Err(SandboxError::new(format!(
+            "persisted sandbox workspace {} is not a directory",
+            workspace.display()
+        )));
+    }
+    let root = std::fs::canonicalize(workspace_root).map_err(|e| {
+        SandboxError::new(format!(
+            "session workspace root {} cannot be resolved: {e}",
+            workspace_root.display()
+        ))
+    })?;
+    // A root of `/` would make every top-level directory a "session
+    // workspace".
+    if root == Path::new("/") {
+        return Err(SandboxError::new(
+            "the session workspace root cannot be the filesystem root",
+        ));
+    }
+    if canonical.parent() != Some(root.as_path()) {
+        return Err(SandboxError::new(format!(
+            "persisted sandbox workspace {} is not a session workspace directly under {}",
+            workspace.display(),
+            root.display()
+        )));
+    }
+    ensure_workspace_is_not_replaceable(&canonical)?;
+    Ok(canonical)
 }
 
 /// One recorded `provision` call.
@@ -88,6 +240,17 @@ pub struct ProvisionCall {
     /// The `sandbox_profile_id` requested.
     pub sandbox_profile_id: String,
     /// Workspace root the sandbox was asked to expose.
+    pub workspace_root: PathBuf,
+}
+
+/// One recorded `adopt` call.
+#[derive(Debug, Clone)]
+pub struct AdoptCall {
+    /// Handle id that was adopted.
+    pub handle_id: String,
+    /// The `sandbox_profile_id` the caller expected.
+    pub sandbox_profile_id: String,
+    /// The workspace root the caller materializes workspaces in.
     pub workspace_root: PathBuf,
 }
 
@@ -112,6 +275,7 @@ pub struct TeardownCall {
 #[derive(Default)]
 pub struct StubSandboxProvisioner {
     provisions: Mutex<Vec<ProvisionCall>>,
+    adoptions: Mutex<Vec<AdoptCall>>,
     teardowns: Mutex<Vec<TeardownCall>>,
 }
 
@@ -124,6 +288,11 @@ impl StubSandboxProvisioner {
     /// Recorded `provision` calls, in order.
     pub fn provisions(&self) -> Vec<ProvisionCall> {
         self.provisions.lock().unwrap().clone()
+    }
+
+    /// Recorded `adopt` calls, in order.
+    pub fn adoptions(&self) -> Vec<AdoptCall> {
+        self.adoptions.lock().unwrap().clone()
     }
 
     /// Recorded `teardown` calls, in order.
@@ -148,6 +317,30 @@ impl SandboxProvisioner for StubSandboxProvisioner {
             workspace_path: workspace.root.clone(),
             kind: "stub".to_string(),
         })
+    }
+
+    /// Records the call and accepts any handle of its own `stub` kind
+    /// (the stub enforces nothing, see the type documentation); a
+    /// handle of another provisioner is refused, as a real provisioner
+    /// would.
+    async fn adopt(
+        &self,
+        handle: &SandboxHandle,
+        sandbox_profile_id: &str,
+        workspace_root: &Path,
+    ) -> Result<(), SandboxError> {
+        self.adoptions.lock().unwrap().push(AdoptCall {
+            handle_id: handle.id.clone(),
+            sandbox_profile_id: sandbox_profile_id.to_string(),
+            workspace_root: workspace_root.to_path_buf(),
+        });
+        if handle.kind != "stub" {
+            return Err(SandboxError::new(format!(
+                "sandbox handle {} has kind {:?}, not one the stub provisioner issues",
+                handle.id, handle.kind
+            )));
+        }
+        Ok(())
     }
 
     async fn teardown(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
@@ -251,6 +444,29 @@ pub const LINUX_NATIVE_HANDLE_KIND_PREFIX: &str = "linux-native:";
 /// never gets the whole host tree, whose `/run` would hand it the
 /// host's container and virtualization daemon sockets.
 ///
+/// # Handles after a restart
+///
+/// Handles live in memory, but a session row persists its handle and
+/// outlives the process.  [`adopt`](SandboxProvisioner::adopt)
+/// re-derives the configuration of such a handle from what it carries
+/// (`kind` = `linux-native:<profile>` and the canonical
+/// `workspace_path`), as strictly as [`provision`](SandboxProvisioner::provision)
+/// derives it from a profile id and a workspace: the profile must be a
+/// Wave F profile and the one the caller expects, the workspace an
+/// existing canonical directory directly under the caller's workspace
+/// root and not live under another handle, the id a UUID.  The adopted
+/// handle then runs exactly the sandbox a fresh provision of that
+/// profile and workspace would; a handle that fails any check is
+/// refused and stays unusable.  Until a handle is adopted,
+/// [`Self::run`] refuses it.
+///
+/// # Workspace trust
+///
+/// The sandbox bind-mounts the workspace by path at every launch, so
+/// both [`provision`](SandboxProvisioner::provision) and `adopt` refuse
+/// a workspace that a user other than the server's (or root) could
+/// replace in the meantime (see `ensure_workspace_is_not_replaceable`).
+///
 /// # Teardown
 ///
 /// [`teardown`](SandboxProvisioner::teardown) retires the handle so no
@@ -258,39 +474,98 @@ pub const LINUX_NATIVE_HANDLE_KIND_PREFIX: &str = "linux-native:";
 /// still running in it (each such [`Self::run`] returns an error), and
 /// returns only once every one of those runs has sent its sandbox
 /// `SIGKILL` (a run still starting its sandbox finishes the launch
-/// first, so no sandbox escapes the kill).  The kill reaches the
-/// sandbox's PID-namespace init and its process group; the kernel then
-/// takes every process of the namespace down and sandbox-core's
-/// supervisor thread reaps the sandbox asynchronously, so the
-/// processes are gone moments after teardown returns rather than
-/// strictly before.  The sandbox's mounts live only in its own mount
-/// namespace and nothing is created on the host.  Teardown is
-/// idempotent, and a handle this provisioner does not hold (never
-/// provisioned here, already torn down, or persisted by an earlier
-/// process) tears down as `Ok(())`; a second teardown racing the first
-/// returns at once, without waiting for the first one's kills.
+/// first, so no sandbox escapes the kill).  That holds for every
+/// teardown call of the handle, including one racing the first: it
+/// waits for the same kills.  The kill reaches the sandbox's
+/// PID-namespace init and its process group; the kernel then takes
+/// every process of the namespace down and sandbox-core's supervisor
+/// thread reaps the sandbox asynchronously, so the processes are gone
+/// moments after teardown returns rather than strictly before.  The
+/// sandbox's mounts live only in its own mount namespace and nothing is
+/// created on the host.  Teardown is idempotent, and a handle this
+/// provisioner does not hold (never provisioned or adopted here) tears
+/// down as `Ok(())`.  A handle whose id is live but whose other fields
+/// differ is refused, so a forged handle cannot tear down another
+/// session's sandbox.
 ///
-/// Handles are held in memory only: after a restart a persisted handle
-/// is no longer live and [`Self::run`] refuses it (fail closed) until
-/// the session is provisioned again.
+/// Once its teardown completes, a handle is forgotten, so the
+/// provisioner's memory is bounded by the live sessions rather than
+/// growing with every session it ever served.  Whether a torn-down
+/// session may be adopted again is the session row's decision (see
+/// [`SandboxProvisioner::adopt`]); while a teardown is still running,
+/// adoption of the handle is refused.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 pub struct LinuxSandboxProvisioner {
-    /// Live handles by handle id.
-    live: Mutex<std::collections::HashMap<String, std::sync::Arc<NativeSession>>>,
+    /// The handles provisioned or adopted here whose teardown has not
+    /// completed.
+    handles: Mutex<std::collections::HashMap<String, HandleSlot>>,
+}
+
+/// What a [`LinuxSandboxProvisioner`] knows about one handle id.
+#[cfg(target_os = "linux")]
+enum HandleSlot {
+    /// Provisioned or adopted, and not torn down: commands may run.
+    Live(std::sync::Arc<NativeSession>),
+    /// A teardown has started; commands may still be being killed.
+    /// Every teardown of the handle waits on the session's `in_flight`
+    /// lock, which is the shared completion signal of those kills; the
+    /// first to be granted it removes the slot.
+    Retiring(std::sync::Arc<NativeSession>),
 }
 
 /// One provisioned handle.
 #[cfg(target_os = "linux")]
 struct NativeSession {
+    /// The handle's `kind` (`linux-native:<profile>`).
+    kind: String,
     /// The validated configuration every command of the handle runs in.
     sandbox: sandbox_core::SessionSandbox,
     /// Set once by `teardown`; running commands watch it.
     torn_down: tokio::sync::watch::Sender<bool>,
-    /// Held shared by every running command and exclusively by
+    /// Held shared by every running command and exclusively by each
     /// `teardown`, which therefore returns only after every command
     /// has released (killed) its sandbox.
     in_flight: tokio::sync::RwLock<()>,
+}
+
+#[cfg(target_os = "linux")]
+impl NativeSession {
+    fn new(kind: String, sandbox: sandbox_core::SessionSandbox) -> Self {
+        let (torn_down, _) = tokio::sync::watch::channel(false);
+        Self {
+            kind,
+            sandbox,
+            torn_down,
+            in_flight: tokio::sync::RwLock::new(()),
+        }
+    }
+
+    /// The canonical workspace, the only writable path.
+    fn workspace(&self) -> &std::path::Path {
+        &self.sandbox.config().writable_paths[0]
+    }
+
+    /// Refuse `handle` unless its fields are the ones this session was
+    /// issued with: a handle whose fields were altered must not run in,
+    /// tear down or be adopted as another session's sandbox.
+    fn check_matches(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
+        if handle.kind != self.kind {
+            return Err(SandboxError::new(format!(
+                "sandbox handle {} has kind {:?}, but it was issued as {:?}",
+                handle.id, handle.kind, self.kind
+            )));
+        }
+        if handle.workspace_path != self.workspace() {
+            return Err(SandboxError::new(format!(
+                "sandbox handle {} names workspace {}, but it was provisioned for {}",
+                handle.id,
+                handle.workspace_path.display(),
+                self.workspace().display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Wrap a sandbox-core error with what the provisioner was doing.
@@ -332,6 +607,80 @@ impl LinuxSandboxProvisioner {
         ))
     }
 
+    /// Re-derive the sandbox of a persisted `handle` (see "Handles
+    /// after a restart" on the type), refusing anything a fresh
+    /// [`provision`](SandboxProvisioner::provision) of
+    /// `sandbox_profile_id` for a workspace under `workspace_root`
+    /// would not have issued.
+    fn sandbox_for_persisted_handle(
+        handle: &SandboxHandle,
+        sandbox_profile_id: &str,
+        workspace_root: &std::path::Path,
+    ) -> Result<sandbox_core::SessionSandbox, SandboxError> {
+        let refuse = |why: String| {
+            SandboxError::new(format!(
+                "refusing to adopt sandbox handle {:?}: {why}",
+                handle.id
+            ))
+        };
+        // Issued ids are hyphenated lower-case UUIDs.
+        if uuid::Uuid::parse_str(&handle.id)
+            .map_or(true, |id| id.hyphenated().to_string() != handle.id)
+        {
+            return Err(refuse(
+                "its id is not a UUID this provisioner issues".into(),
+            ));
+        }
+        let profile =
+            handle.kind.strip_prefix(LINUX_NATIVE_HANDLE_KIND_PREFIX).ok_or_else(|| {
+                refuse(format!(
+                    "its kind {:?} is not {LINUX_NATIVE_HANDLE_KIND_PREFIX:?}<profile>",
+                    handle.kind
+                ))
+            })?;
+        if profile != sandbox_profile_id {
+            return Err(refuse(format!(
+                "it was issued for sandbox profile {profile:?}, but the session's agent is \
+                 configured with {sandbox_profile_id:?}"
+            )));
+        }
+        // An unknown profile is refused here with the actionable error.
+        let config = Self::config_for_profile(profile, &handle.workspace_path)
+            .map_err(|e| refuse(e.message))?;
+        let workspace = persisted_workspace_under_root(&handle.workspace_path, workspace_root)
+            .map_err(|e| refuse(e.message))?;
+        // Handles carry the canonical path; anything else was not issued
+        // by `provision`.
+        if workspace != handle.workspace_path {
+            return Err(refuse(format!(
+                "its workspace {} is not canonical (it resolves to {})",
+                handle.workspace_path.display(),
+                workspace.display()
+            )));
+        }
+        let sandbox = sandbox_core::SessionSandbox::new(config).map_err(|e| {
+            sandbox_core_error(
+                format_args!(
+                    "refusing to adopt sandbox handle {:?}: sandbox profile {profile:?} for \
+                     workspace {}",
+                    handle.id,
+                    handle.workspace_path.display()
+                ),
+                e,
+            )
+        })?;
+        // `SessionSandbox::new` canonicalizes the workspace again; a
+        // directory swapped for a symlink since the check above shows
+        // up here.
+        if sandbox.config().writable_paths[0] != handle.workspace_path {
+            return Err(refuse(format!(
+                "its workspace {} changed while it was being adopted",
+                handle.workspace_path.display()
+            )));
+        }
+        Ok(sandbox)
+    }
+
     /// The validated configuration a live handle runs its commands in
     /// (workspace canonicalized).
     pub fn config(
@@ -341,9 +690,13 @@ impl LinuxSandboxProvisioner {
         Ok(self.live_session(handle)?.sandbox.config().clone())
     }
 
-    /// Whether `handle` is live (provisioned here and not torn down).
+    /// Whether `handle` is live (provisioned or adopted here and not
+    /// torn down).
     pub fn is_live(&self, handle: &SandboxHandle) -> bool {
-        self.lock_live().contains_key(&handle.id)
+        matches!(
+            self.lock_handles().get(&handle.id),
+            Some(HandleSlot::Live(_))
+        )
     }
 
     /// Run `command` in a fresh sandbox of `handle` to completion and
@@ -410,39 +763,39 @@ impl LinuxSandboxProvisioner {
     }
 
     /// The live session of `handle`, checked against the handle's
-    /// workspace (a handle whose fields were altered must not run in
-    /// another session's sandbox).
+    /// other fields.
     fn live_session(
         &self,
         handle: &SandboxHandle,
     ) -> Result<std::sync::Arc<NativeSession>, SandboxError> {
-        let session = self.lock_live().get(&handle.id).cloned().ok_or_else(|| {
-            SandboxError::new(format!(
-                "sandbox handle {} is not live in this provisioner (never provisioned \
-                 here, already torn down, or persisted by an earlier process)",
-                handle.id
-            ))
-        })?;
-        let workspace = &session.sandbox.config().writable_paths[0];
-        if handle.workspace_path != *workspace {
-            return Err(SandboxError::new(format!(
-                "sandbox handle {} names workspace {}, but it was provisioned for {}",
-                handle.id,
-                handle.workspace_path.display(),
-                workspace.display()
-            )));
-        }
+        let session = match self.lock_handles().get(&handle.id) {
+            Some(HandleSlot::Live(session)) => std::sync::Arc::clone(session),
+            Some(HandleSlot::Retiring(_)) => {
+                return Err(SandboxError::new(format!(
+                    "sandbox handle {} is not live: it is being torn down",
+                    handle.id
+                )));
+            }
+            None => {
+                return Err(SandboxError::new(format!(
+                    "sandbox handle {} is not live in this provisioner (never provisioned \
+                     or adopted here, torn down, or persisted by an earlier process and not \
+                     adopted)",
+                    handle.id
+                )));
+            }
+        };
+        session.check_matches(handle)?;
         Ok(session)
     }
 
-    fn lock_live(
+    fn lock_handles(
         &self,
-    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, std::sync::Arc<NativeSession>>>
-    {
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, HandleSlot>> {
         // A poisoned lock only means another thread panicked while
         // holding it; the map itself is always consistent (single
-        // insert/remove operations).
-        self.live.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        // insert/replace operations).
+        self.handles.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 
@@ -467,38 +820,109 @@ impl SandboxProvisioner for LinuxSandboxProvisioner {
                 e,
             )
         })?;
-        // The workspace is bind-mounted at its canonical path, which is
-        // where commands inside the sandbox find it.
-        let workspace_path = sandbox.config().writable_paths[0].clone();
-        let id = uuid::Uuid::now_v7().to_string();
-        let (torn_down, _) = tokio::sync::watch::channel(false);
-        self.lock_live().insert(
-            id.clone(),
-            std::sync::Arc::new(NativeSession {
-                sandbox,
-                torn_down,
-                in_flight: tokio::sync::RwLock::new(()),
-            }),
-        );
-        tracing::debug!(handle = %id, profile = sandbox_profile_id, "native sandbox provisioned");
-        Ok(SandboxHandle {
-            id,
-            workspace_path,
+        ensure_workspace_is_not_replaceable(&sandbox.config().writable_paths[0])?;
+        let handle = SandboxHandle {
+            id: uuid::Uuid::now_v7().to_string(),
+            // The workspace is bind-mounted at its canonical path, which
+            // is where commands inside the sandbox find it.
+            workspace_path: sandbox.config().writable_paths[0].clone(),
             kind: format!("{LINUX_NATIVE_HANDLE_KIND_PREFIX}{sandbox_profile_id}"),
-        })
+        };
+        self.lock_handles().insert(
+            handle.id.clone(),
+            HandleSlot::Live(std::sync::Arc::new(NativeSession::new(
+                handle.kind.clone(),
+                sandbox,
+            ))),
+        );
+        tracing::debug!(handle = %handle.id, profile = sandbox_profile_id, "native sandbox provisioned");
+        Ok(handle)
+    }
+
+    async fn adopt(
+        &self,
+        handle: &SandboxHandle,
+        sandbox_profile_id: &str,
+        workspace_root: &Path,
+    ) -> Result<(), SandboxError> {
+        // Validate in full even for a live handle, so adoption of a live
+        // handle refuses exactly what adoption after a restart refuses.
+        let sandbox =
+            Self::sandbox_for_persisted_handle(handle, sandbox_profile_id, workspace_root)?;
+        let mut handles = self.lock_handles();
+        match handles.get(&handle.id) {
+            Some(HandleSlot::Live(session)) => session.check_matches(handle),
+            Some(HandleSlot::Retiring(_)) => Err(SandboxError::new(format!(
+                "refusing to adopt sandbox handle {:?}: it is being torn down",
+                handle.id
+            ))),
+            None => {
+                // Two handles must never share a workspace (each session
+                // owns its own); only a tampered row could ask for it.
+                let workspace = &sandbox.config().writable_paths[0];
+                if let Some((other, _)) = handles.iter().find(|(_, slot)| {
+                    let (HandleSlot::Live(session) | HandleSlot::Retiring(session)) = slot;
+                    session.workspace() == workspace
+                }) {
+                    return Err(SandboxError::new(format!(
+                        "refusing to adopt sandbox handle {:?}: its workspace {} is in use by \
+                         sandbox handle {other:?}",
+                        handle.id,
+                        workspace.display()
+                    )));
+                }
+                handles.insert(
+                    handle.id.clone(),
+                    HandleSlot::Live(std::sync::Arc::new(NativeSession::new(
+                        handle.kind.clone(),
+                        sandbox,
+                    ))),
+                );
+                tracing::debug!(handle = %handle.id, kind = %handle.kind, "native sandbox handle adopted");
+                Ok(())
+            }
+        }
     }
 
     async fn teardown(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
-        // Removing the handle first stops new commands from finding it.
-        let Some(session) = self.lock_live().remove(&handle.id) else {
-            return Ok(());
+        let session = {
+            let mut handles = self.lock_handles();
+            match handles.get(&handle.id) {
+                None => return Ok(()),
+                // Another teardown is killing the runs; wait for the
+                // same kills below.
+                Some(HandleSlot::Retiring(session)) => std::sync::Arc::clone(session),
+                Some(HandleSlot::Live(session)) => {
+                    session.check_matches(handle)?;
+                    let session = std::sync::Arc::clone(session);
+                    // Retiring first stops new commands from finding it.
+                    handles.insert(
+                        handle.id.clone(),
+                        HandleSlot::Retiring(std::sync::Arc::clone(&session)),
+                    );
+                    session.torn_down.send_replace(true);
+                    session
+                }
+            }
         };
-        session.torn_down.send_replace(true);
         // Running commands observe the flag, drop (kill) their sandbox
         // and release their shared hold; a command between lookup and
         // spawn finds the flag set once it holds the lock.  The write
-        // lock is granted once every hold is released.
+        // lock is granted once every hold is released, to each teardown
+        // of the handle in turn.
         let _drained = session.in_flight.write().await;
+        // Whichever teardown gets here first forgets the handle (the one
+        // that started the kills may have been cancelled meanwhile).
+        // Only this session's slot is removed: once it is gone, the id
+        // may have been adopted again, as a new session.
+        let mut handles = self.lock_handles();
+        if matches!(
+            handles.get(&handle.id),
+            Some(HandleSlot::Retiring(retiring)) if std::sync::Arc::ptr_eq(retiring, &session)
+        ) {
+            handles.remove(&handle.id);
+        }
+        drop(handles);
         tracing::debug!(handle = %handle.id, "native sandbox torn down");
         Ok(())
     }
@@ -584,6 +1008,41 @@ impl SandboxProvisioner for LinuxBwrapSandboxProvisioner {
             workspace_path: workspace.root.clone(),
             kind: format!("linux-bwrap:{sandbox_profile_id}"),
         })
+    }
+
+    /// The bwrap provisioner keeps no per-handle sandbox state (each
+    /// command builds its `bwrap` invocation from the profile), so a
+    /// persisted handle is accepted once it is shown to be one
+    /// `provision` would have issued: kind `linux-bwrap:<profile>` for
+    /// the expected Wave F profile, and a workspace directly under the
+    /// caller's workspace root.
+    async fn adopt(
+        &self,
+        handle: &SandboxHandle,
+        sandbox_profile_id: &str,
+        workspace_root: &Path,
+    ) -> Result<(), SandboxError> {
+        let refuse = |why: String| {
+            SandboxError::new(format!(
+                "refusing to adopt sandbox handle {:?}: {why}",
+                handle.id
+            ))
+        };
+        let expected_kind = format!("linux-bwrap:{sandbox_profile_id}");
+        if handle.kind != expected_kind {
+            return Err(refuse(format!(
+                "its kind {:?} is not {expected_kind:?}",
+                handle.kind
+            )));
+        }
+        Self::policy_for_profile(sandbox_profile_id, &handle.workspace_path)
+            .map_err(|e| refuse(e.message))?;
+        persisted_workspace_under_root(&handle.workspace_path, workspace_root)
+            .map_err(|e| refuse(e.message))?;
+        if self.handles_retired.lock().unwrap().contains(&handle.id) {
+            return Err(refuse("it was torn down".into()));
+        }
+        Ok(())
     }
 
     async fn teardown(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
@@ -673,6 +1132,7 @@ mod linux_native_tests {
     use sandbox_core::{
         SandboxOutput, SessionCommand, SessionNetwork, SessionSandboxConfig, default_readable_paths,
     };
+    use std::future::Future as _;
     use std::io::Write as _;
     use std::path::Path;
     use std::sync::Arc;
@@ -1248,5 +1708,547 @@ mod linux_native_tests {
         let err = provisioner.run(&altered, &sh("true"), None).await.unwrap_err();
         assert!(err.message.contains("provisioned for"), "{err}");
         provisioner.teardown(&handle).await.expect("teardown");
+    }
+
+    /// A session workspace the way the materializer lays it out: a
+    /// fresh directory directly under `root`.
+    fn session_workspace(root: &Path) -> MaterializedWorkspace {
+        let dir = root.join(uuid::Uuid::now_v7().to_string());
+        std::fs::create_dir(&dir).expect("create session workspace");
+        MaterializedWorkspace {
+            root: dir,
+            ..MaterializedWorkspace::default()
+        }
+    }
+
+    /// The boundary facts a probe reported (its marker lines), for
+    /// comparing two runs.
+    fn probe_facts(stdout: &str) -> Vec<String> {
+        stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// A handle persisted by one provisioner instance is served by a
+    /// fresh instance (a process restart) once adopted, with exactly
+    /// the boundary it had: the same configuration, and a probe that
+    /// reports the same facts (workspace writable and shared with the
+    /// host, `/nix` read-only, the host file outside the read view
+    /// hidden, only loopback, and the profile's resolution rules).
+    /// Before adoption the fresh instance refuses the handle; adoption
+    /// is idempotent; a handle torn down after adoption is forgotten
+    /// (not live, refused by `run`), and whether it may be adopted
+    /// again is left to its session row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_persisted_handle_is_adopted_after_restart_with_an_identical_boundary() {
+        let mut log = TestLog::new(
+            "native_persisted_handle_is_adopted_after_restart_with_an_identical_boundary",
+        );
+        let root = tempfile::TempDir::new().expect("workspace root");
+        let host_marker = host_marker_outside_read_view();
+        for (profile, resolved) in [
+            (DEFAULT_TIGHT_PROFILE, None),
+            (MASTODON_EGRESS_PROFILE, Some("mastodon.social")),
+        ] {
+            let token = unique_token();
+            let probe = sh(&boundary_probe(&token, host_marker.path()));
+            let ws = session_workspace(root.path());
+
+            // The first "process": provision, run, persist the handle.
+            let first = LinuxSandboxProvisioner::new();
+            let issued = first.provision(profile, &ws).await.expect("provision");
+            let issued_config = first.config(&issued).expect("config");
+            let before = first
+                .run(&issued, &probe, Some(Duration::from_secs(60)))
+                .await
+                .expect("run probe before the restart");
+            log.record(&format!("{profile} before restart"), &before);
+            let persisted = encode_handle(&issued).expect("encode handle");
+            drop(first);
+
+            // The second "process" knows only the persisted bytes.
+            let second = LinuxSandboxProvisioner::new();
+            let handle = decode_handle(&persisted).expect("decode handle");
+            assert_eq!(handle, issued);
+            let err = second.run(&handle, &probe, None).await.unwrap_err();
+            check!(
+                log,
+                err.message.contains("not adopted"),
+                "{profile}: a fresh provisioner must refuse an unadopted handle: {err}"
+            );
+            second.adopt(&handle, profile, root.path()).await.expect("adopt after restart");
+            check!(
+                log,
+                second.is_live(&handle),
+                "{profile}: adopted handle is live"
+            );
+            second
+                .adopt(&handle, profile, root.path())
+                .await
+                .expect("adoption is idempotent");
+            check!(
+                log,
+                second.config(&handle).expect("config") == issued_config,
+                "{profile}: the adopted configuration differs from the provisioned one"
+            );
+
+            let after = second
+                .run(&handle, &probe, Some(Duration::from_secs(60)))
+                .await
+                .expect("run probe after the restart");
+            log.record(&format!("{profile} after restart"), &after);
+            let stdout = after.stdout_lossy();
+            check!(log, after.success(), "{profile}: the probe must succeed");
+            check!(
+                log,
+                probe_facts(&stdout) == probe_facts(&before.stdout_lossy()),
+                "{profile}: the boundary changed across the restart"
+            );
+            check!(
+                log,
+                stdout.contains("WS_WROTE"),
+                "{profile}: workspace writable"
+            );
+            check!(
+                log,
+                stdout.contains("NIX_DENIED"),
+                "{profile}: /nix read-only"
+            );
+            check!(
+                log,
+                stdout.contains("ETC_VISIBLE") && stdout.contains("HOST_HIDDEN"),
+                "{profile}: only bubblewrap's read view may be visible"
+            );
+            let ifaces: Vec<&str> = stdout.lines().filter(|l| l.starts_with("IFACE ")).collect();
+            check!(
+                log,
+                ifaces == ["IFACE lo"],
+                "{profile}: only loopback: {ifaces:?}"
+            );
+            for host in ["mastodon.social", "example.com"] {
+                let expect_resolved = resolved == Some(host);
+                check!(
+                    log,
+                    stdout.lines().any(|l| l.starts_with(&format!("RESOLVED {host} 127.0.0.1")))
+                        == expect_resolved
+                        && stdout.contains(&format!("UNRESOLVED {host}")) != expect_resolved,
+                    "{profile}: {host} must {}resolve",
+                    if expect_resolved { "" } else { "not " }
+                );
+            }
+            check!(
+                log,
+                std::fs::read_to_string(ws.root.join("probe.txt")).is_ok_and(|s| s == "ok\n"),
+                "{profile}: the workspace write must reach the host"
+            );
+
+            second.teardown(&handle).await.expect("teardown");
+            let err = second.run(&handle, &probe, None).await.unwrap_err();
+            check!(
+                log,
+                err.message.contains("not live") && !second.is_live(&handle),
+                "{profile}: a torn-down handle must not run: {err}"
+            );
+            check!(
+                log,
+                second.lock_handles().is_empty(),
+                "{profile}: a torn-down handle must be forgotten"
+            );
+            check!(
+                log,
+                host_processes_with(&token).is_empty(),
+                "{profile}: no sandbox process may outlive teardown"
+            );
+        }
+    }
+
+    /// Adoption fails closed on every persisted handle a fresh
+    /// `provision` would not have issued for the expected profile and
+    /// a workspace directly under the workspace root, and a refused
+    /// handle stays unusable.  An id that is live cannot be adopted,
+    /// run or torn down with different fields (a forged handle cannot
+    /// reach another session's sandbox).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_adopt_refuses_tampered_handles() {
+        let root = tempfile::TempDir::new().expect("workspace root");
+        let root_path = std::fs::canonicalize(root.path()).expect("canonical root");
+        let outside = tempfile::TempDir::new().expect("directory outside the root");
+        let ws = session_workspace(&root_path);
+        let other_ws = session_workspace(&root_path);
+        let handle = LinuxSandboxProvisioner::new()
+            .provision(DEFAULT_TIGHT_PROFILE, &ws)
+            .await
+            .expect("provision");
+
+        let nested = root_path.join("nested").join("ws");
+        std::fs::create_dir_all(&nested).expect("nested workspace");
+        let file = root_path.join("a-file");
+        std::fs::write(&file, "x").expect("file under the root");
+        let link_inside = root_path.join("link-inside");
+        std::os::unix::fs::symlink(&handle.workspace_path, &link_inside).expect("symlink");
+        let link_outside = root_path.join("link-outside");
+        std::os::unix::fs::symlink(outside.path(), &link_outside).expect("symlink");
+        let ws_name = handle.workspace_path.file_name().expect("workspace name").to_owned();
+        let dotted = handle.workspace_path.join("..").join(&ws_name);
+
+        // The same id in other spellings `Uuid::parse_str` accepts.
+        let parsed_id = uuid::Uuid::parse_str(&handle.id).expect("issued id is a UUID");
+        let simple_id = parsed_id.simple().to_string();
+        let urn_id = parsed_id.urn().to_string();
+        let with_kind = |kind: &str| SandboxHandle {
+            kind: kind.to_string(),
+            ..handle.clone()
+        };
+        let with_workspace = |path: &Path| SandboxHandle {
+            workspace_path: path.to_path_buf(),
+            ..handle.clone()
+        };
+        let with_id = |id: &str| SandboxHandle {
+            id: id.to_string(),
+            ..handle.clone()
+        };
+        // Handles a fresh provision would not have issued, adopted for
+        // the profile and root the genuine handle was issued for.
+        let not_native = "is not \"linux-native:\"<profile>";
+        let other_profile = "issued for sandbox profile";
+        let not_under = "directly under";
+        let not_canonical = "not canonical";
+        let not_uuid = "not a UUID";
+        let tampered: Vec<(&str, SandboxHandle, &str)> = vec![
+            (
+                "bwrap kind",
+                with_kind("linux-bwrap:default-tight"),
+                not_native,
+            ),
+            (
+                "prefix case",
+                with_kind("Linux-Native:default-tight"),
+                not_native,
+            ),
+            ("empty profile", with_kind("linux-native:"), other_profile),
+            (
+                "widened profile",
+                with_kind("linux-native:mastodon-egress"),
+                other_profile,
+            ),
+            (
+                "padded profile",
+                with_kind("linux-native:default-tight "),
+                other_profile,
+            ),
+            (
+                "outside the root",
+                with_workspace(outside.path()),
+                not_under,
+            ),
+            ("the root itself", with_workspace(&root_path), not_under),
+            ("nested under the root", with_workspace(&nested), not_under),
+            (
+                "missing",
+                with_workspace(&root_path.join("absent")),
+                "cannot be resolved",
+            ),
+            ("a file", with_workspace(&file), "not a directory"),
+            (
+                "symlink to the workspace",
+                with_workspace(&link_inside),
+                not_canonical,
+            ),
+            (
+                "symlink out of the root",
+                with_workspace(&link_outside),
+                not_under,
+            ),
+            ("dot-dot path", with_workspace(&dotted), not_canonical),
+            (
+                "relative path",
+                with_workspace(Path::new(&ws_name)),
+                "cannot be resolved",
+            ),
+            ("id not a UUID", with_id("never-issued"), not_uuid),
+            ("simple-form UUID", with_id(&simple_id), not_uuid),
+            ("URN-form UUID", with_id(&urn_id), not_uuid),
+        ];
+        let mut cases: Vec<(&str, SandboxHandle, &str, PathBuf, &str)> = tampered
+            .into_iter()
+            .map(|(case, h, expected)| {
+                (case, h, DEFAULT_TIGHT_PROFILE, root_path.clone(), expected)
+            })
+            .collect();
+        // The genuine handle, adopted with a request it does not fit.
+        cases.extend([
+            (
+                "other root",
+                handle.clone(),
+                DEFAULT_TIGHT_PROFILE,
+                outside.path().to_path_buf(),
+                not_under,
+            ),
+            (
+                "filesystem root as the workspace root",
+                with_workspace(Path::new("/tmp")),
+                DEFAULT_TIGHT_PROFILE,
+                PathBuf::from("/"),
+                "cannot be the filesystem root",
+            ),
+            (
+                "missing root",
+                handle.clone(),
+                DEFAULT_TIGHT_PROFILE,
+                root_path.join("none"),
+                "session workspace root",
+            ),
+            (
+                "profile changed",
+                handle.clone(),
+                MASTODON_EGRESS_PROFILE,
+                root_path.clone(),
+                "configured with \"mastodon-egress\"",
+            ),
+            (
+                "unknown profile",
+                with_kind("linux-native:nope"),
+                "nope",
+                root_path.clone(),
+                "unknown sandbox profile",
+            ),
+        ]);
+
+        let provisioner = LinuxSandboxProvisioner::new();
+
+        for (case, tampered, profile, workspace_root, expected) in &cases {
+            let err = provisioner
+                .adopt(tampered, profile, workspace_root)
+                .await
+                .expect_err(&format!("{case}: adoption must be refused"));
+            assert!(
+                err.message.contains("refusing to adopt") && err.message.contains(expected),
+                "{case}: expected an error mentioning {expected:?}: {err}"
+            );
+            assert!(
+                !provisioner.is_live(tampered),
+                "{case}: refused handle is live"
+            );
+            let err = provisioner.run(tampered, &sh("true"), None).await.unwrap_err();
+            assert!(
+                err.message.contains("not live"),
+                "{case}: refused handle runs: {err}"
+            );
+        }
+
+        // The genuine handle is still adoptable after every refusal.
+        provisioner
+            .adopt(&handle, DEFAULT_TIGHT_PROFILE, &root_path)
+            .await
+            .expect("adopt the genuine handle");
+
+        // Its workspace is in use now: another id naming it is refused,
+        // even though everything else about that handle is valid.
+        let same_workspace = with_id(&uuid::Uuid::now_v7().to_string());
+        let err = provisioner
+            .adopt(&same_workspace, DEFAULT_TIGHT_PROFILE, &root_path)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("is in use by sandbox handle"), "{err}");
+        assert!(!provisioner.is_live(&same_workspace));
+
+        // Its id is live now: other fields under that id are refused,
+        // whether adopted, run or torn down.
+        let other_workspace = with_workspace(&other_ws.root);
+        let err = provisioner
+            .adopt(&other_workspace, DEFAULT_TIGHT_PROFILE, &root_path)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("provisioned for"), "{err}");
+        let other_profile = with_kind("linux-native:mastodon-egress");
+        let err = provisioner
+            .adopt(&other_profile, MASTODON_EGRESS_PROFILE, &root_path)
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("issued as"), "{err}");
+        let err = provisioner.run(&other_profile, &sh("true"), None).await.unwrap_err();
+        assert!(err.message.contains("issued as"), "{err}");
+        let err = provisioner.teardown(&other_workspace).await.unwrap_err();
+        assert!(err.message.contains("provisioned for"), "{err}");
+        assert!(
+            provisioner.is_live(&handle),
+            "a forged teardown must not retire the handle"
+        );
+        assert_eq!(
+            provisioner.config(&handle).expect("config"),
+            LinuxSandboxProvisioner::config_for_profile(
+                DEFAULT_TIGHT_PROFILE,
+                &handle.workspace_path
+            )
+            .expect("profile config")
+        );
+        provisioner.teardown(&handle).await.expect("teardown");
+    }
+
+    /// A workspace whose ancestor another user could write (and so
+    /// rename the workspace and swap in a symlink before the next
+    /// launch bind-mounts it) is refused by both `provision` and
+    /// `adopt`; the sticky bit, which stops others renaming entries they
+    /// do not own, makes the same mode acceptable.  The tempdir is the
+    /// only ancestor whose mode the test changes; it is created by this
+    /// process's user, as the materializer's root is.
+    #[tokio::test]
+    async fn native_workspace_replaceable_by_other_users_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::TempDir::new().expect("workspace root");
+        let root_path = std::fs::canonicalize(root.path()).expect("canonical root");
+        let set_mode = |mode: u32| {
+            std::fs::set_permissions(&root_path, std::fs::Permissions::from_mode(mode))
+                .expect("chmod workspace root");
+        };
+        let ws = session_workspace(&root_path);
+        let handle = LinuxSandboxProvisioner::new()
+            .provision(DEFAULT_TIGHT_PROFILE, &ws)
+            .await
+            .expect("provision under a private root");
+
+        for mode in [0o777, 0o770, 0o757] {
+            set_mode(mode);
+            let err = LinuxSandboxProvisioner::new()
+                .provision(DEFAULT_TIGHT_PROFILE, &session_workspace(&root_path))
+                .await
+                .expect_err(&format!("mode {mode:o}: provision must be refused"));
+            assert!(
+                err.message.contains("writable by group or others"),
+                "mode {mode:o}: {err}"
+            );
+            let provisioner = LinuxSandboxProvisioner::new();
+            let err = provisioner
+                .adopt(&handle, DEFAULT_TIGHT_PROFILE, &root_path)
+                .await
+                .expect_err(&format!("mode {mode:o}: adoption must be refused"));
+            assert!(
+                err.message.contains("refusing to adopt")
+                    && err.message.contains("writable by group or others"),
+                "mode {mode:o}: {err}"
+            );
+            assert!(!provisioner.is_live(&handle), "mode {mode:o}");
+        }
+
+        set_mode(0o1777);
+        let provisioner = LinuxSandboxProvisioner::new();
+        provisioner
+            .adopt(&handle, DEFAULT_TIGHT_PROFILE, &root_path)
+            .await
+            .expect("a sticky root is accepted");
+        provisioner
+            .provision(DEFAULT_TIGHT_PROFILE, &session_workspace(&root_path))
+            .await
+            .expect("provision under a sticky root");
+        set_mode(0o700);
+    }
+
+    /// Every teardown of a handle waits for the kills, not only the
+    /// first: a second teardown that starts while the first is still
+    /// waiting for a running command returns only once that command has
+    /// killed its sandbox.
+    ///
+    /// The interleaving is made deterministic on a current-thread
+    /// runtime: the first teardown is polled once by hand (it retires
+    /// the handle, signals the run and waits), then spawned; the second
+    /// runs on the test task.  Until the test task yields, nothing else
+    /// runs, so a second teardown that returned without waiting would
+    /// leave the sleeping processes unsignalled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn native_concurrent_teardowns_each_wait_for_the_kills() {
+        let mut log = TestLog::new("native_concurrent_teardowns_each_wait_for_the_kills");
+        let tmp = tempfile::TempDir::new().expect("workspace");
+        let token = unique_token();
+        let provisioner = Arc::new(LinuxSandboxProvisioner::new());
+        let handle = provisioner
+            .provision(DEFAULT_TIGHT_PROFILE, &workspace_of(&tmp))
+            .await
+            .expect("provision");
+
+        let script = format!("sh -c 'sleep 600; : {token}' & sleep 600; : {token}");
+        let running = {
+            let provisioner = Arc::clone(&provisioner);
+            let handle = handle.clone();
+            tokio::spawn(async move { provisioner.run(&handle, &sh(&script), None).await })
+        };
+        let started = eventually(Duration::from_secs(30), || {
+            host_processes_with(&token).len() >= 2
+        })
+        .await;
+        log.note(format!("running: {:?}", host_processes_with(&token)));
+        check!(log, started, "the sandboxed processes must start");
+
+        let mut first = {
+            let provisioner = Arc::clone(&provisioner);
+            let handle = handle.clone();
+            Box::pin(async move { provisioner.teardown(&handle).await })
+        };
+        let first_poll =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(first.as_mut().poll(cx).is_ready()))
+                .await;
+        check!(
+            log,
+            !first_poll,
+            "the first teardown must wait for the running command"
+        );
+        check!(
+            log,
+            !provisioner.is_live(&handle),
+            "the first teardown retired the handle"
+        );
+        let err = provisioner
+            .adopt(
+                &handle,
+                DEFAULT_TIGHT_PROFILE,
+                tmp.path().parent().expect("parent"),
+            )
+            .await
+            .expect_err("a handle being torn down must not be adopted");
+        check!(
+            log,
+            err.message.contains("being torn down"),
+            "unexpected adoption error: {err}"
+        );
+        let first = tokio::spawn(first);
+
+        tokio::time::timeout(Duration::from_secs(30), provisioner.teardown(&handle))
+            .await
+            .expect("the second teardown must not hang")
+            .expect("second teardown");
+        let not_killed = host_processes_not_killed(&token);
+        log.note(format!(
+            "not killed when the second teardown returned: {not_killed:?}"
+        ));
+        check!(
+            log,
+            not_killed.is_empty(),
+            "the second teardown returned before the sandbox was killed: {not_killed:?}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(30), first)
+            .await
+            .expect("the first teardown must end")
+            .expect("first teardown task")
+            .expect("first teardown");
+        let result = tokio::time::timeout(Duration::from_secs(30), running)
+            .await
+            .expect("the run must end after teardown")
+            .expect("run task");
+        let err = result.expect_err("a run interrupted by teardown is an error");
+        check!(
+            log,
+            err.message.contains("torn down"),
+            "unexpected error: {err}"
+        );
+        // A third teardown, after the kills, returns at once.
+        provisioner.teardown(&handle).await.expect("repeat teardown is Ok");
+        let gone = eventually(Duration::from_secs(10), || {
+            host_processes_with(&token).is_empty()
+        })
+        .await;
+        check!(log, gone, "no sandbox process may outlive teardown");
     }
 }

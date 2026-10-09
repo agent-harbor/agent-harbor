@@ -70,6 +70,16 @@ pub fn ah_binary_path() -> PathBuf {
 /// trivial.
 pub const BEHAVIOR_ENV: &str = "FAKE_CLAUDE_BEHAVIOR";
 
+/// Per-reviewer overrides of [`BEHAVIOR_ENV`], as `<reviewer>=<outcome>;...`.
+pub const BEHAVIOR_MAP_ENV: &str = "FAKE_CLAUDE_BEHAVIOR_MAP";
+
+/// Directory the shim records what each invocation observed into, as
+/// `<reviewer>.<pid>.json`.
+pub const TRACE_DIR_ENV: &str = "FAKE_CLAUDE_TRACE_DIR";
+
+/// How many reviewers must have started before any of them proceeds.
+pub const RENDEZVOUS_ENV: &str = "FAKE_CLAUDE_RENDEZVOUS";
+
 /// File the shim should read for the JSON report's `output_file` path. The
 /// shim parses `--prompt-file`'s contents and locates the report path the
 /// real reviewer harness already encodes there.
@@ -93,4 +103,19 @@ pub mod behavior {
     /// is no isolated workspace and no `baseCommit`, so the commit and
     /// hallucination guards do not apply.
     pub const INVALID_REPORT: &str = "invalid-report";
+    /// Commit `src/review_fix_<reviewer>.rs` — a path no sibling reviewer
+    /// touches — and report it. Fixes from several reviewers merge cleanly.
+    pub const COMMIT_FIX: &str = "commit-fix";
+    /// `commit-fix`, committed on a detached HEAD: the reviewer's work is its
+    /// HEAD, and the task branch its workspace was prepared with still names
+    /// the base commit. Only collecting the reviewer's HEAD brings it home,
+    /// even in a `worktree` that shares the caller's refs.
+    pub const COMMIT_FIX_DETACHED: &str = "commit-fix-detached";
+    /// Rewrite the fixture's existing `src/lib.rs` with content naming the
+    /// reviewer, commit, and report it. Two such reviewers genuinely conflict.
+    pub const CONFLICTING_FIX: &str = "conflicting-fix";
+    /// Report `pass` with no fixes, committing nothing.
+    pub const NO_FIX: &str = "no-fix";
+    /// Exit unsuccessfully before writing a report.
+    pub const REVIEWER_FAILURE: &str = "reviewer-failure";
 }

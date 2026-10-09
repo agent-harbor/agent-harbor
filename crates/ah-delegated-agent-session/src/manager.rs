@@ -40,11 +40,18 @@ use crate::engagement::{
     EngagementDecision, EngagementGateway, EngagementRejectReason, InboundMetadata,
 };
 use crate::error::{SessionError, TerminationReason};
-use crate::sandbox::{SandboxHandle, SandboxProvisioner, decode_handle, encode_handle};
+use crate::sandbox::{
+    SandboxError, SandboxHandle, SandboxProvisioner, decode_handle, encode_handle,
+};
 use crate::scope_key::ScopeKeyInputs;
 use crate::state_machine::SessionStateMachine;
 use crate::system_prompt::{AssembledSystemPrompt, ContinuityHint, SystemPromptAssembler};
 use crate::tool_gateway::AuditWriter;
+
+/// Audit-log kind recorded when an active session's persisted sandbox
+/// handle is refused by [`SandboxProvisioner::adopt`] on reuse (the
+/// session is then terminated and a fresh one provisioned).
+pub const SANDBOX_ADOPTION_REFUSED_AUDIT_KIND: &str = "session_sandbox_handle_refused";
 
 /// Per-host orchestrator for delegated-agent sessions.  Clone-cheap
 /// (every field is wrapped in `Arc`).
@@ -192,8 +199,13 @@ impl SessionManager {
     /// Find or create a session for the given key.
     ///
     /// 1. Look up the `Active` (or non-terminal) session with that
-    ///    scope_key.  If found, reuse: bump `last_activity_at` and
-    ///    return.
+    ///    scope_key.  If found, re-admit its persisted sandbox handle
+    ///    with [`SandboxProvisioner::adopt`] (it may come from an
+    ///    earlier process), bump `last_activity_at` and return.  A
+    ///    handle that does not decode or that the provisioner refuses
+    ///    terminates that session ([`TerminationReason::Failed`], audit
+    ///    kind [`SANDBOX_ADOPTION_REFUSED_AUDIT_KIND`]) and a fresh one
+    ///    is created below, as is one terminated concurrently.
     /// 2. Check the agent's `session_max_concurrent` cap.  Return
     ///    [`SessionError::AtMaxConcurrent`] if at cap.
     /// 3. Load the agent's workspace template.
@@ -201,7 +213,8 @@ impl SessionManager {
     /// 5. Provision the sandbox via [`SandboxProvisioner::provision`].
     /// 6. Insert a session row with `state = Provisioning`, then
     ///    transition it to `Active` (so callers always see a ready
-    ///    session).
+    ///    session).  If the row cannot be inserted, the provisioned
+    ///    sandbox is torn down again (best effort).
     pub async fn get_or_create_session(
         &self,
         agent: &DelegatedAgent,
@@ -210,7 +223,7 @@ impl SessionManager {
         let store = self.store();
 
         // 1. Reuse an existing active session if possible.
-        if let Some(mut existing) = store
+        if let Some(existing) = store
             .find_active_session_by_scope(key.delegated_agent_id, key.scope_key)
             .await
             .map_err(|e| SessionError::Store(e.to_string()))?
@@ -224,24 +237,8 @@ impl SessionManager {
                 // Force-terminate and fall through to create-new.
                 self.terminate(&existing.id, TerminationReason::TtlExpired, Some(&existing))
                     .await?;
-            } else {
-                let new_expires = now + Duration::seconds(agent.session_ttl_secs as i64);
-                store
-                    .touch_session(&existing.id, now, new_expires)
-                    .await
-                    .map_err(|e| SessionError::Store(e.to_string()))?;
-                existing.last_activity_at = now;
-                existing.expires_at = new_expires;
-                existing.message_count = existing.message_count.saturating_add(1);
-                let sandbox = decode_handle(&existing.sandbox_handle)
-                    .map_err(|e| SessionError::Sandbox(e.message))?;
-                return Ok(SessionHandle {
-                    session: existing,
-                    workspace: None,
-                    sandbox,
-                    created: false,
-                    prior_sessions_on_scope: 0,
-                });
+            } else if let Some(reused) = self.reuse_session(agent, &key, existing, now).await? {
+                return Ok(reused);
             }
         }
 
@@ -305,8 +302,14 @@ impl SessionManager {
         // 6. Insert the session row with state=Provisioning.
         let now = Utc::now();
         let expires_at = now + Duration::seconds(agent.session_ttl_secs as i64);
-        let sandbox_bytes =
-            encode_handle(&sandbox_handle).map_err(|e| SessionError::Sandbox(e.message))?;
+        let sandbox_bytes = match encode_handle(&sandbox_handle) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.teardown_best_effort(&sandbox_handle, "its session row was not created")
+                    .await;
+                return Err(SessionError::Sandbox(err.message));
+            }
+        };
         let new_session = NewDelegatedAgentSession {
             delegated_agent_id: key.delegated_agent_id.to_string(),
             scope_key: key.scope_key.to_string(),
@@ -319,10 +322,16 @@ impl SessionManager {
             message_count: 0,
             state: SessionState::Provisioning,
         };
-        let mut row = store
-            .create_session(&new_session)
-            .await
-            .map_err(|e| SessionError::Store(e.to_string()))?;
+        // Without its row nothing can reach (or ever tear down) the
+        // provisioned handle, so a failed insert releases it here.
+        let mut row = match store.create_session(&new_session).await {
+            Ok(row) => row,
+            Err(err) => {
+                self.teardown_best_effort(&sandbox_handle, "its session row was not created")
+                    .await;
+                return Err(SessionError::Store(err.to_string()));
+            }
+        };
 
         // Transition to Active so the caller does not have to do a
         // second round-trip.
@@ -377,6 +386,155 @@ impl SessionManager {
             created: true,
             prior_sessions_on_scope,
         })
+    }
+
+    /// Hand out the unexpired active session row `existing` again, or
+    /// retire it when its sandbox cannot be re-admitted.
+    ///
+    /// The row's sandbox handle may come from an earlier process (the
+    /// provisioner keeps its handles in memory), so it is re-admitted
+    /// with [`SandboxProvisioner::adopt`] against the agent's current
+    /// sandbox profile and this manager's workspace root before it is
+    /// returned.  When the handle cannot be decoded or the provisioner
+    /// refuses it (a workspace that is gone, a profile the agent no
+    /// longer uses, a row that was tampered with), the session is
+    /// terminated with [`TerminationReason::Failed`], the refusal is
+    /// recorded in the audit log, and `None` tells the caller to
+    /// provision a fresh session the ordinary way.  A refused handle is
+    /// never handed out, and nothing is granted beyond what a fresh
+    /// provision would grant.
+    ///
+    /// The session row, not the provisioner, decides whether a session
+    /// may still run: a provisioner does not remember the handles it
+    /// tore down (that memory would grow with every session and is lost
+    /// on restart anyway).  [`Self::terminate`] therefore marks the row
+    /// terminal before it tears the sandbox down, and the row is read
+    /// again after a successful adoption: if a concurrent termination
+    /// committed in between, the just-adopted handle is torn down again
+    /// and `None` is returned, so a terminated session is never
+    /// resurrected.
+    async fn reuse_session(
+        &self,
+        agent: &DelegatedAgent,
+        key: &SessionLookupKey<'_>,
+        mut existing: DelegatedAgentSession,
+        now: DateTime<Utc>,
+    ) -> Result<Option<SessionHandle>, SessionError> {
+        let store = self.store();
+        let adoption = match decode_handle(&existing.sandbox_handle) {
+            Ok(sandbox) => match self
+                .sandbox_provisioner
+                .adopt(&sandbox, &agent.sandbox_profile_id, &self.workspace_root)
+                .await
+            {
+                Ok(()) => Ok(sandbox),
+                Err(err) => Err((Some(sandbox), err)),
+            },
+            Err(err) => Err((None, err)),
+        };
+        let sandbox = match adoption {
+            Ok(sandbox) => sandbox,
+            Err((sandbox, err)) => {
+                self.retire_refused_session(key, &existing, sandbox.as_ref(), &err).await?;
+                return Ok(None);
+            }
+        };
+
+        let still_live = store
+            .get_session(&existing.id)
+            .await
+            .map_err(|e| SessionError::Store(e.to_string()))?
+            .is_some_and(|row| !row.state.is_terminal());
+        if !still_live {
+            // Terminated concurrently: the terminating call may have torn
+            // the sandbox down before this adoption re-admitted it.
+            self.teardown_best_effort(&sandbox, "session terminated while it was being reused")
+                .await;
+            return Ok(None);
+        }
+
+        let new_expires = now + Duration::seconds(agent.session_ttl_secs as i64);
+        store
+            .touch_session(&existing.id, now, new_expires)
+            .await
+            .map_err(|e| SessionError::Store(e.to_string()))?;
+        existing.last_activity_at = now;
+        existing.expires_at = new_expires;
+        existing.message_count = existing.message_count.saturating_add(1);
+        Ok(Some(SessionHandle {
+            session: existing,
+            workspace: None,
+            sandbox,
+            created: false,
+            prior_sessions_on_scope: 0,
+        }))
+    }
+
+    /// Terminate `existing`, whose persisted sandbox handle could not
+    /// be decoded (`sandbox` is `None`) or was refused by
+    /// [`SandboxProvisioner::adopt`], and record the refusal in the
+    /// audit log as [`SANDBOX_ADOPTION_REFUSED_AUDIT_KIND`] (best
+    /// effort, like the other audit rows the manager writes).
+    async fn retire_refused_session(
+        &self,
+        key: &SessionLookupKey<'_>,
+        existing: &DelegatedAgentSession,
+        sandbox: Option<&SandboxHandle>,
+        err: &SandboxError,
+    ) -> Result<(), SessionError> {
+        tracing::warn!(
+            target: "ah_delegated_agent_session::manager",
+            session_id = %existing.id,
+            delegated_agent_id = %key.delegated_agent_id,
+            error = %err.message,
+            "persisted sandbox handle refused; terminating the session and provisioning a \
+             fresh one",
+        );
+        let payload = serde_json::json!({
+            "scope_key": key.scope_key,
+            "sandbox_handle_id": sandbox.map(|s| s.id.as_str()),
+            "sandbox_kind": sandbox.map(|s| s.kind.as_str()),
+            "error": err.message,
+        });
+        if let Err(audit_err) = self
+            .store()
+            .record_audit_log(&NewAuditLogEntry {
+                delegated_agent_id: key.delegated_agent_id.to_string(),
+                session_id: Some(existing.id.clone()),
+                ts: Utc::now(),
+                kind: SANDBOX_ADOPTION_REFUSED_AUDIT_KIND.to_string(),
+                payload,
+                redactions_applied: None,
+            })
+            .await
+        {
+            tracing::warn!(
+                target: "ah_delegated_agent_session::manager",
+                error = %audit_err,
+                session_id = %existing.id,
+                "failed to record {SANDBOX_ADOPTION_REFUSED_AUDIT_KIND} audit row",
+            );
+        }
+        self.terminate(
+            &existing.id,
+            TerminationReason::Failed(format!("sandbox handle refused: {}", err.message)),
+            Some(existing),
+        )
+        .await
+    }
+
+    /// Tear `sandbox` down, logging (not returning) a failure: used
+    /// where the caller is already abandoning the handle and a failed
+    /// teardown must not mask the original outcome.
+    async fn teardown_best_effort(&self, sandbox: &SandboxHandle, why: &str) {
+        if let Err(err) = self.sandbox_provisioner.teardown(sandbox).await {
+            tracing::warn!(
+                target: "ah_delegated_agent_session::manager",
+                sandbox_handle_id = %sandbox.id,
+                error = %err.message,
+                "sandbox teardown failed ({why}); the handle stays live until process exit",
+            );
+        }
     }
 
     /// Pre-session gate: evaluate the engagement filter (F.7), then
@@ -472,10 +630,10 @@ impl SessionManager {
         Ok(())
     }
 
-    /// Terminate a session.  Tears down the sandbox and transitions
-    /// the row to [`SessionState::Expired`] (for TTL-driven
-    /// terminations) or [`SessionState::Terminated`] (for everything
-    /// else).
+    /// Terminate a session.  Transitions the row to
+    /// [`SessionState::Expired`] (for TTL-driven terminations) or
+    /// [`SessionState::Terminated`] (for everything else), then tears
+    /// down the sandbox (best effort: a teardown failure is logged).
     ///
     /// `existing` is an optional shortcut: pass the already-loaded
     /// session row to skip an extra round-trip (the reaper does
@@ -507,19 +665,13 @@ impl SessionManager {
             return Ok(());
         }
 
-        // Tear down the sandbox.  We tolerate teardown errors so a
-        // failed sandbox does not block the state transition (the
-        // operator can still mark the row terminated).
-        let sandbox =
-            decode_handle(&session.sandbox_handle).map_err(|e| SessionError::Sandbox(e.message))?;
-        if let Err(err) = self.sandbox_provisioner.teardown(&sandbox).await {
-            tracing::warn!(
-                session_id = %session.id,
-                error = %err.message,
-                "sandbox teardown failed during terminate; continuing with state transition",
-            );
-        }
-
+        // Mark the row terminal first: the row, not the provisioner,
+        // records that the session is over (a provisioner forgets the
+        // handles it tore down), so a reuse racing this call either
+        // sees the terminal row or re-reads it after adopting the
+        // handle and lets it go (see `reuse_session`).  A failed state
+        // update returns before anything is torn down, leaving the
+        // session consistent and usable.
         let target = match reason {
             TerminationReason::TtlExpired => SessionState::Expired,
             _ => SessionState::Terminated,
@@ -529,6 +681,27 @@ impl SessionManager {
             .update_session_state(&session.id, &target)
             .await
             .map_err(|e| SessionError::Store(e.to_string()))?;
+
+        // Tear down the sandbox.  We tolerate teardown errors (and a
+        // handle that does not decode) so a failed sandbox does not
+        // block termination: the row is already terminal, so the
+        // handle is never handed out again.
+        match decode_handle(&session.sandbox_handle) {
+            Ok(sandbox) => {
+                if let Err(err) = self.sandbox_provisioner.teardown(&sandbox).await {
+                    tracing::warn!(
+                        session_id = %session.id,
+                        error = %err.message,
+                        "sandbox teardown failed during terminate; the session is terminated",
+                    );
+                }
+            }
+            Err(err) => tracing::warn!(
+                session_id = %session.id,
+                error = %err.message,
+                "sandbox handle does not decode; terminated the session without a teardown",
+            ),
+        }
 
         tracing::info!(
             session_id = %session.id,
