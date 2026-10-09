@@ -1463,7 +1463,6 @@ impl ViewModel {
                     .environment_variables(options.environment_variables.clone())
                     .delivery_method(options.delivery_method.clone())
                     .target_branch(options.target_branch.clone())
-                    .create_task_files(options.create_task_files)
                     .create_metadata_commits(options.create_metadata_commits)
                     .notifications(options.notifications)
                     .labels(options.labels.clone())
@@ -1621,9 +1620,6 @@ impl ViewModel {
                     }
                     if let Some(target_branch) = base_params.target_branch() {
                         agent_builder = agent_builder.target_branch(target_branch.to_string());
-                    }
-                    if let Some(create_task_files) = base_params.create_task_files() {
-                        agent_builder = agent_builder.create_task_files(create_task_files);
                     }
                     if let Some(create_metadata_commits) = base_params.create_metadata_commits() {
                         agent_builder =

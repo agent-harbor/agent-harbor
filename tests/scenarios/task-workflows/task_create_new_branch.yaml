@@ -28,12 +28,6 @@ timeline:
         - scenario-new
       expect:
         exitCode: 0
-        fs:
-          exists:
-            - .agents/tasks/scenario-new
-          contains:
-            - path: .agents/tasks/scenario-new
-              substring: Scenario new task
   - assertGit:
       branch: scenario-new
       exists: true

@@ -46,9 +46,3 @@ timeline:
         - multi-demo
       expect:
         exitCode: 0
-        fs:
-          exists:
-            - .agents/tasks/multi-demo
-          contains:
-            - path: .agents/tasks/multi-demo
-              substring: Coordinate multi-agent test

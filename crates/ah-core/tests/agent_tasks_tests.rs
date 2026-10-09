@@ -73,116 +73,6 @@ fn setup_test_repo() -> (TempDir, VcsRepo) {
     (temp_dir, repo)
 }
 
-/// Verifies initial task recording creates correct .agents/tasks directory structure.
-#[tokio::test]
-async fn test_record_initial_task_creates_correct_file_structure() {
-    let _temp_home = setup_git_isolation();
-    let (_temp_dir, repo) = setup_test_repo();
-    let agent_tasks = AgentTasks::new(repo.root()).expect("Failed to create AgentTasks");
-
-    // Record an initial task
-    agent_tasks
-        .record_initial_task("Test task content", "test-branch", Some("devshell-name"))
-        .expect("Failed to record initial task");
-
-    // Check that the .agents/tasks directory structure was created
-    let agents_dir = repo.root().join(".agents");
-    assert!(agents_dir.exists(), ".agents directory should exist");
-
-    let tasks_dir = agents_dir.join("tasks");
-    assert!(tasks_dir.exists(), ".agents/tasks directory should exist");
-
-    // Find the task file (should be in YYYY/MM/ directory)
-    let year_dir = tasks_dir
-        .read_dir()
-        .expect("Failed to read tasks dir")
-        .find(|entry| entry.as_ref().unwrap().file_type().unwrap().is_dir())
-        .expect("Should have a year directory")
-        .unwrap();
-
-    let month_dir = year_dir
-        .path()
-        .read_dir()
-        .expect("Failed to read year dir")
-        .find(|entry| entry.as_ref().unwrap().file_type().unwrap().is_dir())
-        .expect("Should have a month directory")
-        .unwrap();
-
-    let task_files: Vec<_> = month_dir
-        .path()
-        .read_dir()
-        .expect("Failed to read month dir")
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.is_file())
-        .collect();
-
-    assert_eq!(task_files.len(), 1, "Should have exactly one task file");
-
-    let task_file = &task_files[0];
-    let filename = task_file.file_name().unwrap().to_str().unwrap();
-
-    // Filename should match pattern: DD-HHMM-branch_name
-    assert!(
-        filename.ends_with("-test-branch"),
-        "Filename should end with branch name: {}",
-        filename
-    );
-
-    // Check file content
-    let content = fs::read_to_string(task_file).expect("Failed to read task file");
-    assert_eq!(content, "Test task content");
-}
-
-/// Verifies initial task commit message contains branch, remote, and devshell info.
-#[tokio::test]
-async fn test_record_initial_task_commit_message() {
-    let _temp_home = setup_git_isolation();
-    let (_temp_dir, repo) = setup_test_repo();
-
-    // Add a remote for testing
-    std::process::Command::new("git")
-        .args([
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/test/repo.git",
-        ])
-        .current_dir(repo.root())
-        .output()
-        .expect("Failed to add remote");
-
-    let agent_tasks = AgentTasks::new(repo.root()).expect("Failed to create AgentTasks");
-
-    // Record an initial task
-    agent_tasks
-        .record_initial_task("Test task content", "test-branch", Some("devshell-name"))
-        .expect("Failed to record initial task");
-
-    // Check the latest commit message
-    let current_branch = repo.current_branch().expect("Failed to get current branch");
-    let latest_commit = repo.tip_commit(&current_branch).expect("Failed to get tip commit");
-    let commit_msg = repo
-        .commit_message(&latest_commit)
-        .expect("Failed to get commit message")
-        .unwrap();
-
-    assert!(
-        commit_msg.contains("Start-Agent-Branch: test-branch"),
-        "Commit message should contain branch: {}",
-        commit_msg
-    );
-    assert!(
-        commit_msg.contains("Target-Remote: https://github.com/test/repo.git"),
-        "Commit message should contain remote: {}",
-        commit_msg
-    );
-    assert!(
-        commit_msg.contains("Dev-Shell: devshell-name"),
-        "Commit message should contain devshell: {}",
-        commit_msg
-    );
-}
-
 /// Verifies on_task_branch returns false when not on an agent task branch.
 #[tokio::test]
 async fn test_on_task_branch_false_when_not_on_task_branch() {
@@ -194,13 +84,20 @@ async fn test_on_task_branch_false_when_not_on_task_branch() {
     assert!(!agent_tasks.on_task_branch().expect("Failed to check task branch"));
 }
 
-/// Verifies on_task_branch returns true after recording an initial task.
+/// Verifies on_task_branch returns true once the branch carries an agent
+/// branch-start commit.
+///
+/// The positive case used to be established by recording a task file, because
+/// that write was what produced the commit. Task files are retired, so the
+/// marker is made directly: `latest_agent_branch_commit` greps the history for
+/// a `Start-Agent-Branch:` message, and that trailer — not any file — is what
+/// makes a branch an agent task branch. Keeping this case means the retirement
+/// did not quietly take the only cover for `on_task_branch` returning true.
 #[tokio::test]
-async fn test_on_task_branch_true_after_recording_initial_task() {
+async fn test_on_task_branch_true_after_agent_branch_commit() {
     let _temp_home = setup_git_isolation();
     let (_temp_dir, repo) = setup_test_repo();
 
-    // Create and checkout a new branch for the task
     std::process::Command::new("git")
         .args(["checkout", "-b", "agent-test-branch"])
         .current_dir(repo.root())
@@ -208,156 +105,27 @@ async fn test_on_task_branch_true_after_recording_initial_task() {
         .expect("Failed to create branch");
 
     let agent_tasks = AgentTasks::new(repo.root()).expect("Failed to create AgentTasks");
-
-    // Should not be on a task branch before recording
-    assert!(!agent_tasks.on_task_branch().expect("Failed to check task branch"));
-
-    // Record an initial task
-    agent_tasks
-        .record_initial_task("Test task content", "test-branch", None)
-        .expect("Failed to record initial task");
-
-    // Should now be on a task branch
-    assert!(agent_tasks.on_task_branch().expect("Failed to check task branch"));
-}
-
-/// Verifies agent_task_file_in_current_branch returns the correct task file path.
-#[tokio::test]
-async fn test_agent_task_file_in_current_branch() {
-    let _temp_home = setup_git_isolation();
-    let (_temp_dir, repo) = setup_test_repo();
-
-    // Create and checkout a new branch for the task
-    std::process::Command::new("git")
-        .args(["checkout", "-b", "agent-test-branch"])
-        .current_dir(repo.root())
-        .output()
-        .expect("Failed to create branch");
-
-    let agent_tasks = AgentTasks::new(repo.root()).expect("Failed to create AgentTasks");
-
-    // Record an initial task
-    agent_tasks
-        .record_initial_task("Test task content", "test-branch", None)
-        .expect("Failed to record initial task");
-
-    // Should be able to get the task file path
-    let task_file_path = agent_tasks
-        .agent_task_file_in_current_branch()
-        .expect("Failed to get task file path");
-
-    assert!(task_file_path.exists(), "Task file should exist");
-    let normalized = task_file_path.to_string_lossy().replace('\\', "/");
     assert!(
-        normalized.contains(".agents/tasks/"),
-        "Task file should be in .agents/tasks/"
+        !agent_tasks.on_task_branch().expect("Failed to check task branch"),
+        "a fresh branch with no agent commit must not read as a task branch"
     );
 
-    // Check content
-    let content = fs::read_to_string(&task_file_path).expect("Failed to read task file");
-    assert_eq!(content, "Test task content");
-}
+    let out = std::process::Command::new("git")
+        .args([
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Start-Agent-Branch: agent-test-branch",
+        ])
+        .current_dir(repo.root())
+        .output()
+        .expect("Failed to create the agent branch-start commit");
+    assert!(out.status.success(), "commit failed: {out:?}");
 
-/// Verifies agent_task_file_in_current_branch errors when not on a task branch.
-#[tokio::test]
-async fn test_agent_task_file_in_current_branch_error_when_not_on_task_branch() {
-    let _temp_home = setup_git_isolation();
-    let (_temp_dir, repo) = setup_test_repo();
-    let agent_tasks = AgentTasks::new(repo.root()).expect("Failed to create AgentTasks");
-
-    // Should fail when not on a task branch
-    let result = agent_tasks.agent_task_file_in_current_branch();
-    assert!(result.is_err(), "Should fail when not on task branch");
     assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("not currently on an agent task branch")
+        agent_tasks.on_task_branch().expect("Failed to check task branch"),
+        "a branch carrying a Start-Agent-Branch commit must read as a task branch"
     );
-}
-
-/// Verifies append_task correctly adds follow-up content with separator.
-#[tokio::test]
-async fn test_append_task() {
-    let _temp_home = setup_git_isolation();
-    let (_temp_dir, repo) = setup_test_repo();
-
-    // Create and checkout a new branch for the task
-    std::process::Command::new("git")
-        .args(["checkout", "-b", "agent-test-branch"])
-        .current_dir(repo.root())
-        .output()
-        .expect("Failed to create branch");
-
-    let agent_tasks = AgentTasks::new(repo.root()).expect("Failed to create AgentTasks");
-
-    // Record an initial task
-    agent_tasks
-        .record_initial_task("Initial task content", "test-branch", None)
-        .expect("Failed to record initial task");
-
-    // Append a follow-up task
-    agent_tasks
-        .append_task("Follow-up task content")
-        .expect("Failed to append task");
-
-    // Check the task file content
-    let task_file_path = agent_tasks
-        .agent_task_file_in_current_branch()
-        .expect("Failed to get task file path");
-
-    let content = fs::read_to_string(&task_file_path).expect("Failed to read task file");
-    let expected = "Initial task content\n--- FOLLOW UP TASK ---\nFollow-up task content";
-    assert_eq!(content, expected);
-}
-
-/// Verifies append_task creates a commit with "Follow-up task" message.
-#[tokio::test]
-async fn test_append_task_commit_message() {
-    let _temp_home = setup_git_isolation();
-    let (_temp_dir, repo) = setup_test_repo();
-
-    // Create and checkout a new branch for the task
-    std::process::Command::new("git")
-        .args(["checkout", "-b", "agent-test-branch"])
-        .current_dir(repo.root())
-        .output()
-        .expect("Failed to create branch");
-
-    let agent_tasks = AgentTasks::new(repo.root()).expect("Failed to create AgentTasks");
-
-    // Record an initial task
-    agent_tasks
-        .record_initial_task("Initial task content", "test-branch", None)
-        .expect("Failed to record initial task");
-
-    // Append a follow-up task
-    agent_tasks
-        .append_task("Follow-up task content")
-        .expect("Failed to append task");
-
-    // Check the latest commit message
-    let current_branch = repo.current_branch().expect("Failed to get current branch");
-    let latest_commit = repo.tip_commit(&current_branch).expect("Failed to get tip commit");
-    let commit_msg = repo
-        .commit_message(&latest_commit)
-        .expect("Failed to get commit message")
-        .unwrap();
-
-    assert_eq!(commit_msg, "Follow-up task");
-}
-
-/// Verifies append_task fails when not on an agent task branch.
-#[tokio::test]
-async fn test_append_task_error_when_not_on_task_branch() {
-    let _temp_home = setup_git_isolation();
-    let (_temp_dir, repo) = setup_test_repo();
-    let agent_tasks = AgentTasks::new(repo.root()).expect("Failed to create AgentTasks");
-
-    // Should fail when not on a task branch
-    let result = agent_tasks.append_task("Follow-up content");
-    assert!(result.is_err(), "Should fail when not on task branch");
-    assert!(result.unwrap_err().to_string().contains("Could not locate task start commit"));
 }
 
 /// Tests that online connectivity check method exists and is callable.
@@ -395,10 +163,20 @@ async fn test_setup_autopush() {
 
     let agent_tasks = AgentTasks::new(repo.root()).expect("Failed to create AgentTasks");
 
-    // Record an initial task
-    agent_tasks
-        .record_initial_task("Test task content", "test-branch", None)
-        .expect("Failed to record initial task");
+    // Put the branch on an agent branch-start commit. This used to be done by
+    // recording a task file, which is retired; the trailer is what the check
+    // actually looks for.
+    let out = std::process::Command::new("git")
+        .args([
+            "commit",
+            "--allow-empty",
+            "-m",
+            "Start-Agent-Branch: agent-test-branch",
+        ])
+        .current_dir(repo.root())
+        .output()
+        .expect("Failed to create the agent branch-start commit");
+    assert!(out.status.success(), "commit failed: {out:?}");
 
     // Setup autopush
     agent_tasks.setup_autopush().expect("Failed to setup autopush");

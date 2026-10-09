@@ -775,7 +775,6 @@ role set)`; only `affects_sessions = true` Extensions are selectable per-role.
 
 - **Delivery Method**: `pr`, `branch`, `patch` - How results should be delivered
 - **Target Branch**: Branch where results should be delivered
-- **Create Task Files**: `yes`/`no` - Control local task file creation (default: `yes`)
 - **Create Metadata Commits**: `yes`/`no` - Control metadata-only commits (default: `yes`)
 - **Notifications**: `yes`/`no` - Enable OS notifications on completion (default: `yes`)
 - **Labels**: Key-value labels for task organization
@@ -885,7 +884,6 @@ notifications = true
 browser-automation = true
 
 # Task management defaults
-create-task-files = true
 create-metadata-commits = true
 delivery = "pr"
 push-to-remote = false

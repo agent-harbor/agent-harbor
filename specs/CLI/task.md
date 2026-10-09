@@ -421,8 +421,8 @@ OPTIONS
                                      terminal, because scripts read this
                                      command's exit code through a pipe.
   --dev-shell <NAME>                 Development shell name
-  --create-task-files <yes|no>       Control creation of local task files (default: yes)
-  --create-metadata-commits <yes|no> Control creation of metadata-only commits when task files are disabled (default: yes; implied yes when task files are enabled)
+  --create-metadata-commits <yes|no> Control creation of metadata-only commits (default: yes)
+  --executor <NAME>                  Require the task to run on this executor (repeatable)
   --notifications <yes|no>          Enable/disable OS notifications on task completion (default: yes)
   --follow                           Launch TUI/WebUI (according to `ui` config) and focus on monitoring the newly created task
   --voice-input                      Record voice, transcribe+correct, use as task prompt
@@ -551,8 +551,6 @@ The `ah task` command preserves and extends the core functionality of the existi
 
 - **Branch Creation**: When `--branch <NAME>` is provided, creates a new VCS branch for the task (supports Git, Mercurial, Bazaar, Fossil)
 - **Branch Validation**: Validates branch names using VCS-specific rules
-- **Task Recording**: Records initial tasks and follow-up tasks in structured task files under `.agents/tasks/`
-- **Task File Format**: Uses timestamped files in `YYYY/MM/DD-HHMM-branch-name` format
 - **Follow-up Tasks**: Supports appending additional tasks to existing branches
 
 **Editor and Input Handling:**
@@ -607,7 +605,7 @@ flowchart TD
   %% High-level Task Creation Flow with explicit assignments and subgraphs
   start_ah_task["Start: ah task invoked"] --> are_we_inside_repo{Inside VCS repository?}
 
-  are_we_inside_repo -->|Yes| are_task_files_enabled{create-task-files enabled?}
+  are_we_inside_repo -->|Yes| create_local_branch
   are_we_inside_repo -->|No| are_repo_or_workspace_provided{--repo or --workspace provided?}
 
   are_repo_or_workspace_provided -->|Yes| resolve_target["Resolve repository/workspace target"]
@@ -618,19 +616,16 @@ flowchart TD
   resolve_target --> is_target_local_repository{Target is local repository?}
   prompt_select_target --> is_target_local_repository
   is_target_local_repository -->|Yes| chdir_to_repo["Change directory to selected repo"]
-  is_target_local_repository -->|No| skip_local_branch_and_task_files["Skip local branch and task file creation (remote repo)"]
+  is_target_local_repository -->|No| skip_local_branch["Skip local branch creation (remote repo)"]
 
-  chdir_to_repo --> are_task_files_enabled
+  chdir_to_repo --> create_local_branch
 
-  are_task_files_enabled -->|Yes| create_local_branch["Create local task branch (validate or feature-branch from current)"]
-  are_task_files_enabled -->|No| skip_local_branch_and_task_files
-
-  create_local_branch --> collect_task_input["Collect task input (prompt, prompt-file, or editor)"]
-  skip_local_branch_and_task_files --> collect_task_input
+  create_local_branch["Create local task branch (validate or feature-branch from current)"] --> collect_task_input["Collect task input (prompt, prompt-file, or editor)"]
+  skip_local_branch --> collect_task_input
 
   collect_task_input --> is_task_content_empty{Task content empty?}
   is_task_content_empty -->|Yes| exit_abort["Abort: no task created"]
-  is_task_content_empty -->|No| record_or_commit["If task files enabled: record task file;\nelse if create-metadata-commits: create metadata-only commit"]
+  is_task_content_empty -->|No| record_or_commit["If create-metadata-commits: create metadata-only commit"]
 
   record_or_commit --> should_push_now{"Push to remote now? (--yes/--push-to-remote)"}
   should_push_now -->|Yes| push_branch["Push branch"]
@@ -714,15 +709,13 @@ Behavior:
 - Branch name validation: `NAME` MUST match the regex `^[A-Za-z0-9._-]+$` (common subset across supported VCS). Invalid names SHALL cause a validation error and abort.
 - Primary branches: If not creating a new branch (no `--branch` given), the CLI MUST refuse to run on primary branches named `main`, `master`, `trunk`, or `default`.
 - Feature branching: If currently on an agent task branch and `--branch <NAME>` is provided, the CLI MUST create a new branch from the current HEAD (feature‑branching from an agent branch).
-- Follow‑up tasks: If currently on an agent task branch and `--branch` is NOT provided, the CLI MUST append a follow‑up task to the existing task file.
-- Task file path (when task files are enabled): `.agents/tasks/YYYY/MM/DD-HHMM-<branch>` (UTC time, zero‑padded month/day/hour/minute). The file MUST be created if this is the initial task for the branch; follow‑ups MUST append to the same file separated by the delimiter line `--- FOLLOW UP TASK ---`.
 - Initial commit message (first task commit on a branch) MUST include the following lines:
   - `Start-Agent-Branch: <branch>`
   - `Target-Remote: <url>` (only when a default remote URL is discoverable)
   - `Dev-Shell: <name>` (only when `--devshell` is provided)
 
-- `--create-task-files <yes|no>`: When `no`, the CLI MUST skip local branch and task file creation entirely and proceed with cloud/remote automation paths (server‑side branch creation). When `yes` (default), the CLI MUST perform local branch and task file creation as specified.
-- `--create-metadata-commits <yes|no>`: Controls whether to create metadata-only commits when task files are disabled. Defaults to `yes`. When `--create-task-files yes`, this option is implied `yes` and cannot be turned off for the initial task commit (the commit carries task metadata alongside the task file changes). When `--create-task-files no` and `--create-metadata-commits no`, the CLI MUST avoid creating any local commits prior to execution.
+- `--create-metadata-commits <yes|no>`: Controls whether a metadata-only commit is created before execution. Defaults to `yes`. When `no`, the CLI MUST avoid creating any local commits prior to execution.
+- `--executor <NAME>`: Require the task to run on the named executor. Repeatable. The CLI MUST send these as `fleet.requiredHosts` in `CreateTaskRequest`, and the server refuses a task naming a host it does not have rather than placing the work elsewhere. The flag only takes effect when the task is submitted to a server (see `--execution` / `--remote-server`); a local run has no fleet to place work on.
 
 **Input Handling:**
 
@@ -784,7 +777,7 @@ Push to default remote? [Y/n]:
 
 - Fleet resolution: When `--fleet` is provided (or a default fleet is defined in config), AH expands the fleet into one or more members. For local members, it applies the referenced sandbox profile; for `remote` members, it targets the specified server URL/name. See also the orchestration details above.
 - Browser automation: When `--browser-automation true` (default), launches site-specific browser automation (e.g., Codex) using the selected agent browser profile. When `false`, web automation is skipped
-- Browser automation modes: with local branch/task file creation (default) or server/cloud-only mode when `--create-task-files no`
+- Browser automation modes: with local branch creation (default) or server/cloud-only mode
 - Codex integration: If `--browser-profile` is not specified, discovers or creates a ChatGPT profile per [Codex browser automation](../Browser-Automation/Codex.md), optionally filtered by `--chatgpt-username`. Workspace is taken from `--codex-workspace` or config; branch is taken from `--branch`.
 - Branch autocompletion: Uses standard git protocol for suggestions:
   - Local mode: `git for-each-ref` on the repo; cached with debounce

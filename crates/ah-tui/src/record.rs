@@ -3736,7 +3736,16 @@ fn expected_tool_snapshot_matches_goose_header(
     else {
         return false;
     };
-    expected.tool_name.strip_prefix("developer__") == Some(rendered_tool_name)
+    // The `developer__` extension qualifier is not part of the tool's identity:
+    // the header row never carries it, and goose 1.50.1 declares the tools
+    // themselves bare on the wire, so the announced expected name may arrive
+    // either way depending on whether it was reconciled against the live
+    // catalog. Compare the tool, not the qualifier.
+    let expected_tool_name = expected
+        .tool_name
+        .strip_prefix("developer__")
+        .unwrap_or(expected.tool_name.as_str());
+    expected_tool_name == rendered_tool_name
 }
 
 fn should_defer_tool_result_to_copilot_terminal_marker(tool_name: &str, tool_use_id: &str) -> bool {
@@ -10359,6 +10368,29 @@ mod shim_snapshot_gate_tests {
             "▸ edit developer",
             &shell_expected,
         ));
+
+        // goose 1.50.1 renders the header without the extension label, and may
+        // announce the expected tool either qualified or bare depending on
+        // whether the name was reconciled against the live catalog. Every
+        // combination of the two has to agree on the tool, and still has to
+        // reject a different tool.
+        let bare_shell_expected = ExpectedToolSnapshot {
+            tool_name: "shell".to_string(),
+            tool_use_id: "goose-shell-test".to_string(),
+            event_index: 0,
+        };
+        for expected in [&shell_expected, &bare_shell_expected] {
+            assert!(terminal_marker_matches_expected_tool_snapshot(
+                TerminalToolMarkerKind::GooseDeveloperToolBlock,
+                "▸ shell",
+                expected,
+            ));
+            assert!(!terminal_marker_matches_expected_tool_snapshot(
+                TerminalToolMarkerKind::GooseDeveloperToolBlock,
+                "▸ edit",
+                expected,
+            ));
+        }
 
         let queue = Arc::new(Mutex::new(VecDeque::from([shell_expected])));
         let mismatch = terminal_marker_expected_mismatch_reason(

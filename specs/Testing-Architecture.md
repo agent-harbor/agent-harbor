@@ -19,7 +19,7 @@ This architecture complements and reuses the testing foundations from the TUI wo
 
 ### Scope and Principles
 
-- Directly map verification to the `ah task` flow (see [CLI.md](CLI.md)) and its decision points: inside‑repo vs outside‑repo, interactive vs non‑interactive, branch creation, task files, metadata‑only commits, push behavior, working copy and snapshot provider selection, and local vs remote execution.
+- Directly map verification to the `ah task` flow (see [CLI.md](CLI.md)) and its decision points: inside‑repo vs outside‑repo, interactive vs non‑interactive, branch creation, metadata‑only commits, push behavior, working copy and snapshot provider selection, and local vs remote execution.
 - Prefer black‑box, E2E tests using a real agent process (mock agent) and real terminal capture; minimize mocking.
 - Preserve fast feedback: scenario execution completes in seconds, with focused coverage per decision path.
 - Each test writes a unique log file and prints its path on failure (per repository testing guidelines).
@@ -53,12 +53,12 @@ The following test groups map directly to the decision nodes and behaviors in th
 
 TA‑1 In‑Place Local Mode (Foundational E2E)
 
-- Inside repo, task files enabled (default):
+- Inside repo, metadata commit enabled (default):
   - `ah task --prompt "..." --agent mock --working-copy in-place --fs-snapshots disable`
-  - Verify: task file path `.agents/tasks/YYYY/MM/DD-HHMM-<branch>` created; first commit includes metadata lines per spec; vt100 snapshot captured after commit.
-- Inside repo, task files disabled + metadata commit enabled:
-  - `--create-task-files no --create-metadata-commits yes`
-  - Verify: no task file created; metadata‑only commit present; vt100 snapshots around commit step.
+  - Verify: metadata‑only commit present with the metadata lines per spec; vt100 snapshot captured after commit.
+- Inside repo, metadata commit disabled:
+  - `--create-metadata-commits no`
+  - Verify: no local commit is created before execution; vt100 snapshots around the commit step.
 - Editor path (interactive):
   - No `--prompt/--prompt-file`; verify editor template, abort on empty content; exit is non‑error; vt100 snapshot of template/help lines.
 - Non‑interactive guardrails:
@@ -100,10 +100,10 @@ Milestone TA‑1 — In‑Place E2E with Mock Agent
 - Deliverables:
   - Scenario runner for CLI E2E using vt100 + insta
   - Test‑executor RPC for labeled snapshots
-  - Core scenarios covering inside‑repo flow, task files on/off, non‑interactive guards, branch validation, push prompt
+  - Core scenarios covering inside‑repo flow, metadata commits on/off, non‑interactive guards, branch validation, push prompt
 - Verification:
   - [x] Golden snapshots captured at labeled points
-  - [x] Task artifacts match spec (paths, commit metadata)
+  - [x] Task artifacts match spec (commit metadata)
   - [x] Exit codes and messages match spec for guardrails
 
 Milestone TA‑2 — Resolution Smoke (Working Copy + Provider)

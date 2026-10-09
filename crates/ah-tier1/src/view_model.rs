@@ -560,7 +560,7 @@ impl Default for AdvancedOptions {
             workspace_mode: AdvancedWorkspaceMode::Isolated,
             timeout_minutes: 60,
             record_mode: true,
-            delivery: AdvancedDelivery::TaskFiles,
+            delivery: AdvancedDelivery::MetadataCommits,
             allow_web_search: false,
             allow_network: true,
             allow_containers: false,
@@ -671,7 +671,6 @@ impl From<AdvancedWorkspaceMode> for ah_core::WorkingCopyMode {
 /// Delivery behavior requested for the task result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdvancedDelivery {
-    TaskFiles,
     MetadataCommits,
     NotifyOnly,
 }
@@ -679,7 +678,6 @@ pub enum AdvancedDelivery {
 impl AdvancedDelivery {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::TaskFiles => "task-files",
             Self::MetadataCommits => "metadata-commits",
             Self::NotifyOnly => "notify-only",
         }
@@ -687,7 +685,6 @@ impl AdvancedDelivery {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::TaskFiles => "Task files",
             Self::MetadataCommits => "Metadata commits",
             Self::NotifyOnly => "Notify only",
         }
@@ -695,9 +692,8 @@ impl AdvancedDelivery {
 
     fn next(self) -> Self {
         match self {
-            Self::TaskFiles => Self::MetadataCommits,
             Self::MetadataCommits => Self::NotifyOnly,
-            Self::NotifyOnly => Self::TaskFiles,
+            Self::NotifyOnly => Self::MetadataCommits,
         }
     }
 }
@@ -1995,18 +1991,12 @@ impl LauncherViewModel {
             .task_id(next_task_id());
 
         builder = match self.advanced_options.delivery {
-            AdvancedDelivery::TaskFiles => builder
-                .create_task_files(true)
-                .create_metadata_commits(false)
-                .notifications(false),
-            AdvancedDelivery::MetadataCommits => builder
-                .create_task_files(false)
-                .create_metadata_commits(true)
-                .notifications(false),
-            AdvancedDelivery::NotifyOnly => builder
-                .create_task_files(false)
-                .create_metadata_commits(false)
-                .notifications(true),
+            AdvancedDelivery::MetadataCommits => {
+                builder.create_metadata_commits(true).notifications(false)
+            }
+            AdvancedDelivery::NotifyOnly => {
+                builder.create_metadata_commits(false).notifications(true)
+            }
         };
 
         if !labels.is_empty() {
@@ -3249,7 +3239,6 @@ kind = "fixture"
         assert_eq!(params.allow_web_search(), Some(true));
         assert_eq!(params.allow_egress(), Some(false));
         assert_eq!(params.allow_containers(), Some(true));
-        assert_eq!(params.create_task_files(), Some(false));
         assert_eq!(params.create_metadata_commits(), Some(true));
         assert_eq!(params.notifications(), Some(false));
         assert!(params.labels().expect("labels").contains(&(

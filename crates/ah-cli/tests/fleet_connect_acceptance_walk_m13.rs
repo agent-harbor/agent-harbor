@@ -371,6 +371,19 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
             // provider is available is a property of the host and is covered by
             // its own milestones, so letting it decide whether M13 passes would
             // make the gate flaky for an unrelated reason.
+            // The task has to go THROUGH the server, or fleet placement never
+            // happens: `--execution auto` resolves to `server` only when one is
+            // named, and the harness deliberately clears `AH_REST_BASE_URL` from
+            // the user host. Without this the task runs locally and
+            // `fleet.required_hosts` is never sent, so naming an executor would
+            // silently have no effect — the worst of the available outcomes.
+            "--remote-server",
+            &server_url,
+            // M13: "start a task on machine B from machine A". `--executor`
+            // reaches `CreateTaskRequest.fleet.required_hosts`, which the server
+            // refuses rather than silently placing the work elsewhere.
+            "--executor",
+            &b_executor,
             "--fs-snapshots",
             "disable",
             // Non-interactive creation also refuses without an explicit answer

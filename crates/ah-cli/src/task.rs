@@ -592,13 +592,18 @@ pub struct TaskCreateArgs {
     #[arg(long = "yes", short = 'y')]
     pub assume_yes: bool,
 
-    /// Control creation of local task files (default: yes)
-    #[arg(
-        long = "create-task-files",
-        value_name = "yes|no",
-        default_value = "yes"
-    )]
-    pub create_task_files: String,
+    /// Require this task to run on the named executor. Repeatable.
+    ///
+    /// The REST contract has carried this for as long as fleets have existed —
+    /// `CreateTaskRequest.fleet.required_hosts`, "hosts that must be included
+    /// (by name)" — and the server refuses a task naming a host it does not
+    /// have rather than silently placing the work elsewhere. The CLI sent
+    /// `fleet: None` unconditionally, so a user's only placement vocabulary was
+    /// `--fleet <NAME>` (an entire configuration) or `--remote user@host`
+    /// (plain SSH, which bypasses the fleet). Neither can say "this task, that
+    /// machine", which is the thing a two-machine fleet exists to do.
+    #[arg(long = "executor", value_name = "NAME")]
+    pub executors: Vec<String>,
 
     /// Control creation of metadata-only commits when task files are disabled (default: yes)
     #[arg(
@@ -796,7 +801,7 @@ impl Default for TaskCreateArgs {
             workspace: None,
             fleet: None,
             assume_yes: false,
-            create_task_files: "yes".to_string(),
+            executors: Vec::new(),
             create_metadata_commits: "yes".to_string(),
             notifications: "yes".to_string(),
             follow: false,
@@ -1081,6 +1086,21 @@ impl TaskCreateArgs {
         }
     }
 
+    /// The fleet requirement this invocation expresses, if any.
+    ///
+    /// `None` when no executor was named, so a task with no placement
+    /// constraint sends exactly what it sent before and the server's default
+    /// assignment is untouched.
+    fn fleet_requirement(&self) -> Option<ah_rest_api_contract::fleet::FleetConfig> {
+        if self.executors.is_empty() {
+            return None;
+        }
+        Some(ah_rest_api_contract::fleet::FleetConfig {
+            required_hosts: self.executors.clone(),
+            ..Default::default()
+        })
+    }
+
     fn build_loop_driver_task_request(
         &self,
         prompt: &str,
@@ -1130,7 +1150,7 @@ impl TaskCreateArgs {
             }),
             labels: labels.iter().cloned().collect(),
             webhooks: vec![],
-            fleet: None,
+            fleet: self.fleet_requirement(),
             from_snapshot: None,
             context_files: None,
             task_context_files: None,
@@ -1320,14 +1340,11 @@ impl TaskCreateArgs {
         }
 
         // Parse boolean-ish task options
-        let create_task_files = parse_bool_flag(&self.create_task_files)
-            .context("Invalid --create-task-files value (expected yes/no/true/false/1/0)")?;
+
         let create_metadata_commits = parse_bool_flag(&self.create_metadata_commits)
             .context("Invalid --create-metadata-commits value (expected yes/no/true/false/1/0)")?;
         let notifications_enabled = parse_bool_flag(&self.notifications)
             .context("Invalid --notifications value (expected yes/no/true/false/1/0)")?;
-
-        self.validate_task_file_options(create_task_files, create_metadata_commits)?;
 
         // Determine if we're creating a new branch or appending to existing
         let branch_name = self.branch.as_ref().filter(|b| !b.trim().is_empty()).cloned();
@@ -1392,32 +1409,17 @@ impl TaskCreateArgs {
         // Resolve push preference (apply --yes)
         let push_preference = self.resolve_push_preference()?;
 
-        // Handle branch creation/validation when task files are enabled
-        // Resolve target branch and perform creation/validation
+        // Resolve target branch and perform creation/validation.
+        //
+        // There used to be a third arm here, taken when task files were
+        // enabled, which refused to proceed without `--branch` because it had a
+        // file to name. Nothing is recorded locally any more, so an unnamed
+        // branch is simply the current one.
         let actual_branch_name = if start_new_branch {
             let branch = branch_name.as_ref().unwrap();
             self.handle_new_branch_creation(&repo, branch).await?;
             branch.clone()
-        } else if create_task_files {
-            let agent_tasks =
-                AgentTasks::new(repo.root()).context("Failed to initialize agent tasks")?;
-            let on_task_branch = agent_tasks.on_task_branch().unwrap_or(false);
-
-            if on_task_branch {
-                self.validate_existing_branch(&repo, &orig_branch).await?;
-                orig_branch.clone()
-            } else if self.non_interactive {
-                tracing::error!(
-                    "Non-interactive mode requires --branch when not on an agent task branch"
-                );
-                std::process::exit(10);
-            } else {
-                anyhow::bail!(
-                    "Provide --branch to start a new task branch before recording a task"
-                );
-            }
         } else {
-            // No task files requested: operate on the current branch but still enforce validation
             self.validate_existing_branch(&repo, &orig_branch).await?;
             orig_branch.clone()
         };
@@ -1425,7 +1427,7 @@ impl TaskCreateArgs {
         let cleanup_branch_on_error = start_new_branch;
 
         let task_result: Result<()> = async {
-            if self.should_require_clean_working_tree(create_task_files, create_metadata_commits) {
+            if self.should_require_clean_working_tree(create_metadata_commits) {
                 self.ensure_clean_working_tree(&repo)?;
             }
 
@@ -1460,8 +1462,10 @@ impl TaskCreateArgs {
                 anyhow::bail!("Aborted: empty task prompt.");
             }
 
-            // When task files are disabled but metadata commits requested, create metadata-only commit
-            if !create_task_files && create_metadata_commits {
+            // A metadata-only commit, when asked for. This was previously
+            // reachable only with task files disabled; it is now the single
+            // mechanism, so the condition is just the flag.
+            if create_metadata_commits {
                 self.commit_metadata_only(&repo, &actual_branch_name)
                     .context("Failed to create metadata-only commit")?;
             }
@@ -1519,27 +1523,6 @@ impl TaskCreateArgs {
             // Generate session ID
             let session_id = DatabaseManager::generate_session_id();
 
-            // Create task and commit when task files are enabled
-            if create_task_files {
-                let tasks =
-                    AgentTasks::new(repo.root()).context("Failed to initialize agent tasks")?;
-                let on_task_branch = tasks.on_task_branch().unwrap_or(false);
-
-                let commit_result = if start_new_branch || !on_task_branch {
-                    tasks.record_initial_task(
-                        &processed_prompt,
-                        &actual_branch_name,
-                        self.devshell.as_deref(),
-                    )
-                } else {
-                    tasks.append_task(&processed_prompt)
-                };
-
-                if let Err(e) = commit_result {
-                    return Err(e.into());
-                }
-            }
-
             // Prepare launch parameters
             let label_vec: Vec<(String, String)> = labels.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             let provider_name = Self::provider_name(prepared_workspace.provider.clone());
@@ -1564,7 +1547,6 @@ impl TaskCreateArgs {
                 .record(true)
                 .task_id(session_id.clone())
                 .delivery_method(delivery.clone())
-                .create_task_files(create_task_files)
                 .create_metadata_commits(create_metadata_commits)
                 .notifications(notifications_enabled)
                 .labels(label_vec.clone());
@@ -2147,40 +2129,15 @@ impl TaskCreateArgs {
         primaries.contains(branch)
     }
 
-    fn validate_task_file_options(
-        &self,
-        create_task_files: bool,
-        create_metadata_commits: bool,
-    ) -> Result<()> {
-        if create_task_files && !create_metadata_commits {
-            anyhow::bail!(
-                "--create-metadata-commits cannot be 'no' when --create-task-files is enabled"
-            );
-        }
-        Ok(())
-    }
-
-    /// Ensure working tree is clean before creating commits or task files.
-    fn should_require_clean_working_tree(
-        &self,
-        create_task_files: bool,
-        create_metadata_commits: bool,
-    ) -> bool {
-        if !(create_task_files || create_metadata_commits) {
-            return false;
-        }
-
-        // Explicit dirty starting points are for "continue from this exact
-        // working copy" workflows. Task-file commits are path-limited by
-        // `AgentTasks::record_initial_task` / `append_task`, so existing user
-        // changes remain staged/unstaged instead of being swept into the task
-        // metadata commit. Metadata-only commits are not path-limited and must
-        // keep the clean-tree guard.
-        if matches!(self.starting_point, Some(StartingPointMode::Dirty)) && create_task_files {
-            return false;
-        }
-
-        true
+    /// Ensure the working tree is clean before creating a metadata commit.
+    ///
+    /// The task-file case used to be exempt: those commits were path-limited to
+    /// the file being written, so a user's own changes were left alone. Only
+    /// metadata-only commits remain, and they are NOT path-limited, so the
+    /// guard now applies whenever one is going to be made — including under an
+    /// explicitly dirty starting point, which previously skipped it.
+    fn should_require_clean_working_tree(&self, create_metadata_commits: bool) -> bool {
+        create_metadata_commits
     }
 
     /// Ensure working tree is clean before creating commits or task files.
@@ -3339,7 +3296,6 @@ impl TaskCreateArgs {
 
         // --- Options ---
         println!("\n## Options\n");
-        println!("- **Create task files:** {}", self.create_task_files);
         println!("- **Metadata commits:** {}", self.create_metadata_commits);
         println!("- **Notifications:** {}", self.notifications);
         println!("- **Follow (TUI):** {}", self.follow);
@@ -3441,35 +3397,16 @@ impl TaskGetArgs {
             return write_stdout_line(format!("{}\t{:?}", response.id, response.status));
         }
 
-        // Create VCS repository instance
-        let repo = VcsRepo::new(".").context("Failed to initialize VCS repository")?;
-
-        // Create agent tasks instance
-        let tasks = AgentTasks::new(repo.root()).context("Failed to initialize agent tasks")?;
-
-        // Get processed task content with workflows expanded
-        let (processed_text, env_vars, diagnostics) = tasks
-            .agent_prompt_with_env()
-            .await
-            .context("Failed to process task with workflows")?;
-
-        // Log diagnostics
-        for diagnostic in diagnostics {
-            tracing::warn!(diagnostic = %diagnostic, "Task processing diagnostic");
-        }
-
-        #[allow(clippy::disallowed_methods)]
-        if self.get_setup_env {
-            // Print environment variables in KEY=VALUE format
-            for (key, value) in env_vars {
-                println!("{}={}", key, value);
-            }
-        } else {
-            // Print the processed task content
-            println!("{}", processed_text);
-        }
-
-        Ok(())
+        // Without `--task-id` this used to read the local task file and expand
+        // its workflows. That file no longer exists: the milestone files and the
+        // sessions' AHR records hold a task's prompt and history, so there is
+        // nothing local left to display. Refusing with the reason beats
+        // inventing a stand-in or printing an empty task.
+        anyhow::bail!(
+            "ah task get needs --task-id. The local task files it used to read have been \
+             retired; a task's prompt and history now live in the session's AHR record and \
+             the milestone files."
+        )
     }
 }
 
@@ -3753,6 +3690,21 @@ mod tests {
         }
     }
 
+    /// Whether a ZFS snapshot name is one Agent Harbor created, and therefore
+    /// one some Agent Harbor session owns and will reclaim.
+    ///
+    /// Keyed on the published R3.1 markers rather than a literal, so a change
+    /// to the naming scheme cannot silently reclassify half the inventory.
+    fn is_agent_harbor_zfs_snapshot(id: &str) -> bool {
+        use ah_fs_snapshots::resource_provider::zfs_identity::{
+            ZFS_SESSION_MARKER, ZFS_SNAPSHOT_MARKER,
+        };
+
+        id.split_once('@').is_some_and(|(_, snapshot)| {
+            snapshot.starts_with(ZFS_SNAPSHOT_MARKER) || snapshot.starts_with(ZFS_SESSION_MARKER)
+        })
+    }
+
     trait ZfsSnapshotCleanupBackend {
         fn list_snapshot_ids(&mut self, workspace: &Path) -> Result<HashSet<String>>;
 
@@ -3778,6 +3730,9 @@ mod tests {
     struct ZfsSnapshotCleanup<B: ZfsSnapshotCleanupBackend = LiveZfsSnapshotCleanupBackend> {
         workspace: PathBuf,
         baseline_snapshot_ids: HashSet<String>,
+        /// The subset of the baseline whose continued existence this cleanup
+        /// may be held responsible for. See [`Self::arm_with_backend`].
+        protected_baseline_snapshot_ids: HashSet<String>,
         owned_snapshot_manifest: PathBuf,
         backend: B,
         reclaimed_snapshot_ids: HashSet<String>,
@@ -3806,9 +3761,41 @@ mod tests {
                     owned_snapshot_manifest.display()
                 )
             })?;
+            let baseline_snapshot_ids = backend.list_snapshot_ids(workspace)?;
+            // The whole inventory is kept for one purpose only: the owned
+            // manifest must never claim a snapshot that already existed, which
+            // is a bug no matter who created it.
+            //
+            // The post-condition "everything else is still there" is narrowed
+            // to snapshots that no Agent Harbor session would ever delete. The
+            // ZFS test dataset is deliberately shared — the privileged daemon's
+            // allowlist is that one dataset and `just create-test-filesystems`
+            // creates exactly one — so every ZFS test in the suite takes and
+            // reclaims `ah_snapshot_*` / `ah_session_*` snapshots on it while
+            // this one runs. A peer reclaiming its own snapshot is that peer
+            // doing its job; blaming this cleanup for it reported a product
+            // failure for correct behavior, which is how this test failed in
+            // the full suite while passing alone. (The same test already
+            // tolerates peers CREATING snapshots here; deletion is the other
+            // half of the same fact.)
+            //
+            // What is left still catches the defect the check exists for. A
+            // delete that widened past its exact target — a recursive or
+            // wildcard destroy of the dataset — is indiscriminate, so it takes
+            // the foreign snapshots with it: a developer's `zfs-auto-snap_*`
+            // entries, another tool's, the operator's own. On a freshly created
+            // test dataset that set is empty and the check is vacuous, which is
+            // exactly the point: a shared dataset's non-AH inventory is the
+            // only part of it this test can make a claim about.
+            let protected_baseline_snapshot_ids = baseline_snapshot_ids
+                .iter()
+                .filter(|id| !is_agent_harbor_zfs_snapshot(id))
+                .cloned()
+                .collect();
             Ok(Self {
                 workspace: workspace.to_path_buf(),
-                baseline_snapshot_ids: backend.list_snapshot_ids(workspace)?,
+                baseline_snapshot_ids,
+                protected_baseline_snapshot_ids,
                 owned_snapshot_manifest,
                 backend,
                 reclaimed_snapshot_ids: HashSet::new(),
@@ -3892,13 +3879,13 @@ mod tests {
                         ));
                     }
                     let missing_baseline: Vec<_> = self
-                        .baseline_snapshot_ids
+                        .protected_baseline_snapshot_ids
                         .difference(&final_snapshot_ids)
                         .cloned()
                         .collect();
                     if !missing_baseline.is_empty() {
                         failures.push(format!(
-                            "pre-existing ZFS snapshots disappeared during cleanup: {missing_baseline:?}"
+                            "pre-existing non-Agent-Harbor ZFS snapshots disappeared during                              cleanup: {missing_baseline:?}"
                         ));
                     }
                 }
@@ -4145,6 +4132,103 @@ fi
         Ok(())
     }
 
+    /// A peer session reclaiming its OWN snapshot is not this cleanup's doing.
+    ///
+    /// The ZFS test dataset is shared by every ZFS test in the suite, so an
+    /// `ah_snapshot_*` snapshot that is in the baseline and gone by cleanup is
+    /// the ordinary behavior of whichever concurrent session created it. This
+    /// is the shape that failed
+    /// `integration_test_agent_start_fs_snapshots` in the full suite while it
+    /// passed in isolation.
+    #[test]
+    fn zfs_snapshot_cleanup_tolerates_a_peer_reclaiming_its_own_snapshot() -> Result<()> {
+        let log_dir = unique_task_test_log_dir(
+            "zfs_snapshot_cleanup_tolerates_a_peer_reclaiming_its_own_snapshot",
+        );
+        let log_path = log_dir.join("full-output.log");
+        let manifest = log_dir.join("owned-snapshots.txt");
+        let backend = FakeZfsSnapshotCleanupBackend::new([
+            "pool/data@ah_snapshot_branch-peer",
+            "pool/data@ah_session_peer-session",
+        ]);
+        let state = backend.state.clone();
+        let mut cleanup = ZfsSnapshotCleanup::arm_with_backend(
+            Path::new("/test/workspace"),
+            manifest.clone(),
+            backend,
+        )?;
+        state.borrow_mut().inventory.insert("pool/data@owned".to_string());
+        append_owned_zfs_snapshot(&manifest, "pool/data@owned")?;
+        // Both peers reclaim their own snapshots while this test runs.
+        {
+            let mut state = state.borrow_mut();
+            state.inventory.remove("pool/data@ah_snapshot_branch-peer");
+            state.inventory.remove("pool/data@ah_session_peer-session");
+        }
+
+        let outcome = cleanup.cleanup();
+        let state = state.borrow();
+        fs::write(
+            &log_path,
+            format!("outcome={outcome:?}\nstate={state:#?}\n"),
+        )?;
+        outcome.unwrap_or_else(|error| {
+            panic!(
+                "a peer reclaiming its own Agent Harbor snapshot must not fail this cleanup: \
+                 {error:#}; log={}",
+                log_path.display()
+            )
+        });
+        assert_eq!(
+            state.attempted_deletes,
+            ["pool/data@owned"],
+            "cleanup must still delete only the manifest-owned snapshot; log={}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
+    /// A snapshot no Agent Harbor session would delete must still be there.
+    ///
+    /// This is what the baseline check is for: a deletion that widened past its
+    /// exact target takes foreign snapshots with it, and nothing else on a
+    /// shared dataset can remove them.
+    #[test]
+    fn zfs_snapshot_cleanup_reports_a_lost_foreign_baseline_snapshot() -> Result<()> {
+        let log_dir = unique_task_test_log_dir(
+            "zfs_snapshot_cleanup_reports_a_lost_foreign_baseline_snapshot",
+        );
+        let log_path = log_dir.join("full-output.log");
+        let manifest = log_dir.join("owned-snapshots.txt");
+        let backend =
+            FakeZfsSnapshotCleanupBackend::new(["pool/data@zfs-auto-snap_daily-2026-01-01-00h00"]);
+        let state = backend.state.clone();
+        let mut cleanup = ZfsSnapshotCleanup::arm_with_backend(
+            Path::new("/test/workspace"),
+            manifest.clone(),
+            backend,
+        )?;
+        // Stand in for a delete that widened past its exact target.
+        state
+            .borrow_mut()
+            .inventory
+            .remove("pool/data@zfs-auto-snap_daily-2026-01-01-00h00");
+
+        let error = cleanup
+            .cleanup()
+            .expect_err("a lost foreign baseline snapshot must fail cleanup");
+        let error_text = format!("{error:#}");
+        drop(cleanup);
+        fs::write(&log_path, format!("error={error_text}\n"))?;
+        assert!(
+            error_text.contains("pre-existing non-Agent-Harbor ZFS snapshots disappeared")
+                && error_text.contains("pool/data@zfs-auto-snap_daily-2026-01-01-00h00"),
+            "the failure must name the lost foreign snapshot: {error_text}; log={}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
     #[test]
     fn zfs_snapshot_cleanup_attempts_all_owned_snapshots_and_reports_residuals() -> Result<()> {
         let log_dir = unique_task_test_log_dir(
@@ -4290,7 +4374,7 @@ fi
             workspace: None,
             fleet: None,
             assume_yes: false,
-            create_task_files: "yes".to_string(),
+            executors: Vec::new(),
             create_metadata_commits: "yes".to_string(),
             notifications: "yes".to_string(),
             follow: false,
@@ -5504,30 +5588,29 @@ kind = "fixture"
         assert!(!protected.contains(&"develop"));
     }
 
-    /// Tests task files and metadata commits options validation.
+    /// Tests the metadata-commits and notifications flags still parse.
+    ///
+    /// This replaces a test of `--create-task-files` against
+    /// `--create-metadata-commits`: the pair had a rule ("metadata cannot be
+    /// 'no' while task files are 'yes'") that existed only because the task
+    /// file's own commit carried the metadata. With task files retired there is
+    /// one flag and no combination to reject, so what is left to check is that
+    /// the remaining flags still parse.
     #[test]
-    fn test_create_task_files_options_validation() {
-        // Valid yes/yes
+    fn test_metadata_commit_flags_parse() {
         let args = TaskCreateArgs {
-            create_task_files: "yes".into(),
             create_metadata_commits: "yes".into(),
             notifications: "no".into(),
             ..base_task_args()
         };
-        assert!(parse_bool_flag(&args.create_task_files).unwrap());
         assert!(parse_bool_flag(&args.create_metadata_commits).unwrap());
         assert!(!parse_bool_flag(&args.notifications).unwrap());
 
-        // Invalid combination: metadata=no while task files=yes should error when run is invoked
-        let args_err = TaskCreateArgs {
-            create_task_files: "yes".into(),
+        let off = TaskCreateArgs {
             create_metadata_commits: "no".into(),
             ..base_task_args()
         };
-        let ct = parse_bool_flag(&args_err.create_task_files).unwrap();
-        let cm = parse_bool_flag(&args_err.create_metadata_commits).unwrap();
-        let err = args_err.validate_task_file_options(ct, cm).unwrap_err();
-        assert!(err.to_string().contains("--create-metadata-commits cannot be 'no'"));
+        assert!(!parse_bool_flag(&off.create_metadata_commits).unwrap());
     }
 
     /// Tests devshell validation fails when flake.nix is missing.
@@ -5905,6 +5988,7 @@ Ensure MFA is enforced
 
         // Manually construct TaskCreateArgs with tilde path
         let args = TaskCreateArgs {
+            executors: Vec::new(),
             branch: Some("test-branch".to_string()),
             prompt: Some("test task".to_string()),
             prompt_file: None,
@@ -5937,7 +6021,6 @@ Ensure MFA is enforced
             workspace: None,
             fleet: None,
             assume_yes: false,
-            create_task_files: "no".to_string(),
             create_metadata_commits: "no".to_string(),
             notifications: "no".to_string(),
             follow: false,
@@ -6066,6 +6149,7 @@ Ensure MFA is enforced
 
         // Manually construct TaskCreateArgs with absolute path
         let args = TaskCreateArgs {
+            executors: Vec::new(),
             branch: Some("test-branch".to_string()),
             prompt: Some("test task".to_string()),
             prompt_file: None,
@@ -6098,7 +6182,6 @@ Ensure MFA is enforced
             workspace: None,
             fleet: None,
             assume_yes: false,
-            create_task_files: "no".to_string(),
             create_metadata_commits: "no".to_string(),
             notifications: "no".to_string(),
             follow: false,
@@ -6592,16 +6675,35 @@ exit {}
         let commit_count = String::from_utf8(commit_count_output.stdout)?.trim().parse::<i32>()?;
         assert_eq!(commit_count, 1);
 
-        // Verify only the task file was added
+        // The commit is metadata-only: it changes no files, and the metadata in
+        // its message is what identifies it. This used to assert a single
+        // `.agents/tasks/<branch>` file, which was the task file the commit
+        // carried; with those retired there is nothing in the tree to check, so
+        // the assertion moved to the thing that still distinguishes the commit.
         let files_output = Command::new("git")
             .args(["show", "--name-only", "--format=", &tip_commit])
             .current_dir(repo_path)
             .output()?;
         let files_output_str = String::from_utf8(files_output.stdout)?;
         let files: Vec<&str> = files_output_str.lines().filter(|l| !l.is_empty()).collect();
-        assert_eq!(files.len(), 1);
-        assert!(files[0].contains(".agents/tasks/"));
-        assert!(files[0].contains(branch));
+        assert!(
+            files.is_empty(),
+            "the task commit must be metadata-only, but it changed {files:?}"
+        );
+
+        let message_output = Command::new("git")
+            .args(["log", "-1", "--format=%B", &tip_commit])
+            .current_dir(repo_path)
+            .output()?;
+        let message = String::from_utf8(message_output.stdout)?;
+        assert!(
+            message.contains("Start-Agent-Branch:"),
+            "the task commit must carry its branch metadata, got: {message}"
+        );
+        assert!(
+            message.contains(branch),
+            "the task commit metadata must name the branch {branch}, got: {message}"
+        );
 
         if expect_push {
             // Verify branch was pushed to remote
@@ -6672,101 +6774,6 @@ exit {}
 
         // Verify task branch was created
         assert_task_branch_created_integration(repo_dir.path(), remote_dir.path(), "p1", true)?;
-
-        Ok(())
-    }
-
-    /// Tests follow-up task appends to existing task file with separator.
-    #[test]
-    fn integration_test_follow_up_appends_task_file() -> Result<()> {
-        use std::process::Command;
-
-        let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
-        let (_temp_home, repo_dir, _remote_dir) = setup_git_repo_integration()?;
-
-        // First task creates branch and task file
-        let (status1, _output1, _editor_called1) = run_ah_task_create_integration(
-            repo_dir.path(),
-            "follow-branch",
-            Some("First task content"),
-            None,
-            Some(false),
-            None,
-            None,
-            vec![],
-            0,
-            Some(ah_home_dir.path()),
-        )?;
-        assert!(status1.success());
-
-        // Checkout the task branch to trigger follow-up append
-        Command::new("git")
-            .args(["checkout", "follow-branch"])
-            .current_dir(repo_dir.path())
-            .output()?;
-
-        // Follow-up task on existing agent branch
-        let (status2, _output2, _editor_called2) = run_ah_task_create_integration(
-            repo_dir.path(),
-            "", // no branch provided -> follow-up
-            Some("Second task content"),
-            None,
-            Some(false),
-            None,
-            None,
-            vec![],
-            0,
-            Some(ah_home_dir.path()),
-        )?;
-        assert!(status2.success());
-
-        // Locate task file from latest commit
-        let tip_commit_output = Command::new("git")
-            .args(["rev-parse", "HEAD"])
-            .current_dir(repo_dir.path())
-            .output()?;
-        let tip_commit = String::from_utf8_lossy(&tip_commit_output.stdout).trim().to_string();
-
-        let files_output = Command::new("git")
-            .args(["show", "--name-only", "--format=", &tip_commit])
-            .current_dir(repo_dir.path())
-            .output()?;
-        let files_output_str = String::from_utf8_lossy(&files_output.stdout);
-        let task_file = files_output_str
-            .lines()
-            .find(|l| l.contains(".agents/tasks/"))
-            .expect("task file path");
-
-        let contents = std::fs::read_to_string(repo_dir.path().join(task_file))?;
-        assert!(contents.contains("First task content"));
-        assert!(contents.contains("Second task content"));
-        assert!(contents.contains("--- FOLLOW UP TASK ---"));
-
-        // Verify branch exists and has two commits
-        let commit_count_output = Command::new("git")
-            .args(["rev-list", "--count", "main..follow-branch"])
-            .current_dir(repo_dir.path())
-            .output()?;
-        let commit_count =
-            String::from_utf8_lossy(&commit_count_output.stdout).trim().parse::<i32>()?;
-        assert_eq!(commit_count, 2);
-
-        // Verify initial commit message includes Start-Agent-Branch
-        let first_commit_output = Command::new("git")
-            .args(["rev-list", "--reverse", "main..follow-branch"])
-            .current_dir(repo_dir.path())
-            .output()?;
-        let first_commit = String::from_utf8_lossy(&first_commit_output.stdout)
-            .lines()
-            .next()
-            .unwrap()
-            .to_string();
-        let first_commit_msg = Command::new("git")
-            .args(["show", "-s", "--format=%B", &first_commit])
-            .current_dir(repo_dir.path())
-            .output()?;
-        let msg = String::from_utf8_lossy(&first_commit_msg.stdout);
-        assert!(msg.contains("Start-Agent-Branch: follow-branch"));
 
         Ok(())
     }
@@ -7055,26 +7062,39 @@ exit {}
         Ok(())
     }
 
-    /// Verifies clean-tree guard policy for explicit dirty starting points.
+    /// Verifies the clean-tree guard now follows the metadata-commit flag alone.
+    ///
+    /// This replaces a test of the task-file exemption: those commits were
+    /// path-limited to the file being written, so an explicitly dirty starting
+    /// point was allowed to keep the user's own changes unstaged. Only
+    /// metadata-only commits remain and they are not path-limited, so the
+    /// exemption went with the files — a dirty starting point no longer skips
+    /// the guard, which is a deliberate tightening and the reason this test
+    /// asserts the opposite of what it used to.
     #[test]
-    fn test_dirty_starting_point_clean_tree_guard_policy() {
+    fn test_clean_tree_guard_follows_metadata_commit_flag() {
         let dirty_args = TaskCreateArgs {
             starting_point: Some(StartingPointMode::Dirty),
             ..base_task_args()
         };
         assert!(
-            !dirty_args.should_require_clean_working_tree(true, true),
-            "path-limited task-file commits should allow explicit dirty starting points"
+            dirty_args.should_require_clean_working_tree(true),
+            "metadata-only commits are not path-limited, so even an explicit dirty \
+             starting point must require a clean tree"
         );
         assert!(
-            dirty_args.should_require_clean_working_tree(false, true),
-            "metadata-only commits must still require a clean tree"
+            !dirty_args.should_require_clean_working_tree(false),
+            "with no commit to make there is nothing to protect"
         );
 
         let default_args = base_task_args();
         assert!(
-            default_args.should_require_clean_working_tree(true, true),
+            default_args.should_require_clean_working_tree(true),
             "default task creation should preserve the existing clean-tree guard"
+        );
+        assert!(
+            !default_args.should_require_clean_working_tree(false),
+            "and should not demand one when no commit is requested"
         );
     }
 

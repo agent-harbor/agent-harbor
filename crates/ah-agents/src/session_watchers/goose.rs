@@ -355,7 +355,13 @@ impl GooseSessionWatcher {
     /// BUT the envelope: a human prompt that happens to quote the tag is still
     /// a prompt. (On the wire goose appends the block to the prompt inside one
     /// message; that shape is a real user turn and stays projected.)
-    fn is_turn_context_envelope(text: &str) -> bool {
+    ///
+    /// Public because the tests that read `sessions.db` directly have to agree
+    /// with this projection about what counts as a user message, and a second
+    /// copy of the rule is a second thing to forget: the session-file/AHR
+    /// agreement test compared one side that dropped the envelope against one
+    /// side that kept it.
+    pub fn is_turn_context_envelope(text: &str) -> bool {
         let trimmed = text.trim();
         trimmed.starts_with("<turn-context>") && trimmed.ends_with("</turn-context>")
     }

@@ -107,6 +107,9 @@ jobs:
       - name: Verify Linux packages reject /nix/store symlinks
         run: just test-package-store-symlinks
 
+      - name: Verify the Windows WebUI release check
+        run: just test-assert-webui-ps1
+
       - name: Verify private submodule checkouts
         run: just test-private-submodule-checkout-contract
 
@@ -890,7 +893,23 @@ jobs:
 
   webui:
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 30
+    # `webui` is a REQUIRED status check, so a budget it cannot meet on a cold
+    # cache stops every merge in the repository. 30 minutes was not enough even
+    # after removing the dead `webui-build-mock` step below. Measured cold on
+    # #648 (run 37568968180), with the Nix cache and cargo cache both cold:
+    #
+    #   Nix devshell  ~15 min   (04:34:29 -> 04:49:24)
+    #   yarn install   ~2 min
+    #   webui-lint     ~3 min
+    #   type-check     ~3 min
+    #   webui-build   ~11 min   (04:58:01 -> 05:09:23)
+    #
+    # ~34 minutes before the removed step was even reached, against a warm-cache
+    # total of 7-10 minutes. That spread is why this check reads as flaky rather
+    # than as under-budgeted. 60 leaves headroom for a cold run without being
+    # unbounded -- a budget still catches a genuine hang -- and is in line with
+    # the 45/120/180 already used elsewhere in this file.
+    timeout-minutes: 60
 
     steps:
       # See `commitlint` for why this job needs the private submodules.
@@ -923,8 +942,21 @@ jobs:
       - name: Build WebUI app
         run: just webui-build
 
-      - name: Build mock server
-        run: just webui-build-mock
+      # `Build mock server` (`just webui-build-mock`) used to run here and was
+      # the single most expensive step in this job -- 24+ minutes, still inside
+      # rustc when the 60-minute budget killed it on #648. It is not a small
+      # mock: the recipe builds THREE binaries, `ah-rest-server --bin
+      # mock_server`, `ah-admin-api` and `ah-cli --bin ah` -- the whole CLI,
+      # onnxruntime and all.
+      #
+      # Nothing in this job consumed it. Its only consumers are the two
+      # Playwright steps below, which are commented out, so the binaries were
+      # built and thrown away. All three crates are workspace members that
+      # `Build package | x86_64-linux` and `Rust tests` already compile, so
+      # dropping the step loses no compile signal either.
+      #
+      # Bring it back together with the Playwright steps that need it, not
+      # before.
 
       # - name: Install Playwright browsers
       #   run: just webui-install-browsers

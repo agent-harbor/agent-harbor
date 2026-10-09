@@ -829,8 +829,49 @@ pub const REGISTRY: &[AgentCapability] = &[
         surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
         request_permission_gate: false,
     },
-    // Qwen Code >=0.21.4 dropped `ask_user_question`: no genuine question
-    // capability; the Gemini-CLI tool-approval prompt remains.
+    // Qwen Code RE-ADDED `ask_user_question` after 0.21.4 dropped it. Captured
+    // change point: 0.23.4, read off the LIVE request the pinned qwen-code
+    // 0.23.4 sent while driving
+    // `e2e_native_tui_question_human_path_qwen` (retained at
+    // `target/test-logs/matrix_native_tui/native-tui-question-failure-Qwen-*.requests.jsonl`).
+    // Its 33-tool catalog declares `ask_user_question` with the SAME schema the
+    // 0.14.5 archive carries — `questions` 1-4 of
+    // `{question, header, options:[{label, description}], multiSelect}`, options
+    // 2-4, an auto-added "Other" — with one difference that changes no
+    // capability fact: `multiSelect` moved from `required` to optional with
+    // `default: false`. So the fields below are the 0.14.5 entry's, unchanged.
+    //
+    // Before this entry the `Any` fallback below answered for 0.23.4 and claimed
+    // Qwen had no question surface at all, which the playback guard caught the
+    // only way it can — by refusing the turn when the live request declared the
+    // tool the registry denied. Scope is `From` and not `Exact` because a
+    // captured change point asserts the capability from that version onward;
+    // 0.21.4 (whose 64-tool archive genuinely has no question tool) and the
+    // uncaptured 0.22.x still resolve to the fallback, since `From` only reaches
+    // UP from its anchor.
+    AgentCapability {
+        agent: QuestionAgent::Qwen,
+        versions: VersionScope::From("0.23.4"),
+        question_tool: Some("ask_user_question"),
+        mechanism: Some(QuestionMechanism::QuestionTool {
+            tool_name: "ask_user_question",
+        }),
+        supported_kinds: &[
+            QuestionKind::SingleChoice,
+            QuestionKind::MultiChoice,
+            QuestionKind::FreeForm,
+        ],
+        plan_mode_only: false,
+        max_questions: 4,
+        option_descriptions: true,
+        header_char_limit: None,
+        transport: Some(AnswerTransport::ToolResult),
+        surfaced_over: &[QuestionTransport::Acp, QuestionTransport::Native],
+        request_permission_gate: false,
+    },
+    // Qwen Code 0.21.4 - 0.22.x have no `ask_user_question`: no genuine question
+    // capability; the Gemini-CLI tool-approval prompt remains. Also the fallback
+    // for every version below the 0.14.5 capture.
     AgentCapability {
         agent: QuestionAgent::Qwen,
         versions: VersionScope::Any,
@@ -1609,6 +1650,43 @@ mod tests {
             v.invalid_reason(),
             Some(InvalidReason::ApprovalGateOnly { .. })
         ));
+    }
+
+    #[test]
+    fn qwen_question_returns_in_0_23_4() {
+        // The live 0.23.4 request declares `ask_user_question` again, so the
+        // change point re-opens the capability from that version onward while
+        // the dropped window keeps resolving to the approval gate.
+        for version in ["0.23.4", "0.24.0", "1.0.0"] {
+            let v = classify_question(
+                &q(QuestionKind::SingleChoice),
+                QuestionAgent::Qwen,
+                Some(version),
+                AgentMode::Default,
+                QuestionTransport::Native,
+            );
+            assert!(
+                v.is_supported(),
+                "{version} must resolve to the question tool"
+            );
+        }
+        assert_eq!(
+            capability_for(QuestionAgent::Qwen, Some("0.23.4")).and_then(|c| c.question_tool),
+            Some("ask_user_question")
+        );
+        // The `From` anchor must not reach DOWN into the dropped window.
+        for version in ["0.21.4", "0.22.0", "0.22.9"] {
+            assert_eq!(
+                capability_for(QuestionAgent::Qwen, Some(version)).and_then(|c| c.question_tool),
+                None,
+                "{version} is inside the dropped window"
+            );
+        }
+        // ...nor disturb the earlier exact captures.
+        assert_eq!(
+            capability_for(QuestionAgent::Qwen, Some("0.16.0")).and_then(|c| c.question_tool),
+            Some("ask_user_question")
+        );
     }
 
     #[test]
