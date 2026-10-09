@@ -455,6 +455,48 @@ Useful homes for those narrow regressions:
 - AgentHarborFS FUSE host integration tests:
   `crates/agentharborfs-fuse-host/tests/`
 
+### 5. Cache substitution — `cache-substitution-windows`
+
+The CI job of that name (in `.github/workflows/ci.yml`, Windows, self-hosted)
+builds one from-source package with an empty Reprobuild store and action cache
+and fails if any build action executed instead of being served from the
+shared binary cache. It is the automated round trip of
+`milestones/Reprobuild-Dev-Environment.milestones.org` M8.
+
+**A red run is not automatically a regression.** When a key moves (a recipe
+edit, a pin or toolchain bump, an engine fix), the cache holds nothing under
+the new key until a build publishes it, so the first run after the change
+fails. The job publishes what it built (when the repository's
+`REPRO_PUBLISH_KEY` / `REPRO_PUBLISH_CERT` secrets are set), so **re-run it
+first**. It is a defect only when it fails again on a run whose inputs already
+have a published build: the same commit re-run, or a later commit that changed
+nothing the failing action keys on (M8, "Expected failures, and why they
+self-heal").
+
+The `Judge the build report` step (and the job summary) names every action that
+executed, why the cache did not serve it, and whether the run published it:
+
+- `miss` with `weak=<hex>` — nothing under that key yet, or this host derives a
+  different key than the publisher. A second miss at the same weak fingerprint
+  after a publishing run means the hosts disagree on a key.
+- `refused`, `restore-failed`, `lookup-failed` — a record exists but is wrong, a
+  record's outputs could not be restored, or the cache could not be reached.
+  The cache publishes the bytes of a package's public outputs only, so an
+  intermediate action's record can be served only while nothing after it
+  executes. A `restore-failed` usually points at a miss further down.
+- `ineligible` / `unshareable` — the engine would not cache the result (for
+  example `unblessed-entropy`), or cannot share it between hosts. Re-running
+  does not heal these. An entropy refusal is admitted by the determinism probe
+  on a second build in the same store, which the job runs after the verdict.
+
+The `cache-substitution-windows-x64-*` artifact keeps the full build reports
+for comparing one run with the next. To read a report locally:
+
+```bash
+just check-cache-substitution <report.json>    # the verdict CI prints
+just test-check-cache-substitution             # the verdict's own tests
+```
+
 ## Cross-Repo Invariants
 
 Three invariants tie the two repos together. Each is cheap to check and

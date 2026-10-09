@@ -761,6 +761,25 @@ check: check-workspace-dep-alignment check-cargo-lock check-snapshot-daemon-unit
 check-workspace-dep-alignment:
     python3 "{{root-dir}}/scripts/check-workspace-dep-alignment.py"
 
+# Judge a `repro build --measure=trace --write-report=<file>` report for the
+# cache-substitution CI check: pass iff no build action executed, else name
+# each executed action with the portable cache's reason and say whether the run
+# published (milestones/Reprobuild-Dev-Environment.milestones.org, M8).
+# `publisher` is configured|absent|unknown; `summary` and `outputs` are files to
+# append a Markdown verdict and key=value lines to (CI passes
+# $GITHUB_STEP_SUMMARY and $GITHUB_OUTPUT); empty means none.
+check-cache-substitution report publisher="unknown" summary="" outputs="":
+    python3 "{{root-dir}}/scripts/check_cache_substitution.py" "{{report}}" --publisher="{{publisher}}" --summary="{{summary}}" --outputs="{{outputs}}"
+
+# The cache-substitution verdict's tests, three real build reports included.
+test-check-cache-substitution:
+    cd "{{root-dir}}" && python3 -m unittest scripts/test_check_cache_substitution.py
+
+# Where the dev environment's core tools resolve from: under an activated
+# Reprobuild env, every one should be a store path, not a host install.
+dev-env-tools:
+    for tool in rustc cargo node python3 just; do printf '%-8s %s\n' "$tool" "$(command -v "$tool" || echo MISSING)"; done
+
 # The Linux snapshot-daemon units: the standalone installer restates the
 # packaged ones verbatim, none gives the daemon a private mount namespace, and
 # the socket is the machine-wide path clients resolve. See the script header.

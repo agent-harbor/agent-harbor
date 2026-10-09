@@ -1,0 +1,232 @@
+{
+  "_fixture": "Trimmed from the same build at the same reprobuild-packages revision, same engine and host, after served.json, but in a fresh clone at another path with an empty store and action cache and no publishing key: npm-fetch and npm-vendor resolve remotely, node-build misses at the weak fingerprint the earlier builds published under, so npm-fetch's record must be restored and has no outputs in the release-scope cache, and everything executes.",
+  "providerCompileActions": [
+    {
+      "id": "__repro_provider_compile",
+      "status": "asUpToDate",
+      "launched": false,
+      "cacheDecision": "cdHit",
+      "reason": "outputs-present"
+    }
+  ],
+  "actions": [
+    {
+      "id": "npm-fetch-geminiCliSource",
+      "status": "asSucceeded",
+      "launched": true,
+      "cacheDecision": "cdNotCacheable",
+      "reason": "exit=0"
+    },
+    {
+      "id": "npm-vendor-geminiCliSource",
+      "status": "asSucceeded",
+      "launched": true,
+      "cacheDecision": "cdNotCacheable",
+      "reason": "exit=0"
+    },
+    {
+      "id": "node-build-geminiCliSource",
+      "status": "asSucceeded",
+      "launched": true,
+      "cacheDecision": "cdMiss",
+      "reason": "exit=0"
+    },
+    {
+      "id": "node-install-geminiCliSource",
+      "status": "asSucceeded",
+      "launched": true,
+      "cacheDecision": "cdMiss",
+      "reason": "exit=0"
+    },
+    {
+      "id": "autotools-stage-executable-geminiCliSource-gemini",
+      "status": "asSucceeded",
+      "launched": true,
+      "cacheDecision": "cdMiss",
+      "reason": "exit=0"
+    },
+    {
+      "id": "install-mirror-geminiCliSource",
+      "status": "asSucceeded",
+      "launched": true,
+      "cacheDecision": "cdMiss",
+      "reason": "exit=0"
+    }
+  ],
+  "trace": [
+    {
+      "seq": 1,
+      "actionId": "npm-fetch-geminiCliSource",
+      "event": "portable-resolved",
+      "detail": "remote strong=06d673b8f5da3f68c307c43f2539d16ac45d1f3bd2bd51c03de8c8775c46a016"
+    },
+    {
+      "seq": 2,
+      "actionId": "npm-vendor-geminiCliSource",
+      "event": "portable-resolved",
+      "detail": "remote strong=ff8b0b2a49945ea2c1153e3e4cdee020fb0a3586c852a60d4b0cd5129fa711b0"
+    },
+    {
+      "seq": 3,
+      "actionId": "node-build-geminiCliSource",
+      "event": "portable-miss",
+      "detail": "weak=2ba74f91e75f71e678c67aac1be83c7c241994378399c2179c99126294d45457"
+    },
+    {
+      "seq": 4,
+      "actionId": "npm-fetch-geminiCliSource",
+      "event": "portable-restore-failed",
+      "detail": "no outputs published for this record"
+    },
+    {
+      "seq": 5,
+      "actionId": "npm-fetch-geminiCliSource",
+      "event": "portable-unresolved",
+      "detail": "its outputs cannot be put in place"
+    },
+    {
+      "seq": 6,
+      "actionId": "npm-vendor-geminiCliSource",
+      "event": "portable-unresolved",
+      "detail": "an upstream action will execute instead"
+    },
+    {
+      "seq": 9,
+      "actionId": "npm-fetch-geminiCliSource",
+      "event": "launched",
+      "detail": "pool=fetch"
+    },
+    {
+      "seq": 10,
+      "actionId": "npm-fetch-geminiCliSource",
+      "event": "portable-fingerprint",
+      "detail": "strong=06d673b8f5da3f68c307c43f2539d16ac45d1f3bd2bd51c03de8c8775c46a016 inputs=0"
+    },
+    {
+      "seq": 11,
+      "actionId": "npm-fetch-geminiCliSource",
+      "event": "asSucceeded",
+      "detail": "exit=0"
+    },
+    {
+      "seq": 14,
+      "actionId": "npm-vendor-geminiCliSource",
+      "event": "launched",
+      "detail": "pool=fetch"
+    },
+    {
+      "seq": 15,
+      "actionId": "npm-vendor-geminiCliSource",
+      "event": "portable-fingerprint",
+      "detail": "strong=ff8b0b2a49945ea2c1153e3e4cdee020fb0a3586c852a60d4b0cd5129fa711b0 inputs=3"
+    },
+    {
+      "seq": 16,
+      "actionId": "npm-vendor-geminiCliSource",
+      "event": "asSucceeded",
+      "detail": "exit=0"
+    },
+    {
+      "seq": 19,
+      "actionId": "node-build-geminiCliSource",
+      "event": "cache-skipped",
+      "detail": "monitor-loss-session-disabled"
+    },
+    {
+      "seq": 20,
+      "actionId": "node-build-geminiCliSource",
+      "event": "launched",
+      "detail": "pool=compile"
+    },
+    {
+      "seq": 21,
+      "actionId": "node-build-geminiCliSource",
+      "event": "determinism-probe-candidate",
+      "detail": "outputs recorded; the next run with the same inputs decides"
+    },
+    {
+      "seq": 22,
+      "actionId": "node-build-geminiCliSource",
+      "event": "cache-skip-ineligible",
+      "detail": "action-cache publication skipped; reasons=unblessed-entropy"
+    },
+    {
+      "seq": 23,
+      "actionId": "node-build-geminiCliSource",
+      "event": "asSucceeded",
+      "detail": "exit=0"
+    },
+    {
+      "seq": 26,
+      "actionId": "node-install-geminiCliSource",
+      "event": "cache-skipped",
+      "detail": "monitor-loss-session-disabled"
+    },
+    {
+      "seq": 27,
+      "actionId": "node-install-geminiCliSource",
+      "event": "launched",
+      "detail": "pool=compile"
+    },
+    {
+      "seq": 28,
+      "actionId": "node-install-geminiCliSource",
+      "event": "portable-fingerprint",
+      "detail": "strong=9a631c860f04db4a0f3226d459922e8a9ff6e4b7d30b7e4b5a2f5b9edf6356d8 inputs=517"
+    },
+    {
+      "seq": 29,
+      "actionId": "node-install-geminiCliSource",
+      "event": "asSucceeded",
+      "detail": "exit=0"
+    },
+    {
+      "seq": 32,
+      "actionId": "autotools-stage-executable-geminiCliSource-gemini",
+      "event": "cache-skipped",
+      "detail": "monitor-loss-session-disabled"
+    },
+    {
+      "seq": 35,
+      "actionId": "install-mirror-geminiCliSource",
+      "event": "cache-skipped",
+      "detail": "monitor-loss-session-disabled"
+    },
+    {
+      "seq": 36,
+      "actionId": "autotools-stage-executable-geminiCliSource-gemini",
+      "event": "launched",
+      "detail": "pool=compile"
+    },
+    {
+      "seq": 37,
+      "actionId": "install-mirror-geminiCliSource",
+      "event": "launched",
+      "detail": "pool=compile"
+    },
+    {
+      "seq": 38,
+      "actionId": "autotools-stage-executable-geminiCliSource-gemini",
+      "event": "portable-fingerprint",
+      "detail": "strong=324864b9dd090e697779a75f0f449356c224cf15b7a6cdd963e7d361e51a7403 inputs=53"
+    },
+    {
+      "seq": 39,
+      "actionId": "autotools-stage-executable-geminiCliSource-gemini",
+      "event": "asSucceeded",
+      "detail": "exit=0"
+    },
+    {
+      "seq": 40,
+      "actionId": "install-mirror-geminiCliSource",
+      "event": "portable-fingerprint",
+      "detail": "strong=f6f43f590c0b46a635cb7c8f88e50deeac653449379cbab87341bcdc21dd01bb inputs=536"
+    },
+    {
+      "seq": 42,
+      "actionId": "install-mirror-geminiCliSource",
+      "event": "asSucceeded",
+      "detail": "exit=0"
+    }
+  ]
+}

@@ -1,0 +1,130 @@
+{
+  "_fixture": "Trimmed from the third identical build after executed.json, same store: all six actions are served (portable-resolved), nothing launches.",
+  "providerCompileActions": [
+    {
+      "id": "__repro_provider_compile",
+      "status": "asUpToDate",
+      "launched": false,
+      "cacheDecision": "cdHit",
+      "reason": "outputs-present"
+    }
+  ],
+  "actions": [
+    {
+      "id": "npm-fetch-geminiCliSource",
+      "status": "asCacheHit",
+      "launched": false,
+      "cacheDecision": "cdHit",
+      "reason": "portable-resolved"
+    },
+    {
+      "id": "npm-vendor-geminiCliSource",
+      "status": "asCacheHit",
+      "launched": false,
+      "cacheDecision": "cdHit",
+      "reason": "portable-resolved"
+    },
+    {
+      "id": "node-build-geminiCliSource",
+      "status": "asCacheHit",
+      "launched": false,
+      "cacheDecision": "cdHit",
+      "reason": "portable-resolved"
+    },
+    {
+      "id": "node-install-geminiCliSource",
+      "status": "asCacheHit",
+      "launched": false,
+      "cacheDecision": "cdHit",
+      "reason": "portable-resolved"
+    },
+    {
+      "id": "autotools-stage-executable-geminiCliSource-gemini",
+      "status": "asCacheHit",
+      "launched": false,
+      "cacheDecision": "cdHit",
+      "reason": "portable-outputs-present"
+    },
+    {
+      "id": "install-mirror-geminiCliSource",
+      "status": "asCacheHit",
+      "launched": false,
+      "cacheDecision": "cdHit",
+      "reason": "portable-outputs-present"
+    }
+  ],
+  "trace": [
+    {
+      "seq": 1,
+      "actionId": "npm-fetch-geminiCliSource",
+      "event": "portable-resolved",
+      "detail": "local strong=06d673b8f5da3f68c307c43f2539d16ac45d1f3bd2bd51c03de8c8775c46a016"
+    },
+    {
+      "seq": 2,
+      "actionId": "npm-vendor-geminiCliSource",
+      "event": "portable-resolved",
+      "detail": "local strong=ff8b0b2a49945ea2c1153e3e4cdee020fb0a3586c852a60d4b0cd5129fa711b0"
+    },
+    {
+      "seq": 3,
+      "actionId": "node-build-geminiCliSource",
+      "event": "portable-resolved",
+      "detail": "local strong=02a8c852d60dbdbea4d10891f0788e9240d6425572c2730bd21f1f4fd964d41a"
+    },
+    {
+      "seq": 4,
+      "actionId": "node-install-geminiCliSource",
+      "event": "portable-resolved",
+      "detail": "local strong=d1bf2b24e84eada3c3854d9a50a1ac82ada7c409c22e86602971476007cb1ca9"
+    },
+    {
+      "seq": 5,
+      "actionId": "install-mirror-geminiCliSource",
+      "event": "portable-resolved",
+      "detail": "local strong=844be49e8ffa22fa3d4be51a50ecacc99509a41f47c5d6aed786c3e9e5bea4ef"
+    },
+    {
+      "seq": 6,
+      "actionId": "autotools-stage-executable-geminiCliSource-gemini",
+      "event": "portable-resolved",
+      "detail": "local strong=a8f75d1ee820230dd9254c42de160ce3c61e9ae5b58b280522ddcfebc86fdc0d"
+    },
+    {
+      "seq": 9,
+      "actionId": "npm-fetch-geminiCliSource",
+      "event": "asCacheHit",
+      "detail": "portable-resolved"
+    },
+    {
+      "seq": 12,
+      "actionId": "npm-vendor-geminiCliSource",
+      "event": "asCacheHit",
+      "detail": "portable-resolved"
+    },
+    {
+      "seq": 15,
+      "actionId": "node-build-geminiCliSource",
+      "event": "asCacheHit",
+      "detail": "portable-resolved"
+    },
+    {
+      "seq": 18,
+      "actionId": "node-install-geminiCliSource",
+      "event": "asCacheHit",
+      "detail": "portable-resolved"
+    },
+    {
+      "seq": 21,
+      "actionId": "autotools-stage-executable-geminiCliSource-gemini",
+      "event": "asCacheHit",
+      "detail": "portable-outputs-present"
+    },
+    {
+      "seq": 24,
+      "actionId": "install-mirror-geminiCliSource",
+      "event": "asCacheHit",
+      "detail": "portable-outputs-present"
+    }
+  ]
+}
