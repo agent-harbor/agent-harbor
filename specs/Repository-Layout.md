@@ -35,12 +35,14 @@ agent-harbor/
 ├─ .github/workflows/            # CI: build, test, lint, package, fleet harness, agent-matrix
 ├─ .vim/  .obsidian/             # Editor-specific config (checked in)
 ├─ specs/                        # Source-of-truth specs (this file lives here) + topic subdirectories (Editor-Support/, Sandboxing/, …)
+│  ├─ Glossary.md                # Canonical definitions of Agent Harbor terms (the project glossary)
 │  ├─ Internal/                  # Internal architecture notes (threading model, multi-OS VM infrastructure, …)
 │  ├─ Schemas/                   # JSON schemas consumed at runtime (agentharborfs control, config, session events)
 │  └─ Public                     # Compatibility symlink to specs/ itself, so old `specs/Public/…` links resolve
 ├─ milestones/                   # Execution ledgers (.plan.org / .milestones.org)
 ├─ issues/                       # Recorded defects and gaps (one .org file per issue)
-├─ docs/                         # Developer docs (how-to, runbooks, M*-SEC review reports, research/)
+├─ docs/                         # Developer docs (how-to, runbooks, M*-SEC review reports)
+│  └─ research/                  # Investigative notes (formerly specs/Research/): platform APIs, session formats, Electron packaging, …
 ├─ ah-lib/                       # Standard-library assets shipped with AH (loaded by ah-lib-loader)
 │  ├─ agents/                    # Built-in agent prompts (Manager-Agent, Implementation-Agent)
 │  ├─ review-agents/             # Built-in review-agent profiles
