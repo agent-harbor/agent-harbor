@@ -63,10 +63,13 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 
-# Wave F production sandbox provisioner shells out to bwrap on
-# Linux hosts.  Built unconditionally on Linux; non-Linux callers
-# simply never construct LinuxBwrapSandboxProvisioner.
+# Linux sandbox provisioners.  `sandbox-core` backs the production
+# `LinuxSandboxProvisioner` (native user/mount/PID/net namespaces,
+# seccomp; Bwrap-Retirement M2).  `ah-sandbox-linux` backs the
+# deprecated bwrap-based `LinuxBwrapSandboxProvisioner`, which
+# Bwrap-Retirement M4 removes together with this dependency.
 [target.'cfg(target_os = "linux")'.dependencies]
 ah-sandbox-linux = { workspace = true }
+sandbox-core = { workspace = true }
 # Lifecycle integration test opens an on-disk sqlite database via
 # ah-local-db; that dependency is already in `[dependencies]`.

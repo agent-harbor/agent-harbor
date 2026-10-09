@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M2: Native LinuxSandboxProvisioner in ah-delegated-agent-session as a thin adapter over sandbox_core::SessionSandbox (profile → SessionSandboxConfig, execute → SessionSandbox::run)
+  :next_steps: Implement M3: migrate sandbox_boundary_integration.rs to LinuxSandboxProvisioner (provision a Wave F profile, run probes through LinuxSandboxProvisioner::run) and drop its #![allow(deprecated)]
   :last_updated: 2026-10-09
-  :current_milestone: M2
+  :current_milestone: M3
   :executive_summary: Complete retirement of Bubblewrap (bwrap) wrapper and consolidation of all Linux sandboxing onto native sandbox-core architecture.
   :status: active
   :END:
@@ -223,24 +223,134 @@
 
 ** M2: Native LinuxSandboxProvisioner in ah-delegated-agent-session
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] In `crates/ah-delegated-agent-session/src/sandbox.rs`, implement `LinuxSandboxProvisioner` backed by `sandbox-core`.
-    - [ ] Support Wave F profiles (`default-tight` and `mastodon-egress`) via native `sandbox-core` configuration types.
-    - [ ] Deprecate `LinuxBwrapSandboxProvisioner`.
+    - [x] In `crates/ah-delegated-agent-session/src/sandbox.rs`, implement `LinuxSandboxProvisioner` backed by `sandbox-core`.
+    - [x] Support Wave F profiles (`default-tight` and `mastodon-egress`) via native `sandbox-core` configuration types.
+    - [x] Deprecate `LinuxBwrapSandboxProvisioner`.
 
 *** Verification
-    - test_name: cargo test -p ah-delegated-agent-session --lib sandbox
-      description: Verifies LinuxSandboxProvisioner constructs, provisions, and tears down session handles cleanly.
-      status: pending
+    - test_name: cargo nextest run -p ah-delegated-agent-session --lib sandbox
+      description: Verifies LinuxSandboxProvisioner constructs, provisions, and tears down session handles cleanly. (`cargo test` is disabled in the dev shell; nextest through `scripts/run-test-suite.sh` is its sanctioned equivalent.)
+      status: passing (10 passed; whole crate including integration tests 166 passed, sandbox-core 126 passed + 1 pre-existing #[ignore]; 2026-10-09)
+
+    - test_name: native_profiles_map_to_isolated_configs_with_the_bwrap_read_view
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: Both Wave F profiles map to the workspace as the only writable path, DEFAULT_SESSION_READABLE_PATHS (never ["/"]) and an isolated network; default-tight resolves no name, mastodon-egress only mastodon.social; an unknown profile is an actionable error.
+      status: passing
+
+    - test_name: native_profile_host_names_are_strict_rfc1123
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: Every profile host name passes sandbox-core's strict RFC 1123 validator, which rejects wildcards, underscores, edge hyphens, empty labels and whitespace.
+      status: passing
+
+    - test_name: native_default_tight_session_runs_isolated_and_tears_down_cleanly
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: A real default-tight sandbox writes the workspace (seen on the host), cannot write /nix, sees /etc but not a host file under /var/tmp (outside bwrap's read view; fails if the profile exposes the whole tree), has only lo and resolves neither mastodon.social nor example.com; teardown retires the handle idempotently and leaves no process, no mount in the supervisor's table and no stray workspace file.
+      status: passing
+
+    - test_name: native_mastodon_egress_session_resolves_only_mastodon_social
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: A real mastodon-egress sandbox has only lo; mastodon.social resolves to 127.0.0.1 through the hosts-only allowlist, example.com does not; /nix is read-only and the /var/tmp host marker is hidden.
+      status: passing
+
+    - test_name: native_teardown_kills_running_commands
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: Teardown during a running command (with a background child) kills the whole sandbox, fails that run with a "torn down" error and does not hang; when teardown returns every process of the command is dead or has SIGKILL pending (current-thread runtime, so this fails if teardown returns before the run dropped its sandbox), and soon none is left.
+      status: passing
+
+    - test_name: native_run_timeout_kills_the_sandbox
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: A run past its timeout is reported as timed out (an output, not an error), ends well within an outer 30 s bound, and its processes are gone.
+      status: passing
+
+    - test_name: native_provisioner_rejects_invalid_profiles_workspaces_and_handles
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: Unknown profiles and missing workspaces fail provisioning with the profile and path in the error; a never-issued handle and an issued handle with an altered workspace do not run; tearing down a foreign handle is Ok.
+      status: passing
+
+*** Implementation Details
+    `LinuxSandboxProvisioner` (Linux only, exported from the crate root) is a thin adapter over
+    `sandbox_core::SessionSandbox`:
+
+    - `config_for_profile(profile, workspace)` maps a Wave F profile to
+      `SessionSandboxConfig::isolated(workspace, hosts)`: the workspace as the only writable path,
+      `DEFAULT_SESSION_READABLE_PATHS` as the read view, a private network namespace with only
+      loopback, and the profile's names (none for `default-tight`, `mastodon.social` for
+      `mastodon-egress`) as the hosts-only allowlist, each re-validated with
+      `hosts_only::validate_hostname` (strict RFC 1123). The profile table (`WAVE_F_PROFILES`,
+      ids exported as `DEFAULT_TIGHT_PROFILE` / `MASTODON_EGRESS_PROFILE`) is shared with the
+      deprecated bwrap provisioner, so the two cannot drift before M4.
+    - `provision` validates the configuration into a `SessionSandbox` (the workspace must exist;
+      it is canonicalized, and the handle's `workspace_path` is that canonical path, where the
+      sandbox binds it) and keeps it in memory under a fresh handle id; `kind` is
+      `linux-native:<profile>`.
+    - `run(handle, SessionCommand, timeout)` runs one command in a fresh sandbox of the handle
+      (sandboxes stay per command, as with bwrap) and returns sandbox-core's `SandboxOutput`; a
+      handle that is not live, or whose `workspace_path` differs from the provisioned one, is
+      refused. `SessionCommand` and `SandboxOutput` are re-exported from the crate root.
+    - `teardown` removes the handle, signals every running command of it (each drops its
+      `SandboxedChild`, whose kill-on-drop sends `SIGKILL` to the PID-namespace init and its
+      process group; the run returns an error), and returns once every such run has sent that
+      kill and released its shared hold on an in-flight `tokio::sync::RwLock` (a run still
+      launching finishes the launch first, so no sandbox escapes). The kernel then takes the
+      namespace down and sandbox-core reaps it asynchronously: the processes are gone moments
+      after teardown returns, not strictly before (as for sandbox-core's own `kill`). Sandbox
+      mounts live only in the sandbox's mount namespace and the session API creates nothing on
+      the host. Teardown is idempotent, and an unknown handle tears down as `Ok(())`; a second
+      teardown racing the first returns at once without waiting for the first one's kills.
+    - sandbox-core errors become `SandboxError`s carrying what the provisioner was doing (profile
+      and workspace, or argv and handle id) followed by the sandbox-core error.
+
+    Review fixes (2026-10-09): the teardown test passed even with teardown's wait for running
+    commands removed (a multi-threaded runtime let the run kill its sandbox concurrently); it
+    now runs on a current-thread runtime and checks, the moment teardown returns, that every
+    process of the command is dead or has `SIGKILL` pending, which fails without the wait. The
+    session tests passed with a profile exposing the whole host tree (only the mapping unit test
+    caught it); they now probe a host file under `/var/tmp`, outside bubblewrap's read view,
+    which fails them. The timeout test got an outer bound so a broken timeout fails rather than
+    hangs. The teardown documentation now states the guarantee as it is (`SIGKILL` sent before
+    return; reaped asynchronously). Sabotage-checked: readable `["/"]`, no in-flight wait, no
+    teardown flag and no workspace check in `run` each fail at least one test.
+
+    Deprecation: `LinuxBwrapSandboxProvisioner` is `#[deprecated]` with a note pointing to
+    `LinuxSandboxProvisioner`; its own impls and the crate-root re-export carry targeted
+    `#[allow(deprecated)]`, and so does `tests/sandbox_boundary_integration.rs` (crate-level,
+    with a comment), the bwrap suite M3 migrates.
+
+    Construction sites: the workspace had no production construction of
+    `LinuxBwrapSandboxProvisioner` or `BwrapSandboxProvider` to switch. The only constructions
+    were in `tests/sandbox_boundary_integration.rs` (M3's migration). `ah-rest-server` boots
+    with `delegated_agent_session_runtime: None` (its sessions endpoints answer 503 until the
+    F-track wiring), and its tests, `lifecycle_integration.rs` and `session_expiry_integration.rs`
+    use `StubSandboxProvisioner`; no daemon, `ah-cli` path or `test_support` fixture constructs a
+    Linux provisioner. `LinuxSandboxProvisioner` is therefore the production provisioner by being
+    the only non-deprecated one; wiring a session runtime into the REST server stays with the
+    F-track.
+
+    Deviations:
+    - Handles are held in memory only; a handle persisted by an earlier process is not live, and
+      `run` refuses it (fail closed) rather than re-deriving a sandbox from the persisted `kind`.
+      `SessionManager::get_or_create_session` reuses an Active row's persisted handle, so after a
+      restart such a session cannot run commands until it expires; the F-track wiring that
+      first calls `run` must re-provision (or reconcile) live rows at boot. Likewise a handle
+      whose session row fails to insert after `provision` stays in memory until teardown (a
+      validated configuration, no process).
+    - The unit tests treat unprivileged user namespaces as a hard requirement (the crate's
+      `sandbox_boundary_integration` convention for the production provisioner) instead of the
+      tracked skip the sandbox-core e2e tests record.
+    - `mastodon-egress` remains the structural, resolution-only allowlist bwrap provided (an
+      isolated network namespace; `mastodon.social` resolves to loopback), not real egress.
 
 *** Key Source Files
     - crates/ah-delegated-agent-session/src/sandbox.rs
     - crates/ah-delegated-agent-session/src/lib.rs
+    - crates/ah-delegated-agent-session/Cargo.toml
+    - crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
 
 ** M3: Delegated Agent Session Test Suite Migration
    :PROPERTIES:

@@ -31,6 +31,10 @@
 //! manual intervention.
 
 #![cfg(target_os = "linux")]
+// This suite still drives the deprecated bwrap provisioner on purpose:
+// Bwrap-Retirement M3 migrates it to `LinuxSandboxProvisioner`, and M4
+// removes the bwrap provisioner.  Until then it keeps verifying bwrap.
+#![allow(deprecated)]
 
 use std::path::PathBuf;
 use std::sync::Arc;
