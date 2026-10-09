@@ -495,17 +495,24 @@
     - crates/ah-rest-server/src/handlers/tasks.rs - records the task origin
     - crates/ah-rest-server/src/feedback_relay.rs - the hand-off feedback relay: mirroring, settling, remote error mapping
     - crates/ah-rest-server/src/executor.rs - origin on the hand-off request, the relay pass in the hand-off monitor, the dispatcher's feedback calls
-    - crates/ah-local-db/migrations/20261009000002_feedback_relay.*.sql - =relayed_from= / =relay_key= (SQLite and PostgreSQL)
-    - crates/ah-cli/src/task.rs, crates/ah-cli/src/review_session.rs - CLI-written task rows record the CLI origin (=record_cli_task_origin=)
+    - crates/ah-local-db/migrations/20261009000002_feedback_relay.up.sql - =relayed_from= / =relay_key= (SQLite)
+    - crates/ah-local-db/migrations/postgres/20261009000002_feedback_relay.up.sql - =relayed_from= / =relay_key= (PostgreSQL)
+    - crates/ah-cli/src/task.rs - CLI-written task rows record the CLI origin (=record_cli_task_origin=)
+    - crates/ah-cli/src/run_sessions.rs - review and run sessions record the CLI origin through =record_cli_task_origin=
     - crates/ah-rest-server/tests/feedback_channel_symmetry.rs - symmetry, annotation, launcher, remote executor and withdrawal tests
     - crates/ah-local-db/src/models.rs - =TaskStore::set_origin=/=origin=, origin and delivery columns on feedback requests
-    - crates/ah-local-db/migrations/20261009000001_feedback_channel_symmetry.*.sql - schema (SQLite and PostgreSQL)
+    - crates/ah-local-db/migrations/20261009000001_feedback_channel_symmetry.up.sql - schema (SQLite)
+    - crates/ah-local-db/migrations/postgres/20261009000001_feedback_channel_symmetry.up.sql - schema (PostgreSQL)
     - electron-app/src/main/tray-activity.ts - tray feed parsing, entries, change detection, menu section
     - electron-app/src/main/tray-feedback-feed.ts - feed poller for the tray and the launcher
-    - electron-app/src/main/tray.ts, electron-app/src/main/index.ts, electron-app/src/main/notifications.ts - menu rows, notifications that open the request, the launcher feed consumer
-    - tests/fixtures/feedback-channels/tray-feed.json, launcher-feed.json - the feeds shared by the Rust and Electron tests
+    - electron-app/src/main/tray.ts - the tray's feedback menu rows
+    - electron-app/src/main/notifications.ts - notifications that open the request
+    - electron-app/src/main/index.ts - the launcher feed consumer
+    - tests/fixtures/feedback-channels/tray-feed.json - the tray feed shared by the Rust and Electron tests
+    - tests/fixtures/feedback-channels/launcher-feed.json - the launcher feed shared by the Rust and Electron tests
     - js-libs/rest-client/src/types.ts - TypeScript channel types and fields
-    - webui/app/src/state/live-store.ts, webui/app/src/routes/(app)/plan.tsx - WebUI declares its origin
+    - webui/app/src/state/live-store.ts - WebUI declares its origin on task creation
+    - webui/app/src/routes/(app)/plan.tsx - WebUI declares its origin on plan launches
     - specs/Communication-Channels.md - § "Channel Symmetry", capability model, launcher and tray channels
     - specs/Agent-Feedback.md - origin and delivery in the lifecycle, remote content, retraction
     - specs/REST-Service/API.md - =origin=, =delivery=, retraction, =GET /api/v1/feedback-deliveries=
