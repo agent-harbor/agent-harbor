@@ -138,6 +138,12 @@ CARGO_BUILD_AH_COMMAND_TRACE_E2E := "-p ah-command-trace-e2e-tests"
 # `build-rust-test-binaries` sufficient on its own, same rationale as the
 # command-trace helpers above.
 CARGO_BUILD_PARITY_BINARIES := "-p ah-followerd -p ah-fleetctl -p ah-access-pointd"
+# `ah-cli`'s sudo-broker tests (`sudo_broker_arming.rs`) run the real
+# `ah-sudo-broker` binary from `target/debug`. `ah-cli` uses the crate only as a
+# library, which does not produce that binary, so `just test-rust-package
+# ah-cli` failed with "ah-sudo-broker binary not found ... build it first" while
+# a `--workspace` run passed by accident. Unix-only, like the tests.
+CARGO_BUILD_AH_SUDO_BROKER := "-p ah-sudo-broker"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM := if os() == "linux" { CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS } else { "" }
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
@@ -201,6 +207,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_AGENTS + " " + \
   CARGO_BUILD_LLM_API_PROXY + " " + \
   CARGO_BUILD_PARITY_BINARIES + " " + \
+  CARGO_BUILD_AH_SUDO_BROKER + " " + \
   CARGO_BUILD_AH_REMOTE_SESSION_DAEMON
 
 # Windows builds the AgentHarborFS test surface that applies there: the WinFSP
