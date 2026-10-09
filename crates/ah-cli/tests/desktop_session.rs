@@ -1532,6 +1532,11 @@ fn e2e_desktop_launch_uses_sway_exec_for_managed_session() {
         "desktop launch should use swaymsg exec with explicit env; log={sway_calls}"
     );
     assert!(
+        sway_calls.contains("-u AT_SPI_BUS_ADDRESS -u GDK_BACKEND -u QT_QPA_PLATFORM "),
+        "a caller's X11 toolkit pins must not reach an app in the Wayland session; \
+         log={sway_calls}"
+    );
+    assert!(
         sway_calls.contains("'value with spaces'"),
         "desktop launch should shell-quote application arguments passed through sway; log={sway_calls}"
     );
