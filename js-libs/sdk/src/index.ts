@@ -1078,7 +1078,18 @@ export class TaskOrchestrationSDK {
     if (response.status === 204) {
       return undefined as T;
     }
-    return (await response.json()) as T;
+    // A success with an EMPTY body is a success, not a parse error. The REST
+    // server answers several control routes — `DELETE /sessions/{id}` among
+    // them — with `200` and no body, and `response.json()` rejects that with
+    // "Unexpected end of JSON input": every `cancelSession` against a real
+    // daemon threw after the session had in fact been cancelled. The callers
+    // that swallowed the error never noticed; speculative research, which
+    // must know whether an excluded branch was released, did.
+    const body = await response.text();
+    if (body.trim() === '') {
+      return undefined as T;
+    }
+    return JSON.parse(body) as T;
   }
 }
 

@@ -87,6 +87,24 @@ describe('TaskOrchestrationSDK', () => {
     });
   });
 
+  it('cancelSession accepts the empty 200 the server answers a DELETE with', async () => {
+    // `DELETE /sessions/{id}` answers `200` with no body. Parsing that as JSON
+    // made every cancellation throw after the daemon had already cancelled.
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toBe('http://localhost:3001/api/v1/sessions/ses-1');
+      expect(init?.method).toBe('DELETE');
+      return new Response('', { status: 200 });
+    });
+    const sdk = new TaskOrchestrationSDK({
+      baseUrl: 'http://localhost:3001/api/v1',
+      token: 'token-1',
+      taskId: 'task-1',
+      fetch: fetchMock as typeof fetch,
+    });
+
+    await expect(sdk.cancelSession('ses-1')).resolves.toBeUndefined();
+  });
+
   it('closes the event stream when the consumer stops reading', async () => {
     // A consumer breaks out of `subscribeEvents` as soon as its session reports
     // a terminal event. If the body is not cancelled the socket stays open, and
