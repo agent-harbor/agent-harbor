@@ -60,18 +60,17 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use ah_cli::implement::LoopMode;
-use ah_cli::review::{
-    CoordinatorBranchMode, ReviewDisposition, ReviewManifestEntry, ReviewMergeBranch,
-    ReviewMergeOutcome, ReviewPhase, ReviewPhaseState, ReviewRunProgress, merge_review_branches,
-    review_conflict_side, review_manifest_document, review_merge_failure_message,
-    review_run_owned_steps,
-};
-use ah_cli::review_loop::{
+use ah_cli::review::conflict::{
     RESOLVED_BY_TRAILER, RESOLVER_AUTHOR_EMAIL, RESOLVER_AUTHOR_NAME, ReviewConflictLoop,
     ReviewConflictRequest, ReviewConflictResolverAgent, ReviewConflictSide,
     validate_review_loop_mode,
 };
-use ah_cli::review_session::ReviewRunSessions;
+use ah_cli::review::{
+    CoordinatorBranchMode, ReviewDisposition, ReviewMergeBranch, ReviewMergeOutcome, ReviewPhase,
+    ReviewPhaseState, ReviewRunProgress, merge_review_branches, review_conflict_side,
+    review_merge_failure_message, review_run_owned_steps,
+};
+use ah_cli::run_sessions::RunSessions;
 use ah_cli::session_report::finish_report_with_loop;
 use ah_domain_types::AgentSoftware;
 use ah_local_db::TenantContext;
@@ -438,33 +437,21 @@ async fn test_rigid_is_unchanged_including_the_conflict_path() {
     assert_eq!(merge_step.outcome, TerminalOutcome::Failed);
 }
 
-/// The manifest and `ah session report` name the mode.
+/// The run's banner and `ah session report` name the mode.
 ///
 /// § Axis A's stated reason for making the point selectable is that the same
 /// work can be run at two points and the results compared. That is impossible if
 /// a stored outcome cannot be attributed to a mode, so the mode is written into
-/// both durable records — and, because a reader watching a run needs it before
-/// there is a report, into the run's banner.
+/// the durable records — and, because a reader watching a run needs it before
+/// there is a report, into the run's banner. The third durable record, the run
+/// manifest's `loopMode`, is written by the review loop
+/// (`writeReviewManifest` in `ah-lib/loops/review-isolation.ts`) and pinned
+/// with it in `ah-lib/tests/review-fan-out.test.ts`.
 #[tokio::test]
-async fn test_the_resolved_loop_mode_is_recorded_in_the_manifest_and_report() {
+async fn test_the_resolved_loop_mode_is_recorded_in_the_banner_and_report() {
     let temp = TempDir::new().expect("tempdir");
 
-    // 1. The run manifest. `write_parallel_manifest` takes the mode as a
-    //    parameter, so it cannot be written without one; this pins that the
-    //    document carries it under the name a consumer reads.
-    let document = review_manifest_document(&[ReviewManifestEntry {
-        reviewer: SECURITY.reviewer.to_string(),
-        loop_mode: LoopMode::Rigid.as_str().to_string(),
-        ..ReviewManifestEntry::default()
-    }])
-    .expect("serialize the manifest");
-    let parsed: serde_json::Value = serde_json::from_str(&document).expect("manifest is JSON");
-    assert_eq!(
-        parsed[0]["loopMode"], "rigid",
-        "the run manifest names the resolved mode: {document}"
-    );
-
-    // 2. The run's banner, through the real binary. This is the half that pins
+    // 1. The run's banner, through the real binary. This is the half that pins
     //    the *wiring*: that `--loop` reaches the run rather than sitting unused
     //    on the args struct.
     let repo = temp.path().join("repo");
@@ -501,7 +488,7 @@ async fn test_the_resolved_loop_mode_is_recorded_in_the_manifest_and_report() {
         );
     }
 
-    // 3. `ah session report`, through the real binary and a real report store.
+    // 2. `ah session report`, through the real binary and a real report store.
     let ah_home = temp.path().join("ah-home");
     let reports = ah_home.join("session-reports");
     std::fs::create_dir_all(&reports).expect("create the report store");
@@ -1292,7 +1279,7 @@ struct LivenessSample {
 /// only way to pin the refusal is to ask for the terminal write at that moment
 /// — which is the one moment production must not grant it.
 struct SettlingResolver<'a> {
-    sessions: &'a ReviewRunSessions,
+    sessions: &'a RunSessions,
     /// The ledger file, reopened for each sample so what is asserted is what
     /// the ledger holds rather than what this handle remembers.
     ledger: PathBuf,
@@ -1436,7 +1423,7 @@ async fn test_a_runs_session_stays_live_through_post_reviewer_phases() {
     // without setting process-wide environment variables.
     let run_id = "6f1e5b0e-0000-4000-8000-000000000a07";
     let ledger = temp.path().join("daemon.sqlite");
-    let sessions = ReviewRunSessions::with_database_path(&ledger, run_id)
+    let sessions = RunSessions::with_database_path(&ledger, run_id)
         .await
         .expect("open the run's session database");
     let reviewers = vec![SECURITY.reviewer.to_string(), IDIOMS.reviewer.to_string()];

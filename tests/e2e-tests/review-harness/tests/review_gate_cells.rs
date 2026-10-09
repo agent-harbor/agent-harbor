@@ -766,12 +766,13 @@ fn test_a_live_run_names_the_phase_it_is_in() -> Result<()> {
 ///
 /// This is M6's earned rule applied: *if a flag changes which code path runs,
 /// the default value of that flag needs a cell of its own.*
-/// `ReviewExecution::uses_prepared_workspaces` is
+/// The review loop takes its prepared shape when
 /// `jobs > 1 || working_copy != in-place`, so the cells above — which pass
-/// `--working-copy worktree` — drive `run_one_reviewer_directly` and never
-/// touch `run_single_reviewer`, the site a caller who passes no flags reaches.
-/// Measured: with the accounting removed from `run_single_reviewer` only, every
-/// other M7 cell stayed green.
+/// `--working-copy worktree` — drive the prepared shape and never touch the
+/// direct one (`runDirect` in `ah-lib/loops/review-fan-out.ts`), the shape a
+/// caller who passes no flags reaches. Measured when the loop was Rust: with
+/// the accounting removed from the direct shape only, every other M7 cell
+/// stayed green.
 ///
 /// The scripted outcome has to be different too, and that is the same fact from
 /// the other side. The in-place path has no isolated workspace and no

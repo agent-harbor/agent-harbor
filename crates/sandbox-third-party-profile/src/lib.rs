@@ -65,7 +65,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::landlock::{
+use sandbox_landlock::{
     EnforcedLandlock, LandlockAbi, LandlockError, LandlockRuleset, access_fs, access_net,
 };
 
@@ -963,8 +963,10 @@ pub fn establish(request: &ProfileRequest) -> Result<ThirdPartyConfinement, Prof
 /// namespace, and obtaining one correctly needs a `clone`-then-`exec` that belongs to the
 /// launcher. **That is a disclosed residual of this milestone, not a solved problem.**
 ///
-/// **`/etc`.** `getaddrinfo`, `getpwuid` and TLS trust-store loading all read it. This
-/// repository's bwrap provider already documents the same decision in the same words —
+/// **`/etc`.** `getaddrinfo`, `getpwuid` and TLS trust-store loading all read it. The
+/// bubblewrap provider this repository used for delegated agent sessions (retired since)
+/// documented the same decision in the same words, and its native successor
+/// (`sandbox_core::DEFAULT_SESSION_READABLE_PATHS`) keeps `/etc` readable for that reason —
 /// *"Reads of `/etc/passwd` are NOT blocked because the agent still needs a functional
 /// libc … the threat model is write escalation, not metadata enumeration"* — and the
 /// profile's own denials cover the things in `/etc` that would matter. Note what is NOT

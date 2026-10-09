@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M4: remove LinuxBwrapSandboxProvisioner and crates/ah-sandbox-linux (relocating the TPWI M19 landlock / third-party profile / conformance / red-team code and tests, not deleting them), then drop pkgs.bubblewrap from the dev shell only after moving the ah-vm-recipe bootstrap tests that run bwrap directly to another harness; keep the nfpm bubblewrap dependency, which packaged Codex needs (see the M3 findings for M4)
+  :next_steps: None. The campaign is complete: M1-M5 are completed, no Agent Harbor code path runs bubblewrap, and the specs and docs describe the native sandbox-core implementation. The only bubblewrap left is third-party (Codex's own sandbox through the nfpm dependency and Nix wrappers, Grok's Nix wrapper). Outside this campaign's scope: the REST server does not yet construct a delegated-agent session runtime (F-track wiring), so LinuxSandboxProvisioner runs in tests and library consumers only.
   :last_updated: 2026-10-09
-  :current_milestone: M4
-  :executive_summary: Complete retirement of Bubblewrap (bwrap) wrapper and consolidation of all Linux sandboxing onto native sandbox-core architecture.
-  :status: active
+  :current_milestone: M5
+  :executive_summary: Complete. Bubblewrap and crates/ah-sandbox-linux are retired: delegated agent sessions run on sandbox-core's native SessionSandbox (read-only root with the bwrap-equivalent read view, minimal /dev, hosts-only DNS allowlist, deny-risky seccomp incl. TIOCSTI/socket-family/clone3 rules, fork-safe re-executed setup helper with log forwarding) through LinuxSandboxProvisioner with restart adoption; the bwrap test suite was migrated and pkgs.bubblewrap dropped from the dev shell. Deviations: the nfpm bubblewrap dependency is kept for Codex's own sandbox, and TPWI M19's Landlock code was relocated to sandbox-landlock / sandbox-third-party-profile rather than deleted.
+  :status: completed
   :END:
 
 * Introduction
@@ -104,7 +104,7 @@
 
     - test_name: no_setup_descriptor_reaches_the_workload
       file: crates/sandbox-core/tests/fork_safety_e2e.rs
-      description: A workload launched through exec_as_pid1_status (no close_inherited_fds) lists its /proc/self/fd and holds none of the descriptors handed to the helper across its execve (payload memfd, sync pipes, log pipe, resolver control channel). Fails (resolver socket and log pipe inherited) without the helper re-marking them close-on-exec.
+      description: A workload launched through exec_as_pid1_status (no close_inherited_fds) lists its /proc/self/fd and holds none of the descriptors handed to the helper across its execve (payload memfd, sync pipes, log pipe, resolver control channel, and, since the workspace-pinning follow-up, the descriptor of a pinned writable directory, which the test also binds). Fails (resolver socket and log pipe inherited) without the helper re-marking them close-on-exec; fails (the pinned directory inherited) when the helper neither re-marks nor closes the pinned descriptor.
       status: passing
 
     - test_name: a_stray_setup_request_is_refused_before_main
@@ -128,7 +128,8 @@
       refused unless the sandbox has a private netns without internet, so `sandbox-net` and
       slirp4netns are not involved.
     - `ProcessManager::with_risky_syscalls_denied`: installs the same deny-risky seccomp filter
-      bwrap gets (`sandbox_seccomp::BwrapSeccompProgram::instructions`, new) right before exec.
+      bwrap gets (`sandbox_seccomp::BwrapSeccompProgram::instructions`, new; renamed
+      `DenyRiskySeccompProgram` in M4) right before exec.
     - `process::supervised` (new): `ProcessManager::spawn_captured` → `SandboxedChild`
       (`kill`, `wait_with_output`, `wait_with_output_timeout`, kill-on-drop) with stdout/stderr
       capture; the sandbox runs in its own session (bwrap `--new-session`) and dies with its
@@ -197,10 +198,11 @@
       namespace, the other families are kernel attack surface. A family with any of the upper 32
       bits set is denied whatever its low half. The rules are native-arch only; libseccomp's
       x86_64 program kills x32 and i386 calls, so `socketcall` and the x32 numbers cannot bypass
-      them. Tests: `crates/sandbox-seccomp/tests/bwrap_filter_enforcement.rs` (filter in a forked
+      them. Tests: `crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs` (filter in a forked
       child; every denied case must get a different answer without the filter),
       `session_seccomp_denies_terminal_injection_and_vsock` and
-      `ah-sandbox-linux` `bwrap_seccomp_denies_terminal_injection_and_vsock` (real sandboxes).
+      `ah-sandbox-linux` `bwrap_seccomp_denies_terminal_injection_and_vsock` (real sandboxes;
+      the bwrap test was removed with its crate in M4, see the M3 coverage map).
 
     - Found during this review (pre-existing) and fixed since: the deny-risky program denied
       only `unshare` and `setns`, although its module documentation said namespace creation
@@ -219,9 +221,9 @@
       aarch64 (the second only on s390x). Tests:
       `deny_risky_filter_blocks_{user_namespace_creation_through_clone,every_namespace_flag_of_clone}`,
       `deny_risky_filter_keeps_{process_and_thread_creation,node,a_tokio_runtime}_working` in
-      `bwrap_filter_enforcement.rs`, `session_seccomp_denies_nested_namespaces_and_keeps_process_creation`
+      `deny_risky_filter_enforcement.rs`, `session_seccomp_denies_nested_namespaces_and_keeps_process_creation`
       and `session_seccomp_keeps_node_working`, and the `clone` lines of `ah-sandbox-linux`
-      `bwrap_seccomp_denies_terminal_injection_and_vsock`; each namespace case succeeds without
+      `bwrap_seccomp_denies_terminal_injection_and_vsock` (removed in M4); each namespace case succeeds without
       the filter on this host (nested user namespaces included, inside both sandboxes), and the
       Python, Node.js and tokio workloads fail when `clone3` answers `EPERM`.
 
@@ -361,7 +363,7 @@
     - crates/sandbox-core/src/process/setup_helper.rs
     - crates/sandbox-core/src/process/setup_log.rs
     - crates/sandbox-core/tests/fork_safety_e2e.rs
-    - crates/sandbox-seccomp/src/bwrap_filter.rs
+    - crates/sandbox-seccomp/src/deny_risky_filter.rs
     - crates/sandbox-fs/src/lib.rs
     - crates/sandbox-net/src/lib.rs
 
@@ -444,8 +446,23 @@
 
     - test_name: native_workspace_replaceable_by_other_users_is_refused
       file: crates/ah-delegated-agent-session/src/sandbox.rs
-      description: With the workspace root's mode set to 0777, 0770 or 0757 (another user could rename the workspace and swap in a symlink before the next launch bind-mounts it by path), provision and adopt are both refused with the reason; with 1777 (sticky) both succeed. Sabotage-checked: dropping the mode check fails it.
+      description: With the workspace root's mode set to 0777, 0770 or 0757 (another user could rename the workspace and swap in a symlink, which since the workspace pinning fails the session's later launches rather than redirecting them), provision and adopt are both refused with the reason; with 1777 (sticky) both succeed. Sabotage-checked: dropping the mode check fails it.
       status: passing
+
+    - test_name: native_workspace_swapped_after_provisioning_is_never_written
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: After provision, the workspace is renamed away and replaced first by a symlink to another directory, then by another directory; a command writing relative to its default working directory and by the workspace's absolute path fails closed both times and writes nothing in the swap target (or anywhere). With the original moved back, the same handle runs again and the writes land in it. Fails (both markers written into the swap target) when sandbox-core launches without the pinned bind, which is the behaviour before the fix.
+      status: passing (2026-10-09)
+
+    - test_name: session_workspace_swapped_after_validation_is_never_written
+      file: crates/sandbox-core/tests/session_sandbox_e2e.rs
+      description: The same swap at the SessionSandbox level; the setup-failure line names the workspace and says it is no longer the validated directory (ELOOP for the symlink, a device/inode mismatch for the other directory). Fails (writes in the swap target) against the HEAD sandbox-core and sandbox-fs sources.
+      status: passing (2026-10-09)
+
+    - test_name: verification_follows_the_directory_not_the_path
+      file: crates/sandbox-core/src/process/pinned.rs
+      description: A pinned directory verifies while its path is unchanged and is refused once the path names a symlink or another directory; the descriptor keeps naming the original after a rename. Its sibling `pinning_refuses_symlinks_and_relative_paths` refuses a symlink in any component, a relative path and a file.
+      status: passing (2026-10-09)
 
     - test_name: failed_session_insert_tears_down_the_provisioned_sandbox
       file: crates/ah-delegated-agent-session/tests/lifecycle_integration.rs
@@ -508,15 +525,40 @@
       deprecated bwrap provisioner (stateless, as before) accepts a handle whose kind is
       `linux-bwrap:<expected profile>` and whose workspace is under the root, and refuses ids it
       retired (its pre-existing retired-id set is removed with it in M4).
-    - Workspace trust: sandbox-core bind-mounts the workspace by path at every launch, so the
-      path is resolved again long after validation, and whoever can rename the workspace or an
-      ancestor could swap in a symlink and redirect the only writable bind. `provision` and
-      `adopt` therefore refuse a workspace not owned by the server's effective user, or with an
-      ancestor owned by another user than it or root, or writable by group or others without the
-      sticky bit (OpenSSH `StrictModes` style; ACLs are not inspected). That leaves the window
-      only to principals that already hold the server's authority; closing it outright means
-      sandbox-core mounting the workspace from a descriptor opened at validation, outside this
-      milestone.
+    - Workspace trust: sandbox-core used to bind-mount the workspace by path at every launch,
+      so the path was resolved again long after validation, and whoever could rename the
+      workspace or an ancestor could swap in a symlink and redirect the only writable bind.
+      `provision` and `adopt` therefore refuse a workspace not owned by the server's effective
+      user, or with an ancestor owned by another user than it or root, or writable by group or
+      others without the sticky bit (OpenSSH `StrictModes` style; ACLs are not inspected).
+    - Workspace swap window, closed (2026-10-09 follow-up). `SessionSandbox::new` pins each
+      writable path: `PinnedDirectory` (`crates/sandbox-core/src/process/pinned.rs`) opens the
+      canonical path with `openat2(O_PATH|O_DIRECTORY|O_CLOEXEC, RESOLVE_NO_SYMLINKS)` and
+      records the descriptor's device and inode; the `SessionSandbox` (so the provisioner's
+      `NativeSession`) holds it for the handle's lifetime. `ProcessManager::with_pinned_bind`
+      passes the descriptor to the setup helper like the other inherited descriptors: close-on-exec
+      cleared only in the forked child before it executes the helper, set again by the helper on
+      entry, and closed by the PID-namespace init once the mount tree is final and by the first
+      child after the second fork. Mounting from the supervisor's descriptor is impossible:
+      `open_tree(OPEN_TREE_CLONE)` and a `/proc/self/fd/N` bind both fail with `EINVAL` for a
+      descriptor opened in another mount namespace (checked on this host, Linux 6.12, with a
+      probe that unshares a user and mount namespace). So inside the sandbox's namespace the
+      helper walks the path with `RESOLVE_NO_SYMLINKS`, requires the reached directory's device
+      and inode to equal the pinned descriptor's (`fstat` of the inherited descriptor, not a
+      payload value), and then uses that verified descriptor for everything that used the path:
+      the initial bind (`open_tree(fd, "", CLONE|RECURSIVE|EMPTY_PATH)` + `move_mount` with
+      both `EMPTY_PATH` flags), the re-open after sealing (the same, with `mount_setattr`
+      clearing `RDONLY` on the detached clone before it is attached, so nothing else can be made
+      writable) and the working directory (`fchdir`). Check and use are one descriptor. Right
+      before `execve` the helper verifies the identity once more. Any mismatch aborts the setup
+      with the `agent-harbor sandbox:` line naming the path; nothing runs. Kernel: `openat2` is
+      5.6+, and `open_tree`/`move_mount`/`mount_setattr` were already required (5.12+, §
+      "Kernel requirements" of the Linux spec). `ensure_workspace_is_not_replaceable` now reads
+      the pinned directory's owner from the descriptor and verifies the path still reaches the
+      pinned directory after the ancestor checks; `adopt` runs it after `SessionSandbox::new`
+      (same refusals and messages as before). The StrictModes check stays: a principal that can
+      rename the workspace can no longer redirect the bind, but it could still make every later
+      command of the session fail.
     - `SessionManager::get_or_create_session` adopts an unexpired Active row's handle (against
       the agent's `sandbox_profile_id` and the manager's `workspace_root`) before touching and
       returning it, so a session survives a process restart. A refused (or undecodable) handle is
@@ -612,6 +654,12 @@
     - crates/ah-delegated-agent-session/tests/native_session_restart_integration.rs
     - crates/ah-delegated-agent-session/tests/lifecycle_integration.rs
     - crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
+    - crates/sandbox-core/src/process/pinned.rs
+    - crates/sandbox-core/src/session.rs
+    - crates/sandbox-core/src/process/setup_helper.rs
+    - crates/sandbox-core/src/process/mod.rs
+    - crates/sandbox-core/src/process/fs_policy.rs
+    - crates/sandbox-fs/src/mount_api.rs
 
 ** M3: Delegated Agent Session Test Suite Migration
    :PROPERTIES:
@@ -751,7 +799,7 @@
         `ah_sandbox::default_provider` keeps returning `NoAvailableProvider`.
       - `seccomp_arg_is_wired_into_bwrap_command_and_fails_closed`:
         `session_runs_unprivileged_without_setuid_helpers` reads `Seccomp: 2` from a real
-        session's `/proc/self/status`. sandbox-seccomp `tests/bwrap_filter_enforcement.rs`
+        session's `/proc/self/status`. sandbox-seccomp `tests/deny_risky_filter_enforcement.rs`
         covers compiling and enforcing the program. Without the filter, the launch fails
         closed (`ProcessManager::compile_syscall_filter`). The bwrap test accepted either
         outcome.
@@ -811,46 +859,349 @@
 
 ** M4: Deprecation and Removal of crates/ah-sandbox-linux and Nix bwrap Dependency
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Remove `crates/ah-sandbox-linux` from root `Cargo.toml` workspace members and dependencies.
-    - [ ] Remove `crates/ah-sandbox-linux` directory and source files.
-    - [ ] Drop `pkgs.bubblewrap` from `nix/devshell.nix` and `packaging/nfpm/agent-harbor-ai-tools.yaml`.
-    - [ ] Ensure all workspace crates compile cleanly without `ah-sandbox-linux`.
+    - [x] Remove `crates/ah-sandbox-linux` from root `Cargo.toml` workspace members and dependencies.
+    - [x] Remove `crates/ah-sandbox-linux` directory and source files (the TPWI M19 code and tests it also hosted are relocated, not deleted; see below).
+    - [x] Drop `pkgs.bubblewrap` from `nix/devshell.nix`.
+    - [x] `packaging/nfpm/agent-harbor-ai-tools.yaml`: the `bubblewrap` dependency is KEPT, for Codex's own sandbox only (justified deviation below).
+    - [x] Ensure all workspace crates compile cleanly without `ah-sandbox-linux`.
 
 *** Verification
     - test_name: cargo check --workspace --all-targets
-      description: Verifies all workspace crates and test targets compile cleanly without ah-sandbox-linux or bwrap references.
-      status: pending
+      description: Verifies all workspace crates and test targets compile cleanly without ah-sandbox-linux or bwrap references. `cargo clippy --workspace --all-targets -- -D warnings` is clean as well.
+      status: passing (2026-10-09, after the strict review; clippy clean as well. nextest with AH_REQUIRE_LANDLOCK_FIXTURE=1 and bubblewrap removed from PATH: sandbox-landlock, sandbox-third-party-profile, sandbox-seccomp, sandbox-core, sandbox-fs, sandbox-integration, ah-delegated-agent-session, ah-sandbox, sbx-helper, ah-vm-recipe, ah-static-inject and the ah-agents bubblewrap tests: 894 passed, 1 pre-existing #[ignore], and 2 ah-vm-recipe tests over nextest's 60 s bound, which time out identically on HEAD (see below); the 35 relocated TPWI M19 tests all ran, none skipped; ah-rest-server delegated and sandbox tests 63 passed)
+
+    - test_name: t_third_party_native_profile_conformance_linux
+      file: crates/sandbox-third-party-profile/tests/t_third_party_native_profile_conformance_linux.rs
+      description: TPWI M19's conformance suite, relocated with its probe binary (now `third-party-profile-conformance-probe`, found through `CARGO_BIN_EXE_third-party-profile-conformance-probe`). Runs, not skips, with `AH_REQUIRE_LANDLOCK_FIXTURE=1` on this host (Landlock ABI 6).
+      status: passing
+
+    - test_name: t_host_exfil_redteam
+      file: crates/sandbox-third-party-profile/tests/t_host_exfil_redteam.rs
+      description: TPWI M19's host-exfiltration red-team test, relocated unchanged apart from its imports; runs under `AH_REQUIRE_LANDLOCK_FIXTURE=1`.
+      status: passing
+
+    - test_name: deny_risky_program_fd_is_close_on_exec
+      file: crates/sandbox-seccomp/src/deny_risky_filter.rs
+      description: The exported deny-risky program's memfd is close-on-exec now that no consumer hands it to `bwrap --seccomp`; fails with the former inheritable memfd.
+      status: passing
+
+    - test_name: dependency_first_finalizers_accept_only_the_materialized_frozen_checkout_in_place
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+      description: One of the five VM bootstrap fixture tests whose guest roots were built with `bwrap` and now use the util-linux `GuestRoot` harness; together with `dependency_first_finalizers_reject_nested_mounts_and_unavailable_inspection`, `dependency_first_finalizers_reject_malformed_fixed_tool_output`, `dependency_first_finalizers_preserve_exact_carrier_git_state_and_platform_submodule` and `dependency_first_stage_state_invalidates_on_checkout_marker_change_and_rejects_tampering` (all passing, none skipped). Sabotage-checked: leaving the host root stacked under the guest root (no detach after `pivot_root`) fails these five.
+      status: passing
+
+    - test_name: linux_vm_bootstrap_installs_a_missing_agentharborfs_service_idempotently
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+      description: The AgentHarborFS service bootstrap fixture (UID 0 without capabilities, host `/etc`, `/run`, `/usr/local`, `/var/lib` bound in), formerly `bwrap --uid 0 --gid 0`, now `GuestRoot` with `GuestIdentity::Root { capabilities: &[] }`.
+      status: passing
+
+    - test_name: guest_root_harness_keeps_the_bwrap_boundary
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+      description: For the caller, root and root-with-CAP_SYS_ADMIN identities, a probe in a `GuestRoot` finds an `ro_bind` read-only and a `bind` writable (the file it writes belongs to the caller on the host), the host root gone after the pivot, `/dev/null` usable and `/dev/kvm` absent, only `lo`, `NoNewPrivs` 1, exactly the requested effective (and, for root, bounding) capabilities, and the setup shell rather than the command as PID 1; killing the harness's `unshare` leaves no guest process. Sabotage-checked, one change at a time: `ro-bind` without `ro=recursive`, the command exec'ed as PID 1, no `--kill-child`, no detach of the old root, and an unrestricted bounding set each fail it.
+      status: passing
+
+    - test_name: nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget
+      file: crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+      description: Builds the shipped Layer-2 image (`.#packages.x86_64-linux.ah-devcontainer-nixos-base`) from the flake's Git source, which now holds the two new crates, and checks its OCI layer budget. Run with the Nix build done beforehand, outside nextest's 1800 s bound.
+      status: passing (2026-10-09; 631 s under nextest after a separate 21-minute `nix build` of the image warmed the store)
+
+*** Implementation Details
+    `native_adopt_refuses_tampered_handles` (M2) keeps its `linux-bwrap:` handle kind as a
+    refusal case and passes; no provisioner issues that kind any more.
+
+    Removed: `crates/ah-sandbox-linux` (`BwrapSandboxProvider`, `SandboxPolicy`, the legacy
+    always-failing `LinuxSandboxProvider` stub, their unit tests; their coverage map is in M3),
+    its workspace member and `[workspace.dependencies]` entry and `Cargo.lock` package;
+    `LinuxBwrapSandboxProvisioner` with its `#[allow(deprecated)]` root re-export, its
+    `linux-bwrap:` adopt branch and retired-id set, and the `ah-sandbox-linux` dependency of
+    `ah-delegated-agent-session`. `LinuxSandboxProvider` had no user outside its crate, and
+    `ah_sandbox::default_provider` never referenced it (it returns `NoAvailableProvider`),
+    so nothing needed re-pointing. No `just` recipe, CI workflow (`.github/`), nextest
+    configuration or Nix package referenced the crate.
+
+    Relocation of TPWI M19 (`git mv`, so history follows the files):
+    - `crates/sandbox-landlock` (new): `src/lib.rs` is the former `src/landlock.rs`. Landlock
+      is a self-contained primitive over three raw syscalls, depends only on `libc`, and is
+      what a second user (a stricter session profile, an egress broker) would import without
+      the third-party profile.
+    - `crates/sandbox-third-party-profile` (new): `src/lib.rs` (former
+      `third_party_profile.rs`), the `third-party-profile-conformance-probe` binary (former
+      `ah-sandbox-linux-conformance-probe`) and both integration tests. Not sandbox-core,
+      because the profile shares nothing with it: it confines the calling process in place
+      (one irreversible `establish`: `unshare`, its own seccomp program, Landlock), while
+      sandbox-core launches separate sandboxes through its re-executed setup helper. Moving
+      it there would put an `.init_array` setup-helper constructor into the probe binary,
+      the conformance tests' `ah-sandbox` dev-dependency (conformance artifact, grant router)
+      onto sandbox-core, and the profile's code into every sandbox-core consumer. There is no
+      cycle either way (`ah-sandbox` does not depend on sandbox-core); the separate crate is
+      the cohesive choice. Normal dependencies: `libc`, `sandbox-landlock`.
+    - `third_party_profile` does not use `sandbox_seccomp`'s program (it builds its own
+      deny filter, `SECCOMP_DENIED_SYSCALLS`). sandbox-core did, through a module named after
+      bwrap, so `sandbox_seccomp::bwrap_filter` became `deny_risky_filter`
+      (`DenyRiskySeccompProgram`, `build_deny_risky_seccomp_program`, test file
+      `tests/deny_risky_filter_enforcement.rs`); its documentation no longer describes the
+      `bwrap --seccomp <fd>` hand-off, and the memfd is now close-on-exec (it was inheritable
+      only for that hand-off; regression test above).
+    - Links fixed so they resolve: `specs/Sandbox-Profiles.md` (the TPWI M19 paths, the
+      Linux crate links), `specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md` and
+      `specs/Sandboxing/Local-Sandboxing-on-Linux.md` (crate links now name sandbox-core; the
+      interim-provider status line says it is retired), the two
+      `Delegated-Agent-Layer.milestones.org` links to the deleted `lib.rs` (now plain text),
+      and this file's M1/M3 references to the renamed seccomp files. Prose in
+      `specs/Sandboxing/*.md`, `specs/Repository-Layout.md` and
+      `docs/Component-Architecture.md` that still names the crate is left to M5.
+
+    sandbox-core comments that described the bwrap provider as the present comparison point
+    now say it was retired (`session.rs`, `process/hosts_only.rs`, `process/mod.rs`,
+    `tests/session_sandbox_e2e.rs`); design-rationale citations of bubblewrap's behaviour and
+    source stay.
+
+    `ah-vm-recipe` tests: six helpers (`run_bootstrap_in_guest_root_with_overrides`,
+    `run_bootstrap_beneath_non_root_mount`, `run_bootstrap_beneath_same_device_bind`,
+    `run_bootstrap_without_boundary_stat`, `run_stage_state_in_mount_namespace`,
+    `run_stage_state_beneath_same_device_bind`) and
+    `linux_vm_bootstrap_installs_a_missing_agentharborfs_service_idempotently` ran `bwrap`
+    from `PATH` to build a guest root: a tmpfs `/`, host paths placed at guest paths, and
+    for three of them UID 0 (two with `CAP_SYS_ADMIN`, to bind-mount inside). sandbox-core's
+    session sandboxes deliberately offer none of that (host tree at its own paths,
+    read-only, no capabilities), so they moved to a test-local `guest_root` harness on
+    util-linux: `unshare --user --map-root-user --mount --pid --fork --net --ipc --uts
+    --cgroup`, a fixed `bash -p` setup script that applies the same operations in the same
+    order (`tmpfs`, `dir`, `bind`, `ro-bind` as `--rbind -o ro=recursive`, `proc`, a minimal
+    `dev`), `pivot_root . .` and a lazy detach of the old root, then `setpriv
+    --no-new-privs` with exactly the requested bounding set for root, or a nested user
+    namespace mapping the caller's UID/GID back to themselves (no capabilities) for the
+    default identity. Each call site is a one-to-one translation of its former `bwrap`
+    argument list. Accepted differences: loopback stays down (no fixture uses the network),
+    `/dev` has no `console`/`core`, and the binds are not remounted `nosuid,nodev` (the
+    command runs with `NO_NEW_PRIVS`, and no bound source carries device nodes). The dev shell exports a pinned util-linux as
+    `AH_TEST_UTIL_LINUX_BIN` (not on `PATH`, where its `mount`/`umount` would shadow the
+    NixOS setuid wrappers); without it the harness uses the directory of `unshare` on
+    `PATH`, and it refuses set-ID tools and util-linux older than 2.38.
+
+    Strict review (2026-10-09):
+    - The harness's setup script ended in `"$@"`, which bash runs by `exec` as the last
+      command of a `-c` string, so the command itself was the namespace's PID 1 (verified),
+      not the setup shell the documentation described; `bwrap` stays PID 1 above its
+      child. The script now runs the command as a child and exits with its status.
+      `guest_root_harness_keeps_the_bwrap_boundary` (above) pins that and every other
+      property the fixtures do not exercise: with `ro=recursive` dropped from `ro-bind`,
+      the whole crate still passed, because no fixture writes to a read-only bind.
+    - The workspace's own shell has a bubblewrap on `PATH` (outside the dev shell), so a
+      run in the dev shell did not prove that nothing needs it; the gates above ran with
+      every bubblewrap entry removed from `PATH`.
+    - Relocation re-checked by diffing each moved file against `HEAD`: the only changes
+      are crate paths in `use` lines and doc links, the probe's `CARGO_BIN_EXE_` name, the
+      crate-level note on `libc` and the `/etc` comment naming the retired provider. All
+      35 tests of the old crate's TPWI M19 files (18 + 12 unit, 3 + 2 integration) run
+      in the new crates and none skips at Landlock ABI 6 with
+      `AH_REQUIRE_LANDLOCK_FIXTURE=1`. No CI workflow, `just` recipe, nextest
+      configuration or Nix expression sets that variable, before or after M4; without it
+      a host below ABI 4 records a tracked skip, as before. The `deny_risky_filter` rename
+      changes no rule; the only behavioural change is the close-on-exec memfd.
+    - Follow-up outside this repository, resolved: TPWI M19 in
+      `platform/specs/Third-Party-Web-Integration.milestones.org` (the `platform`
+      submodule) named the `crates/ah-sandbox-linux/...` paths in its verification
+      `location:` lines. Platform commit `e360c0f` (pushed to the platform `agents`
+      branch) moved them to `crates/sandbox-third-party-profile`; its measurement and
+      gate tables keep the old crate name on purpose, as the record of what was run.
+
+    The other `ah-vm-recipe` results, resolved in the strict review (and the two timeouts in the
+    2026-10-09 follow-up, below):
+    - `dependency_context_carries_the_vendored_yarn_release` and
+      `production_recipe_dependency_inputs_match_tracked_files` failed in the
+      implementation run because the `agent-harbor-public` submodule was not initialized
+      (the snapshot capture refuses the nested directory). With it initialized both pass
+      (run directly from the test binary, 103 s), but under nextest they exceed the default
+      60 s bound and time out. A `HEAD` worktree without the M4 changes, with both
+      submodules initialized, times out the same way, so this is pre-existing and not
+      M4's; neither test touches a sandbox. Follow-up (2026-10-09): each materializes the
+      dependency context of the real repository once per dependency-first recipe (three), ~32 s
+      a capture; `--profile single` measured 96.4 s and 101.8 s. `.config/nextest.toml` now
+      gives exactly these two a `slow-timeout` of 10 x 60 s (beside the existing override for
+      the capture-heavy lib tests; the global bound is unchanged), and both pass under
+      `scripts/run-test-suite.sh cargo nextest run -p ah-vm-recipe`.
+    - `nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget` builds the shipped
+      image from the flake's Git source, which did not contain the new crates while they
+      were untracked (`failed to load manifest for workspace member
+      crates/sandbox-landlock`); they are now in the index. With the image built
+      beforehand by a separate `nix build` of the same attribute (21 minutes from a
+      partly warm store), the test passed under nextest in 631 s, inside its 1800 s bound;
+      a cold run spends most of that bound compiling the full closure.
+
+    Bubblewrap that stays, all third-party:
+    - `packaging/nfpm/agent-harbor-ai-tools.yaml` keeps `depends: bubblewrap` (deviation
+      from the deliverable as written). The packaged `codex` is `codex-portable`, repackaged
+      from nixpkgs `codex-0.128.0`. Evidence: that binary links a vendored bubblewrap
+      (`bwrap_main` in its symbols) and falls back to it when no system `bwrap` is on `PATH`,
+      but then warns on every sandboxed session ("Codex could not find bubblewrap on PATH.
+      Install bubblewrap with your OS package manager ... will use the vendored bubblewrap in
+      the meantime"; `codex-rs/sandboxing/src/bwrap.rs` at `rust-v0.128.0`). From
+      `rust-v0.129.0` (openai/codex 26f355b67b, "use standalone bundled bwrap") Codex links
+      none: it needs a system `bwrap` or a `codex-resources/bwrap` file next to the
+      executable, which neither this repackaging nor the upstream release tarball we fetch
+      for newer versions contains (the 0.154.0 tarball holds the ELF alone). Dropping the
+      dependency would therefore degrade Codex now and break its sandbox at the next bump.
+      The comment there now says the dependency exists only for Codex's own sandbox. The
+      packaged `codex-acp` links its own vendored bubblewrap and does not need it.
+    - `nix/package-sets/tools.nix` and `nix/packages.nix` put bubblewrap on Codex's `PATH`
+      (its own sandbox); `nix/ai-coding-agents-musl.nix` builds Codex's vendored bubblewrap.
+    - Grok's Nix wrapper runs bwrap by an absolute store path (`bin/grok`), so
+      `ah-static-inject` and the grok matrix tests do not need the dev shell's bubblewrap.
+      `CLAUDE_CODE_BUBBLEWRAP` (`ah-agents`, agent-matrix) is an environment hint, not a
+      `bwrap` execution. No remaining test, script, recipe or workflow executes `bwrap` from
+      the dev shell, so `pkgs.bubblewrap` was dropped from it with no exception. The dev
+      shell's `codex` (0.154.0, `nix/package-sets/tools.nix`) carries its own bubblewrap in
+      its wrapper's `PATH` and is unaffected.
+    - `nix/nixos-modules/ah-access-point.nix` and `ah-rest-server` `sandbox_enabled` no
+      longer name bubblewrap as an Agent Harbor sandbox runtime.
 
 *** Key Source Files
     - Cargo.toml
     - nix/devshell.nix
     - packaging/nfpm/agent-harbor-ai-tools.yaml
+    - crates/sandbox-landlock/src/lib.rs
+    - crates/sandbox-third-party-profile/src/lib.rs
+    - crates/sandbox-third-party-profile/src/bin/conformance_probe.rs
+    - crates/sandbox-seccomp/src/deny_risky_filter.rs
+    - crates/ah-delegated-agent-session/src/sandbox.rs
+    - crates/ah-vm-recipe/tests/agent_harbor_recipe.rs
+    - .config/nextest.toml
 
 ** M5: Specification and Documentation Reconciliation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Update `specs/Sandboxing/Local-Sandboxing-on-Linux.md` to remove interim Bubblewrap references and confirm native unshare sandbox.
-    - [ ] Update `specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md`, `specs/Repository-Layout.md`, and `docs/Component-Architecture.md`.
-    - [ ] Run documentation and milestone linters.
+    - [x] Update `specs/Sandboxing/Local-Sandboxing-on-Linux.md` to remove interim Bubblewrap references and confirm native unshare sandbox.
+    - [x] Update `specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md`, `specs/Repository-Layout.md`, and `docs/Component-Architecture.md`.
+    - [x] Run documentation and milestone linters.
 
 *** Verification
-    - test_name: prek_and_milestone_lint
-      description: Verifies all git hooks, markdown links, and milestone schema linters pass with 0 errors.
-      status: pending
+    - test_name: prek run --files .cspell.json .vale/config/dictionaries/en_custom.dic docs/Component-Architecture.md milestones/2026-09-29-Bwrap-Retirement.milestones.org specs/Delegated-Agent-Layer.md specs/Repository-Layout.md specs/Sandbox-Profiles.md specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md specs/Sandboxing/Local-Sandboxing-on-Linux.md
+      description: Every git hook that applies to the touched files (large files, merge markers, CRLF, cspell, markdownlint, markdownlint fix, prettier, milestone lint) passes. Run inside the dev shell (`scripts/nix-env.sh -c`).
+      status: passing (2026-10-09; 0 errors. The first run failed cspell on five syscall and constant names, and the strict review on `quotactl`; all six are now in `.cspell.json` and the Vale dictionary)
+
+    - test_name: bash -c "lychee --config .lychee.toml --offline --include-fragments --no-progress docs/Component-Architecture.md specs/Delegated-Agent-Layer.md specs/Repository-Layout.md specs/Sandbox-Profiles.md specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md specs/Sandboxing/Local-Sandboxing-on-Linux.md"
+      description: Every local link and anchor in the touched Markdown files resolves (lychee with fragment checking; `just md-links` checks external URLs over the network).
+      status: passing (2026-10-09, after the strict review; 146 links, 138 OK, 0 errors, 8 excluded by `.lychee.toml`)
+
+    - test_name: cargo run -q -p ah-cli --bin ah -- lint --check-tests --check-paths milestones/2026-09-29-Bwrap-Retirement.milestones.org
+      description: The milestone file passes the schema linter with test-existence and path checks, using the workspace build of `ah`.
+      status: passing (2026-10-09; no issues)
+
+*** Implementation Details
+    Reconciled with what ships after M4:
+    - `specs/Sandboxing/Local-Sandboxing-on-Linux.md`: the status header lists the native
+      engine, the session API, the hosts-only allowlist, the read view and minimal `/dev`,
+      `LinuxSandboxProvisioner`, the deny-risky filter and the setup helper, each with its
+      implementing files and tests, and states that no external sandbox runtime is needed.
+      Section 1 drops the interim-wrapper sentence. Section 10 describes
+      `sandbox_seccomp::deny_risky_filter` (its `clone`/`clone3`, `TIOCSTI`/`TIOCLINUX` and
+      socket-family rules) and the session `/dev`. New section 29 specifies session sandboxes
+      (`SessionSandbox`, `DEFAULT_SESSION_READABLE_PATHS`, hosts-only resolution, identity,
+      lifecycle, the Wave F mapping) and section 30 the launch mechanics (fresh-exec setup
+      helper, setup-failure line, setup-log forwarding, fatal security-relevant setup).
+      Implementation and test lists gained the new files.
+    - `specs/Delegated-Agent-Layer.md`: new "Local Linux sandbox realization" section naming
+      `SandboxProvisioner`, `LinuxSandboxProvisioner`, `adopt` and the native boundary, with
+      the resolution-only allowlist marked ⚠.
+    - `specs/Repository-Layout.md`: `ah-sandbox-linux` removed; `sandbox-landlock` and
+      `sandbox-third-party-profile` added; `sandbox-core`, `sandbox-seccomp` and `sbx-helper`
+      entries describe what they hold now.
+    - `docs/Component-Architecture.md` §4.17: the `LinuxSandboxProvider` entry is replaced by
+      the fact that Linux has no `SandboxProvider` impl (`ah sandbox` and `sbx-helper` drive
+      sandbox-core directly), and the `SandboxProvisioner` seam is documented beside it.
+    - `specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md` and `specs/Sandbox-Profiles.md`:
+      the broken `Configuration.md#sandbox-section` anchor now points at
+      `#sandbox-configuration` (and the Strategies prose mention became a link); links and
+      status lines were already correct after M4.
+    - Three further pre-existing broken links in `docs/Component-Architecture.md`, found by
+      the link check, now resolve (`Auto-Daemonization.md#pid-file`, the
+      `Accumulated-Followups.md` §1.2 anchor, `milestones/Cloud-Providers/`).
+
+    Remaining `bwrap`/Bubblewrap mentions in `specs/` and `docs/`, all deliberate:
+    - `specs/Sandboxing/Local-Sandboxing-on-Linux.md` status header: "no `bwrap`,
+      `newuidmap` or other setuid helper is needed", the property being asserted, with a
+      link to this file.
+    - `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §30: design rationale (the setup runs
+      in a freshly executed process, the property Bubblewrap has as a separate program).
+    - `specs/3rd-Party-Agents/Grok-Recording-Notes.md`: Grok's own Nix wrapper launches it
+      through `bwrap`; third-party behaviour.
+    - `docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md`: compares Agent Harbor
+      with generic sandboxes, Bubblewrap among them; competitive analysis of other products.
+
+    Not changed: historical narrative in other completed milestone files (their links to the
+    removed crate were already plain text after M4). Vale (warn-only in `just lint-specs`)
+    spell-checks against the Hunspell dictionary `.vale/config/dictionaries/en_custom.dic`,
+    which mirrors the project words of `.cspell.json` (`just allow-words` writes both), so it
+    flags common technical words cspell knows from its built-in dictionaries (`namespaces`,
+    `systemd`, `devcontainer`, ...) throughout these files, before and after this change. The
+    six words added to `.cspell.json` were added to that dictionary too, by hand:
+    `scripts/allow_words.py` would also re-sort the whole file, whose order has drifted.
+
+    Strict review (2026-10-09), each claim re-checked against the code:
+    - `LinuxSandboxProvisioner` is no longer called the *production* provisioner in
+      `specs/Delegated-Agent-Layer.md` and `docs/Component-Architecture.md`: the REST server
+      still boots with `delegated_agent_session_runtime: None` (the endpoints that need it
+      answer 503), which the spec now marks ⚠. The same section marks ⚠ that the read-only
+      system view is visible besides the workspace, short of the spec's "workspace root only"
+      (Sandbox profile item 3).
+    - §29: the default `PATH` is added only when the caller sets none (`DEFAULT_SESSION_PATH`),
+      and real allowlisted egress is §20's slirp4netns path with `process/dns_filter.rs`
+      (§20 does not name a "filtering resolver"). §10 lists every syscall of
+      `DENIED_SYSCALLS` by family (it omitted `perf_event_open`, `personality`, swap, `acct`,
+      `quotactl`, `name_to_handle_at`, `pivot_root`, `chroot`). §30 no longer names the REST
+      server as a running supervisor. The x32 claim was checked on the exported program
+      (libseccomp 2.6: `syscall >= 0x40000000` and not `-1` jumps to the kill action).
+    - `docs/Component-Architecture.md` §4.17 listed `ah-sandbox-macos` as a `SandboxProvider`
+      impl; it has none (only `WindowsSandboxProvider` implements the trait, and
+      `ah_sandbox::default_provider` returns `NoAvailableProvider`), which it now says.
+    - M4's TPWI note overstated platform `e360c0f`: it moved the two `location:` lines; the
+      measurement tables keep the old crate name on purpose. M1's references to the removed
+      `bwrap_seccomp_denies_terminal_injection_and_vsock` now say it was removed in M4.
+    - Confirmed: the 🚧 for the interactive dynamic read allow-list is right
+      (`milestones/Sandboxing/Local-Sandboxing-on-Linux.status.md` M5/M9: ADDFD injection and
+      interactive approval prompts are not implemented).
+    - Final state of the campaign's tree: `cargo check --workspace --all-targets` is clean,
+      and nextest with `AH_REQUIRE_LANDLOCK_FIXTURE=1` over sandbox-core, sandbox-seccomp,
+      sandbox-landlock, sandbox-third-party-profile and ah-delegated-agent-session ran 421
+      tests, all passed, plus the pre-existing `#[ignore]`d
+      `test_sandbox_blocks_ptrace_by_default`.
+
+    Follow-up (2026-10-09), two stale statements the strict review left:
+    - `specs/Repository-Layout.md` said the workspace has 157 crates under `crates/`. It has
+      194: the workspace members there, as `cargo metadata --no-deps` lists them (198
+      directories hold a `Cargo.toml`; three are commented out of `[workspace] members` and
+      `crates/ah-acp-mock-client` is not listed there at all). The
+      sentence now says how it is counted. The inventory below it still lacks 41 of the 194
+      (newer crates such as `ah-egress-broker`, `ah-sudo-broker`, `ah-source-snapshot`); its
+      "every workspace crate" heading predates them.
+    - `docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md` blamed bubblewrap's
+      `PR_SET_NO_NEW_PRIVS` for breaking nested containers, but every sandbox-core launch sets
+      it too (`run_sandbox_setup`, before the workload's `execve`). Section 4, the comparison
+      row and the Q2 bullet now say both set it, and that the difference is what each wires up
+      for nested tooling (`--allow-containers` exposing `/dev/fuse`, `--allow-kvm`, the
+      host-side UID mapping, the private `/tmp` carrying the sandbox's mounts). The file has
+      no `Local-Sandboxing-on-Linux.status.md` link; its one broken link was
+      `specs/CLI/sandbox.md` (relative to `docs/`), now `../specs/CLI/sandbox.md`.
 
 *** Key Source Files
     - specs/Sandboxing/Local-Sandboxing-on-Linux.md
     - specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
     - specs/Repository-Layout.md
+    - specs/Delegated-Agent-Layer.md
+    - specs/Sandbox-Profiles.md
     - docs/Component-Architecture.md
+    - docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md
+    - .cspell.json
+    - .vale/config/dictionaries/en_custom.dic

@@ -123,11 +123,11 @@ async fn acp_prompt_round_trip() {
 
 /// Gate-then-nudge parity: drive the documented schema-validation nudge
 /// (`specs/Long-Horizon-Task-Execution.md:1915`) through the same
-/// `session/prompt` plumbing the reviewer schema gate uses in
-/// `crates/ah-cli/src/review.rs::run_reviewer_schema_gate` and assert the
+/// `session/prompt` plumbing a reviewer nudge can travel, and assert the
 /// nudge body lands intact on the prompt subscriber (it is echoed back as a
-/// `session/update` log event). The lowest-layer unit tests
-/// (`review::tests::reviewer_gate_*`) pin the budget arithmetic; this test
+/// `session/update` log event). The nudge text is `format_reviewer_nudge` in
+/// `crates/ah-cli/src/review/machinery.rs`; the budget arithmetic is the review
+/// loop's and is pinned by `ah-lib/tests/review-fan-out.test.ts`; this test
 /// pins the *transport* — that the spec-mandated nudge text survives the
 /// REST → `TaskManagerMessage::SendPrompt` → ACP `session/prompt` round
 /// trip without being mangled.
@@ -171,7 +171,7 @@ async fn acp_prompt_carries_reviewer_schema_nudge_verbatim() {
 
     // Spec-mandated nudge text (Long-Horizon-Task-Execution.md:1915). Keep
     // this string in sync with `format_reviewer_nudge` in
-    // `crates/ah-cli/src/review.rs`.
+    // `crates/ah-cli/src/review/machinery.rs`.
     let output_file = "/tmp/ah_review_result.json";
     let validation_errors = "missing 'verdict' field";
     let nudge = format!(

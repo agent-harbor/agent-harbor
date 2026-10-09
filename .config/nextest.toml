@@ -393,6 +393,31 @@ filter = 'package(=ah-vm-recipe) & kind(lib) & test(/(layer3|carrier|frozen_sour
 slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# The two `ah-vm-recipe` integration tests that materialize the Layer-3
+# dependency context of the REAL repository, once per dependency-first recipe
+# in `.ah/` (three today: `vm-recipe-linux`, `devcontainer-recipe`,
+# `devcontainer-recipe-ubuntu`). Each materialization is the production capture
+# (`materialize_layer3_dependency_context` -> an isolated Git snapshot of this
+# checkout, the `agent-harbor-public` submodule included), not a fixture, so
+# the cost scales with the repository: ~32 s per capture on an idle Linux host.
+#
+# Measured on Linux (2026-10-09), `--profile single` (serial, otherwise idle):
+#   dependency_context_carries_the_vendored_yarn_release        96.4s
+#   production_recipe_dependency_inputs_match_tracked_files    101.8s
+# Under the default profile both were killed at the 60 s wall every time, on
+# HEAD as well (Bwrap-Retirement M4 notes), so they never ran to a verdict.
+# They need the `agent-harbor-public` submodule initialized (the capture
+# refuses an uninitialized nested repository).
+#
+# 600s = 10 x 60s is ~6x the idle measurement, the upper end of the 3.5-7x
+# contention factor measured for the same capture path in the lib override
+# above. The period stays 60s so a wedged `git` child is still reported as
+# slow every minute. Exact names, not a pattern: the binary's other tests are
+# fast and keep the default bound.
+filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & (test(=production_recipe_dependency_inputs_match_tracked_files) | test(=dependency_context_carries_the_vendored_yarn_release))'
+slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real
 # platform server, an auth proxy and a per-user daemon, then drive the wizard
 # through the device grant on a pty and wait for the machine to appear in the
@@ -1576,7 +1601,7 @@ slow-timeout = { period = "300s", terminate-after = 4, grace-period = "30s" }
 # live in another package. Each runs one `ah review codebase` with a review
 # recording daemon and the real `claude` binary against the mocked provider, and
 # the reviewer-failure case relaunches that agent four times to exhaust the
-# schema-gate nudge budget (REVIEWER_NUDGE_BUDGET, `crates/ah-cli/src/review.rs`).
+# schema-gate nudge budget (REVIEWER_NUDGE_BUDGET, `ah-lib/loops/review-fan-out.ts`).
 # Measured alone they take 26s and 39s, so they fit the 60s default ceiling with
 # room; what killed them both at exactly 60s in the full run was being scheduled
 # shoulder-to-shoulder with each other and with the rest of the real-agent

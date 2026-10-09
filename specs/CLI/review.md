@@ -111,7 +111,9 @@ OPTIONS
                            outcome. `agentic` currently behaves as `smart` at
                            this decision point. `program` is refused with a
                            reason: it means the Manager authors the loop it then
-                           runs, and `ah review`'s loop body is still Rust.
+                           runs, and the review fan-out has no authoring step.
+                           A project that wants a different loop replaces it
+                           (see THE LOOP IS AN AH-LIB WORKFLOW).
 
                            A clean merge launches nothing in any mode: the cost
                            of `smart` is paid only when a conflict happens.
@@ -179,6 +181,88 @@ OPTIONS
                            the environment and the configured policy say. Use
                            it from a supervising agent that wants the review's
                            verdict as this command's exit code.
+
+THE LOOP IS AN AH-LIB WORKFLOW
+  `ah review changes` and `ah review codebase` parse and validate their flags,
+  decide foreground or detached (below), and hand the run to the workflow
+  engine as `ah exec review`, the way `ah implement`, `ah research`, `ah spec`
+  and `ah plan` hand theirs over. The router (`ah-lib/workflows/review.ts`)
+  picks the loop and hands it the terminal; the loop is
+  `ah-lib/loops/review-fan-out.ts`. Everything that makes a review run what it
+  is — how many reviewers run at once and in which working copy, when a
+  reviewer's report is nudged and how often, collecting every reviewer's
+  commits into your repository before anything can destroy them, how the
+  coordinator merge settles a conflict (`--loop`) and whether the result lands
+  (`--merge-policy`), what is archived and what is kept for you, and the run's
+  outcome — is decided there. There is no second implementation of it in Rust
+  (`crates/ah-cli/tests/review_is_a_workflow.rs` keeps it that way).
+
+  The loop runs on the machinery `ah review step <op>` exposes, one mechanical
+  step per invocation: `begin` (validate, create the run directory, register
+  the run and its reviewers), `start` (the private recording daemon and the
+  banner), `dry-run`, `prepare` (credentials, workspaces, prompts, launch
+  commands), `setup`, `progress`, `launch`, `panes`, `check` and `nudge` (the
+  schema gate's two halves), `accept`, `session`, `slow`, `merge`, `complete`,
+  `harvest`, `teardown`, `finish`, `settle`, `daemon-stop` and `release`. The
+  subcommand is hidden from `--help`: it is a contract with the loop, not a
+  command a person types. Structured input reaches a step on stdin from the
+  loop's memory — never from a file in the run directory, which reviewers can
+  write — and each step writes its result to a file only the loop can read.
+
+  A project changes how the fan-out behaves, not only what reviewers are told,
+  with its own `loops/review-fan-out.mjs` (or `.js`) in an ah-lib overlay. Its
+  default export is called with the invocation's arguments and the shipped
+  loop's building blocks, and returns the run's exit status:
+
+    // .ah/ah-lib-overlay/loops/review-fan-out.mjs
+    export default (argv, loop) =>
+      loop.runReviewFanOut(argv, {
+        policy: {
+          // one reviewer at a time, whatever --working-copy says
+          resolveExecution: (...a) => ({
+            ...loop.defaultReviewFanOutPolicy.resolveExecution(...a),
+            concurrency: 1,
+          }),
+          // every reviewer conflict is handed to a human
+          conflictLoopMode: () => 'rigid',
+        },
+      });
+
+  The policy hooks are `resolveExecution`, `nudgeBudget`, `conflictLoopMode`
+  and `keepWorkspaces`; a project loop may also ignore the shipped loop and
+  drive `ah review step` itself. A project loop that runs is announced
+  (`Review loop: <path> (project override)`), and one that exports no function
+  is refused before anything runs.
+
+  A project loop is code, and it runs on this host outside any sandbox, while
+  the repository under review is untrusted input
+  ([Configuration.md](../Configuration.md) § "Security-critical keys and the
+  monotonic policy floor") — reviewing a branch someone else pushed is what
+  this command is for. So a project loop runs only with the operator's say-so:
+
+  - in the overlay named on the command line (`--ah-lib-overlay DIR`), it is
+    the operator's own and runs;
+  - in the repository's `.ah/ah-lib-overlay`, or in an overlay a configuration
+    file names (`[ah-lib] overlay-path`), it runs only when
+    `AH_REVIEW_TRUST_PROJECT_LOOP=1` is set. Without that the run is refused
+    before anything else happens, naming the file and both ways to run it;
+    it is never skipped in silence, which would run the review under a policy
+    nobody chose.
+
+  Prompts from the same overlays are honoured as they always were: a prompt
+  is text a sandboxed reviewer reads. For the same reason the loop's own
+  scripts are never looked up in the reviewed tree: where the engine's other
+  workflows prefer `<repo>/ah-lib/dist/…` (so a checkout of Agent Harbor runs
+  the loops it just compiled), `ah review` runs the ones from `--ah-lib`, the
+  packaged ah-lib, or the checkout the `ah` binary was built from.
+
+  The invocation reaches the loop as one encoded argument, so no flag value —
+  a multi-line `--focus`, say — can split the engine's directive line and be
+  read as a directive of its own.
+
+  The loop needs Node.js and the compiled ah-lib (`ah-lib/dist`, which
+  `just build-loop-driver` produces in a checkout); a packaged installation
+  ships both.
 
 FOREGROUND OR DETACHED
   Resolved through the standard chain in
@@ -263,6 +347,8 @@ HOW A `--loop smart` RESOLUTION IS VERIFIED AND ATTRIBUTED
 
   The prompt template is `ah-lib/loops/smart/Review-Merge-Conflict.md` and is
   overridable through `--ah-lib` / `--ah-lib-overlay` like every other prompt.
+  The decision to settle a conflict this way is the loop's: the coordinator
+  merge step runs the resolver only when the loop's conflict mode asks for it.
 
   The resolved mode is recorded as `loopMode` in
   `<run-dir>/parallel-reviewers.json` and named by `ah session report <run-id>`,

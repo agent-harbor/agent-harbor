@@ -9,7 +9,7 @@ Cross-references: see [CLI.md](CLI.md) for the user-facing command surface, [San
 - Libraries first; binaries are thin entry points.
 - Clear prefixes per domain: `ah-*` (application crates), `agentharborfs-*` (filesystem), `sandbox-*` (cross-platform sandbox primitives), `ah-sandbox-*` (per-OS sandbox providers), `ah-ampa-*` (Agent Messaging & Presence Adapters), `ah-cloud-*` (cloud-VM adapters), `ah-vault-*` (E2E credential vault), `ah-vm-*` (VM lifecycle / recipes / provisioning), `ah-fleet*` / `ah-followerd` / `ah-access-pointd` (Multi-OS testing fleet), `ah-scheduled-tasks-*` (scheduler), `ah-delegated-agent-*` (Delegated Agent Layer), `ah-command-trace-*` (R9 shim), `ah-mux*` (terminal multiplexer adapters), `ah-rest-*` (REST contract/client/server).
 - Cross-platform adapters are minimal shims to a shared Rust core.
-- Specs in `specs/` are authoritative; runtime JSON schemas are vendored under `schemas/` for code to consume.
+- Specs in `specs/` are authoritative; runtime JSON schemas live under `specs/Schemas/` for code to consume.
 - Temporary coexistence: legacy Ruby kept intact under `legacy/ruby/` during transition.
 
 ### Top-level layout
@@ -18,10 +18,11 @@ Cross-references: see [CLI.md](CLI.md) for the user-facing command surface, [San
 agent-harbor/
 ├─ Cargo.toml                    # [workspace] enumerating every crate under crates/, tests/, bins/
 ├─ Cargo.lock
-├─ rust-toolchain.toml           # pinned toolchain
 ├─ .cargo/config.toml            # linker/rpath, per-target cfgs
 ├─ Justfile                      # primary task runner
-├─ flake.nix / flake.lock        # Nix dev shells, packages, NixOS modules
+├─ flake.nix / flake.lock        # Nix dev shells, packages, NixOS modules; pins the Rust toolchain (nix/package-sets/rust-toolchain.nix)
+├─ repro.nim                     # Reprobuild dev-environment declaration (`just` enters it via `repro exec` on native Windows)
+├─ .config/                      # cargo-nextest profiles (nextest.toml, nextest-platform.toml)
 ├─ .ah/                          # Per-repo Agent Harbor recipes consumed by `ah vm recipe` / `ah devcontainer`
 │  ├─ vm-recipe.toml             # Project VM Recipe (Layer-3) — see ah-vm-recipe
 │  ├─ devcontainer-recipe.toml   # NixOS devcontainer recipe
@@ -32,12 +33,14 @@ agent-harbor/
 │  ├─ ah-healthcheck             # Healthcheck assets bundled into the image
 │  └─ scripts/                   # devshell-warmup, cargo cache sync, Nix substituter setup
 ├─ .github/workflows/            # CI: build, test, lint, package, fleet harness, agent-matrix
-├─ .vscode/  .vim/  .obsidian/   # Editor-specific config (checked in)
-├─ specs/                        # Source-of-truth specs (Public/, Internal/, Research/)
-│  ├─ Public/                    # User-facing specs (this file lives here)
-│  ├─ Internal/                  # Private architecture + plan.org files
-│  └─ Research/                  # Investigative notes (e.g. Electron packaging)
-├─ docs/                         # Developer docs (how-to, runbooks, M*-SEC review reports)
+├─ .vim/  .obsidian/             # Editor-specific config (checked in)
+├─ specs/                        # Source-of-truth specs (this file lives here) + topic subdirectories (Editor-Support/, Sandboxing/, …)
+│  ├─ Internal/                  # Internal architecture notes (threading model, multi-OS VM infrastructure, …)
+│  ├─ Schemas/                   # JSON schemas consumed at runtime (agentharborfs control, config, session events)
+│  └─ Public                     # Compatibility symlink to specs/ itself, so old `specs/Public/…` links resolve
+├─ milestones/                   # Execution ledgers (.plan.org / .milestones.org)
+├─ issues/                       # Recorded defects and gaps (one .org file per issue)
+├─ docs/                         # Developer docs (how-to, runbooks, M*-SEC review reports, research/)
 ├─ ah-lib/                       # Standard-library assets shipped with AH (loaded by ah-lib-loader)
 │  ├─ agents/                    # Built-in agent prompts (Manager-Agent, Implementation-Agent)
 │  ├─ review-agents/             # Built-in review-agent profiles
@@ -45,12 +48,15 @@ agent-harbor/
 │  ├─ workflows/                 # `/cmd` workflow definitions
 │  ├─ guides/                    # AI-Development-Guide and related authoring guides
 │  └─ specs/                     # Feature-Catalog.md / Milestones-Files.md authoring specs
-├─ schemas/                      # JSON schemas mirrored from specs for runtime use (e.g. agentharborfs control)
 ├─ platform/                     # GIT SUBMODULE — commercial layer (private repo)
 │  └─ crates/
 │     ├─ ah-auth/                # OAuth / password / email-verification for the hosted platform
 │     ├─ ah-billing/             # Stripe integration
-│     └─ ah-platform-api/        # Hosted-platform REST endpoints
+│     ├─ ah-platform-access-point/ # Hosted access-point server booting the DB-backed platform cell (forced-RLS Postgres)
+│     ├─ ah-platform-analytics/  # Per-user token/activity attribution against the platform usage ledger
+│     ├─ ah-platform-api/        # Hosted-platform REST endpoints
+│     └─ ah-vault-sync/          # Blind relay + metadata authority for the E2E credential vault
+├─ agent-harbor-public/          # GIT SUBMODULE — public-facing repo (README, docs site, OpenAPI, public ah-lib)
 ├─ crates/                       # All open-source Rust crates (see "Crate inventory" below)
 ├─ bins/                         # Binary-only crates with their own packaging assets
 │  └─ cloud-worker/              # `cloud-worker` — browser-automation worker for cloud agents
@@ -58,7 +64,7 @@ agent-harbor/
 │  ├─ agent-task                 # ah agent-task launcher
 │  ├─ ah-fs-snapshots-daemon     # Wrapper exec'ing the Rust ah-fs-snapshots-daemon
 │  ├─ download-internet-resources
-│  ├─ get-task, install-extensions, install-extras, mock-agent, start-work
+│  ├─ get-task, install-extras, mock-agent, start-work
 ├─ dev-bin/                      # Per-developer convenience binaries (cargo, local wrappers, …)
 ├─ src/                          # Top-level main.rs stub (kept minimal; real binaries live in crates/)
 ├─ public-repo/                  # Mirror staging directory used by repo-publication tooling
@@ -70,29 +76,32 @@ agent-harbor/
 │  ├─ e2e-tests/                 # Playwright E2E suite
 │  └─ shared/                    # @agent-harbor/webui-shared — ViewModels, services, SolidJS components
 ├─ ide-plugins/                  # Editor / IDE extensions surfacing AH inside the user's editor
-│  ├─ shared/codegen/            # TS schema → Elisp cl-defstruct / Lua tables generator
-│  ├─ shared/viewmodel-sidecar/  # Node/Bun JSON-RPC sidecar hosting editor-specific TS ViewModels
 │  ├─ vscode/                    # VS Code / Cursor / Windsurf / VSCodium extension (TypeScript)
-│  ├─ emacs/                     # GNU Emacs 29+ package (agent-harbor.el + cl-defstructs)
-│  └─ vim/                       # Neovim 0.10+ plugin (Lua) + Vim 9 shim
+│  ├─ emacs/                     # GNU Emacs 29+ package (agent-harbor.el + agent-harbor-*.el modules)
+│  └─ nvim/                      # Neovim 0.10+ plugin (Lua) + Vim 9 shim
 ├─ electron-app/                 # Cross-platform Electron GUI (see dedicated section below)
 ├─ apps/                         # Platform-specific app bundles + marketing/docs sites
 │  ├─ agent-harbor.com/          # Marketing site (Next.js + Storybook)
 │  ├─ docs.agent-harbor.com/     # Docs site (Next.js)
-│  └─ macos/AgentHarbor/         # Native macOS host app (Xcode project) for FSKit system extension
+│  └─ macos/AgentHarbor/         # Native macOS host app for the FSKit system extension (XcodeGen project.yml + Package.swift)
 ├─ adapters/
 │  └─ macos/
 │     ├─ xcode/AgentHarborFSKitExtension/      # FSKit extension Swift source (consumes agentharborfs-fskit-unified)
 │     └─ system-extension-activator/     # Tiny Obj-C helper that triggers system-extension activation
 ├─ js-libs/                      # Published TypeScript libraries
 │  ├─ rest-client/               # `@agent-harbor/rest-client` — TS client for the REST API
-│  ├─ sdk/                       # `@agent-harbor/sdk` — high-level TS SDK
+│  ├─ sdk/                       # `@agent-harbor/sdk` — TaskOrchestrationSDK for manager agents
 │  ├─ sse-client/                # `@agent-harbor/sse-client` — SSE event consumer
-│  └─ milestones-file/               # `@agent-harbor/milestones-file` — milestone Org parser/writer
+│  ├─ milestones-file/           # `@agent-harbor/milestones-file` — milestone Org parser/writer
+│  ├─ embed/                     # `@agent-harbor/embed` — site-facing embed SDK for BYOS third-party web integration
+│  ├─ embed-protocol/            # `@agent-harbor/embed-protocol` — SDK↔embed postMessage protocol
+│  ├─ platform-contract/         # `@agent-harbor/platform-contract` — platform API contract with open-source stubs
+│  └─ plugin-host/               # `@agent-harbor/plugin-host` — experimental JS Plugin Host for the Plugin Framework
 ├─ packages/                     # Yarn-workspace TS harnesses (legacy / experimental)
 │  ├─ coding-agent-harness/      # Old TS coding-agent harness (being superseded by Rust)
 │  ├─ delegating-agent-harness/  # Delegating-agent shim
 │  ├─ loop-driver/               # TS loop driver PoC sibling of loop-driver-poc
+│  ├─ workflow-sdk/              # `@agent-harbor/workflow-sdk` — TS CLI framework for defining workflows
 │  └─ workspace-manager-harness/
 ├─ python-libs/
 │  └─ agent-harbor-sdk/          # Python SDK published to PyPI
@@ -147,28 +156,29 @@ agent-harbor/
 │  └─ extractors/, lib/, dev/, local-docs/
 ├─ tests/                        # Cross-crate integration + acceptance tests (see dedicated section)
 ├─ examples/                     # Small runnable examples (enrollment/, exec-identity/, fleet-*.toml)
-├─ fixtures/, test-fixtures/, test-runs/, tmp/, logs/   # Test data & ephemeral state (gitignored where applicable)
+├─ fixtures/, test-fixtures/, test-runs/               # Test data & ephemeral state (test-runs/ is gitignored)
 ├─ images/, assets/, resources/, configs/, config/      # Static assets
 ├─ third_party/winfsp-sys/       # Vendored WinFsp sys bindings
+├─ vendor/agent-client-protocol-schema/ # Vendored ACP schema crate (path dependency in Cargo.toml)
 ├─ spack/                        # Spack package definitions (experimental reprobuild integration)
-├─ PoC/                          # Proofs-of-concept (agent-limits, dydl-insert-libraries)
 ├─ legacy/ruby/                  # Original Ruby implementation (frozen during the Rust migration)
-├─ codex-setup, copilot-setup, jules-setup, goose-setup # Cloud-agent provider helper scripts
-└─ README.md, AGENTS.md, AH-GLOSSARY.md   # AGENTS.md is the agent instructions file; no CLAUDE.md (it would shadow AGENTS.md)
+├─ codex-setup, copilot-setup, jules-setup, goose-setup, open-hands-setup # Cloud-agent provider helper scripts
+├─ common-pre-setup, common-setup-env, common-materialize-extras, common-post-setup # Shared helpers they source
+└─ README.md, AGENTS.md   # AGENTS.md is the agent instructions file; no CLAUDE.md (it would shadow AGENTS.md)
 ```
 
-A handful of additional top-level directories (`.agentharborfs-runtime/`, `.agents/`, `.direnv/`, `.claude/`, `.opencode/`, `.playwright-mcp/`, `.tmp/`, `.vale/`, `.yarn/`, `nix-out/`, `nix-shell-tests/`, `repomix/`, `setup-tests/`, `notes/`, `manual-tests/`, `local-docs/`, `bench/`, `agent-requests/`, `agent-harbor-public/`) hold caches, transient state, vendored runtime caches, and curated agent inputs/outputs. They are intentionally omitted from the tree above to keep it readable.
+A handful of additional top-level directories (`.agentharborfs-runtime/`, `.agents/`, `.direnv/`, `.claude/`, `.opencode/`, `.playwright-mcp/`, `.tmp/`, `.vale/`, `.yarn/`, `nix-out/`, `nix-shell-tests/`, `repomix/`, `setup-tests/`, `notes/`, `manual-tests/`, `local-docs/`, `bench/`, `agent-requests/`, `scratch/`) hold caches, transient state, vendored runtime caches, and curated agent inputs/outputs. They are intentionally omitted from the tree above to keep it readable.
 
 ### Crate inventory (every workspace crate)
 
-The workspace contains **157 crates** under `crates/`, plus the dedicated `bins/cloud-worker` binary, the commercial submodule's three `platform/crates/*` crates, and the test-only crates under `tests/*` (see the "Test harnesses" section). Each entry below has a one-line description sourced from the crate's `Cargo.toml` description field or its `//!` lib.rs header.
+The workspace contains **194 crates** under `crates/` (its members there, as `cargo metadata --no-deps` lists them). Four further crate directories under `crates/` are not members and are not counted: `ah-agent-claude`, `ah-agent-codex`, and `ah-tui-test` are commented out of `[workspace] members`, and `ah-acp-mock-client` is not listed there at all. The inventory still lists those four, each marked as not a workspace member. The workspace also includes the dedicated `bins/cloud-worker` binary, four of the commercial submodule's six `platform/crates/*` crates (`ah-auth`, `ah-billing`, `ah-platform-api`, `ah-vault-sync`, which are members because `crates/*` depend on them by path; all six belong to the submodule's own Cargo workspace), and the test-only crates under `tests/*` (see the "Test harnesses" section). Each entry below has a one-line description sourced from the crate's `Cargo.toml` description field or its `//!` lib.rs header.
 
 #### 1. CLI & front-end (`ah` binary surface)
 
 - `ah-cli` — **Bin** `ah`: the main Clap-driven CLI. Subcommand surface spans `acp`, `agent`, `ask`, `branch`, `browser-profiles`, `cloud-coding`, `code`, `completions`, `config`, `credentials`, `editor` (+ `editor-mux`), `enroll`, `executor`, `feedback`, `gc`, `health`, `implement`, `lint`, `login`/`logout`, `manager`, `messages`, `milestone`, `onboard`, `open`, `parallel-query`, `plan`, `predictive-echo`, `provider-discovery`, `record-snapshot`, `repo`, `research`, `rest-branch`, `rest`, `review`, `sandbox`, `scheduled-task`, `search`, `server` (start, stop, status, activate-installed-version, cleanup-installed-version, footprint, autostart, remote-tasks, install, perm-setup, in-vm services, pull-RPC dispatcher, enrollment IPC/pool, service-activator, bootstrap-from-carrier, drop-privs-exec, run-as-user), `session`, `show-execution`, `snapshot`, `spec`, `starting-points`, `system`, `task`, `transport`, `tui`, `use`, `version`, `vm` (recipe), `voice`, `webui`, `workspace`. Includes `ah enroll` (control-protocol, daemon-config, paths).
 - `ah-tui` — Ratatui-based terminal UI: dashboard loop, ACP client, agent-session loop, scheduled-tasks view, session-viewer dependencies, golden-test harness, replay/record helpers.
 - `ah-tui-multiplexer` — AH-specific multiplexer abstractions on top of `ah-mux-core` (standard layouts, task management).
-- `ah-tui-test` — **Bin** test driver for TUI scenarios.
+- `ah-tui-test` — **Bin** test driver for TUI scenarios. Not a workspace member: commented out of `[workspace] members` until it is updated for the new TUI architecture.
 - `tui-testing` — TUI testing framework with ZeroMQ IPC for screenshot capture.
 - `ah-client-api` — Client API trait shared between the TUI and `ah-rest-client`.
 - `ah-tier1` — **Bin** Tier-1 native launcher daemon (Slint UI) — M12 launcher window/hotkey/tray plumbing.
@@ -193,6 +203,13 @@ The workspace contains **157 crates** under `crates/`, plus the dedicated `bins/
 - `ah-starting-point` — Layer-2 starting-point management on top of the `FsSnapshotProvider` trait.
 - `ah-snapshot-service` — Shared snapshot orchestration (provider selection + recorder IPC) reused by CLI/REST/ACP.
 - `ah-lib-loader` — Loader for the `ah-lib/` standard library (review agents, skills, agent prompts, workflows).
+- `ah-file-ref` — Shared file-reference resolver for configuration values: `ah-db://` virtual files, `ah-lib://` assets, and per-host plain paths (Configuration-System Reform CFG7).
+- `ah-db-migrations` — Shared schema-migration runner for every product database (SQLite + PostgreSQL): normalized-SQL checksums, forward-only planning, per-consumer tracking tables, legacy-database recreation (policy in `docs/Database-Migrations.md`).
+- `ah-migrate` — **Lib + Bin** one-shot hosted database migrator and serving-credential preflight; the binary is a thin entry point over the library.
+- `ah-org-context` — Pure org-context RBAC resolver for `.ah/org/org.toml` (roles, people, grants) — see `specs/Organizational-Context.md`.
+- `ah-extensions` — Extensions (user-defined agent capability bundles of skills, MCP servers, plugins, and credentials): source-format-neutral manifest (`extension.toml`, legacy `extra.toml`), typed model, content addressing, and effective-set resolver — see `specs/Extensions.md`.
+- `ah-plugin-protocol` — Shared, versioned Plugin Protocol contract (typed messages + JSON Schema validator) and core-side compositing/relay helpers for the experimental Plugin Framework — see `specs/Plugin-Framework.md`.
+- `ah-analytics` — Session-analytics foundation: typed metric store, generic event-stream metric processor, session activity model, and session/project/global rollups — see `specs/Session-Analytics.md`.
 
 #### 3. REST server, REST client, and ACP gateway
 
@@ -202,16 +219,17 @@ The workspace contains **157 crates** under `crates/`, plus the dedicated `bins/
 - `ah-rest-client-mock` — Mock REST client backed by scenarios.
 - `ah-rest-mock-client` — Mock REST client implementing the TaskManager trait for testing (separate from the scenario-backed variant).
 - `ah-acp-bridge` — Shared ACP↔AH translation helpers (parsing, status-classifier, translation) reused by the REST gateway, CLI access-point bridge, and TUI clients.
-- `ah-acp-mock-client` — Mock ACP client for testing ACP agents.
+- `ah-acp-mock-client` — Mock ACP client for testing ACP agents. Not a workspace member: absent from `[workspace] members`.
 - `ah-admin-api` — Multi-tenant admin dashboard backend: tenant management, quotas, API keys, usage stats, audit-log querying.
 
 #### 4. Agent execution (RunningAgent + per-agent impls)
 
 - `ah-running-agent` — Unified `RunningAgent` trait abstracting ACP, PTY, and remote agent execution (SC32). Surfaces `RemoteRunningAgent`; mock variant available.
 - `ah-agents` — AI coding-agent abstraction layer (Claude Code, Codex CLI, Gemini CLI, …); hosts `AcpRunningAgent` and `PtyRunningAgent`.
-- `ah-agent-claude` — Lightweight facade for the Claude Code agent.
-- `ah-agent-codex` — Lightweight facade for the Codex CLI agent.
+- `ah-agent-claude` — Lightweight facade for the Claude Code agent. Not a workspace member: commented out of `[workspace] members`.
+- `ah-agent-codex` — Lightweight facade for the Codex CLI agent. Not a workspace member: commented out of `[workspace] members`.
 - `mock-agent` — Scenario-driven ACP mock agent (library + binary).
+- `ah-session-supervision` — Executable inventories and formal-model tooling for Agent Session Supervision (M0), with **Bins** `ah-session-supervision-capabilities` and `ah-session-supervision-model-check` — see `specs/Agent-Session-Supervision.md`.
 
 #### 5. Recording stack (`ah agent record`, PassthroughRecorder, AHR, MITM)
 
@@ -222,7 +240,14 @@ The workspace contains **157 crates** under `crates/`, plus the dedicated `bins/
 - `ah-command-trace-server` — Tokio-based server for the command trace protocol.
 - `ah-command-trace-client` — High-level client for the command trace server.
 - `ah-command-trace-e2e-tests` — End-to-end tests for shim injection (kept separate to prevent `cargo test` contamination).
+- `ah-command-trace-shim-static` — Zero-`DT_NEEDED`, `no_std`, no-libc cdylib build variant of the command-trace shim's runtime foundation (SBI-M1 of `specs/Static-Binary-Command-Interception.md`).
+- `ah-static-inject` — `ptrace` suspended-start driver that injects a PIC blob into statically linked (`LD_PRELOAD`-immune) targets on x86_64 Linux (SBI-M2).
+- `ah-es-observer` — **Lib + Bin** Tier-3 macOS EndpointSecurity `AUTH_EXEC` observer: authorizes each exec against the shared command-trace allowlist and denies a disallowed one (it can observe, allow, or deny, but not rewrite).
+- `ah-cmdtrace-allowlist` — Shared per-command allowlist for proxy-driven command routing, read by the command-trace shim and written by the ACP client in `ah-agents` — see `specs/Proxy-Driven-Command-Routing.md`.
 - `llm-api-proxy` — LLM API proxy library used by the WebUI (API translation, routing, metrics, scenario playback, anti-halting, browser backend).
+- `ah-active-proxy` — Active Proxy provider-neutral logical items (tool calls, text, file-write candidates) and the item-scoped JSON/SSE/HTTP/2/WebSocket assembler, correction transactions, cancellation, and re-encoder — see `specs/Active-Proxy.md`.
+- `ah-active-proxy-bench` — Active Proxy M0 architecture contract and platform-tagged subprocess cost harness, with **Bins** `active-proxy-cost-bench` and `active-proxy-bench-fixture`.
+- `amp-poc-backend` — **Lib + Bin** reusable amp thread-actor protocol server core (reverse-engineered from the amp CLI) that drives a real amp CLI to its native approval surface with only the LLM mocked; `llm-api-proxy` serves the same endpoints from the library.
 - `libah-expected-events-notifier` — C-compatible shared library for sending expected-event notifications to the `llm-api-proxy` socket.
 
 #### 6. AgentHarborFS (filesystem core, transports, hosts, FFI)
@@ -246,6 +271,7 @@ The workspace contains **157 crates** under `crates/`, plus the dedicated `bins/
 - `agentharborfs-backstore-macos` — macOS backstore (APFS snapshots + reflink via external `clonefile` binding).
 - `agentharborfs-interpose-shim` — DYLD/LD_PRELOAD interpose shim for syscall capture.
 - `agentharborfs-interpose-shim32-detect` — 32-bit address-detection helper for cross-bitness DLL injection (Windows WOW64 fast-path workaround).
+- `ah-win-short-names` — Windows 8.3 short-name resolution for AgentHarborFS path classification, shared by the interpose shim and the WinFsp adapter.
 - `agentharborfs-test-helper` — Filesystem-agnostic test commands for AgentHarborFS e2e testing.
 - `agentharborfs-e2e-tests` — End-to-end tests for AgentHarborFS across interpose/FUSE/FSKit/WinFsp transports.
 - `agentharborfs-concurrency-stress-tests` — Concurrency + stress test suite for the daemon.
@@ -262,25 +288,33 @@ The workspace contains **157 crates** under `crates/`, plus the dedicated `bins/
 
 Generic primitives (Linux-centric):
 
-- `sandbox-core` — Namespaces / lifecycle / process supervision.
+- `sandbox-core` — The native Linux sandbox engine: namespaces, lifecycle, process supervision, the fork-safe launcher (re-executed setup helper), hosts-only name resolution, and the `SessionSandbox` API delegated agent sessions run on.
 - `sandbox-fs` — Mount planning, RO sealing, overlays.
-- `sandbox-seccomp` — Seccomp filtering + dynamic read allow-listing (seccomp notify).
+- `sandbox-seccomp` — Seccomp filtering + dynamic read allow-listing (seccomp notify), and the standalone deny-risky program (`deny_risky_filter`) installed in supervisor-less sandboxes.
 - `sandbox-cgroups` — cgroup v2 limits + metrics.
 - `sandbox-net` — Loopback / slirp / veth; nftables glue.
 - `sandbox-devices` — Device management and access control.
 - `sandbox-proto` — Helper↔supervisor IPC types (incl. policy + service infrastructure).
-- `sbx-helper` — **Bin** PID-1 inside the sandbox; composes the `sandbox-*` crates.
+- `sandbox-landlock` — Landlock rulesets over the raw Linux syscalls, with the ABI negotiated from the running kernel.
+- `sandbox-third-party-profile` — Linux realization of the `third_party_native_minimal_v1` confinement profile (user + network namespaces, seccomp, Landlock), with its **Bin** conformance probe `third-party-profile-conformance-probe`.
+- `sbx-helper` — **Bin** standalone sandbox launcher; composes the `sandbox-*` crates through sandbox-core.
 
-Per-OS sandbox providers:
+Per-OS sandbox providers (Linux has no separate `ah-sandbox-*` provider crate; `sandbox-core` is its engine):
 
 - `ah-sandbox` — Top-level abstraction across all sandbox technologies.
-- `ah-sandbox-linux` — Linux-specific sandbox implementation (multiple surfaces).
 - `ah-sandbox-macos` — macOS Seatbelt (SBPL) builder + libsandbox FFI.
 - `ah-sandbox-windows` — Windows sandbox provider (Job Objects, drive substitution, Detours DLL injection).
 - `ah-sandbox-interpose-shim` — Windows sandbox interpose DLL (cdylib injected via `DetourCreateProcessWithDllsW`).
 - `ah-sandbox-supervisor-proto` — Shared IPC protocol types for the Windows supervisor and interpose shim.
 - `ah-sandbox-windows-e2e-tests` — **Bin** end-to-end smoke tests for the Windows sandbox.
+- `ah-win-device-map` — Windows per-process DOS device-map primitives shared by the sandbox launcher and the AgentHarborFS interpose shim.
+- `ah-win-image` — Windows PE-image inspection and launcher-stub resolution, so the sandbox launcher and its interpose shim make the same can-inject decision.
 - `stackable-hooks` — Process-level interposition helpers with stackable hook dispatch (used by AgentHarborFS and the sandbox).
+
+Privilege and egress brokers (cross-platform):
+
+- `ah-sudo-broker` — **Lib + Bin** policy engine and broker for scoped, audited, on-the-fly sudo access for agents; its socket also carries domain (egress) requests — see `specs/Sandboxing/Sudo-Broker.md`.
+- `ah-egress-broker` — Sandbox-aware wiring for human-approved dynamic network-domain (egress) grants: applies an approved grant to the in-netns filtering resolver and implements the `ah agent request-domain` client — see `specs/Sandboxing/Egress-Broker.md`.
 
 #### 9. Anti-halting (loop detection, output guard, stall detector, process containment)
 
@@ -306,6 +340,9 @@ Per-OS sandbox providers:
 - `ah-vm-provision` — **Bin** idempotent VM provisioning over SSH for AH fleets.
 - `ah-harness-vm` — **Bin** VM lifecycle management for multi-OS testing (Nix image building, QEMU control).
 - `ah-harness-containers` — Container-based simulation harness (incus/docker).
+- `ah-m15-substrate` — **Lib + Bin** M15 Tart + Incus local substrate harness: one portable Incus-container API for macOS (via a Tart Linux guest) and Linux CI.
+- `ah-source-snapshot` — Hardened, bounded Git source-state snapshots (fresh checkout of `HEAD` + index state, never the host's Git directory) for isolated execution such as `test-in-vm` and image builds.
+- `ah-vm-computer-use` — **Lib + Bin** VM-powered Computer Use: a minimal RFB 3.8 / VNC client capturing a guest framebuffer (Tart `--vnc-experimental`), plus a CLI for screenshot, OCR, click, type, and key verbs.
 
 #### 11. Devcontainer + container runtime
 
@@ -317,6 +354,7 @@ Per-OS sandbox providers:
 - `ah-identity-provider` — `IdentityProvider` trait + implementations: `spiffe_provider`, `vault_provider`, `exec_provider`, with `rotation` support — SC20.
 - `ah-credentials` — Library-first multi-account credential storage (registry, secure file layout, validation, rotation, health, selection).
 - `ah-credentials-tests` — Shared fixtures + mock-agent harnesses for credentials integration tests.
+- `ah-cred-test-server` — **Lib + Bin** hermetic mock credential-provider server (password, TOTP, WebAuthn, OAuth, email-link login pages + token minting) and live-account secret plumbing for the Credential-Automation test harness (M0).
 - `ah-vault` — Local single-user vault (UMK lifecycle, identity keypairs, sealed credentials, in-memory unlock cache).
 - `ah-vault-crypto` — Pure, I/O-free crypto foundation (envelope encryption, key-committing AEAD, X25519/Ed25519, Argon2id 2SKD, HKDF, Shamir).
 - `ah-vault-sync-client` — M4 vault-sync client (push/pull encrypted objects to the platform blind relay, last-writer-wins, SSE invalidation).
@@ -328,6 +366,7 @@ Per-OS sandbox providers:
 - `ah-enroll-config` — Enrollment registry (`$STATE/agent-harbor/enrollment-daemon/enrollments.toml`).
 - `ah-executor-control-proto` — Executor-resident pull-RPC protocol carried over the enrollment QUIC channel (M15).
 - `ah-executor-features` — Per-host feature probes for executor capability advertisement.
+- `ah-device-id` — Stable per-host, per-user device identity for fleet membership (BLAKE3 over the OS machine id and user id, with a persisted random fallback), with a probe **Bin** `device_id_probe` — see `specs/Executor-Enrollment.md` §2.4.3.
 
 #### 14. Multi-OS fleet stack (controller, follower, access point, connectivity)
 
@@ -340,6 +379,8 @@ Per-OS sandbox providers:
 - `ah-remote-exec` — Reusable SSH execution abstraction (multi-auth, per-OS dispatch, ControlMaster multiplexing, transient-error retry).
 - `ah-remote-build` — **Bin** remote build/test execution on VMs after Mutagen sync.
 - `ah-mutagen-sync` — Mutagen wrapper for syncing working copies to remote VMs (generates `mutagen.yml` + manages the project lifecycle).
+- `ah-remote-session` — Client-side orchestrator for SSH remote sessions: connect, deploy and launch the remote-session daemon, and forward its sockets — see `specs/SSH-Remote-Sessions.md`.
+- `ah-remote-session-daemon` — **Lib + Bin** daemon the remote host runs during `ah task --remote`, bundling an embedded AgentHarborFS service and a command-exec service.
 
 #### 15. Terminal multiplexer adapters
 
@@ -382,6 +423,8 @@ Per-OS sandbox providers:
 - `browser-credentials-migration` — Cross-browser cookie + credential extraction, conversion, and migration.
 - `cloud-automation-core` — Browser-automation primitives backed by an external Playwright driver subprocess; manages profile-bound sessions, auth state, progress reporting.
 - `cloud-providers` — Provider-specific adapter registry (codex, copilot, cursor, jules, …).
+- `ah-browser-detect` — Cross-platform browser installation and cookie-store discovery (executables, default browser, profiles, OSCrypt classification) for session acquisition.
+- `ah-automation-sessions` — Session lifecycle primitives shared by `ah browser` and `ah desktop`: process-tree ancestor walk, on-disk entity registry, attach handoff, idle reaping — see `specs/Automation-Session-Lifecycle.md`.
 - `bins/cloud-worker` — **Bin** browser-automation worker binary that consumes `cloud-automation-core` + `cloud-providers`.
 
 #### 22. Test scaffolding and tooling
@@ -392,14 +435,29 @@ Per-OS sandbox providers:
 - `cargo-test-catalog` — **Bin** cargo subcommand for building/managing a test catalog from Rust test metadata.
 - `ci-skip-tracker` — Helper crate for tracking tests skipped in CI with reasons.
 - `ah lint` — `ah-cli` subcommand for AH `.status.org`, `.plan.org`, and `.milestones.org` files.
+- `ah-test-paths` — Resolves workspace build artifacts (sibling packages' binaries, cdylib shims) for integration tests that Cargo gives no `CARGO_BIN_EXE_<name>` for.
+- `ah-mixed-version-check` — **Bin** implementation-independent mixed-version QUIC probe client run against an exact release executor-gateway artifact (links only public wire types).
+- `ah-m0-hosted-cell-check` — **Bin** in-VM driver for the platform M0 minimal-hosted-cell multi-node NixOS test.
+- `ah-m5-failover-check` — **Bin** Durable-Execution-State-and-HA M5 harness driving the real stores against a shared Postgres for the two-replica failover NixOS test.
+- `ah-m8-faults-check` — **Bin** Durable-Execution-State-and-HA M8 fault-injection gate harness; each subcommand is one gate scenario against the real durable-HA machinery.
+- `ah-m16-redteam-check` — **Lib + Bin** platform M16 hosted-cell harness and adversarial-agent penetration tests (attack-brief catalog per security guarantee; the binary is the in-VM driver).
+
+#### 23. Third-Party Web Integration (TPWI) trust chain and egress
+
+- `ah-credential-broker` — Out-of-TCB BYOS credential broker (TPWI M18): the credential never enters the agent's security context, and provider auth is injected at egress after destination validation; **Bin** `ah-credential-broker-isolation-probe`.
+- `ah-mcp-egress` — MCP egress model (TPWI M16): every outbound third-party JSON-RPC frame is an egress sink, with structural egress isolation and the irreversible relay-boundary shielding scan.
+- `ah-native-root` — Non-replaceable native root of trust (TPWI M23, `local_native_operator_private`): external measurement of the running artifact, transparency-log inclusion against a locally pinned checkpoint, and a pin/verifier policy store a deployment cannot rewrite.
+- `ah-native-root-gate-probe` — **Bins** `ah-native-root-gate-probe` and `ah-native-root-launch-probe` proving that `ah-native-root`'s test-support fixture is absent from its default build (the library is deliberately empty).
+- `ah-transparency-log` — RFC 6962 append-only Merkle transparency log with inclusion and consistency proofs, shared by the native root of trust (TPWI M23) and the platform SDK release path (TPWI M13).
+- `ah-iwa-executor` — Verifiable-client browser executor (TPWI M24, `browser_iwa_operator_private`): Signed Web Bundle format and Ed25519 integrity block, `isolated-app://` origin derivation, content-addressed distribution, and the downgrade-resistance chain.
 
 ### Build, packaging, and bundled OS images
 
 Production artifacts produced from this workspace:
 
 - **Native CLI/daemon installs** — `packaging/nfpm/*.yaml` produces `.deb` / `.rpm` packages (`agent-harbor`, `agent-harbor-cli`, `agent-harbor-fs`, `agent-harbor-ai-tools`). `packaging/homebrew/agent-harbor.rb{,.cask}` provides the Homebrew formula. `packaging/portable/ah-launcher` is the portable launcher. `install/install*.sh` covers script-based installs. `packaging/macos/com.agent-harbor.*.plist` are the launchd units for the production daemon. `packaging/systemd/` ships the Linux units. `packaging/linux/postinstall.sh` is the .deb/.rpm post-install hook.
-- **Electron GUI** — `electron-app/` builds via `electron-builder.yml` to a `.pkg` (macOS), MSI (Windows), and `.deb`/`.rpm`/AppImage (Linux). Each bundle embeds the WebUI (`resources/webui/server.js`) and the CLI tools (`resources/cli/`).
-- **macOS host app** — `apps/macos/AgentHarbor/AgentHarbor.xcodeproj` builds a SwiftUI host app under `packaging/dmg/` (.dmg layout). The host app embeds `PlugIns/AgentHarborFSKitExtension.appex/` built from `adapters/macos/xcode/AgentHarborFSKitExtension/` and statically links `agentharborfs-fskit-unified`.
+- **Electron GUI** — `electron-app/` builds via `electron-builder.yml` to `.dmg`/`.pkg` (macOS), NSIS/MSI (Windows), and `.deb`/`.rpm`/AppImage (Linux). Each bundle embeds the CLI tools (`cli/`) and the `ah-lib/` standard library as extra resources; the WebUI is served by the daemon that the bundled CLI starts.
+- **macOS host app** — `apps/macos/AgentHarbor/` (Xcode project generated from `project.yml` by XcodeGen) builds a SwiftUI host app under `packaging/dmg/` (.dmg layout). The host app embeds `PlugIns/AgentHarborFSKitExtension.appex/` built from `adapters/macos/xcode/AgentHarborFSKitExtension/` and statically links `agentharborfs-fskit-unified`.
 - **AgentHarborFS daemon + helpers** — `agentharborfs-daemon`, `agentharborfs-fuse`, `agentharborfs-fskit-host`, `agentharborfs-winfsp-host`, `ah-fs-snapshots-daemon` are packaged alongside the CLI install.
 - **SC27 cloud-VM base images** — `packaging/sc27-base-images/{nixos,ubuntu}/` produce Tart vmpackages and OCI image families. The Ubuntu build (`Dockerfile`, `Makefile`, systemd units `agentharborfs-daemon.service`, `ah-bootstrap-from-carrier.service`, `ah-server-enrollment-agent.service`) is the source of the base images consumed by `ah-cloud-bootstrap` (BI1) and validated by `ah-image-credential-guard` (BI4). The NixOS variant is driven from `nix/sc27-base-images.nix`.
 - **SC28 devcontainer base images** — `packaging/devcontainers/{nixos-base,ubuntu-base,nix-on-ubuntu-base,agents-base}/` produce reusable devcontainer images. Each ships its own `vm-recipe.toml`. The `agents-base` image adds AH-specific hooks under `hooks/` (`ah-emit-session-moment.sh`, `claude/`, `codex/`). Flake outputs in `nix/sc28-devcontainer-images.nix`.
@@ -455,7 +513,7 @@ Production artifacts produced from this workspace:
 
 GUI responsibilities:
 
-- **WebUI process management** — launches and monitors the `ah webui` process. Critical optimization: the WebUI server runs via Electron's bundled Node.js using `ELECTRON_RUN_AS_NODE=1`, eliminating the need for a separate Node.js install (~50–80 MB saved).
+- **WebUI process management** — reuses a running `ah webui` (found through its PID file and a health check) or spawns one from the bundled CLI, and terminates it on exit only if it spawned it. `ah webui` ensures the unified daemon is running; the daemon's REST server serves the WebUI assets embedded in the binary (`ah-rest-server`'s `webui_assets` module).
 - **Browser automation** — Playwright-based automation for cloud agents (Codex, Claude, etc.).
 - **Native OS integration** — system tray, notifications, global shortcuts, URL-scheme handling.
 - **CLI bundling** — packages the complete AH CLI toolchain for unified installation.
@@ -464,26 +522,27 @@ Key architecture decisions:
 
 - Electron + TypeScript (Node.js main process + optional renderer).
 - Bundled Chromium for consistent browser automation via Playwright.
-- Rust native addons for process management / core logic (via N-API / neon-bindings) — the WebUI manager lives in `electron-app/src/main/webui-manager.ts` and replaces the deprecated `ah-gui-webui-manager` Rust addon (now removed).
-- WebUI embedding: `BrowserWindow` loads the WebUI from `http://localhost:PORT`.
-- See `docs/research/Electron-Packaging/Using-Electron-As-NodeJS.md` for the `ELECTRON_RUN_AS_NODE` implementation details.
+- Process management stays in TypeScript: `electron-app/src/main/ah-webui-subprocess.ts` manages the `ah webui` subprocess and replaces the deprecated `ah-gui-webui-manager` Rust addon (now removed).
+- WebUI embedding: `BrowserWindow` loads the WebUI from the URL `ah webui` reports on `127.0.0.1`.
+- See `docs/research/Electron-Packaging/` for the packaging research, including `Using-Electron-As-NodeJS.md` on reusing Electron's bundled Node.js runtime.
 
 Layout (selected):
 
 ```text
 electron-app/
 ├─ src/main/
-│  ├─ index.ts, window-manager.ts, webui-manager.ts, tray-manager.ts
-│  ├─ notification-manager.ts, protocol-handler.ts, shortcut-manager.ts
-│  ├─ ipc-handlers.ts
-│  └─ browser-automation/{profile-manager,playwright-manager,codex-automation,selectors}.ts
-├─ src/renderer/preload.ts
-├─ assets/{icon.png,icon.icns,icon.ico,tray-icon-Template.png,tray-icon.png}
-├─ resources/
-│  ├─ webui/server.js          # SolidStart server entry (built from webui/app/)
-│  └─ cli/                     # Bundled CLI binaries from the Rust workspace
+│  ├─ index.ts, menu.ts, config.ts, build-info.ts
+│  ├─ ah-webui-subprocess.ts   # Reuse-or-spawn manager for `ah webui`
+│  ├─ tray.ts, tray-activity.ts, tray-feedback-feed.ts, tray-metrics-feed.ts
+│  ├─ notifications.ts, protocol-handler.ts, shortcuts.ts
+│  ├─ cli-symlink.ts, daemon-installer.ts, fskit-extension.ts, automation-rpc.ts
+│  ├─ onboarding-wizard/       # First-run onboarding flow (main-process side)
+│  └─ browser-automation/      # playwright-manager.ts, automation-shell.ts, adapters/{chatgpt,claude,gemini,grok,…}
+├─ src/renderer/               # preload.ts + onboarding/ screens
+├─ assets/                     # icon.{png,icns,ico,svg} + icons/ size set
+├─ build-resources/            # electron-builder hooks, entitlements, installer scripts, bundled daemons
 ├─ package.json
-└─ electron-builder.yml
+└─ electron-builder.yml        # extraResources bundle the CLI (cli/) and the ah-lib/ standard library
 ```
 
 ### macOS system-extension host app
@@ -512,17 +571,14 @@ Build/distribution:
   - `webui/app/` (original consumer)
   - `electron-app/` (transitively via the bundled WebUI server)
   - `ide-plugins/vscode/` (webview imports SolidJS components + ViewModels directly)
-  - `ide-plugins/emacs/viewmodel-src/` and `ide-plugins/nvim/viewmodel-src/` (depend on shared ViewModel interfaces + test fixtures; their editor-specific TS ViewModels are codegen'd to Elisp / Lua).
 
 ### IDE plugins structure
 
 `ide-plugins/` holds editor extensions. See `specs/Editor-Support/` for per-editor PRDs and the shared overview. Architectural cross-reference: [`docs/Component-Architecture.md` §1.5](../docs/Component-Architecture.md) enumerates each extension's activation events, module layout, and AHR-event consumption.
 
-- `ide-plugins/shared/codegen/` — TS schema → Elisp `cl-defstruct` / Lua tables generator. Schemas from `webui/shared/` plus editor-specific ViewModels from `ide-plugins/{emacs,nvim}/viewmodel-src/` are compiled into each plugin's `src-generated/` / `lua-generated/`.
-- `ide-plugins/shared/viewmodel-sidecar/` — Node/Bun runtime hosting editor-specific ViewModel _behaviour_ (not just schemas) for Emacs and Neovim, exposed over JSON-RPC. Neovim/Emacs runtime calls into it for non-hot-path logic.
 - `ide-plugins/vscode/` — VS Code (and Cursor / Windsurf / VSCodium) extension. TypeScript; depends on `@agent-harbor/webui-shared`. Manifest `ide-plugins/vscode/package.json`, entry `ide-plugins/vscode/src/extension.ts`. Tested with WDIO + `wdio-vscode-service` because it is the only test platform that can step into VS Code's deeply nested webview iframes.
-- `ide-plugins/emacs/` — GNU Emacs 29+ package (`agent-harbor.el`). Elisp; consumes generated `cl-defstruct`s and the viewmodel sidecar. Distribution adapters at `ide-plugins/emacs/{doom,spacemacs}/`; tests at `ide-plugins/emacs/tests/`.
-- `ide-plugins/nvim/` — Neovim 0.10+ plugin (Lua) with a Vim 9 fallback shim (Vimscript). Lua modules under `ide-plugins/nvim/lua/agent-harbor/`; Vim 9 entry stubs under `ide-plugins/nvim/{plugin,autoload}/agent_harbor.vim`; filetype detection at `ide-plugins/nvim/ftplugin/agent-harbor.lua`. Consumes generated Lua tables and the viewmodel sidecar.
+- `ide-plugins/emacs/` — GNU Emacs 29+ package (`agent-harbor.el` plus `agent-harbor-*.el` modules). Elisp; `agent-harbor-models.el` hand-mirrors the shared REST Task, Session, and Activity shapes (a generated replacement is planned). Distribution adapters at `ide-plugins/emacs/{doom,spacemacs}/`; tests at `ide-plugins/emacs/tests/`.
+- `ide-plugins/nvim/` — Neovim 0.10+ plugin (Lua) with a Vim 9 fallback shim (Vimscript). Lua modules under `ide-plugins/nvim/lua/agent-harbor/`; Vim 9 entry stubs under `ide-plugins/nvim/{plugin,autoload}/agent_harbor.vim`; filetype detection at `ide-plugins/nvim/ftplugin/agent-harbor.lua`. `lua/agent-harbor/models.lua` hand-mirrors the shared REST schema from `js-libs/rest-client/` and `webui/shared/`.
 
 Tests live separately under `tests/ide-e2e/` and are scenario-driven — `LlmMockServer` plus a YAML scenario file is the only mocked component; the rest of the system runs end-to-end exactly as in production, mirroring the pattern established by `tests/unified-e2e/`.
 
@@ -559,8 +615,9 @@ The following helper scripts remain at the repository root for backwards compati
 - `copilot-setup`
 - `jules-setup`
 - `goose-setup`
+- `open-hands-setup`
 
-They are external helpers and may call into Rust binaries as migration proceeds. New provider scripts should also live at the repository root for consistency.
+They share setup logic through the `common-pre-setup`, `common-setup-env`, `common-materialize-extras`, and `common-post-setup` scripts beside them. They are external helpers and may call into Rust binaries as migration proceeds. New provider scripts should also live at the repository root for consistency.
 
 ### Legacy Ruby
 
@@ -583,6 +640,6 @@ A few crates referenced in earlier revisions of this document have been removed 
 - `ah-state` — superseded by `ah-local-db` (SQLite-backed local state).
 - `ah-notify` — notification delivery moved into `ah-notification-routing` (sink-based architecture replaces the standalone notify crate).
 - `ah-fleet` (aggregator) — never split out; fleet primitives live in `ah-fleet-orchestrator`, `ah-fleetctl`, `ah-followerd`, `ah-access-pointd`, `ah-connectivity`.
-- `ah-schemas` — JSON-schema loading is provided by each consuming crate using `ah-rest-api-contract` or domain-specific validators; `schemas/` remains the runtime asset directory.
+- `ah-schemas` — JSON-schema loading is provided by each consuming crate using `ah-rest-api-contract` or domain-specific validators; `specs/Schemas/` holds the runtime schema assets.
 - `ah-gui-core` — deprecated; the Electron app handles process management directly via TypeScript.
-- `ah-gui-webui-manager` — deprecated; replaced by `electron-app/src/main/webui-manager.ts`.
+- `ah-gui-webui-manager` — deprecated; replaced by `electron-app/src/main/ah-webui-subprocess.ts`.

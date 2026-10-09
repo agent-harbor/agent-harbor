@@ -38,7 +38,7 @@
 //! ## Why end-to-end, and what is real
 //!
 //! The lowest-layer tests exist and are not a substitute:
-//! `review_session.rs::test_finish_reviewer_transitions_each_child_independently`
+//! `run_sessions.rs::test_finish_reviewer_transitions_each_child_independently`
 //! pins the transitions against a temporary ledger, and
 //! `fan_out_parent.rs::test_a_parent_cannot_be_terminal_over_a_live_child`
 //! pins the derivation with no database at all. Both would pass with this
@@ -428,7 +428,7 @@ const ORDERING_RUN_ID: &str = "terminal-taxonomy-ordering-run";
 ///
 /// ## The regression this exists to catch
 ///
-/// The batch in `ReviewRunSessions::finish_reviewer` was a workaround for a
+/// The batch in `RunSessions::finish_reviewer` was a workaround for a
 /// missing status, and M3 removes it. It was also, by accident, what made the
 /// ordering hold: the children went terminal in the statement before the
 /// parent did, so there was no window. Replacing it with per-child transitions
@@ -438,7 +438,7 @@ const ORDERING_RUN_ID: &str = "terminal-taxonomy-ordering-run";
 /// once in the shape that motivated them: `FanOutParent::finished_run` returns
 /// `None` while any child is still going, so the value the publisher needs
 /// does not exist before the ordering is satisfied; and
-/// `ReviewRunSessions::finish_run` sweeps any child the run never settled
+/// `RunSessions::finish_run` sweeps any child the run never settled
 /// before it writes the parent's status.
 ///
 /// ## What is measured, and what is not

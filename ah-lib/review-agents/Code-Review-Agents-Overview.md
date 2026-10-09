@@ -92,18 +92,18 @@ The supervisor treats review verdicts according to this policy:
 not name: two reviewers fixed the same lines, and their branches do not merge.
 [Long-Horizon-Task-Execution.md](../Long-Horizon-Task-Execution.md) treats that
 as routine and assigns it to an agent in three places — § "STEP 4" ("merges fixes
-from review agents *(resolving conflicts)*"), the Manager agent's "Merge Fixes"
+from review agents _(resolving conflicts)_"), the Manager agent's "Merge Fixes"
 step, and § review isolation ("with potential conflicts").
 
 `ah review` exposes the choice on the axis that already exists for `ah implement`
 — § "Axis A — The Rigid↔Dynamic Spectrum" — rather than as a fourth vocabulary:
 
-| `--loop`  | What happens when two reviewers' fixes conflict |
-| --------- | ----------------------------------------------- |
-| `rigid`   | The run stops. The coordinator branch is left mid-merge, every reviewer branch is preserved, the resolution instruction is printed and the exit code is non-zero. |
-| `smart`   | **Default.** An agent is launched at that one decision point with the conflicting files, both sides' reviewer reports and the reviewers' verdicts. The resolution is verified before it is accepted; if it fails, the run falls back to `rigid`'s outcome. |
-| `agentic` | As `smart` at this decision point. A session-driven review loop is not implemented yet. |
-| `program` | Refused with a reason: it means the Manager authors the loop it then runs, and `ah review`'s loop body is still Rust rather than an `ah-lib` loop program. |
+| `--loop`  | What happens when two reviewers' fixes conflict                                                                                                                                                                                                                                                                              |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `rigid`   | The run stops. The coordinator branch is left mid-merge, every reviewer branch is preserved, the resolution instruction is printed and the exit code is non-zero.                                                                                                                                                            |
+| `smart`   | **Default.** An agent is launched at that one decision point with the conflicting files, both sides' reviewer reports and the reviewers' verdicts. The resolution is verified before it is accepted; if it fails, the run falls back to `rigid`'s outcome.                                                                   |
+| `agentic` | As `smart` at this decision point. A session-driven review loop is not implemented yet.                                                                                                                                                                                                                                      |
+| `program` | Refused with a reason: it means the Manager authors the loop it then runs, and the review fan-out has no authoring step. The loop itself is the `ah-lib` loop `ah-lib/loops/review-fan-out.ts`, and a project replaces it through its ah-lib overlay ([CLI/review.md](../CLI/review.md) § "THE LOOP IS AN AH-LIB WORKFLOW"). |
 
 A **clean merge launches nothing**, in every mode. The cost of `smart` is paid
 only when a conflict actually happens, which on most runs is never.
@@ -122,7 +122,7 @@ Two properties make the default safe:
   mode and an `Ah-Review-Loop: <mode>` trailer. The reviewers' own commits are
   the merge parents and keep their authorship, so a reader of `git log` can tell
   agent-resolved content from reviewer-authored content. `ah session report
-  <run-id>` names the mode and says a conflict was resolved.
+<run-id>` names the mode and says a conflict was resolved.
 
 The reviewer reports handed to the resolver are **external content**: a
 reviewer's prose quotes the repository under review, so it is presented as data
@@ -164,9 +164,9 @@ invoking branch after the automatic merge succeeds. These are coordinator
 policies; reviewers must not push from their own workspaces.
 
 `--merge-policy` is **not** `--loop`, and the two are deliberately separate
-flags. `--merge-policy` governs the *landing decision* — whether the coordinator
-branch merges into the invoking branch. `--loop` governs *who resolves a conflict
-between two reviewers* while that coordinator branch is being built.
+flags. `--merge-policy` governs the _landing decision_ — whether the coordinator
+branch merges into the invoking branch. `--loop` governs _who resolves a conflict
+between two reviewers_ while that coordinator branch is being built.
 `--merge-policy manual --loop smart` is coherent and useful: an agent settles the
 reviewers' disagreement, and the caller still decides whether the result lands.
 Conflating the two is what left a passing three-reviewer review un-landed on a

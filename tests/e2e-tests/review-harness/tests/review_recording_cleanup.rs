@@ -87,12 +87,14 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> Result<String> {
 /// # This is NOT guard coverage
 ///
 /// It does not exercise the fix-without-commit or hallucination guards. Both are
-/// unreachable on this command's path: `run_single_reviewer` passes
-/// `base_commit: None` (`crates/ah-cli/src/review.rs:837`), and both guards
-/// return `Ok(())` whenever `base_commit` is `None`, whatever `fixes_applied`
-/// contains (`review.rs:6986-6988`, `:7054-7056`). Arming them requires
+/// unreachable on this command's path: an in-place single-reviewer run's plans
+/// carry `base_commit: None` (`build_direct_plans` in
+/// `crates/ah-cli/src/review/step.rs`), and both guards return `Ok(())`
+/// whenever `base_commit` is `None`, whatever `fixes_applied` contains
+/// (`validate_workspace_has_commit_for_fixes`,
+/// `validate_workspace_changed_paths_for_fixes`). Arming them requires
 /// `base_commit: Some(..)`, supplied only by the prepared-workspaces path
-/// (`review.rs:4092`, `:4249`) — a different invocation with a different
+/// (`build_prepared_plans`) — a different invocation with a different
 /// `run_dir` layout than every credential assertion here is written against.
 /// Guard coverage lives in `review_gate_cells.rs`. Read the assertions below as
 /// evidence about the AGENT, not about the gates.

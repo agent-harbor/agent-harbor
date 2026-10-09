@@ -1,12 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The deny-risky program ([`sandbox_seccomp::build_bwrap_seccomp_program`])
+//! The deny-risky program ([`sandbox_seccomp::build_deny_risky_seccomp_program`])
 //! enforced by the kernel, not merely compiled.
 //!
 //! Each test forks a real child, installs the exported program in it with
-//! `prctl(PR_SET_SECCOMP)` (the way both of its consumers apply it: `bwrap
-//! --seccomp` and sandbox-core's `with_risky_syscalls_denied`), makes the
+//! `prctl(PR_SET_SECCOMP)` (the way its consumer, sandbox-core's
+//! `with_risky_syscalls_denied`, applies it), makes the
 //! calls under test there and reports each one's errno to the parent over a
 //! pipe. Nothing is mocked: the denials are the kernel's.
 //!
@@ -162,7 +162,7 @@ type Outcome = i32;
 
 /// The deny-risky program, compiled to the instructions `prctl` installs.
 fn deny_risky_program() -> Vec<libc::sock_filter> {
-    sandbox_seccomp::build_bwrap_seccomp_program()
+    sandbox_seccomp::build_deny_risky_seccomp_program()
         .expect("the deny-risky program builds")
         .instructions()
         .expect("the program reads back")

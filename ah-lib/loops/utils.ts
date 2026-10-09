@@ -525,7 +525,7 @@ export function stripLeadingFrontMatter(doc: string): string {
 /**
  * Compose a reviewer prompt the way `ah review` composes one.
  *
- * `crates/ah-cli/src/review.rs`'s `build_reviewer_prompt_with_context` joins
+ * `crates/ah-cli/src/review/machinery.rs`'s `build_reviewer_prompt_with_context` joins
  * `Shared-Review-Harness.md` (with `${output_file}` substituted) to the
  * per-reviewer ROLE prompt, and the harness ends with the heading
  * "SPECIFIC INSTRUCTIONS FOR YOUR ROLE" that the role prompt fills in. This is

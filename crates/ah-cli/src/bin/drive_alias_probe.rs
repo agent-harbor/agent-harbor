@@ -162,6 +162,13 @@
 //!   `delete_pending` for the names and keys; the child halves are
 //!   `hold-handle`, `keep-open`, `mark-close` and
 //!   `pending-reads <k> <path> <spare> <F|D> <0|1|2>`.
+//! * `surviving-handle <key> <dir>` — does an open of a file or a
+//!   directory keep working — every query, read, write, size and time
+//!   change, flush, listing, relative create and rename through it — once
+//!   its name is taken from under it by a POSIX-semantics delete through
+//!   another open, `DeleteFileW` / `RemoveDirectoryW`, a rename through
+//!   another open, or (a file) another file renamed onto it with POSIX
+//!   semantics? See `surviving_handle` for the names and keys.
 //! * `replace <key> <path> <CREATE_ALWAYS|TRUNCATE_EXISTING|SUPERSEDE>
 //!   <attributes-hex> <payload>` — replace the existing file `path` with an
 //!   overwriting disposition and the given `FILE_ATTRIBUTE_*` bits, write
@@ -2636,22 +2643,28 @@ mod win {
     /// `SetFileInformationByHandle(FileRenameInfo)`: rename what `h` names to
     /// the absolute path `to`, not replacing an existing file.
     fn rename_by_handle(h: HANDLE, to: &str) -> Result<String, u32> {
+        rename_by_handle_with(h, to, FILE_RENAME_INFO_CLASS, 0)
+    }
+
+    /// `SetFileInformationByHandle` of the rename class `class` —
+    /// `FileRenameInfo`, whose first member is `ReplaceIfExists`, or
+    /// `FileRenameInfoEx`, whose first member is the `FILE_RENAME_FLAG_*`
+    /// bits — with `flags` in that member: rename what `h` names to the
+    /// absolute path `to`
+    /// (<https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_rename_info>).
+    fn rename_by_handle_with(h: HANDLE, to: &str, class: u32, flags: u32) -> Result<String, u32> {
         // FILE_RENAME_INFO (x64): Flags/ReplaceIfExists @0, RootDirectory
         // @8, FileNameLength @16, FileName @20.
         let name: Vec<u16> = std::ffi::OsStr::new(to).encode_wide().collect();
         let mut buf = vec![0u8; 20 + name.len() * 2 + 2];
+        buf[0..4].copy_from_slice(&flags.to_le_bytes());
         buf[16..20].copy_from_slice(&((name.len() * 2) as u32).to_le_bytes());
         for (i, unit) in name.iter().enumerate() {
             buf[20 + i * 2..22 + i * 2].copy_from_slice(&unit.to_le_bytes());
         }
         // SAFETY: `buf` is a FILE_RENAME_INFO of its length.
         bool_result(unsafe {
-            SetFileInformationByHandle(
-                h,
-                FILE_RENAME_INFO_CLASS,
-                buf.as_ptr().cast(),
-                buf.len() as u32,
-            )
+            SetFileInformationByHandle(h, class, buf.as_ptr().cast(), buf.len() as u32)
         })
     }
 
@@ -4366,6 +4379,462 @@ mod win {
             };
             print_result(&key("REMOVE"), removed);
         }
+    }
+
+    // ── A handle that outlives its object's name (`surviving-handle`) ───
+
+    /// `FILE_INFO_BY_HANDLE_CLASS` values (`minwinbase.h`).
+    const FILE_STANDARD_INFO_CLASS: u32 = 1;
+    const FILE_NAME_INFO_CLASS: u32 = 2;
+    const FILE_END_OF_FILE_INFO_CLASS: u32 = 6;
+    const FILE_RENAME_INFO_EX_CLASS: u32 = 22;
+    /// `FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS`
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information>).
+    const RENAME_REPLACE_POSIX: u32 = 0x1 | 0x2;
+    /// The `LastWriteTime` `surviving-handle` sets through a surviving
+    /// handle: 2021-01-01T00:00:00Z as a `FILETIME`.
+    const SURVIVOR_WRITE_TIME: i64 = 132_539_328_000_000_000;
+    /// `FILE_BEGIN` (`SetFilePointerEx`).
+    const FILE_BEGIN_: u32 = 0;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFilePointerEx(file: HANDLE, distance: i64, new: *mut i64, method: u32) -> i32;
+        fn FlushFileBuffers(file: HANDLE) -> i32;
+    }
+
+    /// What takes the name from under the object `surviving-handle` holds
+    /// open, through another handle or by name.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SurvivorEvent {
+        /// A delete disposition with POSIX semantics set through another
+        /// open, which is then closed: the name goes at that close.
+        PosixDelete,
+        /// `DeleteFileW` / `RemoveDirectoryW` of the name, which ask for
+        /// POSIX semantics first on Windows 10 1709+.
+        DeleteByName,
+        /// Another open renames the object to `<name>.moved`.
+        Moved,
+        /// Another file, `<name>.src`, is renamed onto the name with
+        /// `FILE_RENAME_FLAG_REPLACE_IF_EXISTS |
+        /// FILE_RENAME_FLAG_POSIX_SEMANTICS`, which replaces an open file
+        /// (files only).
+        Replaced,
+    }
+
+    const SURVIVOR_EVENTS: [(&str, SurvivorEvent); 4] = [
+        ("POSIX", SurvivorEvent::PosixDelete),
+        ("DELETE", SurvivorEvent::DeleteByName),
+        ("MOVED", SurvivorEvent::Moved),
+        ("REPLACED", SurvivorEvent::Replaced),
+    ];
+
+    /// The objects `surviving-handle` holds: `(letter, is_dir, made here)`.
+    /// `F` and `D` are a file and a directory the caller made — in a session,
+    /// objects of the lower layer — and `N` and `E` a file and a directory
+    /// this process makes, objects of the session's own.
+    const SURVIVOR_OBJECTS: [(&str, bool, bool); 4] = [
+        ("F", false, false),
+        ("N", false, true),
+        ("D", true, false),
+        ("E", true, true),
+    ];
+
+    /// The name `surviving-handle` works on for `object` and `event` (the
+    /// lower-case `sh-<object>-<event>`, a file's with `.txt`), and a file's
+    /// content, which is its name.
+    fn survivor_name(object: &str, is_dir: bool, event: &str) -> String {
+        let stem = format!("sh-{object}-{event}").to_ascii_lowercase();
+        if is_dir { stem } else { format!("{stem}.txt") }
+    }
+
+    /// The last component of a name a handle reports, or `$Deleted` for a
+    /// name in NTFS's `\$Extend\$Deleted` directory — where NTFS moves an
+    /// object whose last name a POSIX-semantics delete took while it is
+    /// open — which names nothing a program made.
+    fn reported_leaf(name: &str) -> String {
+        if name.to_ascii_lowercase().contains(r"\$extend\$deleted\") {
+            return "$Deleted".to_string();
+        }
+        name.rsplit('\\').next().unwrap_or(name).to_string()
+    }
+
+    /// `GetFileInformationByHandleEx(FileStandardInfo)`:
+    /// `eof=<EndOfFile>,links=<NumberOfLinks>,pending=<DeletePending>,dir=<Directory>`.
+    fn survivor_standard(h: HANDLE) -> Result<String, u32> {
+        // FILE_STANDARD_INFO: AllocationSize @0, EndOfFile @8,
+        // NumberOfLinks @16, DeletePending @20, Directory @21.
+        let mut b = [0u8; 24];
+        // SAFETY: `b` is writable for its length.
+        if unsafe {
+            GetFileInformationByHandleEx(h, FILE_STANDARD_INFO_CLASS, b.as_mut_ptr().cast(), 24)
+        } == 0
+        {
+            return Err(last_error());
+        }
+        Ok(format!(
+            "eof={},links={},pending={},dir={}",
+            u64_at(&b, 8),
+            u32_at(&b, 16),
+            b[20],
+            b[21]
+        ))
+    }
+
+    /// `GetFileInformationByHandleEx(FileBasicInfo)`: the 40-byte reply.
+    fn survivor_basic(h: HANDLE) -> Result<[u8; 40], u32> {
+        let mut b = [0u8; 40];
+        // SAFETY: `b` is writable for its length.
+        if unsafe {
+            GetFileInformationByHandleEx(h, FILE_BASIC_INFO_CLASS, b.as_mut_ptr().cast(), 40)
+        } == 0
+        {
+            return Err(last_error());
+        }
+        Ok(b)
+    }
+
+    /// `GetFileInformationByHandle`'s file index of `h`.
+    fn survivor_index(h: HANDLE) -> Result<u64, u32> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // SAFETY: plain-data out structure.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `h` is live and `info` writable.
+        if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
+            return Err(last_error());
+        }
+        Ok((u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow))
+    }
+
+    /// `GetFileInformationByHandle`: `attrs=<hex>,size=<n>,links=<n>,index=<same|changed>`,
+    /// the index compared with `before`, the one read before the event.
+    fn survivor_info(h: HANDLE, before: u64) -> Result<String, u32> {
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+        };
+        // SAFETY: plain-data out structure.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `h` is live and `info` writable.
+        if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
+            return Err(last_error());
+        }
+        let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+        Ok(format!(
+            "attrs={:#x},size={size},links={},index={}",
+            info.dwFileAttributes,
+            info.nNumberOfLinks,
+            if index == before { "same" } else { "changed" }
+        ))
+    }
+
+    /// `GetFileInformationByHandleEx(FileNameInfo)`'s last component
+    /// ([`reported_leaf`]).
+    fn survivor_name_info(h: HANDLE) -> Result<String, u32> {
+        let mut b = vec![0u8; 4 + 2048];
+        // SAFETY: `b` is writable for its length.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                h,
+                FILE_NAME_INFO_CLASS,
+                b.as_mut_ptr().cast(),
+                b.len() as u32,
+            )
+        } == 0
+        {
+            return Err(last_error());
+        }
+        let len = (u32_at(&b, 0) as usize).min(b.len() - 4);
+        Ok(reported_leaf(&utf16_at(&b, 4, len)))
+    }
+
+    /// Everything a file read from offset 0 through `h` (lossy UTF-8).
+    fn survivor_read(h: HANDLE) -> Result<String, u32> {
+        // SAFETY: `h` is a handle value; no new position is asked for.
+        if unsafe { SetFilePointerEx(h, 0, std::ptr::null_mut(), FILE_BEGIN_) } == 0 {
+            return Err(last_error());
+        }
+        let mut buf = vec![0u8; 256];
+        let mut read = 0u32;
+        // SAFETY: `buf` is writable for its length.
+        let ok = unsafe {
+            ReadFile(
+                h,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(last_error());
+        }
+        Ok(String::from_utf8_lossy(&buf[..read as usize]).into_owned())
+    }
+
+    /// Append `+w` to the file through `h`.
+    fn survivor_write(h: HANDLE) -> Result<String, u32> {
+        let mut end = 0i64;
+        // SAFETY: `end` is writable. FILE_END = 2.
+        if unsafe { SetFilePointerEx(h, 0, &mut end, 2) } == 0 {
+            return Err(last_error());
+        }
+        let mut written = 0u32;
+        // SAFETY: the payload is live for its length.
+        let ok = unsafe { WriteFile(h, b"+w".as_ptr(), 2, &mut written, std::ptr::null_mut()) };
+        if ok == 0 {
+            return Err(last_error());
+        }
+        Ok(format!("at={end},wrote={written}"))
+    }
+
+    /// `SetFileInformationByHandle(FileEndOfFileInfo)` to `length`.
+    fn survivor_set_eof(h: HANDLE, length: i64) -> Result<String, u32> {
+        // SAFETY: the buffer is one LARGE_INTEGER.
+        bool_result(unsafe {
+            SetFileInformationByHandle(
+                h,
+                FILE_END_OF_FILE_INFO_CLASS,
+                (&length as *const i64).cast(),
+                8,
+            )
+        })
+    }
+
+    /// Set the object's `LastWriteTime` to [`SURVIVOR_WRITE_TIME`] through
+    /// `h` (`FileBasicInfo`, every other field 0: left alone) and read it
+    /// back: `mtime=<same|value>`.
+    fn survivor_times(h: HANDLE) -> Result<String, u32> {
+        let mut b = [0u8; 40];
+        b[16..24].copy_from_slice(&SURVIVOR_WRITE_TIME.to_le_bytes());
+        // SAFETY: `b` is a FILE_BASIC_INFO.
+        bool_result(unsafe {
+            SetFileInformationByHandle(h, FILE_BASIC_INFO_CLASS, b.as_ptr().cast(), 40)
+        })?;
+        let read = survivor_basic(h)?;
+        let mtime = u64_at(&read, 16) as i64;
+        Ok(if mtime == SURVIVOR_WRITE_TIME {
+            "mtime=same".to_string()
+        } else {
+            format!("mtime={mtime}")
+        })
+    }
+
+    /// `NtCreateFile` of `child.txt` relative to the directory `h`
+    /// (`OBJECT_ATTRIBUTES::RootDirectory`), `FILE_CREATE`: the `NTSTATUS`.
+    fn survivor_create_in(h: HANDLE) -> Result<String, String> {
+        let mut name: Vec<u16> = "child.txt".encode_utf16().collect();
+        let mut name_us = UnicodeString {
+            length: (name.len() * 2) as u16,
+            maximum_length: (name.len() * 2) as u16,
+            buffer: name.as_mut_ptr(),
+        };
+        let mut object = ObjectAttributes {
+            length: std::mem::size_of::<ObjectAttributes>() as u32,
+            root_directory: h,
+            object_name: &mut name_us,
+            attributes: OBJ_CASE_INSENSITIVE_,
+            security_descriptor: std::ptr::null_mut(),
+            security_quality_of_service: std::ptr::null_mut(),
+        };
+        let mut iosb = IoStatusBlock {
+            status: 0,
+            information: 0,
+        };
+        let mut child: HANDLE = std::ptr::null_mut();
+        // SAFETY: every pointer is live for the call.
+        let status = unsafe {
+            NtCreateFile(
+                &mut child,
+                GENERIC_WRITE | SYNCHRONIZE_,
+                &mut object,
+                &mut iosb,
+                std::ptr::null(),
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_CREATE,
+                FILE_NON_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            return Err(format!("ERR:{:#010x}", status as u32));
+        }
+        close_all(&[child]);
+        Ok(String::new())
+    }
+
+    /// Make the object `surviving-handle` makes itself: a file holding its
+    /// name, or a directory (holding `inner.txt` when it is to be moved).
+    fn survivor_make(
+        path: &str,
+        name: &str,
+        is_dir: bool,
+        event: SurvivorEvent,
+    ) -> Result<(), u32> {
+        if !is_dir {
+            return write_file(path, name.as_bytes());
+        }
+        let wide = to_wide(path);
+        // SAFETY: `wide` is NUL-terminated; no security attributes.
+        bool_result(unsafe { CreateDirectoryW(wide.as_ptr(), std::ptr::null()) })?;
+        if event == SurvivorEvent::Moved {
+            write_file(&format!(r"{path}\inner.txt"), b"inner")?;
+        }
+        Ok(())
+    }
+
+    /// Take the name `path` from under the object through another handle or
+    /// by name, as `event` says.
+    fn survivor_event(path: &str, is_dir: bool, event: SurvivorEvent) -> Result<String, u32> {
+        let wide = to_wide(path);
+        match event {
+            SurvivorEvent::PosixDelete => {
+                let h = open_object(path, DELETE_ACCESS_ | FILE_READ_ATTRIBUTES_, 0)?;
+                let set = set_posix_delete_disposition(h);
+                close_all(&[h]);
+                set
+            }
+            SurvivorEvent::DeleteByName => bool_result(if is_dir {
+                // SAFETY: `wide` is NUL-terminated.
+                unsafe { RemoveDirectoryW(wide.as_ptr()) }
+            } else {
+                // SAFETY: `wide` is NUL-terminated.
+                unsafe { DeleteFileW(wide.as_ptr()) }
+            }),
+            SurvivorEvent::Moved => {
+                let h = open_object(path, DELETE_ACCESS_ | FILE_READ_ATTRIBUTES_, 0)?;
+                let moved = rename_by_handle(h, &format!("{path}.moved"));
+                close_all(&[h]);
+                moved
+            }
+            SurvivorEvent::Replaced => {
+                let src = format!("{path}.src");
+                write_file(&src, b"replacement")?;
+                let h = open_object(&src, DELETE_ACCESS_ | FILE_READ_ATTRIBUTES_, 0)?;
+                let replaced =
+                    rename_by_handle_with(h, path, FILE_RENAME_INFO_EX_CLASS, RENAME_REPLACE_POSIX);
+                close_all(&[h]);
+                replaced
+            }
+        }
+    }
+
+    /// `surviving-handle <key> <dir>` — does an open of an object keep
+    /// working once the object's name is taken from under it through another
+    /// handle or by name, as on the host? On NTFS a delete with POSIX
+    /// semantics takes the name when the deleting open closes — and
+    /// `DeleteFileW` asks for POSIX semantics first — while every other open
+    /// keeps the object, and a rename through another open, or another file
+    /// renamed onto the name, leaves the open on its object
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>,
+    /// <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_rename_information>).
+    ///
+    /// For each object of [`SURVIVOR_OBJECTS`] and each [`SURVIVOR_EVENTS`]
+    /// entry (`REPLACED` for a file only) — the name [`survivor_name`], in
+    /// `<dir>`; the caller makes `F`'s and `D`'s, a file holding its name and
+    /// an empty directory, and `sh-d-moved\inner.txt` — keyed
+    /// `<key>_<object>_<event>`, this process opens the object sharing
+    /// everything (`_OPEN`, `_MAKE`, reported only when they fail), takes
+    /// its name (`_EVENT`), reads whether the name is there (`_NAME_AFTER`)
+    /// and then, through the open:
+    ///
+    /// * `_STD` (`FileStandardInfo`), `_INFO` (`GetFileInformationByHandle`,
+    ///   the file index compared with the one read before the event),
+    ///   `_ATTRS` (`FileBasicInfo`) and `_NAME` (`FileNameInfo`, as its last
+    ///   component — `GetFinalPathNameByHandleW` reads the same name, and
+    ///   fails `ERROR_UNRECOGNIZED_VOLUME` on a WinFsp drive outside the
+    ///   sandbox, which has no volume GUID);
+    /// * a file: `_READ`, `_WRITE` (appends `+w`), `_READBACK`, `_EOF`
+    ///   (`FileEndOfFileInfo` 3, then `_EOF_STD`), `_FLUSH`
+    ///   (`FlushFileBuffers`);
+    /// * a directory: `_LIST` (a `FileIdBothDirectoryInfo` listing through
+    ///   it) and `_CREATE_IN` (`NtCreateFile` of `child.txt` relative to it);
+    /// * `_TIMES` (`LastWriteTime` set and read back), `_RENAME` (a rename to
+    ///   `<name>.renamed`) and `_NAME_RENAMED`;
+    ///
+    /// and once it is closed `_AFTER`, `_AFTER_MOVED` and `_AFTER_RENAMED`:
+    /// whether `<name>`, `<name>.moved` and `<name>.renamed` are there.
+    fn surviving_handle(key: &str, dir: &str) {
+        let dir = dir.trim_end_matches('\\');
+        for (object, is_dir, made_here) in SURVIVOR_OBJECTS {
+            for (event_name, event) in SURVIVOR_EVENTS {
+                if is_dir && event == SurvivorEvent::Replaced {
+                    continue;
+                }
+                let k = format!("{key}_{object}_{event_name}");
+                let name = survivor_name(object, is_dir, event_name);
+                let path = format!(r"{dir}\{name}");
+                if made_here {
+                    if let Err(code) = survivor_make(&path, &name, is_dir, event) {
+                        println!("{k}_MAKE=ERR:{code}");
+                        continue;
+                    }
+                }
+                surviving_handle_case(&k, &path, is_dir, event);
+            }
+        }
+    }
+
+    /// One case of [`surviving_handle`].
+    fn surviving_handle_case(k: &str, path: &str, is_dir: bool, event: SurvivorEvent) {
+        let key = |what: &str| format!("{k}_{what}");
+        let access = if is_dir {
+            FILE_LIST_DIRECTORY_
+                | FILE_READ_ATTRIBUTES_
+                | FILE_WRITE_ATTRIBUTES_
+                | DELETE_ACCESS_
+                | SYNCHRONIZE_
+        } else {
+            GENERIC_READ | GENERIC_WRITE | DELETE_ACCESS_
+        };
+        let h = match open_object(path, access, 0) {
+            Ok(h) => h,
+            Err(code) => {
+                println!("{}=ERR:{code}", key("OPEN"));
+                return;
+            }
+        };
+        let before = survivor_index(h).unwrap_or(u64::MAX);
+        print_result(&key("EVENT"), survivor_event(path, is_dir, event));
+        println!("{}={}", key("NAME_AFTER"), presence(path));
+        print_result(&key("STD"), survivor_standard(h));
+        print_result(&key("INFO"), survivor_info(h, before));
+        print_result(
+            &key("ATTRS"),
+            survivor_basic(h).map(|b| format!("{:#x}", u32_at(&b, 32))),
+        );
+        print_result(&key("NAME"), survivor_name_info(h));
+        if is_dir {
+            print_result(&key("LIST"), list_nt_handle(h).map(|names| names.join("|")));
+            match survivor_create_in(h) {
+                Ok(_) => println!("{}=OK", key("CREATE_IN")),
+                Err(status) => println!("{}={status}", key("CREATE_IN")),
+            }
+        } else {
+            print_result(&key("READ"), survivor_read(h));
+            print_result(&key("WRITE"), survivor_write(h));
+            print_result(&key("READBACK"), survivor_read(h));
+            print_result(&key("EOF"), survivor_set_eof(h, 3));
+            print_result(&key("EOF_STD"), survivor_standard(h));
+            // SAFETY: `h` is a handle value.
+            print_result(&key("FLUSH"), bool_result(unsafe { FlushFileBuffers(h) }));
+        }
+        print_result(&key("TIMES"), survivor_times(h));
+        let renamed = format!("{path}.renamed");
+        print_result(&key("RENAME"), rename_by_handle(h, &renamed));
+        print_result(&key("NAME_RENAMED"), survivor_name_info(h));
+        close_all(&[h]);
+        println!("{}={}", key("AFTER"), presence(path));
+        println!(
+            "{}={}",
+            key("AFTER_MOVED"),
+            presence(&format!("{path}.moved"))
+        );
+        println!("{}={}", key("AFTER_RENAMED"), presence(&renamed));
     }
 
     // ── Opening with a disposition (`replace`, `open`) ──────────────────
@@ -7924,6 +8393,10 @@ mod win {
             }
             "delete-pending" => {
                 delete_pending(&arg(2), &arg(3));
+                std::process::ExitCode::SUCCESS
+            }
+            "surviving-handle" => {
+                surviving_handle(&arg(2), &arg(3));
                 std::process::ExitCode::SUCCESS
             }
             "pending-reads" => {

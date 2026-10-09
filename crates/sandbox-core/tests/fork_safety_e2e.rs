@@ -46,8 +46,9 @@
 //!   subscriber (the helper has none of its own; see `process/setup_log.rs`).
 //! - `no_setup_descriptor_reaches_the_workload`: the descriptors handed to the
 //!   helper across its `execve` (payload, sync pipes, log pipe, the resolver
-//!   control channel) are not inherited by a workload launched without
-//!   `close_inherited_fds`; `/proc/self/fd` is listed inside the workload.
+//!   control channel, a pinned writable directory) are not inherited by a
+//!   workload launched without `close_inherited_fds`; `/proc/self/fd` is
+//!   listed inside the workload.
 //! - `a_stray_setup_request_is_refused_before_main`: a malformed request
 //!   (`AH_SANDBOX_CORE_SETUP_FD` set without a sealed payload) fails closed
 //!   with a stderr line and status 1, before the program's `main`.
@@ -74,8 +75,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sandbox_core::{
-    NamespaceConfig, ProcessConfig, ProcessManager, SandboxOutput, SessionCommand, SessionSandbox,
-    SessionSandboxConfig,
+    FilesystemConfig, NamespaceConfig, PinnedDirectory, ProcessConfig, ProcessManager,
+    SandboxOutput, SessionCommand, SessionSandbox, SessionSandboxConfig,
 };
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
@@ -717,9 +718,12 @@ fn inheritable_targets_of_this_process() -> Vec<String> {
 /// inheritable) holds none of the descriptors the launcher handed the setup
 /// helper: not the payload memfd, the synchronisation pipes or the log pipe,
 /// and not the resolver control channel, a capability the guest must never
-/// hold (`ProcessConfig::resolver_control_fd`). Each of them crossed the
-/// helper's `execve` only because the forked child cleared its
-/// close-on-exec flag. Lists `/proc/self/fd` inside the workload.
+/// hold (`ProcessConfig::resolver_control_fd`), nor the descriptor of a
+/// pinned writable directory (`ProcessManager::with_pinned_bind`; the
+/// listing directory itself is pinned and bound, so the bind is exercised).
+/// Each of them crossed the helper's `execve` only because the forked child
+/// cleared its close-on-exec flag. Lists `/proc/self/fd` inside the
+/// workload.
 #[test]
 fn no_setup_descriptor_reaches_the_workload() {
     use std::os::fd::AsRawFd as _;
@@ -733,7 +737,13 @@ fn no_setup_descriptor_reaches_the_workload() {
         .join("../../target/test-logs/sandbox-core")
         .join(format!("fd-listing-{}", std::process::id()));
     std::fs::create_dir_all(&out_dir).expect("create the listing directory");
+    let out_dir = std::fs::canonicalize(&out_dir).expect("canonical listing directory");
     let listing = out_dir.join("fds");
+    let pinned = PinnedDirectory::open(&out_dir).expect("pin the listing directory");
+    let pinned_target = std::fs::read_link(format!("/proc/self/fd/{}", pinned.as_fd().as_raw_fd()))
+        .expect("pinned directory target")
+        .to_string_lossy()
+        .into_owned();
     let (_broker_end, resolver_end) =
         std::os::unix::net::UnixStream::pair().expect("resolver control socketpair");
     let resolver_target = std::fs::read_link(format!("/proc/self/fd/{}", resolver_end.as_raw_fd()))
@@ -758,12 +768,26 @@ fn no_setup_descriptor_reaches_the_workload() {
         time_ns: false,
         uid_map: None,
         gid_map: None,
-    });
+    })
+    .with_filesystem_config(FilesystemConfig {
+        readonly_paths: Vec::new(),
+        bind_mounts: vec![(
+            out_dir.to_string_lossy().into(),
+            out_dir.to_string_lossy().into(),
+        )],
+        working_dir: None,
+        overlay_paths: Vec::new(),
+        blacklist_paths: Vec::new(),
+        session_state_dir: None,
+        static_mode: false,
+    })
+    .with_pinned_bind(&pinned);
     let status = manager.exec_as_pid1_status().expect("run the workload");
     let text = std::fs::read_to_string(&listing).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&out_dir);
     log.note(format!(
-        "status={status:?}\nresolver end={resolver_target}\nallowed={allowed:?}\n-- workload fds\n{text}"
+        "status={status:?}\nresolver end={resolver_target}\npinned={pinned_target}\n\
+         allowed={allowed:?}\n-- workload fds\n{text}"
     ));
     check!(log, status.success(), "the workload failed");
     // `ls -l` lines end in `N -> target`; the first line is `total 0`.
@@ -797,6 +821,11 @@ fn no_setup_descriptor_reaches_the_workload() {
         log,
         !entries.iter().any(|(_, target)| *target == resolver_target),
         "the resolver control channel reached the workload"
+    );
+    check!(
+        log,
+        !entries.iter().any(|(_, target)| *target == pinned_target),
+        "the pinned directory's descriptor reached the workload"
     );
 }
 

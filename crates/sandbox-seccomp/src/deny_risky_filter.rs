@@ -1,17 +1,24 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Compiled cBPF seccomp program for the static `bwrap` sandbox path.
+//! Compiled cBPF "deny-risky" seccomp program for the supervisor-less
+//! sandbox path.
 //!
 //! Unlike the [`crate::filter`] module — which builds a `SCMP_ACT_NOTIFY`
 //! filter mediated by a live supervisor process — this module produces a
-//! **standalone**, self-contained classic-BPF (cBPF) program suitable for
-//! handing to `bwrap --seccomp <fd>`.  `bwrap` reads a compiled
-//! `struct sock_filter[]` program from that fd (the exact wire format
-//! produced by `libseccomp`'s `seccomp_export_bpf`) and installs it on the
-//! child via `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)` after it has
-//! dropped privileges.  There is no notification channel, so the program
-//! must be fully self-deciding.
+//! **standalone**, self-contained classic-BPF (cBPF) program.
+//! [`build_deny_risky_seccomp_program`] compiles it with `libseccomp` and
+//! exports it (`seccomp_export_bpf`, an array of `struct sock_filter`) into
+//! an anonymous memory fd; [`DenyRiskySeccompProgram::instructions`] reads
+//! it back, and sandbox-core's `ProcessManager::with_risky_syscalls_denied`
+//! installs it on the workload with
+//! `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ...)` right before it execs,
+//! after privileges are dropped. There is no notification channel, so the
+//! program must be fully self-deciding.
+//!
+//! The program was first written for the bubblewrap provider, which handed
+//! the exported fd to `bwrap --seccomp`; that provider is retired
+//! (Bwrap-Retirement M4), and the policy below is unchanged.
 //!
 //! ## Policy
 //!
@@ -31,8 +38,8 @@
 //! `userfaultfd`, `io_uring_setup`/`io_uring_*` (notoriously exploitable),
 //! `ptrace`/`process_vm_*` (cross-process introspection),
 //! `open_by_handle_at` (mount-namespace escape), the module/kexec/mount
-//! family, and namespace creation **beyond** the initial bwrap setup (the
-//! child never needs to create further namespaces): `unshare` and `setns`
+//! family, and namespace creation **beyond** the sandbox's initial setup
+//! (the child never needs to create further namespaces): `unshare` and `setns`
 //! outright, `clone` with any `CLONE_NEW*` flag, and `clone3` (see below).
 //!
 //! Three syscalls are denied only for some arguments (see
@@ -83,7 +90,7 @@
 //!
 //! Building this program never requires kernel privileges — `libseccomp`
 //! compiles it entirely in user space and we only *export* the bytes — so
-//! it is safe to construct in `bwrap`'s parent before fork.
+//! it is safe to construct in the supervisor before it forks the sandbox.
 
 use crate::Result;
 use crate::error::Error;
@@ -134,7 +141,7 @@ const DENIED_SYSCALLS: &[&str] = &[
     "fsmount",
     "pivot_root",
     "chroot",
-    // Namespace creation beyond the initial bwrap setup.
+    // Namespace creation beyond the sandbox's initial setup.
     "unshare",
     "setns",
     // Misc privileged / dangerous.
@@ -202,22 +209,20 @@ const DENIED_TERMINAL_IOCTLS: &[(&str, u64)] = &[
     ("TIOCLINUX", libc::TIOCLINUX as u64),
 ];
 
-/// A compiled bwrap seccomp program, materialized in an anonymous in-memory
-/// fd ready to be passed as `bwrap --seccomp <fd>`.
+/// The compiled deny-risky seccomp program, materialized in an anonymous
+/// in-memory fd.
 ///
-/// The fd is positioned at offset 0 and the program bytes are fully
-/// written; `bwrap` `read(2)`s the whole thing.  Dropping this value closes
-/// the fd.
-pub struct BwrapSeccompProgram {
+/// The fd is positioned at offset 0, the program bytes are fully written,
+/// and it is close-on-exec: no consumer passes it to another program, so
+/// a sandbox launched while it is open must not inherit it. Dropping this
+/// value closes the fd.
+pub struct DenyRiskySeccompProgram {
     fd: OwnedFd,
 }
 
-impl BwrapSeccompProgram {
-    /// The raw fd to hand to `bwrap --seccomp`.
-    ///
-    /// The caller is responsible for keeping the [`BwrapSeccompProgram`]
-    /// alive until `bwrap` has been spawned (the fd must remain open and
-    /// inheritable across the fork/exec).
+impl DenyRiskySeccompProgram {
+    /// The raw fd holding the exported program (`struct sock_filter[]` in
+    /// native byte order, starting at offset 0).
     pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
         self.fd.as_raw_fd()
     }
@@ -230,12 +235,11 @@ impl BwrapSeccompProgram {
     /// Read the exported program back as classic-BPF instructions, ready for
     /// `prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &sock_fprog)`.
     ///
-    /// This is how a sandbox that installs the filter itself (rather than
-    /// handing the fd to `bwrap`) consumes the same program. The export is
-    /// an array of `struct sock_filter` in native byte order
-    /// (<https://www.kernel.org/doc/html/latest/networking/filter.html>);
-    /// it is read with positional reads, so the fd's offset (which `bwrap`
-    /// relies on) is left untouched.
+    /// This is how a sandbox that installs the filter itself consumes the
+    /// program. The export is an array of `struct sock_filter` in native byte
+    /// order (<https://www.kernel.org/doc/html/latest/networking/filter.html>);
+    /// it is read with positional reads, so the fd's offset is left at the
+    /// start and the program can be read again.
     pub fn instructions(&self) -> Result<Vec<libc::sock_filter>> {
         use std::os::unix::fs::FileExt as _;
 
@@ -283,7 +287,7 @@ impl BwrapSeccompProgram {
 /// Fails **closed**: any error (filter init, rule add, export, or fd setup)
 /// is returned to the caller, which MUST refuse to launch the sandbox
 /// rather than run the agent unfiltered.
-pub fn build_bwrap_seccomp_program() -> Result<BwrapSeccompProgram> {
+pub fn build_deny_risky_seccomp_program() -> Result<DenyRiskySeccompProgram> {
     // Default action ALLOW: we are a deny-risky filter, not a strict
     // allowlist (a supervisor-less allowlist that lets an arbitrary agent
     // run would have to enumerate the entire libc/runtime syscall surface
@@ -291,7 +295,7 @@ pub fn build_bwrap_seccomp_program() -> Result<BwrapSeccompProgram> {
     let ctx = unsafe { seccomp_init(SCMP_ACT_ALLOW) };
     if ctx.is_null() {
         return Err(Error::FilterInstall(
-            "seccomp_init failed for bwrap program".into(),
+            "seccomp_init failed for the deny-risky program".into(),
         ));
     }
     // RAII guard so every early return releases the context.
@@ -323,11 +327,11 @@ pub fn build_bwrap_seccomp_program() -> Result<BwrapSeccompProgram> {
         added += 1;
     }
     added += add_argument_rules(guard.0)?;
-    debug!("seccomp: bwrap deny-risky filter added {added} rules");
+    debug!("seccomp: deny-risky filter added {added} rules");
     if added == 0 {
         // Defensive: a filter that denies nothing is not a sandbox.
         return Err(Error::FilterInstall(
-            "bwrap seccomp program ended up empty (no risky syscalls resolved)".into(),
+            "deny-risky seccomp program ended up empty (no risky syscalls resolved)".into(),
         ));
     }
 
@@ -341,13 +345,13 @@ pub fn build_bwrap_seccomp_program() -> Result<BwrapSeccompProgram> {
         )));
     }
 
-    // Rewind so bwrap reads from the start.
+    // Rewind so a sequential reader starts at the first instruction.
     let off = unsafe { libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET) };
     if off < 0 {
         return Err(Error::Io(std::io::Error::last_os_error()));
     }
 
-    Ok(BwrapSeccompProgram { fd })
+    Ok(DenyRiskySeccompProgram { fd })
 }
 
 /// Add the argument-conditioned denials: namespace creation through
@@ -507,17 +511,17 @@ fn add_argument_rules(ctx: scmp_filter_ctx) -> Result<usize> {
 
 /// Create an anonymous, in-memory file descriptor for the compiled program.
 ///
-/// Prefers `memfd_create(2)`; falls back to an unlinked `tmpfile`-style fd
-/// if memfd is unavailable (very old kernels).  The fd is NOT marked
-/// `CLOEXEC` because it must survive `bwrap`'s `exec`; bwrap reads it by
-/// number, so it being inherited is intentional and required.
+/// Prefers `memfd_create(2)`; falls back to an unlinked `O_TMPFILE` fd if
+/// memfd is unavailable (very old kernels). Both are close-on-exec: the
+/// program is read back in-process ([`DenyRiskySeccompProgram::instructions`])
+/// and never handed to another program by number (the retired bubblewrap
+/// provider did that, and needed the fd inheritable), so an inheritable fd
+/// would only leak into whatever the supervisor spawns while it is open.
 fn create_anon_fd() -> Result<OwnedFd> {
     use std::os::fd::FromRawFd;
 
-    let name = std::ffi::CString::new("ah-bwrap-seccomp").unwrap();
-    // MFD_CLOEXEC is intentionally NOT set: the fd is passed to a bwrap
-    // child by number and must be inheritable across exec.
-    let raw = unsafe { libc::memfd_create(name.as_ptr(), 0) };
+    let name = std::ffi::CString::new("ah-deny-risky-seccomp").unwrap();
+    let raw = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
     if raw >= 0 {
         // SAFETY: memfd_create returned a fresh owned fd.
         return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
@@ -525,7 +529,13 @@ fn create_anon_fd() -> Result<OwnedFd> {
 
     // Fallback: O_TMPFILE in /tmp (also anonymous; unlinked).
     let dir = std::ffi::CString::new("/tmp").unwrap();
-    let raw = unsafe { libc::open(dir.as_ptr(), libc::O_TMPFILE | libc::O_RDWR, 0o600) };
+    let raw = unsafe {
+        libc::open(
+            dir.as_ptr(),
+            libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
     if raw >= 0 {
         return Ok(unsafe { OwnedFd::from_raw_fd(raw) });
     }
@@ -541,8 +551,8 @@ mod tests {
     /// blob.  This is the core "fail-closed wiring works" guarantee the
     /// sandbox depends on: if this errors, the sandbox refuses to launch.
     #[test]
-    fn bwrap_program_builds_and_exports_bytes() {
-        let prog = match build_bwrap_seccomp_program() {
+    fn deny_risky_program_builds_and_exports_bytes() {
+        let prog = match build_deny_risky_seccomp_program() {
             Ok(p) => p,
             Err(e) => {
                 // Some locked-down CI kernels forbid even building a filter
@@ -554,7 +564,7 @@ mod tests {
                     tracing::debug!("seccomp unavailable in this environment: {msg}");
                     return;
                 }
-                panic!("build_bwrap_seccomp_program failed unexpectedly: {e}");
+                panic!("build_deny_risky_seccomp_program failed unexpectedly: {e}");
             }
         };
 
@@ -574,11 +584,11 @@ mod tests {
     }
 
     /// Reading the program back as instructions yields exactly the exported
-    /// bytes, decoded as `sock_filter`s, and leaves the fd offset where
-    /// `bwrap` expects it (at the start).
+    /// bytes, decoded as `sock_filter`s, and leaves the fd offset at the
+    /// start.
     #[test]
-    fn bwrap_program_reads_back_as_instructions() {
-        let prog = build_bwrap_seccomp_program().expect("deny-risky program builds");
+    fn deny_risky_program_reads_back_as_instructions() {
+        let prog = build_deny_risky_seccomp_program().expect("deny-risky program builds");
         let insns = prog.instructions().expect("program reads back");
         // Twice: positional reads must not consume the program.
         assert_eq!(insns.len(), prog.instructions().expect("re-read").len());
@@ -598,6 +608,26 @@ mod tests {
         );
         // A deny-risky program ends in a return instruction (BPF_RET = 0x06).
         assert_eq!(insns.last().unwrap().code & 0x07, 0x06);
+    }
+
+    /// The exported program's fd is close-on-exec, so a sandbox (or any
+    /// other program) the supervisor spawns while it is open does not
+    /// inherit it. It used to be inheritable on purpose, for the retired
+    /// `bwrap --seccomp <fd>` hand-off.
+    #[test]
+    fn deny_risky_program_fd_is_close_on_exec() {
+        let prog = build_deny_risky_seccomp_program().expect("deny-risky program builds");
+        let flags = unsafe { libc::fcntl(prog.as_raw_fd(), libc::F_GETFD) };
+        assert!(
+            flags >= 0,
+            "F_GETFD failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_ne!(
+            flags & libc::FD_CLOEXEC,
+            0,
+            "the program fd must not be inheritable across exec"
+        );
     }
 
     /// Every name we ship must be a real string libseccomp can attempt to

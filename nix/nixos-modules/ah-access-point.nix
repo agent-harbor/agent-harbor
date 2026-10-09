@@ -425,7 +425,8 @@ in
           type = lib.types.bool;
           default = true;
           description = ''
-            Enable sandbox execution (firejail, bubblewrap, etc.)
+            Enable sandbox execution (the native namespace sandbox on Linux,
+            firejail, etc.)
 
             When true (default): Agent commands run in isolated sandboxes.
             When false: Commands run directly on the host system.

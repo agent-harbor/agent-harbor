@@ -74,7 +74,7 @@ loopback REST port + control-socket path into the PID file, and
 idles out after a configurable inactivity window (default 24 h).
 
 PID-file paths (the file format is the JSON schema in
-[`Auto-Daemonization.md` §_PID file schema_](../specs/Auto-Daemonization.md#pid-file-schema)):
+[`Auto-Daemonization.md` §_PID file_](../specs/Auto-Daemonization.md#pid-file)):
 
 - Linux: `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/server.pid`
 - macOS: `~/Library/Application Support/agent-harbor/server.pid`
@@ -204,7 +204,9 @@ impl — see §4.9):
 Workflow commands (composite agent workflows):
 
 - `ah code` — launch a coding/implementation agent (`src/code.rs`).
-- `ah review` — automated code review (`src/review.rs`).
+- `ah review` — automated code review: argument parsing, dispatch and the
+  `ah review step` machinery in `src/review/`; the loop itself is the ah-lib
+  workflow `ah-lib/loops/review-fan-out.ts`.
 - `ah implement` — implement milestones from a plan file
   (`src/implement.rs`).
 
@@ -1044,7 +1046,7 @@ branch's `/branches/<id>/...` exec path, and threads an
 `AgentHarborFsSnapshotTrigger` into the SC17 command-trace shim handler so
 each `FileWrite` event captures a CoW snapshot — completing the
 `AHR-Event-Fusion.md` §Design primary trigger contract and closing
-[`Accumulated-Followups.md` §1.2](../specs/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentharborfs-snapshot).
+[`Accumulated-Followups.md` §1.2](../specs/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentharborfs-snapshot--shipped-sc31).
 
 ## 3.4 Per-session passthrough recorder
 
@@ -1636,12 +1638,32 @@ Per-OS sandbox engine.
 
 **Impls.**
 
-- `crates/ah-sandbox-linux/src/lib.rs::LinuxSandboxProvider` —
-  namespaces + cgroups + seccomp.
+- Linux has no `SandboxProvider` impl. Its engine is the native
+  `crates/sandbox-core` (namespaces + mount sealing + cgroups v2 +
+  seccomp, no external sandbox binary), which `ah sandbox`
+  (`crates/ah-cli/src/sandbox.rs::create_sandbox`) and `sbx-helper`
+  drive directly; see `specs/Sandboxing/Local-Sandboxing-on-Linux.md`.
 - `crates/ah-sandbox-windows/src/lib.rs::WindowsSandboxProvider` —
   AppContainer + DLL interposition (via §2.3).
-- `crates/ah-sandbox-macos/` — macOS sandbox profile (`sandbox-exec`
-  - per-process profiles).
+- macOS has no `SandboxProvider` impl either: `crates/ah-sandbox-macos/`
+  (Seatbelt SBPL profile builder + libsandbox FFI) is driven directly by
+  `ah sandbox` and the agent launchers.
+
+`ah_sandbox::default_provider` returns `NoAvailableProvider` on every
+platform until the providers are integrated behind it.
+
+**Related seam: `SandboxProvisioner`** (delegated agent sessions).
+`crates/ah-delegated-agent-session/src/sandbox.rs::SandboxProvisioner`
+provisions, re-admits after a restart (`adopt`) and tears down the
+per-session sandboxes of the Delegated Agent Layer.
+
+- `sandbox.rs::LinuxSandboxProvisioner` — the Linux implementation
+  (not yet constructed by the REST server, which boots without a
+  session runtime); maps the
+  session's sandbox profile to a `sandbox_core::SessionSandbox`
+  (read-only root, workspace as the only writable path, isolated
+  network with a hosts-only name allowlist, deny-risky seccomp).
+- `sandbox.rs::StubSandboxProvisioner` — tests.
 
 ## 4.18 `RemoteExecutor` (SSH plug-in point)
 
@@ -1922,7 +1944,7 @@ and `get(id)` looks up by stable id. Each adapter also maps
 browser-driver `DriverEvent`s into `ProviderEvent { Stage |
 Stream | Result }` via `decode_provider_event`. Per-cloud status
 docs at
-[`specs/Cloud-Providers/`](../specs/Cloud-Providers/)
+[`milestones/Cloud-Providers/`](../milestones/Cloud-Providers/)
 (one `.status.md` per adapter); the broader story is
 [`Cloud-Automation.status.md`](../milestones/Cloud-Automation.status.md).
 
@@ -2918,7 +2940,7 @@ branch's `/branches/<id>/...` exec path, and threads an
 `AgentHarborFsSnapshotTrigger` into the SC17 command-trace shim handler so
 each `FileWrite` event captures a CoW snapshot — completing the
 `AHR-Event-Fusion.md` §Design primary trigger contract and closing
-[`Accumulated-Followups.md` §1.2](../specs/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentharborfs-snapshot).
+[`Accumulated-Followups.md` §1.2](../specs/Accumulated-Followups.md#12-snapshot-trigger-filewritten--agentharborfs-snapshot--shipped-sc31).
 The dispatcher's `LocalServices` methods (`read_branch_file`,
 `branch_diff`, `branch_status`, …) now consult `agentharborfs_sessions`
 first so they operate on the live CoW overlay; sessions without an

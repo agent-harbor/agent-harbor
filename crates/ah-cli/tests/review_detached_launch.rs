@@ -91,11 +91,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use ah_cli::review::review_run_owner_marker_path;
-use ah_cli::review_detach::{
+use ah_cli::detach::{
     DETACHED_LOG_NAME, DetachedRunOutcome, DetachedRunRequest, launch_detached_run,
     owner_marker_names_a_live_process, process_start_time, write_owner_marker_for,
 };
+use ah_cli::review::review_run_owner_marker_path;
 use tempfile::TempDir;
 
 /// The organization the end-to-end cells act inside: the default tenant, which
@@ -1314,8 +1314,8 @@ impl E2eFixture {
     /// once.
     ///
     /// The child finishes its stored report BEFORE it publishes
-    /// (`ReviewInvocation::finish_unreported_run` writes the report, then
-    /// attaches), so a terminal report is not evidence that the event has
+    /// (`ah review step settle` writes the report, then attaches), so a
+    /// terminal report is not evidence that the event has
     /// landed yet. Polling is what keeps this a claim about the event being
     /// published at all rather than a race against the writer — the same
     /// mistake as the read-before-write one filed against this file's log

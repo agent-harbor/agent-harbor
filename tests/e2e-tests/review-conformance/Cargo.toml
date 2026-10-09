@@ -9,9 +9,9 @@ license = "AGPL-3.0-only"
 publish = false
 description = """
 The behavioural conformance suite for `ah review`: what the command does that
-must keep working, pinned through its CLI surface only, so that the same suite
-runs unchanged against the Rust loop body today and against the ah-lib loop
-that replaces it (milestones/2026-09-28-ah-review-as-an-ah-lib-workflow).
+must keep working, pinned through its CLI surface only. It ran against the Rust
+loop body as its baseline and runs unchanged against the ah-lib loop that
+replaced it (milestones/2026-09-28-ah-review-as-an-ah-lib-workflow).
 """
 
 # The scripted reviewer agent. The SAME source file as review-harness's
@@ -24,10 +24,9 @@ name = "review-conformance-agent"
 path = "../review-harness/src/bin/fake_claude_reviewer.rs"
 test = false
 
-# The suite itself. `mod.rs` is the path the milestone file cites for both of
-# its verification entries, and the M2 entry
-# (`test_the_conformance_suite_passes_against_the_ah_lib_loop`) is meant to land
-# in the same file, pointed at the migrated command.
+# The suite itself. `mod.rs` is the path the milestone file cites for its
+# verification entries, including M2's
+# (`test_the_conformance_suite_passes_against_the_ah_lib_loop`).
 [[test]]
 name = "review_conformance"
 path = "mod.rs"

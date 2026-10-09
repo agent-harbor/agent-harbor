@@ -12358,6 +12358,242 @@ fn delete_pending_reads_as_on_the_host(test: &str, place: DeletePendingPlace) {
     );
 }
 
+/// The names `drive_alias_probe surviving-handle` expects its caller to make
+/// in its directory: a file holding its own name for each event (`F`), an
+/// empty directory for each event but `REPLACED` (`D`), and
+/// `sh-d-moved\inner.txt`. Returned as `(relative path, Some(content))` for a
+/// file and `(relative path, None)` for a directory, parents first.
+fn surviving_handle_fixture() -> Vec<(String, Option<String>)> {
+    let mut items = Vec::new();
+    for event in ["posix", "delete", "moved", "replaced"] {
+        let file = format!("sh-f-{event}.txt");
+        items.push((file.clone(), Some(file)));
+        if event != "replaced" {
+            items.push((format!("sh-d-{event}"), None));
+        }
+    }
+    items.push((
+        r"sh-d-moved\inner.txt".to_string(),
+        Some("inner".to_string()),
+    ));
+    items
+}
+
+/// The pm issue a `drive_alias_probe surviving-handle` result on the WinFsp
+/// volume that does not yet read as on the host is recorded in, for the
+/// result `key` the volume answers `got` and the host `want`; `None` for
+/// every result that must match.
+///
+/// What remains is WinFsp's driver answering, for an object a
+/// POSIX-semantics delete or replace took the name of, through the opens
+/// that still hold it, without asking the file system:
+/// `FileStandardInformation` reports one link where NTFS reports none
+/// (WinFsp's `FspFsvolQueryStandardInformation` sets `NumberOfLinks = 1`) and
+/// — for an object another file replaced — no pending delete where NTFS
+/// reports one, `FileNameInformation` the name the object had where NTFS
+/// reports its `\$Extend\$Deleted` name, and a create relative to a removed
+/// directory reaches the file system under the directory's old name
+/// (`STATUS_OBJECT_PATH_NOT_FOUND`) where NTFS refuses it
+/// `STATUS_DELETE_PENDING`
+/// (<https://github.com/winfsp/winfsp/blob/master/src/sys/fileinfo.c>); and
+/// the adapter's listings holding no `.` and `..`, so a removed directory —
+/// empty, as every empty directory the volume lists — lists as not found
+/// ([`EMPTY_DIR_OUTSIDE`]).
+fn surviving_handle_known_gap(key: &str, got: &str, want: &str) -> Option<&'static str> {
+    const WINFSP_DRIVER: &str = "agent-harbor-pm issues/2026-10-09-winfsps-driver-answers-for-an-object-that-lost-its-name-as-if-it-had-it.md";
+    // `SH_<object>_<event>_…`: the object's name, as the probe makes it.
+    let mut parts = key.splitn(4, '_');
+    let (Some("SH"), Some(object), Some(event)) = (parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    let stem = format!("sh-{object}-{event}").to_ascii_lowercase();
+    let name = if matches!(object, "F" | "N") {
+        format!("{stem}.txt")
+    } else {
+        stem
+    };
+    if key.ends_with("_LIST") && want == "OK" && got == "ERR:2" {
+        return Some(EMPTY_DIR_OUTSIDE);
+    }
+    let one_link = want.contains("links=0")
+        && (got == want.replace("links=0", "links=1")
+            || key.contains("_REPLACED_")
+                && got == want.replace("links=0,pending=1", "links=1,pending=0"));
+    let old_name = (key.ends_with("_NAME") || key.ends_with("_NAME_RENAMED"))
+        && want == "OK:$Deleted"
+        && got == format!("OK:{name}");
+    let create_in =
+        key.ends_with("_CREATE_IN") && want == "ERR:0xc0000056" && got == "ERR:0xc000003a";
+    (one_link || old_name || create_in).then_some(WINFSP_DRIVER)
+}
+
+/// Make [`surviving_handle_fixture`] in `dir`.
+fn seed_surviving_handle_fixture(dir: &std::path::Path) {
+    for (rel, content) in surviving_handle_fixture() {
+        let path = dir.join(&rel);
+        match content {
+            Some(content) => std::fs::write(&path, content).expect("seed fixture file"),
+            None => std::fs::create_dir(&path).expect("seed fixture directory"),
+        }
+    }
+}
+
+/// **An open keeps working on its object once the object's name is taken
+/// from under it, on the WinFsp volume as on the host**
+/// (`Local-Sandboxing-on-Windows.md` § 1.2 transparency, § 5.8 "A delete
+/// belongs to the object"; `AgentHarborFS-WinFsp-Adapter.md`).
+///
+/// The volume takes POSIX semantics (`SupportsPosixUnlinkRename`): a delete
+/// with POSIX semantics — and `DeleteFileW`, which asks for it first — takes
+/// the name at the deleting open's cleanup while other opens hold the object,
+/// and NTFS keeps every such open working on its object until it is closed:
+/// it reads, writes, is resized, has its times set, is flushed and is queried
+/// by handle. So does an open whose object another open renames, or whose
+/// name another file is renamed onto with POSIX semantics
+/// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>).
+///
+/// A process the interpose shim cannot hook reaches a branch object only
+/// through the volume (§ 2.1, § 5.8). This test is such a process: it runs
+/// `drive_alias_probe surviving-handle` with no shim on a branch of a
+/// dedicated WinFsp host — on files and directories of the lower layer (the
+/// workspace) and ones the probe makes in the branch — and on identical
+/// objects in a host directory on the workspace's volume, and compares every
+/// answer; the host workspace is unchanged.
+///
+/// What WinFsp's driver answers itself for such an object, and the empty
+/// listing every empty directory on the volume gets, are compared as known
+/// gaps naming their pm issues ([`surviving_handle_known_gap`]).
+///
+/// Until this test's commit the adapter looked a branch object up by the
+/// name the open was made by for every query, time change and listing
+/// through the open, renamed whatever had the name WinFsp passed, a
+/// directory's node was dropped at its removal while opens held it, a
+/// removed lower-layer file came back, and a lower-layer directory could not
+/// be removed or renamed: on 5ab835fd6 154 of the 242 results differed from
+/// the host's — through the surviving open of a removed or renamed object
+/// every query, write, resize, time change, flush and listing failed
+/// `ERROR_FILE_NOT_FOUND`, an open whose object another file replaced
+/// answered for the replacement, and a rename through it renamed the
+/// replacement (agent-harbor-pm
+/// `issues/2026-10-09-an-open-of-a-branch-object-on-the-winfsp-volume-fails-once-its-name-is-taken.md`,
+/// closed by that commit).
+#[test]
+fn e2e_windows_winfsp_an_open_keeps_its_object_once_its_name_is_taken_as_on_the_host() {
+    use ah_fs_snapshots::{AgentHarborFsProvider, FsSnapshotProvider as _, WorkingCopyMode};
+    const TEST: &str = "an_open_keeps_its_object_once_its_name_is_taken_as_on_the_host";
+    let probe = PathBuf::from(env!("CARGO_BIN_EXE_drive_alias_probe"));
+    assert!(
+        probe.exists(),
+        "drive_alias_probe not built at {} — see its [[bin]] in crates/ah-cli/Cargo.toml",
+        probe.display()
+    );
+    let workspace = fresh_git_workspace();
+    seed_surviving_handle_fixture(workspace.path());
+    // The host's answers, on identical objects on the workspace's volume.
+    let host_dir = fresh_git_workspace();
+    seed_surviving_handle_fixture(host_dir.path());
+    let host = host_probe_report(&[
+        "surviving-handle".as_ref(),
+        "SH".as_ref(),
+        host_dir.path().as_os_str(),
+    ]);
+    let extra_args = vec![
+        std::ffi::OsString::from("--workspace-root"),
+        workspace.path().as_os_str().to_os_string(),
+    ];
+    let Some(winfsp) = start_dedicated_winfsp_host(TEST, &extra_args) else {
+        return;
+    };
+    let provider = AgentHarborFsProvider::new();
+    let prepared = provider
+        .prepare_writable_workspace_with_socket(
+            workspace.path(),
+            WorkingCopyMode::CowOverlay,
+            &winfsp.control_path(),
+        )
+        .unwrap_or_else(|e| panic!("{TEST}: preparing a branch on the dedicated host: {e:#}"));
+    let mounted = host_probe_report(&[
+        "surviving-handle".as_ref(),
+        "SH".as_ref(),
+        prepared.exec_path.as_os_str(),
+    ]);
+    let mut violations: Vec<String> = Vec::new();
+    let host_keys: Vec<(&String, &String)> =
+        host.iter().filter(|(k, _)| k.starts_with("SH_")).collect();
+    // The host run must itself have taken every name and kept every open
+    // working, or the comparison proves nothing.
+    for (key, value) in &host_keys {
+        let event_ok = key.ends_with("_EVENT") && value.starts_with("OK");
+        let read_ok = key.ends_with("_READ") && value.starts_with("OK");
+        if (key.ends_with("_EVENT") || key.ends_with("_READ")) && !(event_ok || read_ok) {
+            violations.push(format!("(host) {key}={value}: the host run should succeed"));
+        }
+    }
+    if host_keys.is_empty() {
+        violations.push("(host) the probe reported nothing".to_string());
+    }
+    let mut known: Vec<String> = Vec::new();
+    for (key, want) in &host_keys {
+        let got = mounted.get(*key).map(String::as_str).unwrap_or("<missing>");
+        if got == want.as_str() {
+            continue;
+        }
+        if let Some(issue) = surviving_handle_known_gap(key, got, want) {
+            known.push(format!(
+                "(winfsp) {key}={got}: the host says {want}, a known gap: {issue}"
+            ));
+            continue;
+        }
+        violations.push(format!("(winfsp) {key}={got}: the host says {want}"));
+    }
+    for key in mounted.keys().filter(|k| k.starts_with("SH_")) {
+        if !host.contains_key(key) {
+            violations.push(format!(
+                "(winfsp) {key}={}: the host run reports no such result",
+                mounted[key]
+            ));
+        }
+    }
+    // Nothing the branch did reached the host workspace.
+    for (rel, content) in surviving_handle_fixture() {
+        let path = workspace.path().join(&rel);
+        let intact = match &content {
+            Some(content) => std::fs::read_to_string(&path).ok().as_deref() == Some(content),
+            None => path.is_dir(),
+        };
+        if !intact {
+            violations.push(format!(
+                "(winfsp) {rel} changed in the host workspace: the branch's change leaked"
+            ));
+        }
+    }
+    let context = |report: &std::collections::BTreeMap<String, String>| {
+        report
+            .iter()
+            .filter(|(k, _)| k.starts_with("SH_"))
+            .map(|(k, v)| format!("  {k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let contexts = format!(
+        "[host] {}\n{}\n[winfsp] {}\n{}\n[known gaps]\n{}",
+        host_dir.path().display(),
+        context(&host),
+        prepared.exec_path.display(),
+        context(&mounted),
+        known.join("\n")
+    );
+    let _ = provider.cleanup(&prepared.cleanup_token);
+    drop(winfsp);
+    diag(&format!("[{TEST}]\n{contexts}"));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{contexts}",
+        violations.len(),
+        violations.join("\n"),
+    );
+}
+
 /// **A link that was already in the workspace before the session is followed
 /// in the branch: a path through it and the path of its target are one file**
 /// (`Local-Sandboxing-on-Windows.md` § 1.2 — within the boundary the software

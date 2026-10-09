@@ -45,6 +45,11 @@ mod taken_names;
 /// open: an open lists nothing, as on the host ([`DirListing`]).
 mod directory_listing;
 
+/// An open keeps its object whatever is done to its names: a removed,
+/// renamed or replaced object is still queried, written, timed and listed
+/// through the handle that holds it.
+mod open_keeps_its_object;
+
 /// Which component of a path that names nothing a lookup stopped at: the
 /// last one (a missing name) or one before it (a missing path), as Windows
 /// reports them (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`).

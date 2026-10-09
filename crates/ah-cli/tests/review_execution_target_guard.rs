@@ -10,7 +10,7 @@
 //! host with nothing reported — a fail-open, because a reviewer that believes
 //! it is confined to a VM is executing with host privileges instead.
 //!
-//! The unit-layer coverage lives in `crates/ah-cli/src/review.rs::tests`
+//! The unit-layer coverage lives in `crates/ah-cli/src/review/machinery.rs::tests`
 //! (`review_refuses_vm_selectors_*`). The cells here drive the real `ah`
 //! binary and additionally pin the *ordering*: the refusal must land before
 //! `ah review` creates its run directory, so nothing — no worktree, no
@@ -110,9 +110,10 @@ struct ReviewRun {
 }
 
 /// Drive `ah review codebase --dry-run` with an explicit `--output-dir` so the
-/// run directory doubles as a side-effect probe: `ReviewInvocation::run`
-/// creates it immediately after `validate_review_configuration`, and creates
-/// nothing at all before that point.
+/// run directory doubles as a side-effect probe: the run's first step
+/// (`ah review step begin`, which the review loop runs first) creates it
+/// immediately after `validate_review_configuration`, and creates nothing at
+/// all before that point.
 fn run_review(repo: &TempDir, extra: &[&str]) -> ReviewRun {
     let run_dir = repo.path().join("review-out");
     let mut cmd = Command::new(ah_bin());

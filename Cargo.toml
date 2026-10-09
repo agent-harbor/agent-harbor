@@ -225,7 +225,6 @@ members = [
   "crates/ah-sandbox",
   # Windows sandbox interpose DLL (cdylib)
   "crates/ah-sandbox-interpose-shim",
-  "crates/ah-sandbox-linux",
   "crates/ah-sandbox-macos",
   # Windows sandbox supervisor IPC protocol types
   "crates/ah-sandbox-supervisor-proto",
@@ -305,9 +304,11 @@ members = [
   "crates/sandbox-core",
   "crates/sandbox-devices",
   "crates/sandbox-fs",
+  "crates/sandbox-landlock",
   "crates/sandbox-net",
   "crates/sandbox-proto",
   "crates/sandbox-seccomp",
+  "crates/sandbox-third-party-profile",
   "crates/sbx-helper",
   "crates/stackable-hooks",
   "crates/tui-testing",
@@ -503,7 +504,6 @@ ah-rest-server = { path = "./crates/ah-rest-server" }
 ah-running-agent = { path = "./crates/ah-running-agent" }
 ah-sandbox = { path = "./crates/ah-sandbox" }
 ah-sandbox-interpose-shim = { path = "./crates/ah-sandbox-interpose-shim" }
-ah-sandbox-linux = { path = "./crates/ah-sandbox-linux" }
 ah-sandbox-macos = { path = "./crates/ah-sandbox-macos" }
 ah-sandbox-supervisor-proto = { path = "./crates/ah-sandbox-supervisor-proto" }
 ah-sandbox-windows = { path = "./crates/ah-sandbox-windows" }
@@ -577,9 +577,11 @@ sandbox-core = { path = "./crates/sandbox-core" }
 sandbox-devices = { path = "./crates/sandbox-devices" }
 sandbox-fs = { path = "./crates/sandbox-fs" }
 sandbox-integration = { path = "./tests/sandbox-integration" }
+sandbox-landlock = { path = "./crates/sandbox-landlock" }
 sandbox-net = { path = "./crates/sandbox-net" }
 sandbox-proto = { path = "./crates/sandbox-proto" }
 sandbox-seccomp = { path = "./crates/sandbox-seccomp" }
+sandbox-third-party-profile = { path = "./crates/sandbox-third-party-profile" }
 sbx-helper = { path = "./crates/sbx-helper" }
 stackable-hooks = { path = "./crates/stackable-hooks", features = [
   "propagation-hooks",

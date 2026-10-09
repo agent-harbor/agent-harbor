@@ -1,0 +1,20 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "sandbox-landlock"
+description = "Landlock rulesets over the raw Linux syscalls, with the ABI negotiated from the running kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+# The crate is Linux-only (`#![cfg(target_os = "linux")]` in `src/lib.rs`), so it
+# compiles to an empty library elsewhere and stays safe to name in a
+# cross-platform dependency list.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }

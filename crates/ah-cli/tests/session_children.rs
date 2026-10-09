@@ -47,7 +47,7 @@ use std::time::Duration;
 
 /// The organization every test here acts inside: **tenant zero**, which is the
 /// tenant every local launch writes under (`ah_local_db::TenantContext::default`
-/// is what `ReviewRunSessions` and `ah task` pass) and the one an unauthenticated
+/// is what `RunSessions` and `ah task` pass) and the one an unauthenticated
 /// single-user request resolves to. A row under any other tenant is invisible to
 /// `GET /api/v1/sessions`, so seeding one would be testing a shape production
 /// never produces.

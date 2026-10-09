@@ -11,18 +11,20 @@
 # asserts both `!status.success()` and `!report_file.exists()`. Three candidate
 # shapes, and only one satisfies both:
 #
-#   * Make `claude` exit non-zero -> `review.rs:812` bails immediately. But a
+#   * Make `claude` exit non-zero -> the review loop fails the reviewer at once
+#     (`runOneReviewer` in `ah-lib/loops/review-fan-out.ts`). But a
 #     mocked provider cannot make a healthy CLI exit non-zero without faking
 #     transport errors, which would test the mock rather than the review flow.
 #   * Write a MALFORMED report -> the schema gate rejects it, but the file now
 #     exists and `!report_file.exists()` fails.
 #   * Write NOTHING and answer in prose -> `claude` exits 0, the schema gate
 #     finds no file, nudges, and finally bails with an infrastructure failure
-#     (`review.rs:840-848`). Non-zero exit, no report file. This is that shape.
+#     (`runSchemaGate`). Non-zero exit, no report file. This is that shape.
 #
 # The gate allows an initial attempt plus `REVIEWER_NUDGE_BUDGET` (3) retries —
 # "Initial check + REVIEWER_NUDGE_BUDGET retries = 1 + 3 = 4 attempts max"
-# (`review.rs:7648`). Each retry RELAUNCHES the reviewer with the original
+# (`runSchemaGate` in `ah-lib/loops/review-fan-out.ts`). Each retry RELAUNCHES
+# the reviewer with the original
 # prompt plus a `System Error` follow-up, so this role must answer four separate
 # conversations. A role whose turns run out answers empty, which would still
 # fail the run but for a reason this test did not choose — hence all four are
@@ -36,7 +38,7 @@ server:
   roles:
     # Matches the initial prompt AND all three nudge relaunches: the nudge is
     # appended to the original prompt body
-    # (`LocalReviewerGateDriver`, `crates/ah-cli/src/review.rs:7674`), so both
+    # (`deliver_reviewer_nudge`, `crates/ah-cli/src/review/machinery.rs`), so both
     # anchors are still present on every attempt.
     security_reviewer:
       promptContains:

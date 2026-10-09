@@ -1,23 +1,47 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout
+#![allow(clippy::disallowed_methods)] // the review machinery narrates itself on stdout
 
-//! `ah review` — Run automated review agents.
+//! The machinery an `ah review` run is made of — not the run.
+//!
+//! The loop that sequences a review run lives in ah-lib
+//! (`ah-lib/loops/review-fan-out.ts`) and reaches this module one step at a
+//! time through `ah review step <op>` (`super::step`). What is here is what that
+//! loop cannot reach any other way, and none of it decides what happens next:
+//!
+//! - the reviewer **subject and prompts**, rendered through `AhLib` so the
+//!   shared harness, the role prompts and a project's
+//!   `review-agents/fragments/Project-Instructions.md` overlay work exactly as
+//!   they always have;
+//! - the run's **private recording daemon**, its credential scrubbing and its
+//!   pinned `ah` executable;
+//! - **credential projection**, per-reviewer account fan-out and the
+//!   **launcher**: the `ah <agent>` command line, the environment, the process
+//!   group, cancellation through the session row, and multiplexer panes;
+//! - **workspace preparation** through `ah branch create`;
+//! - the **report and fix-artifact gates** — schema, commit presence,
+//!   hallucinated paths, security verification strength, remote patch handoff —
+//!   and the nudge prompt a failed gate is answered with;
+//! - the **coordinator merge**, its `--loop smart` resolver
+//!   (`super::conflict`), the submodule publication guard and the
+//!   `--merge-policy` / `--push-policy` completion step;
+//! - the **teardown**, the lifetime rule, the content invariant and the orphan
+//!   sweep;
+//! - the run's **session rows and report** vocabulary: phases, disposition,
+//!   attempt counts.
 //!
 //! Review execution uses the same foreground launcher path as `ah codex`,
-//! `ah claude`, and the other direct agent commands. In-place reviews run in
-//! the current checkout by default. Local reviews that use an isolated workspace
-//! first prepare a workspace, then launch the reviewer with `--working-copy
-//! in-place` inside that prepared workspace so cleanup is explicit and
-//! auditable. Remote VM/devcontainer reviews preserve the requested working-copy
-//! mode because workspace preparation happens inside the guest.
+//! `ah claude`, and the other direct agent commands. Local reviews that use an
+//! isolated workspace first prepare a workspace, then launch the reviewer with
+//! `--working-copy in-place` inside that prepared workspace so cleanup is
+//! explicit and auditable. Remote VM/devcontainer reviews preserve the requested
+//! working-copy mode because workspace preparation happens inside the guest.
 
 use std::collections::BTreeSet;
 use std::collections::hash_map::DefaultHasher;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::future::Future;
 use std::hash::{Hash, Hasher};
 use std::io::IsTerminal;
 use std::io::Write as _;
@@ -31,7 +55,6 @@ use ah_domain_types::starting_point::{
     StartingPointArtifactKind, StartingPointExecutionEnvironmentKind, StartingPointMode,
 };
 use anyhow::Context as _;
-use clap::{Args, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWriteExt};
@@ -49,28 +72,25 @@ use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowOptions};
 use ah_rest_api_contract::{FilterQuery, Session, SessionStatus};
 use ah_rest_client::{RestClient, auth::AuthConfig};
 
+use super::conflict::{
+    ReviewConflictLoop, ReviewConflictRequest, ReviewConflictResolution,
+    ReviewConflictResolverAgent, ReviewConflictSide, resolve_review_conflict,
+    review_loop_resolves_conflicts,
+};
+use super::{
+    ReviewCleanupArgs, ReviewCleanupOrphansArgs, ReviewCommonArgs, ReviewMergeArgs,
+    ReviewMergePolicy, ReviewMilestoneArgs, ReviewMultiplexer, ReviewPushPolicy,
+};
 use crate::agent::account_resolution::{
     AccountResolutionConfig, ResolvedCredentials, resolve_account,
 };
 use crate::agent::start::{AgentStartArgs, CREDENTIALS_STORAGE_OVERRIDE_ENV, HomeIsolationMode};
 use crate::agent_launchers::REVIEW_ACCEPTED_REPORT_FILE_ENV;
 use crate::implement::LoopMode;
-use crate::review_loop::{
-    REVIEW_CONFLICT_TEMPLATE_PATH, ReviewConflictLoop, ReviewConflictRequest,
-    ReviewConflictResolution, ReviewConflictResolverAgent, ReviewConflictSide,
-    resolve_review_conflict, review_loop_resolves_conflicts, validate_review_loop_mode,
-};
-use crate::review_session::ReviewRunSessions;
-use crate::session_progress::{ProgressChannel, slow_threshold_for, with_slow_detector};
-use crate::session_report::{
-    finish_report_with_loop, harvest_narrative, reports_dir, start_report,
-};
-use ah_notification_routing::{
-    FanOutParent, FinishedRun, RunStep, RunTally, TerminalOutcome, WorkerVerdict,
-    spawn_announcement,
-};
+use crate::session_report::harvest_narrative;
+use ah_notification_routing::{RunStep, TerminalOutcome, WorkerVerdict};
 
-const DEFAULT_REVIEWERS: &[&str] = &[
+pub(crate) const DEFAULT_REVIEWERS: &[&str] = &[
     "goal-adherence",
     "test-integrity",
     "security",
@@ -82,7 +102,7 @@ const DEFAULT_REVIEWERS: &[&str] = &[
     "corner-cases",
 ];
 
-const SECURITY_SUITE_REVIEWERS: &[&str] = &[
+pub(crate) const SECURITY_SUITE_REVIEWERS: &[&str] = &[
     "security-access-control",
     "security-auth",
     "security-execution-boundaries",
@@ -91,19 +111,19 @@ const SECURITY_SUITE_REVIEWERS: &[&str] = &[
     "security-lifecycle",
 ];
 
-const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
+pub(crate) const FILE_LIST_PROMPT_LIMIT: usize = 20_000;
 // Only referenced by the `#[cfg(unix)]` process-group termination path
 // (SIGTERM → grace → SIGKILL); Windows relies on JobObject teardown.
 #[cfg(unix)]
-const REVIEWER_PROCESS_TERM_GRACE_SECONDS: u64 = 5;
-const REVIEW_RECORDING_DAEMON_PUBLICATION_GRACE: Duration = Duration::from_secs(2);
-const REVIEW_RECORDING_DAEMON_TERM_GRACE: Duration = Duration::from_secs(5);
-const REVIEW_RECORDING_AH_BIN_ENV: &str = "AH_BIN";
+pub(crate) const REVIEWER_PROCESS_TERM_GRACE_SECONDS: u64 = 5;
+pub(crate) const REVIEW_RECORDING_DAEMON_PUBLICATION_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const REVIEW_RECORDING_DAEMON_TERM_GRACE: Duration = Duration::from_secs(5);
+pub(crate) const REVIEW_RECORDING_AH_BIN_ENV: &str = "AH_BIN";
 #[cfg(windows)]
-const REVIEW_RECORDING_AH_BINARY_NAME: &str = "ah.exe";
+pub(crate) const REVIEW_RECORDING_AH_BINARY_NAME: &str = "ah.exe";
 #[cfg(not(windows))]
-const REVIEW_RECORDING_AH_BINARY_NAME: &str = "ah";
-const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
+pub(crate) const REVIEW_RECORDING_AH_BINARY_NAME: &str = "ah";
+pub(crate) const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CODEX_API_KEY",
@@ -130,2297 +150,55 @@ const REVIEW_CREDENTIAL_ENV_VARS: &[&str] = &[
     CREDENTIALS_STORAGE_OVERRIDE_ENV,
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum ReviewMergePolicy {
-    /// Leave successful coordinator branches for the caller to merge.
-    Manual,
-    /// Merge the successful coordinator branch back into the invoking branch.
-    OnPass,
-}
-
-impl ReviewMergePolicy {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Manual => "manual",
-            Self::OnPass => "on-pass",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum ReviewPushPolicy {
-    /// Never push review-produced changes.
-    Never,
-    /// Push the invoking branch after a successful automatic merge.
-    OnPass,
-}
-
-impl ReviewPushPolicy {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Never => "never",
-            Self::OnPass => "on-pass",
-        }
-    }
-}
-
-/// Multiplexer backends that can launch parallel review panes.
-///
-/// The general TUI multiplexer enum also includes the native AH multiplexer,
-/// but review execution currently needs external backends with window/split
-/// APIs.
-#[derive(Clone, Debug, PartialEq, Eq, ValueEnum)]
-pub enum ReviewMultiplexer {
-    /// Auto-detect the best available pane-capable multiplexer.
-    Auto,
-    /// tmux terminal multiplexer.
-    Tmux,
-    /// zellij terminal multiplexer.
-    Zellij,
-    /// GNU screen.
-    Screen,
-}
-
-impl ReviewMultiplexer {
-    fn to_core_type(&self) -> Option<ah_domain_types::MultiplexerType> {
-        match self {
-            Self::Auto => None,
-            Self::Tmux => Some(ah_domain_types::MultiplexerType::Tmux),
-            Self::Zellij => Some(ah_domain_types::MultiplexerType::Zellij),
-            Self::Screen => Some(ah_domain_types::MultiplexerType::Screen),
-        }
-    }
-}
-
-/// Review code changes or a full codebase using automated review agents.
-#[derive(Args, Clone, Debug)]
-pub struct ReviewArgs {
-    #[command(subcommand)]
-    pub command: ReviewCommand,
-}
-
-#[derive(Subcommand, Clone, Debug)]
-pub enum ReviewCommand {
-    /// Review a git diff, commit, branch, or revision range.
-    Changes(ReviewChangesArgs),
-    /// Review the current tracked codebase without assuming a diff.
-    Codebase(ReviewCodebaseArgs),
-    /// Clean up reviewer workspaces recorded in a review run manifest.
-    Cleanup(ReviewCleanupArgs),
-    /// Sweep abandoned reviewer worktrees and branches from previous runs.
-    CleanupOrphans(ReviewCleanupOrphansArgs),
-    /// Merge reviewer branches from a review run into `ah-review/<run-id>`.
-    Merge(ReviewMergeArgs),
-    /// Review a milestone's changes and, on pass, close it through the gate.
-    ///
-    /// Runs the integrity + completion gate (`ah lint` + the `ah milestone
-    /// complete` check-then-close logic). On pass it flips the milestone's
-    /// `:status:` to `completed`; on failure it reports and leaves status
-    /// unchanged. This lets the agentic outer loop stay to just implement →
-    /// review without a separate close step.
-    Milestone(ReviewMilestoneArgs),
-}
-
-/// Review a milestone's changes and close it on pass.
-#[derive(Args, Clone, Debug)]
-pub struct ReviewMilestoneArgs {
-    /// Milestone ID to review and close (e.g. `M2`).
-    #[arg(value_name = "ID")]
-    pub id: String,
-
-    /// Milestone file (auto-discovers if omitted).
-    #[arg(value_name = "FILE")]
-    pub file: Option<PathBuf>,
-
-    /// Also run referenced tests before closing.
-    #[arg(long)]
-    pub run_tests: bool,
-}
-
-/// Review a git diff, commit, branch, or revision range.
-#[derive(Args, Clone, Debug)]
-pub struct ReviewChangesArgs {
-    /// Native git diff target to review.
-    ///
-    /// Examples: `HEAD~3..HEAD`, `main..feature`, `HEAD`, or a branch name.
-    /// When omitted, reviews staged changes, then unstaged changes, then the
-    /// last commit.
-    #[arg(value_name = "COMMIT|BRANCH|RANGE")]
-    pub target: Option<String>,
-
-    /// Pathspecs to constrain the reviewed diff.
-    #[arg(long = "path", value_name = "PATH")]
-    pub paths: Vec<PathBuf>,
-
-    #[command(flatten)]
-    pub common: ReviewCommonArgs,
-}
-
-/// Review the current tracked codebase without assuming a diff.
-#[derive(Args, Clone, Debug)]
-pub struct ReviewCodebaseArgs {
-    /// Pathspecs to constrain the tracked file inventory and review focus.
-    #[arg(long = "path", value_name = "PATH")]
-    pub paths: Vec<PathBuf>,
-
-    #[command(flatten)]
-    pub common: ReviewCommonArgs,
-}
-
-/// Clean up reviewer workspaces recorded by a previous review run.
-#[derive(Args, Clone, Debug)]
-pub struct ReviewCleanupArgs {
-    /// Review run directory containing `parallel-reviewers.json`.
-    #[arg(value_name = "RUN_DIR")]
-    pub run_dir: PathBuf,
-
-    /// Print cleanup actions without running them.
-    #[arg(long)]
-    pub dry_run: bool,
-}
-
-/// Merge reviewer branches from a review run into `ah-review/<run-id>`.
-///
-/// Re-runs the same coordinator merge step that `ah review codebase` /
-/// `ah review changes` runs at the end of a normal run. Useful when the
-/// previous run aborted before the merge ran, or when you want to retry
-/// the merge after fixing conflicts by hand.
-#[derive(Args, Clone, Debug)]
-pub struct ReviewMergeArgs {
-    /// Review run directory containing `parallel-reviewers.json`.
-    #[arg(value_name = "RUN_DIR")]
-    pub run_dir: PathBuf,
-}
-
-/// Sweep abandoned reviewer worktrees and branches from previous review runs.
-#[derive(Args, Clone, Debug)]
-pub struct ReviewCleanupOrphansArgs {
-    /// Directory containing review run manifests to sweep.
-    ///
-    /// Defaults to `<repo-root>/target/ah-review/`. Each direct child that
-    /// contains a `parallel-reviewers.json` manifest is treated as a candidate
-    /// review run and its recorded workspaces are cleaned up using the same
-    /// path as `ah review cleanup`.
-    #[arg(long, value_name = "DIR")]
-    pub root: Option<PathBuf>,
-
-    /// Print cleanup actions without running them.
-    #[arg(long)]
-    pub dry_run: bool,
-}
-
-/// Flags shared by `ah review changes` and `ah review codebase`.
-#[derive(Args, Clone, Debug)]
-pub struct ReviewCommonArgs {
-    /// Comma-separated list of reviewer types to run.
-    ///
-    /// Available reviewers: goal-adherence, test-integrity, security,
-    /// security-access-control, security-auth, security-execution-boundaries,
-    /// security-injection, security-secrets, security-lifecycle,
-    /// dependency-hygiene, architecture, duplication, performance, concurrency,
-    /// idioms, compatibility, corner-cases, accessibility.
-    ///
-    /// Default: all non-conditional reviewers.
-    #[arg(long, value_delimiter = ',')]
-    pub reviewers: Option<Vec<String>>,
-
-    /// Free-form review focus instructions.
-    ///
-    /// Repeat this flag to provide multiple focus areas, such as a subsystem,
-    /// authorization boundary, workflow, or attack class.
-    #[arg(long = "focus", value_name = "TEXT")]
-    pub focus: Vec<String>,
-
-    /// Run only the security reviewer unless combined with --reviewers or
-    /// other reviewer shortcut flags.
-    #[arg(long)]
-    pub security: bool,
-
-    /// Run the full focused security reviewer suite.
-    #[arg(long = "security-suite")]
-    pub security_suite: bool,
-
-    /// Run the focused authentication/session security reviewer.
-    #[arg(long = "security-auth")]
-    pub security_auth: bool,
-
-    /// Run the focused access-control and IDOR security reviewer.
-    #[arg(long = "security-access-control")]
-    pub security_access_control: bool,
-
-    /// Run the focused execution, extension, automation, and sandbox boundary
-    /// reviewer.
-    #[arg(long = "security-execution-boundaries")]
-    pub security_execution_boundaries: bool,
-
-    /// Run the focused injection and unsafe parsing security reviewer.
-    #[arg(long = "security-injection")]
-    pub security_injection: bool,
-
-    /// Run the focused secrets, data exposure, and auditability reviewer.
-    #[arg(long = "security-secrets")]
-    pub security_secrets: bool,
-
-    /// Run the focused lifecycle, race, and stale-capability security reviewer.
-    #[arg(long = "security-lifecycle")]
-    pub security_lifecycle: bool,
-
-    /// Run the test-integrity reviewer.
-    #[arg(long = "test-integrity")]
-    pub test_integrity: bool,
-
-    /// Run the goal-adherence reviewer.
-    #[arg(long = "goal-adherence")]
-    pub goal_adherence: bool,
-
-    /// Run the dependency-hygiene reviewer.
-    #[arg(long = "dependency-hygiene")]
-    pub dependency_hygiene: bool,
-
-    /// Run the architecture/layering reviewer.
-    #[arg(long)]
-    pub architecture: bool,
-
-    /// Run the duplication/DRY reviewer.
-    #[arg(long)]
-    pub duplication: bool,
-
-    /// Run the performance reviewer.
-    #[arg(long)]
-    pub performance: bool,
-
-    /// Run the concurrency reviewer.
-    #[arg(long)]
-    pub concurrency: bool,
-
-    /// Run the idioms/conventions reviewer.
-    #[arg(long)]
-    pub idioms: bool,
-
-    /// Run the compatibility-policy reviewer.
-    #[arg(long)]
-    pub compatibility: bool,
-
-    /// Run the corner-cases reviewer.
-    #[arg(long = "corner-cases")]
-    pub corner_cases: bool,
-
-    /// Run the accessibility reviewer.
-    #[arg(long)]
-    pub accessibility: bool,
-
-    /// Agent software to use for review agents.
-    ///
-    /// Defaults from the hidden `AH_AGENT` env var when set (an explicit `--agent`
-    /// still wins), so an agentic campaign that pins one agent has its reviewers
-    /// use that agent instead of the full default reviewer fan-out.
-    #[arg(long, env = "AH_AGENT", hide_env = true, default_value = "claude")]
-    pub agent: AgentSoftware,
-
-    /// Model override passed to the selected direct agent launcher.
-    #[arg(long)]
-    pub model: Option<String>,
-
-    /// Credential account to use for the selected direct agent launcher.
-    /// When set, every reviewer in the campaign launches with this single
-    /// account (back-compat). To fan out N reviewers across multiple
-    /// accounts, leave `--account` unset and pass
-    /// `--accounts-strategy auto` (or configure `accounts.toml`).
-    #[arg(long, value_name = "NAME")]
-    pub account: Option<String>,
-
-    /// Strategy for assigning accounts to reviewer slots when `--account`
-    /// is not given. One of: `default` | `round-robin` | `highest-limit`
-    /// | `auto`. Overrides `accounts.toml` for this invocation. `auto`
-    /// runs the scored policy (see
-    /// `specs/Credentials-Management.md`); with 2+ active
-    /// accounts for the agent it fans out reviewers across accounts.
-    #[arg(long = "accounts-strategy", value_name = "STRATEGY")]
-    pub accounts_strategy: Option<ah_credentials::SelectionStrategy>,
-
-    /// Disable the launcher sandbox for review agents.
-    #[arg(long)]
-    pub no_sandbox: bool,
-
-    /// Sandbox type for review agents when the launcher sandbox is enabled.
-    #[arg(long, default_value = "local")]
-    pub sandbox_type: String,
-
-    /// Allow or deny network access in the launcher sandbox.
-    ///
-    /// Defaults to `true` for sandboxed review agents so the selected LLM
-    /// launcher can reach its provider API. Pass `--allow-network false` to
-    /// force an offline review sandbox.
-    #[arg(long, value_parser = crate::agent::start::parse_bool)]
-    pub allow_network: Option<bool>,
-
-    /// Allow or deny container access in the launcher sandbox.
-    #[arg(long, value_parser = crate::agent::start::parse_bool)]
-    pub allow_containers: Option<bool>,
-
-    /// Allow or deny VM workloads in the launcher sandbox.
-    #[arg(long = "allow-vms", value_parser = crate::agent::start::parse_bool)]
-    pub allow_vms: Option<bool>,
-
-    /// Allow or deny KVM access in the launcher sandbox.
-    #[arg(long, value_parser = crate::agent::start::parse_bool)]
-    pub allow_kvm: Option<bool>,
-
-    /// VM orchestrator backend for VM review agents.
-    #[arg(long, default_value = "auto")]
-    pub vm_orchestrator: String,
-
-    /// Guest OS to target when choosing a VM orchestrator.
-    #[arg(long, default_value = "auto")]
-    pub vm_guest_os: String,
-
-    /// Name of an existing VM to use for VM review agents.
-    ///
-    /// Only the VM executor reads this (`ah agent start`'s devcontainer path
-    /// never looks at `--vm-name`; the devcontainer launcher's `vm_name` spec
-    /// field carries the OCI image reference instead), so passing it without
-    /// `--sandbox-type vm` is refused rather than silently ignored.
-    #[arg(long)]
-    pub vm_name: Option<String>,
-
-    /// Starting point mode or ID for workspace provisioning in review agents.
-    #[arg(long = "starting-point", value_name = "MODE|ID")]
-    pub starting_point: Option<ah_domain_types::starting_point::StartingPointMode>,
-
-    /// Enable web search capabilities for agents that support it.
-    #[arg(long)]
-    pub web: bool,
-
-    /// Maximum number of reviewer sessions to run concurrently.
-    ///
-    /// Defaults to all reviewers when `--working-copy` selects isolation, and
-    /// to 1 for in-place review. Values above the reviewer count are capped.
-    #[arg(long, short = 'j', value_name = "N")]
-    pub jobs: Option<usize>,
-
-    /// What to do with the coordinator branch after all reviewers pass.
-    ///
-    /// `manual` keeps the current behavior: `ah review` creates
-    /// `ah-review/<run-id>` and prints the merge command for the caller.
-    /// `on-pass` automatically merges a produced coordinator branch into the
-    /// invoking branch after reviewer verification succeeds. If reviewers
-    /// produce no branches, automatic merging is a successful no-op. Automatic
-    /// merging requires an isolated reviewer working copy.
-    #[arg(long = "merge-policy", value_enum, default_value_t = ReviewMergePolicy::Manual)]
-    pub merge_policy: ReviewMergePolicy,
-
-    /// What to do after a successful automatic review merge.
-    ///
-    /// `on-pass` pushes the invoking branch after `--merge-policy on-pass`
-    /// lands a coordinator branch, or after a no-branch remote patch handoff
-    /// advances the invoking branch. Clean reviews with no new commits do not
-    /// push. Pushes require the invoking branch to have an upstream configured.
-    #[arg(long = "push-policy", value_enum, default_value_t = ReviewPushPolicy::Never)]
-    pub push_policy: ReviewPushPolicy,
-
-    /// Multiplexer to use for concurrent review panes.
-    #[arg(long, value_enum)]
-    pub multiplexer: Option<ReviewMultiplexer>,
-
-    /// Working copy mode for reviewer execution.
-    ///
-    /// Defaults to in-place.
-    #[arg(long = "working-copy", value_enum)]
-    pub working_copy: Option<WorkingCopyMode>,
-
-    /// Filesystem snapshot provider for isolated reviewer workspaces.
-    #[arg(long = "fs-snapshots", value_enum, default_value = "auto")]
-    pub fs_snapshots: crate::tui::FsSnapshotsType,
-
-    /// Controls whether review agents run with an Agent Harbor managed HOME.
-    ///
-    /// Use `host` when reviewers must use the caller's existing agent login.
-    #[arg(long = "home-isolation", value_enum, default_value = "isolated")]
-    pub home_isolation: HomeIsolationMode,
-
-    /// Directory for review prompts and JSON output files.
-    #[arg(long = "output-dir")]
-    pub output_dir: Option<PathBuf>,
-
-    /// Directory where generated reviewer prompts should be written.
-    #[arg(long = "prompt-dir")]
-    pub prompt_dir: Option<PathBuf>,
-
-    /// Leave prepared reviewer workspaces and temporary review branches behind.
-    ///
-    /// By default, workspaces prepared by `ah review` are cleaned after reviewer
-    /// completion. Use this for debugging a failed reviewer workspace.
-    #[arg(long = "keep-workspaces")]
-    pub keep_workspaces: bool,
-
-    /// Print generated reviewer prompts to stdout.
-    #[arg(long = "print-prompts")]
-    pub print_prompts: bool,
-
-    /// Generate prompts and command lines without launching agents.
-    #[arg(long)]
-    pub dry_run: bool,
-
-    /// Also print the run's artifact paths.
-    ///
-    /// The advertised interface is `ah session report <run-id>`; these paths are
-    /// for debugging (`specs/Agent-Notification-Channel.md` § "What the start
-    /// command says"). They used to be printed unconditionally, as five
-    /// coordinates a reader was expected to learn — and two of the five were
-    /// wrong.
-    #[arg(long, short = 'v')]
-    pub verbose: bool,
-
-    /// Where this review's outer loop sits on the rigid-to-dynamic spectrum
-    /// (`specs/Long-Horizon-Task-Execution.md` section "Axis A").
-    ///
-    /// `rigid` stops on a conflict between two reviewers' fixes and hands it to
-    /// you. `smart` launches an agent at that one decision point, verifies what
-    /// it produced, and lands it -- falling back to `rigid`'s outcome when the
-    /// resolution cannot be verified. `agentic` currently behaves as `smart` for
-    /// this decision point; the session-driven review loop is a later milestone.
-    /// `program` is refused with a reason.
-    ///
-    /// This is **not** `--merge-policy`, which decides whether the coordinator
-    /// branch lands on your branch. This decides who resolves a conflict between
-    /// reviewers.
-    ///
-    /// The same enum as `ah implement --loop`: one axis, one vocabulary.
-    #[arg(long = "loop", value_enum, default_value = "smart")]
-    pub loop_mode: LoopMode,
-
-    /// The command that proves a `--loop smart` conflict resolution is safe to
-    /// land, replacing the derived one.
-    ///
-    /// Run in the coordinator worktree via `sh -c`. Without it the check is
-    /// derived for a Cargo workspace (`cargo check --workspace --all-targets`,
-    /// then `cargo test -p` for the packages owning the conflicting files), and
-    /// a project where none can be derived refuses to land a resolution rather
-    /// than landing an unverified one. Set it to this project's fast gate when
-    /// the derived one is too slow to be worth enabling.
-    #[arg(long = "resolution-check", value_name = "COMMAND")]
-    pub resolution_check: Option<String>,
-
-    /// Raise the soft threshold after which this run reports itself as
-    /// `session.slow` on the agent notification channel, e.g. `2h`.
-    ///
-    /// Declared as `Option<String>` with no clap `default_value` because it
-    /// participates in the configuration precedence chain: a clap-supplied
-    /// default is indistinguishable from an explicit override and would stomp on
-    /// `notifications.slow-threshold` in a repo or user config
-    /// (`specs/Configuration.md`). It may be raised for a slow-by-design run; it
-    /// may not be zero, because silence on that channel only means healthy while
-    /// the detector runs.
-    #[arg(long = "slow-threshold", value_name = "DURATION")]
-    pub slow_threshold: Option<String>,
-
-    /// `--detach` / `--no-detach`, defined once for every launching command.
-    ///
-    /// The spelling, the environment variable (`AH_DETACH_AGENTS`) and the
-    /// configuration key (`agents.detach = auto | always | never`) are
-    /// `specs/Auto-Daemonization.md` § "Choosing foreground or detached"; this
-    /// is that section's implementation-gap item 3, and the flags are
-    /// `crate::common_agent_flags::DetachFlags` rather than two bools of
-    /// `ah review`'s own, because item 3's whole point is that these cannot
-    /// drift apart between commands.
-    ///
-    /// `auto` for `ah review` is `IN_AGENT_SHELL` only — declared, with its
-    /// argument, as `crate::common_agent_flags::DETACH_REVIEW`. Unlike the
-    /// spec's generic `auto` it does **not** detach merely because stdout is
-    /// not a terminal: `ah review`'s exit code is the review verdict, and every
-    /// piped or CI caller relies on that.
-    ///
-    /// A detached run's id is a session id: `ah session report`,
-    /// `ah session show|timeline|files|logs` all take it.
-    ///
-    /// This is **not** `--keep-workspaces`: detachment decides who waits for
-    /// the run, not what survives it.
-    #[command(flatten)]
-    pub detach: crate::common_agent_flags::DetachFlags,
-}
-
-impl ReviewArgs {
-    pub async fn run(self, ah_lib: &AhLib) -> anyhow::Result<()> {
-        match self.command {
-            ReviewCommand::Cleanup(args) => cleanup_review_run(args).await,
-            ReviewCommand::CleanupOrphans(args) => cleanup_review_orphans(args).await,
-            ReviewCommand::Merge(args) => merge_review_run(args).await,
-            ReviewCommand::Milestone(args) => review_milestone(args).await,
-            command => {
-                let invocation = ReviewInvocation::from(command);
-                invocation.run(ah_lib).await
-            }
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct ReviewInvocation {
-    mode: ReviewSubjectKind,
-    target: Option<String>,
-    paths: Vec<PathBuf>,
-    common: ReviewCommonArgs,
-}
-
-struct PreparedReviewPlanRequest<'a> {
-    ah_lib: &'a AhLib,
-    subject: &'a ReviewSubject,
-    reviewers: &'a [String],
-    run_dir: &'a Path,
-    repo_root: &'a Path,
-    working_copy: WorkingCopyMode,
-}
-
-impl ReviewInvocation {
-    async fn run(self, ah_lib: &AhLib) -> anyhow::Result<()> {
-        let repo_root = git_repo_root()?;
-        let subject = self.review_subject()?;
-        if subject.is_empty_changeset() {
-            println!("No changes to review.");
-            return Ok(());
-        }
-
-        let reviewers = resolve_reviewers(&self.common);
-        validate_reviewers(&reviewers)?;
-        let execution = resolve_review_execution(&self.common, reviewers.len())?;
-        validate_review_configuration(&self.common, execution)?;
-        // Resolved here, before a run directory, a recording daemon or a
-        // workspace exists: a refused mode must cost nothing, and `program` is
-        // refused.
-        let loop_mode = validate_review_loop_mode(self.common.loop_mode)?;
-        let review_ah_lib = review_ah_lib_for_repo(ah_lib, &repo_root);
-        let run_started = Instant::now();
-        let run_dir = review_run_dir(&self.common, &repo_root);
-        fs::create_dir_all(&run_dir)
-            .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
-        // The run's identity, and a **session id**: the run registers a session
-        // of its own whose children are its reviewers (M8, `review_session`), so
-        // this one id is what `ah session report`, `show`, `timeline`, `files`
-        // and `logs` all resolve. It used to be a run-directory name and
-        // nothing else, which is why `session report` had to accept a second id
-        // namespace and every other command answered it with a 404.
-        let run_id = review_run_id(&run_dir).to_string();
-        let run_id = run_id.as_str();
-
-        // Registered before anything is launched, and — on the detached path —
-        // before this process returns, so the id printed below resolves from
-        // the moment it is printed. `None` only when the session database
-        // cannot be opened, which `ReviewRunSessions::open` reports on stderr.
-        let run_sessions = if self.common.dry_run {
-            None
-        } else {
-            let sessions = crate::review_session::ReviewRunSessions::open(run_id).await;
-            if let Some(sessions) = sessions.as_ref() {
-                sessions
-                    .register_run(&subject.summary, &repo_root, self.common.agent, &reviewers)
-                    .await;
-                // The run's children, registered HERE — before the execution
-                // shape is branched on, before the detach decision, before any
-                // workspace exists — so no execution path can omit them
-                // (milestone M2). This used to live inside
-                // `run_prepared_reviewers`, which an `--working-copy in-place`
-                // single-reviewer run never reaches: such a run registered
-                // itself and no children, and a `children` query over that
-                // state reports "no children" for a run that fanned out to
-                // one. `register_reviewers` records the caller's checkout as
-                // each child's workspace, which is where an in-place reviewer
-                // really runs; the prepared path re-registers each child with
-                // its clone and console log before launching it.
-                sessions.register_reviewers(&reviewers, &repo_root, self.common.agent).await;
-            }
-            sessions
-        };
-
-        // Detached launch. Decided here — after every refusal that must cost
-        // nothing, and after the run directory and the session exist, but
-        // before the recording daemon, any workspace or any reviewer — so the
-        // child owns every resource the run allocates and this process owns
-        // none of them.
-        if !self.common.dry_run
-            && crate::review_detach::detach_requested(
-                &crate::common_agent_flags::DETACH_REVIEW,
-                self.common.detach,
-                Some(&repo_root),
-            )
-        {
-            return self
-                .launch_detached(
-                    &run_dir,
-                    run_id,
-                    &reviewers,
-                    execution,
-                    run_sessions.as_ref(),
-                )
-                .await;
-        }
-
-        // Declared empty and filled INSIDE the block below, which is the last
-        // early return between registering this run's children and finishing
-        // them.
-        //
-        // It used to be `Some(ReviewRecordingDaemonGuard::new(..)?)` right
-        // here. A recording daemon that would not start therefore returned
-        // from `run` before `finish_unreported_run` and before the
-        // `finish_run` at the bottom, so the parent AND every child it had
-        // just registered were left reading `running` for ever — with no
-        // terminal parent to hint that the run was over, and nothing for a
-        // reader to wait on. Not an ordering violation, because the parent
-        // never went terminal; just a run that silently never ended, which
-        // for a detached caller is indistinguishable from one still working.
-        //
-        // Moving the construction inside the block routes that failure through
-        // the same tail as every other setup failure. The structural point is
-        // that there is now exactly ONE `return` between registration and
-        // settlement, and it is the detach handoff above — every other
-        // failure in this function falls through to `finish_unreported_run`
-        // and `finish_run`.
-        //
-        // What that does NOT close, and a detach helper must: the handoff
-        // itself can fail (`current_exe`, `launch_detached_review_run`, the
-        // early-death check), and on those paths neither this process nor a
-        // child settles the children this process has already registered.
-        // That failure site is M4's, not this one's, and it is recorded in
-        // `milestones/2026-10-01-agentic-ux-improvements.milestones.org` M3
-        // rather than silently left here.
-        let mut recording_daemon_guard: Option<ReviewRecordingDaemonGuard> = None;
-
-        // What the reviewers' schema gates spend, declared out here so that
-        // every reporting site below — the fan-out's own report, and the
-        // backstop for a run that never reached it — reads the same ledger.
-        // One ledger, two readers, rather than each surface counting for
-        // itself: M7's third deliverable is that the report and `show` agree,
-        // and two counts cannot.
-        let attempt_ledger = ReviewAttemptLedger::default();
-
-        let review_result = async {
-            if !self.common.dry_run {
-                recording_daemon_guard = Some(ReviewRecordingDaemonGuard::new(
-                    &run_dir,
-                    self.common.agent,
-                )?);
-                prepare_review_starting_point_provenance(&self.common, &repo_root, &run_dir)
-                    .await?;
-                validate_live_review_launch(&self.common, execution, &run_dir).await?;
-                recording_daemon_guard
-                    .as_mut()
-                    .expect("live reviews create a recording-daemon guard")
-                    .capture_daemon_pid()?;
-            }
-
-            println!("Review scope: {}", subject.scope_label());
-            println!("Review target:\n{}\n", subject.summary);
-            println!(
-                "Running {} reviewer(s) with concurrency {} via ah {}: {}",
-                reviewers.len(),
-                execution.concurrent_sessions,
-                launcher_for_agent(self.common.agent)?.subcommand,
-                reviewers.join(", ")
-            );
-            println!(
-                "Completion policy: merge={}, push={}",
-                self.common.merge_policy.as_str(),
-                self.common.push_policy.as_str()
-            );
-            // Printed next to the completion policy and never merged into it:
-            // they are different decisions (who resolves a conflict between
-            // reviewers, versus whether the coordinator branch lands), and
-            // conflating them is the defect `--loop` exists to remove.
-            println!(
-                "Loop mode: {} ({})",
-                loop_mode.as_str(),
-                review_loop_summary(loop_mode)
-            );
-
-            // What a supervising reader is told, per
-            // `specs/Agent-Notification-Channel.md` § "What the start command
-            // says": the id, the one command that turns the run into an answer,
-            // and — conditionally — the notification.
-            //
-            // This block used to print five artifact coordinates instead, on the
-            // reasoning that a reviewer that dies leaves its window and processes
-            // alive so liveness reads as health. That problem is real; a list of
-            // paths was the wrong answer to it. Two of the five were wrong (the
-            // reports glob named a directory one level above where reports are
-            // archived, and the log advertised as "reviewer output" stays empty
-            // until the worker exits because agents in non-interactive mode
-            // buffer), and a reader cannot tell a wrong coordinate from an empty
-            // one. `ah session report <run-id>` resolves an id instead, and
-            // `session.finished` names exactly it.
-            println!();
-            println!(
-                "{}",
-                spawn_announcement(
-                    "review",
-                    run_id,
-                    &format!("{} reviewer(s)", reviewers.len()),
-                    &review_artifact_coordinates(&run_dir, execution),
-                    self.common.verbose,
-                )
-            );
-
-            // The run's report exists from here — BEFORE the execution shape is
-            // branched on — for the same reason M2 moved the reviewer
-            // registration to this point: so that no execution path can omit
-            // it. One did. `start_report` was reached only from
-            // `run_prepared_reviewers` and from the detached launcher, so a
-            // FOREGROUND in-place single-reviewer run — which is
-            // `ah review`'s default shape
-            // (`default_review_execution_runs_in_place_sequentially`) — stored
-            // no report at all, and `finish_unreported_run` then returned
-            // early because its gate is "is the existing report still
-            // running". So `ah session report <run-id>`, which
-            // `specs/Agent-Notification-Channel.md` § "The final report" makes
-            // the *single* advertised interface and which the run's own banner
-            // advertises three lines above this, answered "no report for
-            // <id>" for the default invocation. Discovered by M7's in-place
-            // cell, whose subject is the retry counts that report has to
-            // carry.
-            //
-            // `run_prepared_reviewers` still calls it again, with each
-            // reviewer's workspace filled in; this one knows only the
-            // reviewers' names, which is what makes the command answer at all.
-            if !self.common.dry_run {
-                if let Err(error) = reports_dir().and_then(|dir| {
-                    start_report(
-                        &dir,
-                        run_id,
-                        "review",
-                        "reviewers",
-                        &reviewers,
-                        &std::collections::BTreeMap::new(),
-                        &review_artifact_coordinate_paths(&run_dir),
-                    )
-                    .map(|_| ())
-                }) {
-                    // Never fatal: a run that cannot write its report must
-                    // still run.
-                    tracing::warn!("could not start the run's session report: {error:#}");
-                }
-                // And the phase it is in, so a reader polling the longest phase
-                // of the run is told what is happening rather than only that
-                // something is.
-                self.announce_phase(run_id, &ReviewRunProgress::new(), &attempt_ledger);
-            }
-
-            if execution.uses_prepared_workspaces() && !self.common.dry_run {
-                return self
-                    .run_prepared_reviewers(
-                        &review_ah_lib,
-                        &subject,
-                        &reviewers,
-                        &run_dir,
-                        &repo_root,
-                        execution,
-                        loop_mode,
-                        run_sessions.as_ref(),
-                        &attempt_ledger,
-                    )
-                    .await;
-            }
-
-            let prompt_package = build_prompt_package(
-                &review_ah_lib,
-                &subject,
-                &self.common,
-                &self.paths,
-                &run_dir,
-                &reviewers,
-            )?;
-            let reviewer_runs = write_prompt_files(&self.common, &run_dir, &prompt_package)?;
-
-            if self.common.print_prompts {
-                for prompt in &prompt_package {
-                    println!("\n--- BEGIN {} PROMPT ---\n", prompt.reviewer);
-                    println!("{}", prompt.body);
-                    println!("\n--- END {} PROMPT ---\n", prompt.reviewer);
-                }
-            }
-
-            if self.common.dry_run {
-                let per_reviewer_accounts = resolve_per_reviewer_accounts(
-                    subject.kind,
-                    &self.common,
-                    &reviewers,
-                    chrono::Utc::now(),
-                )
-                .await?;
-                println!("\n--- Dry Run ---");
-                for (reviewer_index, run) in reviewer_runs.iter().enumerate() {
-                    let dry_run_working_copy = if execution.uses_prepared_workspaces() {
-                        WorkingCopyMode::InPlace
-                    } else {
-                        execution.working_copy
-                    };
-                    let dry_run_repo_root = if execution.uses_prepared_workspaces() {
-                        Path::new("<prepared-workspace>")
-                    } else {
-                        &repo_root
-                    };
-                    if execution.uses_prepared_workspaces() {
-                        println!(
-                            "{} workspace: ah branch create --json --cwd {} --working-copy {}",
-                            run.reviewer,
-                            repo_root.display(),
-                            execution.working_copy.as_str()
-                        );
-                    }
-                    let account_override =
-                        per_reviewer_accounts.get(reviewer_index).and_then(|opt| opt.as_deref());
-                    let args = build_launcher_args_with_account(
-                        &self.common,
-                        &run.prompt_file,
-                        dry_run_repo_root,
-                        dry_run_working_copy,
-                        &[],
-                        account_override,
-                    )?;
-                    println!("{}: {}", run.reviewer, format_command_for_display(&args));
-                    println!("  prompt: {}", run.prompt_file.display());
-                    println!("  report: {}", run.output_file.display());
-                }
-                return Ok(());
-            }
-
-            // The in-place path's children reach a terminal state one by one,
-            // here, because this is where their work ends.
-            //
-            // Registering them (above) without finishing them would be a
-            // regression, not a half-fix: the parent's terminal state is
-            // decided after this block returns, and a child still claiming to
-            // run under a finished parent is the ordering
-            // `specs/Task-Resource-Management.md` §6 forbids and the exact
-            // thing `ReviewRunSessions::finish_reviewer` exists to prevent on
-            // the fan-out path. A reviewer that never ran because an earlier
-            // one failed is `cancelled` — true, and terminal — rather than
-            // left `running` forever.
-            let mut reviewer_failure = None;
-            for (index, run) in reviewer_runs.iter().enumerate() {
-                let result = self
-                    .run_single_reviewer(run, &repo_root, execution.working_copy, &attempt_ledger)
-                    .await;
-                let outcome = if result.is_ok() {
-                    TerminalOutcome::Succeeded
-                } else {
-                    TerminalOutcome::Failed
-                };
-                if let Some(sessions) = run_sessions.as_ref() {
-                    sessions.finish_reviewer(&run.reviewer, outcome).await;
-                }
-                if let Err(error) = result {
-                    if let Some(sessions) = run_sessions.as_ref() {
-                        for skipped in &reviewer_runs[index + 1..] {
-                            sessions
-                                .finish_reviewer(&skipped.reviewer, TerminalOutcome::Cancelled)
-                                .await;
-                        }
-                    }
-                    reviewer_failure = Some(error);
-                    break;
-                }
-            }
-            if let Some(error) = reviewer_failure {
-                return Err(error);
-            }
-
-            println!("All review agents completed with pass verdicts.");
-            Ok(())
-        }
-        .await;
-
-        let review_result = match recording_daemon_guard.as_mut() {
-            Some(guard) => finish_review_invocation(review_result, guard.cleanup()),
-            None => review_result,
-        };
-
-        // The backstop against the one failure a detached launch turns from an
-        // error into indefinite silence: a run that died BEFORE it reached its
-        // own reporting step — a recording daemon that would not start, a
-        // starting point that would not resolve, a workspace provider that
-        // refused. In the foreground that failure is simply this command's
-        // stderr and its exit code, and the caller is standing there reading
-        // them. Detached, this process is gone and the only things the caller
-        // has are the run's report and the notification channel, so a report
-        // still saying `running` and an event that never arrives is a
-        // supervising agent waiting forever.
-        //
-        // Keyed on the report still being `running` rather than on the failure
-        // or on the detach decision, so it cannot clobber the detailed report a
-        // fan-out already assembled, and so it is one predicate rather than a
-        // list of failure sites to keep in step.
-        self.finish_unreported_run(
-            run_id,
-            &run_dir,
-            run_started,
-            review_result.as_ref().err(),
-            run_sessions.as_ref(),
-            &attempt_ledger,
-        )
-        .await;
-
-        // The fan-out path (`run_prepared_reviewers`) decides the parent's
-        // terminal state itself, because only it knows whether every child's
-        // resources were released — including leaving the parent non-terminal
-        // when one did not. Every other path ends here: an in-place review,
-        // which allocates no per-reviewer resources, and a run that failed
-        // during setup, which never got as far as allocating any. Asking
-        // whether the decision has already been made is what keeps this from
-        // overwriting it, and from leaving it unmade.
-        if let Some(sessions) = run_sessions.as_ref() {
-            if !sessions.parent_is_decided() {
-                let outcome = if review_result.is_ok() {
-                    TerminalOutcome::Succeeded
-                } else {
-                    TerminalOutcome::Failed
-                };
-                sessions.finish_run(outcome, true).await;
-            }
-        }
-
-        review_result
-    }
-
-    /// Put the phase a live run is in, and what it has retried so far, on the
-    /// report a caller reads.
-    ///
-    /// Best-effort and never fatal, like every other write to the report store:
-    /// a run that cannot write its report must still run (see
-    /// `crate::session_report`'s module header). A `--dry-run` has no report at
-    /// all and this is a no-op for it.
-    ///
-    /// Called at every phase boundary rather than on a timer, because a phase
-    /// boundary is the only moment the answer changes and a timer would be a
-    /// second mechanism to keep in step with the first.
-    fn announce_phase(
-        &self,
-        run_id: &str,
-        progress: &ReviewRunProgress,
-        attempts: &ReviewAttemptLedger,
-    ) {
-        if self.common.dry_run {
-            return;
-        }
-        let recorded = attempts.report_attempts();
-        if let Err(error) = reports_dir().and_then(|dir| {
-            crate::session_report::record_report_progress(
-                &dir,
-                run_id,
-                &crate::session_report::ReportProgress {
-                    phase: progress.phase_name(),
-                    disposition: progress.disposition().map(ReviewDisposition::as_str),
-                    attempts: &recorded,
-                    failure: None,
-                },
-            )
-            .map(|_| ())
-        }) {
-            tracing::debug!("could not record the run's phase on its report: {error:#}");
-        }
-    }
-
-    /// If this run's report is still `running`, finish it and publish the one
-    /// `session.finished` nothing else is going to publish.
-    ///
-    /// A no-op — and the ordinary case — when the run reached its own reporting
-    /// step, which assembles a report with every worker's verdict and narrative
-    /// in it; overwriting that with a bare "failed" would be a regression, which
-    /// is why this asks about the report rather than about the error.
-    async fn finish_unreported_run(
-        &self,
-        run_id: &str,
-        run_dir: &Path,
-        started: Instant,
-        error: Option<&anyhow::Error>,
-        run_sessions: Option<&crate::review_session::ReviewRunSessions>,
-        attempts: &ReviewAttemptLedger,
-    ) {
-        if self.common.dry_run {
-            return;
-        }
-        let Ok(dir) = reports_dir() else {
-            return;
-        };
-        match crate::session_report::load_report(&dir, run_id) {
-            Ok(report) if report.is_running() => {}
-            // No report at all, or one that already reached a terminal state.
-            _ => return,
-        }
-        let mut finished = FinishedRun::session(
-            run_id,
-            "review",
-            if error.is_some() {
-                TerminalOutcome::Failed
-            } else {
-                // A run whose report is still `running` while the invocation
-                // succeeded should not happen; report it as succeeded rather
-                // than inventing a failure, and let the missing detail speak.
-                TerminalOutcome::Succeeded
-            },
-            started.elapsed(),
-        );
-        if error.is_some() {
-            finished = finished.with_run_steps(vec![RunStep::failed("review setup")]);
-        }
-        // The retry accounting survives this path too, which is the one that
-        // matters most for it: a run that died before reaching its own
-        // reporting step is a run whose caller has nothing but this report, and
-        // "it was retried three times and the budget is gone" is the single
-        // most useful thing such a report can carry.
-        let recorded = attempts.report_attempts();
-        if let Err(report_error) = crate::session_report::finish_report_with_progress(
-            &dir,
-            &finished,
-            &std::collections::BTreeMap::new(),
-            &review_artifact_coordinate_paths(run_dir),
-            None,
-            None,
-            &crate::session_report::ReportProgress {
-                phase: None,
-                disposition: None,
-                attempts: &recorded,
-                failure: None,
-            },
-        ) {
-            tracing::warn!(
-                "could not finish the report of a run that never reported: {report_error:#}"
-            );
-        }
-        // The run's own registration is the recipient when nothing encloses
-        // this process — which is the detached case, where this backstop is the
-        // only thing that will ever report the failure.
-        if let Some(channel) =
-            ProgressChannel::attach(run_sessions.map(ReviewRunSessions::run_id)).await
-        {
-            channel.publish_finished(&finished).await;
-        }
-    }
-
-    /// Spawn the run in a detached child and print its coordinates.
-    ///
-    /// Everything this does before returning is what makes the id it prints
-    /// usable: the session is already registered (by the caller), the stored
-    /// report already answers `ah session report <id>`, and the run directory
-    /// is already claimed for the child so no sweeper can release its
-    /// workspaces. See `crate::review_detach` for the owner/lifetime argument.
-    async fn launch_detached(
-        &self,
-        run_dir: &Path,
-        run_id: &str,
-        reviewers: &[String],
-        execution: ReviewExecution,
-        run_sessions: Option<&crate::review_session::ReviewRunSessions>,
-    ) -> anyhow::Result<()> {
-        // Written before the child is spawned, so the command the announcement
-        // is about to advertise answers immediately rather than for the first
-        // time an hour later — and, if the child dies on its first instruction,
-        // answers at all.
-        let artifacts = review_artifact_coordinate_paths(run_dir);
-        if let Err(error) = reports_dir().and_then(|dir| {
-            start_report(
-                &dir,
-                run_id,
-                "review",
-                "reviewers",
-                reviewers,
-                &std::collections::BTreeMap::new(),
-                &artifacts,
-            )
-            .map(|_| ())
-        }) {
-            tracing::warn!("could not start the detached run's session report: {error:#}");
-        }
-
-        // Settling this run, used by every path below that does not hand it to
-        // a live child. ONE implementation, because there are two such paths —
-        // a handoff that fails and a child that dies inside the liveness grace
-        // — and they must leave the same state.
-        //
-        // The children WERE registered, before the detach decision, so that no
-        // execution path could omit them; and on these paths none of them ever
-        // ran, because the process that was to run them never got going.
-        // `finish_run` settles them as `cancelled` before it marks the parent,
-        // which is the only reason this is entitled to assert a terminal
-        // parent at all.
-        let settle_failed_launch = |outcome: TerminalOutcome| {
-            let artifacts = artifacts.clone();
-            async move {
-                let finished = FinishedRun::session(run_id, "review", outcome, Duration::ZERO)
-                    .with_run_steps(vec![RunStep::failed("detached launch")]);
-                if let Err(error) = reports_dir().and_then(|dir| {
-                    finish_report_with_loop(
-                        &dir,
-                        &finished,
-                        &std::collections::BTreeMap::new(),
-                        &artifacts,
-                        None,
-                        None,
-                    )
-                    .map(|_| ())
-                }) {
-                    tracing::warn!("could not finish the failed detached run's report: {error:#}");
-                }
-                if let Some(channel) =
-                    ProgressChannel::attach(run_sessions.map(ReviewRunSessions::run_id)).await
-                {
-                    channel.publish_finished(&finished).await;
-                }
-                if let Some(sessions) = run_sessions {
-                    sessions.finish_run(outcome, true).await;
-                }
-            }
-        };
-
-        // The handoff, and the ONE early return between registering this run's
-        // children and settling them.
-        //
-        // M3 moved `ReviewRecordingDaemonGuard::new` inside the review's
-        // `async` block so that every setup failure fell through to
-        // `finish_unreported_run` and `finish_run`, and recorded what it did
-        // not close: this handoff can itself fail — `current_exe`, the spawn,
-        // the early-death check — and on those paths neither this process nor
-        // a child would settle the children this process has already
-        // registered. The parent never goes terminal, so it is not an ordering
-        // violation; it is a run that silently never ends, which for a
-        // detached caller is indistinguishable from one still working.
-        //
-        // `hand_off_to_a_detached_child` takes the settler and runs it on
-        // every failing path of its own, so the residual is closed where every
-        // launching command's handoff goes through rather than by this call
-        // site remembering to. The `?` below is therefore an early return that
-        // HAS settled.
-        let outcome = crate::review_detach::hand_off_to_a_detached_child(
-            crate::review_detach::DetachHandoff {
-                run_dir,
-                child_env: vec![(
-                    OsString::from(crate::review_detach::DETACHED_RUN_DIR_ENV),
-                    run_dir.as_os_str().to_os_string(),
-                )],
-                grace: crate::review_detach::DETACHED_CHILD_GRACE,
-            },
-            &settle_failed_launch,
-        )
-        .await?;
-
-        match outcome {
-            crate::review_detach::DetachedRunOutcome::Running(launch) => {
-                if let Some(sessions) = run_sessions {
-                    sessions.record_owner_pid(launch.child_pid).await;
-                }
-                println!(
-                    "{}",
-                    spawn_announcement(
-                        "review",
-                        run_id,
-                        &format!("{} reviewer(s)", reviewers.len()),
-                        &review_artifact_coordinates(run_dir, execution),
-                        self.common.verbose,
-                    )
-                );
-                // Not part of the advertised interface — `ah session report` is
-                // — but a detached run's own output has to be findable, because
-                // it is where an infrastructure failure says why. Printed by
-                // the shared mechanism, so every command's detached launch is
-                // recognisable by the same line.
-                println!("{}", launch.diagnostic_line());
-                Ok(())
-            }
-            crate::review_detach::DetachedRunOutcome::DiedImmediately {
-                launch,
-                status,
-                log_tail,
-            } => {
-                // The one orphan this launch could otherwise create: a child
-                // that never ran, an id that was printed, and a supervising
-                // agent waiting for a `session.finished` that nothing will
-                // publish. Publish it here instead, and fail.
-                settle_failed_launch(TerminalOutcome::Failed).await;
-                anyhow::bail!(
-                    "the detached review run exited immediately with status {} before it could \
-                     start; its output is in {}{}",
-                    status
-                        .code()
-                        .map(|code| code.to_string())
-                        .unwrap_or_else(|| "signal".to_string()),
-                    launch.log_path.display(),
-                    if log_tail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(":\n{log_tail}")
-                    }
-                )
-            }
-        }
-    }
-
-    fn review_subject(&self) -> anyhow::Result<ReviewSubject> {
-        match self.mode {
-            ReviewSubjectKind::Changes => self.changes_subject(),
-            ReviewSubjectKind::Codebase => self.codebase_subject(),
-        }
-    }
-
-    fn changes_subject(&self) -> anyhow::Result<ReviewSubject> {
-        let diff = get_diff(self.target.as_deref(), &self.paths)?;
-        let diff_stat = get_diff_stat(self.target.as_deref(), &self.paths)?;
-        let changed_files = changed_files(self.target.as_deref(), &self.paths)?;
-        let summary = build_changes_summary(
-            self.target.as_deref(),
-            &diff_stat,
-            &changed_files,
-            &self.paths,
-        );
-        Ok(ReviewSubject {
-            kind: ReviewSubjectKind::Changes,
-            summary,
-            file_list: changed_files,
-            diff: Some(diff),
-        })
-    }
-
-    fn codebase_subject(&self) -> anyhow::Result<ReviewSubject> {
-        let tracked_files = tracked_files(&self.paths)?;
-        if tracked_files.is_empty() {
-            anyhow::bail!("no tracked files matched the requested codebase review target");
-        }
-
-        let path_filter = if self.paths.is_empty() {
-            "all tracked files".to_string()
-        } else {
-            format_path_filter(&self.paths)
-        };
-        let summary = format!(
-            "Codebase review over {path_filter}\nTracked files: {}",
-            tracked_files.len()
-        );
-
-        Ok(ReviewSubject {
-            kind: ReviewSubjectKind::Codebase,
-            summary,
-            file_list: tracked_files,
-            diff: None,
-        })
-    }
-
-    async fn run_single_reviewer(
-        &self,
-        run: &ReviewerRun,
-        repo_root: &Path,
-        working_copy: WorkingCopyMode,
-        attempts: &ReviewAttemptLedger,
-    ) -> anyhow::Result<()> {
-        let args = build_launcher_args(&self.common, &run.prompt_file, repo_root, working_copy)?;
-        println!("\n--- {} reviewer ---", run.reviewer);
-        println!("{}", format_command_for_display(&args));
-
-        let workspace_provider = review_recording_workspace_provider(&self.common, working_copy);
-        let credential_projection = prepare_review_credential_projection(
-            self.mode,
-            &self.common,
-            self.common.account.as_deref(),
-        )
-        .await
-        .with_context(|| format!("preparing credentials for {} reviewer", run.reviewer))?;
-        let mut recording_env =
-            review_recording_daemon_reviewer_env_for_output_with_workspace_provider(
-                &run.output_file,
-                &run.reviewer,
-                workspace_provider.as_deref(),
-            )
-            .with_context(|| {
-                format!(
-                    "building review recording daemon environment for {}",
-                    run.output_file.display()
-                )
-            })?;
-        if let Some(projection) = credential_projection.as_ref() {
-            projection.append_to_env(&mut recording_env);
-        }
-        let executable = review_launcher_executable(&recording_env)
-            .context("failed to resolve review launcher ah binary")?;
-        let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
-        command
-            .args(&args)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        apply_review_recording_daemon_reviewer_env(&mut command, self.common.agent, &recording_env);
-        let status = run_reviewer_process(&mut command, &run.reviewer, &recording_env).await?;
-
-        if !status.success() {
-            anyhow::bail!(
-                "{} reviewer exited with status {}",
-                run.reviewer,
-                status.display_code()
-            );
-        }
-
-        // Gate-then-nudge for schema validation: relaunch the reviewer with
-        // a follow-up prompt up to REVIEWER_NUDGE_BUDGET times when the
-        // report fails to read or fails the schema validator. After the
-        // budget is exhausted, surface an infrastructure-failure error.
-        //
-        // `run_single_reviewer` runs in the caller's checkout (no isolated
-        // workspace), so we do not enforce the fix-without-commit guard
-        // here — see `run_prepared_reviewers_directly` /
-        // `wait_for_parallel_reviewers` for the workspace-isolated paths
-        // that do.
-        let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
-            reviewer: run.reviewer.clone(),
-            output_file: run.output_file.clone(),
-            original_prompt_file: run.prompt_file.clone(),
-            launcher_args: args.clone(),
-            cwd: repo_root.to_path_buf(),
-            base_commit: None,
-            remote_patch_file: None,
-            agent: self.common.agent,
-            recording_env,
-        });
-        let gate = run_reviewer_schema_gate_recording(
-            &run.output_file,
-            &mut driver,
-            Some((run.reviewer.as_str(), attempts)),
-        )
-        .await?;
-        if let ReviewerGateOutcome::InfrastructureFailure { last_error } = gate.outcome {
-            anyhow::bail!(
-                "{} reviewer exhausted nudge budget ({} retries) without producing a valid report: {last_error}",
-                run.reviewer,
-                REVIEWER_NUDGE_BUDGET
-            );
-        }
-        let report = read_review_report(&run.output_file)
-            .with_context(|| format!("{} reviewer did not produce a valid report", run.reviewer))?;
-        validate_review_report(&run.reviewer, &report)?;
-        println!(
-            "{} reviewer verdict: {} ({})",
-            run.reviewer,
-            report.verdict.as_deref().unwrap_or("missing"),
-            run.output_file.display()
-        );
-
-        if !report.is_passing() {
-            anyhow::bail!(
-                "{} reviewer failed: {} blocking issue(s), report {}",
-                run.reviewer,
-                report.blocking_issues.len(),
-                run.output_file.display()
-            );
-        }
-
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn run_prepared_reviewers(
-        &self,
-        ah_lib: &AhLib,
-        subject: &ReviewSubject,
-        reviewers: &[String],
-        run_dir: &Path,
-        repo_root: &Path,
-        execution: ReviewExecution,
-        loop_mode: LoopMode,
-        run_sessions: Option<&crate::review_session::ReviewRunSessions>,
-        attempt_ledger: &ReviewAttemptLedger,
-    ) -> anyhow::Result<()> {
-        let mut plans = Vec::new();
-        let build_result = self
-            .build_prepared_review_plans(
-                PreparedReviewPlanRequest {
-                    ah_lib,
-                    subject,
-                    reviewers,
-                    run_dir,
-                    repo_root,
-                    working_copy: execution.working_copy,
-                },
-                &mut plans,
-            )
-            .await;
-        if let Err(error) = build_result {
-            // No reviewer has been launched yet, so no sub-session can be using
-            // these workspaces: the lifetime rule is satisfied and releasing the
-            // ones already prepared is what keeps a failed preparation from
-            // leaking clones.
-            if let Err(cleanup_error) = cleanup_review_workspaces(
-                &review_cleanup_targets_from_plans(&plans),
-                repo_root,
-                run_dir,
-                self.common.keep_workspaces,
-                false,
-            )
-            .await
-            {
-                tracing::warn!(
-                    "failed to clean partially prepared review workspaces after build error: {cleanup_error:#}"
-                );
-            }
-            return Err(error);
-        }
-
-        // Attached once, before anything is launched, so the whole run — its
-        // slow detector included — publishes into one queue. Which one is
-        // `session_progress::resolve_recipient_session`'s decision: the
-        // *enclosing* session when something launched this run inside one,
-        // because that is the agent a monitor is reading for; otherwise the run
-        // registered its own session and publishes to that. `None` only when
-        // neither holds, in which case there is nobody to notify.
-        let progress_channel =
-            ProgressChannel::attach(run_sessions.map(ReviewRunSessions::run_id)).await;
-        let run_id = review_run_id(run_dir).to_string();
-        let review_started = Instant::now();
-
-        // The run's children (M8). Registered before the first reviewer is
-        // launched, so a reader that asks the moment the run starts sees the
-        // whole fan-out rather than a parent with no children — and so the
-        // parent's terminal state is derived from a set that was complete
-        // before any verdict arrived, rather than from whatever happened to
-        // have reported by the end.
-        //
-        // The ledger's child ids are the reviewers' role names, which is what
-        // the report, the workspace map and the worker verdicts are all keyed
-        // by. The child *session* ids are derived from the run id as well; see
-        // `review_session::reviewer_child_session_id`.
-        let mut fan_out = FanOutParent::new(&run_id, "review", "reviewers");
-        for plan in &plans {
-            fan_out.child_started(&plan.reviewer);
-            if let Some(sessions) = run_sessions {
-                sessions
-                    .register_reviewer(
-                        &plan.reviewer,
-                        &plan.workspace.exec_path,
-                        Some(&reviewer_console_log_path(plan)),
-                        self.common.agent,
-                    )
-                    .await;
-            }
-        }
-
-        let setup_result = (|| -> anyhow::Result<()> {
-            write_parallel_manifest(run_dir, &plans, loop_mode)?;
-            // Claim the run directory before the first reviewer is launched, so
-            // that anything else pointed at it — `ah review cleanup`, the
-            // `cleanup-orphans` sweep — can tell a running review from its
-            // leftovers and leave its reviewers' workspaces alone.
-            write_review_run_owner_marker(run_dir)?;
-            // The report exists from the run's first moment, so the command the
-            // banner just advertised answers immediately rather than for the
-            // first time an hour later. Stored beside the daemon database, not
-            // in a reviewer workspace: workspaces are torn down by design, and a
-            // report that lives only inside one is a report that is sometimes
-            // gone.
-            if let Err(error) = reports_dir().and_then(|dir| {
-                start_report(
-                    &dir,
-                    &run_id,
-                    "review",
-                    "reviewers",
-                    &plans.iter().map(|plan| plan.reviewer.clone()).collect::<Vec<_>>(),
-                    &review_workspaces(&plans),
-                    &review_artifact_coordinate_paths(run_dir),
-                )
-                .map(|_| ())
-            }) {
-                // Never fatal: a run that cannot write its report must still
-                // run, and the failure is diagnosable from the log.
-                tracing::warn!("could not start the run's session report: {error:#}");
-            }
-            if self.common.print_prompts {
-                for plan in &plans {
-                    let prompt = fs::read_to_string(&plan.prompt_file).with_context(|| {
-                        format!("failed to read prompt {}", plan.prompt_file.display())
-                    })?;
-                    println!("\n--- BEGIN {} PROMPT ---\n", plan.reviewer);
-                    println!("{prompt}");
-                    println!("\n--- END {} PROMPT ---\n", plan.reviewer);
-                }
-            }
-            Ok(())
-        })();
-
-        // Compute run_result via an async block so any early-exit (`?` from
-        // `build_review_multiplexer`, propagated reviewer errors, or the final
-        // `Err(...)` arm below) stops the *block*, not the enclosing function.
-        // Letting those errors escape the function would skip the archive and
-        // cleanup steps that follow and leave every reviewer's report stranded
-        // in its disposable workspace while polluting `~/.cache/ah/git-worktrees`
-        // with branches and worktrees nobody can find again.
-        let review_start_head = read_workspace_head(repo_root);
-        // The run's phase ledger, declared and announced BEFORE the reviewers
-        // start. Announcing it only once the reviewer phase ended would leave
-        // the LONGEST phase of the run with no phase recorded — measured: a
-        // 27-second scripted run spent 13.5 seconds with its report saying
-        // `running` and naming nothing, which is the "is it stuck or is it
-        // working" question M7's fourth deliverable exists to answer.
-        let mut progress = ReviewRunProgress::new();
-        self.announce_phase(&run_id, &progress, attempt_ledger);
-        // Carried into every reviewer runner so each child's row moves the
-        // moment its own agent exits. See `ReviewerExitObserver`.
-        let exits = ReviewerExitObserver::new(run_sessions, Some(attempt_ledger));
-        let run_result = async {
-            if let Err(error) = setup_result {
-                return Err(error);
-            }
-            if execution.concurrent_sessions <= 1 {
-                return run_prepared_reviewers_directly(&plans, exits).await;
-            }
-            if !review_uses_multiplexer(std::io::stdout().is_terminal()) {
-                return run_parallel_review_phase_until_done_or_interrupted(
-                    run_prepared_reviewers_concurrently(
-                        &plans,
-                        execution.concurrent_sessions,
-                        exits,
-                    ),
-                )
-                .await;
-            }
-            run_parallel_review_phase_until_done_or_interrupted(async {
-                let mux = build_review_multiplexer(self.common.multiplexer.as_ref())?;
-                let mut failures = Vec::new();
-                for chunk in plans.chunks(execution.concurrent_sessions) {
-                    if let Err(error) =
-                        launch_parallel_review_panes(mux.as_ref(), run_dir, repo_root, chunk)
-                    {
-                        failures.push(format!("{error:#}"));
-                        continue;
-                    }
-                    if let Err(error) = wait_for_parallel_reviewers(chunk, exits).await {
-                        failures.push(format!("{error:#}"));
-                    }
-                }
-                if failures.is_empty() {
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!("{}", failures.join("\n")))
-                }
+/// What a run reviews: the diff and its summary for `changes`, the tracked
+/// inventory for `codebase`.
+pub(crate) fn review_subject(
+    kind: ReviewSubjectKind,
+    target: Option<&str>,
+    paths: &[PathBuf],
+) -> anyhow::Result<ReviewSubject> {
+    match kind {
+        ReviewSubjectKind::Changes => {
+            let diff = get_diff(target, paths)?;
+            let diff_stat = get_diff_stat(target, paths)?;
+            let changed_files = changed_files(target, paths)?;
+            let summary = build_changes_summary(target, &diff_stat, &changed_files, paths);
+            Ok(ReviewSubject {
+                kind,
+                summary,
+                file_list: changed_files,
+                diff: Some(diff),
             })
-            .await
-        };
-        // `session.slow` is published while the phase above is still running: a
-        // soft timeout, not a diagnosis. It is what makes the silence of a
-        // healthy run trustworthy, because a run that stopped making progress
-        // keeps its panes, its process tree and its workspaces, so every cheap
-        // external signal stays green.
-        let run_result = with_slow_detector(
-            progress_channel.as_ref(),
-            "review",
-            &run_id,
-            slow_threshold_for(
-                "review",
-                Some(repo_root),
-                self.common.slow_threshold.as_deref(),
-            ),
-            run_result,
-        )
-        .await;
-        let review_interrupted = run_result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.is::<ParallelReviewInterrupted>());
-
-        // Collect every reviewer's commits into the caller's repository. This
-        // is the FIRST thing that happens once the reviewers have stopped:
-        // before the coordinator merge (which needs the branches to exist) and
-        // before any teardown path (which would otherwise destroy the only copy
-        // of them). `archive_review_reports` already has to precede teardown for
-        // the same reason; the commits need the stronger guarantee, because a
-        // report can be regenerated from a re-run and a fix cannot.
-        //
-        // It runs even when the run failed or was interrupted: reviewer commits
-        // made before the failure are exactly the work a user wants after
-        // diagnosing it, and an interrupted run tears its workspaces down
-        // without forcing `--keep-workspaces`.
-        //
-        // The run's phase ledger starts here, with the one phase that has
-        // ended. Everything below is a *post-reviewer* phase, and the whole of
-        // M7's first deliverable is that none of them may be terminal by
-        // omission: a reader told "finished" while the coordinator merge is
-        // still resolving a conflict has been told something false for the
-        // length of the resolution.
-        progress.resolve_failed(ReviewPhase::Reviewers, run_result.is_err());
-        self.announce_phase(&run_id, &progress, attempt_ledger);
-        let collection =
-            collect_reviewer_branches(repo_root, &collection_targets_from_plans(&plans));
-        progress.resolve_failed(ReviewPhase::Collection, collection.failed());
-        self.announce_phase(&run_id, &progress, attempt_ledger);
-        for failure in &collection.failures {
-            // Printed as well as folded into the run's outcome: the path is the
-            // only thing that makes the commits recoverable by hand, and it
-            // stops being valid the moment the workspace is released.
-            eprintln!(
-                "could not collect {}'s branch from {}: {}",
-                failure.reviewer,
-                failure.exec_path.display(),
-                failure.detail
-            );
         }
-
-        // Coordinator merge step (spec
-        // `specs/Long-Horizon-Task-Execution.md:1072`): for every
-        // reviewer plan with a `task_branch`, merge that branch into a
-        // single coordinator branch `ah-review/<run-id>` on the parent
-        // repo. A conflict stops the merge and leaves the branch in the
-        // MERGING state so the user can resolve it. Print the next steps
-        // either way.
-        //
-        // The merge runs even when `run_result` is `Err` because reviewer
-        // branches may still contain useful committed fixes the user wants
-        // to merge after diagnosing the failure. The merge result is
-        // surfaced as a *warning* on a failed run and as a *hard error*
-        // only when nothing else has failed.
-        let review_original_head = capture_original_head(repo_root);
-        // Assembled, not launched. `--loop smart` pays for an agent only if the
-        // merge below actually stops on a conflict; everything here is reading a
-        // template out of `ah-lib` and a handful of small report files, and a
-        // clean merge never touches `resolver_agent` at all. Constructing it
-        // eagerly is what keeps the *decision* about whether to resolve in one
-        // place (the conflict arm of the merge) instead of spread across a
-        // pipeline that always starts something.
-        let resolver_agent = ReviewLauncherConflictResolver {
-            common: &self.common,
-        };
-        let resolver_loop = if review_loop_resolves_conflicts(loop_mode) {
-            match ah_lib.load_path(REVIEW_CONFLICT_TEMPLATE_PATH) {
-                Ok(template) => Some(ReviewConflictLoop {
-                    mode: loop_mode,
-                    agent: &resolver_agent,
-                    template,
-                    artifact_dir: run_dir.to_path_buf(),
-                    check_override: self.common.resolution_check.clone(),
-                    sides: review_conflict_sides(&plans),
-                }),
-                Err(error) => {
-                    // Degrading to `rigid` rather than failing the run: the
-                    // reviewers have finished and their commits are already
-                    // collected, and a missing template is a broken `--ah-lib`
-                    // base, not a reason to throw that away. Said out loud,
-                    // because a mode that silently stopped being the mode the
-                    // caller asked for is the defect this whole axis exists to
-                    // make visible.
-                    eprintln!(
-                        "--loop {} could not load {REVIEW_CONFLICT_TEMPLATE_PATH} from ah-lib                          ({error}); this run behaves as --loop rigid and a reviewer conflict will                          be handed to you.",
-                        loop_mode.as_str()
-                    );
-                    None
-                }
+        ReviewSubjectKind::Codebase => {
+            let tracked_files = tracked_files(paths)?;
+            if tracked_files.is_empty() {
+                anyhow::bail!("no tracked files matched the requested codebase review target");
             }
-        } else {
-            None
-        };
-        let merge_result = if review_interrupted {
-            Ok(ReviewMergeOutcome::NothingToMerge)
-        } else {
-            // The `merge` phase is already on the run's report: the announce
-            // after the collection phase resolved made `merge` the live one,
-            // which is deliberate rather than incidental. `--loop smart`
-            // resolves a conflict *inside* this call, and on the run that
-            // motivated this milestone that resolution was the longest thing
-            // the run did. A phase recorded only once the merge returned would
-            // say nothing for the whole of the window where saying something
-            // matters.
-            merge_review_branches_from_plans(
-                repo_root,
-                run_dir,
-                &plans,
-                self.common.merge_policy,
-                resolver_loop.as_ref(),
-            )
-            .await
-        };
-
-        let post_completion_result = if run_result.is_ok() {
-            apply_review_completion_policy(
-                repo_root,
-                &merge_result,
-                review_original_head.as_ref(),
-                review_start_head.as_deref(),
-                self.common.merge_policy,
-                self.common.push_policy,
-            )
-            .await
-        } else {
-            Ok(())
-        };
-
-        // When the merge hit a conflict (or any merge failure), do NOT delete
-        // reviewer branches: the user needs them to resolve the conflict by
-        // hand. We force `keep_workspaces` for the cleanup call in that case so
-        // the per-reviewer worktrees + branches survive the failure.
-        //
-        // This no longer carries the load it used to. The comment here used to
-        // read "the unmerged reviewer commits would otherwise be unrecoverable",
-        // and on a ZFS cow-overlay run that was false twice over: the commits
-        // were unrecoverable because nothing had collected them, and
-        // `--keep-workspaces` could not in fact keep a provider-allocated
-        // workspace, because `prepare_review_workspace` creates it with
-        // `AH_BRANCH_EPHEMERAL_OWNER=1` — a session-owned ZFS intent whose
-        // detached owner-liveness worker destroyed it seconds after this process
-        // exited, whatever this flag said. The flag now *acts*: teardown
-        // promotes every workspace it keeps to a persistent resource intent
-        // (`preserve_review_workspace_past_this_process`), which is what makes
-        // "keep" survive this process. Collection above is still what makes the
-        // commits safe; this keeps the *branches* and worktrees around for a
-        // hand-resolved merge.
-        //
-        // A collection failure is the one case where a workspace still holds the
-        // only copy, so it forces the flag too — and `cleanup_review_workspaces`
-        // refuses to release such a workspace even when it is not set.
-        let merge_failed = merge_result.is_err()
-            || matches!(&merge_result, Ok(ReviewMergeOutcome::Conflict { .. }));
-        let post_completion_failed = post_completion_result.is_err();
-        progress.resolve_failed(ReviewPhase::Merge, merge_failed);
-        progress.resolve_failed(ReviewPhase::PostCompletion, post_completion_failed);
-        self.announce_phase(&run_id, &progress, attempt_ledger);
-        let cleanup_keep_workspaces = self.common.keep_workspaces
-            || collection.failed()
-            || merge_failed
-            || post_completion_failed;
-
-        // Harvest each reviewer's verdict and its own words out of its
-        // workspace, **before** `cleanup_review_run_resources` tears those
-        // workspaces down. Ordering this after the teardown is the defect that
-        // made a real session's reports appear missing: an isolated workspace is
-        // ephemeral by construction, so anything still living inside one at that
-        // point is gone.
-        //
-        // The run's outcome is the conjunction of its reviewers' verdicts and of
-        // the steps the run itself owns. Rolling it up from verdicts alone is
-        // what let a run that lost a reviewer's fix publish `succeeded`.
-        // Read once: each verdict costs a status file and a report file off a
-        // workspace that is about to stop existing, and two reads could differ.
-        let verdicts = review_worker_verdicts(&plans);
-        let reviewer_tally = RunTally::of(&verdicts);
-        for verdict in verdicts {
-            fan_out.child_finished(verdict.id, verdict.outcome, verdict.narrative);
-        }
-
-        // The reviewer phase failing for a reason **no verdict carries** is the
-        // filed defect of this milestone, and it is what decides whether the
-        // reviewer phase earns a `RunStep` of its own. The run that reported
-        // `succeeded: 3 reviewers, 3 passed, 0 failed` while its last printed
-        // line was `Error: security-injection: failed to deliver
-        // schema-validation nudge …` is exactly this shape: every reviewer had
-        // a passing report on disk, so the roll-up from verdicts was honest and
-        // complete, and the error the process was about to exit with reached
-        // neither the stored report nor the published `session.finished`.
-        //
-        // `RunStep`'s own documentation is the rule being applied: it exists for
-        // "a fan-out [that] has parts that can fail with every worker reporting
-        // success". The reviewer phase is such a part — nudge delivery, the
-        // multiplexer, an interrupt — and it was the one part that had no step.
-        let unexplained_reviewer_failure =
-            run_result.is_err() && reviewer_tally.failed == 0 && reviewer_tally.cancelled == 0;
-
-        // Children before parents, on the *state* axis: every child session is
-        // terminal before the parent's single `session.finished` is published,
-        // so a reader that follows the event to the session graph never finds a
-        // finished parent over a child still claiming to run.
-        //
-        // ## What changed here, and what did not
-        //
-        // This used to be the batch: one `finish_reviewer` per child, each
-        // writing that child's OUTCOME, all in this loop, because there was no
-        // status that could say "exited, clone still held" and this was the
-        // last moment before the parent published. The invariant it held is
-        // unchanged and is still held here; what changed is that it is no
-        // longer the first time any child goes terminal. Each one already said
-        // `finished` as its own agent exited
-        // (`ReviewerExitObserver::work_ended`), so by now this loop is a
-        // BACKSTOP: it catches a child the run never launched — a reviewer
-        // whose workspace preparation failed, a chunk abandoned by an
-        // interrupt — and says the one true thing about it, that its work has
-        // ended.
-        //
-        // Deliberately NOT the outcome. The reviewer workspaces are released
-        // below, by `cleanup_review_run_resources`, and writing `completed`
-        // here would claim a clone had been let go while it is still on disk
-        // — which is precisely the lie the batch existed to avoid telling.
-        // The outcome is written after the teardown, per child, keyed on that
-        // child's own release.
-        //
-        // `reviewer_work_ended` only moves a non-terminal row, so calling it
-        // for every child cannot demote one that already has a verdict.
-        if let Some(sessions) = run_sessions {
-            for child in fan_out.children().keys().cloned().collect::<Vec<_>>() {
-                sessions.reviewer_work_ended(&child).await;
-            }
-        }
-        // What the loop settled, for the report. One clause per decision point,
-        // substrate-authored: a reader must be able to tell that a conflict
-        // happened and which mode resolved it, and the reviewers' own prose can
-        // never carry that fact because no reviewer could have known about it.
-        let loop_resolution = match &merge_result {
-            Ok(ReviewMergeOutcome::Success { resolutions, .. }) if !resolutions.is_empty() => {
-                Some(resolutions.join("; "))
-            }
-            _ => None,
-        };
-        // The run's roll-up from its workers. Every child has a verdict by now,
-        // so the parent has a terminal state and may publish: `finished_run`
-        // answering `None` until then is the structural form of "the parent
-        // publishes nothing until every child is terminal", and a fan-out with
-        // no children at all is not terminal either, which is why this has a
-        // fallback rather than an `expect`.
-        let run_so_far = fan_out.finished_run(review_started.elapsed()).unwrap_or_else(|| {
-            FinishedRun::session(
-                &run_id,
-                "review",
-                TerminalOutcome::Failed,
-                review_started.elapsed(),
-            )
-        });
-        let workspaces = review_workspaces(&plans);
-        let artifact_paths = review_artifact_coordinate_paths(run_dir);
-
-        // ONE `finished` write per run, and it happens below, after the
-        // teardown has answered. This is the half of M7's first deliverable
-        // that changes behaviour rather than guarding it: a `finish_report_*`
-        // call used to sit HERE, with the archive and the teardown still to
-        // come and the run still able to fail on either — so
-        // `ah session report`, which `specs/Agent-Notification-Channel.md`
-        // § "The final report" makes the single advertised interface, answered
-        // "succeeded … next: nothing" for a run that was about to exit
-        // non-zero.
-        //
-        // Nothing is lost by moving it. The reason the write had to precede the
-        // teardown was each worker's narrative, and `review_worker_verdicts`
-        // above has already copied those out of the workspaces and into
-        // `run_so_far`; the write below reads memory, not disk. What the move
-        // buys is that a `finished` report cannot exist before the run's
-        // resource disposition does — which is why the finished report always
-        // carries one, and why a disposition-less finished report is the
-        // signature of this ordering having been undone.
-        let archive_result = archive_review_reports(&plans);
-        progress.resolve_failed(ReviewPhase::Archive, archive_result.is_err());
-        self.announce_phase(&run_id, &progress, attempt_ledger);
-        // The run's own teardown, and the only place entitled to assert
-        // `Finished` rather than ask: the reviewer phase above has returned, so
-        // this run is over — and `cleanup_review_run_resources` stops any
-        // reviewer still sitting in a pane before it releases anything.
-        let cleanup_result = cleanup_review_run_resources(
-            &review_cleanup_targets_from_plans(&plans),
-            repo_root,
-            run_dir,
-            &ReviewRunLifetime::Finished,
-            cleanup_keep_workspaces,
-            false,
-        )
-        .await;
-        // Children before parents on the *resource* axis
-        // (`specs/Task-Resource-Management.md` §6). The reviewers' workspaces
-        // are released as one batch above, because a ZFS clone's origin
-        // snapshot is shared between them and releasing one at a time is not a
-        // thing the provider can honestly do; what is recorded here is the
-        // per-child outcome of that batch, in child order, before the parent is
-        // marked terminal at all.
-        //
-        // `--keep-workspaces` counts as released: the workspaces were promoted
-        // to persistent resource intents on purpose
-        // (`preserve_review_workspaces_past_this_process`), so they are no
-        // longer this run's to reclaim and the parent is not orphaning them.
-        let children_released = cleanup_result.is_ok() || cleanup_keep_workspaces;
-        let reaping = fan_out.release_children(|child| {
-            if children_released {
-                Ok(())
+            let path_filter = if paths.is_empty() {
+                "all tracked files".to_string()
             } else {
-                Err(format!("{child}'s workspace could not be released"))
-            }
-        });
-        // The last phase, and the one the filed issue is about. Three answers,
-        // not two: a run that let everything go, a run that was *asked* to keep
-        // its workspaces, and a run that could not release them. The third
-        // leaves the parent non-terminal and is now said in the report as well,
-        // which is the gap — `specs/Task-Resource-Management.md` § "Summary"
-        // promises anything unresolved is surfaced to a human, and a `stopping`
-        // row an operator would have to know to query is not that.
-        progress.dispose(if !reaping.all_released() {
-            ReviewDisposition::Held
-        } else if cleanup_keep_workspaces {
-            ReviewDisposition::Kept
-        } else {
-            ReviewDisposition::Released
-        });
-        if let Some(sessions) = run_sessions {
-            // NOW each child may carry its outcome, because now it is true of
-            // its resources as well as of its agent. One write per child, from
-            // that child's own pair of axes — `Child::session_status` in
-            // `fan_out_parent.rs` is the single derivation, so the row's
-            // meaning is not decided again here:
-            //
-            //   * released + a verdict  → the verdict (`completed`/`failed`/
-            //                             `cancelled`), which now also asserts
-            //                             that nothing of this child's is held;
-            //   * still held            → `finished` stands. Its workspace was
-            //                             kept (`--keep-workspaces`) or refused
-            //                             to release, and saying `completed`
-            //                             over it would orphan a clone the row
-            //                             no longer names as live.
-            for (child, state) in fan_out
-                .children()
-                .iter()
-                .map(|(id, child)| (id.clone(), child.session_status()))
-                .collect::<Vec<_>>()
-            {
-                sessions.set_reviewer_state(&child, state).await;
-            }
-        }
-
-        // NOW the run is finished: every phase has resolved, so it has an
-        // outcome to state. The three things a caller reads — this process's
-        // exit status, the published `session.finished` and the stored report —
-        // are all derived from `progress` from here on, which is what makes
-        // them agree. `with_run_steps` folds every failed phase onto the
-        // workers' roll-up, so a reviewer phase that errored with every verdict
-        // passing fails the run instead of publishing `succeeded`.
-        let finished_run = run_so_far
-            .clone()
-            .with_run_steps(progress.run_steps(unexplained_reviewer_failure));
-        let disposition = progress.disposition().map(ReviewDisposition::as_str);
-        let attempts = attempt_ledger.report_attempts();
-        match reports_dir().and_then(|dir| {
-            crate::session_report::finish_report_with_progress(
-                &dir,
-                &finished_run,
-                &workspaces,
-                &artifact_paths,
-                Some(loop_mode.as_str()),
-                loop_resolution.as_deref(),
-                &crate::session_report::ReportProgress {
-                    phase: None,
-                    disposition,
-                    attempts: &attempts,
-                    failure: None,
-                },
-            )
-        }) {
-            Ok(report) => {
-                println!("\n{}", report.verdict());
-                if let Some(retries) = report.attempt_summary() {
-                    println!("{retries}");
-                }
-                println!("{}", report.next_action());
-            }
-            Err(error) => tracing::warn!("could not assemble the run's session report: {error:#}"),
-        }
-        // One event for the run, never one per reviewer: a fan-out of six is one
-        // unit of work the caller asked for, and six lines would be precisely
-        // the spam the channel's high-bar rule forbids. Published after the
-        // teardown, because `session.finished` is the announcement that the run
-        // is over and it was being sent while the run still had two phases to
-        // go.
-        if let Some(channel) = progress_channel.as_ref() {
-            channel.publish_finished(&finished_run).await;
-        }
-        if let Some(sessions) = run_sessions {
-            // A child that failed to release leaves the parent NON-terminal
-            // rather than orphaning it: the parent row is the only thing that
-            // names the closure a reconciler would have to reach. And a run
-            // with a phase still pending leaves it non-terminal for the same
-            // class of reason — see `finish_run_with_phases`.
-            sessions
-                .finish_run_with_phases(
-                    finished_run.outcome,
-                    reaping.all_released(),
-                    &progress.pending_phases(),
-                )
-                .await;
-        }
-        if !reaping.all_released() {
-            tracing::warn!(
-                "the review run stays non-terminal because {} child workspace(s) were not \
-                 released: {}",
-                reaping.failures.len(),
-                fan_out.children_not_released().join(", ")
-            );
-        }
-
-        // Written before the first reviewer launched; dropped here, once the run
-        // has finished with its resources, so a later `ah review cleanup` sees a
-        // finished run rather than waiting on a process that has gone.
-        remove_review_run_owner_marker(run_dir);
-
-        let mut final_error = run_result.err();
-        // Ahead of the merge in the chain because a failed collection is the
-        // *cause* of the `fatal: bad revision` the merge then reports, and the
-        // one the operator has to act on while the workspace still exists.
-        if let Some(detail) = collection.failure_detail() {
-            let msg = format!(
-                "reviewer work was not collected into {}: {detail}",
-                repo_root.display()
-            );
-            if final_error.is_none() {
-                final_error = Some(anyhow::anyhow!("{msg}"));
-            } else {
-                tracing::warn!("{msg}");
-            }
-        }
-        match &merge_result {
-            Ok(outcome) => {
-                if let Some(conflict_msg) = review_merge_failure_message(outcome, repo_root) {
-                    if final_error.is_none() {
-                        final_error = Some(anyhow::anyhow!("{conflict_msg}"));
-                    } else {
-                        tracing::warn!("{conflict_msg}");
-                    }
-                }
-            }
-            Err(error) => {
-                let msg = format!("coordinator merge into ah-review/<run-id> failed: {error:#}");
-                if final_error.is_none() {
-                    final_error = Some(anyhow::anyhow!("{msg}"));
-                } else {
-                    tracing::warn!("{msg}");
-                }
-            }
-        }
-        if let Err(error) = archive_result {
-            if final_error.is_none() {
-                final_error = Some(error);
-            } else {
-                tracing::warn!("failed to archive review reports after review failure: {error:#}");
-            }
-        }
-        if let Err(error) = post_completion_result {
-            if final_error.is_none() {
-                final_error = Some(error);
-            } else {
-                tracing::warn!("failed to apply review completion policy: {error:#}");
-            }
-        }
-        if let Err(error) = cleanup_result {
-            if final_error.is_none() {
-                final_error = Some(error);
-            } else {
-                tracing::warn!(
-                    "failed to clean reviewer workspaces after review failure: {error:#}"
-                );
-            }
-        }
-        if let Some(error) = final_error {
-            return Err(error);
-        }
-
-        println!("All prepared review agents completed with pass verdicts.");
-        Ok(())
-    }
-
-    async fn build_prepared_review_plans(
-        &self,
-        request: PreparedReviewPlanRequest<'_>,
-        plans: &mut Vec<ParallelReviewerRun>,
-    ) -> anyhow::Result<()> {
-        let PreparedReviewPlanRequest {
-            ah_lib,
-            subject,
-            reviewers,
-            run_dir,
-            repo_root,
-            working_copy,
-        } = request;
-        let run_id = run_dir.file_name().and_then(|name| name.to_str()).unwrap_or("review");
-        let archive_prompt_dir = run_dir.join("prompts");
-        let archive_report_dir = run_dir.join("reports");
-        fs::create_dir_all(&archive_prompt_dir).with_context(|| {
-            format!(
-                "failed to create review prompt archive {}",
-                archive_prompt_dir.display()
-            )
-        })?;
-        fs::create_dir_all(&archive_report_dir).with_context(|| {
-            format!(
-                "failed to create review report archive {}",
-                archive_report_dir.display()
-            )
-        })?;
-
-        // Compute per-reviewer account assignments up-front. With
-        // `--account NAME` every reviewer pins to NAME. Without it AND
-        // with the effective strategy = Auto AND 2+ active accounts for
-        // the agent, `select_assignments` fans the reviewers out across
-        // accounts (this is the multi-slot win that motivates the whole
-        // selection module). For every other strategy this returns a
-        // vector of `None` so each per-reviewer launcher resolves its
-        // own account via the existing M9 single-account path.
-        let per_reviewer_accounts = resolve_per_reviewer_accounts(
-            subject.kind,
-            &self.common,
-            reviewers,
-            chrono::Utc::now(),
-        )
-        .await?;
-        for (reviewer_index, reviewer) in reviewers.iter().enumerate() {
-            let account_override =
-                per_reviewer_accounts.get(reviewer_index).and_then(|opt| opt.as_deref());
-            let credential_projection = prepare_review_credential_projection(
-                subject.kind,
-                &self.common,
-                account_override.or(self.common.account.as_deref()),
-            )
-            .await
-            .with_context(|| format!("preparing credentials for {reviewer} reviewer"))?;
-            let workspace =
-                prepare_review_workspace(&self.common, repo_root, run_dir, reviewer, working_copy)
-                    .await?;
-            let workspace_run_dir = if matches!(working_copy, WorkingCopyMode::InPlace) {
-                run_dir.to_path_buf()
-            } else {
-                workspace.exec_path.join("target").join("ah-review").join(run_id)
+                format_path_filter(paths)
             };
-            fs::create_dir_all(workspace_run_dir.join("prompts")).with_context(|| {
-                format!(
-                    "failed to create review dir {}",
-                    workspace_run_dir.display()
-                )
-            })?;
-
-            let output_file = workspace_run_dir.join(format!("ah-review-{reviewer}.json"));
-            let prompt_output_file = output_file
-                .strip_prefix(&workspace.exec_path)
-                .unwrap_or(&output_file)
-                .to_path_buf();
-            let mut prompt = build_reviewer_prompt_with_report_path(
-                ah_lib,
-                subject,
-                &self.common,
-                &self.paths,
-                reviewer,
-                &output_file,
-                &prompt_output_file,
-            )?;
-            let remote_patch_file = if uses_remote_review_sandbox(&self.common) {
-                let patch_file = workspace_run_dir.join(format!("ah-review-{reviewer}.patch"));
-                if let Some(base_commit) = workspace.base_commit.as_deref() {
-                    let prompt_patch_file = patch_file
-                        .strip_prefix(&workspace.exec_path)
-                        .unwrap_or(&patch_file)
-                        .to_path_buf();
-                    append_remote_patch_handoff_instructions(
-                        &mut prompt.body,
-                        base_commit,
-                        &prompt_patch_file,
-                    );
-                }
-                Some(patch_file)
-            } else {
-                None
-            };
-            let prompt_file =
-                workspace_run_dir.join("prompts").join(format!("{reviewer}.prompt.md"));
-            write_owner_only_file(&prompt_file, &prompt.body)
-                .with_context(|| format!("failed to write prompt {}", prompt_file.display()))?;
-
-            let archived_prompt_file = archive_prompt_dir.join(format!("{reviewer}.prompt.md"));
-            if archived_prompt_file != prompt_file {
-                write_owner_only_file(&archived_prompt_file, &prompt.body).with_context(|| {
-                    format!(
-                        "failed to archive prompt {}",
-                        archived_prompt_file.display()
-                    )
-                })?;
-            }
-
-            let archived_output_file =
-                archive_report_dir.join(format!("ah-review-{reviewer}.json"));
-            let status_file = run_dir.join(format!("ah-review-{reviewer}.status"));
-            if let Some(name) = account_override {
-                tracing::info!(
-                    reviewer = %reviewer,
-                    account = %name,
-                    "Multi-slot fan-out: assigned account to reviewer"
-                );
-            }
-            let mut collect_output_files = Vec::new();
-            if uses_remote_review_sandbox(&self.common) {
-                collect_output_files.push(prompt_output_file.clone());
-                if let Some(patch_file) = &remote_patch_file {
-                    collect_output_files.push(
-                        patch_file
-                            .strip_prefix(&workspace.exec_path)
-                            .unwrap_or(patch_file)
-                            .to_path_buf(),
-                    );
-                }
-            }
-            let args = build_launcher_args_with_account(
-                &self.common,
-                &prompt_file,
-                &workspace.exec_path,
-                reviewer_launcher_working_copy(&self.common, working_copy),
-                &collect_output_files,
-                account_override,
-            )?;
-            let mut recording_env =
-                review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
-                    run_dir,
-                    reviewer,
-                    Some(workspace.provider.as_str()),
-                )?;
-            if let Some(projection) = credential_projection.as_ref() {
-                projection.append_to_env(&mut recording_env);
-            }
-            let command = build_review_shell_command(
-                &args,
-                self.common.agent,
-                &workspace.exec_path,
-                &output_file,
-                &status_file,
-                repo_root,
-                &recording_env,
-            )?;
-            plans.push(ParallelReviewerRun {
-                reviewer: reviewer.clone(),
-                workspace,
-                prompt_file,
-                archived_prompt_file,
-                output_file,
-                archived_output_file,
-                remote_patch_file,
-                status_file,
-                agent: self.common.agent,
-                args,
-                command,
-                recording_env: recording_env.clone(),
-                _credential_projection: credential_projection,
-            });
+            let summary = format!(
+                "Codebase review over {path_filter}\nTracked files: {}",
+                tracked_files.len()
+            );
+            Ok(ReviewSubject {
+                kind,
+                summary,
+                file_list: tracked_files,
+                diff: None,
+            })
         }
-
-        Ok(())
     }
 }
 
-fn review_ah_lib_for_repo(ah_lib: &AhLib, repo_root: &Path) -> AhLib {
+pub(crate) fn review_ah_lib_for_repo(ah_lib: &AhLib, repo_root: &Path) -> AhLib {
     ah_lib.with_default_overlay_if_exists(repo_root.join(".ah/ah-lib-overlay"))
 }
 
-impl From<ReviewCommand> for ReviewInvocation {
-    fn from(command: ReviewCommand) -> Self {
-        match command {
-            ReviewCommand::Changes(args) => Self {
-                mode: ReviewSubjectKind::Changes,
-                target: args.target,
-                paths: args.paths,
-                common: args.common,
-            },
-            ReviewCommand::Codebase(args) => Self {
-                mode: ReviewSubjectKind::Codebase,
-                target: None,
-                paths: args.paths,
-                common: args.common,
-            },
-            ReviewCommand::Cleanup(_) => unreachable!("cleanup is handled before ReviewInvocation"),
-            ReviewCommand::CleanupOrphans(_) => {
-                unreachable!("cleanup-orphans is handled before ReviewInvocation")
-            }
-            ReviewCommand::Merge(_) => {
-                unreachable!("merge is handled before ReviewInvocation")
-            }
-            ReviewCommand::Milestone(_) => {
-                unreachable!("milestone is handled before ReviewInvocation")
-            }
-        }
-    }
-}
-
-fn build_prompt_package(
+pub(crate) fn build_prompt_package(
     ah_lib: &AhLib,
     subject: &ReviewSubject,
     common: &ReviewCommonArgs,
@@ -2437,7 +215,7 @@ fn build_prompt_package(
         .collect()
 }
 
-fn build_reviewer_prompt(
+pub(crate) fn build_reviewer_prompt(
     ah_lib: &AhLib,
     subject: &ReviewSubject,
     common: &ReviewCommonArgs,
@@ -2456,7 +234,7 @@ fn build_reviewer_prompt(
     )
 }
 
-fn build_reviewer_prompt_with_report_path(
+pub(crate) fn build_reviewer_prompt_with_report_path(
     ah_lib: &AhLib,
     subject: &ReviewSubject,
     common: &ReviewCommonArgs,
@@ -2481,7 +259,7 @@ fn build_reviewer_prompt_with_report_path(
     )
 }
 
-fn build_reviewer_prompt_with_context(
+pub(crate) fn build_reviewer_prompt_with_context(
     ah_lib: &AhLib,
     harness: &str,
     dynamic_context: &str,
@@ -2522,7 +300,7 @@ fn build_reviewer_prompt_with_context(
     })
 }
 
-fn append_remote_patch_handoff_instructions(
+pub(crate) fn append_remote_patch_handoff_instructions(
     prompt: &mut String,
     base_commit: &str,
     patch_file_for_prompt: &Path,
@@ -2555,7 +333,7 @@ fn append_remote_patch_handoff_instructions(
     );
 }
 
-fn review_project_instructions(ah_lib: &AhLib) -> anyhow::Result<Option<String>> {
+pub(crate) fn review_project_instructions(ah_lib: &AhLib) -> anyhow::Result<Option<String>> {
     match ah_lib.review_fragment("Project-Instructions") {
         Ok(content) if content.trim().is_empty() => Ok(None),
         Ok(content) => Ok(Some(format!(
@@ -2569,7 +347,7 @@ fn review_project_instructions(ah_lib: &AhLib) -> anyhow::Result<Option<String>>
     }
 }
 
-fn dynamic_prompt_context(
+pub(crate) fn dynamic_prompt_context(
     subject: &ReviewSubject,
     common: &ReviewCommonArgs,
     paths: &[PathBuf],
@@ -2690,7 +468,7 @@ fn dynamic_prompt_context(
     context
 }
 
-fn write_prompt_files(
+pub(crate) fn write_prompt_files(
     common: &ReviewCommonArgs,
     run_dir: &Path,
     prompts: &[ReviewerPrompt],
@@ -2714,7 +492,7 @@ fn write_prompt_files(
         .collect()
 }
 
-fn resolve_reviewers(common: &ReviewCommonArgs) -> Vec<String> {
+pub(crate) fn resolve_reviewers(common: &ReviewCommonArgs) -> Vec<String> {
     let mut selected = BTreeSet::new();
 
     if let Some(ref list) = common.reviewers {
@@ -2732,7 +510,7 @@ fn resolve_reviewers(common: &ReviewCommonArgs) -> Vec<String> {
     selected.into_iter().collect()
 }
 
-fn add_reviewer_selection(selected: &mut BTreeSet<String>, reviewer: &str) {
+pub(crate) fn add_reviewer_selection(selected: &mut BTreeSet<String>, reviewer: &str) {
     if reviewer == "security-suite" {
         selected.extend(SECURITY_SUITE_REVIEWERS.iter().map(|name| (*name).to_string()));
     } else {
@@ -2740,7 +518,7 @@ fn add_reviewer_selection(selected: &mut BTreeSet<String>, reviewer: &str) {
     }
 }
 
-fn add_shortcut_reviewers(common: &ReviewCommonArgs, selected: &mut BTreeSet<String>) {
+pub(crate) fn add_shortcut_reviewers(common: &ReviewCommonArgs, selected: &mut BTreeSet<String>) {
     let shortcuts = [
         (common.goal_adherence, "goal-adherence"),
         (common.test_integrity, "test-integrity"),
@@ -2774,7 +552,7 @@ fn add_shortcut_reviewers(common: &ReviewCommonArgs, selected: &mut BTreeSet<Str
     }
 }
 
-fn validate_reviewers(reviewers: &[String]) -> anyhow::Result<()> {
+pub(crate) fn validate_reviewers(reviewers: &[String]) -> anyhow::Result<()> {
     for reviewer in reviewers {
         if reviewer_prompt_names(reviewer).is_none() {
             anyhow::bail!(
@@ -2786,23 +564,11 @@ fn validate_reviewers(reviewers: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ReviewExecution {
-    working_copy: WorkingCopyMode,
-    concurrent_sessions: usize,
-}
-
-impl ReviewExecution {
-    fn uses_prepared_workspaces(&self) -> bool {
-        self.concurrent_sessions > 1 || !matches!(self.working_copy, WorkingCopyMode::InPlace)
-    }
-}
-
-fn uses_remote_review_sandbox(common: &ReviewCommonArgs) -> bool {
+pub(crate) fn uses_remote_review_sandbox(common: &ReviewCommonArgs) -> bool {
     !common.no_sandbox && matches!(review_launcher_sandbox_type(common), "vm" | "devcontainer")
 }
 
-fn review_launcher_sandbox_type(common: &ReviewCommonArgs) -> &str {
+pub(crate) fn review_launcher_sandbox_type(common: &ReviewCommonArgs) -> &str {
     match common.sandbox_type.as_str() {
         "remote-vm" => "vm",
         "remote-devcontainer" => "devcontainer",
@@ -2810,7 +576,7 @@ fn review_launcher_sandbox_type(common: &ReviewCommonArgs) -> &str {
     }
 }
 
-fn review_recording_workspace_provider(
+pub(crate) fn review_recording_workspace_provider(
     common: &ReviewCommonArgs,
     working_copy: WorkingCopyMode,
 ) -> Option<String> {
@@ -2823,7 +589,7 @@ fn review_recording_workspace_provider(
     }
 }
 
-fn reviewer_launcher_working_copy(
+pub(crate) fn reviewer_launcher_working_copy(
     common: &ReviewCommonArgs,
     requested: WorkingCopyMode,
 ) -> WorkingCopyMode {
@@ -2834,40 +600,14 @@ fn reviewer_launcher_working_copy(
     }
 }
 
-fn resolve_review_execution(
-    common: &ReviewCommonArgs,
-    reviewer_count: usize,
-) -> anyhow::Result<ReviewExecution> {
-    let working_copy = common.working_copy.unwrap_or(WorkingCopyMode::InPlace);
-
-    let reviewer_count = reviewer_count.max(1);
-    let concurrent_sessions = if let Some(jobs) = common.jobs {
-        if jobs == 0 {
-            anyhow::bail!("--jobs must be at least 1");
-        }
-        jobs.min(reviewer_count)
-    } else if !matches!(working_copy, WorkingCopyMode::InPlace) {
-        let agent_cap = launcher_for_agent(common.agent)
-            .ok()
-            .and_then(|l| l.max_default_concurrent)
-            .unwrap_or(reviewer_count);
-        reviewer_count.min(agent_cap).max(1)
-    } else {
-        1
-    };
-
-    Ok(ReviewExecution {
-        working_copy,
-        concurrent_sessions,
-    })
-}
-
-fn validate_review_configuration(
-    common: &ReviewCommonArgs,
-    execution: ReviewExecution,
-) -> anyhow::Result<()> {
+/// Refuse an invocation whose flags contradict each other, before anything
+/// exists: a refused configuration must cost nothing.
+pub(crate) fn validate_review_configuration(common: &ReviewCommonArgs) -> anyhow::Result<()> {
+    if common.jobs == Some(0) {
+        anyhow::bail!("--jobs must be at least 1");
+    }
     validate_review_execution_target(common)?;
-    validate_review_completion_policy(common, execution)?;
+    validate_review_completion_policy(common)?;
     Ok(())
 }
 
@@ -2879,11 +619,11 @@ fn validate_review_configuration(
 /// `review_launcher_sandbox_type`, which defaults to `local`. Without this
 /// check a campaign asking for VM-isolated reviewers gets N reviewers running
 /// on the host instead, with nothing reported. This runs from
-/// `validate_review_configuration`, which `ReviewInvocation::run` calls before
-/// it creates the run directory, starts the recording daemon, prepares any
-/// worktree, or spawns a single reviewer — so the operator gets one clear
-/// error instead of N failing agents.
-fn validate_review_execution_target(common: &ReviewCommonArgs) -> anyhow::Result<()> {
+/// `validate_review_configuration`, which the run's first step
+/// (`ah review step begin`) calls before it creates the run directory, starts
+/// the recording daemon, prepares any worktree, or spawns a single reviewer —
+/// so the operator gets one clear error instead of N failing agents.
+pub(crate) fn validate_review_execution_target(common: &ReviewCommonArgs) -> anyhow::Result<()> {
     crate::agent::start::ensure_execution_target_honors_selectors(
         !common.no_sandbox,
         review_launcher_sandbox_type(common),
@@ -2896,10 +636,7 @@ fn validate_review_execution_target(common: &ReviewCommonArgs) -> anyhow::Result
     )
 }
 
-fn validate_review_completion_policy(
-    common: &ReviewCommonArgs,
-    execution: ReviewExecution,
-) -> anyhow::Result<()> {
+pub(crate) fn validate_review_completion_policy(common: &ReviewCommonArgs) -> anyhow::Result<()> {
     if common.push_policy == ReviewPushPolicy::OnPass
         && common.merge_policy != ReviewMergePolicy::OnPass
     {
@@ -2907,7 +644,10 @@ fn validate_review_completion_policy(
     }
 
     if common.merge_policy == ReviewMergePolicy::OnPass
-        && matches!(execution.working_copy, WorkingCopyMode::InPlace)
+        && matches!(
+            common.working_copy.unwrap_or(WorkingCopyMode::InPlace),
+            WorkingCopyMode::InPlace
+        )
     {
         anyhow::bail!(
             "--merge-policy on-pass requires an isolated reviewer working copy; \
@@ -2926,7 +666,7 @@ fn validate_review_completion_policy(
 /// materializes them directly into this same private database through
 /// `AH_STARTING_POINT_DB_URL`, after which the REST server can validate the
 /// newly written canonical record normally.
-async fn prepare_review_starting_point_provenance(
+pub(crate) async fn prepare_review_starting_point_provenance(
     common: &ReviewCommonArgs,
     repo_root: &Path,
     run_dir: &Path,
@@ -2942,7 +682,7 @@ async fn prepare_review_starting_point_provenance(
         .await
 }
 
-async fn prepare_review_starting_point_provenance_from_database(
+pub(crate) async fn prepare_review_starting_point_provenance_from_database(
     common: &ReviewCommonArgs,
     repo_root: &Path,
     run_dir: &Path,
@@ -2995,7 +735,7 @@ async fn prepare_review_starting_point_provenance_from_database(
     Ok(())
 }
 
-fn ensure_private_review_directory(path: &Path, label: &str) -> anyhow::Result<()> {
+pub(crate) fn ensure_private_review_directory(path: &Path, label: &str) -> anyhow::Result<()> {
     match fs::create_dir(path) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -3021,7 +761,7 @@ fn ensure_private_review_directory(path: &Path, label: &str) -> anyhow::Result<(
     Ok(())
 }
 
-async fn review_starting_point_record_for_projection(
+pub(crate) async fn review_starting_point_record_for_projection(
     common: &ReviewCommonArgs,
     repo_root: &Path,
     source_db: &Database,
@@ -3093,18 +833,18 @@ async fn review_starting_point_record_for_projection(
     }
 }
 
-async fn validate_live_review_launch(
+pub(crate) async fn validate_live_review_launch(
     common: &ReviewCommonArgs,
-    execution: ReviewExecution,
+    concurrency: usize,
     run_dir: &Path,
 ) -> anyhow::Result<()> {
-    if execution.concurrent_sessions > 1 {
+    if concurrency > 1 {
         validate_review_multiplexer_for_live_launch(common.multiplexer.as_ref())?;
     }
     ensure_review_recording_daemon(run_dir).await
 }
 
-fn effective_review_launcher_agent(agent: AgentSoftware) -> AgentSoftware {
+pub(crate) fn effective_review_launcher_agent(agent: AgentSoftware) -> AgentSoftware {
     match agent {
         // `ah cursor` is intentionally the Cursor CLI compatibility alias;
         // `ah cursor-gui` is the separate GUI launcher.
@@ -3114,7 +854,7 @@ fn effective_review_launcher_agent(agent: AgentSoftware) -> AgentSoftware {
 }
 
 #[derive(Debug)]
-struct ReviewRecordingDaemonGuard {
+pub(crate) struct ReviewRecordingDaemonGuard {
     run_dir: ReviewCleanupRoot,
     runtime_root: ReviewCleanupRoot,
     pid_file_path: PathBuf,
@@ -3128,7 +868,7 @@ struct ReviewRecordingDaemonGuard {
 }
 
 impl ReviewRecordingDaemonGuard {
-    fn new(run_dir: &Path, agent: AgentSoftware) -> anyhow::Result<Self> {
+    pub(crate) fn new(run_dir: &Path, agent: AgentSoftware) -> anyhow::Result<Self> {
         let paths = review_recording_daemon_paths(run_dir);
         let daemon_home_path = review_recording_daemon_home_path(&paths.pid_file_path);
         let runtime_root_path = review_recording_daemon_runtime_root();
@@ -3201,9 +941,35 @@ impl ReviewRecordingDaemonGuard {
         })
     }
 
+    /// Rebuild the guard for the run's teardown, from the pid `start` pinned
+    /// before any reviewer ran.
+    ///
+    /// The pid comes from the loop's memory, never from the run directory's
+    /// pid file: by now reviewers have run, and a pid file they could rewrite
+    /// is exactly what the teardown must not trust.
+    pub(crate) fn for_teardown(
+        run_dir: &Path,
+        agent: AgentSoftware,
+        pid: u32,
+    ) -> anyhow::Result<Self> {
+        let mut guard = Self::new(run_dir, agent)?;
+        guard.daemon_pid = Some(pid);
+        guard.pid_file_precedes_reviewers = false;
+        Ok(guard)
+    }
+
+    /// Hand the running daemon to the loop, which tears it down with
+    /// `ah review step daemon-stop` once the run is over; returns the pid
+    /// [`Self::capture_daemon_pid`] pinned. Dropping the guard afterwards
+    /// does nothing.
+    pub(crate) fn hand_to_loop(mut self) -> u32 {
+        self.cleanup_attempted = true;
+        self.daemon_pid.take().unwrap_or_default()
+    }
+
     /// Pin the daemon PID before any untrusted reviewer runs. Teardown must
     /// never re-read a reviewer-writable PID file and signal an injected PID.
-    fn capture_daemon_pid(&mut self) -> anyhow::Result<()> {
+    pub(crate) fn capture_daemon_pid(&mut self) -> anyhow::Result<()> {
         self.daemon_pid =
             review_recording_daemon_pid_for_shutdown(&self.pid_file_path, std::process::id())?;
         if self.daemon_pid.is_none() {
@@ -3216,7 +982,7 @@ impl ReviewRecordingDaemonGuard {
         Ok(())
     }
 
-    fn cleanup(&mut self) -> anyhow::Result<()> {
+    pub(crate) fn cleanup(&mut self) -> anyhow::Result<()> {
         if self.cleanup_attempted {
             return Ok(());
         }
@@ -3305,23 +1071,8 @@ impl Drop for ReviewRecordingDaemonGuard {
     }
 }
 
-fn finish_review_invocation(
-    review_result: anyhow::Result<()>,
-    cleanup_result: anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    match (review_result, cleanup_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(review_error), Ok(())) => Err(review_error),
-        (Ok(()), Err(cleanup_error)) => Err(cleanup_error)
-            .context("review completed but private recording-daemon cleanup failed"),
-        (Err(review_error), Err(cleanup_error)) => Err(review_error).context(format!(
-            "private recording-daemon cleanup also failed: {cleanup_error:#}"
-        )),
-    }
-}
-
 #[derive(Debug)]
-struct ReviewCleanupRoot {
+pub(crate) struct ReviewCleanupRoot {
     path: PathBuf,
     #[cfg(unix)]
     directory: std::os::fd::OwnedFd,
@@ -3468,7 +1219,7 @@ impl ReviewCleanupRoot {
     }
 }
 
-fn normalized_cleanup_components(path: &Path) -> std::io::Result<Vec<&OsStr>> {
+pub(crate) fn normalized_cleanup_components(path: &Path) -> std::io::Result<Vec<&OsStr>> {
     path.components()
         .map(|component| match component {
             std::path::Component::Normal(name) => Ok(name),
@@ -3484,14 +1235,14 @@ fn normalized_cleanup_components(path: &Path) -> std::io::Result<Vec<&OsStr>> {
 }
 
 #[cfg(unix)]
-fn nix_error_to_io(error: nix::errno::Errno) -> std::io::Error {
+pub(crate) fn nix_error_to_io(error: nix::errno::Errno) -> std::io::Error {
     std::io::Error::from_raw_os_error(error as i32)
 }
 
 /// Remove only the credentials projected into the selected review agent's
 /// isolated HOME. Recordings, the daemon database, and unrelated agent state
 /// deliberately remain available for postmortem inspection.
-fn scrub_review_recording_daemon_projected_credentials(
+pub(crate) fn scrub_review_recording_daemon_projected_credentials(
     run_dir: &ReviewCleanupRoot,
     daemon_home_relative_path: &Path,
     agent: AgentSoftware,
@@ -3522,7 +1273,7 @@ fn scrub_review_recording_daemon_projected_credentials(
     }
 }
 
-fn review_recording_daemon_pid_for_shutdown(
+pub(crate) fn review_recording_daemon_pid_for_shutdown(
     pid_file_path: &Path,
     current_pid: u32,
 ) -> anyhow::Result<Option<u32>> {
@@ -3553,7 +1304,7 @@ fn review_recording_daemon_pid_for_shutdown(
     Ok(Some(pid))
 }
 
-fn validate_review_multiplexer_for_live_launch(
+pub(crate) fn validate_review_multiplexer_for_live_launch(
     multiplexer: Option<&ReviewMultiplexer>,
 ) -> anyhow::Result<()> {
     if multiplexer.is_some() {
@@ -3562,7 +1313,7 @@ fn validate_review_multiplexer_for_live_launch(
     Ok(())
 }
 
-async fn ensure_review_recording_daemon(run_dir: &Path) -> anyhow::Result<()> {
+pub(crate) async fn ensure_review_recording_daemon(run_dir: &Path) -> anyhow::Result<()> {
     let opts = review_recording_daemon_options(run_dir)
         .context("building daemon launch options for review session recording")?;
     match ensure_review_recording_daemon_once(opts.clone()).await {
@@ -3588,7 +1339,7 @@ async fn ensure_review_recording_daemon(run_dir: &Path) -> anyhow::Result<()> {
     }
 }
 
-async fn ensure_review_recording_daemon_once(
+pub(crate) async fn ensure_review_recording_daemon_once(
     opts: ah_server::client::EnsureDaemonOptions,
 ) -> anyhow::Result<()> {
     let pid_file_path = opts.pid_file_path.clone();
@@ -3601,7 +1352,7 @@ async fn ensure_review_recording_daemon_once(
     wait_for_review_recording_daemon_pid_file(&pid_file_path, validation_timeout).await
 }
 
-async fn restart_review_recording_daemon_from_pid_file(
+pub(crate) async fn restart_review_recording_daemon_from_pid_file(
     pid_file_path: &Path,
     control_sock_path: &Path,
 ) -> anyhow::Result<()> {
@@ -3634,7 +1385,7 @@ async fn restart_review_recording_daemon_from_pid_file(
     Ok(())
 }
 
-fn terminate_review_recording_daemon_process(pid: u32) -> anyhow::Result<()> {
+pub(crate) fn terminate_review_recording_daemon_process(pid: u32) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
@@ -3705,7 +1456,9 @@ fn terminate_review_recording_daemon_process(pid: u32) -> anyhow::Result<()> {
     }
 }
 
-fn terminate_review_recording_daemon_process_for_cleanup(pid: u32) -> anyhow::Result<()> {
+pub(crate) fn terminate_review_recording_daemon_process_for_cleanup(
+    pid: u32,
+) -> anyhow::Result<()> {
     terminate_review_recording_daemon_process(pid)?;
     wait_for_review_recording_daemon_to_exit_blocking(pid, REVIEW_RECORDING_DAEMON_TERM_GRACE);
 
@@ -3724,7 +1477,7 @@ fn terminate_review_recording_daemon_process_for_cleanup(pid: u32) -> anyhow::Re
     Ok(())
 }
 
-fn wait_for_review_recording_daemon_to_exit_blocking(pid: u32, timeout: Duration) {
+pub(crate) fn wait_for_review_recording_daemon_to_exit_blocking(pid: u32, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
         if !crate::daemon::is_pid_alive(pid) {
@@ -3734,7 +1487,7 @@ fn wait_for_review_recording_daemon_to_exit_blocking(pid: u32, timeout: Duration
     }
 }
 
-async fn wait_for_review_recording_daemon_to_exit(pid: u32) {
+pub(crate) async fn wait_for_review_recording_daemon_to_exit(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         if !crate::daemon::is_pid_alive(pid) {
@@ -3748,7 +1501,7 @@ async fn wait_for_review_recording_daemon_to_exit(pid: u32) {
     );
 }
 
-async fn wait_for_review_recording_daemon_pid_file(
+pub(crate) async fn wait_for_review_recording_daemon_pid_file(
     pid_file_path: &Path,
     timeout: Duration,
 ) -> anyhow::Result<()> {
@@ -3760,7 +1513,7 @@ async fn wait_for_review_recording_daemon_pid_file(
     .await
 }
 
-async fn wait_for_review_recording_daemon_pid_file_with_grace(
+pub(crate) async fn wait_for_review_recording_daemon_pid_file_with_grace(
     pid_file_path: &Path,
     timeout: Duration,
     publication_grace: Duration,
@@ -3822,14 +1575,14 @@ async fn wait_for_review_recording_daemon_pid_file_with_grace(
 }
 
 #[derive(Clone, Debug)]
-struct ReviewRecordingDaemonPaths {
+pub(crate) struct ReviewRecordingDaemonPaths {
     pid_file_path: PathBuf,
     control_sock_path: PathBuf,
     acp_sock_path: PathBuf,
     task_manager_sock_path: PathBuf,
 }
 
-fn review_recording_daemon_paths(run_dir: &Path) -> ReviewRecordingDaemonPaths {
+pub(crate) fn review_recording_daemon_paths(run_dir: &Path) -> ReviewRecordingDaemonPaths {
     let state_dir = run_dir.join("recording-daemon");
     let runtime_dir = review_recording_daemon_runtime_dir(run_dir);
     ReviewRecordingDaemonPaths {
@@ -3860,7 +1613,7 @@ fn review_recording_daemon_paths(run_dir: &Path) -> ReviewRecordingDaemonPaths {
 /// [`crate::session_progress::supervisor_channel_env_for_children`] captures
 /// the pair — the supervising session and the database holding its queue —
 /// before the redirection goes in.
-fn review_recording_daemon_reviewer_env(run_dir: &Path) -> Vec<(OsString, OsString)> {
+pub(crate) fn review_recording_daemon_reviewer_env(run_dir: &Path) -> Vec<(OsString, OsString)> {
     let paths = review_recording_daemon_paths(run_dir);
     let daemon_home_path = review_recording_daemon_home_path(&paths.pid_file_path);
     let daemon_db_path = daemon_home_path.join("daemon.sqlite");
@@ -3902,11 +1655,11 @@ fn review_recording_daemon_reviewer_env(run_dir: &Path) -> Vec<(OsString, OsStri
     env
 }
 
-fn review_recording_task_prompt(reviewer: &str) -> String {
+pub(crate) fn review_recording_task_prompt(reviewer: &str) -> String {
     format!("ah review {reviewer} reviewer")
 }
 
-fn review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
+pub(crate) fn review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
     run_dir: &Path,
     reviewer: &str,
     workspace_provider: Option<&str>,
@@ -3936,7 +1689,7 @@ fn review_recording_daemon_reviewer_env_for_reviewer_with_workspace_provider(
     Ok(env)
 }
 
-fn review_recording_daemon_reviewer_env_for_output_with_workspace_provider(
+pub(crate) fn review_recording_daemon_reviewer_env_for_output_with_workspace_provider(
     output_file: &Path,
     reviewer: &str,
     workspace_provider: Option<&str>,
@@ -3954,14 +1707,14 @@ fn review_recording_daemon_reviewer_env_for_output_with_workspace_provider(
     )
 }
 
-fn review_workspace_provider_requires_vm_launch_urls(workspace_provider: &str) -> bool {
+pub(crate) fn review_workspace_provider_requires_vm_launch_urls(workspace_provider: &str) -> bool {
     matches!(
         workspace_provider.trim(),
         "remote-vm" | "remote-devcontainer"
     )
 }
 
-fn review_recording_vm_launch_env(
+pub(crate) fn review_recording_vm_launch_env(
     pid_file_path: &Path,
 ) -> anyhow::Result<Vec<(OsString, OsString)>> {
     let pid_file = crate::daemon::read_pid_file(pid_file_path).with_context(|| {
@@ -3996,7 +1749,7 @@ fn review_recording_vm_launch_env(
     ])
 }
 
-fn local_review_endpoint_url(
+pub(crate) fn local_review_endpoint_url(
     scheme: &str,
     pid_file_path: &Path,
     endpoint: &crate::daemon::RestEndpoint,
@@ -4041,7 +1794,7 @@ fn local_review_endpoint_url(
     Ok(format!("{scheme}://{host_for_url}:{}", endpoint.port))
 }
 
-fn apply_review_recording_daemon_reviewer_env(
+pub(crate) fn apply_review_recording_daemon_reviewer_env(
     command: &mut Command,
     agent: AgentSoftware,
     env: &[(OsString, OsString)],
@@ -4056,7 +1809,7 @@ fn apply_review_recording_daemon_reviewer_env(
     }
 }
 
-fn review_recording_daemon_runtime_dir(run_dir: &Path) -> PathBuf {
+pub(crate) fn review_recording_daemon_runtime_dir(run_dir: &Path) -> PathBuf {
     let mut hasher = DefaultHasher::new();
     run_dir.hash(&mut hasher);
     let hash = hasher.finish();
@@ -4064,7 +1817,7 @@ fn review_recording_daemon_runtime_dir(run_dir: &Path) -> PathBuf {
     review_recording_daemon_runtime_root().join(name)
 }
 
-fn review_recording_daemon_runtime_root() -> PathBuf {
+pub(crate) fn review_recording_daemon_runtime_root() -> PathBuf {
     #[cfg(unix)]
     {
         PathBuf::from("/tmp")
@@ -4075,11 +1828,11 @@ fn review_recording_daemon_runtime_root() -> PathBuf {
     }
 }
 
-fn review_recording_ah_binary_path(run_dir: &Path) -> PathBuf {
+pub(crate) fn review_recording_ah_binary_path(run_dir: &Path) -> PathBuf {
     run_dir.join("recording-daemon").join(REVIEW_RECORDING_AH_BINARY_NAME)
 }
 
-fn review_run_ah_command(run_dir: &Path) -> anyhow::Result<Command> {
+pub(crate) fn review_run_ah_command(run_dir: &Path) -> anyhow::Result<Command> {
     let private_executable = review_recording_ah_binary_path(run_dir);
     let executable = match fs::symlink_metadata(&private_executable) {
         Ok(metadata) if metadata.file_type().is_file() => private_executable,
@@ -4110,7 +1863,7 @@ fn review_run_ah_command(run_dir: &Path) -> anyhow::Result<Command> {
     )))
 }
 
-fn prepare_review_recording_ah_binary(run_dir: &Path) -> anyhow::Result<PathBuf> {
+pub(crate) fn prepare_review_recording_ah_binary(run_dir: &Path) -> anyhow::Result<PathBuf> {
     // `AH_BIN` is a child-launch contract, not an authority for identifying
     // this process. It can legitimately name an installed activation wrapper
     // inherited by a developer running `target/debug/ah`, and may therefore
@@ -4122,7 +1875,7 @@ fn prepare_review_recording_ah_binary(run_dir: &Path) -> anyhow::Result<PathBuf>
     prepare_review_recording_ah_binary_from_source(&source, run_dir)
 }
 
-fn prepare_review_recording_ah_binary_from_source(
+pub(crate) fn prepare_review_recording_ah_binary_from_source(
     source: &Path,
     run_dir: &Path,
 ) -> anyhow::Result<PathBuf> {
@@ -4182,7 +1935,7 @@ fn prepare_review_recording_ah_binary_from_source(
     Ok(dest)
 }
 
-fn review_recording_daemon_options(
+pub(crate) fn review_recording_daemon_options(
     run_dir: &Path,
 ) -> anyhow::Result<ah_server::client::EnsureDaemonOptions> {
     let executable = prepare_review_recording_ah_binary(run_dir)?;
@@ -4204,7 +1957,9 @@ fn review_recording_daemon_options(
     ))
 }
 
-fn scrub_review_daemon_spawn_env(mut env: Vec<(OsString, OsString)>) -> Vec<(OsString, OsString)> {
+pub(crate) fn scrub_review_daemon_spawn_env(
+    mut env: Vec<(OsString, OsString)>,
+) -> Vec<(OsString, OsString)> {
     env.retain(|(key, _)| {
         !REVIEW_CREDENTIAL_ENV_VARS
             .iter()
@@ -4213,7 +1968,7 @@ fn scrub_review_daemon_spawn_env(mut env: Vec<(OsString, OsString)>) -> Vec<(OsS
     env
 }
 
-fn review_recording_daemon_options_for(
+pub(crate) fn review_recording_daemon_options_for(
     executable: PathBuf,
     log_file: PathBuf,
     pid_file_path: PathBuf,
@@ -4286,12 +2041,16 @@ fn review_recording_daemon_options_for(
     }
 }
 
-fn set_spawn_env_override(env: &mut Vec<(OsString, OsString)>, key: &str, value: &OsStr) {
+pub(crate) fn set_spawn_env_override(
+    env: &mut Vec<(OsString, OsString)>,
+    key: &str,
+    value: &OsStr,
+) {
     env.retain(|(existing, _)| existing != OsStr::new(key));
     env.push((OsString::from(key), value.to_os_string()));
 }
 
-fn review_launcher_executable(env: &[(OsString, OsString)]) -> anyhow::Result<PathBuf> {
+pub(crate) fn review_launcher_executable(env: &[(OsString, OsString)]) -> anyhow::Result<PathBuf> {
     if let Some((_, value)) =
         env.iter().find(|(key, _)| key == OsStr::new(REVIEW_RECORDING_AH_BIN_ENV))
     {
@@ -4302,33 +2061,33 @@ fn review_launcher_executable(env: &[(OsString, OsString)]) -> anyhow::Result<Pa
     std::env::current_exe().context("locating current ah executable")
 }
 
-fn review_recording_daemon_home_path(pid_file_path: &Path) -> PathBuf {
+pub(crate) fn review_recording_daemon_home_path(pid_file_path: &Path) -> PathBuf {
     let parent = pid_file_path.parent().unwrap_or_else(|| Path::new("."));
     parent.join("review-recording-daemon")
 }
 
-fn review_recording_daemon_database_path_for_pid_file(pid_file_path: &Path) -> PathBuf {
+pub(crate) fn review_recording_daemon_database_path_for_pid_file(pid_file_path: &Path) -> PathBuf {
     review_recording_daemon_home_path(pid_file_path).join("daemon.sqlite")
 }
 
-fn review_recording_daemon_database_path(run_dir: &Path) -> PathBuf {
+pub(crate) fn review_recording_daemon_database_path(run_dir: &Path) -> PathBuf {
     let paths = review_recording_daemon_paths(run_dir);
     review_recording_daemon_database_path_for_pid_file(&paths.pid_file_path)
 }
 
-fn review_recording_daemon_database_url_for_pid_file(pid_file_path: &Path) -> String {
+pub(crate) fn review_recording_daemon_database_url_for_pid_file(pid_file_path: &Path) -> String {
     format!(
         "sqlite:{}",
         review_recording_daemon_database_path_for_pid_file(pid_file_path).display()
     )
 }
 
-fn review_recording_daemon_database_url(run_dir: &Path) -> String {
+pub(crate) fn review_recording_daemon_database_url(run_dir: &Path) -> String {
     let paths = review_recording_daemon_paths(run_dir);
     review_recording_daemon_database_url_for_pid_file(&paths.pid_file_path)
 }
 
-fn validate_review_recording_daemon_pid_file(
+pub(crate) fn validate_review_recording_daemon_pid_file(
     pid_file: &crate::daemon::DaemonPidFile,
     pid_file_path: &Path,
 ) -> anyhow::Result<()> {
@@ -4378,7 +2137,7 @@ fn validate_review_recording_daemon_pid_file(
     Ok(())
 }
 
-fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::Result<()> {
+pub(crate) fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -4417,7 +2176,7 @@ fn write_owner_only_file(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::Res
     Ok(())
 }
 
-fn build_launcher_args(
+pub(crate) fn build_launcher_args(
     common: &ReviewCommonArgs,
     prompt_file: &Path,
     repo_root: &Path,
@@ -4451,7 +2210,7 @@ fn build_launcher_args(
 /// the function returns all `None`s and per-launcher resolution takes
 /// over. This keeps the registry from becoming a hard dependency of
 /// every review run.
-async fn resolve_per_reviewer_accounts(
+pub(crate) async fn resolve_per_reviewer_accounts(
     mode: ReviewSubjectKind,
     common: &ReviewCommonArgs,
     reviewers: &[String],
@@ -4537,7 +2296,7 @@ async fn resolve_per_reviewer_accounts(
     Ok(result)
 }
 
-fn effective_review_account_strategy(
+pub(crate) fn effective_review_account_strategy(
     mode: ReviewSubjectKind,
     common: &ReviewCommonArgs,
     configured_strategy: ah_credentials::SelectionStrategy,
@@ -4559,7 +2318,7 @@ fn effective_review_account_strategy(
 /// fan reviewers out across accounts via the scored selection policy and
 /// return a per-reviewer assignment vector. Extracted so the policy
 /// branch is unit-testable without setting up an AccountRegistry on disk.
-fn fan_out_accounts_via_policy(
+pub(crate) fn fan_out_accounts_via_policy(
     agent: &ah_credentials::AgentSoftware,
     reviewers: &[String],
     active_accounts: &[ah_credentials::Account],
@@ -4604,7 +2363,7 @@ fn fan_out_accounts_via_policy(
 /// path does not have to depend on `agent/start.rs` internals — previously it
 /// also carried its own copy of the resolution, which is how the four copies
 /// drifted onto a `/tmp` fallback that is not a real location on Windows.
-fn load_credentials_config() -> anyhow::Result<ah_credentials::CredentialsConfig> {
+pub(crate) fn load_credentials_config() -> anyhow::Result<ah_credentials::CredentialsConfig> {
     let base_config_dir = ah_core::ah_base_config_dir()
         .context("could not determine the Agent Harbor configuration directory")?;
     Ok(ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir))
@@ -4618,17 +2377,68 @@ fn load_credentials_config() -> anyhow::Result<ah_credentials::CredentialsConfig
 /// rest of the host registry. Dropping it removes the projection independently
 /// of reviewer workspace retention.
 #[derive(Debug)]
-struct ReviewCredentialProjection {
+pub(crate) struct ReviewCredentialProjection {
     _temp_dir: tempfile::TempDir,
     storage_path: PathBuf,
 }
 
 impl ReviewCredentialProjection {
-    fn append_to_env(&self, env: &mut Vec<(OsString, OsString)>) {
+    pub(crate) fn append_to_env(&self, env: &mut Vec<(OsString, OsString)>) {
         env.push((
             OsString::from(CREDENTIALS_STORAGE_OVERRIDE_ENV),
             self.storage_path.clone().into_os_string(),
         ));
+    }
+
+    /// Keep the projection past this process, returning the directory that
+    /// [`release_review_credential_projection`] removes.
+    ///
+    /// A review run's steps are separate processes, and a reviewer launched in
+    /// a multiplexer pane outlives the step that launched it, so the projection
+    /// cannot be scoped to one process's `TempDir`. The loop that holds the plan
+    /// releases it once nothing can relaunch that reviewer.
+    pub(crate) fn persist(self) -> PathBuf {
+        self._temp_dir.keep()
+    }
+}
+
+/// The prefix every credential projection directory is created with.
+pub(crate) const REVIEW_CREDENTIAL_PROJECTION_PREFIX: &str = "ah-review-credentials-";
+
+/// Remove a projection [`ReviewCredentialProjection::persist`] kept.
+///
+/// Refuses anything that is not a directory this module would have created —
+/// a direct child of the temporary directory whose name carries
+/// [`REVIEW_CREDENTIAL_PROJECTION_PREFIX`] — so a path handed in by mistake
+/// cannot make this a recursive delete of something else. An already-removed
+/// projection is not an error: releasing twice is what a retried teardown does.
+pub(crate) fn release_review_credential_projection(root: &Path) -> anyhow::Result<()> {
+    let name_ok = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(REVIEW_CREDENTIAL_PROJECTION_PREFIX));
+    let temp = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    let parent_ok = root.parent().is_some_and(|parent| {
+        fs::canonicalize(parent).map(|parent| parent == temp).unwrap_or(false)
+    });
+    anyhow::ensure!(
+        name_ok && parent_ok,
+        "refusing to release {}: it is not a review credential projection",
+        root.display()
+    );
+    match fs::symlink_metadata(root) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            fs::remove_dir_all(root).with_context(|| {
+                format!("removing review credential projection {}", root.display())
+            })
+        }
+        Ok(_) => anyhow::bail!(
+            "refusing to release {}: it is not a directory",
+            root.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error)
+            .with_context(|| format!("inspecting review credential projection {}", root.display())),
     }
 }
 
@@ -4639,7 +2449,7 @@ impl ReviewCredentialProjection {
 /// opaque to the review runner. The normal agent-start path remains responsible
 /// for parsing or decrypting the selected credential after it resolves the
 /// projected account.
-async fn prepare_review_credential_projection(
+pub(crate) async fn prepare_review_credential_projection(
     mode: ReviewSubjectKind,
     common: &ReviewCommonArgs,
     account_override: Option<&str>,
@@ -4688,7 +2498,7 @@ async fn prepare_review_credential_projection(
     })?;
 
     let temp_dir = tempfile::Builder::new()
-        .prefix("ah-review-credentials-")
+        .prefix(REVIEW_CREDENTIAL_PROJECTION_PREFIX)
         .tempdir()
         .context("creating temporary review credential projection")?;
     #[cfg(unix)]
@@ -4736,7 +2546,7 @@ async fn prepare_review_credential_projection(
 /// multi-slot fan-out). When `account_override` is `Some`, it wins over
 /// `common.account`; when both are `None`, no `--account` is forwarded
 /// and the per-launcher resolver picks the account itself.
-fn build_launcher_args_with_account(
+pub(crate) fn build_launcher_args_with_account(
     common: &ReviewCommonArgs,
     prompt_file: &Path,
     repo_root: &Path,
@@ -4828,18 +2638,20 @@ fn build_launcher_args_with_account(
     Ok(args)
 }
 
-fn effective_review_allow_network(common: &ReviewCommonArgs) -> Option<bool> {
+pub(crate) fn effective_review_allow_network(common: &ReviewCommonArgs) -> Option<bool> {
     common.allow_network.or_else(|| (!common.no_sandbox).then_some(true))
 }
 
-fn home_isolation_arg(mode: HomeIsolationMode) -> &'static str {
+pub(crate) fn home_isolation_arg(mode: HomeIsolationMode) -> &'static str {
     match mode {
         HomeIsolationMode::Isolated => "isolated",
         HomeIsolationMode::Host => "host",
     }
 }
 
-fn starting_point_arg(mode: &ah_domain_types::starting_point::StartingPointMode) -> String {
+pub(crate) fn starting_point_arg(
+    mode: &ah_domain_types::starting_point::StartingPointMode,
+) -> String {
     use ah_domain_types::starting_point::StartingPointMode;
 
     match mode {
@@ -4851,19 +2663,19 @@ fn starting_point_arg(mode: &ah_domain_types::starting_point::StartingPointMode)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LauncherCommand {
-    subcommand: &'static str,
-    extra_args: &'static [&'static str],
+pub(crate) struct LauncherCommand {
+    pub(crate) subcommand: &'static str,
+    pub(crate) extra_args: &'static [&'static str],
     // Cap applied to the default `--jobs` when `--working-copy` selects
     // isolation. `None` means "no agent-imposed cap" (use reviewer count).
     // Claude is capped because the bundled Node binary's API client tends
     // to wrap upstream 429s as "ConnectionRefused" once a host runs too
     // many sessions at once (observed during the 2026-05-30 platform
     // security campaign — see review-system-findings.md Bug F).
-    max_default_concurrent: Option<usize>,
+    pub(crate) max_default_concurrent: Option<usize>,
 }
 
-fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
+pub(crate) fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
     let launcher = match agent {
         AgentSoftware::Codex => LauncherCommand {
             subcommand: "codex",
@@ -4970,7 +2782,7 @@ fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<LauncherCommand> {
 /// Every site that needs the id derives it here, so the banner, the report
 /// store, the coordinator branch and the notification cannot disagree about what
 /// a run is called.
-fn review_run_id(run_dir: &Path) -> &str {
+pub(crate) fn review_run_id(run_dir: &Path) -> &str {
     run_dir.file_name().and_then(|name| name.to_str()).unwrap_or("review")
 }
 
@@ -4978,7 +2790,7 @@ fn review_run_id(run_dir: &Path) -> &str {
 ///
 /// One list, used by both the `--verbose` banner and the stored report, so the
 /// two cannot drift.
-fn review_artifact_coordinate_paths(run_dir: &Path) -> Vec<(&'static str, PathBuf)> {
+pub(crate) fn review_artifact_coordinate_paths(run_dir: &Path) -> Vec<(&'static str, PathBuf)> {
     vec![
         ("run directory", run_dir.to_path_buf()),
         ("plan", run_dir.join("parallel-reviewers.json")),
@@ -4988,7 +2800,9 @@ fn review_artifact_coordinate_paths(run_dir: &Path) -> Vec<(&'static str, PathBu
 }
 
 /// Each reviewer's workspace, by reviewer name.
-fn review_workspaces(plans: &[ParallelReviewerRun]) -> std::collections::BTreeMap<String, PathBuf> {
+pub(crate) fn review_workspaces(
+    plans: &[ParallelReviewerRun],
+) -> std::collections::BTreeMap<String, PathBuf> {
     plans
         .iter()
         .map(|plan| (plan.reviewer.clone(), plan.workspace.exec_path.clone()))
@@ -5007,7 +2821,7 @@ fn review_workspaces(plans: &[ParallelReviewerRun]) -> std::collections::BTreeMa
 /// interrupted, or a pane never launched), which is `Cancelled` rather than
 /// `Failed`: reporting a failure for work that never happened is the stale
 /// information this channel exists to remove.
-fn review_worker_verdicts(plans: &[ParallelReviewerRun]) -> Vec<WorkerVerdict> {
+pub(crate) fn review_worker_verdicts(plans: &[ParallelReviewerRun]) -> Vec<WorkerVerdict> {
     plans
         .iter()
         .map(|plan| {
@@ -5038,16 +2852,15 @@ fn review_worker_verdicts(plans: &[ParallelReviewerRun]) -> Vec<WorkerVerdict> {
 /// the directory or file that *is* the thing, never a glob: a glob is where the
 /// previous banner went wrong, because `ah-review-*.json` was correct only for
 /// the in-place working-copy mode and silently empty in every other.
-fn review_artifact_coordinates(
+pub(crate) fn review_artifact_coordinates(
     run_dir: &Path,
-    execution: ReviewExecution,
+    concurrency: usize,
 ) -> Vec<(&'static str, String)> {
     let mut coordinates: Vec<(&'static str, String)> = review_artifact_coordinate_paths(run_dir)
         .into_iter()
         .map(|(label, path)| (label, path.display().to_string()))
         .collect();
-    if execution.concurrent_sessions > 1 && review_uses_multiplexer(std::io::stdout().is_terminal())
-    {
+    if concurrency > 1 && review_uses_multiplexer(std::io::stdout().is_terminal()) {
         coordinates.push((
             "live panes",
             format!(
@@ -5062,12 +2875,12 @@ fn review_artifact_coordinates(
     coordinates
 }
 
-fn review_run_dir(common: &ReviewCommonArgs, repo_root: &Path) -> PathBuf {
+pub(crate) fn review_run_dir(common: &ReviewCommonArgs, repo_root: &Path) -> PathBuf {
     // A detached child is pinned to the directory its launcher already created,
     // registered a session for, and printed the id of. Minting a fresh UUID here
     // would make that id name nothing, which for a detached run — reachable only
     // by its id — is the worst outcome available.
-    if let Some(pinned) = crate::review_detach::detached_child_run_dir() {
+    if let Some(pinned) = crate::detach::detached_child_run_dir() {
         return pinned;
     }
     match &common.output_dir {
@@ -5080,14 +2893,14 @@ fn review_run_dir(common: &ReviewCommonArgs, repo_root: &Path) -> PathBuf {
     }
 }
 
-fn read_review_report(path: &Path) -> anyhow::Result<ReviewReport> {
+pub(crate) fn read_review_report(path: &Path) -> anyhow::Result<ReviewReport> {
     let content = fs::read_to_string(path)
         .with_context(|| format!("failed to read review report {}", path.display()))?;
     serde_json::from_str(&content)
         .with_context(|| format!("failed to parse review report {}", path.display()))
 }
 
-fn format_command_for_display(args: &[String]) -> String {
+pub(crate) fn format_command_for_display(args: &[String]) -> String {
     let mut rendered = String::from("ah");
     for arg in args {
         rendered.push(' ');
@@ -5096,7 +2909,7 @@ fn format_command_for_display(args: &[String]) -> String {
     rendered
 }
 
-fn display_arg(arg: &str) -> String {
+pub(crate) fn display_arg(arg: &str) -> String {
     if arg
         .chars()
         .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | '=' | ':'))
@@ -5107,12 +2920,18 @@ fn display_arg(arg: &str) -> String {
     }
 }
 
-async fn prepare_review_workspace(
+/// Prepare one reviewer's workspace.
+///
+/// `owner_pid` is the process whose liveness keeps a session-owned workspace
+/// (a ZFS clone) alive: the review loop, which outlives the step that prepares
+/// the workspace. `None` leaves it to `ah branch create`'s default, its parent.
+pub(crate) async fn prepare_review_workspace(
     common: &ReviewCommonArgs,
     repo_root: &Path,
     run_dir: &Path,
     reviewer: &str,
     working_copy: WorkingCopyMode,
+    owner_pid: Option<u32>,
 ) -> anyhow::Result<PreparedReviewWorkspace> {
     if matches!(working_copy, WorkingCopyMode::InPlace) {
         let base_commit = read_workspace_head(repo_root);
@@ -5156,6 +2975,12 @@ async fn prepare_review_workspace(
     if common.fs_snapshots != crate::tui::FsSnapshotsType::Auto {
         command.arg("--fs-snapshots").arg(common.fs_snapshots.as_config_str());
     }
+    if let Some(owner) = owner_pid {
+        command.env(
+            crate::rest_branch_cmd::BRANCH_OWNER_PID_ENV,
+            owner.to_string(),
+        );
+    }
 
     let output = command
         .output()
@@ -5194,7 +3019,7 @@ async fn prepare_review_workspace(
 /// Read `git rev-parse HEAD` from a workspace, returning `None` if the call
 /// fails (not a git checkout, missing binary, etc.). Used to record the base
 /// commit a reviewer's branch will be diffed against.
-fn read_workspace_head(workspace: &Path) -> Option<String> {
+pub(crate) fn read_workspace_head(workspace: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(workspace)
@@ -5208,7 +3033,7 @@ fn read_workspace_head(workspace: &Path) -> Option<String> {
     if head.is_empty() { None } else { Some(head) }
 }
 
-fn build_review_multiplexer(
+pub(crate) fn build_review_multiplexer(
     multiplexer: Option<&ReviewMultiplexer>,
 ) -> anyhow::Result<Box<dyn Multiplexer + Send + Sync>> {
     let mux_type = if let Some(mux_type) = multiplexer.and_then(ReviewMultiplexer::to_core_type) {
@@ -5227,7 +3052,7 @@ fn build_review_multiplexer(
         .map_err(|error| anyhow::anyhow!("failed to create review multiplexer: {error}"))
 }
 
-fn launch_parallel_review_panes(
+pub(crate) fn launch_parallel_review_panes(
     mux: &(dyn Multiplexer + Send + Sync),
     run_dir: &Path,
     repo_root: &Path,
@@ -5328,406 +3153,12 @@ fn launch_parallel_review_panes(
     Ok(())
 }
 
-/// Told, per reviewer, the instant that reviewer's agent process exits.
-///
-/// ## Why this exists rather than a batch at the end
-///
-/// A reviewer's child session row used to go terminal only when the whole run
-/// did — one batched write for every child, immediately before the parent
-/// published. That was not laziness: the vocabulary had no value for "this
-/// agent has exited and its workspace clone is still on disk", so a per-exit
-/// write would have had to say either `running` (false about the agent) or
-/// `completed` (false about the clone). Milestone M3 added
-/// `SessionStatus::Finished` for exactly that cell, and this is what carries
-/// it from the three places a reviewer can finish to the one place that writes
-/// the row.
-///
-/// `ah review` runs its reviewers three different ways — sequentially into
-/// this process's stdio, concurrently into per-reviewer log files, and in
-/// multiplexer panes polled through their status files — and "as soon as its
-/// agent exits" has to hold on all three. A `Copy` handle passed down is what
-/// makes adding a fourth runner a thing that cannot silently skip the
-/// transition: the parameter has to be threaded, and an unused one is a
-/// warning.
-///
-/// A `None` registrar (a dry run, or a database that would not open) makes
-/// every call a no-op, so the runners do not branch on it.
-#[derive(Clone, Copy, Default)]
-struct ReviewerExitObserver<'a> {
-    sessions: Option<&'a crate::review_session::ReviewRunSessions>,
-    /// Where the schema gate's retries are recorded, so the run's report can
-    /// state them.
-    ///
-    /// Carried here rather than threaded separately for the reason the session
-    /// handle is: there are three reviewer runners and a fourth would otherwise
-    /// be able to silently skip the accounting, which is the failure M3 built
-    /// this observer to prevent for the exit transition.
-    attempts: Option<&'a ReviewAttemptLedger>,
-}
-
-impl<'a> ReviewerExitObserver<'a> {
-    fn new(
-        sessions: Option<&'a crate::review_session::ReviewRunSessions>,
-        attempts: Option<&'a ReviewAttemptLedger>,
-    ) -> Self {
-        Self { sessions, attempts }
-    }
-
-    /// One reviewer's agent has exited. Its work has ended; its resources have
-    /// not been released, and will not be until the run tears down.
-    async fn work_ended(&self, reviewer: &str) {
-        if let Some(sessions) = self.sessions {
-            sessions.reviewer_work_ended(reviewer).await;
-        }
-    }
-
-    /// The accounting argument [`run_reviewer_schema_gate_recording`] takes for
-    /// one child.
-    fn accounting_for<'b>(&self, reviewer: &'b str) -> Option<(&'b str, &'a ReviewAttemptLedger)> {
-        self.attempts.map(|ledger| (reviewer, ledger))
-    }
-}
-
-async fn wait_for_parallel_reviewers(
-    plans: &[ParallelReviewerRun],
-    exits: ReviewerExitObserver<'_>,
-) -> anyhow::Result<()> {
-    let mut completed = BTreeSet::new();
-    let mut failures = Vec::new();
-    while completed.len() < plans.len() {
-        for plan in plans {
-            if completed.contains(&plan.reviewer) || !plan.status_file.exists() {
-                continue;
-            }
-            let status_text = match fs::read_to_string(&plan.status_file) {
-                Ok(status_text) => status_text,
-                Err(error) => {
-                    failures.push(format!(
-                        "{} reviewer status could not be read from {}: {error}",
-                        plan.reviewer,
-                        plan.status_file.display()
-                    ));
-                    completed.insert(plan.reviewer.clone());
-                    // The file exists (checked above) and could not be read.
-                    // The reviewer has still stopped, so its row must say so
-                    // rather than claim to be running for the rest of time.
-                    exits.work_ended(&plan.reviewer).await;
-                    continue;
-                }
-            };
-            let status_code = status_text.trim().parse::<i32>().unwrap_or(1);
-            completed.insert(plan.reviewer.clone());
-            // The status file exists and has been read, so this reviewer's
-            // agent is gone. Its row says so now, without waiting for the
-            // siblings this loop is still polling.
-            exits.work_ended(&plan.reviewer).await;
-
-            if status_code != 0 {
-                failures.push(format!(
-                    "{} reviewer exited with status {} (workspace {}, status {})",
-                    plan.reviewer,
-                    status_code,
-                    plan.workspace.exec_path.display(),
-                    plan.status_file.display()
-                ));
-                continue;
-            }
-
-            // Gate-then-nudge for the parallel/tmux path. The recorded
-            // launcher exits once its review-specific child wrapper accepts a
-            // stable report and cleans up the no-record agent descendants.
-            // The driver below re-launches `ah <agent>` against the same
-            // workspace + prompt-file with the nudge text appended, which is
-            // the simpler scope-C strategy preferred over converting the
-            // reviewer to a long-lived ACP session.
-            let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
-                reviewer: plan.reviewer.clone(),
-                output_file: plan.output_file.clone(),
-                original_prompt_file: plan.prompt_file.clone(),
-                launcher_args: plan.args.clone(),
-                cwd: plan.workspace.exec_path.clone(),
-                base_commit: plan.workspace.base_commit.clone(),
-                remote_patch_file: plan.remote_patch_file.clone(),
-                agent: plan.agent,
-                recording_env: plan.recording_env.clone(),
-            });
-            let gate = match run_reviewer_schema_gate_recording(
-                &plan.output_file,
-                &mut driver,
-                exits.accounting_for(&plan.reviewer),
-            )
-            .await
-            {
-                Ok(gate) => gate,
-                Err(error) => {
-                    failures.push(format!(
-                        "{} reviewer gate driver failed: {error:#}",
-                        plan.reviewer
-                    ));
-                    continue;
-                }
-            };
-            if let ReviewerGateOutcome::InfrastructureFailure { last_error } = gate.outcome {
-                failures.push(format!(
-                    "{} reviewer exhausted nudge budget ({} retries) without producing a valid report at {}: {last_error}",
-                    plan.reviewer,
-                    REVIEWER_NUDGE_BUDGET,
-                    plan.output_file.display()
-                ));
-                continue;
-            }
-            let report = match read_review_report(&plan.output_file) {
-                Ok(report) => report,
-                Err(error) => {
-                    failures.push(format!(
-                        "{} reviewer did not produce a valid report at {}: {error:#}",
-                        plan.reviewer,
-                        plan.output_file.display()
-                    ));
-                    continue;
-                }
-            };
-            if let Err(error) = validate_review_report(&plan.reviewer, &report) {
-                failures.push(format!(
-                    "{} reviewer report rejected: {error}",
-                    plan.reviewer
-                ));
-                continue;
-            }
-            if let Err(error) = validate_or_apply_reviewer_fix_artifacts(
-                &plan.reviewer,
-                &plan.workspace.exec_path,
-                plan.workspace.base_commit.as_deref(),
-                plan.remote_patch_file.as_deref(),
-                &report,
-            ) {
-                failures.push(format!(
-                    "{} reviewer report rejected: {error}",
-                    plan.reviewer
-                ));
-                continue;
-            }
-            println!(
-                "{} reviewer verdict: {} ({})",
-                plan.reviewer,
-                report.verdict.as_deref().unwrap_or("missing"),
-                plan.output_file.display()
-            );
-            if !report.is_passing() {
-                failures.push(format!(
-                    "{} reviewer failed: {} blocking issue(s), report {}",
-                    plan.reviewer,
-                    report.blocking_issues.len(),
-                    plan.output_file.display()
-                ));
-            }
-        }
-        if completed.len() < plans.len() {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-        }
-    }
-
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        anyhow::bail!("{}", failures.join("\n"));
-    }
-}
-
-async fn run_parallel_review_phase_until_done_or_interrupted<F>(phase: F) -> anyhow::Result<()>
-where
-    F: Future<Output = anyhow::Result<()>>,
-{
-    let mut shutdown_signals = ReviewerShutdownSignals::new()
-        .context("failed to listen for parallel reviewer shutdown signals")?;
-    tokio::pin!(phase);
-    tokio::select! {
-        result = &mut phase => result,
-        interrupt = shutdown_signals.wait() => {
-            let signal_name = match interrupt {
-                Ok(signal_name) => signal_name,
-                Err(err) => {
-                    tracing::debug!(error = %err, "failed to listen for parallel reviewer interrupt");
-                    "unknown shutdown signal"
-                }
-            };
-            Err(ParallelReviewInterrupted { signal_name }.into())
-        }
-    }
-}
-
-#[derive(Debug)]
-struct ParallelReviewInterrupted {
-    signal_name: &'static str,
-}
-
-impl std::fmt::Display for ParallelReviewInterrupted {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "parallel reviewers interrupted by {}", self.signal_name)
-    }
-}
-
-impl std::error::Error for ParallelReviewInterrupted {}
-
-/// Where a directly-launched reviewer's console output goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReviewerConsole {
-    /// Inherit this process's stdio, so the reviewer streams to the terminal.
-    Inherit,
-    /// Redirect to `<run_dir>/ah-review-<reviewer>.log`.
-    ///
-    /// Used when reviewers run without a multiplexer: several at once inheriting
-    /// one stdout interleave into an unreadable transcript, and a supervising
-    /// agent wants the coordinator's own output to stay short.
-    LogFile,
-}
-
-/// Run one prepared reviewer as a child of this process.
-///
-/// Shared by the sequential and concurrent drivers so the failure handling,
-/// gate-then-nudge relaunch, and report validation cannot drift apart.
-async fn run_one_reviewer_directly(
-    plan: &ParallelReviewerRun,
-    console: ReviewerConsole,
-    exits: ReviewerExitObserver<'_>,
-) -> anyhow::Result<()> {
-    println!("\n--- {} reviewer ---", plan.reviewer);
-    println!("{}", format_command_for_display(&plan.args));
-
-    let executable = review_launcher_executable(&plan.recording_env)
-        .context("failed to resolve review launcher ah binary")?;
-    let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
-    command.args(&plan.args).current_dir(&plan.workspace.exec_path);
-    match console {
-        ReviewerConsole::Inherit => {
-            command
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::inherit())
-                .stderr(Stdio::inherit());
-        }
-        ReviewerConsole::LogFile => {
-            // Several reviewers inheriting one stdout interleave into an
-            // unreadable transcript, so give each its own file next to its
-            // status file. stdin is closed rather than inherited: nothing is
-            // there to answer a prompt, and inheriting it lets a reviewer that
-            // asks block forever.
-            let log_path = reviewer_console_log_path(plan);
-            let log = std::fs::File::create(&log_path)
-                .with_context(|| format!("failed to create reviewer log {}", log_path.display()))?;
-            let errors = log.try_clone().with_context(|| {
-                format!(
-                    "failed to duplicate reviewer log handle {}",
-                    log_path.display()
-                )
-            })?;
-            command
-                .stdin(Stdio::null())
-                .stdout(Stdio::from(log))
-                .stderr(Stdio::from(errors));
-        }
-    }
-    apply_review_recording_daemon_reviewer_env(&mut command, plan.agent, &plan.recording_env);
-    let status = run_reviewer_process_with_cancellation_policy(
-        &mut command,
-        &plan.reviewer,
-        &plan.recording_env,
-        reviewer_cancellation_policy_for_plan(plan),
-    )
-    .await?;
-    let status_code = status.status_code();
-    fs::write(&plan.status_file, format!("{status_code}\n"))
-        .with_context(|| format!("failed to write status file {}", plan.status_file.display()))?;
-
-    if !status.success() {
-        let can_validate_stopped_remote_report =
-            status.session_termination_status().is_some() && plan.output_file.exists();
-        if !can_validate_stopped_remote_report {
-            anyhow::bail!(
-                "{} reviewer exited with status {}",
-                plan.reviewer,
-                status.display_code()
-            );
-        }
-        tracing::warn!(
-            reviewer = %plan.reviewer,
-            status = %status.display_code(),
-            report = %plan.output_file.display(),
-            "remote reviewer launcher exited non-zero after session termination; validating collected report without nudging"
-        );
-    }
-
-    // Gate-then-nudge: relaunch the reviewer with a follow-up prompt
-    // up to REVIEWER_NUDGE_BUDGET times when (a) the report fails to
-    // read, (b) the report fails the schema validator, or (c) the
-    // reviewer reported fixes but never committed them. The driver
-    // reuses `plan.args` (the same `ah <agent>` invocation) so the
-    // relaunch sees the same sandbox, VM/devcontainer, home-isolation,
-    // and filesystem snapshot settings as the initial launch.
-    if status.session_termination_status().is_none() {
-        let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
-            reviewer: plan.reviewer.clone(),
-            output_file: plan.output_file.clone(),
-            original_prompt_file: plan.prompt_file.clone(),
-            launcher_args: plan.args.clone(),
-            cwd: plan.workspace.exec_path.clone(),
-            base_commit: plan.workspace.base_commit.clone(),
-            remote_patch_file: plan.remote_patch_file.clone(),
-            agent: plan.agent,
-            recording_env: plan.recording_env.clone(),
-        });
-        let gate = run_reviewer_schema_gate_recording(
-            &plan.output_file,
-            &mut driver,
-            exits.accounting_for(&plan.reviewer),
-        )
-        .await?;
-        if let ReviewerGateOutcome::InfrastructureFailure { last_error } = gate.outcome {
-            anyhow::bail!(
-                "{} reviewer exhausted nudge budget ({} retries) without producing a valid report at {}: {last_error}",
-                plan.reviewer,
-                REVIEWER_NUDGE_BUDGET,
-                plan.output_file.display()
-            );
-        }
-    }
-    let report = read_review_report(&plan.output_file).with_context(|| {
-        format!(
-            "{} reviewer did not produce a valid report at {}",
-            plan.reviewer,
-            plan.output_file.display()
-        )
-    })?;
-    validate_review_report(&plan.reviewer, &report)?;
-    validate_or_apply_reviewer_fix_artifacts(
-        &plan.reviewer,
-        &plan.workspace.exec_path,
-        plan.workspace.base_commit.as_deref(),
-        plan.remote_patch_file.as_deref(),
-        &report,
-    )?;
-    println!(
-        "{} reviewer verdict: {} ({})",
-        plan.reviewer,
-        report.verdict.as_deref().unwrap_or("missing"),
-        plan.output_file.display()
-    );
-    if !report.is_passing() {
-        anyhow::bail!(
-            "{} reviewer failed: {} blocking issue(s), report {}",
-            plan.reviewer,
-            report.blocking_issues.len(),
-            plan.output_file.display()
-        );
-    }
-    Ok(())
-}
-
 /// Environment variable Agent Harbor exports into the shells it spawns for
 /// agents, modelled on Nix's `IN_NIX_SHELL`.
 ///
 /// Its presence means "an agent, not a person, is at this shell", so commands
 /// can drop interface affordances that only a watching human benefits from.
-pub(crate) const IN_AGENT_SHELL_ENV: &str = "IN_AGENT_SHELL";
+pub const IN_AGENT_SHELL_ENV: &str = "IN_AGENT_SHELL";
 
 /// Explicit override for the reviewer multiplexer decision. Truthy skips the
 /// multiplexer, falsy forces it, unset falls through to detection.
@@ -5762,7 +3193,7 @@ pub(crate) fn review_uses_multiplexer(stdout_is_terminal: bool) -> bool {
 /// Truthiness for the override, accepting the spellings an operator or a script
 /// is likely to use. An unrecognised value is treated as truthy, since setting
 /// the variable at all expresses intent — except for the explicit negatives.
-fn env_flag_is_truthy(value: &str) -> bool {
+pub(crate) fn env_flag_is_truthy(value: &str) -> bool {
     !matches!(
         value.trim().to_ascii_lowercase().as_str(),
         "" | "0" | "false" | "no" | "off"
@@ -5773,80 +3204,12 @@ fn env_flag_is_truthy(value: &str) -> bool {
 ///
 /// Next to the status file the coordinator already advertises, so one directory
 /// holds the plan, the logs, the statuses and the reports.
-fn reviewer_console_log_path(plan: &ParallelReviewerRun) -> PathBuf {
+pub(crate) fn reviewer_console_log_path(plan: &ParallelReviewerRun) -> PathBuf {
     plan.status_file.with_extension("log")
 }
 
-/// Reviewers, up to `concurrency` at a time, as direct children with their
-/// output in per-reviewer log files.
-///
-/// This is the no-multiplexer path. Panes exist to be watched; when nothing is
-/// attached to a terminal they are overhead that also makes the run harder to
-/// supervise, because a pane keeps a dead reviewer looking alive.
-async fn run_prepared_reviewers_concurrently(
-    plans: &[ParallelReviewerRun],
-    concurrency: usize,
-    exits: ReviewerExitObserver<'_>,
-) -> anyhow::Result<()> {
-    let concurrency = concurrency.max(1);
-    let mut failures = Vec::new();
-
-    // Chunked, matching the multiplexer path's semantics so switching drivers
-    // does not change how many reviewers run at once.
-    for chunk in plans.chunks(concurrency) {
-        let mut running = Vec::new();
-        for plan in chunk {
-            println!(
-                "  {} -> {}",
-                plan.reviewer,
-                reviewer_console_log_path(plan).display()
-            );
-            running.push(async move {
-                (
-                    plan.reviewer.clone(),
-                    run_one_reviewer_directly(plan, ReviewerConsole::LogFile, exits).await,
-                )
-            });
-        }
-        // Every reviewer in the chunk is awaited even if an earlier one failed:
-        // abandoning the rest would leave their children running with nothing
-        // collecting their status files.
-        for (reviewer, result) in futures_util::future::join_all(running).await {
-            // Per reviewer, as each one's process is reaped, and before the
-            // chunk's other results are even inspected.
-            exits.work_ended(&reviewer).await;
-            if let Err(error) = result {
-                failures.push(format!("{reviewer}: {error:#}"));
-            }
-        }
-    }
-
-    if failures.is_empty() {
-        Ok(())
-    } else {
-        anyhow::bail!("{}", failures.join("\n"))
-    }
-}
-
-/// Reviewers, sequentially, streaming to this process's stdio.
-async fn run_prepared_reviewers_directly(
-    plans: &[ParallelReviewerRun],
-    exits: ReviewerExitObserver<'_>,
-) -> anyhow::Result<()> {
-    for plan in plans {
-        let result = run_one_reviewer_directly(plan, ReviewerConsole::Inherit, exits).await;
-        // Before the `?`, so a reviewer that FAILED still reports that its
-        // work ended. The error is what stops the loop; it is not a reason to
-        // leave the row claiming to run, and this is the arm a sequential run
-        // takes when the first of three reviewers dies.
-        exits.work_ended(&plan.reviewer).await;
-        result?;
-    }
-    Ok(())
-}
-
 #[derive(Debug)]
-enum ReviewerProcessStatus {
+pub(crate) enum ReviewerProcessStatus {
     Exited(ExitStatus),
     ExitedAfterSessionTermination {
         exit_status: ExitStatus,
@@ -5855,14 +3218,14 @@ enum ReviewerProcessStatus {
 }
 
 impl ReviewerProcessStatus {
-    fn success(&self) -> bool {
+    pub(crate) fn success(&self) -> bool {
         match self {
             Self::Exited(status) => status.success(),
             Self::ExitedAfterSessionTermination { exit_status, .. } => exit_status.success(),
         }
     }
 
-    fn status_code(&self) -> i32 {
+    pub(crate) fn status_code(&self) -> i32 {
         match self {
             Self::Exited(status) => status.code().unwrap_or(1),
             Self::ExitedAfterSessionTermination { exit_status, .. } => {
@@ -5871,7 +3234,7 @@ impl ReviewerProcessStatus {
         }
     }
 
-    fn display_code(&self) -> String {
+    pub(crate) fn display_code(&self) -> String {
         match self {
             Self::Exited(status) => {
                 status.code().map_or_else(|| "signal".to_string(), |code| code.to_string())
@@ -5882,7 +3245,7 @@ impl ReviewerProcessStatus {
         }
     }
 
-    fn session_termination_status(&self) -> Option<&SessionStatus> {
+    pub(crate) fn session_termination_status(&self) -> Option<&SessionStatus> {
         match self {
             Self::Exited(_) => None,
             Self::ExitedAfterSessionTermination { session_status, .. } => Some(session_status),
@@ -5891,12 +3254,12 @@ impl ReviewerProcessStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReviewerCancellationPolicy {
+pub(crate) enum ReviewerCancellationPolicy {
     TerminateProcessTree,
     AwaitProcessExit,
 }
 
-async fn run_reviewer_process(
+pub(crate) async fn run_reviewer_process(
     command: &mut Command,
     reviewer: &str,
     recording_env: &[(OsString, OsString)],
@@ -5910,7 +3273,7 @@ async fn run_reviewer_process(
     .await
 }
 
-async fn run_reviewer_process_with_cancellation_policy(
+pub(crate) async fn run_reviewer_process_with_cancellation_policy(
     command: &mut Command,
     reviewer: &str,
     recording_env: &[(OsString, OsString)],
@@ -5984,7 +3347,7 @@ async fn run_reviewer_process_with_cancellation_policy(
 }
 
 #[derive(Debug)]
-struct ReviewCancellationMonitor {
+pub(crate) struct ReviewCancellationMonitor {
     reviewer: String,
     rest_base_url: Option<String>,
     poll_interval: Duration,
@@ -6041,7 +3404,9 @@ impl ReviewCancellationMonitor {
     }
 }
 
-fn review_recording_rest_base_url(recording_env: &[(OsString, OsString)]) -> Option<String> {
+pub(crate) fn review_recording_rest_base_url(
+    recording_env: &[(OsString, OsString)],
+) -> Option<String> {
     let pid_file_path = recording_env
         .iter()
         .find(|(key, _)| key == OsStr::new("AH_DAEMON_PID_FILE"))
@@ -6054,7 +3419,7 @@ fn review_recording_rest_base_url(recording_env: &[(OsString, OsString)]) -> Opt
     Some(format!("http://{}:{}", rest.host, rest.port))
 }
 
-async fn review_session_status_for_prompt(
+pub(crate) async fn review_session_status_for_prompt(
     client: &RestClient,
     prompt: &str,
 ) -> anyhow::Result<Option<SessionStatus>> {
@@ -6072,7 +3437,7 @@ async fn review_session_status_for_prompt(
     ))
 }
 
-fn review_session_status_for_prompt_from_sessions<'a>(
+pub(crate) fn review_session_status_for_prompt_from_sessions<'a>(
     sessions: impl IntoIterator<Item = &'a Session>,
     prompt: &str,
 ) -> Option<SessionStatus> {
@@ -6083,11 +3448,11 @@ fn review_session_status_for_prompt_from_sessions<'a>(
         .map(|session| session.status.clone())
 }
 
-fn review_status_requests_process_termination(status: &SessionStatus) -> bool {
+pub(crate) fn review_status_requests_process_termination(status: &SessionStatus) -> bool {
     matches!(status, SessionStatus::Cancelled | SessionStatus::Stopped)
 }
 
-async fn terminate_reviewer_child(
+pub(crate) async fn terminate_reviewer_child(
     child: &mut tokio::process::Child,
     #[cfg(unix)] process_group_id: Option<libc::pid_t>,
 ) {
@@ -6105,7 +3470,7 @@ async fn terminate_reviewer_child(
 }
 
 #[cfg(unix)]
-struct ReviewerShutdownSignals {
+pub(crate) struct ReviewerShutdownSignals {
     sigint: tokio::signal::unix::Signal,
     sigterm: tokio::signal::unix::Signal,
     sighup: tokio::signal::unix::Signal,
@@ -6131,7 +3496,7 @@ impl ReviewerShutdownSignals {
 }
 
 #[cfg(not(unix))]
-struct ReviewerShutdownSignals;
+pub(crate) struct ReviewerShutdownSignals;
 
 #[cfg(not(unix))]
 impl ReviewerShutdownSignals {
@@ -6145,11 +3510,14 @@ impl ReviewerShutdownSignals {
     }
 }
 
-fn configure_reviewer_stdio(command: &mut Command) {
+pub(crate) fn configure_reviewer_stdio(command: &mut Command) {
     command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
 }
 
-fn pipe_reviewer_output(child: &mut tokio::process::Child, reviewer: &str) -> Vec<JoinHandle<()>> {
+pub(crate) fn pipe_reviewer_output(
+    child: &mut tokio::process::Child,
+    reviewer: &str,
+) -> Vec<JoinHandle<()>> {
     let mut tasks = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         tasks.push(spawn_reviewer_output_copy(
@@ -6168,12 +3536,12 @@ fn pipe_reviewer_output(child: &mut tokio::process::Child, reviewer: &str) -> Ve
     tasks
 }
 
-enum ReviewerOutputStream {
+pub(crate) enum ReviewerOutputStream {
     Stdout,
     Stderr,
 }
 
-fn spawn_reviewer_output_copy<R>(
+pub(crate) fn spawn_reviewer_output_copy<R>(
     mut reader: R,
     reviewer: String,
     stream: ReviewerOutputStream,
@@ -6202,7 +3570,7 @@ where
     })
 }
 
-async fn await_reviewer_output(tasks: Vec<JoinHandle<()>>) {
+pub(crate) async fn await_reviewer_output(tasks: Vec<JoinHandle<()>>) {
     for task in tasks {
         if let Err(err) = task.await {
             tracing::debug!(error = %err, "reviewer output forwarding task failed");
@@ -6211,15 +3579,17 @@ async fn await_reviewer_output(tasks: Vec<JoinHandle<()>>) {
 }
 
 #[cfg(unix)]
-fn configure_reviewer_process_group(command: &mut Command) {
+pub(crate) fn configure_reviewer_process_group(command: &mut Command) {
     command.process_group(0);
 }
 
 #[cfg(not(unix))]
-fn configure_reviewer_process_group(_command: &mut Command) {}
+pub(crate) fn configure_reviewer_process_group(_command: &mut Command) {}
 
 #[cfg(unix)]
-async fn cleanup_reviewer_process_group_after_exit(process_group_id: Option<libc::pid_t>) {
+pub(crate) async fn cleanup_reviewer_process_group_after_exit(
+    process_group_id: Option<libc::pid_t>,
+) {
     let Some(pgid) = process_group_id else {
         return;
     };
@@ -6227,7 +3597,7 @@ async fn cleanup_reviewer_process_group_after_exit(process_group_id: Option<libc
 }
 
 #[cfg(unix)]
-async fn terminate_reviewer_process_group_members(pgid: libc::pid_t) {
+pub(crate) async fn terminate_reviewer_process_group_members(pgid: libc::pid_t) {
     if pgid <= 0 || !reviewer_process_group_exists(pgid) {
         return;
     }
@@ -6250,7 +3620,7 @@ async fn terminate_reviewer_process_group_members(pgid: libc::pid_t) {
 }
 
 #[cfg(unix)]
-async fn wait_for_reviewer_process_group_exit(pgid: libc::pid_t, grace: Duration) {
+pub(crate) async fn wait_for_reviewer_process_group_exit(pgid: libc::pid_t, grace: Duration) {
     let deadline = Instant::now() + grace;
     while reviewer_process_group_exists(pgid) {
         if Instant::now() >= deadline {
@@ -6261,7 +3631,7 @@ async fn wait_for_reviewer_process_group_exit(pgid: libc::pid_t, grace: Duration
 }
 
 #[cfg(unix)]
-fn signal_reviewer_process_group(pgid: libc::pid_t, signal: libc::c_int) {
+pub(crate) fn signal_reviewer_process_group(pgid: libc::pid_t, signal: libc::c_int) {
     if pgid <= 0 {
         return;
     }
@@ -6279,7 +3649,7 @@ fn signal_reviewer_process_group(pgid: libc::pid_t, signal: libc::c_int) {
 }
 
 #[cfg(unix)]
-fn reviewer_process_group_exists(pgid: libc::pid_t) -> bool {
+pub(crate) fn reviewer_process_group_exists(pgid: libc::pid_t) -> bool {
     if pgid <= 0 {
         return false;
     }
@@ -6289,88 +3659,6 @@ fn reviewer_process_group_exists(pgid: libc::pid_t) -> bool {
     }
     let err = std::io::Error::last_os_error();
     !matches!(err.raw_os_error(), Some(libc::ESRCH))
-}
-
-fn archive_review_reports(plans: &[ParallelReviewerRun]) -> anyhow::Result<()> {
-    for plan in plans {
-        if plan.output_file == plan.archived_output_file || !plan.output_file.exists() {
-            continue;
-        }
-        if let Some(parent) = plan.archived_output_file.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create report archive dir {}", parent.display())
-            })?;
-        }
-        let report = fs::read(&plan.output_file).with_context(|| {
-            format!(
-                "failed to read review report {}",
-                plan.output_file.display()
-            )
-        })?;
-        let archived_report = enrich_archived_review_report(&report, plan)?;
-        write_owner_only_file(&plan.archived_output_file, &archived_report).with_context(|| {
-            format!(
-                "failed to archive review report {} to {}",
-                plan.output_file.display(),
-                plan.archived_output_file.display()
-            )
-        })?;
-    }
-    Ok(())
-}
-
-fn enrich_archived_review_report(
-    report: &[u8],
-    plan: &ParallelReviewerRun,
-) -> anyhow::Result<Vec<u8>> {
-    let Ok(mut value) = serde_json::from_slice::<Value>(report) else {
-        return Ok(report.to_vec());
-    };
-    let Some(object) = value.as_object_mut() else {
-        return Ok(report.to_vec());
-    };
-
-    let mut changed = false;
-    if let Some(task_branch) = non_empty(plan.workspace.task_branch.as_deref()) {
-        changed |= set_json_string_if_missing_or_null(object, "branch", task_branch);
-    }
-    if json_field_missing_or_null(object, "commit") {
-        if let Some(head_commit) = read_workspace_head(&plan.workspace.exec_path) {
-            changed |= set_json_string_if_missing_or_null(object, "commit", &head_commit);
-        }
-    }
-    if let Some(base_commit) = non_empty(plan.workspace.base_commit.as_deref()) {
-        changed |= set_json_string_if_missing_or_null(object, "baseCommit", base_commit);
-    }
-
-    if changed {
-        serde_json::to_vec_pretty(&value).context("failed to serialize enriched review report")
-    } else {
-        Ok(report.to_vec())
-    }
-}
-
-fn set_json_string_if_missing_or_null(
-    object: &mut serde_json::Map<String, Value>,
-    key: &str,
-    value: &str,
-) -> bool {
-    if !json_field_missing_or_null(object, key) {
-        return false;
-    }
-    object.insert(key.to_string(), Value::String(value.to_string()));
-    true
-}
-
-fn json_field_missing_or_null(object: &serde_json::Map<String, Value>, key: &str) -> bool {
-    object.get(key).is_none_or(Value::is_null)
-}
-
-fn non_empty(value: Option<&str>) -> Option<&str> {
-    value.and_then(|value| {
-        let value = value.trim();
-        if value.is_empty() { None } else { Some(value) }
-    })
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -6399,26 +3687,18 @@ pub struct ReviewWorkspaceCleanupTarget {
 }
 
 // ---------------------------------------------------------------------------
-// Reviewer branch collection
+// What a reviewer's workspace holds
 // (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.org`)
 //
 // An isolated reviewer workspace may be a materialised COPY of the repository
-// with its OWN `.git` — a ZFS/btrfs clone or an AgentHarborFS branch — and
-// `prepare_task_branch_in_workspace` creates the reviewer's task branch *there*.
-// The caller's repository has never seen those commits, so the coordinator
-// merge below fails with `fatal: bad revision` and teardown then destroys the
-// clone with the fixes inside it. That is not hypothetical: a real security fix
-// was lost this way and survived only because it was extracted by hand with
-// `git format-patch` before the clone was destroyed.
-//
-// In `worktree` mode the omission is invisible, because a `git worktree` shares
-// the parent's object store and the branch is simply already present. Cow
-// overlays present the same interface over a separate object store, so the same
-// code silently stops working.
-//
-// `ah-lib/loops/review-isolation.ts` -> `collectReviewerBranches` is the
-// reference implementation; this is the same step for the Rust loop body, with
-// the same two deliberate properties (see `collect_reviewer_branches`).
+// with its OWN `.git` — a ZFS/btrfs clone or an AgentHarborFS branch — so its
+// commits are commits the caller's repository has never seen until the review
+// loop collects them (`collectBranches` in `ah-lib/loops/review-isolation.ts`,
+// the only implementation since M2 deleted the Rust one that had drifted). A
+// real security fix was lost when that step was missing and teardown destroyed
+// the clone. What stays here is the teardown's side of that contract: a
+// workspace holding a commit the caller lacks is never released
+// ([`review_teardown_decision`]), whoever forgot to collect it.
 // ---------------------------------------------------------------------------
 
 /// One reviewer's collectable work: the workspace it ran in, and the branch its
@@ -6442,179 +3722,10 @@ impl ReviewerBranchToCollect {
     }
 }
 
-/// Why one reviewer's work could not be brought into the caller's repository.
-///
-/// Carries `exec_path` because it is the only thing that makes the failure
-/// recoverable by hand: the commits are still in that workspace until something
-/// destroys it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReviewCollectionFailure {
-    /// Which reviewer's work is still only in its workspace.
-    pub reviewer: String,
-    /// The workspace holding the only copy.
-    pub exec_path: PathBuf,
-    /// What git said.
-    pub detail: String,
-}
-
-/// What collection achieved, per reviewer.
-///
-/// A failure for one reviewer must not abort the others — five reviewers'
-/// fixes are not worth discarding over the sixth's unreachable workspace — but
-/// it must be *recorded*, because a warning in a log nobody reads is how the
-/// original loss stayed quiet. [`ReviewCollectionReport::failure_detail`] is
-/// what the run's error and its `session.finished` event are built from.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ReviewCollectionReport {
-    /// Reviewers whose branch is now in the caller's repository.
-    pub collected: Vec<String>,
-    /// Reviewers whose work is still only in their workspace.
-    pub failures: Vec<ReviewCollectionFailure>,
-}
-
-impl ReviewCollectionReport {
-    /// Whether any reviewer's work was left behind.
-    #[must_use]
-    pub fn failed(&self) -> bool {
-        !self.failures.is_empty()
-    }
-
-    /// One operator-facing message naming every reviewer that was left behind
-    /// and the workspace its commits are still in.
-    #[must_use]
-    pub fn failure_detail(&self) -> Option<String> {
-        if self.failures.is_empty() {
-            return None;
-        }
-        Some(
-            self.failures
-                .iter()
-                .map(|failure| {
-                    format!(
-                        "{}'s branch was not collected from {}: {}",
-                        failure.reviewer,
-                        failure.exec_path.display(),
-                        failure.detail
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-    }
-}
-
-/// Bring every reviewer's commits into the caller's repository as its task
-/// branch, before anything can destroy the workspace holding them.
-///
-/// The narrowest git call that can do it: it creates `refs/heads/<task_branch>`
-/// at the reviewer's HEAD and merges nothing. The coordinator merge still owns
-/// merging.
-///
-/// Two deliberate properties, both inherited from `collectReviewerBranches`:
-///
-/// * A reviewer that committed **nothing** is still collected — it fetches its
-///   own base commit, so its branch exists and merges as a no-op. Omitting it
-///   would make "this reviewer found nothing to fix" and "this reviewer's fetch
-///   failed" the same observation.
-/// * A failure for one reviewer does not abort the others. It is recorded in
-///   the returned report, which the run folds into its terminal state, so a
-///   lost fix fails the run instead of being warned about in a log.
-///
-/// A reviewer whose workspace shares the caller's object store (`worktree`
-/// mode) is already collected the moment it commits, so the fetch is skipped
-/// when the caller's branch already points at the workspace's HEAD. That skip
-/// is an identity check, never a "did it commit anything?" check — the latter is
-/// the property above.
-pub fn collect_reviewer_branches(
-    repo_root: &Path,
-    reviewers: &[ReviewerBranchToCollect],
-) -> ReviewCollectionReport {
-    let mut report = ReviewCollectionReport::default();
-    for reviewer in reviewers {
-        let Some(branch) = reviewer.collectable_branch() else {
-            continue;
-        };
-        match collect_one_reviewer_branch(repo_root, &reviewer.exec_path, branch) {
-            Ok(()) => report.collected.push(reviewer.reviewer.clone()),
-            Err(detail) => report.failures.push(ReviewCollectionFailure {
-                reviewer: reviewer.reviewer.clone(),
-                exec_path: reviewer.exec_path.clone(),
-                detail,
-            }),
-        }
-    }
-    report
-}
-
-/// Collect one reviewer's branch. `Err` carries what to tell the operator.
-fn collect_one_reviewer_branch(
-    repo_root: &Path,
-    exec_path: &Path,
-    branch: &str,
-) -> Result<(), String> {
-    if same_git_checkout(repo_root, exec_path) {
-        // In-place review: the reviewer committed into the caller's own
-        // checkout, so there is nothing to move and a fetch from oneself into a
-        // checked-out branch would be refused.
-        return Ok(());
-    }
-    let workspace_head = read_workspace_head(exec_path).ok_or_else(|| {
-        format!(
-            "could not read HEAD in {}; the workspace is gone or is not a git checkout, so \
-             anything it committed cannot be recovered from here",
-            exec_path.display()
-        )
-    })?;
-    if collected_branch_tip(repo_root, branch).as_deref() == Some(workspace_head.as_str()) {
-        // Shared object store (a `git worktree`): the branch in the caller's
-        // repository *is* the reviewer's HEAD already.
-        return Ok(());
-    }
-
-    let fetch = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["fetch", "--no-tags", "--force"])
-        .arg(exec_path)
-        .arg(format!("HEAD:refs/heads/{branch}"))
-        .output()
-        .map_err(|error| {
-            format!(
-                "failed to run git fetch {} HEAD:refs/heads/{branch}: {error}",
-                exec_path.display()
-            )
-        })?;
-    if !fetch.status.success() {
-        return Err(format!(
-            "git fetch {} HEAD:refs/heads/{branch} failed: {}",
-            exec_path.display(),
-            String::from_utf8_lossy(&fetch.stderr).trim()
-        ));
-    }
-    Ok(())
-}
-
-/// The commit `refs/heads/<branch>` names in `repo_root`, or `None` when the
-/// caller's repository has no such branch.
-fn collected_branch_tip(repo_root: &Path, branch: &str) -> Option<String> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .args(["rev-parse", "--verify", "--quiet"])
-        .arg(format!("refs/heads/{branch}^{{commit}}"))
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let tip = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if tip.is_empty() { None } else { Some(tip) }
-}
-
 /// Whether two paths are the same checkout. Compared through `canonicalize` so
 /// a symlinked or `..`-bearing path is not mistaken for a separate workspace,
 /// falling back to path equality when either path cannot be resolved.
-fn same_git_checkout(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_git_checkout(left: &Path, right: &Path) -> bool {
     match (left.canonicalize(), right.canonicalize()) {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,
@@ -6629,18 +3740,6 @@ impl From<&ReviewWorkspaceCleanupTarget> for ReviewerBranchToCollect {
             task_branch: target.task_branch.clone(),
         }
     }
-}
-
-/// The reviewers whose branches a run has to collect, from its plans.
-fn collection_targets_from_plans(plans: &[ParallelReviewerRun]) -> Vec<ReviewerBranchToCollect> {
-    plans
-        .iter()
-        .map(|plan| ReviewerBranchToCollect {
-            reviewer: plan.reviewer.clone(),
-            exec_path: plan.workspace.exec_path.clone(),
-            task_branch: plan.workspace.task_branch.clone(),
-        })
-        .collect()
 }
 
 /// The step that brings each reviewer's commits into the caller's repository.
@@ -6893,61 +3992,6 @@ impl ReviewNudgeAttempt {
     }
 }
 
-/// Where the reviewer runners record what the schema gate cost, so the run's
-/// report can state it.
-///
-/// ## Why a shared ledger rather than a return value
-///
-/// The gate runs in three different runners — sequential, concurrent and
-/// multiplexer panes — two of which are free functions that return
-/// `anyhow::Result<()>` and whose error is the *only* thing the run sees today.
-/// Threading a count back out of each would mean three different return types
-/// and three call sites deciding how to merge them. A ledger passed down beside
-/// [`ReviewerExitObserver`] (and carried *by* it) means one place records and
-/// one place reads, which is the same argument M1 made for one parentage path.
-///
-/// Interior mutability because the observer is `Copy` and handed to each runner
-/// by value.
-#[derive(Default)]
-pub struct ReviewAttemptLedger {
-    attempts: std::sync::Mutex<Vec<ReviewNudgeAttempt>>,
-}
-
-impl ReviewAttemptLedger {
-    /// Record what one child's schema gate cost.
-    ///
-    /// Replaces an earlier entry for the same child rather than appending, so a
-    /// re-entered chunk reports what the gate last spent rather than a sum of
-    /// two runs that never both happened.
-    pub fn record(&self, child: &str, attempts: usize, nudges_sent: usize, budget: usize) {
-        let Ok(mut known) = self.attempts.lock() else {
-            return;
-        };
-        let entry = ReviewNudgeAttempt {
-            child: child.to_string(),
-            attempts,
-            nudges_sent,
-            budget,
-        };
-        match known.iter_mut().find(|existing| existing.child == child) {
-            Some(existing) => *existing = entry,
-            None => known.push(entry),
-        }
-    }
-
-    /// Everything recorded so far, in the order the children were gated.
-    #[must_use]
-    pub fn snapshot(&self) -> Vec<ReviewNudgeAttempt> {
-        self.attempts.lock().map(|known| known.clone()).unwrap_or_default()
-    }
-
-    /// The report projection of [`Self::snapshot`].
-    #[must_use]
-    pub fn report_attempts(&self) -> Vec<crate::session_report::ReportAttempts> {
-        self.snapshot().iter().map(ReviewNudgeAttempt::to_report).collect()
-    }
-}
-
 /// What a review run has resolved about itself: one state per
 /// [`ReviewPhase`], plus the disposition of its resources.
 ///
@@ -6956,7 +4000,7 @@ impl ReviewAttemptLedger {
 /// [`Self::is_complete`] and [`Self::outcome`] are the only answers, and both
 /// read the whole phase set. The run's session may not reach a terminal state
 /// while [`Self::is_complete`] is false — enforced in
-/// [`crate::review_session::ReviewRunSessions::finish_run_with_phases`], which
+/// [`crate::run_sessions::RunSessions::finish_run_with_phases`], which
 /// is the one method that writes the parent's status, for the same reason the
 /// children ordering is enforced there rather than asked of each caller.
 #[derive(Debug, Clone)]
@@ -7145,15 +4189,16 @@ pub enum ReviewTeardownDecision {
 /// Decide whether one reviewer's workspace may be destroyed.
 ///
 /// Stated as an **invariant on the workspace** rather than as a flag set when
-/// some other step failed. `run_prepared_reviewers` already forced
+/// some other step failed. The Rust loop body this replaced already forced
 /// `--keep-workspaces` when the coordinator merge failed, commented "the
 /// unmerged reviewer commits would otherwise be unrecoverable"; the ZFS clones
 /// were destroyed anyway, and keying teardown on "did a later step fail?" is
 /// why. The only question that decides whether releasing a workspace loses work
 /// is whether the caller's repository already holds what that workspace holds.
 ///
-/// Phrased this way it also pins the ordering [`collect_reviewer_branches`]
-/// depends on: if collection were ever moved after teardown, every reviewer
+/// Phrased this way it also pins the ordering the review loop's collection
+/// step (`collectBranches` in `ah-lib/loops/review-isolation.ts`) depends on:
+/// if collection were ever moved after teardown, every reviewer
 /// that committed would take the `Preserve` branch and the run would say so,
 /// instead of quietly destroying the commits.
 #[must_use]
@@ -7200,7 +4245,7 @@ pub fn review_teardown_decision(
 /// `git rev-parse --verify` is not enough: handed a full 40-hex id it echoes it
 /// back without checking that the repository has the object, so the peeled
 /// `^{commit}` form is what actually answers the question.
-fn repository_has_commit(repo_root: &Path, commit: &str) -> bool {
+pub(crate) fn repository_has_commit(repo_root: &Path, commit: &str) -> bool {
     std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -7251,32 +4296,7 @@ fn repository_has_commit(repo_root: &Path, commit: &str) -> bool {
 /// cleanup commands and the workspace-lifetime cells all name them.
 #[must_use]
 pub fn review_run_owner_marker_path(run_dir: &Path) -> PathBuf {
-    crate::review_detach::owner_marker_path(run_dir)
-}
-
-/// Record this process as the owner of `run_dir` for as long as it lives.
-///
-/// Written once, beside the manifest, before any reviewer is launched.
-fn write_review_run_owner_marker(run_dir: &Path) -> anyhow::Result<()> {
-    write_review_run_owner_marker_for_process(run_dir, std::process::id())
-}
-
-/// Record `pid` as the owner of `run_dir` for as long as that process lives.
-///
-/// The process start time is looked up and recorded with the pid so a recycled
-/// pid cannot make a finished run look live forever — which would turn a safety
-/// rule into a leak.
-///
-/// Taking a pid rather than always meaning "this process" is what makes a
-/// **detached** run safe: the launcher exits immediately, so the owner is its
-/// child, and `crate::review_detach` claims the run directory for that child
-/// before it prints the run's id. See that module's docs for why the claim
-/// happens there and not only in the child.
-pub(crate) fn write_review_run_owner_marker_for_process(
-    run_dir: &Path,
-    pid: u32,
-) -> anyhow::Result<()> {
-    crate::review_detach::write_owner_marker_for_process(run_dir, pid)
+    crate::detach::owner_marker_path(run_dir)
 }
 
 /// Write the owner marker for an arbitrary process. Exposed so a test can build
@@ -7290,14 +4310,7 @@ pub fn write_review_run_owner_marker_for(
     pid: u32,
     start_time: Option<u64>,
 ) -> anyhow::Result<()> {
-    crate::review_detach::write_owner_marker_for(run_dir, pid, start_time)
-}
-
-/// Drop the owner marker once the run has finished with its resources. Purely
-/// hygiene: a marker naming a dead process already reads as "not live", so a
-/// run that is killed before it gets here does not strand anything.
-pub(crate) fn remove_review_run_owner_marker(run_dir: &Path) {
-    crate::review_detach::remove_owner_marker(run_dir)
+    crate::detach::write_owner_marker_for(run_dir, pid, start_time)
 }
 
 /// Whether the process that owns `run_dir` is still running.
@@ -7307,8 +4320,8 @@ pub(crate) fn remove_review_run_owner_marker(run_dir: &Path) {
 /// pid is gone or has been recycled into a different process. Both defaults are
 /// "not live" on purpose: the failure mode of guessing "live" is a workspace
 /// nothing ever reclaims.
-fn review_run_owner_is_alive(run_dir: &Path) -> bool {
-    crate::review_detach::owner_marker_names_a_live_process(run_dir)
+pub(crate) fn review_run_owner_is_alive(run_dir: &Path) -> bool {
+    crate::detach::owner_marker_names_a_live_process(run_dir)
 }
 
 /// One reviewer's sub-session, as far as the lifetime rule is concerned.
@@ -7394,11 +4407,11 @@ pub fn review_run_lifetime(run_dir: &Path, reviewers: &[ReviewerSubSession]) -> 
 /// Where a run records one reviewer's exit status. Mirrors
 /// `build_prepared_review_plans`, so a manifest that predates `statusFile` still
 /// resolves to the file its run has been writing all along.
-fn review_reviewer_status_file(run_dir: &Path, reviewer: &str) -> PathBuf {
+pub(crate) fn review_reviewer_status_file(run_dir: &Path, reviewer: &str) -> PathBuf {
     run_dir.join(format!("ah-review-{reviewer}.status"))
 }
 
-fn review_sub_sessions(
+pub(crate) fn review_sub_sessions(
     run_dir: &Path,
     targets: &[ReviewWorkspaceCleanupTarget],
 ) -> Vec<ReviewerSubSession> {
@@ -7414,7 +4427,7 @@ fn review_sub_sessions(
         .collect()
 }
 
-fn review_cleanup_targets_from_plans(
+pub(crate) fn review_cleanup_targets_from_plans(
     plans: &[ParallelReviewerRun],
 ) -> Vec<ReviewWorkspaceCleanupTarget> {
     plans
@@ -7440,7 +4453,7 @@ fn review_cleanup_targets_from_plans(
 /// This delegates to the same `ah milestone complete` check-then-close logic so
 /// the gate lives in exactly one place; `ah review` is the outer loop's single
 /// close step (implement → review), never a hand-edit of `:status:`.
-async fn review_milestone(args: ReviewMilestoneArgs) -> anyhow::Result<()> {
+pub(crate) async fn review_milestone(args: ReviewMilestoneArgs) -> anyhow::Result<()> {
     let repo_root = git_repo_root()
         .unwrap_or_else(|_| std::env::current_dir().expect("cannot determine current directory"));
     println!(
@@ -7468,7 +4481,7 @@ async fn review_milestone(args: ReviewMilestoneArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn merge_review_run(args: ReviewMergeArgs) -> anyhow::Result<()> {
+pub(crate) async fn merge_review_run(args: ReviewMergeArgs) -> anyhow::Result<()> {
     let repo_root = git_repo_root()?;
     let outcome = merge_review_branches_from_manifest(&repo_root, &args.run_dir).await?;
     match outcome {
@@ -7512,7 +4525,7 @@ async fn merge_review_run(args: ReviewMergeArgs) -> anyhow::Result<()> {
     }
 }
 
-async fn cleanup_review_run(args: ReviewCleanupArgs) -> anyhow::Result<()> {
+pub(crate) async fn cleanup_review_run(args: ReviewCleanupArgs) -> anyhow::Result<()> {
     let repo_root = git_repo_root()?;
     let manifest_path = args.run_dir.join("parallel-reviewers.json");
     let content = fs::read_to_string(&manifest_path)
@@ -7562,13 +4575,13 @@ async fn cleanup_review_run(args: ReviewCleanupArgs) -> anyhow::Result<()> {
 /// belt-and-braces sweep for those orphans; it intentionally only touches
 /// worktrees whose branch starts with `ah-review-` so it never disturbs
 /// unrelated checkouts.
-async fn cleanup_review_orphans(args: ReviewCleanupOrphansArgs) -> anyhow::Result<()> {
+pub(crate) async fn cleanup_review_orphans(args: ReviewCleanupOrphansArgs) -> anyhow::Result<()> {
     let repo_root = git_repo_root()?;
     let root = args.root.unwrap_or_else(|| repo_root.join("target").join("ah-review"));
     cleanup_review_orphans_with_root(&root, &repo_root, args.dry_run).await
 }
 
-async fn cleanup_review_orphans_with_root(
+pub(crate) async fn cleanup_review_orphans_with_root(
     root: &Path,
     repo_root: &Path,
     dry_run: bool,
@@ -7815,7 +4828,9 @@ async fn cleanup_review_orphans_with_root(
 /// List branches prefixed with `ah-review-` that are NOT currently checked
 /// out in any worktree. After phase 2 has removed the orphan worktrees, any
 /// such surviving branches are bare leftovers from an earlier failed cleanup.
-async fn list_review_orphan_bare_branches(repo_root: &Path) -> anyhow::Result<Vec<String>> {
+pub(crate) async fn list_review_orphan_bare_branches(
+    repo_root: &Path,
+) -> anyhow::Result<Vec<String>> {
     let worktree_output = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -7843,7 +4858,7 @@ async fn list_review_orphan_bare_branches(repo_root: &Path) -> anyhow::Result<Ve
         .collect())
 }
 
-async fn delete_review_branch(repo_root: &Path, branch: &str) -> anyhow::Result<()> {
+pub(crate) async fn delete_review_branch(repo_root: &Path, branch: &str) -> anyhow::Result<()> {
     let exists = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -7873,7 +4888,7 @@ async fn delete_review_branch(repo_root: &Path, branch: &str) -> anyhow::Result<
     Ok(())
 }
 
-async fn list_review_branches(repo_root: &Path) -> anyhow::Result<Vec<String>> {
+pub(crate) async fn list_review_branches(repo_root: &Path) -> anyhow::Result<Vec<String>> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -7895,7 +4910,7 @@ async fn list_review_branches(repo_root: &Path) -> anyhow::Result<Vec<String>> {
 }
 
 #[derive(Clone, Debug)]
-struct ReviewOrphanWorktree {
+pub(crate) struct ReviewOrphanWorktree {
     path: PathBuf,
     branch: String,
 }
@@ -7906,7 +4921,7 @@ struct ReviewOrphanWorktree {
 /// function intentionally has no filter parameter: phase 2 must catch
 /// worktrees whose manifest is missing as well as worktrees whose manifest
 /// just failed phase-1 teardown.
-async fn list_review_orphan_worktrees(
+pub(crate) async fn list_review_orphan_worktrees(
     repo_root: &Path,
 ) -> anyhow::Result<Vec<ReviewOrphanWorktree>> {
     let output = Command::new("git")
@@ -7955,7 +4970,7 @@ async fn list_review_orphan_worktrees(
     Ok(orphans)
 }
 
-async fn remove_review_worktree_and_branch(
+pub(crate) async fn remove_review_worktree_and_branch(
     repo_root: &Path,
     entry: &ReviewOrphanWorktree,
 ) -> anyhow::Result<()> {
@@ -8087,7 +5102,7 @@ pub async fn cleanup_review_run_resources(
     }
 }
 
-fn review_window_title(run_dir: &Path) -> String {
+pub(crate) fn review_window_title(run_dir: &Path) -> String {
     format!(
         "ah-review-{}",
         run_dir.file_name().and_then(|name| name.to_str()).unwrap_or("security")
@@ -8097,7 +5112,7 @@ fn review_window_title(run_dir: &Path) -> String {
 /// Stop every reviewer sub-session of this run by closing the multiplexer
 /// windows its panes live in, so that nothing is still writing to a workspace
 /// when the next step releases it.
-async fn stop_review_reviewers(run_dir: &Path, dry_run: bool) -> anyhow::Result<()> {
+pub(crate) async fn stop_review_reviewers(run_dir: &Path, dry_run: bool) -> anyhow::Result<()> {
     let title = review_window_title(run_dir);
     let tmux = match ah_mux::tmux::TmuxMultiplexer::new() {
         Ok(tmux) => tmux,
@@ -8142,7 +5157,7 @@ async fn stop_review_reviewers(run_dir: &Path, dry_run: bool) -> anyhow::Result<
 }
 
 /// Make every workspace of this run outlive this process.
-async fn preserve_review_workspaces_past_this_process(
+pub(crate) async fn preserve_review_workspaces_past_this_process(
     targets: &[ReviewWorkspaceCleanupTarget],
     dry_run: bool,
 ) {
@@ -8177,7 +5192,7 @@ async fn preserve_review_workspaces_past_this_process(
 /// upgrade its lifetime into a hard error would replace a workspace that may
 /// still be destroyed with one that certainly is not reported at all. The
 /// failure is loud enough to act on while the workspace still exists.
-async fn preserve_review_workspace_past_this_process(
+pub(crate) async fn preserve_review_workspace_past_this_process(
     target: &ReviewWorkspaceCleanupTarget,
     dry_run: bool,
 ) {
@@ -8208,7 +5223,7 @@ async fn preserve_review_workspace_past_this_process(
     }
 }
 
-async fn cleanup_review_workspaces(
+pub(crate) async fn cleanup_review_workspaces(
     targets: &[ReviewWorkspaceCleanupTarget],
     repo_root: &Path,
     run_dir: &Path,
@@ -8383,7 +5398,12 @@ pub struct ReviewMergeBranch {
     pub task_branch: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub enum ReviewMergeOutcome {
     /// Every reviewer branch was merged cleanly. The coordinator branch is
     /// `branch` and its HEAD commit (if printed by `git rev-parse HEAD`) is
@@ -8443,12 +5463,12 @@ pub fn review_merge_failure_message(
 }
 
 /// Compute the coordinator branch name for a run dir.
-fn coordinator_branch_for_run(run_dir: &Path) -> String {
+pub(crate) fn coordinator_branch_for_run(run_dir: &Path) -> String {
     let id = run_dir.file_name().and_then(|name| name.to_str()).unwrap_or("review");
     format!("ah-review/{id}")
 }
 
-fn merge_targets_from_plans(plans: &[ParallelReviewerRun]) -> Vec<ReviewMergeBranch> {
+pub(crate) fn merge_targets_from_plans(plans: &[ParallelReviewerRun]) -> Vec<ReviewMergeBranch> {
     plans
         .iter()
         .filter_map(|plan| {
@@ -8460,11 +5480,11 @@ fn merge_targets_from_plans(plans: &[ParallelReviewerRun]) -> Vec<ReviewMergeBra
         .collect()
 }
 
-fn pick_merge_base_commit(plans: &[ParallelReviewerRun]) -> Option<String> {
+pub(crate) fn pick_merge_base_commit(plans: &[ParallelReviewerRun]) -> Option<String> {
     plans.iter().find_map(|plan| plan.workspace.base_commit.clone())
 }
 
-fn coordinator_worktree_path(repo_root: &Path, branch: &str) -> PathBuf {
+pub(crate) fn coordinator_worktree_path(repo_root: &Path, branch: &str) -> PathBuf {
     let safe_branch: String = branch
         .chars()
         .map(|ch| {
@@ -8482,7 +5502,7 @@ fn coordinator_worktree_path(repo_root: &Path, branch: &str) -> PathBuf {
         .join(safe_branch)
 }
 
-fn remove_coordinator_worktree(repo_root: &Path, worktree: &Path) -> anyhow::Result<()> {
+pub(crate) fn remove_coordinator_worktree(repo_root: &Path, worktree: &Path) -> anyhow::Result<()> {
     if !worktree.exists() {
         return Ok(());
     }
@@ -8508,7 +5528,7 @@ fn remove_coordinator_worktree(repo_root: &Path, worktree: &Path) -> anyhow::Res
     );
 }
 
-async fn merge_review_branches_from_plans(
+pub(crate) async fn merge_review_branches_from_plans(
     repo_root: &Path,
     run_dir: &Path,
     plans: &[ParallelReviewerRun],
@@ -8896,8 +5916,8 @@ pub async fn merge_review_branches(
 /// to the coordinator worktree. The resolution *is* the edit to that worktree's
 /// conflicted files, so isolating it would put the resolution somewhere the
 /// merge cannot see.
-struct ReviewLauncherConflictResolver<'a> {
-    common: &'a ReviewCommonArgs,
+pub(crate) struct ReviewLauncherConflictResolver<'a> {
+    pub(crate) common: &'a ReviewCommonArgs,
 }
 
 #[async_trait::async_trait]
@@ -8941,14 +5961,16 @@ impl ReviewConflictResolverAgent for ReviewLauncherConflictResolver<'_> {
 }
 
 /// One line describing what a mode does, for the run banner.
-fn review_loop_summary(mode: LoopMode) -> &'static str {
+pub(crate) fn review_loop_summary(mode: LoopMode) -> &'static str {
     match mode {
         LoopMode::Rigid => "a conflict between reviewers stops the run and is handed to you",
         LoopMode::Smart => {
-            "a conflict between reviewers is resolved by an agent, verified, and landed;              an unverifiable resolution falls back to rigid"
+            "a conflict between reviewers is resolved by an agent, verified, and landed; \
+             an unverifiable resolution falls back to rigid"
         }
         LoopMode::Agentic => {
-            "as smart for the reviewer-conflict decision point; the session-driven review loop              is not implemented yet"
+            "as smart for the reviewer-conflict decision point; the session-driven review loop \
+             is not implemented yet"
         }
         // Refused by `validate_review_loop_mode` before this is ever reached.
         LoopMode::Program => "not available for ah review",
@@ -8968,7 +5990,7 @@ fn review_loop_summary(mode: LoopMode) -> &'static str {
 /// it -- from the wrapper's exit code and the report's `verdict` field, never
 /// from prose -- while the narrative is the reviewer's own words and is
 /// `Trust::External`.
-fn review_conflict_sides(plans: &[ParallelReviewerRun]) -> Vec<ReviewConflictSide> {
+pub(crate) fn review_conflict_sides(plans: &[ParallelReviewerRun]) -> Vec<ReviewConflictSide> {
     plans
         .iter()
         .map(|plan| {
@@ -9026,7 +6048,7 @@ pub fn review_conflict_side(
 }
 
 /// The coordinator worktree's current HEAD, or `None` when it has none.
-fn coordinator_head(worktree: &Path) -> Option<String> {
+pub(crate) fn coordinator_head(worktree: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(worktree)
@@ -9054,7 +6076,7 @@ fn coordinator_head(worktree: &Path) -> Option<String> {
 /// warned about rather than returned, because turning a preserved-branches
 /// outcome into an error would lose the conflict report the caller is about to
 /// print.
-fn restore_conflicted_merge(
+pub(crate) fn restore_conflicted_merge(
     worktree: &Path,
     pre_merge_head: Option<&str>,
     target: &ReviewMergeBranch,
@@ -9121,13 +6143,14 @@ fn restore_conflicted_merge(
 /// prefer the branch name (so `git switch` lands the user back on the
 /// same logical branch); fall back to the raw commit hash when HEAD is
 /// detached.
-#[derive(Debug, Clone)]
-enum OriginalHead {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind", content = "value")]
+pub(crate) enum OriginalHead {
     Branch(String),
     DetachedCommit(String),
 }
 
-fn capture_original_head(repo_root: &Path) -> Option<OriginalHead> {
+pub(crate) fn capture_original_head(repo_root: &Path) -> Option<OriginalHead> {
     let sym = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -9158,20 +6181,23 @@ fn capture_original_head(repo_root: &Path) -> Option<OriginalHead> {
     }
 }
 
-fn original_head_label(original: &OriginalHead) -> String {
+pub(crate) fn original_head_label(original: &OriginalHead) -> String {
     match original {
         OriginalHead::Branch(name) => name.clone(),
         OriginalHead::DetachedCommit(sha) => format!("detached @ {sha}"),
     }
 }
 
-enum RestoreOutcome {
+pub(crate) enum RestoreOutcome {
     Restored(String),
     NoOriginalCaptured,
     Failed(String),
 }
 
-fn restore_original_head(repo_root: &Path, original: Option<&OriginalHead>) -> RestoreOutcome {
+pub(crate) fn restore_original_head(
+    repo_root: &Path,
+    original: Option<&OriginalHead>,
+) -> RestoreOutcome {
     let Some(original) = original else {
         return RestoreOutcome::NoOriginalCaptured;
     };
@@ -9192,7 +6218,7 @@ fn restore_original_head(repo_root: &Path, original: Option<&OriginalHead>) -> R
 /// Manifest-driven merge: read `parallel-reviewers.json` under `run_dir` and
 /// merge every reviewer's `task_branch` into `ah-review/<run-id>`. Used by
 /// `ah review merge <RUN_DIR>` and the standalone re-run path.
-async fn merge_review_branches_from_manifest(
+pub(crate) async fn merge_review_branches_from_manifest(
     repo_root: &Path,
     run_dir: &Path,
 ) -> anyhow::Result<ReviewMergeOutcome> {
@@ -9237,7 +6263,7 @@ async fn merge_review_branches_from_manifest(
     .await
 }
 
-async fn apply_review_completion_policy(
+pub(crate) async fn apply_review_completion_policy(
     repo_root: &Path,
     merge_result: &anyhow::Result<ReviewMergeOutcome>,
     original_head: Option<&OriginalHead>,
@@ -9274,7 +6300,7 @@ async fn apply_review_completion_policy(
     Ok(())
 }
 
-fn current_head_changed_since(
+pub(crate) fn current_head_changed_since(
     repo_root: &Path,
     previous_head: Option<&str>,
 ) -> anyhow::Result<bool> {
@@ -9286,7 +6312,7 @@ fn current_head_changed_since(
     Ok(current != previous)
 }
 
-fn land_coordinator_branch(
+pub(crate) fn land_coordinator_branch(
     repo_root: &Path,
     coordinator_branch: &str,
     original_head: Option<&OriginalHead>,
@@ -9362,7 +6388,7 @@ fn land_coordinator_branch(
     );
 }
 
-async fn push_current_branch(repo_root: &Path) -> anyhow::Result<()> {
+pub(crate) async fn push_current_branch(repo_root: &Path) -> anyhow::Result<()> {
     let branch = current_branch_name(repo_root).with_context(|| {
         format!(
             "cannot push review result from {} because HEAD is detached",
@@ -9404,7 +6430,7 @@ async fn push_current_branch(repo_root: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn current_branch_name(repo_root: &Path) -> Option<String> {
+pub(crate) fn current_branch_name(repo_root: &Path) -> Option<String> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -9422,7 +6448,7 @@ fn current_branch_name(repo_root: &Path) -> Option<String> {
     }
 }
 
-fn unmerged_paths(repo_root: &Path) -> anyhow::Result<Vec<String>> {
+pub(crate) fn unmerged_paths(repo_root: &Path) -> anyhow::Result<Vec<String>> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(repo_root)
@@ -9487,7 +6513,7 @@ fn unmerged_paths(repo_root: &Path) -> anyhow::Result<Vec<String>> {
 // ---------------------------------------------------------------------------
 
 /// Tree entry mode git uses for a submodule pointer (gitlink).
-const GITLINK_TREE_MODE: &str = "160000";
+pub(crate) const GITLINK_TREE_MODE: &str = "160000";
 
 /// One gitlink value that a set of commits would introduce into the
 /// superproject.
@@ -9542,7 +6568,7 @@ impl GitlinkPublication {
 
 /// A refused gitlink together with the context it came from (which reviewer
 /// branch, or which not-yet-published commit).
-struct GitlinkRefusal {
+pub(crate) struct GitlinkRefusal {
     origin: String,
     bump: GitlinkBump,
     verdict: GitlinkPublication,
@@ -9551,7 +6577,7 @@ struct GitlinkRefusal {
 /// Run a read-only git command in `repo` and return stdout, failing with the
 /// command's stderr. `GIT_TERMINAL_PROMPT=0` keeps a partial/promisor clone
 /// from blocking the coordinator on a credential prompt.
-fn run_git_read(repo: &Path, args: &[&str], what: &str) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn run_git_read(repo: &Path, args: &[&str], what: &str) -> anyhow::Result<Vec<u8>> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -9576,7 +6602,7 @@ fn run_git_read(repo: &Path, args: &[&str], what: &str) -> anyhow::Result<Vec<u8
 /// <status>\0<path>\0`, with a second path field for rename/copy statuses. NUL
 /// separation is used instead of the newline form so a submodule path
 /// containing a space, a quote, or a non-ASCII byte cannot be mis-parsed.
-fn parse_raw_gitlink_bumps(raw: &[u8], what: &str) -> anyhow::Result<Vec<GitlinkBump>> {
+pub(crate) fn parse_raw_gitlink_bumps(raw: &[u8], what: &str) -> anyhow::Result<Vec<GitlinkBump>> {
     let text = String::from_utf8_lossy(raw);
     let mut fields = text.split('\0').filter(|field| !field.is_empty());
     let mut bumps = Vec::new();
@@ -9625,7 +6651,7 @@ fn parse_raw_gitlink_bumps(raw: &[u8], what: &str) -> anyhow::Result<Vec<Gitlink
     Ok(bumps)
 }
 
-fn git_merge_base(repo: &Path, first: &str, second: &str) -> Option<String> {
+pub(crate) fn git_merge_base(repo: &Path, first: &str, second: &str) -> Option<String> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -9645,7 +6671,7 @@ fn git_merge_base(repo: &Path, first: &str, second: &str) -> Option<String> {
 /// `base`) so a pointer that moved on the *base* side is never misattributed to
 /// the reviewer; the push guard is what catches an unpublished gitlink that was
 /// already sitting on the invoking branch.
-fn gitlink_bumps_introduced_by_branch(
+pub(crate) fn gitlink_bumps_introduced_by_branch(
     repo: &Path,
     base: &str,
     branch: &str,
@@ -9672,7 +6698,7 @@ fn gitlink_bumps_introduced_by_branch(
 /// Gitlink values `commit` introduces relative to its parents (or the empty
 /// tree for a root commit). `-m` splits merge commits into per-parent diffs so
 /// a pointer that arrived through either side is inspected.
-fn gitlink_bumps_introduced_by_commit(
+pub(crate) fn gitlink_bumps_introduced_by_commit(
     repo: &Path,
     commit: &str,
 ) -> anyhow::Result<Vec<GitlinkBump>> {
@@ -9704,7 +6730,7 @@ fn gitlink_bumps_introduced_by_commit(
 /// ref has never been fetched, it covers the case where the branch is pushed to
 /// a remote other than the configured upstream, and it asks the same "not on
 /// any remote" question the per-submodule check asks.
-fn commits_pending_publication(repo: &Path) -> anyhow::Result<Vec<String>> {
+pub(crate) fn commits_pending_publication(repo: &Path) -> anyhow::Result<Vec<String>> {
     let raw = run_git_read(
         repo,
         ["rev-list", "--reverse", "HEAD", "--not", "--remotes", "--"].as_slice(),
@@ -9721,7 +6747,10 @@ fn commits_pending_publication(repo: &Path) -> anyhow::Result<Vec<String>> {
 /// Decide whether the submodule commit a gitlink points at is fetchable by
 /// anyone else. See the module-section comment above for why reachability is
 /// expressed as `rev-list --count <sha> --not --remotes`.
-fn verify_gitlink_publication(repo_root: &Path, bump: &GitlinkBump) -> GitlinkPublication {
+pub(crate) fn verify_gitlink_publication(
+    repo_root: &Path,
+    bump: &GitlinkBump,
+) -> GitlinkPublication {
     let submodule_dir = repo_root.join(&bump.submodule_path);
     // The submodule must be a repository in its own right. `rev-parse
     // --show-toplevel` is the discriminating probe: for an uninitialized
@@ -9829,7 +6858,7 @@ fn verify_gitlink_publication(repo_root: &Path, bump: &GitlinkBump) -> GitlinkPu
     }
 }
 
-fn format_gitlink_refusals(repo_root: &Path, refusals: &[GitlinkRefusal]) -> String {
+pub(crate) fn format_gitlink_refusals(repo_root: &Path, refusals: &[GitlinkRefusal]) -> String {
     refusals
         .iter()
         .map(|refusal| {
@@ -9861,7 +6890,7 @@ fn format_gitlink_refusals(repo_root: &Path, refusals: &[GitlinkRefusal]) -> Str
 /// (and its workspace, because the coordinator treats a merge failure as a
 /// reason to keep workspaces) intact, so the operator can publish the submodule
 /// commit and re-run `ah review merge <RUN_DIR>`.
-fn ensure_reviewer_gitlinks_published(
+pub(crate) fn ensure_reviewer_gitlinks_published(
     repo_root: &Path,
     base: &str,
     targets: &[ReviewMergeBranch],
@@ -9909,7 +6938,7 @@ fn ensure_reviewer_gitlinks_published(
 /// submodule remote. This repeats the merge-path check by design — the gitlink
 /// can also arrive through a manual merge, a pre-existing local commit, or the
 /// no-branch patch-handoff path that pushes without a coordinator merge.
-fn ensure_pushed_gitlinks_published(repo_root: &Path) -> anyhow::Result<()> {
+pub(crate) fn ensure_pushed_gitlinks_published(repo_root: &Path) -> anyhow::Result<()> {
     let pending = commits_pending_publication(repo_root)?;
     let mut inspected: BTreeSet<(String, String)> = BTreeSet::new();
     let mut refusals: Vec<GitlinkRefusal> = Vec::new();
@@ -9947,7 +6976,7 @@ fn ensure_pushed_gitlinks_published(repo_root: &Path) -> anyhow::Result<()> {
     );
 }
 
-fn build_review_shell_command(
+pub(crate) fn build_review_shell_command(
     args: &[String],
     agent: AgentSoftware,
     cwd: &Path,
@@ -9977,7 +7006,7 @@ fn build_review_shell_command(
     Ok(format!("sh -lc {}", shell_escape(&script)))
 }
 
-fn build_review_shell_script(
+pub(crate) fn build_review_shell_script(
     command: &str,
     cwd: &Path,
     output_file: &Path,
@@ -10030,7 +7059,7 @@ exec ${{SHELL:-sh}}"#,
     ))
 }
 
-fn review_shell_env_unset_prelude(agent: AgentSoftware) -> String {
+pub(crate) fn review_shell_env_unset_prelude(agent: AgentSoftware) -> String {
     review_shell_env_unset_prelude_for(
         REVIEW_CREDENTIAL_ENV_VARS,
         review_preserved_credential_env_vars(agent),
@@ -10038,7 +7067,7 @@ fn review_shell_env_unset_prelude(agent: AgentSoftware) -> String {
     )
 }
 
-fn review_shell_env_prelude(
+pub(crate) fn review_shell_env_prelude(
     agent: AgentSoftware,
     recording_env: &[(OsString, OsString)],
 ) -> anyhow::Result<String> {
@@ -10047,7 +7076,7 @@ fn review_shell_env_prelude(
     Ok(prelude)
 }
 
-fn review_shell_env_export_prelude(
+pub(crate) fn review_shell_env_export_prelude(
     recording_env: &[(OsString, OsString)],
 ) -> anyhow::Result<String> {
     let mut prelude = String::new();
@@ -10075,13 +7104,13 @@ fn review_shell_env_export_prelude(
     Ok(prelude)
 }
 
-fn is_shell_environment_name(value: &str) -> bool {
+pub(crate) fn is_shell_environment_name(value: &str) -> bool {
     let mut bytes = value.bytes();
     bytes.next().is_some_and(|first| first == b'_' || first.is_ascii_alphabetic())
         && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
 }
 
-fn review_shell_path<'a>(path: &'a Path, description: &str) -> anyhow::Result<&'a str> {
+pub(crate) fn review_shell_path<'a>(path: &'a Path, description: &str) -> anyhow::Result<&'a str> {
     path.to_str().with_context(|| {
         format!(
             "{description} path is not valid UTF-8 for the multiplexer command boundary: {:?}",
@@ -10090,7 +7119,7 @@ fn review_shell_path<'a>(path: &'a Path, description: &str) -> anyhow::Result<&'
     })
 }
 
-fn review_shell_env_unset_prelude_for(
+pub(crate) fn review_shell_env_unset_prelude_for(
     keys: &[&str],
     preserved_keys: &[&str],
     is_present: impl Fn(&str) -> bool,
@@ -10106,7 +7135,9 @@ fn review_shell_env_unset_prelude_for(
     prelude
 }
 
-fn review_preserved_credential_env_vars(agent: AgentSoftware) -> &'static [&'static str] {
+pub(crate) fn review_preserved_credential_env_vars(
+    agent: AgentSoftware,
+) -> &'static [&'static str] {
     match agent {
         AgentSoftware::Claude => &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
         AgentSoftware::Codex => &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_API_KEY_FILE"],
@@ -10142,7 +7173,10 @@ fn review_preserved_credential_env_vars(agent: AgentSoftware) -> &'static [&'sta
     }
 }
 
-fn format_executable_command(executable: &Path, args: &[String]) -> anyhow::Result<String> {
+pub(crate) fn format_executable_command(
+    executable: &Path,
+    args: &[String],
+) -> anyhow::Result<String> {
     // Direct `Command` launches preserve an arbitrary platform path as an
     // `OsStr`. Multiplexer backends currently accept a UTF-8 shell command,
     // however, so fail closed here rather than use `Path::display()` and risk
@@ -10161,98 +7195,14 @@ fn format_executable_command(executable: &Path, args: &[String]) -> anyhow::Resu
     Ok(rendered)
 }
 
-fn shell_escape(value: &str) -> String {
+pub(crate) fn shell_escape(value: &str) -> String {
     if value.is_empty() {
         return "''".to_string();
     }
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-/// One entry of `parallel-reviewers.json`.
-///
-/// Typed rather than assembled with `serde_json::json!` because the document has
-/// grown a run-level fact -- the resolved `--loop` mode -- and a hand-built map
-/// is where a field silently stops being written. The names are the ones the
-/// consumers (`ah review cleanup`, `ah review merge`, the orphan sweep) already
-/// read, so the shape is unchanged apart from the addition.
-#[derive(Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReviewManifestEntry {
-    /// The reviewer this entry is about.
-    pub reviewer: String,
-    /// Where it worked.
-    pub workspace: PathBuf,
-    /// The token that releases its workspace.
-    pub cleanup_token: Option<String>,
-    /// The working-copy mode its workspace was prepared with.
-    pub working_copy: String,
-    /// The snapshot provider that prepared it.
-    pub provider: String,
-    /// The branch its commits are on, when it has one.
-    pub task_branch: Option<String>,
-    /// The commit its workspace started from.
-    pub base_commit: Option<String>,
-    /// Its prompt, inside the run directory.
-    pub prompt_file: PathBuf,
-    /// The archived copy of its prompt.
-    pub prompt_archive_file: PathBuf,
-    /// Its machine-readable report.
-    pub report_file: PathBuf,
-    /// The archived copy of its report.
-    pub report_archive_file: PathBuf,
-    /// The patch file a remote reviewer hands back, when it is one.
-    pub remote_patch_file: Option<PathBuf>,
-    /// The file carrying its wrapper exit code.
-    pub status_file: PathBuf,
-    /// The run's resolved `--loop` mode (`specs/Long-Horizon-Task-Execution.md`
-    /// section "Axis A").
-    ///
-    /// A run-level fact on a per-reviewer entry, because the manifest is an
-    /// array and this is the document `ah review` calls its run manifest. It is
-    /// written so an outcome can be attributed to a mode after the fact, which
-    /// is the whole reason the point is selectable.
-    pub loop_mode: String,
-}
-
-fn write_parallel_manifest(
-    run_dir: &Path,
-    plans: &[ParallelReviewerRun],
-    loop_mode: LoopMode,
-) -> anyhow::Result<()> {
-    let manifest = plans
-        .iter()
-        .map(|plan| ReviewManifestEntry {
-            reviewer: plan.reviewer.clone(),
-            workspace: plan.workspace.exec_path.clone(),
-            cleanup_token: plan.workspace.cleanup_token.clone(),
-            working_copy: plan.workspace.working_copy.clone(),
-            provider: plan.workspace.provider.clone(),
-            task_branch: plan.workspace.task_branch.clone(),
-            base_commit: plan.workspace.base_commit.clone(),
-            prompt_file: plan.prompt_file.clone(),
-            prompt_archive_file: plan.archived_prompt_file.clone(),
-            report_file: plan.output_file.clone(),
-            report_archive_file: plan.archived_output_file.clone(),
-            remote_patch_file: plan.remote_patch_file.clone(),
-            status_file: plan.status_file.clone(),
-            loop_mode: loop_mode.as_str().to_string(),
-        })
-        .collect::<Vec<_>>();
-    let path = run_dir.join("parallel-reviewers.json");
-    write_owner_only_file(&path, review_manifest_document(&manifest)?)
-        .with_context(|| format!("failed to write parallel manifest {}", path.display()))
-}
-
-/// Serialize the run manifest.
-///
-/// Split from the write so the run-level facts the document records -- the
-/// resolved `--loop` mode among them -- can be pinned without a live reviewer
-/// fan-out, which needs workspaces and paid agents.
-pub fn review_manifest_document(entries: &[ReviewManifestEntry]) -> anyhow::Result<String> {
-    serde_json::to_string_pretty(entries).context("failed to serialize the review run manifest")
-}
-
-fn get_diff(target: Option<&str>, pathspecs: &[PathBuf]) -> anyhow::Result<String> {
+pub(crate) fn get_diff(target: Option<&str>, pathspecs: &[PathBuf]) -> anyhow::Result<String> {
     if let Some(range) = target {
         return run_git(&["diff", range], pathspecs);
     }
@@ -10270,7 +7220,7 @@ fn get_diff(target: Option<&str>, pathspecs: &[PathBuf]) -> anyhow::Result<Strin
     run_git(&["diff", "HEAD~1..HEAD"], pathspecs)
 }
 
-fn get_diff_stat(target: Option<&str>, pathspecs: &[PathBuf]) -> anyhow::Result<String> {
+pub(crate) fn get_diff_stat(target: Option<&str>, pathspecs: &[PathBuf]) -> anyhow::Result<String> {
     if let Some(range) = target {
         return run_git(&["diff", "--stat", range], pathspecs);
     }
@@ -10288,7 +7238,10 @@ fn get_diff_stat(target: Option<&str>, pathspecs: &[PathBuf]) -> anyhow::Result<
     run_git(&["diff", "--stat", "HEAD~1..HEAD"], pathspecs)
 }
 
-fn changed_files(target: Option<&str>, pathspecs: &[PathBuf]) -> anyhow::Result<Vec<String>> {
+pub(crate) fn changed_files(
+    target: Option<&str>,
+    pathspecs: &[PathBuf],
+) -> anyhow::Result<Vec<String>> {
     if let Some(range) = target {
         return git_lines(&["diff", "--name-only", range], pathspecs);
     }
@@ -10307,7 +7260,7 @@ fn changed_files(target: Option<&str>, pathspecs: &[PathBuf]) -> anyhow::Result<
 }
 
 /// Run a git command and capture stdout.
-fn run_git(args: &[&str], pathspecs: &[PathBuf]) -> anyhow::Result<String> {
+pub(crate) fn run_git(args: &[&str], pathspecs: &[PathBuf]) -> anyhow::Result<String> {
     let output = git_command(args, pathspecs).output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -10316,7 +7269,7 @@ fn run_git(args: &[&str], pathspecs: &[PathBuf]) -> anyhow::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-fn git_lines(args: &[&str], pathspecs: &[PathBuf]) -> anyhow::Result<Vec<String>> {
+pub(crate) fn git_lines(args: &[&str], pathspecs: &[PathBuf]) -> anyhow::Result<Vec<String>> {
     Ok(run_git(args, pathspecs)?
         .lines()
         .map(str::trim)
@@ -10325,7 +7278,7 @@ fn git_lines(args: &[&str], pathspecs: &[PathBuf]) -> anyhow::Result<Vec<String>
         .collect())
 }
 
-fn git_command(args: &[&str], pathspecs: &[PathBuf]) -> std::process::Command {
+pub(crate) fn git_command(args: &[&str], pathspecs: &[PathBuf]) -> std::process::Command {
     let mut command = std::process::Command::new("git");
     command.args(args);
     if !pathspecs.is_empty() {
@@ -10335,7 +7288,7 @@ fn git_command(args: &[&str], pathspecs: &[PathBuf]) -> std::process::Command {
     command
 }
 
-fn git_repo_root() -> anyhow::Result<PathBuf> {
+pub(crate) fn git_repo_root() -> anyhow::Result<PathBuf> {
     let output = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .output()
@@ -10349,15 +7302,15 @@ fn git_repo_root() -> anyhow::Result<PathBuf> {
     ))
 }
 
-fn tracked_files(pathspecs: &[PathBuf]) -> anyhow::Result<Vec<String>> {
+pub(crate) fn tracked_files(pathspecs: &[PathBuf]) -> anyhow::Result<Vec<String>> {
     git_lines(&["ls-files"], pathspecs)
 }
 
-fn normalize_reviewer_name(name: &str) -> String {
+pub(crate) fn normalize_reviewer_name(name: &str) -> String {
     name.trim().replace('_', "-").to_ascii_lowercase()
 }
 
-fn all_reviewer_names() -> Vec<&'static str> {
+pub(crate) fn all_reviewer_names() -> Vec<&'static str> {
     vec![
         "goal-adherence",
         "test-integrity",
@@ -10381,7 +7334,7 @@ fn all_reviewer_names() -> Vec<&'static str> {
     ]
 }
 
-fn reviewer_prompt_names(reviewer: &str) -> Option<Vec<&'static str>> {
+pub(crate) fn reviewer_prompt_names(reviewer: &str) -> Option<Vec<&'static str>> {
     match reviewer {
         "goal-adherence" => Some(vec!["Goal-Adherence-Reviewer"]),
         "test-integrity" => Some(vec!["Test-Integrity-Reviewer"]),
@@ -10411,7 +7364,7 @@ fn reviewer_prompt_names(reviewer: &str) -> Option<Vec<&'static str>> {
     }
 }
 
-fn build_changes_summary(
+pub(crate) fn build_changes_summary(
     target: Option<&str>,
     diff_stat: &str,
     changed_files: &[String],
@@ -10439,7 +7392,7 @@ fn build_changes_summary(
     summary
 }
 
-fn format_path_filter(pathspecs: &[PathBuf]) -> String {
+pub(crate) fn format_path_filter(pathspecs: &[PathBuf]) -> String {
     pathspecs
         .iter()
         .map(|path| path.display().to_string())
@@ -10447,7 +7400,7 @@ fn format_path_filter(pathspecs: &[PathBuf]) -> String {
         .join(", ")
 }
 
-fn format_file_list(files: &[String], byte_limit: usize) -> String {
+pub(crate) fn format_file_list(files: &[String], byte_limit: usize) -> String {
     if files.is_empty() {
         return "(No files listed)\n".to_string();
     }
@@ -10473,82 +7426,153 @@ fn format_file_list(files: &[String], byte_limit: usize) -> String {
     rendered
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReviewSubjectKind {
+/// What an `ah review` run reviews: a diff (`changes`) or the tracked tree
+/// (`codebase`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum ReviewSubjectKind {
     Changes,
     Codebase,
 }
 
+impl ReviewSubjectKind {
+    /// The subcommand spelling.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Changes => "changes",
+            Self::Codebase => "codebase",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
-struct ReviewSubject {
-    kind: ReviewSubjectKind,
-    summary: String,
-    file_list: Vec<String>,
-    diff: Option<String>,
+pub(crate) struct ReviewSubject {
+    pub(crate) kind: ReviewSubjectKind,
+    pub(crate) summary: String,
+    pub(crate) file_list: Vec<String>,
+    pub(crate) diff: Option<String>,
 }
 
 impl ReviewSubject {
-    fn scope_label(&self) -> &'static str {
+    pub(crate) fn scope_label(&self) -> &'static str {
         match self.kind {
             ReviewSubjectKind::Changes => "changed code",
             ReviewSubjectKind::Codebase => "codebase",
         }
     }
 
-    fn is_empty_changeset(&self) -> bool {
+    pub(crate) fn is_empty_changeset(&self) -> bool {
         matches!(self.kind, ReviewSubjectKind::Changes)
             && self.diff.as_deref().is_none_or(|diff| diff.trim().is_empty())
     }
 }
 
 #[derive(Debug, Clone)]
-struct ReviewerPrompt {
-    reviewer: String,
-    body: String,
-    output_file: PathBuf,
+pub(crate) struct ReviewerPrompt {
+    pub(crate) reviewer: String,
+    pub(crate) body: String,
+    pub(crate) output_file: PathBuf,
 }
 
 #[derive(Debug, Clone)]
-struct ReviewerRun {
-    reviewer: String,
-    prompt_file: PathBuf,
-    output_file: PathBuf,
+pub(crate) struct ReviewerRun {
+    pub(crate) reviewer: String,
+    pub(crate) prompt_file: PathBuf,
+    pub(crate) output_file: PathBuf,
 }
 
-#[derive(Debug)]
-struct PreparedReviewWorkspace {
-    exec_path: PathBuf,
-    cleanup_token: Option<String>,
-    working_copy: String,
-    provider: String,
-    task_branch: Option<String>,
+/// Where one reviewer works, as its preparation left it.
+///
+/// Serialized because the loop holds it between steps: a plan travels from
+/// `ah review step prepare` to the loop and back into every later step on
+/// stdin, never through a file a reviewer could rewrite.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PreparedReviewWorkspace {
+    pub(crate) exec_path: PathBuf,
+    pub(crate) cleanup_token: Option<String>,
+    pub(crate) working_copy: String,
+    pub(crate) provider: String,
+    pub(crate) task_branch: Option<String>,
     /// The git commit at HEAD when the workspace was prepared. Used by the
     /// fix-without-commit guard (`validate_workspace_has_commit_for_fixes`)
     /// and by the coordinator merge step to know which range to consider
     /// "the reviewer's commits". Empty when no provider was available.
-    base_commit: Option<String>,
+    pub(crate) base_commit: Option<String>,
 }
 
-#[derive(Debug)]
-struct ParallelReviewerRun {
-    reviewer: String,
-    workspace: PreparedReviewWorkspace,
-    prompt_file: PathBuf,
-    archived_prompt_file: PathBuf,
-    output_file: PathBuf,
-    archived_output_file: PathBuf,
-    remote_patch_file: Option<PathBuf>,
-    status_file: PathBuf,
-    agent: AgentSoftware,
-    args: Vec<String>,
-    command: String,
-    recording_env: Vec<(OsString, OsString)>,
-    /// Owns the temporary selected-account registry for initial execution and
-    /// every schema-gate retry. It is intentionally absent from the manifest.
-    _credential_projection: Option<ReviewCredentialProjection>,
+/// Everything one reviewer's launches, gates and teardown need: a reviewer
+/// plan.
+///
+/// The loop is handed this by `ah review step prepare` and passes it back on
+/// stdin to every step about that reviewer, so the arguments and environment a
+/// reviewer is relaunched with on a nudge are the ones it was planned with and
+/// not whatever a file in a reviewer-writable directory says by then.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ParallelReviewerRun {
+    pub(crate) reviewer: String,
+    pub(crate) workspace: PreparedReviewWorkspace,
+    pub(crate) prompt_file: PathBuf,
+    pub(crate) archived_prompt_file: PathBuf,
+    pub(crate) output_file: PathBuf,
+    pub(crate) archived_output_file: PathBuf,
+    pub(crate) remote_patch_file: Option<PathBuf>,
+    pub(crate) status_file: PathBuf,
+    pub(crate) agent: AgentSoftware,
+    pub(crate) args: Vec<String>,
+    /// The multiplexer pane's shell command, for a prepared reviewer.
+    pub(crate) command: String,
+    #[serde(with = "os_env_pairs")]
+    pub(crate) recording_env: Vec<(OsString, OsString)>,
+    /// The owner-only selected-account registry this reviewer launches with,
+    /// for the initial execution and every schema-gate retry. Released by
+    /// `ah review step release` once the reviewer can no longer be relaunched.
+    /// Intentionally absent from the manifest.
+    pub(crate) credential_projection: Option<PathBuf>,
 }
 
-fn reviewer_cancellation_policy_for_plan(plan: &ParallelReviewerRun) -> ReviewerCancellationPolicy {
+/// Serialize an environment as `[[name, value], …]` of UTF-8 strings.
+///
+/// Fails rather than converting lossily: these values are paths and secrets'
+/// locations, and a mangled one would launch a reviewer pointed somewhere else.
+mod os_env_pairs {
+    use std::ffi::OsString;
+
+    use serde::de::Error as _;
+    use serde::ser::Error as _;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(crate) fn serialize<S: Serializer>(
+        env: &[(OsString, OsString)],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut pairs = Vec::with_capacity(env.len());
+        for (key, value) in env {
+            let key = key.to_str().ok_or_else(|| {
+                S::Error::custom(format!("environment name {key:?} is not UTF-8"))
+            })?;
+            let value = value.to_str().ok_or_else(|| {
+                S::Error::custom(format!("environment value for {key} is not UTF-8"))
+            })?;
+            pairs.push((key, value));
+        }
+        pairs.serialize(serializer)
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<(OsString, OsString)>, D::Error> {
+        let pairs = Vec::<(String, String)>::deserialize(deserializer).map_err(D::Error::custom)?;
+        Ok(pairs
+            .into_iter()
+            .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+            .collect())
+    }
+}
+
+pub(crate) fn reviewer_cancellation_policy_for_plan(
+    plan: &ParallelReviewerRun,
+) -> ReviewerCancellationPolicy {
     if plan.remote_patch_file.is_some() {
         ReviewerCancellationPolicy::AwaitProcessExit
     } else {
@@ -10559,20 +7583,20 @@ fn reviewer_cancellation_policy_for_plan(plan: &ParallelReviewerRun) -> Reviewer
 #[derive(Debug, Deserialize)]
 pub(crate) struct ReviewReport {
     #[allow(dead_code)]
-    summary: Option<String>,
+    pub(crate) summary: Option<String>,
     #[serde(default)]
     #[allow(dead_code)]
-    fixes_applied: Vec<Value>,
+    pub(crate) fixes_applied: Vec<Value>,
     #[serde(default)]
-    blocking_issues: Vec<Value>,
+    pub(crate) blocking_issues: Vec<Value>,
     #[serde(default)]
     #[allow(dead_code)]
-    warnings: Vec<Value>,
-    verdict: Option<String>,
+    pub(crate) warnings: Vec<Value>,
+    pub(crate) verdict: Option<String>,
 }
 
 impl ReviewReport {
-    fn is_passing(&self) -> bool {
+    pub(crate) fn is_passing(&self) -> bool {
         self.blocking_issues.is_empty()
             && self
                 .verdict
@@ -10581,14 +7605,14 @@ impl ReviewReport {
     }
 }
 
-fn validate_review_report(reviewer: &str, report: &ReviewReport) -> anyhow::Result<()> {
+pub(crate) fn validate_review_report(reviewer: &str, report: &ReviewReport) -> anyhow::Result<()> {
     if is_security_reviewer(reviewer) {
         validate_security_review_report(report)?;
     }
     Ok(())
 }
 
-fn workspace_has_commits_since(workspace: &Path, base: &str) -> anyhow::Result<bool> {
+pub(crate) fn workspace_has_commits_since(workspace: &Path, base: &str) -> anyhow::Result<bool> {
     let range = format!("{base}..HEAD");
     let output = std::process::Command::new("git")
         .arg("-C")
@@ -10613,7 +7637,7 @@ fn workspace_has_commits_since(workspace: &Path, base: &str) -> anyhow::Result<b
         .any(|line| !line.trim().is_empty()))
 }
 
-fn apply_collected_remote_patch_if_needed(
+pub(crate) fn apply_collected_remote_patch_if_needed(
     reviewer: &str,
     workspace: &Path,
     base_commit: Option<&str>,
@@ -10675,7 +7699,7 @@ fn apply_collected_remote_patch_if_needed(
     Ok(())
 }
 
-fn validate_remote_patch_handoff_for_fixes(
+pub(crate) fn validate_remote_patch_handoff_for_fixes(
     reviewer: &str,
     base_commit: Option<&str>,
     remote_patch_file: Option<&Path>,
@@ -10709,7 +7733,7 @@ fn validate_remote_patch_handoff_for_fixes(
     Ok(())
 }
 
-fn validate_or_apply_reviewer_fix_artifacts(
+pub(crate) fn validate_or_apply_reviewer_fix_artifacts(
     reviewer: &str,
     workspace: &Path,
     base_commit: Option<&str>,
@@ -10750,7 +7774,7 @@ fn validate_or_apply_reviewer_fix_artifacts(
 ///
 /// Returns an error whose message names the missing commit and the
 /// workspace path when the gate triggers.
-fn validate_workspace_has_commit_for_fixes(
+pub(crate) fn validate_workspace_has_commit_for_fixes(
     reviewer: &str,
     workspace: &Path,
     base_commit: Option<&str>,
@@ -10783,7 +7807,7 @@ fn validate_workspace_has_commit_for_fixes(
 /// the spec-style nudge for the fix-without-commit case (distinct from the
 /// schema-validation nudge in `format_reviewer_nudge`).
 #[allow(dead_code)]
-fn format_fix_without_commit_nudge(reviewer: &str, workspace: &Path) -> String {
+pub(crate) fn format_fix_without_commit_nudge(reviewer: &str, workspace: &Path) -> String {
     format!(
         "System Error: The fixes you describe in `fixes_applied` are not present as a git commit in your workspace ({}). \
          Stage them and run `git commit -m 'review({reviewer}): <summary>'` before re-writing the report.",
@@ -10816,7 +7840,7 @@ fn format_fix_without_commit_nudge(reviewer: &str, workspace: &Path) -> String {
 ///   - `base_commit` is `None` (no-op for non-git modes, matching
 ///     `validate_workspace_has_commit_for_fixes`), OR
 ///   - every claimed path appears in the workspace's real diff.
-fn validate_workspace_changed_paths_for_fixes(
+pub(crate) fn validate_workspace_changed_paths_for_fixes(
     reviewer: &str,
     workspace: &Path,
     base_commit: Option<&str>,
@@ -10843,7 +7867,7 @@ fn validate_workspace_changed_paths_for_fixes(
     );
 }
 
-fn claimed_fix_paths(report: &ReviewReport) -> Vec<String> {
+pub(crate) fn claimed_fix_paths(report: &ReviewReport) -> Vec<String> {
     let mut claimed_paths = Vec::new();
     for fix in &report.fixes_applied {
         if let Some(path) = fix.get("path").and_then(Value::as_str) {
@@ -10862,11 +7886,11 @@ fn claimed_fix_paths(report: &ReviewReport) -> Vec<String> {
 /// emits on every platform, so comparisons against the changed-paths set are
 /// not tripped by a purely cosmetic separator mismatch when a report authored
 /// on Windows arrives with backslash separators.
-fn normalize_claimed_path_for_comparison(claimed: &str) -> String {
+pub(crate) fn normalize_claimed_path_for_comparison(claimed: &str) -> String {
     claimed.replace('\\', "/")
 }
 
-fn missing_claimed_fix_paths(
+pub(crate) fn missing_claimed_fix_paths(
     workspace: &Path,
     base: &str,
     report: &ReviewReport,
@@ -10905,7 +7929,7 @@ fn missing_claimed_fix_paths(
 /// Run `git diff --name-only <base>..HEAD` and return the set of paths it
 /// reports. Submodule pointer bumps surface as a single entry whose name is
 /// the submodule directory.
-fn collect_workspace_changed_paths(
+pub(crate) fn collect_workspace_changed_paths(
     workspace: &Path,
     base: &str,
 ) -> anyhow::Result<BTreeSet<String>> {
@@ -10936,7 +7960,7 @@ fn collect_workspace_changed_paths(
 }
 
 #[derive(Debug, PartialEq)]
-enum SubmodulePathStatus {
+pub(crate) enum SubmodulePathStatus {
     /// The claimed path lives under a submodule whose pointer moved AND the
     /// path appears in the submodule's own `<subbase>..<subhead>` diff.
     PresentInSubmoduleDiff,
@@ -10958,7 +7982,7 @@ enum SubmodulePathStatus {
 /// then verifies `<rest>` shows up in the checked-out submodule's
 /// `<subbase>..HEAD` diff. This is the submodule-aware branch of the
 /// hallucination guard.
-fn claimed_path_inside_changed_submodule(
+pub(crate) fn claimed_path_inside_changed_submodule(
     workspace: &Path,
     superbase: &str,
     claimed: &str,
@@ -11042,7 +8066,7 @@ fn claimed_path_inside_changed_submodule(
     }
 }
 
-fn read_git_head(repo: &Path) -> anyhow::Result<Option<String>> {
+pub(crate) fn read_git_head(repo: &Path) -> anyhow::Result<Option<String>> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(repo)
@@ -11063,7 +8087,7 @@ fn read_git_head(repo: &Path) -> anyhow::Result<Option<String>> {
 /// Read the SHA the superproject's tree at `treeish` records for the gitlink
 /// at `sub_dir`. Returns `Ok(None)` when the entry exists but is not a
 /// gitlink (mode 160000), and an error if the git invocation itself fails.
-fn read_submodule_sha(
+pub(crate) fn read_submodule_sha(
     workspace: &Path,
     treeish: &str,
     sub_dir: &str,
@@ -11103,7 +8127,7 @@ fn read_submodule_sha(
 /// each claimed-but-missing path verbatim and gives the reviewer the two
 /// recovery paths spelled out in Issue G.
 #[allow(dead_code)]
-fn format_hallucination_nudge(
+pub(crate) fn format_hallucination_nudge(
     reviewer: &str,
     workspace: &Path,
     missing_paths: &[String],
@@ -11118,11 +8142,11 @@ fn format_hallucination_nudge(
     )
 }
 
-fn is_security_reviewer(reviewer: &str) -> bool {
+pub(crate) fn is_security_reviewer(reviewer: &str) -> bool {
     reviewer == "security" || reviewer.starts_with("security-")
 }
 
-fn validate_security_review_report(report: &ReviewReport) -> anyhow::Result<()> {
+pub(crate) fn validate_security_review_report(report: &ReviewReport) -> anyhow::Result<()> {
     if !report.is_passing() {
         return Ok(());
     }
@@ -11142,7 +8166,7 @@ fn validate_security_review_report(report: &ReviewReport) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn security_fix_verification_is_strong(verification: &str) -> bool {
+pub(crate) fn security_fix_verification_is_strong(verification: &str) -> bool {
     let normalized = verification.to_ascii_lowercase();
     if normalized.trim().is_empty() {
         return false;
@@ -11206,34 +8230,18 @@ fn security_fix_verification_is_strong(verification: &str) -> bool {
 // without spawning a real agent.
 // ---------------------------------------------------------------------------
 
-/// Maximum number of nudges sent to a reviewer when its end-of-turn output
-/// fails schema validation.
-///
-/// Cited from `specs/Long-Horizon-Task-Execution.md:1916` ("up to a
-/// configured limit (e.g., 3 retries)"). Do not change this constant without
-/// also updating the spec — the matching test
-/// `reviewer_gate_marks_infrastructure_failure_after_three_failed_retries`
-/// pins the budget at three.
-///
-/// The `#[allow(dead_code)]` annotation is intentional: the constant and
-/// its surrounding `run_reviewer_schema_gate` / `ReviewerGateDriver` are
-/// consumed today only by the gate-then-nudge unit tests in `mod tests`.
-/// The production call sites (`run_single_reviewer`,
-/// `run_prepared_reviewers_directly`, `wait_for_parallel_reviewers`) carry a
-/// `TODO Bonus: gate-then-nudge` comment explaining why wiring is staged: it
-/// needs the foreground reviewer launcher promoted to a long-lived ACP
-/// session before nudges can survive the wrapper script's process kill.
-#[allow(dead_code)]
-pub(crate) const REVIEWER_NUDGE_BUDGET: usize = 3;
-
 /// Exact nudge text mandated by
-/// `specs/Long-Horizon-Task-Execution.md:1915`. The reviewer agent must
+/// `specs/Long-Horizon-Task-Execution.md:1915`, delivered by
+/// [`deliver_reviewer_nudge`]. (How many nudges a reviewer is worth — three,
+/// per the spec's "up to a configured limit (e.g., 3 retries)" — is the review
+/// loop's decision: `REVIEWER_NUDGE_BUDGET` in
+/// `ah-lib/loops/review-fan-out.ts`.) The reviewer agent must
 /// receive this verbatim (modulo `${output_file}` and `<ValidationErrors>`
 /// substitution) so it can act on a predictable signal. Using `concat!` keeps
 /// the source close to the spec text and makes accidental rewording fail at
 /// compile time.
 #[allow(dead_code)]
-fn format_reviewer_nudge(output_file: &Path, validation_errors: &str) -> String {
+pub(crate) fn format_reviewer_nudge(output_file: &Path, validation_errors: &str) -> String {
     // NOTE: keep this string in lockstep with the spec quote. The
     // gate-then-nudge unit tests substring-match "System Error" and
     // "valid JSON" to detect regressions.
@@ -11248,14 +8256,14 @@ fn format_reviewer_nudge(output_file: &Path, validation_errors: &str) -> String 
         .replace("{validation_errors}", validation_errors)
 }
 
-const REVIEWER_NUDGE_CONTEXT_MAX_BYTES: usize = 16 * 1024;
+pub(crate) const REVIEWER_NUDGE_CONTEXT_MAX_BYTES: usize = 16 * 1024;
 
-fn reviewer_nudge_backup_path(path: &Path, attempt: usize) -> PathBuf {
+pub(crate) fn reviewer_nudge_backup_path(path: &Path, attempt: usize) -> PathBuf {
     let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("artifact");
     path.with_file_name(format!("{file_name}.attempt-{attempt}.before-nudge"))
 }
 
-fn backup_existing_reviewer_artifact(
+pub(crate) fn backup_existing_reviewer_artifact(
     path: &Path,
     attempt: usize,
 ) -> anyhow::Result<Option<PathBuf>> {
@@ -11281,7 +8289,10 @@ fn backup_existing_reviewer_artifact(
     }
 }
 
-fn read_text_artifact_excerpt(path: &Path, max_bytes: usize) -> anyhow::Result<Option<String>> {
+pub(crate) fn read_text_artifact_excerpt(
+    path: &Path,
+    max_bytes: usize,
+) -> anyhow::Result<Option<String>> {
     match fs::read(path) {
         Ok(bytes) => {
             let truncated = bytes.len() > max_bytes;
@@ -11304,7 +8315,7 @@ fn read_text_artifact_excerpt(path: &Path, max_bytes: usize) -> anyhow::Result<O
     }
 }
 
-fn format_reviewer_nudge_attempt_context(
+pub(crate) fn format_reviewer_nudge_attempt_context(
     output_file: &Path,
     output_backup: Option<&Path>,
     previous_report: Option<&str>,
@@ -11355,374 +8366,295 @@ fn format_reviewer_nudge_attempt_context(
     context
 }
 
-/// Outcome of running the reviewer schema gate.
-#[derive(Debug, PartialEq)]
-#[allow(dead_code)]
-pub(crate) enum ReviewerGateOutcome {
-    /// The reviewer produced a valid (schema-compliant) report — either on
-    /// the initial turn or on one of the retry turns within the budget.
-    Pass,
-    /// The reviewer failed schema validation on every turn up to and
-    /// including the final retry. Per spec this is reported as an
-    /// *infrastructure failure*, not a content-level failed verdict.
-    InfrastructureFailure {
-        /// Validation error from the final attempt (the most recent
-        /// `<ValidationErrors>` substitution that was nudged with).
-        last_error: String,
-    },
-}
+// ---------------------------------------------------------------------------
+// One reviewer, one step at a time
+//
+// The loop decides how many reviewers run at once, in which order, when one is
+// nudged, how many nudges it is worth and what a failure means for the run
+// (`ah-lib/loops/review-fan-out.ts`). These are the single mechanical steps it
+// composes: launch the reviewer once, read and judge its report once, deliver
+// one nudge, accept a report — the parts that need the recording environment,
+// the process-group handling and the fix-artifact gates, and that therefore
+// have to stay with them.
+// ---------------------------------------------------------------------------
 
-/// Pluggable driver injected into the gate so that the retry loop is unit
-/// testable without spawning a real ACP session. Production wiring delivers
-/// nudges via `LocalTaskManager::send_prompt` (which fans out to the agent's
-/// `SendPrompt` subscriber → ACP `session/prompt`) and waits on the wrapper
-/// script's `*.status` file for end-of-turn signals.
-#[async_trait::async_trait]
-#[allow(dead_code)]
-pub(crate) trait ReviewerGateDriver: Send {
-    /// Read and validate the current contents of the reviewer's output file.
+/// Where a directly launched reviewer's console output goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum ReviewerConsole {
+    /// Forward to this process's stdio, so the reviewer streams to the
+    /// terminal.
+    Inherit,
+    /// Redirect to the log beside the reviewer's status file.
     ///
-    /// `Ok(report)` means the file exists and parses as a schema-compliant
-    /// review report. `Err(msg)` means either the file is missing, the JSON
-    /// is malformed, or the schema check rejected it; `msg` is interpolated
-    /// into the `<ValidationErrors>` slot of the spec-mandated nudge.
-    async fn read_and_validate(&mut self) -> Result<ReviewReport, String>;
-
-    /// Deliver the spec-mandated nudge to the live reviewer session and
-    /// block until the agent ends its *next* turn (so the gate can re-read
-    /// the output file and check whether the nudge worked).
-    async fn nudge_and_await_next_turn(&mut self, prompt: &str) -> anyhow::Result<()>;
+    /// Used when several reviewers run at once without a multiplexer: several
+    /// at once on one stdout interleave into an unreadable transcript, and a
+    /// supervising agent wants the coordinator's own output to stay short.
+    LogFile,
 }
 
-/// What one reviewer's schema gate did, and what it cost.
+/// Launch one reviewer once and wait for it, recording its exit status.
 ///
-/// The cost is returned rather than logged because M7's third deliverable is
-/// that attempt counts are first-class in `ah session report` and `show`: a run
-/// that took 2h21m and made four attempts against `REVIEWER_NUDGE_BUDGET` told
-/// its caller neither number, so a slow reviewer and a retried one were the
-/// same observation. A count that lives only in a `println!` leaves the two
-/// surfaces nothing to agree on.
-#[derive(Debug, PartialEq)]
-pub(crate) struct ReviewerGateRun {
-    /// Whether a valid report was ever produced.
-    pub(crate) outcome: ReviewerGateOutcome,
-    /// Reads-and-validates, including the first one. `1` is a reviewer that got
-    /// it right first time; `1 + REVIEWER_NUDGE_BUDGET` is one that exhausted
-    /// the budget.
-    pub(crate) attempts: usize,
-    /// Nudges actually delivered, which is `attempts - 1`.
-    pub(crate) nudges_sent: usize,
-    /// The budget they were spent against, carried with them so a reader is
-    /// told how close the run came rather than being expected to know the
-    /// constant.
-    pub(crate) budget: usize,
-}
+/// The header and command line are printed first, exactly as an operator has
+/// always seen them. The status file is written for every exit — it is the
+/// run's own statement that this sub-session has stopped, which the lifetime
+/// rule (`review_run_lifetime`) and the multiplexer path both read.
+pub(crate) async fn launch_reviewer_once(
+    plan: &ParallelReviewerRun,
+    console: ReviewerConsole,
+) -> anyhow::Result<ReviewerProcessStatus> {
+    println!("\n--- {} reviewer ---", plan.reviewer);
+    println!("{}", format_command_for_display(&plan.args));
 
-/// Drive the gate-then-nudge retry loop for a single reviewer.
-///
-/// This is the function that replaces the historical `bail!`-on-first-failure
-/// behavior of `run_prepared_reviewers_directly` / `wait_for_parallel_reviewers`.
-/// Callers wire it up with a `ReviewerGateDriver` impl that knows how to read
-/// the workspace report file and how to dispatch a `SendPrompt` over ACP.
-#[allow(dead_code)]
-pub(crate) async fn run_reviewer_schema_gate(
-    output_file: &Path,
-    driver: &mut dyn ReviewerGateDriver,
-) -> anyhow::Result<ReviewerGateRun> {
-    run_reviewer_schema_gate_recording(output_file, driver, None).await
-}
-
-/// [`run_reviewer_schema_gate`], writing what it spends into `accounting` as it
-/// spends it.
-///
-/// ## Why it records as it goes rather than returning the total
-///
-/// Because the run that motivated the count never reached a return. The filed
-/// defect's reviewer failed on nudge **delivery** — "failed to deliver
-/// schema-validation nudge to reviewer session (attempt 1)" — which propagates
-/// out of here with `?`, so a count carried only in the success value would be
-/// zero for exactly the run whose retries a caller most needs to see. The
-/// ledger is written before each nudge is awaited and again after each
-/// validation, so whatever the gate did survives however it ended.
-///
-/// `accounting` is the child's name and the run's ledger. `None` for the unit
-/// tests, which assert the arithmetic rather than the wiring.
-pub(crate) async fn run_reviewer_schema_gate_recording(
-    output_file: &Path,
-    driver: &mut dyn ReviewerGateDriver,
-    accounting: Option<(&str, &ReviewAttemptLedger)>,
-) -> anyhow::Result<ReviewerGateRun> {
-    let mut last_error = String::new();
-    let mut nudges_sent = 0usize;
-    let record = |attempts: usize, nudges_sent: usize| {
-        if let Some((child, ledger)) = accounting {
-            ledger.record(child, attempts, nudges_sent, REVIEWER_NUDGE_BUDGET);
+    let executable = review_launcher_executable(&plan.recording_env)
+        .context("failed to resolve review launcher ah binary")?;
+    let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
+    command.args(&plan.args).current_dir(&plan.workspace.exec_path);
+    match console {
+        ReviewerConsole::Inherit => {
+            command
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
         }
+        ReviewerConsole::LogFile => {
+            // stdin is closed rather than inherited: nothing is there to answer
+            // a prompt, and inheriting it lets a reviewer that asks block
+            // forever.
+            let log_path = reviewer_console_log_path(plan);
+            let log = std::fs::File::create(&log_path)
+                .with_context(|| format!("failed to create reviewer log {}", log_path.display()))?;
+            let errors = log.try_clone().with_context(|| {
+                format!(
+                    "failed to duplicate reviewer log handle {}",
+                    log_path.display()
+                )
+            })?;
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log))
+                .stderr(Stdio::from(errors));
+        }
+    }
+    apply_review_recording_daemon_reviewer_env(&mut command, plan.agent, &plan.recording_env);
+    let status = run_reviewer_process_with_cancellation_policy(
+        &mut command,
+        &plan.reviewer,
+        &plan.recording_env,
+        reviewer_cancellation_policy_for_plan(plan),
+    )
+    .await;
+    // Recorded even when the launch itself failed, so the run never reads a
+    // reviewer that is gone as one still going.
+    let status_code = match &status {
+        Ok(status) => status.status_code(),
+        Err(_) => 1,
     };
-    // Initial check + REVIEWER_NUDGE_BUDGET retries = 1 + 3 = 4 attempts max.
-    for attempt in 0..=REVIEWER_NUDGE_BUDGET {
-        record(attempt + 1, nudges_sent);
-        match driver.read_and_validate().await {
-            Ok(_report) => {
-                return Ok(ReviewerGateRun {
-                    outcome: ReviewerGateOutcome::Pass,
-                    attempts: attempt + 1,
-                    nudges_sent,
-                    budget: REVIEWER_NUDGE_BUDGET,
-                });
-            }
-            Err(err) => {
-                last_error = err;
-                if attempt == REVIEWER_NUDGE_BUDGET {
-                    // All retries exhausted; surface an infrastructure failure.
-                    break;
-                }
-                let nudge = format_reviewer_nudge(output_file, &last_error);
-                // Counted before the delivery is awaited, because a nudge that
-                // was attempted and failed to arrive is still budget spent.
-                nudges_sent += 1;
-                record(attempt + 1, nudges_sent);
-                driver
-                    .nudge_and_await_next_turn(&nudge)
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "failed to deliver schema-validation nudge to reviewer session (attempt {})",
-                            attempt + 1
-                        )
-                    })?;
-            }
-        }
-    }
-    record(REVIEWER_NUDGE_BUDGET + 1, nudges_sent);
-    Ok(ReviewerGateRun {
-        outcome: ReviewerGateOutcome::InfrastructureFailure { last_error },
-        attempts: REVIEWER_NUDGE_BUDGET + 1,
-        nudges_sent,
-        budget: REVIEWER_NUDGE_BUDGET,
-    })
+    fs::write(&plan.status_file, format!("{status_code}\n"))
+        .with_context(|| format!("failed to write status file {}", plan.status_file.display()))?;
+    status
 }
 
-/// Production `ReviewerGateDriver` that relaunches `ah <agent>` with the
-/// original prompt file augmented by a follow-up nudge prompt. This is the
-/// simpler-scope strategy preferred for Issue C: instead of converting the
-/// reviewer launcher to a long-lived ACP session, we re-run the same
-/// foreground launcher with the same args and a temp prompt file whose body
-/// is `<original_prompt>\n\n---\n\n<nudge>` so the reviewer sees both the
-/// original instructions and the System Error follow-up.
+/// Read and judge a reviewer's report once: the schema gate's check.
 ///
-/// The driver also enforces agent-correctable fix artifact guards in
-/// `read_and_validate`. Local reviewer workspaces must contain committed
-/// fixes, while remote VM/devcontainer reviewers must at least provide the
-/// requested patch handoff file. Applying that patch to the host checkout is a
-/// coordinator step performed after the nudge gate accepts the report, because
-/// host-side merge conflicts are not something the remote agent can repair by
-/// being relaunched.
-pub(crate) struct LocalReviewerGateDriver {
-    reviewer: String,
-    output_file: PathBuf,
-    original_prompt_file: PathBuf,
-    launcher_args: Vec<String>,
-    cwd: PathBuf,
-    base_commit: Option<String>,
-    remote_patch_file: Option<PathBuf>,
-    agent: AgentSoftware,
-    recording_env: Vec<(OsString, OsString)>,
-    /// Nudges sent so far; the count is used to disambiguate the temporary
-    /// nudge prompt files written for each retry so we don't trample the
-    /// previous turn's prompt while it is still being read.
-    nudge_count: usize,
-}
-
-pub(crate) struct LocalReviewerGateDriverParams {
-    reviewer: String,
-    output_file: PathBuf,
-    original_prompt_file: PathBuf,
-    launcher_args: Vec<String>,
-    cwd: PathBuf,
-    base_commit: Option<String>,
-    remote_patch_file: Option<PathBuf>,
-    agent: AgentSoftware,
-    recording_env: Vec<(OsString, OsString)>,
-}
-
-impl LocalReviewerGateDriver {
-    pub(crate) fn new(params: LocalReviewerGateDriverParams) -> Self {
-        Self {
-            reviewer: params.reviewer,
-            output_file: params.output_file,
-            original_prompt_file: params.original_prompt_file,
-            launcher_args: params.launcher_args,
-            cwd: params.cwd,
-            base_commit: params.base_commit,
-            remote_patch_file: params.remote_patch_file,
-            agent: params.agent,
-            recording_env: params.recording_env,
-            nudge_count: 0,
-        }
-    }
-
-    /// Replace the `--prompt-file <path>` argument in `launcher_args` with
-    /// `replacement`. Returns the rewritten args, leaving the original
-    /// untouched so each retry can target a fresh nudge prompt file.
-    fn args_with_prompt_file(&self, replacement: &Path) -> Vec<String> {
-        let mut out = self.launcher_args.clone();
-        for idx in 0..out.len() {
-            if out[idx] == "--prompt-file" && idx + 1 < out.len() {
-                out[idx + 1] = replacement.display().to_string();
-                return out;
-            }
-        }
-        // No `--prompt-file` was present (shouldn't happen for review
-        // launches, but be defensive): append one.
-        out.push("--prompt-file".to_string());
-        out.push(replacement.display().to_string());
-        out
-    }
-}
-
-#[async_trait::async_trait]
-impl ReviewerGateDriver for LocalReviewerGateDriver {
-    async fn read_and_validate(&mut self) -> Result<ReviewReport, String> {
-        let report = match read_review_report(&self.output_file) {
-            Ok(report) => report,
-            Err(err) => return Err(format!("{err:#}")),
-        };
-        if let Err(err) = validate_review_report(&self.reviewer, &report) {
-            return Err(format!("{err:#}"));
-        }
-        if self.remote_patch_file.is_some() {
-            if let Err(err) = validate_remote_patch_handoff_for_fixes(
-                &self.reviewer,
-                self.base_commit.as_deref(),
-                self.remote_patch_file.as_deref(),
-                &report,
-            ) {
-                return Err(format!("{err:#}"));
-            }
-            return Ok(report);
-        }
-        if let Err(err) = validate_workspace_has_commit_for_fixes(
-            &self.reviewer,
-            &self.cwd,
-            self.base_commit.as_deref(),
+/// `Ok` is a report the loop may accept. `Err` carries the validation errors
+/// the spec-mandated nudge quotes back at the reviewer: a missing or malformed
+/// report, a schema violation, a fix claimed without a commit, a claimed path
+/// the reviewer never touched, or — for a VM/devcontainer reviewer — a fix
+/// with no patch handoff. Every one of them is something the reviewer can
+/// correct by being relaunched, which is why they are gate failures rather
+/// than run failures.
+///
+/// A reviewer with no recorded base commit (one reviewing in the caller's own
+/// checkout sequentially) is held to the report and schema checks only, as it
+/// always has been: there is no range its fixes could be checked against.
+pub(crate) fn check_reviewer_report(plan: &ParallelReviewerRun) -> Result<ReviewReport, String> {
+    let report = read_review_report(&plan.output_file).map_err(|err| format!("{err:#}"))?;
+    validate_review_report(&plan.reviewer, &report).map_err(|err| format!("{err:#}"))?;
+    if plan.remote_patch_file.is_some() {
+        validate_remote_patch_handoff_for_fixes(
+            &plan.reviewer,
+            plan.workspace.base_commit.as_deref(),
+            plan.remote_patch_file.as_deref(),
             &report,
-        ) {
-            return Err(format!("{err:#}"));
-        }
-        // Hallucination guard (Issue G): the schema + commit-presence guards
-        // both pass when the reviewer made *some* commit, even if the
-        // claimed paths do not match the actual diff. Cross-check
-        // `fixes_applied[].path` against `git diff --name-only <base>..HEAD`
-        // (with submodule-aware recursion) and reject when a claimed path
-        // is absent from the real change set.
-        if let Err(err) = validate_workspace_changed_paths_for_fixes(
-            &self.reviewer,
-            &self.cwd,
-            self.base_commit.as_deref(),
-            &report,
-        ) {
-            return Err(format!("{err:#}"));
-        }
-        Ok(report)
-    }
-
-    async fn nudge_and_await_next_turn(&mut self, nudge: &str) -> anyhow::Result<()> {
-        self.nudge_count += 1;
-        let output_backup = backup_existing_reviewer_artifact(&self.output_file, self.nudge_count)?;
-        let previous_report =
-            read_text_artifact_excerpt(&self.output_file, REVIEWER_NUDGE_CONTEXT_MAX_BYTES)?;
-        let patch_size = self
-            .remote_patch_file
-            .as_ref()
-            .and_then(|path| fs::metadata(path).ok())
-            .filter(|metadata| metadata.is_file())
-            .map(|metadata| metadata.len());
-        let patch_backup = match self.remote_patch_file.as_deref() {
-            Some(path) => backup_existing_reviewer_artifact(path, self.nudge_count)?,
-            None => None,
-        };
-        let attempt_context = format_reviewer_nudge_attempt_context(
-            &self.output_file,
-            output_backup.as_deref(),
-            previous_report.as_deref(),
-            self.remote_patch_file.as_deref(),
-            patch_backup.as_deref(),
-            patch_size,
-        );
-        // Build a follow-up prompt file alongside the original so the
-        // reviewer sees the same instructions plus the System Error
-        // message. We write into the prompt file's parent directory to
-        // keep the file inside the workspace the agent has access to.
-        let parent = self
-            .original_prompt_file
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(std::env::temp_dir);
-        fs::create_dir_all(&parent)
-            .with_context(|| format!("failed to create nudge prompt dir {}", parent.display()))?;
-        let nudge_path = parent.join(format!(
-            "{}.nudge-{}.prompt.md",
-            self.reviewer, self.nudge_count
-        ));
-        let original_body = fs::read_to_string(&self.original_prompt_file).with_context(|| {
-            format!(
-                "failed to re-read original prompt {} for nudge",
-                self.original_prompt_file.display()
-            )
-        })?;
-        let body = format!(
-            "{original}\n\n---\n\n# SYSTEM FOLLOW-UP (attempt #{n})\n\n{nudge}\n\n{attempt_context}\n",
-            original = original_body,
-            n = self.nudge_count,
-            attempt_context = attempt_context,
-        );
-        write_owner_only_file(&nudge_path, body)
-            .with_context(|| format!("failed to write nudge prompt {}", nudge_path.display()))?;
-
-        let executable = review_launcher_executable(&self.recording_env)
-            .context("failed to resolve review launcher ah binary")?;
-        let args = self.args_with_prompt_file(&nudge_path);
-        println!(
-            "\n--- {} reviewer follow-up (attempt {}) ---",
-            self.reviewer, self.nudge_count
-        );
-        println!("{}", format_command_for_display(&args));
-
-        let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
-        command
-            .args(&args)
-            .current_dir(&self.cwd)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
-        apply_review_recording_daemon_reviewer_env(&mut command, self.agent, &self.recording_env);
-        let cancellation_policy = if self.remote_patch_file.is_some() {
-            ReviewerCancellationPolicy::AwaitProcessExit
-        } else {
-            ReviewerCancellationPolicy::TerminateProcessTree
-        };
-        let status = run_reviewer_process_with_cancellation_policy(
-            &mut command,
-            &self.reviewer,
-            &self.recording_env,
-            cancellation_policy,
         )
-        .await?;
-        if !status.success() {
-            anyhow::bail!(
-                "{} reviewer follow-up exited with status {}",
-                self.reviewer,
-                status.display_code()
-            );
-        }
-        Ok(())
+        .map_err(|err| format!("{err:#}"))?;
+        return Ok(report);
     }
+    validate_workspace_has_commit_for_fixes(
+        &plan.reviewer,
+        &plan.workspace.exec_path,
+        plan.workspace.base_commit.as_deref(),
+        &report,
+    )
+    .map_err(|err| format!("{err:#}"))?;
+    // Hallucination guard: the schema and commit-presence guards both pass when
+    // the reviewer made *some* commit, even if the claimed paths do not match
+    // the actual diff. Cross-check `fixes_applied[].path` against
+    // `git diff --name-only <base>..HEAD` (with submodule-aware recursion).
+    validate_workspace_changed_paths_for_fixes(
+        &plan.reviewer,
+        &plan.workspace.exec_path,
+        plan.workspace.base_commit.as_deref(),
+        &report,
+    )
+    .map_err(|err| format!("{err:#}"))?;
+    Ok(report)
+}
+
+/// Deliver one schema-gate nudge and wait for the reviewer's next turn.
+///
+/// The reviewer is relaunched with the same arguments and environment as its
+/// first launch and a prompt that is the original one followed by the
+/// spec-mandated System Error text (`format_reviewer_nudge`) and the previous
+/// attempt's context, so it sees both its instructions and what was wrong with
+/// what it wrote. The previous report and patch are backed up first so a
+/// relaunch that makes things worse cannot destroy the evidence.
+///
+/// `attempt` is the 1-based number of this nudge; it names the prompt and
+/// backup files so a retry never tramples the previous turn's.
+pub(crate) async fn deliver_reviewer_nudge(
+    plan: &ParallelReviewerRun,
+    attempt: usize,
+    validation_errors: &str,
+) -> anyhow::Result<()> {
+    let nudge = format_reviewer_nudge(&plan.output_file, validation_errors);
+    let output_backup = backup_existing_reviewer_artifact(&plan.output_file, attempt)?;
+    let previous_report =
+        read_text_artifact_excerpt(&plan.output_file, REVIEWER_NUDGE_CONTEXT_MAX_BYTES)?;
+    let patch_size = plan
+        .remote_patch_file
+        .as_ref()
+        .and_then(|path| fs::metadata(path).ok())
+        .filter(|metadata| metadata.is_file())
+        .map(|metadata| metadata.len());
+    let patch_backup = match plan.remote_patch_file.as_deref() {
+        Some(path) => backup_existing_reviewer_artifact(path, attempt)?,
+        None => None,
+    };
+    let attempt_context = format_reviewer_nudge_attempt_context(
+        &plan.output_file,
+        output_backup.as_deref(),
+        previous_report.as_deref(),
+        plan.remote_patch_file.as_deref(),
+        patch_backup.as_deref(),
+        patch_size,
+    );
+    // Written beside the original so it is inside the workspace the agent can
+    // read.
+    let parent = plan
+        .prompt_file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&parent)
+        .with_context(|| format!("failed to create nudge prompt dir {}", parent.display()))?;
+    let nudge_path = parent.join(format!("{}.nudge-{attempt}.prompt.md", plan.reviewer));
+    let original_body = fs::read_to_string(&plan.prompt_file).with_context(|| {
+        format!(
+            "failed to re-read original prompt {} for nudge",
+            plan.prompt_file.display()
+        )
+    })?;
+    let body = format!(
+        "{original_body}\n\n---\n\n# SYSTEM FOLLOW-UP (attempt #{attempt})\n\n{nudge}\n\n{attempt_context}\n",
+    );
+    write_owner_only_file(&nudge_path, body)
+        .with_context(|| format!("failed to write nudge prompt {}", nudge_path.display()))?;
+
+    let executable = review_launcher_executable(&plan.recording_env)
+        .context("failed to resolve review launcher ah binary")?;
+    let args = launcher_args_with_prompt_file(&plan.args, &nudge_path);
+    println!(
+        "\n--- {} reviewer follow-up (attempt {attempt}) ---",
+        plan.reviewer
+    );
+    println!("{}", format_command_for_display(&args));
+
+    let mut command = Command::from(crate::agent_launchers::owned_ah_command(&executable));
+    command
+        .args(&args)
+        .current_dir(&plan.workspace.exec_path)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    apply_review_recording_daemon_reviewer_env(&mut command, plan.agent, &plan.recording_env);
+    let status = run_reviewer_process_with_cancellation_policy(
+        &mut command,
+        &plan.reviewer,
+        &plan.recording_env,
+        reviewer_cancellation_policy_for_plan(plan),
+    )
+    .await?;
+    if !status.success() {
+        anyhow::bail!(
+            "{} reviewer follow-up exited with status {}",
+            plan.reviewer,
+            status.display_code()
+        );
+    }
+    Ok(())
+}
+
+/// Replace the `--prompt-file <path>` argument in `launcher_args` with
+/// `replacement`, appending one when the arguments carry none.
+pub(crate) fn launcher_args_with_prompt_file(
+    launcher_args: &[String],
+    replacement: &Path,
+) -> Vec<String> {
+    let mut out = launcher_args.to_vec();
+    for idx in 0..out.len() {
+        if out[idx] == "--prompt-file" && idx + 1 < out.len() {
+            out[idx + 1] = replacement.display().to_string();
+            return out;
+        }
+    }
+    out.push("--prompt-file".to_string());
+    out.push(replacement.display().to_string());
+    out
+}
+
+/// Accept the report a reviewer finished with, or say why it cannot be.
+///
+/// The last gate, run once the loop has stopped nudging: the report is read and
+/// validated again, and — for a reviewer that worked in a workspace of its own
+/// — its fix artifacts are checked, and a VM/devcontainer reviewer's patch is
+/// applied to the caller's checkout (`validate_or_apply_reviewer_fix_artifacts`).
+/// Applying is a coordinator step rather than a nudge, because a host-side
+/// conflict is not something a relaunched remote agent can repair.
+pub(crate) fn accept_reviewer_report(
+    plan: &ParallelReviewerRun,
+    check_fix_artifacts: bool,
+) -> anyhow::Result<ReviewReport> {
+    let report = read_review_report(&plan.output_file).with_context(|| {
+        format!(
+            "{} reviewer did not produce a valid report at {}",
+            plan.reviewer,
+            plan.output_file.display()
+        )
+    })?;
+    validate_review_report(&plan.reviewer, &report)?;
+    if check_fix_artifacts {
+        validate_or_apply_reviewer_fix_artifacts(
+            &plan.reviewer,
+            &plan.workspace.exec_path,
+            plan.workspace.base_commit.as_deref(),
+            plan.remote_patch_file.as_deref(),
+            &report,
+        )?;
+    }
+    println!(
+        "{} reviewer verdict: {} ({})",
+        plan.reviewer,
+        report.verdict.as_deref().unwrap_or("missing"),
+        plan.output_file.display()
+    );
+    Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_notification_routing::FinishedRun;
     use std::collections::HashMap;
     use std::ffi::OsStr;
     #[cfg(unix)]
@@ -11793,8 +8725,8 @@ mod tests {
     // `--vm-name` and `--starting-point` to every reviewer while
     // `review_launcher_sandbox_type` still defaults to `local`, so a campaign
     // asking for VM-isolated reviewers used to fan out N host-side agents with
-    // nothing reported. `validate_review_configuration` runs in
-    // `ReviewInvocation::run` before the run directory is created, before the
+    // nothing reported. `validate_review_configuration` runs in the run's first
+    // step (`ah review step begin`) before the run directory is created, before the
     // recording daemon starts, and before any worktree or reviewer process
     // exists, so these cells pin a single refusal at that point.
     // -----------------------------------------------------------------------
@@ -11838,10 +8770,10 @@ mod tests {
         writeln!(file, "{message}").expect("review test log entry should be written");
     }
 
-    /// Run the review pre-flight the way `ReviewInvocation::run` does.
+    /// Run the review pre-flight the way the run's first step
+    /// (`ah review step begin`) does.
     fn review_preflight(common: &ReviewCommonArgs) -> anyhow::Result<()> {
-        let execution = resolve_review_execution(common, 1)?;
-        validate_review_configuration(common, execution)
+        validate_review_configuration(common)
     }
 
     const REVIEW_IMAGE_ARTIFACT_STARTING_POINT_ID: &str =
@@ -13314,7 +10246,7 @@ mod tests {
         fs::write(&marker_path, b"projection marker").expect("write marker");
         let mut guard = ReviewRecordingDaemonGuard::new(&run_dir, AgentSoftware::Claude)
             .expect("open review cleanup roots");
-        let cleanup_only = finish_review_invocation(Ok(()), guard.cleanup())
+        let cleanup_only = super::super::step::combine_with_daemon_cleanup(Ok(()), guard.cleanup())
             .expect_err("cleanup failure must fail an otherwise successful review");
         let cleanup_only_message = format!("{cleanup_only:#}");
         assert!(
@@ -13329,7 +10261,7 @@ mod tests {
             log_failure_hint(&log)
         );
 
-        let combined = finish_review_invocation(
+        let combined = super::super::step::combine_with_daemon_cleanup(
             Err(anyhow::anyhow!("reviewer exited 17")),
             Err(anyhow::anyhow!("credential target is a directory")),
         )
@@ -14072,12 +11004,9 @@ mod tests {
     fn push_on_pass_requires_auto_merge_policy() {
         let mut args = common_args();
         args.push_policy = ReviewPushPolicy::OnPass;
-        let execution = ReviewExecution {
-            working_copy: WorkingCopyMode::Worktree,
-            concurrent_sessions: 1,
-        };
+        args.working_copy = Some(WorkingCopyMode::Worktree);
 
-        let err = validate_review_completion_policy(&args, execution)
+        let err = validate_review_completion_policy(&args)
             .expect_err("push-on-pass without auto merge must be rejected");
         let message = format!("{err:#}");
         assert!(
@@ -14090,12 +11019,9 @@ mod tests {
     fn auto_merge_policy_requires_isolated_working_copy() {
         let mut args = common_args();
         args.merge_policy = ReviewMergePolicy::OnPass;
-        let execution = ReviewExecution {
-            working_copy: WorkingCopyMode::InPlace,
-            concurrent_sessions: 1,
-        };
+        args.working_copy = Some(WorkingCopyMode::InPlace);
 
-        let err = validate_review_completion_policy(&args, execution)
+        let err = validate_review_completion_policy(&args)
             .expect_err("auto merge in an in-place review must be rejected");
         let message = format!("{err:#}");
         assert!(
@@ -14109,12 +11035,9 @@ mod tests {
         let mut args = common_args();
         args.merge_policy = ReviewMergePolicy::OnPass;
         args.push_policy = ReviewPushPolicy::OnPass;
-        let execution = ReviewExecution {
-            working_copy: WorkingCopyMode::Worktree,
-            concurrent_sessions: 1,
-        };
+        args.working_copy = Some(WorkingCopyMode::Worktree);
 
-        validate_review_completion_policy(&args, execution)
+        validate_review_completion_policy(&args)
             .expect("auto merge plus push is valid with isolated workspaces");
     }
 
@@ -14719,8 +11642,8 @@ mod tests {
         .expect("ah review changes --agent grok should parse");
 
         let command = cli.command.expect("command");
-        let crate::Commands::Review(ReviewArgs {
-            command: ReviewCommand::Changes(args),
+        let crate::Commands::Review(super::super::ReviewArgs {
+            command: super::super::ReviewCommand::Changes(args),
         }) = command
         else {
             panic!("expected review changes command");
@@ -14778,34 +11701,6 @@ mod tests {
                 .expect("args");
 
         assert!(command_args.windows(2).any(|w| w == ["--allow-network", "false"]));
-    }
-
-    #[test]
-    fn default_review_execution_runs_in_place_sequentially() {
-        let args = common_args();
-
-        assert_eq!(
-            resolve_review_execution(&args, 6).expect("execution"),
-            ReviewExecution {
-                working_copy: WorkingCopyMode::InPlace,
-                concurrent_sessions: 1
-            }
-        );
-    }
-
-    #[test]
-    fn isolated_review_defaults_to_all_reviewers_for_unrestricted_agent() {
-        let mut args = common_args();
-        args.agent = AgentSoftware::Codex;
-        args.working_copy = Some(WorkingCopyMode::Isolated);
-
-        assert_eq!(
-            resolve_review_execution(&args, 4).expect("execution"),
-            ReviewExecution {
-                working_copy: WorkingCopyMode::Isolated,
-                concurrent_sessions: 4
-            }
-        );
     }
 
     /// Minimal `Multiplexer` impl that records the calls
@@ -14910,7 +11805,7 @@ mod tests {
             args: Vec::new(),
             command: format!("echo {reviewer}"),
             recording_env: Vec::new(),
-            _credential_projection: None,
+            credential_projection: None,
         }
     }
 
@@ -15004,61 +11899,11 @@ mod tests {
     }
 
     #[test]
-    fn isolated_review_caps_default_concurrency_for_claude_agent() {
-        // The bundled Claude Code binary, and the OAuth-quota-backed `claude`
-        // launcher in general, falls over (ConnectionRefused / wrapped 429s)
-        // when too many instances run on one host at once. Until a more
-        // dynamic detector lands, the default `--jobs` for Claude is capped
-        // even with `--working-copy isolated`. Users can override with
-        // `--jobs N`.
-        let mut args = common_args();
-        args.agent = AgentSoftware::Claude;
-        args.working_copy = Some(WorkingCopyMode::Isolated);
-
-        let execution = resolve_review_execution(&args, 6).expect("execution");
-        assert_eq!(execution.working_copy, WorkingCopyMode::Isolated);
-        assert!(
-            execution.concurrent_sessions <= 2,
-            "expected Claude default isolated concurrency to be capped (<=2), got {}",
-            execution.concurrent_sessions
-        );
-        assert!(execution.concurrent_sessions >= 1);
-    }
-
-    #[test]
-    fn isolated_review_claude_jobs_override_bypasses_cap() {
-        // Explicit `--jobs N` must be honoured even past the agent cap, so
-        // users with their own quota headroom can still get full parallelism.
-        let mut args = common_args();
-        args.agent = AgentSoftware::Claude;
-        args.working_copy = Some(WorkingCopyMode::Isolated);
-        args.jobs = Some(5);
-
-        let execution = resolve_review_execution(&args, 6).expect("execution");
-        assert_eq!(execution.concurrent_sessions, 5);
-    }
-
-    #[test]
-    fn jobs_override_can_run_in_place_concurrently() {
-        let mut args = common_args();
-        args.working_copy = Some(WorkingCopyMode::InPlace);
-        args.jobs = Some(3);
-
-        assert_eq!(
-            resolve_review_execution(&args, 8).expect("execution"),
-            ReviewExecution {
-                working_copy: WorkingCopyMode::InPlace,
-                concurrent_sessions: 3
-            }
-        );
-    }
-
-    #[test]
     fn jobs_zero_is_rejected() {
         let mut args = common_args();
         args.jobs = Some(0);
 
-        let error = resolve_review_execution(&args, 2).expect_err("jobs rejected");
+        let error = validate_review_configuration(&args).expect_err("jobs rejected");
         assert!(
             error.to_string().contains("--jobs must be at least 1"),
             "{error:?}"
@@ -15208,6 +12053,7 @@ mod tests {
             repo.path(),
             "security-execution-boundaries",
             WorkingCopyMode::Isolated,
+            None,
         )
         .await
         .expect("remote review must not require host ZFS workspace preparation");
@@ -15232,6 +12078,7 @@ mod tests {
             repo.path(),
             "security-lifecycle",
             WorkingCopyMode::Isolated,
+            None,
         )
         .await
         .expect("remote-vm review alias must not require host ZFS workspace preparation");
@@ -16040,42 +12887,6 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    #[serial_test::serial(parallel_review_sigterm)]
-    async fn parallel_review_phase_sigterm_returns_error_for_cleanup_path() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let log_file = dir.path().join(format!(
-            "parallel-review-sigterm-cleanup-{}.log",
-            uuid::Uuid::new_v4()
-        ));
-        fs::write(
-            &log_file,
-            "starting parallel review SIGTERM cleanup regression\n",
-        )
-        .expect("write log");
-
-        let signaler = tokio::spawn(async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let rc = unsafe { libc::kill(std::process::id() as libc::pid_t, libc::SIGTERM) };
-            assert_eq!(rc, 0, "failed to signal current process with SIGTERM");
-        });
-
-        let err = run_parallel_review_phase_until_done_or_interrupted(async {
-            std::future::pending::<anyhow::Result<()>>().await
-        })
-        .await
-        .expect_err("SIGTERM should interrupt the parallel review phase");
-        signaler.await.expect("signaler task should finish");
-
-        assert!(
-            err.to_string().contains("parallel reviewers interrupted by SIGTERM"),
-            "unexpected interrupt error: {err:#}; full log: {} ({} bytes)",
-            log_file.display(),
-            fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0)
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
     #[serial_test::serial(review_process_sighup)]
     async fn reviewer_process_sighup_cleans_up_child_process_tree() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -16190,498 +13001,6 @@ mod tests {
         let run_dir = review_run_dir(&args, Path::new("/workspace/repo"));
 
         assert_eq!(run_dir, PathBuf::from("/tmp/ah-review/run-123"));
-    }
-
-    fn init_review_archive_metadata_repo(repo: &Path) -> String {
-        fs::create_dir_all(repo).expect("repo dir");
-        run_git_sync(repo, &["init", "-q", "-b", "main"]);
-        run_git_sync(
-            repo,
-            &["config", "user.email", "archive-metadata@example.invalid"],
-        );
-        run_git_sync(repo, &["config", "user.name", "Archive Metadata"]);
-        fs::write(repo.join("tracked.txt"), "base\n").expect("write base");
-        run_git_sync(repo, &["add", "tracked.txt"]);
-        run_git_sync(repo, &["commit", "-qm", "initial"]);
-        read_workspace_head(repo).expect("initial HEAD")
-    }
-
-    fn archive_test_plan(
-        reviewer: &str,
-        workspace: &Path,
-        output_file: PathBuf,
-        archived_output_file: PathBuf,
-        task_branch: Option<&str>,
-        base_commit: Option<&str>,
-    ) -> ParallelReviewerRun {
-        ParallelReviewerRun {
-            reviewer: reviewer.to_string(),
-            workspace: PreparedReviewWorkspace {
-                exec_path: workspace.to_path_buf(),
-                cleanup_token: None,
-                working_copy: "worktree".to_string(),
-                provider: "git".to_string(),
-                task_branch: task_branch.map(ToOwned::to_owned),
-                base_commit: base_commit.map(ToOwned::to_owned),
-            },
-            prompt_file: workspace.join(format!("{reviewer}.prompt.md")),
-            archived_prompt_file: workspace.join(format!("{reviewer}.archived.prompt.md")),
-            output_file,
-            archived_output_file,
-            remote_patch_file: None,
-            status_file: workspace.join(format!("ah-review-{reviewer}.status")),
-            agent: AgentSoftware::Codex,
-            args: Vec::new(),
-            command: String::new(),
-            recording_env: Vec::new(),
-            _credential_projection: None,
-        }
-    }
-
-    /// Regression: when a campaign produces reviewer reports in disposable
-    /// workspaces (the common `--working-copy isolated --multiplexer tmux`
-    /// path), `archive_review_reports` must copy them into the run directory
-    /// before any cleanup runs. Without this, a failed-verdict or rejected
-    /// reviewer used to abort the whole call before archive/cleanup, stranding
-    /// every report in a worktree the user could not easily find.
-    #[test]
-    fn archive_review_reports_copies_every_existing_workspace_report() {
-        let run_dir = tempfile::tempdir().expect("temp dir");
-        let archive_report_dir = run_dir.path().join("reports");
-        fs::create_dir_all(&archive_report_dir).expect("create archive dir");
-
-        let mut plans = Vec::new();
-        let bodies = [
-            ("security-access-control", "{\"verdict\":\"pass\"}"),
-            ("security-secrets", "{\"verdict\":\"fail\"}"),
-            ("security-injection", ""), // empty: produced status but never wrote a report
-        ];
-        for (reviewer, body) in &bodies {
-            let workspace = run_dir.path().join(format!("workspace-{reviewer}"));
-            fs::create_dir_all(&workspace).expect("create workspace");
-            let workspace_run_dir = workspace.join("target/ah-review/run");
-            fs::create_dir_all(&workspace_run_dir).expect("create workspace run dir");
-            let output_file = workspace_run_dir.join(format!("ah-review-{reviewer}.json"));
-            if !body.is_empty() {
-                fs::write(&output_file, body).expect("write reviewer output");
-            }
-            let archived_output_file =
-                archive_report_dir.join(format!("ah-review-{reviewer}.json"));
-            plans.push(ParallelReviewerRun {
-                reviewer: reviewer.to_string(),
-                workspace: PreparedReviewWorkspace {
-                    exec_path: workspace.clone(),
-                    cleanup_token: None,
-                    working_copy: "worktree".to_string(),
-                    provider: "git".to_string(),
-                    task_branch: None,
-                    base_commit: None,
-                },
-                prompt_file: workspace_run_dir.join("prompts/x.prompt.md"),
-                archived_prompt_file: run_dir.path().join("prompts/x.prompt.md"),
-                output_file,
-                archived_output_file,
-                remote_patch_file: None,
-                status_file: run_dir.path().join(format!("ah-review-{reviewer}.status")),
-                agent: AgentSoftware::Codex,
-                args: vec!["claude".to_string()],
-                command: "true".to_string(),
-                recording_env: Vec::new(),
-                _credential_projection: None,
-            });
-        }
-
-        archive_review_reports(&plans).expect("archive must not fail");
-
-        // Every reviewer whose workspace report exists must end up in the
-        // archive directory verbatim. Reviewers that never produced a report
-        // are skipped silently, but the others must not be lost.
-        for (reviewer, body) in &bodies {
-            let archived = archive_report_dir.join(format!("ah-review-{reviewer}.json"));
-            if body.is_empty() {
-                assert!(
-                    !archived.exists(),
-                    "reviewers without a workspace report should not have an archive entry"
-                );
-            } else {
-                assert!(
-                    archived.exists(),
-                    "{reviewer} should have been archived; existing entries: {:?}",
-                    fs::read_dir(&archive_report_dir)
-                        .unwrap()
-                        .map(|e| e.unwrap().path())
-                        .collect::<Vec<_>>()
-                );
-                assert_eq!(fs::read_to_string(&archived).expect("read archived"), *body);
-            }
-        }
-    }
-
-    #[test]
-    fn archive_review_reports_enriches_null_metadata_from_task_branch_head() {
-        let run_dir = tempfile::tempdir().expect("temp dir");
-        let workspace = run_dir.path().join("workspace");
-        let base_commit = init_review_archive_metadata_repo(&workspace);
-        let task_branch = "ah-review-security-secrets-805744fe";
-        run_git_sync(&workspace, &["checkout", "-qb", task_branch]);
-        fs::write(workspace.join("tracked.txt"), "review fix\n").expect("write fix");
-        run_git_sync(&workspace, &["add", "tracked.txt"]);
-        run_git_sync(
-            &workspace,
-            &["commit", "-qm", "review(security-secrets): fix"],
-        );
-        let head_commit = read_workspace_head(&workspace).expect("review HEAD");
-        assert_ne!(base_commit, head_commit);
-
-        let workspace_run_dir = workspace.join("target/ah-review/run");
-        fs::create_dir_all(&workspace_run_dir).expect("workspace run dir");
-        let output_file = workspace_run_dir.join("ah-review-security-secrets.json");
-        let archived_output_file = run_dir.path().join("reports/ah-review-security-secrets.json");
-        fs::write(
-            &output_file,
-            serde_json::json!({
-                "summary": "ok",
-                "branch": null,
-                "commit": null,
-                "blocking_issues": [],
-                "customReviewerField": {
-                    "nested": true
-                },
-                "verdict": "pass"
-            })
-            .to_string(),
-        )
-        .expect("write source report");
-        #[cfg(unix)]
-        fs::set_permissions(&output_file, fs::Permissions::from_mode(0o644))
-            .expect("make source broad");
-
-        let plan = archive_test_plan(
-            "security-secrets",
-            &workspace,
-            output_file,
-            archived_output_file.clone(),
-            Some(task_branch),
-            Some(&base_commit),
-        );
-
-        archive_review_reports(&[plan]).expect("archive report");
-
-        let archived_text = fs::read_to_string(&archived_output_file).expect("archived report");
-        let log_path = write_test_log(
-            "archive_review_reports_enriches_null_metadata_from_task_branch_head",
-            &format!(
-                "workspace={}\narchive={}\ntask_branch={task_branch}\nbase_commit={base_commit}\nhead_commit={head_commit}\narchived_report={archived_text}\n",
-                workspace.display(),
-                archived_output_file.display()
-            ),
-        );
-        let archived_json: Value = serde_json::from_str(&archived_text).unwrap_or_else(|err| {
-            panic!(
-                "archived report should remain valid JSON: {err}; {}",
-                log_failure_hint(&log_path)
-            )
-        });
-        assert_eq!(
-            archived_json["branch"],
-            serde_json::json!(task_branch),
-            "{}",
-            log_failure_hint(&log_path)
-        );
-        assert_eq!(
-            archived_json["commit"],
-            serde_json::json!(head_commit),
-            "{}",
-            log_failure_hint(&log_path)
-        );
-        assert_eq!(
-            archived_json["baseCommit"],
-            serde_json::json!(base_commit),
-            "{}",
-            log_failure_hint(&log_path)
-        );
-        assert_eq!(
-            archived_json["customReviewerField"]["nested"],
-            serde_json::json!(true),
-            "{}",
-            log_failure_hint(&log_path)
-        );
-        #[cfg(unix)]
-        assert_eq!(
-            mode_bits(&archived_output_file),
-            0o600,
-            "{}",
-            log_failure_hint(&log_path)
-        );
-    }
-
-    #[test]
-    fn archive_review_reports_enriches_commit_without_task_branch() {
-        let run_dir = tempfile::tempdir().expect("temp dir");
-        let workspace = run_dir.path().join("workspace");
-        let base_commit = init_review_archive_metadata_repo(&workspace);
-        fs::write(workspace.join("tracked.txt"), "in-place review fix\n").expect("write fix");
-        run_git_sync(&workspace, &["add", "tracked.txt"]);
-        run_git_sync(&workspace, &["commit", "-qm", "review(security-auth): fix"]);
-        let head_commit = read_workspace_head(&workspace).expect("review HEAD");
-        assert_ne!(base_commit, head_commit);
-
-        let workspace_run_dir = workspace.join("target/ah-review/run");
-        fs::create_dir_all(&workspace_run_dir).expect("workspace run dir");
-        let output_file = workspace_run_dir.join("ah-review-security-auth.json");
-        let archived_output_file = run_dir.path().join("reports/ah-review-security-auth.json");
-        fs::write(
-            &output_file,
-            serde_json::json!({
-                "summary": "ok",
-                "branch": null,
-                "commit": null,
-                "customReviewerField": "retained",
-                "verdict": "pass"
-            })
-            .to_string(),
-        )
-        .expect("write source report");
-
-        let plan = archive_test_plan(
-            "security-auth",
-            &workspace,
-            output_file,
-            archived_output_file.clone(),
-            None,
-            Some(&base_commit),
-        );
-
-        archive_review_reports(&[plan]).expect("archive report");
-
-        let archived_text = fs::read_to_string(&archived_output_file).expect("archived report");
-        let log_path = write_test_log(
-            "archive_review_reports_enriches_commit_without_task_branch",
-            &format!(
-                "workspace={}\narchive={}\nbase_commit={base_commit}\nhead_commit={head_commit}\narchived_report={archived_text}\n",
-                workspace.display(),
-                archived_output_file.display()
-            ),
-        );
-        let archived_json: Value = serde_json::from_str(&archived_text).unwrap_or_else(|err| {
-            panic!(
-                "archived report should remain valid JSON: {err}; {}",
-                log_failure_hint(&log_path)
-            )
-        });
-        assert_eq!(
-            archived_json["branch"],
-            Value::Null,
-            "{}",
-            log_failure_hint(&log_path)
-        );
-        assert_eq!(
-            archived_json["commit"],
-            serde_json::json!(head_commit),
-            "{}",
-            log_failure_hint(&log_path)
-        );
-        assert_eq!(
-            archived_json["baseCommit"],
-            serde_json::json!(base_commit),
-            "{}",
-            log_failure_hint(&log_path)
-        );
-        assert_eq!(
-            archived_json["customReviewerField"],
-            serde_json::json!("retained"),
-            "{}",
-            log_failure_hint(&log_path)
-        );
-    }
-
-    #[test]
-    fn archive_review_reports_preserves_existing_non_null_metadata() {
-        let run_dir = tempfile::tempdir().expect("temp dir");
-        let workspace = run_dir.path().join("workspace");
-        let base_commit = init_review_archive_metadata_repo(&workspace);
-        let task_branch = "ah-review-security-auth-12345678";
-        run_git_sync(&workspace, &["checkout", "-qb", task_branch]);
-        fs::write(workspace.join("tracked.txt"), "review fix\n").expect("write fix");
-        run_git_sync(&workspace, &["add", "tracked.txt"]);
-        run_git_sync(&workspace, &["commit", "-qm", "review(security-auth): fix"]);
-        let head_commit = read_workspace_head(&workspace).expect("review HEAD");
-
-        let workspace_run_dir = workspace.join("target/ah-review/run");
-        fs::create_dir_all(&workspace_run_dir).expect("workspace run dir");
-        let output_file = workspace_run_dir.join("ah-review-security-auth.json");
-        let archived_output_file = run_dir.path().join("reports/ah-review-security-auth.json");
-        fs::write(
-            &output_file,
-            serde_json::json!({
-                "summary": "ok",
-                "branch": "reviewer-explicit-branch",
-                "commit": "reviewer-explicit-commit",
-                "baseCommit": "reviewer-explicit-base",
-                "customReviewerField": "retained",
-                "verdict": "pass"
-            })
-            .to_string(),
-        )
-        .expect("write source report");
-
-        let plan = archive_test_plan(
-            "security-auth",
-            &workspace,
-            output_file,
-            archived_output_file.clone(),
-            Some(task_branch),
-            Some(&base_commit),
-        );
-
-        archive_review_reports(&[plan]).expect("archive report");
-
-        let archived_text = fs::read_to_string(&archived_output_file).expect("archived report");
-        let log_path = write_test_log(
-            "archive_review_reports_preserves_existing_non_null_metadata",
-            &format!(
-                "workspace={}\narchive={}\ntask_branch={task_branch}\nbase_commit={base_commit}\nhead_commit={head_commit}\narchived_report={archived_text}\n",
-                workspace.display(),
-                archived_output_file.display()
-            ),
-        );
-        let archived_json: Value = serde_json::from_str(&archived_text).unwrap_or_else(|err| {
-            panic!(
-                "archived report should remain valid JSON: {err}; {}",
-                log_failure_hint(&log_path)
-            )
-        });
-        assert_eq!(
-            archived_json["branch"],
-            serde_json::json!("reviewer-explicit-branch"),
-            "{}",
-            log_failure_hint(&log_path)
-        );
-        assert_eq!(
-            archived_json["commit"],
-            serde_json::json!("reviewer-explicit-commit"),
-            "{}",
-            log_failure_hint(&log_path)
-        );
-        assert_eq!(
-            archived_json["baseCommit"],
-            serde_json::json!("reviewer-explicit-base"),
-            "{}",
-            log_failure_hint(&log_path)
-        );
-        assert_eq!(
-            archived_json["customReviewerField"],
-            serde_json::json!("retained"),
-            "{}",
-            log_failure_hint(&log_path)
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn archive_review_reports_writes_owner_only_report_archives() {
-        let run_dir = tempfile::tempdir().expect("temp dir");
-        let workspace = run_dir.path().join("workspace");
-        fs::create_dir_all(&workspace).expect("create workspace");
-        let output_file = workspace.join("ah-review-security-secrets.json");
-        fs::write(
-            &output_file,
-            "{\"summary\":\"contains sk-ant-api03-secret\"}",
-        )
-        .expect("write source report");
-        fs::set_permissions(&output_file, fs::Permissions::from_mode(0o644))
-            .expect("make source broad");
-        let archived_output_file = run_dir.path().join("reports/ah-review-security-secrets.json");
-        let plan = ParallelReviewerRun {
-            reviewer: "security-secrets".to_string(),
-            workspace: PreparedReviewWorkspace {
-                exec_path: workspace.clone(),
-                cleanup_token: None,
-                working_copy: "worktree".to_string(),
-                provider: "git".to_string(),
-                task_branch: None,
-                base_commit: None,
-            },
-            prompt_file: workspace.join("security-secrets.prompt.md"),
-            archived_prompt_file: run_dir.path().join("prompts/security-secrets.prompt.md"),
-            output_file,
-            archived_output_file: archived_output_file.clone(),
-            remote_patch_file: None,
-            status_file: run_dir.path().join("ah-review-security-secrets.status"),
-            agent: AgentSoftware::Codex,
-            args: Vec::new(),
-            command: String::new(),
-            recording_env: Vec::new(),
-            _credential_projection: None,
-        };
-
-        archive_review_reports(&[plan]).expect("archive report");
-
-        assert_eq!(
-            fs::read_to_string(&archived_output_file).expect("read archive"),
-            "{\"summary\":\"contains sk-ant-api03-secret\"}"
-        );
-        assert_eq!(
-            mode_bits(&archived_output_file),
-            0o600,
-            "review report archives can include secret evidence and must be owner-only"
-        );
-    }
-
-    #[test]
-    fn parallel_manifest_records_cleanup_and_archive_paths() {
-        let run_dir = tempfile::tempdir().expect("temp dir");
-        let workspace_path = run_dir.path().join("workspace");
-        let plan = ParallelReviewerRun {
-            reviewer: "security".to_string(),
-            workspace: PreparedReviewWorkspace {
-                exec_path: workspace_path.clone(),
-                cleanup_token: Some("git:/tmp/workspace".to_string()),
-                working_copy: "worktree".to_string(),
-                provider: "git".to_string(),
-                task_branch: Some("ah-review-security-12345678".to_string()),
-                base_commit: Some("deadbeefcafe1234".to_string()),
-            },
-            prompt_file: workspace_path.join("target/ah-review/run/prompts/security.prompt.md"),
-            archived_prompt_file: run_dir.path().join("prompts/security.prompt.md"),
-            output_file: workspace_path.join("target/ah-review/run/ah-review-security.json"),
-            archived_output_file: run_dir.path().join("reports/ah-review-security.json"),
-            remote_patch_file: Some(workspace_path.join("target/ah-review/run/security.patch")),
-            status_file: run_dir.path().join("ah-review-security.status"),
-            agent: AgentSoftware::Codex,
-            args: vec!["claude".to_string()],
-            command: "true".to_string(),
-            recording_env: Vec::new(),
-            _credential_projection: None,
-        };
-
-        write_parallel_manifest(run_dir.path(), &[plan], LoopMode::Rigid).expect("write manifest");
-
-        let manifest_path = run_dir.path().join("parallel-reviewers.json");
-        let manifest = fs::read_to_string(&manifest_path).expect("manifest");
-        assert!(manifest.contains("cleanupToken"));
-        assert!(manifest.contains("promptArchiveFile"));
-        assert!(manifest.contains("reportArchiveFile"));
-        assert!(manifest.contains("remotePatchFile"));
-        let manifest_json: serde_json::Value =
-            serde_json::from_str(&manifest).expect("manifest json");
-        assert_eq!(
-            manifest_json[0]["remotePatchFile"],
-            serde_json::json!(workspace_path.join("target/ah-review/run/security.patch"))
-        );
-
-        let targets: Vec<ReviewWorkspaceCleanupTarget> =
-            serde_json::from_str(&manifest).expect("cleanup targets");
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].exec_path, workspace_path);
-        assert_eq!(
-            targets[0].cleanup_token.as_deref(),
-            Some("git:/tmp/workspace")
-        );
-        assert_eq!(
-            targets[0].task_branch.as_deref(),
-            Some("ah-review-security-12345678")
-        );
     }
 
     #[test]
@@ -16824,111 +13143,6 @@ mod tests {
             diff_text.is_empty(),
             "isolated reviewer worktree must have an empty `git diff HEAD`, but saw:\n{diff_text}"
         );
-    }
-
-    #[tokio::test]
-    async fn parallel_reviewer_wait_collects_invalid_report_and_other_failures() {
-        fn plan(dir: &Path, reviewer: &str, report: &str) -> ParallelReviewerRun {
-            let output_file = dir.join(format!("{reviewer}.json"));
-            let status_file = dir.join(format!("{reviewer}.status"));
-            fs::write(&output_file, report).expect("report");
-            fs::write(&status_file, "0\n").expect("status");
-            ParallelReviewerRun {
-                reviewer: reviewer.to_string(),
-                workspace: PreparedReviewWorkspace {
-                    exec_path: dir.to_path_buf(),
-                    cleanup_token: None,
-                    working_copy: "worktree".to_string(),
-                    provider: "git".to_string(),
-                    task_branch: None,
-                    base_commit: None,
-                },
-                prompt_file: dir.join(format!("{reviewer}.prompt.md")),
-                archived_prompt_file: dir.join(format!("{reviewer}.archived.prompt.md")),
-                output_file,
-                archived_output_file: dir.join(format!("{reviewer}.archived.json")),
-                remote_patch_file: None,
-                status_file,
-                agent: AgentSoftware::Codex,
-                args: Vec::new(),
-                command: String::new(),
-                recording_env: Vec::new(),
-                _credential_projection: None,
-            }
-        }
-
-        let dir = tempfile::tempdir().expect("temp dir");
-        let plans = vec![
-            plan(
-                dir.path(),
-                "security-invalid",
-                r#"{"summary":"bad","fixes_applied":[],"blocking_issues":[{"evidence":"std::env::var("BAD")"}],"warnings":[],"verdict":"fail"}"#,
-            ),
-            plan(
-                dir.path(),
-                "security-fail",
-                r#"{"summary":"blocked","fixes_applied":[],"blocking_issues":[{"description":"confirmed"}],"warnings":[],"verdict":"fail"}"#,
-            ),
-        ];
-
-        // No registrar: this case is about the waiter's aggregation, and a
-        // default observer makes every per-exit transition a no-op.
-        let error = wait_for_parallel_reviewers(&plans, ReviewerExitObserver::default())
-            .await
-            .expect_err("reviewer failures should be aggregated");
-        let message = error.to_string();
-        // After the gate-then-nudge wiring, an invalid JSON report goes
-        // through the relaunch driver and either ends with an
-        // infrastructure failure (budget exhausted) or a driver-launch
-        // error (the relaunch could not spawn `ah` in the test harness).
-        // Either way the message must name the reviewer so the user can
-        // act on it.
-        assert!(
-            message.contains("security-invalid"),
-            "aggregated error must mention the invalid-report reviewer: {message}"
-        );
-        assert!(message.contains("security-fail reviewer failed: 1 blocking issue"));
-    }
-
-    #[tokio::test]
-    async fn parallel_reviewer_waits_for_delayed_status_file() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let status_file = dir.path().join("delayed.status");
-        let plan = ParallelReviewerRun {
-            reviewer: "security-delayed".to_string(),
-            workspace: PreparedReviewWorkspace {
-                exec_path: dir.path().to_path_buf(),
-                cleanup_token: None,
-                working_copy: "worktree".to_string(),
-                provider: "git".to_string(),
-                task_branch: None,
-                base_commit: None,
-            },
-            prompt_file: dir.path().join("security-delayed.prompt.md"),
-            archived_prompt_file: dir.path().join("security-delayed.archived.prompt.md"),
-            output_file: dir.path().join("security-delayed.json"),
-            archived_output_file: dir.path().join("security-delayed.archived.json"),
-            remote_patch_file: None,
-            status_file: status_file.clone(),
-            agent: AgentSoftware::Codex,
-            args: Vec::new(),
-            command: String::new(),
-            recording_env: Vec::new(),
-            _credential_projection: None,
-        };
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            fs::write(status_file, "42\n").expect("write delayed status");
-        });
-
-        let started = Instant::now();
-        let error = wait_for_parallel_reviewers(&[plan], ReviewerExitObserver::default())
-            .await
-            .expect_err("nonzero delayed status should fail");
-        let message = error.to_string();
-
-        assert!(message.contains("security-delayed reviewer exited with status 42"));
-        assert!(started.elapsed() >= Duration::from_millis(100));
     }
 
     #[tokio::test]
@@ -17543,152 +13757,6 @@ mod tests {
     // `SendPrompt` ends up on the prompt-subscriber socket).
     // -------------------------------------------------------------------
 
-    /// Test double: returns scripted results from `read_and_validate` and
-    /// counts how many nudges the gate dispatched.
-    struct ScriptedReviewerGateDriver {
-        results: std::collections::VecDeque<Result<ReviewReport, String>>,
-        nudges_sent: Vec<String>,
-    }
-
-    impl ScriptedReviewerGateDriver {
-        fn new(results: Vec<Result<ReviewReport, String>>) -> Self {
-            Self {
-                results: results.into_iter().collect(),
-                nudges_sent: Vec::new(),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl ReviewerGateDriver for ScriptedReviewerGateDriver {
-        async fn read_and_validate(&mut self) -> Result<ReviewReport, String> {
-            self.results
-                .pop_front()
-                .expect("scripted driver ran out of read_and_validate results")
-        }
-
-        async fn nudge_and_await_next_turn(&mut self, prompt: &str) -> anyhow::Result<()> {
-            self.nudges_sent.push(prompt.to_string());
-            Ok(())
-        }
-    }
-
-    fn passing_report() -> ReviewReport {
-        ReviewReport {
-            summary: Some("ok".to_string()),
-            fixes_applied: vec![],
-            blocking_issues: vec![],
-            warnings: vec![],
-            verdict: Some("pass".to_string()),
-        }
-    }
-
-    #[tokio::test]
-    async fn reviewer_gate_passes_immediately_when_first_output_is_valid() {
-        let mut driver = ScriptedReviewerGateDriver::new(vec![Ok(passing_report())]);
-        let gate = run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
-            .await
-            .expect("gate must not error on a passing first read");
-
-        assert_eq!(gate.outcome, ReviewerGateOutcome::Pass);
-        // The accounting M7 reports, from the same run: one read, no nudge, the
-        // whole budget intact. `1` rather than `0` because the first read is an
-        // attempt — a reviewer that got it right first time still cost the run
-        // one validation, and a count that started at zero would make
-        // "attempts" and "nudges" the same number under a different name.
-        assert_eq!(gate.attempts, 1, "one read, and it passed");
-        assert_eq!(gate.nudges_sent, 0, "a passing first read spends nothing");
-        assert_eq!(gate.budget, REVIEWER_NUDGE_BUDGET);
-        assert!(
-            driver.nudges_sent.is_empty(),
-            "passing first output must not trigger any nudge; sent {:?}",
-            driver.nudges_sent
-        );
-    }
-
-    #[tokio::test]
-    async fn reviewer_gate_nudges_until_reviewer_produces_valid_output() {
-        // Three invalid attempts then a valid one — should send exactly 3
-        // nudges (matching REVIEWER_NUDGE_BUDGET) and end with Pass.
-        let mut driver = ScriptedReviewerGateDriver::new(vec![
-            Err("missing 'verdict' field".to_string()),
-            Err("'blocking_issues' must be an array".to_string()),
-            Err("trailing garbage after JSON object".to_string()),
-            Ok(passing_report()),
-        ]);
-        let gate = run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
-            .await
-            .expect("gate should report Pass once a valid report appears");
-
-        assert_eq!(gate.outcome, ReviewerGateOutcome::Pass);
-        // The run the filed issue measured: four attempts against a budget of
-        // three, which it reported nowhere.
-        assert_eq!(
-            gate.attempts,
-            REVIEWER_NUDGE_BUDGET + 1,
-            "three failed turns plus the one that passed is four attempts"
-        );
-        assert_eq!(gate.nudges_sent, REVIEWER_NUDGE_BUDGET);
-        assert_eq!(
-            driver.nudges_sent.len(),
-            REVIEWER_NUDGE_BUDGET,
-            "exactly {REVIEWER_NUDGE_BUDGET} nudges should be sent across {REVIEWER_NUDGE_BUDGET} failed turns"
-        );
-        for (idx, nudge) in driver.nudges_sent.iter().enumerate() {
-            assert!(
-                nudge.contains("System Error"),
-                "nudge #{idx} missing the spec-mandated 'System Error' prefix: {nudge}"
-            );
-            assert!(
-                nudge.contains("valid JSON"),
-                "nudge #{idx} missing the spec-mandated 'valid JSON' substring: {nudge}"
-            );
-            assert!(
-                nudge.contains("/tmp/ah_review_result.json"),
-                "nudge #{idx} should interpolate the output file path: {nudge}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn reviewer_gate_marks_infrastructure_failure_after_three_failed_retries() {
-        // Four invalid attempts (initial + 3 retries) → infrastructure
-        // failure, exactly 3 nudges (NOT 4).
-        let mut driver = ScriptedReviewerGateDriver::new(vec![
-            Err("missing 'verdict' field".to_string()),
-            Err("missing 'verdict' field".to_string()),
-            Err("missing 'verdict' field".to_string()),
-            Err("missing 'verdict' field".to_string()),
-        ]);
-        let gate = run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
-            .await
-            .expect("gate must surface an InfrastructureFailure value, not bail");
-
-        assert_eq!(gate.attempts, REVIEWER_NUDGE_BUDGET + 1);
-        assert_eq!(gate.nudges_sent, REVIEWER_NUDGE_BUDGET);
-        assert_eq!(
-            gate.budget.saturating_sub(gate.nudges_sent),
-            0,
-            "a reviewer that exhausted the budget reports nothing left of it, which is the \
-             fact M7 exists to surface"
-        );
-        match gate.outcome {
-            ReviewerGateOutcome::InfrastructureFailure { last_error } => {
-                assert!(
-                    last_error.contains("missing 'verdict' field"),
-                    "last_error should carry the final attempt's validation error: {last_error}"
-                );
-            }
-            other => panic!("expected InfrastructureFailure, got {other:?}"),
-        }
-        assert_eq!(
-            driver.nudges_sent.len(),
-            REVIEWER_NUDGE_BUDGET,
-            "nudge budget must not be exceeded; sent {}",
-            driver.nudges_sent.len()
-        );
-    }
-
     #[test]
     fn format_reviewer_nudge_matches_spec_text_verbatim() {
         // Pin the exact wording from
@@ -18216,21 +14284,30 @@ mod tests {
         let prompt_file = temp.path().join("prompt.md");
         fs::write(&prompt_file, "review prompt").expect("write prompt");
 
-        let mut driver = LocalReviewerGateDriver::new(LocalReviewerGateDriverParams {
+        let plan = ParallelReviewerRun {
             reviewer: "security-auth".to_string(),
-            output_file,
-            original_prompt_file: prompt_file,
-            launcher_args: vec!["codex".to_string(), "--prompt-file".to_string()],
-            cwd: workspace.clone(),
-            base_commit: Some(base.clone()),
+            workspace: PreparedReviewWorkspace {
+                exec_path: workspace.clone(),
+                cleanup_token: None,
+                working_copy: "in-place".to_string(),
+                provider: "remote-devcontainer".to_string(),
+                task_branch: None,
+                base_commit: Some(base.clone()),
+            },
+            prompt_file: prompt_file.clone(),
+            archived_prompt_file: prompt_file,
+            output_file: output_file.clone(),
+            archived_output_file: output_file,
             remote_patch_file: Some(patch_file.clone()),
+            status_file: temp.path().join("security-auth.status"),
             agent: AgentSoftware::Codex,
+            args: vec!["codex".to_string(), "--prompt-file".to_string()],
+            command: String::new(),
             recording_env: Vec::new(),
-        });
+            credential_projection: None,
+        };
 
-        let accepted = driver
-            .read_and_validate()
-            .await
+        let accepted = check_reviewer_report(&plan)
             .expect("gate should accept valid report plus patch handoff without local git am");
         assert_eq!(accepted.verdict.as_deref(), Some("pass"));
         assert!(
@@ -18796,53 +14873,6 @@ mod tests {
         assert!(
             message.contains(&claimed),
             "error must name the unverified submodule-internal path: {message}"
-        );
-    }
-
-    // ----- Piece 1.6: gate-then-nudge end-to-end with hallucination ---
-    //
-    // Drive the full `run_reviewer_schema_gate` with a scripted driver
-    // whose first turn returns the hallucination error and whose second
-    // turn returns a corrected (passing) report. This pins the wiring:
-    //   - the gate consumes the validator's error message as the nudge
-    //     payload (so the reviewer sees the missing-path list verbatim),
-    //   - the gate counts the hallucination nudge against the shared
-    //     budget exactly like a schema-error nudge.
-
-    #[tokio::test]
-    async fn reviewer_gate_nudges_then_passes_when_reviewer_corrects_hallucination() {
-        // First turn: simulate a hallucination by returning the exact
-        // error string the new validator produces (`format_hallucination_nudge`
-        // is the operator-facing version; here we feed the gate the
-        // underlying anyhow message that `read_and_validate` would
-        // return in production).
-        let missing_path = "platform/crates/ah-platform-api/src/invitation_handlers.rs".to_string();
-        let halluc_err = format!(
-            "security-lifecycle reviewer report lists 1 fix path(s) that are not present in the workspace's actual git diff against base abc at /tmp/ws: [{missing_path}]. \
-             Either make the edit in this turn and commit it, or remove the bogus entries from fixes_applied."
-        );
-        let mut driver =
-            ScriptedReviewerGateDriver::new(vec![Err(halluc_err.clone()), Ok(passing_report())]);
-        let gate = run_reviewer_schema_gate(Path::new("/tmp/ah_review_result.json"), &mut driver)
-            .await
-            .expect("gate must pass once the relaunched reviewer corrects the hallucination");
-
-        assert_eq!(gate.outcome, ReviewerGateOutcome::Pass);
-        assert_eq!(gate.attempts, 2);
-        assert_eq!(gate.nudges_sent, 1);
-        assert_eq!(
-            driver.nudges_sent.len(),
-            1,
-            "exactly one nudge expected before the corrected turn"
-        );
-        let nudge = &driver.nudges_sent[0];
-        assert!(
-            nudge.contains(&missing_path),
-            "nudge must propagate the missing path so the reviewer sees what to fix or remove: {nudge}"
-        );
-        assert!(
-            nudge.contains("not present in the workspace's actual git diff"),
-            "nudge must carry the validator's explanation: {nudge}"
         );
     }
 
@@ -20388,8 +16418,13 @@ mod tests {
             args: vec!["claude".to_string(), "--account".to_string(), selected.name],
             command: shell_prelude,
             recording_env,
-            _credential_projection: Some(projection),
+            credential_projection: Some(projection.persist()),
         };
+        assert_eq!(
+            plan.credential_projection.as_deref(),
+            Some(projection_root.as_path()),
+            "a persisted projection is the same directory, now owned by the plan's holder"
+        );
         let rendered_args = plan.args.join("\0");
         assert!(
             !rendered_args.contains("selected-secret-marker")
@@ -20397,15 +16432,15 @@ mod tests {
             "credential bytes must remain absent from launcher arguments; {}",
             log_failure_hint(&log)
         );
-        write_parallel_manifest(run_dir.path(), std::slice::from_ref(&plan), LoopMode::Rigid)
-            .expect("write projection-safe manifest");
-        let manifest = fs::read_to_string(run_dir.path().join("parallel-reviewers.json"))
-            .expect("read manifest");
+        // The plan travels to the loop and back on stdin; it names where the
+        // projection is, which the loop needs to release it, and never what is
+        // in it. (The run manifest the loop writes omits even the path:
+        // `ah-lib/tests/review-fan-out.test.ts`.)
+        let serialized = serde_json::to_string(&plan).expect("serialize the plan");
         assert!(
-            !manifest.contains(&projection_root.display().to_string())
-                && !manifest.contains("selected-secret-marker")
-                && !manifest.contains("unrelated-secret-marker"),
-            "credential projection details must remain absent from public review artifacts; {}",
+            !serialized.contains("selected-secret-marker")
+                && !serialized.contains("unrelated-secret-marker"),
+            "credential bytes must remain absent from the plan the loop holds; {}",
             log_failure_hint(&log)
         );
 
@@ -20417,12 +16452,22 @@ mod tests {
             log_failure_hint(&log)
         );
 
-        drop(plan);
         assert!(
-            !projection_root.exists(),
-            "dropping the reviewer plan must remove its credential projection even when workspaces could be retained; {}",
+            release_review_credential_projection(run_dir.path()).is_err(),
+            "release must refuse a directory that is not a credential projection; {}",
             log_failure_hint(&log)
         );
+        assert!(run_dir.path().exists(), "and must leave it alone");
+        release_review_credential_projection(&projection_root)
+            .expect("release the reviewer's projection");
+        assert!(
+            !projection_root.exists(),
+            "releasing the reviewer plan's projection must remove it even when workspaces could be retained; {}",
+            log_failure_hint(&log)
+        );
+        release_review_credential_projection(&projection_root)
+            .expect("releasing an already-released projection is not an error");
+        drop(plan);
     }
 
     fn fan_out_now() -> chrono::DateTime<chrono::Utc> {
@@ -20902,122 +16947,6 @@ mod tests {
         }
     }
 
-    /// A nudge that was **attempted and did not arrive** is still budget spent,
-    /// and the multiplexer-pane runner records it like the others.
-    ///
-    /// ## Why this is the shape the filed defect had
-    ///
-    /// The run in
-    /// `issues/2026-09-30-a-run-reports-success-while-erroring-and-leaving-its-session-unfinished.org`
-    /// did not fail its validation four times. It failed to *deliver* its first
-    /// nudge:
-    ///
-    /// ```text
-    /// Error: security-injection: failed to deliver schema-validation nudge to reviewer
-    /// session (attempt 1): security-injection reviewer cancelled through review session
-    /// status stopped
-    /// ```
-    ///
-    /// That error propagates out of the gate with `?`, so a count carried only
-    /// in the gate's success value would have been **zero** for exactly the run
-    /// whose retries the caller most needed to see. The ledger is therefore
-    /// written before each nudge is awaited, and this pins that: the waiter
-    /// below reaches a reviewer whose report does not parse, the relaunch
-    /// cannot be delivered in this harness, and the ledger still says one
-    /// attempt was made and one nudge was spent.
-    ///
-    /// It is also the only layer at which `wait_for_parallel_reviewers`'s own
-    /// accounting call site is reachable. That runner is chosen by
-    /// `review_uses_multiplexer(std::io::stdout().is_terminal())`, and a test's
-    /// stdout is never a terminal, so no end-to-end cell can take that path —
-    /// with the accounting removed from it alone, every e2e cell stays green.
-    ///
-    /// @tag review
-    /// @tag ah-cli
-    /// @tag unit
-    #[tokio::test]
-    async fn test_a_nudge_attempted_and_not_delivered_is_still_budget_spent() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let output_file = dir.path().join("security-invalid.json");
-        let status_file = dir.path().join("security-invalid.status");
-        // A report that does not parse, so the schema gate rejects it on its
-        // first read and reaches for a nudge. Exit 0, because a reviewer whose
-        // process failed is a different case the waiter reports from the status
-        // file without ever gating.
-        fs::write(&output_file, "{ not json").expect("write an unparseable report");
-        fs::write(&status_file, "0\n").expect("write the status file");
-        let plan = ParallelReviewerRun {
-            reviewer: "security-invalid".to_string(),
-            workspace: PreparedReviewWorkspace {
-                exec_path: dir.path().to_path_buf(),
-                cleanup_token: None,
-                working_copy: "worktree".to_string(),
-                provider: "git".to_string(),
-                task_branch: None,
-                base_commit: None,
-            },
-            prompt_file: dir.path().join("security-invalid.prompt.md"),
-            archived_prompt_file: dir.path().join("security-invalid.archived.prompt.md"),
-            output_file,
-            archived_output_file: dir.path().join("security-invalid.archived.json"),
-            remote_patch_file: None,
-            status_file,
-            agent: AgentSoftware::Codex,
-            args: Vec::new(),
-            command: String::new(),
-            recording_env: Vec::new(),
-            _credential_projection: None,
-        };
-
-        let ledger = ReviewAttemptLedger::default();
-        assert!(
-            ledger.snapshot().is_empty(),
-            "the premise: nothing has been gated yet"
-        );
-        let error =
-            wait_for_parallel_reviewers(&[plan], ReviewerExitObserver::new(None, Some(&ledger)))
-                .await
-                .expect_err("an unparseable report cannot be accepted");
-        let message = format!("{error:#}");
-
-        // THE PREMISE: the run reached the gate and the gate reached for a
-        // nudge it could not deliver. Without this the assertion below would
-        // hold for a run that never tried.
-        assert!(
-            message.contains("security-invalid"),
-            "the failure must name the reviewer that was gated: {message}"
-        );
-
-        // THE CONCLUSION: the attempt is on the record anyway.
-        let recorded = ledger.snapshot();
-        assert_eq!(
-            recorded.len(),
-            1,
-            "the waiter records what it spent on the one reviewer it gated: {recorded:?}"
-        );
-        let entry = &recorded[0];
-        assert_eq!(entry.child, "security-invalid");
-        assert!(
-            entry.nudges_sent >= 1,
-            "a nudge that was attempted and did not arrive is budget spent — recording only \
-             DELIVERED nudges would report zero for the run the filed issue measured: \
-             {entry:?}"
-        );
-        assert_eq!(
-            entry.budget, REVIEWER_NUDGE_BUDGET,
-            "against the budget, carried with the count: {entry:?}"
-        );
-        assert_eq!(
-            entry.remaining(),
-            REVIEWER_NUDGE_BUDGET - entry.nudges_sent,
-            "and what is left of it is derived from the two, not stored twice: {entry:?}"
-        );
-        assert!(
-            entry.attempts >= 1,
-            "with at least the one read that failed: {entry:?}"
-        );
-    }
-
     /// The run record carries the nudges sent, the budget left and the child
     /// each attempt targeted, and **both** reader-facing projections read it.
     ///
@@ -21035,42 +16964,34 @@ mod tests {
     /// @tag unit
     #[test]
     fn test_attempt_counts_and_the_remaining_budget_are_carried_on_the_run_record() {
-        let ledger = ReviewAttemptLedger::default();
-        assert!(
-            ledger.snapshot().is_empty(),
-            "the premise: a run that has gated nobody reports nothing"
-        );
-
         // Three children, costing three different things: one that exhausted
         // the budget, one that needed a single nudge, and one that got it right
         // first time. The third is the one that proves the record is per-child
-        // rather than a total.
-        ledger.record("security-injection", 4, 3, REVIEWER_NUDGE_BUDGET);
-        ledger.record("idioms", 2, 1, REVIEWER_NUDGE_BUDGET);
-        ledger.record("goal-adherence", 1, 0, REVIEWER_NUDGE_BUDGET);
-
-        let recorded = ledger.snapshot();
-        assert_eq!(
-            recorded.iter().map(|entry| entry.child.as_str()).collect::<Vec<_>>(),
-            vec!["security-injection", "idioms", "goal-adherence"],
-            "which child each attempt targeted, in gate order: {recorded:?}"
-        );
-        assert_eq!(recorded[0].nudges_sent, 3);
+        // rather than a total. The ledger that accumulates these — one entry
+        // per child, replaced rather than summed when a child is re-gated —
+        // is the loop's (`ah-lib/loops/review-fan-out.ts`, pinned by
+        // `ah-lib/tests/review-fan-out.test.ts`); what is pinned here is that
+        // the record it hands over reaches both reader-facing projections.
+        let attempt = |child: &str, attempts: usize, nudges_sent: usize| ReviewNudgeAttempt {
+            child: child.to_string(),
+            attempts,
+            nudges_sent,
+            budget: 3,
+        };
+        // `idioms` as it stands after being gated twice — the ledger replaced
+        // its first entry (2 attempts, 1 nudge) rather than adding to it.
+        let recorded = [
+            attempt("security-injection", 4, 3),
+            attempt("idioms", 3, 2),
+            attempt("goal-adherence", 1, 0),
+        ];
         assert_eq!(
             recorded[0].remaining(),
             0,
             "a child that spent the whole budget reports nothing left of it"
         );
-        assert_eq!(recorded[1].remaining(), 2);
-        assert_eq!(recorded[2].remaining(), REVIEWER_NUDGE_BUDGET);
-
-        // Re-gating a child replaces its entry rather than adding to it: a
-        // re-entered chunk must report what the gate last spent, not the sum of
-        // two runs that never both happened.
-        ledger.record("idioms", 3, 2, REVIEWER_NUDGE_BUDGET);
-        let replaced = ledger.snapshot();
-        assert_eq!(replaced.len(), 3, "still three children: {replaced:?}");
-        assert_eq!(replaced[1].nudges_sent, 2);
+        assert_eq!(recorded[1].remaining(), 1);
+        assert_eq!(recorded[2].remaining(), 3);
 
         // PROJECTION ONE: the stored report, written by the production writer
         // into a real store and read back through the production reader, so
@@ -21087,7 +17008,7 @@ mod tests {
             ],
             Duration::from_secs(8460),
         );
-        let attempts = ledger.report_attempts();
+        let attempts: Vec<_> = recorded.iter().map(ReviewNudgeAttempt::to_report).collect();
         crate::session_report::finish_report_with_progress(
             store.path(),
             &run,
@@ -21118,7 +17039,7 @@ mod tests {
             .expect("the child that exhausted its budget is named");
         assert_eq!(exhausted.attempts, 4);
         assert_eq!(exhausted.nudges_sent, 3);
-        assert_eq!(exhausted.budget, REVIEWER_NUDGE_BUDGET);
+        assert_eq!(exhausted.budget, 3);
         assert_eq!(exhausted.remaining, 0);
 
         // And it reaches the rendered output rather than only the JSON: a field
@@ -21227,7 +17148,7 @@ mod tests {
         assert_eq!(
             live.attempts.len(),
             3,
-            "the live report carries the ledger as it stands: {:?}",
+            "the live report carries the record as it stands: {:?}",
             live.attempts
         );
         assert!(

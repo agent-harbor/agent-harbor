@@ -1,0 +1,34 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "sandbox-third-party-profile"
+description = "Linux realization of the third_party_native_minimal_v1 sandbox profile (user + network namespaces, seccomp, Landlock), with its conformance probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+# The third_party_native_minimal_v1 conformance probe. A separate binary rather
+# than a test, because `landlock_restrict_self` and `unshare(CLONE_NEWUSER)` are
+# both irreversible -- a test that confined itself would change every later test
+# in the same binary -- and because a probe that runs INSIDE the confinement is
+# the only one whose answers mean anything. The tests find it through
+# `CARGO_BIN_EXE_third-party-profile-conformance-probe`.
+[[bin]]
+name = "third-party-profile-conformance-probe"
+path = "src/bin/conformance_probe.rs"
+
+[dev-dependencies]
+# The conformance test signs its measured result into a real artifact and drives
+# it through the grant router's gate (`ah_sandbox::{conformance, grant_router}`).
+ah-sandbox = { workspace = true }
+ci-skip-tracker = { workspace = true }
+tempfile = { workspace = true }
+
+# The library is Linux-only (`#![cfg(target_os = "linux")]` in `src/lib.rs`); the
+# probe binary compiles to a stub `main` elsewhere.
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+sandbox-landlock = { workspace = true }

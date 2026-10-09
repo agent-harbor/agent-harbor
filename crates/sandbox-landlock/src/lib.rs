@@ -17,8 +17,8 @@
 //! `eval`/subprocess paths, and an application-layer escape running as a native OS
 //! process is immediate RCE."* A third-party abstraction over the three Landlock
 //! syscalls would be one more parser in the isolation path, and the syscalls themselves
-//! are three `libc::syscall` calls over two `#[repr(C)]` structs. `ah-sandbox-linux`
-//! already carries `libc` on Linux, so this costs no dependency at all.
+//! are three `libc::syscall` calls over two `#[repr(C)]` structs, so this crate's only
+//! dependency is `libc`.
 //!
 //! # The ABI is negotiated, not assumed
 //!

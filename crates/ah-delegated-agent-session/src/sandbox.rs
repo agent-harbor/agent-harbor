@@ -10,8 +10,6 @@
 //! - `LinuxSandboxProvisioner` (Linux only) is the production
 //!   implementation, a thin adapter over sandbox-core's native session
 //!   sandboxes for the Wave F profiles.
-//! - `LinuxBwrapSandboxProvisioner` (Linux only) is its deprecated
-//!   bubblewrap predecessor, removed in Bwrap-Retirement M4.
 //! - [`StubSandboxProvisioner`] records calls without launching
 //!   anything, for the state-machine tests.
 //!
@@ -121,29 +119,32 @@ pub trait SandboxProvisioner: Send + Sync {
     async fn teardown(&self, handle: &SandboxHandle) -> Result<(), SandboxError>;
 }
 
-/// Refuse a canonical session workspace that anyone but this process's
-/// effective user (or root) could replace.
+/// Refuse a session workspace that anyone but this process's effective
+/// user (or root) could replace.
 ///
-/// The sandbox bind-mounts the workspace by path when each command
-/// starts, so the kernel resolves that path again at every launch,
-/// long after it was validated.  Whoever can rename the workspace
-/// directory or one of its ancestors could swap in a symlink between
-/// validation and launch and redirect the sandbox's only writable bind
-/// (for example to the server's own home directory).  Opening the
-/// workspace once and mounting it by file descriptor would close that
-/// window inside sandbox-core; until then this check limits it to
-/// principals that already hold the server's authority, in the manner
-/// of OpenSSH's `StrictModes`: the workspace must be owned by the
-/// effective user, and every ancestor by that user or root and not
-/// writable by group or others unless it is sticky (in a sticky
-/// directory such as `/tmp` only an entry's owner can rename it; see
-/// <https://man7.org/linux/man-pages/man2/rename.2.html>, `EPERM`).
-/// ACLs are not inspected.
+/// `sandbox` pins the workspace when it is validated, and every launch
+/// mounts that very directory or fails closed (sandbox-core's
+/// `PinnedDirectory`), so a path swapped after validation can no longer
+/// redirect the sandbox's only writable bind.  What a principal able to
+/// rename the workspace or one of its ancestors can still do is make
+/// every later command of the session fail, so this check keeps such
+/// principals to those that already hold the server's authority, in the
+/// manner of OpenSSH's `StrictModes`: the pinned workspace must be owned
+/// by the effective user, and every ancestor by that user or root and not
+/// writable by group or others unless it is sticky (in a sticky directory
+/// such as `/tmp` only an entry's owner can rename it; see
+/// <https://man7.org/linux/man-pages/man2/rename.2.html>, `EPERM`).  ACLs
+/// are not inspected.  The ancestors are inspected by path, so the
+/// workspace path is verified to still reach the pinned directory
+/// afterwards.
 #[cfg(target_os = "linux")]
-fn ensure_workspace_is_not_replaceable(canonical: &Path) -> Result<(), SandboxError> {
+fn ensure_workspace_is_not_replaceable(
+    sandbox: &sandbox_core::SessionSandbox,
+) -> Result<(), SandboxError> {
     use std::os::unix::fs::MetadataExt as _;
     const GROUP_OR_OTHER_WRITE: u32 = 0o022;
     const STICKY: u32 = 0o1000;
+    let canonical = &sandbox.config().writable_paths[0];
     let euid = nix::unistd::geteuid().as_raw();
     let metadata = |path: &Path| {
         std::fs::symlink_metadata(path).map_err(|e| {
@@ -154,7 +155,13 @@ fn ensure_workspace_is_not_replaceable(canonical: &Path) -> Result<(), SandboxEr
             ))
         })
     };
-    let workspace = metadata(canonical)?;
+    // The validated directory itself, not whatever the path names now.
+    let workspace = sandbox.pinned_writable_paths()[0].metadata().map_err(|e| {
+        SandboxError::new(format!(
+            "session workspace {}: cannot inspect it: {e}",
+            canonical.display()
+        ))
+    })?;
     if workspace.uid() != euid {
         return Err(SandboxError::new(format!(
             "session workspace {} is owned by uid {}, not by this process's uid {euid}",
@@ -183,16 +190,22 @@ fn ensure_workspace_is_not_replaceable(canonical: &Path) -> Result<(), SandboxEr
             )));
         }
     }
-    Ok(())
+    sandbox.verify_writable_paths().map_err(|e| {
+        SandboxError::new(format!(
+            "session workspace {} changed while it was being validated: {e}",
+            canonical.display()
+        ))
+    })
 }
 
 /// The canonical form of a persisted session workspace, verified to be
 /// an existing directory that is a direct child of the canonical
 /// `workspace_root` (where the materializer creates every session
-/// workspace) and that only this process's user can replace (see
-/// [`ensure_workspace_is_not_replaceable`]).  Shared by the
-/// provisioners' `adopt`; symlinks and `..` are resolved before the
-/// containment check, so neither can lead out of the root.
+/// workspace).  Used by `adopt`, which then pins it and checks that only
+/// this process's user can replace it (see
+/// [`ensure_workspace_is_not_replaceable`]); symlinks and `..` are
+/// resolved before the containment check, so neither can lead out of the
+/// root.
 #[cfg(target_os = "linux")]
 fn persisted_workspace_under_root(
     workspace: &Path,
@@ -230,7 +243,6 @@ fn persisted_workspace_under_root(
             root.display()
         )));
     }
-    ensure_workspace_is_not_replaceable(&canonical)?;
     Ok(canonical)
 }
 
@@ -462,10 +474,15 @@ pub const LINUX_NATIVE_HANDLE_KIND_PREFIX: &str = "linux-native:";
 ///
 /// # Workspace trust
 ///
-/// The sandbox bind-mounts the workspace by path at every launch, so
-/// both [`provision`](SandboxProvisioner::provision) and `adopt` refuse
-/// a workspace that a user other than the server's (or root) could
-/// replace in the meantime (see `ensure_workspace_is_not_replaceable`).
+/// The workspace is pinned when [`provision`](SandboxProvisioner::provision)
+/// or `adopt` validates it (sandbox-core's `PinnedDirectory`): every
+/// launch mounts, re-opens writable and enters exactly that directory,
+/// and fails closed when its path no longer reaches it (renamed away, or
+/// swapped for a symlink or another directory), so the writable bind
+/// cannot be redirected after validation.  Both also refuse a workspace
+/// that a user other than the server's (or root) could replace, which
+/// would let that user break the session's later commands (see
+/// `ensure_workspace_is_not_replaceable`).
 ///
 /// # Teardown
 ///
@@ -678,6 +695,7 @@ impl LinuxSandboxProvisioner {
                 handle.workspace_path.display()
             )));
         }
+        ensure_workspace_is_not_replaceable(&sandbox).map_err(|e| refuse(e.message))?;
         Ok(sandbox)
     }
 
@@ -820,7 +838,7 @@ impl SandboxProvisioner for LinuxSandboxProvisioner {
                 e,
             )
         })?;
-        ensure_workspace_is_not_replaceable(&sandbox.config().writable_paths[0])?;
+        ensure_workspace_is_not_replaceable(&sandbox)?;
         let handle = SandboxHandle {
             id: uuid::Uuid::now_v7().to_string(),
             // The workspace is bind-mounted at its canonical path, which
@@ -924,131 +942,6 @@ impl SandboxProvisioner for LinuxSandboxProvisioner {
         }
         drop(handles);
         tracing::debug!(handle = %handle.id, "native sandbox torn down");
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------
-// Deprecated bwrap-backed provisioner (Linux only).
-// ---------------------------------------------------------------------
-
-/// Deprecated bubblewrap-backed [`SandboxProvisioner`] for Linux hosts.
-///
-/// Superseded by [`LinuxSandboxProvisioner`] (Bwrap-Retirement M2),
-/// which runs the same Wave F profiles on sandbox-core's native
-/// namespaces without the external `bwrap` binary.  Bwrap-Retirement
-/// M4 removes this type together with `crates/ah-sandbox-linux`.
-///
-/// Wraps an [`ah_sandbox_linux::BwrapSandboxProvider`] and translates
-/// `sandbox_profile_id` strings into
-/// [`SandboxPolicy`](ah_sandbox_linux::SandboxPolicy) payloads for the
-/// Wave F profiles (`default-tight`, `mastodon-egress`).  `teardown()` is
-/// bookkeeping only: the `bwrap` process is short-lived (one per
-/// `execute_in_sandbox` call).
-#[cfg(target_os = "linux")]
-#[deprecated(
-    note = "use LinuxSandboxProvisioner (native sandbox-core); the bwrap provisioner is \
-            removed with ah-sandbox-linux in Bwrap-Retirement M4"
-)]
-pub struct LinuxBwrapSandboxProvisioner {
-    bwrap: std::sync::Arc<ah_sandbox_linux::BwrapSandboxProvider>,
-    handles_retired: Mutex<std::collections::BTreeSet<String>>,
-}
-
-#[cfg(target_os = "linux")]
-#[allow(deprecated)] // The deprecated type's own implementation.
-impl LinuxBwrapSandboxProvisioner {
-    /// Construct a new provisioner wrapping the supplied bwrap
-    /// provider.
-    pub fn new(bwrap: std::sync::Arc<ah_sandbox_linux::BwrapSandboxProvider>) -> Self {
-        Self {
-            bwrap,
-            handles_retired: Mutex::new(std::collections::BTreeSet::new()),
-        }
-    }
-
-    /// Borrow the underlying bwrap provider to run commands in the
-    /// sandbox shape of a provisioned profile.
-    pub fn bwrap(&self) -> &ah_sandbox_linux::BwrapSandboxProvider {
-        &self.bwrap
-    }
-
-    /// Resolve a `sandbox_profile_id` into a
-    /// [`SandboxPolicy`](ah_sandbox_linux::SandboxPolicy).
-    pub fn policy_for_profile(
-        profile_id: &str,
-        workspace_root: &std::path::Path,
-    ) -> Result<ah_sandbox_linux::SandboxPolicy, SandboxError> {
-        let hosts = wave_f_profile_hosts(profile_id)?;
-        Ok(ah_sandbox_linux::SandboxPolicy {
-            read_write_paths: vec![workspace_root.to_path_buf()],
-            read_only_paths_extra: Vec::new(),
-            // `Some(_)` => `--unshare-net`; only these names resolve.
-            network_egress_allowlist: Some(hosts.iter().map(|h| (*h).to_string()).collect()),
-        })
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[allow(deprecated)] // The deprecated type's own implementation.
-#[async_trait]
-impl SandboxProvisioner for LinuxBwrapSandboxProvisioner {
-    async fn provision(
-        &self,
-        sandbox_profile_id: &str,
-        workspace: &MaterializedWorkspace,
-    ) -> Result<SandboxHandle, SandboxError> {
-        // Validate the profile up front: an unknown profile id must
-        // surface as a `SandboxError`, not inside the first
-        // `execute_in_sandbox` call.
-        let _policy = Self::policy_for_profile(sandbox_profile_id, &workspace.root)?;
-        let id = uuid::Uuid::now_v7().to_string();
-        Ok(SandboxHandle {
-            id,
-            workspace_path: workspace.root.clone(),
-            kind: format!("linux-bwrap:{sandbox_profile_id}"),
-        })
-    }
-
-    /// The bwrap provisioner keeps no per-handle sandbox state (each
-    /// command builds its `bwrap` invocation from the profile), so a
-    /// persisted handle is accepted once it is shown to be one
-    /// `provision` would have issued: kind `linux-bwrap:<profile>` for
-    /// the expected Wave F profile, and a workspace directly under the
-    /// caller's workspace root.
-    async fn adopt(
-        &self,
-        handle: &SandboxHandle,
-        sandbox_profile_id: &str,
-        workspace_root: &Path,
-    ) -> Result<(), SandboxError> {
-        let refuse = |why: String| {
-            SandboxError::new(format!(
-                "refusing to adopt sandbox handle {:?}: {why}",
-                handle.id
-            ))
-        };
-        let expected_kind = format!("linux-bwrap:{sandbox_profile_id}");
-        if handle.kind != expected_kind {
-            return Err(refuse(format!(
-                "its kind {:?} is not {expected_kind:?}",
-                handle.kind
-            )));
-        }
-        Self::policy_for_profile(sandbox_profile_id, &handle.workspace_path)
-            .map_err(|e| refuse(e.message))?;
-        persisted_workspace_under_root(&handle.workspace_path, workspace_root)
-            .map_err(|e| refuse(e.message))?;
-        if self.handles_retired.lock().unwrap().contains(&handle.id) {
-            return Err(refuse("it was torn down".into()));
-        }
-        Ok(())
-    }
-
-    async fn teardown(&self, handle: &SandboxHandle) -> Result<(), SandboxError> {
-        // Idempotent per the trait contract.
-        let mut retired = self.handles_retired.lock().unwrap();
-        retired.insert(handle.id.clone());
         Ok(())
     }
 }
@@ -2089,8 +1982,8 @@ mod linux_native_tests {
     }
 
     /// A workspace whose ancestor another user could write (and so
-    /// rename the workspace and swap in a symlink before the next
-    /// launch bind-mounts it) is refused by both `provision` and
+    /// rename the workspace and swap in a symlink, failing every later
+    /// launch of the session) is refused by both `provision` and
     /// `adopt`; the sticky bit, which stops others renaming entries they
     /// do not own, makes the same mode acceptable.  The tempdir is the
     /// only ancestor whose mode the test changes; it is created by this
@@ -2144,6 +2037,95 @@ mod linux_native_tests {
             .await
             .expect("provision under a sticky root");
         set_mode(0o700);
+    }
+
+    /// A provisioned workspace that is renamed away and replaced before
+    /// the next command (by a symlink to another directory, then by that
+    /// directory itself) is never written: the command fails to start
+    /// (closed) and the swap target stays empty, whether the command
+    /// writes relative to its default working directory or by the
+    /// workspace's absolute path.  With the original back in place the
+    /// same handle works again, and the writes land in it.  Before
+    /// sandbox-core pinned the workspace, the launch bound whatever the
+    /// path named and the writes landed in the swap target.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn native_workspace_swapped_after_provisioning_is_never_written() {
+        let mut log = TestLog::new("native_workspace_swapped_after_provisioning_is_never_written");
+        let root = tempfile::TempDir::new().expect("workspace root");
+        let root_path = std::fs::canonicalize(root.path()).expect("canonical root");
+        let ws = session_workspace(&root_path);
+        let provisioner = LinuxSandboxProvisioner::new();
+        let handle = provisioner.provision(DEFAULT_TIGHT_PROFILE, &ws).await.expect("provision");
+        let path = handle.workspace_path.clone();
+        let moved = root_path.join("validated-moved-away");
+        let target = tempfile::TempDir::new().expect("swap target");
+        let target_path = std::fs::canonicalize(target.path()).expect("canonical target");
+        let script = format!(
+            "echo relative > marker-relative; echo absolute > '{}/marker-absolute'; echo RAN",
+            path.display()
+        );
+
+        std::fs::rename(&path, &moved).expect("rename the workspace away");
+        std::os::unix::fs::symlink(&target_path, &path).expect("symlink in its place");
+        let output = provisioner.run(&handle, &sh(&script), None).await;
+        log.note(format!("symlink swap: {output:?}"));
+        check!(
+            log,
+            entries_of(&target_path).is_empty(),
+            "symlink swap: the sandbox wrote into the swap target: {:?}",
+            entries_of(&target_path)
+        );
+        let refused = |output: &Result<SandboxOutput, SandboxError>| match output {
+            Ok(output) => {
+                !output.success()
+                    && !output.stdout_lossy().contains("RAN")
+                    && output.stderr_lossy().contains("no longer the directory that was validated")
+            }
+            Err(_) => true,
+        };
+        check!(
+            log,
+            refused(&output),
+            "symlink swap: the command must fail closed"
+        );
+
+        std::fs::remove_file(&path).expect("remove the symlink");
+        let other = root_path.join("other");
+        std::fs::create_dir(&other).expect("create another directory");
+        std::fs::rename(&other, &path).expect("move another directory in");
+        let output = provisioner.run(&handle, &sh(&script), None).await;
+        log.note(format!("directory swap: {output:?}"));
+        check!(
+            log,
+            entries_of(&path).is_empty(),
+            "directory swap: the sandbox wrote into the replacement: {:?}",
+            entries_of(&path)
+        );
+        check!(
+            log,
+            refused(&output),
+            "directory swap: the command must fail closed"
+        );
+        check!(
+            log,
+            entries_of(&moved).is_empty(),
+            "nothing ran, so the validated workspace holds nothing: {:?}",
+            entries_of(&moved)
+        );
+
+        std::fs::remove_dir(&path).expect("remove the replacement");
+        std::fs::rename(&moved, &path).expect("move the workspace back");
+        let output = provisioner.run(&handle, &sh(&script), None).await.expect("run");
+        log.record("restored", &output);
+        check!(log, output.success(), "the restored workspace must work");
+        let mut written = entries_of(&path);
+        written.sort();
+        check!(
+            log,
+            written == ["marker-absolute", "marker-relative"],
+            "the writes must land in the validated workspace: {written:?}"
+        );
+        provisioner.teardown(&handle).await.expect("teardown");
     }
 
     /// Every teardown of a handle waits for the kills, not only the

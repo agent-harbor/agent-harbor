@@ -443,7 +443,7 @@ fn test_workspace_prepare_removed_and_callers_migrated() {
     );
 
     // The migrated command returns the contract every former caller consumes
-    // (review.rs, the daemon PrepareWorkspace RPC, task managers, executor).
+    // (`ah review`'s workspace step, the daemon PrepareWorkspace RPC, task managers, executor).
     let out = ah()
         .args([
             "branch",

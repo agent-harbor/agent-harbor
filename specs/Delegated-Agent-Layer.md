@@ -1,7 +1,7 @@
 ---
 title: Delegated Agent Layer
 status: Draft
-last_updated: 2026-06-07
+last_updated: 2026-10-09
 ---
 
 # Delegated Agent Layer
@@ -596,6 +596,65 @@ If no executor matches, the session-spawn returns the structured
 `NoMatchingExecutor` error and the inbound is queued (per
 `session_max_concurrent` policy) or surfaces as a
 `DelegatedAgentStuck` notification.
+
+### Local Linux sandbox realization
+
+✓ The session manager talks to sandboxes through the
+`SandboxProvisioner` seam
+([`crates/ah-delegated-agent-session/src/sandbox.rs`](../crates/ah-delegated-agent-session/src/sandbox.rs)):
+`provision` a sandbox for a profile and a materialized workspace,
+`adopt` a persisted handle before reusing a session, and `teardown`.
+On Linux the implementation is `LinuxSandboxProvisioner`, a thin
+adapter over the native session sandbox of
+[Local Sandboxing on Linux § 29](Sandboxing/Local-Sandboxing-on-Linux.md#29-session-sandboxes-delegated-agent-sessions)
+(`sandbox_core::SessionSandbox`); no external sandbox binary is
+involved. ⚠ The REST server does not construct it yet: it boots
+without a delegated-agent session runtime, so the endpoints that need
+one answer 503 until that wiring lands.
+
+- **Profiles.** `default-tight` and `mastodon-egress` map to an
+  isolated configuration: the session workspace is the only writable
+  path, the host tree is read-only and only the default system read
+  view (`/nix`, `/usr`, `/etc`, …) is visible, the network namespace
+  has only loopback, and name resolution is a hosts-only allowlist
+  (none for `default-tight`, `mastodon.social` for `mastodon-egress`,
+  resolving to loopback). ⚠ The allowlist is structural (name
+  resolution only), not real egress, and these two fixed profiles do
+  not yet realize the derived egress allowlist of
+  [Sandbox profile](#sandbox-profile) item 2. ⚠ Likewise, the
+  read-only system view is visible besides the workspace, so item 3
+  (workspace root only) is not met yet. An unknown profile fails
+  provisioning.
+- **Boundary.** Every command runs in a fresh sandbox of the handle
+  with no capabilities, `NO_NEW_PRIVS`, the deny-risky seccomp filter
+  and a minimal `/dev`; a run past its timeout and every run of a
+  torn-down handle are killed with their whole sandbox.
+- **Handles.** The handle kind is `linux-native:<profile>` and its
+  `workspace_path` is the canonical workspace. The workspace is pinned
+  when `provision` or `adopt` validates it: every command mounts that
+  very directory, and fails closed if the path no longer reaches it
+  ([Local Sandboxing on Linux § 29](Sandboxing/Local-Sandboxing-on-Linux.md#29-session-sandboxes-delegated-agent-sessions),
+  "Workspace pinning"), so a workspace swapped after validation is
+  never written. A workspace that another user could replace (wrong
+  owner, or writable by group or others without the sticky bit) is
+  refused, since that user could make the session's commands fail.
+- **Adoption.** The session row is input, not authority. Before an
+  `Active` row is reused, the manager calls `adopt` with the agent's
+  current `sandbox_profile_id` and the workspace root; the provisioner
+  re-derives the sandbox exactly as `provision` would and refuses a
+  handle whose profile differs from the agent's, whose workspace is not
+  a direct child of the root, or that names a workspace live under
+  another handle. A refused or undecodable handle is never run: the row
+  is terminated with a `session_sandbox_handle_refused` audit entry and
+  a fresh session is provisioned. Sessions therefore survive a server
+  restart, and a profile change takes effect on the next inbound.
+
+Tests:
+[`tests/sandbox_boundary_integration.rs`](../crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs)
+(verification points 38 and 39),
+[`tests/native_session_restart_integration.rs`](../crates/ah-delegated-agent-session/tests/native_session_restart_integration.rs)
+(restart reuse and tampered rows), and the `native_*` unit tests in
+`src/sandbox.rs`.
 
 ## Layered security architecture
 

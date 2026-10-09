@@ -70,11 +70,24 @@
  *
  * `ah review merge` reads `parallel-reviewers.json` from the run directory and
  * merges every entry's `taskBranch` into `ah-review/<run-id>` off the single
- * recorded `baseCommit` (`crates/ah-cli/src/review.rs`
+ * recorded `baseCommit` (`crates/ah-cli/src/review/machinery.rs`
  * `merge_review_branches_from_manifest`). Writing that manifest is therefore
  * the whole of this module's merge implementation — a second `git merge` loop
  * here would be the eighth copy of a rule this campaign has spent seven
  * milestones reducing to one.
+ *
+ * ## Shared with `ah review`'s own loop
+ *
+ * `ah review changes|codebase` is an ah-lib loop too (`review-fan-out.ts`),
+ * and the decisions the two loops share live HERE, once: how `--working-copy`
+ * and `--jobs` resolve into a concurrency ({@link resolveReviewExecution}), how
+ * a reviewer's commits are collected into the caller's repository
+ * ({@link collectBranches}), the run manifest `ah review merge` and
+ * `ah review cleanup` read ({@link writeRunManifest}), and how a reviewer's
+ * report is archived out of a workspace that is about to be destroyed
+ * ({@link archiveReviewReports}). There is no second implementation of any of
+ * them in Rust: `milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org`
+ * M2 deleted the Rust loop body that had drifted from this one.
  *
  * ### Why the collect step exists, and why it is not a second merge
  *
@@ -154,23 +167,29 @@ export interface ReviewExecution {
 }
 
 /**
- * Resolve `--working-copy` (and an explicit `--review-jobs`) into a plan.
+ * Resolve `--working-copy` (and an explicit job count) into a plan.
  *
- * A direct port of `resolve_review_execution` in `crates/ah-cli/src/review.rs`,
- * deliberately so: `ah review` and `ah implement`'s review round are the same
- * decision about the same repository, and two answers to "how many reviewers
- * may touch this checkout at once" is exactly one answer too many.
+ * The ONE answer to "how many reviewers may touch this checkout at once":
+ * `ah review` (`review-fan-out.ts`, `--jobs`) and `ah implement`'s review round
+ * (`--review-jobs`) are the same decision about the same repository. This was
+ * a port of `resolve_review_execution` in the Rust `ah review`; since that loop
+ * body moved here it is the only implementation left.
  *
- * - in-place, no `--review-jobs` → ONE active reviewer. Sequential is not a
+ * - in-place, no job count → ONE active reviewer. Sequential is not a
  *   performance choice here; it is what makes fix-first safe, and it is also
  *   what lets each reviewer see the previous one's fixes.
- * - in-place, `--review-jobs N` → N, flagged as a shared checkout.
- * - isolated, no `--review-jobs` → all of them, because they no longer share.
+ * - in-place, an explicit job count N → N, flagged as a shared checkout.
+ * - isolated, no job count → all of them, because they no longer share —
+ *   capped by `agentCap` when the agent's launcher declares one (Claude's
+ *   bundled client turns upstream 429s into "ConnectionRefused" once a host
+ *   runs too many sessions at once). An explicit job count bypasses the cap.
+ * - an explicit job count above the reviewer count is capped to it.
  */
 export function resolveReviewExecution(
   workingCopy: string,
   reviewerCount: number,
   jobs?: number,
+  agentCap?: number | null,
 ): ReviewExecution {
   const mode = (workingCopy || 'in-place').trim().toLowerCase();
   const isolated = ISOLATED_WORKING_COPIES.includes(mode);
@@ -189,9 +208,10 @@ export function resolveReviewExecution(
     };
   }
 
+  const cap = typeof agentCap === 'number' && agentCap >= 1 ? Math.floor(agentCap) : reviewers;
   return {
     workingCopy: mode,
-    concurrency: isolated ? reviewers : 1,
+    concurrency: isolated ? Math.max(1, Math.min(reviewers, cap)) : 1,
     isolated,
     sharedCheckout: false,
   };
@@ -285,12 +305,70 @@ async function parentSessionForBranching(): Promise<string | null> {
 }
 
 /**
- * The manifest `ah review merge` and `ah review cleanup` read.
+ * One entry of `parallel-reviewers.json`, the run manifest `ah review merge`,
+ * `ah review cleanup` and `ah review cleanup-orphans` read.
  *
- * Field names are the ones `write_parallel_manifest` emits in
- * `crates/ah-cli/src/review.rs`; this is a cross-language contract, so it is
- * written from the shape that side parses rather than from a shape invented
- * here.
+ * Field names are the ones those commands parse
+ * (`crates/ah-cli/src/review/machinery.rs`, `ReviewWorkspaceCleanupTarget` and
+ * `merge_review_branches_from_manifest`); this is a cross-language contract,
+ * so it is written from the shape that side reads rather than from a shape
+ * invented here. `loopMode` is a run-level fact on every entry, because the
+ * manifest is an array and an outcome must be attributable to the `--loop`
+ * mode that produced it after the fact.
+ *
+ * A reviewer's credential projection is deliberately NOT a field: the
+ * manifest is a public run artifact, and nothing reading it needs to know
+ * where a credential was staged.
+ */
+export interface ReviewManifestEntry {
+  reviewer: string;
+  workspace: string;
+  cleanupToken: string | null;
+  workingCopy: string | null;
+  provider: string | null;
+  taskBranch: string | null;
+  baseCommit: string | null;
+  reportFile: string;
+  promptFile?: string;
+  promptArchiveFile?: string;
+  reportArchiveFile?: string;
+  remotePatchFile?: string | null;
+  statusFile?: string;
+  loopMode?: string;
+}
+
+/**
+ * Write `contents` readable by its owner only.
+ *
+ * Run artifacts quote the repository under review and name workspaces and
+ * branches, so they get the permissions every review artifact has always had
+ * (`write_owner_only_file`): created 0600, and narrowed again if it already
+ * existed wider. No-op on the permission bits where the platform has none.
+ */
+export function writeOwnerOnlyFile(file: string, contents: string): void {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    // Not there yet — created below with the right mode.
+  }
+  fs.writeFileSync(file, contents, { mode: 0o600 });
+  try {
+    fs.chmodSync(file, 0o600);
+  } catch {
+    // Platforms without POSIX permission bits.
+  }
+}
+
+/** Write a run manifest, returning its path. */
+export function writeRunManifest(runDir: string, entries: ReviewManifestEntry[]): string {
+  const manifestPath = path.join(runDir, 'parallel-reviewers.json');
+  writeOwnerOnlyFile(manifestPath, `${JSON.stringify(entries, null, 2)}\n`);
+  return manifestPath;
+}
+
+/**
+ * The manifest for a milestone review round.
  *
  * `cleanupToken` is `null` for a branched workspace and that is honest rather
  * than lazy: nothing in the LOCAL provider ledger owns that directory — the
@@ -299,20 +377,19 @@ async function parentSessionForBranching(): Promise<string | null> {
  * releases the branch instead.
  */
 export function writeReviewManifest(round: PreparedReviewRound): string {
-  const manifest = round.workspaces.map(workspace => ({
-    reviewer: workspace.reviewer,
-    workspace: workspace.execPath,
-    cleanupToken: workspace.cleanupToken ?? null,
-    workingCopy: workspace.workingCopy ?? null,
-    provider: workspace.provider ?? null,
-    taskBranch: workspace.taskBranch,
-    baseCommit: round.baseCommit,
-    reportFile: workspace.reportFile,
-  }));
-  fs.mkdirSync(round.runDir, { recursive: true });
-  const manifestPath = path.join(round.runDir, 'parallel-reviewers.json');
-  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-  return manifestPath;
+  return writeRunManifest(
+    round.runDir,
+    round.workspaces.map(workspace => ({
+      reviewer: workspace.reviewer,
+      workspace: workspace.execPath,
+      cleanupToken: workspace.cleanupToken ?? null,
+      workingCopy: workspace.workingCopy ?? null,
+      provider: workspace.provider ?? null,
+      taskBranch: workspace.taskBranch,
+      baseCommit: round.baseCommit,
+      reportFile: workspace.reportFile,
+    })),
+  );
 }
 
 export interface PrepareReviewRoundOptions {
@@ -518,34 +595,241 @@ export async function awaitBranchedReviewers(
   );
 }
 
+/** One reviewer whose work may need collecting. */
+export interface CollectionTarget {
+  /** The reviewer's role name, for the failure an operator reads. */
+  reviewer: string;
+  /** Where the reviewer actually worked. May be a separate git object store. */
+  execPath: string;
+  /**
+   * The branch its commits are collected onto, or nothing for an execution
+   * mode that never had one of its own (in-place, a remote sandbox).
+   */
+  taskBranch?: string | null;
+}
+
+/** Why one reviewer's work could not be brought into the caller's repository. */
+export interface CollectionFailure {
+  reviewer: string;
+  /** The workspace holding the only copy — the one thing that makes it recoverable. */
+  execPath: string;
+  detail: string;
+}
+
+/** What collection achieved, per reviewer. */
+export interface CollectionReport {
+  collected: string[];
+  failures: CollectionFailure[];
+}
+
 /**
- * Bring each reviewer's commits into the campaign repository as its branch.
- *
- * A branched workspace is a materialised COPY with its own object store, so the
- * reviewer's fixes are commits the campaign repository has never seen. This is
- * the one `git` call that changes that, and it is deliberately the narrowest
- * one that can: it creates `refs/heads/<taskBranch>` at the reviewer's HEAD and
- * merges nothing. `ah review merge` still owns merging.
- *
- * A reviewer that committed nothing fetches its own base commit, so its branch
- * exists and merges as a no-op. That is better than omitting the entry: a
- * manifest that lists only the reviewers who happened to commit makes "no fixes"
- * and "the fetch failed" the same observation.
+ * One operator-facing message naming every reviewer that was left behind and
+ * the workspace its commits are still in, or nothing when none was.
  */
-export async function collectReviewerBranches(round: PreparedReviewRound): Promise<void> {
-  for (const workspace of round.workspaces) {
+export function collectionFailureDetail(report: CollectionReport): string | undefined {
+  if (report.failures.length === 0) return undefined;
+  return report.failures
+    .map(
+      failure =>
+        `${failure.reviewer}'s branch was not collected from ${failure.execPath}: ${failure.detail}`,
+    )
+    .join('\n');
+}
+
+function realpathOr(target: string): string {
+  try {
+    return fs.realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+function tryGit(cwd: string, args: string[]): string | undefined {
+  try {
+    return git(cwd, args);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Bring every reviewer's commits into `repo` as its task branch, before
+ * anything can destroy the workspace holding them.
+ *
+ * A reviewer workspace may be a materialised COPY with its own `.git` — a
+ * cow-overlay clone, an AgentHarborFS branch — so its fix commits are commits
+ * the caller's repository has never seen. The narrowest git call that changes
+ * that is `git fetch <workspace> HEAD:refs/heads/<taskBranch>`: it creates the
+ * branch at the reviewer's HEAD and merges nothing; `ah review merge` still
+ * owns merging. `HEAD:` rather than a branch name, because what the reviewer
+ * committed onto is its business — a reviewer that committed on a detached
+ * HEAD left its task branch at the base commit, and only its HEAD holds the
+ * fix — while where the commits land in the caller's repository is ours.
+ *
+ * Deliberate properties, pinned by `ah-lib/tests/review-collection.test.ts`:
+ *
+ * - a reviewer that committed **nothing** is still collected — it fetches its
+ *   own base commit, so its branch exists and merges as a no-op. A report that
+ *   lists only the reviewers who happened to commit makes "no fixes" and "the
+ *   fetch failed" the same observation;
+ * - a failure for one reviewer does not abort the others, and is returned
+ *   rather than warned about, so the run can fold it into its outcome — a
+ *   warning in a log nobody reads is how the original loss stayed quiet;
+ * - a reviewer that worked in the caller's own checkout has nothing to move,
+ *   and one whose workspace shares the caller's object store (a `git
+ *   worktree`) whose branch already IS its HEAD is collected without a fetch —
+ *   an identity check, never a "did it commit anything?" check.
+ */
+export function collectBranches(repo: string, targets: CollectionTarget[]): CollectionReport {
+  const report: CollectionReport = { collected: [], failures: [] };
+  for (const target of targets) {
+    const branch = (target.taskBranch ?? '').trim();
+    if (!branch) continue;
+    if (realpathOr(repo) === realpathOr(target.execPath)) {
+      report.collected.push(target.reviewer);
+      continue;
+    }
+    const head = tryGit(target.execPath, ['rev-parse', 'HEAD']);
+    if (!head) {
+      report.failures.push({
+        reviewer: target.reviewer,
+        execPath: target.execPath,
+        detail:
+          `could not read HEAD in ${target.execPath}; the workspace is gone or is not a git ` +
+          'checkout, so anything it committed cannot be recovered from here',
+      });
+      continue;
+    }
+    const tip = tryGit(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`]);
+    if (tip === head) {
+      report.collected.push(target.reviewer);
+      continue;
+    }
+    const fetch = spawnSync(
+      'git',
+      ['-C', repo, 'fetch', '--no-tags', '--force', target.execPath, `HEAD:refs/heads/${branch}`],
+      { encoding: 'utf8' },
+    );
+    if (fetch.error || fetch.status !== 0) {
+      const why = fetch.error ? fetch.error.message : (fetch.stderr ?? '').trim();
+      report.failures.push({
+        reviewer: target.reviewer,
+        execPath: target.execPath,
+        detail: `git fetch ${target.execPath} HEAD:refs/heads/${branch} failed: ${why}`,
+      });
+      continue;
+    }
+    report.collected.push(target.reviewer);
+  }
+  return report;
+}
+
+/**
+ * Bring each branched reviewer's commits into the campaign repository as its
+ * branch ({@link collectBranches}), warning about any it could not reach.
+ */
+export async function collectReviewerBranches(
+  round: PreparedReviewRound,
+): Promise<CollectionReport> {
+  const report = collectBranches(
+    round.workspace,
+    round.workspaces.map(workspace => ({
+      reviewer: workspace.reviewer,
+      execPath: workspace.execPath,
+      taskBranch: workspace.taskBranch,
+    })),
+  );
+  for (const failure of report.failures) {
+    console.warn(
+      `  !! could not collect ${failure.reviewer}'s branch from ${failure.execPath}: ` +
+        failure.detail,
+    );
+  }
+  return report;
+}
+
+/** What {@link archiveReviewReports} needs to know about one reviewer. */
+export interface ArchivableReport {
+  /** Where the reviewer wrote its report, inside its workspace. */
+  outputFile: string;
+  /** Where the run keeps it once the workspace is gone. */
+  archivedOutputFile: string;
+  /** The reviewer's workspace, whose HEAD names the commit the report is about. */
+  execPath: string;
+  taskBranch?: string | null;
+  baseCommit?: string | null;
+}
+
+function nonEmpty(value: string | null | undefined): string | undefined {
+  const trimmed = (value ?? '').trim();
+  return trimmed ? trimmed : undefined;
+}
+
+/**
+ * The archived form of one report: the reviewer's JSON, with the provenance a
+ * reader needs once the workspace is gone filled in where the reviewer left it
+ * missing or null — `branch` (the task branch), `commit` (the workspace's HEAD)
+ * and `baseCommit`. A value the reviewer DID state is never overwritten, and a
+ * report that is not a JSON object is archived byte for byte.
+ */
+export function enrichArchivedReport(raw: string, report: ArchivableReport): string {
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return raw;
+  const object = value as Record<string, unknown>;
+  const missing = (key: string): boolean => object[key] === undefined || object[key] === null;
+  let changed = false;
+  const branch = nonEmpty(report.taskBranch);
+  if (branch && missing('branch')) {
+    object.branch = branch;
+    changed = true;
+  }
+  if (missing('commit')) {
+    const head = tryGit(report.execPath, ['rev-parse', 'HEAD']);
+    if (head) {
+      object.commit = head;
+      changed = true;
+    }
+  }
+  const base = nonEmpty(report.baseCommit);
+  if (base && missing('baseCommit')) {
+    object.baseCommit = base;
+    changed = true;
+  }
+  return changed ? JSON.stringify(object, null, 2) : raw;
+}
+
+/**
+ * Copy every reviewer's report out of its workspace into the run directory,
+ * **before** the teardown destroys the workspace.
+ *
+ * A reviewer that wrote nothing has nothing archived — an archive that invents
+ * a report would make "the reviewer reported" and "the reviewer never ran" the
+ * same observation. Throws on the first report that cannot be archived; the
+ * loop folds that into the run's outcome as the archive phase failing.
+ */
+export function archiveReviewReports(reports: ArchivableReport[]): void {
+  for (const report of reports) {
+    if (realpathOr(report.outputFile) === realpathOr(report.archivedOutputFile)) continue;
+    if (!fs.existsSync(report.outputFile)) continue;
+    let raw: string;
     try {
-      git(round.workspace, [
-        'fetch',
-        '--no-tags',
-        '--force',
-        workspace.execPath,
-        `HEAD:refs/heads/${workspace.taskBranch}`,
-      ]);
+      raw = fs.readFileSync(report.outputFile, 'utf8');
     } catch (err) {
-      console.warn(
-        `  !! could not collect ${workspace.reviewer}'s branch from ${workspace.execPath}: ` +
-          `${(err as Error).message}`,
+      throw new Error(
+        `failed to read review report ${report.outputFile}: ${(err as Error).message}`,
+      );
+    }
+    try {
+      writeOwnerOnlyFile(report.archivedOutputFile, enrichArchivedReport(raw, report));
+    } catch (err) {
+      throw new Error(
+        `failed to archive review report ${report.outputFile} to ${report.archivedOutputFile}: ` +
+          (err as Error).message,
       );
     }
   }
@@ -568,7 +852,7 @@ export async function mergeReviewerBranches(round: PreparedReviewRound): Promise
 /**
  * The branch `ah review merge` collects a round's reviewer branches onto.
  *
- * Mirrors `coordinator_branch_for_run` in `crates/ah-cli/src/review.rs`: the
+ * Mirrors `coordinator_branch_for_run` in `crates/ah-cli/src/review/machinery.rs`: the
  * run directory's basename, under `ah-review/`. Derived rather than parsed out
  * of the command's prose so a change to the naming shows up as a failing merge
  * rather than as a campaign that quietly reviews nothing.

@@ -3,11 +3,24 @@
 
 //! The `ah review` conformance suite.
 //!
-//! M1 of `milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org`:
-//! before `ah review`'s loop body moves out of Rust into an ah-lib loop, pin
+//! M1 of `milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org`
+//! pinned, before `ah review`'s loop body moved out of Rust into an ah-lib loop,
 //! what the command does that must keep working — with tests that run against
 //! *either* implementation, so the migration is provably behaviour-preserving
-//! rather than hopefully so.
+//! rather than hopefully so. M1 ran it against the Rust loop body (7 of 7, the
+//! baseline the milestone file records); M2 moved the loop to
+//! `ah-lib/loops/review-fan-out.ts`, deleted the Rust one, and runs the same
+//! catalogue, unchanged, against the command that now exists.
+//!
+//! ## Why there is no Rust-implementation test any more
+//!
+//! `test_the_conformance_suite_passes_against_the_rust_implementation` was the
+//! baseline, and its subject is gone: M2 deleted the Rust loop body (guarded by
+//! `crates/ah-cli/tests/review_is_a_workflow.rs`). Kept, it would have run the
+//! same `ah` binary as the ah-lib test under a name that claimed otherwise — a
+//! test that passes against nothing it is named for. Its result is history, and
+//! is recorded as such in the milestone file; the catalogue it ran is the one
+//! below, case for case.
 //!
 //! ## What is pinned
 //!
@@ -41,9 +54,11 @@
 //! agent is `review-conformance-agent` — review-harness's
 //! `fake-claude-reviewer`, built under a second name — selected through the
 //! production `AH_CLAUDE_BINARY` override, which sits below whichever loop
-//! launches it. M2 adds `test_the_conformance_suite_passes_against_the_ah_lib_loop`
-//! here as a call to [`run_suite`] with a different [`subject::ReviewImplementation`],
-//! and changes no case.
+//! launches it. M2 added `test_the_conformance_suite_passes_against_the_ah_lib_loop`
+//! as a call to [`run_suite`] with a different [`subject::ReviewImplementation`],
+//! and changed no case. Before any case runs, the subject proves it is the
+//! ah-lib loop ([`subject::ReviewImplementation::assert_is_the_ah_lib_loop`]),
+//! so the suite cannot report green about an implementation it never reached.
 //!
 //! ## Which cases catch a missing collection step
 //!
@@ -160,17 +175,21 @@ fn run_suite(implementation: &ReviewImplementation, cases: &[Case]) -> Result<()
     Ok(())
 }
 
-/// The baseline: the shipped Rust implementation satisfies every case.
+/// The migration's definition of done: the ah-lib loop satisfies every case
+/// the Rust loop body satisfied, with no case changed.
 ///
-/// Fails if the suite encodes behaviour the shipped command does not have —
-/// which would otherwise be discovered as a "regression" during the migration.
+/// The subject first proves it is the ah-lib loop — `ah review` entering a
+/// project loop from the ah-lib overlay, which delegates to the shipped one —
+/// so a binary whose review never reaches ah-lib fails here by name.
 ///
 /// @tag review
 /// @tag e2e
 /// @tag conformance
 #[test]
-fn test_the_conformance_suite_passes_against_the_rust_implementation() -> Result<()> {
-    run_suite(&ReviewImplementation::rust(), &cases::catalogue())
+fn test_the_conformance_suite_passes_against_the_ah_lib_loop() -> Result<()> {
+    let implementation = ReviewImplementation::ah_lib_loop();
+    implementation.assert_is_the_ah_lib_loop()?;
+    run_suite(&implementation, &cases::catalogue())
 }
 
 /// The suite reviews somewhere other than in place, and there asserts that a
@@ -222,5 +241,7 @@ fn test_the_suite_covers_an_isolated_working_copy() -> Result<()> {
     );
 
     // The rest of the isolated cases run in the suite test above.
-    run_suite(&ReviewImplementation::rust(), &collection_dependent)
+    let implementation = ReviewImplementation::ah_lib_loop();
+    implementation.assert_is_the_ah_lib_loop()?;
+    run_suite(&implementation, &collection_dependent)
 }

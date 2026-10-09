@@ -2323,7 +2323,7 @@ fn executable_on_path(name: &str) -> anyhow::Result<PathBuf> {
         .ok_or_else(|| anyhow::anyhow!("required executable {name:?} is not available on PATH"))
 }
 
-/// Resolve `mount` to a binary the bwrap fixtures can execute INSIDE the
+/// Resolve `mount` to a binary the guest-root fixtures can execute INSIDE the
 /// sandbox. A bare PATH lookup finds the NixOS setuid wrapper
 /// (/run/wrappers/..., often a per-shell temp dir) which is neither bound
 /// into the sandbox nor readable there — so prefer the sandbox-visible
@@ -2352,6 +2352,735 @@ fn sandbox_visible_mount() -> anyhow::Result<PathBuf> {
             "no sandbox-visible mount binary (need /run/current-system/sw, /bin, /usr, or /nix)"
         )
     })
+}
+
+/// A private root filesystem for running a production guest stage, built in
+/// fresh user, mount, PID, network, IPC, UTS and cgroup namespaces.
+///
+/// The VM bootstrap fixtures below need what a guest sees and a host test
+/// directory cannot give: a root that is not the host's (a checkout on the
+/// namespace's own root filesystem, a bind mount whose source and target share
+/// a device), host paths placed at guest paths (`/provider/bootstrap.sh`,
+/// `/results`, `/etc`), and for some of them UID 0 with `CAP_SYS_ADMIN` to
+/// make mounts of their own. sandbox-core's session sandboxes deliberately
+/// offer none of that (they keep the host tree read-only at its own paths and
+/// run without capabilities), so this harness drives util-linux instead. It
+/// mirrors the `bwrap` invocations these fixtures used before the bubblewrap
+/// dependency was retired (Bwrap-Retirement M4), operation by operation:
+///
+/// | `bwrap`                              | [`GuestRoot`]                          |
+/// |--------------------------------------|----------------------------------------|
+/// | `--unshare-all --die-with-parent`    | always                                 |
+/// | `--tmpfs /`                          | always (the new root is a tmpfs)       |
+/// | `--tmpfs`, `--dir`, `--proc`, `--dev`| [`tmpfs`], [`dir`], [`proc`], [`dev`]  |
+/// | `--ro-bind`, `--bind`                | [`ro_bind`], [`bind`]                  |
+/// | (default identity)                   | [`GuestIdentity::Caller`]              |
+/// | `--uid 0 --gid 0 [--cap-add CAP_X]`  | [`GuestIdentity::Root`]                |
+///
+/// [`tmpfs`]: GuestRoot::tmpfs
+/// [`dir`]: GuestRoot::dir
+/// [`proc`]: GuestRoot::proc
+/// [`dev`]: GuestRoot::dev
+/// [`ro_bind`]: GuestRoot::ro_bind
+/// [`bind`]: GuestRoot::bind
+///
+/// How: `unshare(1)` creates the namespaces with UID/GID 0 mapped to the
+/// caller, and a fixed setup script ([`GUEST_ROOT_SETUP_SCRIPT`]) mounts a
+/// tmpfs on an empty staging directory, applies the operations in order below
+/// it, `pivot_root`s into it and detaches the old root, so the guest's mount
+/// table holds only its own mounts. The command then runs under `setpriv(1)`
+/// with `NO_NEW_PRIVS`: as root with only the requested capabilities, or, for
+/// the caller identity, through a nested user namespace that maps the
+/// caller's UID/GID back to themselves (one level deeper than `bwrap`'s single
+/// identity-mapped namespace; the IDs the guest and the host see are the
+/// same), where it holds none. The setup shell is the namespace's PID 1 and
+/// waits for the command, as `bwrap` stayed PID 1 above its child.
+///
+/// Remaining differences from `bwrap`: the loopback interface of the private
+/// network namespace stays down (`bwrap` raised it; none of these fixtures
+/// uses the network), and `/dev` has no `console` or `core` entries.
+///
+/// References: `unshare(1)` <https://man7.org/linux/man-pages/man1/unshare.1.html>,
+/// `setpriv(1)` <https://man7.org/linux/man-pages/man1/setpriv.1.html>,
+/// `pivot_root(2)` <https://man7.org/linux/man-pages/man2/pivot_root.2.html>
+/// (the `pivot_root(".", ".")` idiom), `user_namespaces(7)` (single-line ID
+/// maps an unprivileged process may write)
+/// <https://man7.org/linux/man-pages/man7/user_namespaces.7.html>, and the
+/// `bwrap` options being mirrored
+/// <https://github.com/containers/bubblewrap/blob/v0.11.0/bwrap.xml>.
+#[cfg(target_os = "linux")]
+mod guest_root {
+    use std::os::unix::{fs::PermissionsExt, process::CommandExt};
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    /// The directory holding the util-linux tools the harness drives. The dev
+    /// shell exports it (`nix/devshell.nix`), pinned and outside `PATH`;
+    /// without it, the directory of the `unshare` found on `PATH` is used.
+    const UTIL_LINUX_BIN_ENV: &str = "AH_TEST_UTIL_LINUX_BIN";
+
+    /// The setup script, run by `bash -p` as UID 0 of the new namespaces.
+    ///
+    /// Positional parameters: the `mount`, `umount`, `pivot_root`, `mkdir`,
+    /// `touch` and `ln` executables, the staging directory, then the
+    /// operations (`tmpfs DST`, `dir DST`, `bind SRC DST`, `ro-bind SRC DST`,
+    /// `proc DST`, `dev DST`), `--`, and the command. Paths are passed as
+    /// arguments and never interpolated into the script, so no quoting is
+    /// involved. `-p` (privileged mode) matters: the fixtures export hostile
+    /// `BASH_FUNC_*` definitions of `cd`, `printf`, `command`, ... meant for
+    /// the production stage, and a privileged-mode shell imports none of them
+    /// (and reads no `BASH_ENV`), so they reach the command untouched but
+    /// cannot redirect the setup.
+    pub(super) const GUEST_ROOT_SETUP_SCRIPT: &str = r#"set -euo pipefail
+mount_bin=$1 umount_bin=$2 pivot_root_bin=$3 mkdir_bin=$4 touch_bin=$5 ln_bin=$6 stage=$7
+shift 7
+fail() { printf 'guest-root setup: %s\n' "$*" >&2; exit 1; }
+"$mount_bin" -t tmpfs -o mode=0755 tmpfs "$stage"
+while :; do
+  test "$#" -gt 0 || fail "the operation list does not end in --"
+  op=$1
+  shift
+  case $op in
+    --) break ;;
+    tmpfs)
+      "$mkdir_bin" -p "$stage$1"
+      "$mount_bin" -t tmpfs -o mode=0755 tmpfs "$stage$1"
+      shift ;;
+    dir)
+      "$mkdir_bin" -p "$stage$1"
+      shift ;;
+    bind | ro-bind)
+      if test -d "$1"; then
+        "$mkdir_bin" -p "$stage$2"
+      else
+        "$mkdir_bin" -p "$stage${2%/*}"
+        "$touch_bin" "$stage$2"
+      fi
+      if test "$op" = ro-bind; then
+        "$mount_bin" --rbind -o ro=recursive "$1" "$stage$2"
+      else
+        "$mount_bin" --rbind "$1" "$stage$2"
+      fi
+      shift 2 ;;
+    proc)
+      "$mkdir_bin" -p "$stage$1"
+      "$mount_bin" -t proc -o nosuid,nodev,noexec proc "$stage$1"
+      shift ;;
+    dev)
+      dev=$stage$1
+      "$mkdir_bin" -p "$dev"
+      "$mount_bin" -t tmpfs -o mode=0755,nosuid tmpfs "$dev"
+      for node in null zero full random urandom tty; do
+        "$touch_bin" "$dev/$node"
+        "$mount_bin" --bind "/dev/$node" "$dev/$node"
+      done
+      "$mkdir_bin" "$dev/shm" "$dev/pts"
+      "$mount_bin" -t devpts -o newinstance,ptmxmode=0666,mode=620 devpts "$dev/pts"
+      "$ln_bin" -s pts/ptmx "$dev/ptmx"
+      "$ln_bin" -s /proc/self/fd "$dev/fd"
+      "$ln_bin" -s /proc/self/fd/0 "$dev/stdin"
+      "$ln_bin" -s /proc/self/fd/1 "$dev/stdout"
+      "$ln_bin" -s /proc/self/fd/2 "$dev/stderr"
+      shift ;;
+    *) fail "unknown operation: $op" ;;
+  esac
+done
+cd "$stage"
+"$pivot_root_bin" . .
+"$umount_bin" -l .
+cd /
+# Not the last command, so bash runs it as a child instead of exec'ing it:
+# this shell stays PID 1 above the command (reaping orphans, and keeping the
+# command out of PID 1's signal semantics), as bwrap's init did.
+status=0
+"$@" || status=$?
+exit "$status"
+"#;
+
+    /// Who the command runs as inside the guest.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum GuestIdentity {
+        /// The caller's own UID and GID, without capabilities (`bwrap`'s
+        /// default).
+        Caller,
+        /// UID and GID 0, holding exactly `capabilities` (`setpriv` names
+        /// such as `sys_admin`; none is `bwrap --uid 0 --gid 0`, `sys_admin`
+        /// adds `--cap-add CAP_SYS_ADMIN`).
+        Root {
+            capabilities: &'static [&'static str],
+        },
+    }
+
+    /// One step of building the guest root, applied in order.
+    #[derive(Clone, Debug)]
+    enum Operation {
+        Tmpfs(PathBuf),
+        Dir(PathBuf),
+        Bind {
+            source: PathBuf,
+            target: PathBuf,
+            writable: bool,
+        },
+        Proc(PathBuf),
+        Dev(PathBuf),
+    }
+
+    /// The host executables the harness runs, resolved once.
+    struct Tools {
+        unshare: PathBuf,
+        setpriv: PathBuf,
+        mount: PathBuf,
+        umount: PathBuf,
+        pivot_root: PathBuf,
+        mkdir: PathBuf,
+        touch: PathBuf,
+        ln: PathBuf,
+        bash: PathBuf,
+    }
+
+    fn tools() -> anyhow::Result<&'static Tools> {
+        static TOOLS: OnceLock<Result<Tools, String>> = OnceLock::new();
+        TOOLS
+            .get_or_init(|| resolve_tools().map_err(|error| format!("{error:#}")))
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("guest-root harness unavailable: {error}"))
+    }
+
+    fn resolve_tools() -> anyhow::Result<Tools> {
+        let util_linux = match std::env::var_os(UTIL_LINUX_BIN_ENV) {
+            Some(directory) => PathBuf::from(directory),
+            None => super::executable_on_path("unshare")?
+                .canonicalize()?
+                .parent()
+                .map(Path::to_path_buf)
+                .ok_or_else(|| anyhow::anyhow!("unshare resolved to a path without a parent"))?,
+        };
+        let util_linux_tool = |name: &str| -> anyhow::Result<PathBuf> {
+            let path = util_linux.join(name);
+            let metadata = std::fs::metadata(&path).map_err(|error| {
+                anyhow::anyhow!(
+                    "{} is missing from {} ({error}); set {UTIL_LINUX_BIN_ENV} to a util-linux bin directory",
+                    name,
+                    util_linux.display()
+                )
+            })?;
+            anyhow::ensure!(
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
+                "{} is not executable",
+                path.display()
+            );
+            // A set-user-ID mount (a distribution's or the NixOS wrapper)
+            // runs in its restricted, fstab-only mode for a non-root real
+            // UID; the harness needs the plain tool.
+            anyhow::ensure!(
+                metadata.permissions().mode() & 0o6000 == 0,
+                "{} is set-user-ID or set-group-ID; point {UTIL_LINUX_BIN_ENV} at an unprivileged util-linux",
+                path.display()
+            );
+            Ok(path)
+        };
+        let unshare = util_linux_tool("unshare")?;
+        // `--map-user`/`--map-group` (util-linux 2.38) and `ro=recursive`
+        // (2.38, mount_setattr(2)) are required.
+        let help = Command::new(&unshare).arg("--help").output()?;
+        anyhow::ensure!(
+            String::from_utf8_lossy(&help.stdout).contains("--map-user"),
+            "{} predates util-linux 2.38 (no --map-user)",
+            unshare.display()
+        );
+        // Not canonicalized: coreutils is often one multi-call binary that
+        // dispatches on the name it was started as. These run only before the
+        // pivot, so the host path is all they need.
+        let coreutil = super::executable_on_path;
+        Ok(Tools {
+            setpriv: util_linux_tool("setpriv")?,
+            mount: util_linux_tool("mount")?,
+            umount: util_linux_tool("umount")?,
+            pivot_root: util_linux_tool("pivot_root")?,
+            unshare,
+            mkdir: coreutil("mkdir")?,
+            touch: coreutil("touch")?,
+            ln: coreutil("ln")?,
+            bash: super::executable_on_path("bash")?.canonicalize()?,
+        })
+    }
+
+    /// A guest root under construction (see the module documentation).
+    pub(super) struct GuestRoot {
+        identity: GuestIdentity,
+        operations: Vec<Operation>,
+    }
+
+    /// A configured command whose staging directory lives as long as it does.
+    ///
+    /// Dereferences to the [`Command`], so arguments and environment are added
+    /// and the command is run as usual.
+    pub(super) struct GuestCommand {
+        command: Command,
+        _stage: tempfile::TempDir,
+    }
+
+    impl std::ops::Deref for GuestCommand {
+        type Target = Command;
+
+        fn deref(&self) -> &Command {
+            &self.command
+        }
+    }
+
+    impl std::ops::DerefMut for GuestCommand {
+        fn deref_mut(&mut self) -> &mut Command {
+            &mut self.command
+        }
+    }
+
+    impl GuestRoot {
+        /// An empty tmpfs root for a command running as `identity`.
+        pub(super) fn new(identity: GuestIdentity) -> Self {
+            Self {
+                identity,
+                operations: Vec::new(),
+            }
+        }
+
+        /// Mount a fresh tmpfs at `target` (`bwrap --tmpfs`).
+        pub(super) fn tmpfs(&mut self, target: impl Into<PathBuf>) -> &mut Self {
+            self.operations.push(Operation::Tmpfs(target.into()));
+            self
+        }
+
+        /// Create the directory `target` and its parents (`bwrap --dir`).
+        pub(super) fn dir(&mut self, target: impl Into<PathBuf>) -> &mut Self {
+            self.operations.push(Operation::Dir(target.into()));
+            self
+        }
+
+        /// Bind `source` (a directory, recursively, or a file) at `target`,
+        /// read-only all the way down (`bwrap --ro-bind`).
+        pub(super) fn ro_bind(
+            &mut self,
+            source: impl Into<PathBuf>,
+            target: impl Into<PathBuf>,
+        ) -> &mut Self {
+            self.operations.push(Operation::Bind {
+                source: source.into(),
+                target: target.into(),
+                writable: false,
+            });
+            self
+        }
+
+        /// Bind `source` at `target`, writable (`bwrap --bind`).
+        pub(super) fn bind(
+            &mut self,
+            source: impl Into<PathBuf>,
+            target: impl Into<PathBuf>,
+        ) -> &mut Self {
+            self.operations.push(Operation::Bind {
+                source: source.into(),
+                target: target.into(),
+                writable: true,
+            });
+            self
+        }
+
+        /// Mount the namespace's own `proc` at `target` (`bwrap --proc`).
+        pub(super) fn proc(&mut self, target: impl Into<PathBuf>) -> &mut Self {
+            self.operations.push(Operation::Proc(target.into()));
+            self
+        }
+
+        /// A minimal device tree at `target` (`bwrap --dev`): `null`, `zero`,
+        /// `full`, `random`, `urandom` and `tty` from the host, a private
+        /// `devpts` instance with `ptmx`, `shm`, and the `/proc/self/fd` links.
+        pub(super) fn dev(&mut self, target: impl Into<PathBuf>) -> &mut Self {
+            self.operations.push(Operation::Dev(target.into()));
+            self
+        }
+
+        /// The command that runs `program` inside the guest. Add its
+        /// arguments and environment to the result, then run it.
+        ///
+        /// Fails when a tool the guest still runs after the pivot (`umount`,
+        /// `setpriv`, and `unshare` for [`GuestIdentity::Caller`]) is not
+        /// visible in the guest at its host path, or when a guest path is not
+        /// absolute.
+        pub(super) fn command(&self, program: &Path) -> anyhow::Result<GuestCommand> {
+            let tools = tools()?;
+            let mut operations: Vec<std::ffi::OsString> = Vec::new();
+            for operation in &self.operations {
+                match operation {
+                    Operation::Tmpfs(target) => {
+                        operations.extend(["tmpfs".into(), guest_path(target)?.into()])
+                    }
+                    Operation::Dir(target) => {
+                        operations.extend(["dir".into(), guest_path(target)?.into()])
+                    }
+                    Operation::Bind {
+                        source,
+                        target,
+                        writable,
+                    } => operations.extend([
+                        if *writable { "bind" } else { "ro-bind" }.into(),
+                        source.clone().into_os_string(),
+                        guest_path(target)?.into(),
+                    ]),
+                    Operation::Proc(target) => {
+                        operations.extend(["proc".into(), guest_path(target)?.into()])
+                    }
+                    Operation::Dev(target) => {
+                        operations.extend(["dev".into(), guest_path(target)?.into()])
+                    }
+                }
+            }
+
+            let mut late_tools = vec![&tools.umount, &tools.setpriv];
+            if matches!(self.identity, GuestIdentity::Caller) {
+                late_tools.push(&tools.unshare);
+            }
+            for tool in late_tools {
+                anyhow::ensure!(
+                    self.shows_at_host_path(tool),
+                    "{} would not be visible inside the guest; bind its directory at the same path (e.g. /nix) or set {UTIL_LINUX_BIN_ENV}",
+                    tool.display()
+                );
+            }
+
+            let stage = tempfile::Builder::new().prefix("ah-guest-root-").tempdir()?;
+            let mut command = Command::new(&tools.unshare);
+            command.args([
+                "--user",
+                "--map-root-user",
+                "--mount",
+                "--pid",
+                "--fork",
+                "--kill-child",
+                "--net",
+                "--ipc",
+                "--uts",
+                "--cgroup",
+                "--",
+            ]);
+            command
+                .arg(&tools.bash)
+                .args(["--noprofile", "--norc", "-p", "-c", GUEST_ROOT_SETUP_SCRIPT])
+                .arg("guest-root-setup")
+                .args([
+                    &tools.mount,
+                    &tools.umount,
+                    &tools.pivot_root,
+                    &tools.mkdir,
+                    &tools.touch,
+                    &tools.ln,
+                ])
+                .arg(stage.path())
+                .args(operations)
+                .arg("--")
+                .arg(&tools.setpriv)
+                .arg("--no-new-privs");
+            match self.identity {
+                GuestIdentity::Root { capabilities } => {
+                    // UID 0 keeps exactly its bounding set across the exec.
+                    let mut bounding = String::from("-all");
+                    for capability in capabilities {
+                        bounding.push_str(",+");
+                        bounding.push_str(capability);
+                    }
+                    command
+                        .arg("--inh-caps=-all")
+                        .arg(format!("--bounding-set={bounding}"))
+                        .arg("--");
+                }
+                GuestIdentity::Caller => {
+                    // SAFETY: getuid(2) and getgid(2) cannot fail and have no
+                    // preconditions.
+                    let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+                    command.arg("--").arg(&tools.unshare).args([
+                        "--user",
+                        &format!("--map-user={uid}"),
+                        &format!("--map-group={gid}"),
+                        "--",
+                    ]);
+                }
+            }
+            command.arg(program);
+            // `bwrap --die-with-parent`: `unshare --kill-child` takes the
+            // namespace down with `unshare`, and `unshare` dies with the test.
+            // SAFETY: prctl(2) is async-signal-safe, the closure allocates
+            // nothing, and it runs in the forked child before exec.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) == 0 {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::last_os_error())
+                    }
+                });
+            }
+            Ok(GuestCommand {
+                command,
+                _stage: stage,
+            })
+        }
+
+        /// Whether `path` is inside a bind whose guest path equals its host
+        /// path, so the guest reaches it under the same name.
+        fn shows_at_host_path(&self, path: &Path) -> bool {
+            self.operations.iter().any(|operation| match operation {
+                Operation::Bind { source, target, .. } => {
+                    source == target && path.starts_with(source)
+                }
+                _ => false,
+            })
+        }
+    }
+
+    /// A guest path, which must be absolute: the script appends it to the
+    /// staging directory.
+    fn guest_path(target: &Path) -> anyhow::Result<&Path> {
+        anyhow::ensure!(
+            target.is_absolute(),
+            "guest path {} is not absolute",
+            target.display()
+        );
+        Ok(target)
+    }
+}
+
+#[cfg(target_os = "linux")]
+use guest_root::{GuestIdentity, GuestRoot};
+
+/// The probe [`guest_root_harness_keeps_the_bwrap_boundary`] runs in a guest.
+/// Bash builtins only (the guest has no `PATH`); one `key=value` line per fact.
+/// `$1` is a host path the guest must not see.
+#[cfg(target_os = "linux")]
+const GUEST_ROOT_BOUNDARY_PROBE: &str = r#"out() { printf '%s=%s\n' "$1" "$2"; }
+if { printf x > /ro/file; } 2>/dev/null; then out ro_write ok; else out ro_write denied; fi
+if { printf x > /rw/written; } 2>/dev/null; then out rw_write ok; else out rw_write denied; fi
+out uid "$EUID"
+out pid "$$"
+read -r comm < /proc/1/comm
+out pid1 "$comm"
+while read -r key value _; do
+  case $key in CapEff: | CapBnd: | NoNewPrivs:) out "${key%:}" "$value" ;; esac
+done < /proc/self/status
+if test -e "$1"; then out host_path visible; else out host_path hidden; fi
+if test -c /dev/null && { printf x > /dev/null; } 2>/dev/null; then out dev_null ok; else out dev_null broken; fi
+if test -e /dev/kvm; then out dev_kvm visible; else out dev_kvm hidden; fi
+interfaces=
+{
+  read -r _
+  read -r _
+  while read -r name _; do interfaces="$interfaces${name%:} "; done
+} < /proc/net/dev
+out interfaces "$interfaces"
+"#;
+
+/// The guest-root harness keeps the boundary of the `bwrap` invocations it
+/// replaced (Bwrap-Retirement M4), for each identity the fixtures use: an
+/// `ro_bind` is read-only and a `bind` writable, files written there belong to
+/// the caller on the host, the host root is gone after the pivot, `/dev` is the
+/// minimal tree, only loopback exists, `NO_NEW_PRIVS` is set, the capability
+/// sets are exactly the requested ones, and the setup shell (not the command)
+/// is PID 1. Killing the harness's `unshare` (what `--die-with-parent` reduces
+/// to once the test dies) takes every guest process down. The fixtures that
+/// use the harness only exercise some of these properties, so this pins the
+/// rest.
+#[cfg(target_os = "linux")]
+#[test]
+fn guest_root_harness_keeps_the_bwrap_boundary() {
+    run_logged_dependency_recipe_test("guest-root-harness-boundary", |log| {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = tempfile::tempdir()?;
+        let read_only = temp.path().join("ro");
+        let writable = temp.path().join("rw");
+        let hidden = temp.path().join("host-only");
+        fs::create_dir(&read_only)?;
+        fs::create_dir(&writable)?;
+        fs::write(read_only.join("file"), "host\n")?;
+        fs::write(&hidden, "host\n")?;
+        let bash = executable_on_path("bash")?.canonicalize()?;
+        // SAFETY: getuid(2) cannot fail and has no preconditions.
+        let host_uid = unsafe { libc::getuid() };
+        let guest_root = |identity: GuestIdentity| {
+            let mut guest = GuestRoot::new(identity);
+            guest.ro_bind("/nix", "/nix").proc("/proc").dev("/dev");
+            for system_root in ["/bin", "/usr", "/run/current-system/sw"] {
+                if Path::new(system_root).exists() {
+                    guest.ro_bind(system_root, system_root);
+                }
+            }
+            guest.ro_bind(&read_only, "/ro").bind(&writable, "/rw");
+            guest
+        };
+
+        let cases: [(&str, GuestIdentity, &str, &str); 3] = [
+            (
+                "caller",
+                GuestIdentity::Caller,
+                &host_uid.to_string(),
+                "0000000000000000",
+            ),
+            (
+                "root",
+                GuestIdentity::Root { capabilities: &[] },
+                "0",
+                "0000000000000000",
+            ),
+            (
+                "root+sys_admin",
+                GuestIdentity::Root {
+                    capabilities: &["sys_admin"],
+                },
+                "0",
+                // CAP_SYS_ADMIN is bit 21.
+                "0000000000200000",
+            ),
+        ];
+        for (label, identity, uid, capabilities) in cases {
+            let _ = fs::remove_file(writable.join("written"));
+            let mut command = guest_root(identity).command(&bash)?;
+            command
+                .args(["-c", GUEST_ROOT_BOUNDARY_PROBE, "probe"])
+                .arg(&hidden)
+                .env_clear();
+            let output = append_command_output(log, label, &mut command)?;
+            let facts: BTreeMap<String, String> = String::from_utf8(output.stdout)?
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .map(|(key, value)| (key.to_string(), value.trim().to_string()))
+                .collect();
+            let mut expected = BTreeMap::from([
+                ("ro_write", "denied"),
+                ("rw_write", "ok"),
+                ("uid", uid),
+                ("pid1", "bash"),
+                ("CapEff", capabilities),
+                ("NoNewPrivs", "1"),
+                ("host_path", "hidden"),
+                ("dev_null", "ok"),
+                ("dev_kvm", "hidden"),
+                ("interfaces", "lo"),
+            ]);
+            if !matches!(identity, GuestIdentity::Caller) {
+                // Root keeps exactly its requested bounding set; the caller
+                // identity holds no capabilities in its nested namespace.
+                expected.insert("CapBnd", capabilities);
+            }
+            for (key, value) in expected {
+                anyhow::ensure!(
+                    facts.get(key).map(String::as_str) == Some(value),
+                    "{label}: expected {key}={value}, the guest reported {:?}",
+                    facts.get(key)
+                );
+            }
+            anyhow::ensure!(
+                facts.get("pid").map(String::as_str) != Some("1"),
+                "{label}: the command must not be the namespace's PID 1"
+            );
+            let owner = fs::metadata(writable.join("written"))?.uid();
+            anyhow::ensure!(
+                owner == host_uid,
+                "{label}: a file the guest wrote is owned by {owner} on the host, not the caller"
+            );
+            anyhow::ensure!(
+                fs::read_to_string(read_only.join("file"))? == "host\n",
+                "{label}: the read-only bind changed on the host"
+            );
+        }
+
+        // Teardown: killing `unshare` leaves no guest process behind. Every
+        // process of the run carries a unique variable in its environment,
+        // which is how the host finds them (as the caller's own processes,
+        // their environment is readable).
+        let marker = format!(
+            "AH_GUEST_ROOT_TEARDOWN={}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+        );
+        let (marker_name, marker_value) = marker
+            .split_once('=')
+            .ok_or_else(|| anyhow::anyhow!("teardown marker without '='"))?;
+        // The guest announces itself, then blocks reading the stdin pipe the
+        // test never writes to (builtins only).
+        let ready = writable.join("ready");
+        let _ = fs::remove_file(&ready);
+        let mut command = guest_root(GuestIdentity::Caller).command(&bash)?;
+        command
+            .args(["-c", ": > /rw/ready; read -r -t 300 _", "probe"])
+            .env_clear()
+            .env(marker_name, marker_value)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(File::create(temp.path().join("teardown.stderr"))?);
+        writeln!(log, "\ncommand[teardown]={:?}", *command)?;
+        let mut child = command.spawn()?;
+        // Held open until the end: `Child::wait` closes a stdin it still owns,
+        // and the guest's `read` would then return on EOF instead of being
+        // killed.
+        let _guest_stdin = child.stdin.take();
+        // (pid, comm) of every process carrying the marker.
+        let marked_processes = || -> Vec<(String, String)> {
+            fs::read_dir("/proc")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| {
+                    fs::read(entry.path().join("environ")).is_ok_and(|environ| {
+                        environ
+                            .split(|byte| *byte == 0)
+                            .any(|variable| variable == marker.as_bytes())
+                    })
+                })
+                .map(|entry| {
+                    let comm = fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        comm.trim().to_string(),
+                    )
+                })
+                .collect()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ready.exists() {
+            if std::time::Instant::now() > deadline || child.try_wait()?.is_some() {
+                let _ = child.kill();
+                let status = child.wait()?;
+                anyhow::bail!(
+                    "the guest's long-running process never started ({status}): {}",
+                    fs::read_to_string(temp.path().join("teardown.stderr"))?
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let before = marked_processes();
+        writeln!(log, "marked-processes-before-kill={before:?}")?;
+        // `unshare`, the setup shell (PID 1), the nested `unshare` and the
+        // command, which `setpriv` and the nested `unshare` exec into: at
+        // least the harness's `unshare` and two guest processes.
+        anyhow::ensure!(
+            before.len() >= 3,
+            "the host does not see the guest's processes by their marker: {before:?}"
+        );
+        child.kill()?;
+        child.wait()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let left = marked_processes();
+            if left.is_empty() {
+                break;
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "guest processes survived the harness: {left:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        writeln!(log, "marked-processes-after-kill=[]")?;
+        Ok(())
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -2508,61 +3237,38 @@ fn run_bootstrap_in_guest_root_with_overrides(
     project_root: &str,
     boundary_overrides: &[(&str, &Path)],
 ) -> anyhow::Result<std::process::Output> {
-    let bwrap = executable_on_path("bwrap")?;
     let bash = executable_on_path("bash")?.canonicalize()?;
-    let mut command = Command::new(bwrap);
-    configure_spoofed_boundary_functions(&mut command);
-    command.args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--tmpfs",
-        "/",
-        "--ro-bind",
-        "/nix",
-        "/nix",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--dir",
-        "/tmp",
-        "--dir",
-        "/home",
-        "--dir",
-        "/home/agent",
-        "--dir",
-        "/provider",
-        "--dir",
-        "/results",
-        "--dir",
-        "/usr",
-        "--dir",
-        "/usr/local",
-        "--dir",
-        "/usr/local/bin",
-    ]);
+    let mut guest = GuestRoot::new(GuestIdentity::Caller);
+    guest
+        .ro_bind("/nix", "/nix")
+        .proc("/proc")
+        .dev("/dev")
+        .dir("/tmp")
+        .dir("/home")
+        .dir("/home/agent")
+        .dir("/provider")
+        .dir("/results")
+        .dir("/usr")
+        .dir("/usr/local")
+        .dir("/usr/local/bin");
     for system_root in ["/bin", "/usr", "/etc", "/run/current-system/sw"] {
         if system_root == "/usr" && !boundary_overrides.is_empty() {
             continue;
         }
         if Path::new(system_root).exists() {
-            command.args(["--ro-bind", system_root, system_root]);
+            guest.ro_bind(system_root, system_root);
         }
     }
     for (name, executable) in boundary_overrides {
-        command.arg("--ro-bind").arg(executable).arg(format!("/usr/local/bin/{name}"));
+        guest.ro_bind(executable, format!("/usr/local/bin/{name}"));
     }
+    guest
+        .ro_bind(guest_home_fixture, "/fixture")
+        .ro_bind(bootstrap, "/provider/bootstrap.sh")
+        .bind(results, "/results");
+    let mut command = guest.command(&bash)?;
+    configure_spoofed_boundary_functions(&mut command);
     command
-        .arg("--ro-bind")
-        .arg(guest_home_fixture)
-        .arg("/fixture")
-        .arg("--ro-bind")
-        .arg(bootstrap)
-        .arg("/provider/bootstrap.sh")
-        .arg("--bind")
-        .arg(results)
-        .arg("/results")
-        .arg(&bash)
         .args([
             "-c",
             "cp -R /fixture/. /home/agent/; \"$1\" -p /provider/bootstrap.sh; status=$?; if test -x /home/agent/capture-state.sh; then \"$1\" -p /home/agent/capture-state.sh; fi; exit \"$status\"",
@@ -2592,46 +3298,28 @@ fn run_bootstrap_beneath_non_root_mount(
     results: &Path,
     mount_kind: &str,
 ) -> anyhow::Result<std::process::Output> {
-    let bwrap = executable_on_path("bwrap")?;
     let bash = executable_on_path("bash")?.canonicalize()?;
-    let mut command = Command::new(bwrap);
-    configure_spoofed_boundary_functions(&mut command);
-    command.args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--tmpfs",
-        "/",
-        "--ro-bind",
-        "/nix",
-        "/nix",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--dir",
-        "/tmp",
-        "--dir",
-        "/mnt",
-        "--dir",
-        "/provider",
-        "--dir",
-        "/results",
-    ]);
+    let mut guest = GuestRoot::new(GuestIdentity::Caller);
+    guest
+        .ro_bind("/nix", "/nix")
+        .proc("/proc")
+        .dev("/dev")
+        .dir("/tmp")
+        .dir("/mnt")
+        .dir("/provider")
+        .dir("/results");
     for system_root in ["/bin", "/usr", "/etc", "/run/current-system/sw"] {
         if Path::new(system_root).exists() {
-            command.args(["--ro-bind", system_root, system_root]);
+            guest.ro_bind(system_root, system_root);
         }
     }
     let setup = match mount_kind {
         "bind" => {
-            command.arg("--bind").arg(guest_home_fixture).arg("/mnt/host-share");
+            guest.bind(guest_home_fixture, "/mnt/host-share");
             "exec \"$1\" -p /provider/bootstrap.sh"
         }
         "tmpfs" => {
-            command
-                .args(["--tmpfs", "/mnt/guest-volume", "--ro-bind"])
-                .arg(guest_home_fixture)
-                .arg("/fixture");
+            guest.tmpfs("/mnt/guest-volume").ro_bind(guest_home_fixture, "/fixture");
             "cp -R /fixture/. /mnt/guest-volume/ && exec \"$1\" -p /provider/bootstrap.sh"
         }
         _ => anyhow::bail!("unknown mount fixture kind {mount_kind:?}"),
@@ -2641,14 +3329,10 @@ fn run_bootstrap_beneath_non_root_mount(
         "tmpfs" => "/mnt/guest-volume/project",
         _ => unreachable!(),
     };
+    guest.ro_bind(bootstrap, "/provider/bootstrap.sh").bind(results, "/results");
+    let mut command = guest.command(&bash)?;
+    configure_spoofed_boundary_functions(&mut command);
     command
-        .arg("--ro-bind")
-        .arg(bootstrap)
-        .arg("/provider/bootstrap.sh")
-        .arg("--bind")
-        .arg(results)
-        .arg("/results")
-        .arg(&bash)
         .args(["-c", setup, "--"])
         .arg(&bash)
         .env("HOME", "/tmp/home")
@@ -2672,60 +3356,34 @@ fn run_bootstrap_beneath_same_device_bind(
     guest_home_fixture: &Path,
     results: &Path,
 ) -> anyhow::Result<std::process::Output> {
-    let bwrap = executable_on_path("bwrap")?;
     let bash = executable_on_path("bash")?.canonicalize()?;
     let mount = sandbox_visible_mount()?;
     let stat = executable_on_path("stat")?.canonicalize()?;
-    let mut command = Command::new(bwrap);
-    configure_spoofed_boundary_functions(&mut command);
-    command.args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--uid",
-        "0",
-        "--gid",
-        "0",
-        "--cap-add",
-        "CAP_SYS_ADMIN",
-        "--tmpfs",
-        "/",
-        "--ro-bind",
-        "/nix",
-        "/nix",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--dir",
-        "/tmp",
-        "--dir",
-        "/home",
-        "--tmpfs",
-        "/home",
-        "--dir",
-        "/provider",
-        "--dir",
-        "/results",
-    ]);
+    let mut guest = GuestRoot::new(GuestIdentity::Root {
+        capabilities: &["sys_admin"],
+    });
+    guest
+        .ro_bind("/nix", "/nix")
+        .proc("/proc")
+        .dev("/dev")
+        .dir("/tmp")
+        .dir("/home")
+        .tmpfs("/home")
+        .dir("/provider")
+        .dir("/results");
     for system_root in ["/bin", "/usr", "/etc", "/run/current-system/sw"] {
         if Path::new(system_root).exists() {
-            command.args(["--ro-bind", system_root, system_root]);
+            guest.ro_bind(system_root, system_root);
         }
     }
+    guest
+        .ro_bind(guest_home_fixture, "/fixture")
+        .ro_bind(bootstrap, "/provider/bootstrap.sh")
+        .ro_bind(&stat, "/provider/stat")
+        .bind(results, "/results");
+    let mut command = guest.command(&bash)?;
+    configure_spoofed_boundary_functions(&mut command);
     command
-        .arg("--ro-bind")
-        .arg(guest_home_fixture)
-        .arg("/fixture")
-        .arg("--ro-bind")
-        .arg(bootstrap)
-        .arg("/provider/bootstrap.sh")
-        .arg("--ro-bind")
-        .arg(&stat)
-        .arg("/provider/stat")
-        .arg("--bind")
-        .arg(results)
-        .arg("/results")
-        .arg(&bash)
         .args([
             "-c",
             "mkdir -p /mnt/volume/source /mnt/volume/share; cp -R /fixture/. /mnt/volume/source/; \"$2\" --bind /mnt/volume/source /mnt/volume/share; /provider/stat -c '%d' /mnt/volume/source /mnt/volume/share > /results/device-ids; exec \"$1\" -p /provider/bootstrap.sh",
@@ -2751,72 +3409,42 @@ fn run_bootstrap_without_boundary_stat(
     project_fixture: &Path,
     results: &Path,
 ) -> anyhow::Result<std::process::Output> {
-    let bwrap = executable_on_path("bwrap")?;
     let bash = executable_on_path("bash")?.canonicalize()?;
     let env = executable_on_path("env")?.canonicalize()?;
-    Command::new(bwrap)
-        .args([
-            "--unshare-all",
-            "--die-with-parent",
-            "--tmpfs",
-            "/",
-            "--ro-bind",
-            "/nix",
-            "/nix",
-            "--tmpfs",
-            "/nix/var/nix/profiles",
-            "--proc",
-            "/proc",
-            "--dev",
-            "/dev",
-            "--dir",
-            "/tmp",
-            "--dir",
-            "/home",
-            "--dir",
-            "/home/agent",
-            "--dir",
-            "/usr",
-            "--dir",
-            "/usr/local",
-            "--dir",
-            "/usr/local/sbin",
-            "--dir",
-            "/usr/local/bin",
-            "--dir",
-            "/usr/sbin",
-            "--dir",
-            "/usr/bin",
-            "--dir",
-            "/sbin",
-            "--dir",
-            "/bin",
-            "--dir",
-            "/run",
-            "--dir",
-            "/run/current-system",
-            "--dir",
-            "/run/current-system/sw",
-            "--dir",
-            "/run/current-system/sw/bin",
-            "--dir",
-            "/provider",
-            "--dir",
-            "/results",
-        ])
-        .arg("--ro-bind")
-        .arg(project_fixture)
-        .arg("/home/agent/project")
-        .arg("--ro-bind")
-        .arg(bootstrap)
-        .arg("/provider/bootstrap.sh")
-        .arg("--ro-bind")
-        .arg(env)
-        .arg("/usr/bin/env")
-        .arg("--bind")
-        .arg(results)
-        .arg("/results")
-        .arg(&bash)
+    let mut guest = GuestRoot::new(GuestIdentity::Caller);
+    guest
+        .ro_bind("/nix", "/nix")
+        .tmpfs("/nix/var/nix/profiles")
+        .proc("/proc")
+        .dev("/dev");
+    for directory in [
+        "/tmp",
+        "/home",
+        "/home/agent",
+        "/usr",
+        "/usr/local",
+        "/usr/local/sbin",
+        "/usr/local/bin",
+        "/usr/sbin",
+        "/usr/bin",
+        "/sbin",
+        "/bin",
+        "/run",
+        "/run/current-system",
+        "/run/current-system/sw",
+        "/run/current-system/sw/bin",
+        "/provider",
+        "/results",
+    ] {
+        guest.dir(directory);
+    }
+    guest
+        .ro_bind(project_fixture, "/home/agent/project")
+        .ro_bind(bootstrap, "/provider/bootstrap.sh")
+        .ro_bind(env, "/usr/bin/env")
+        .bind(results, "/results");
+    guest
+        .command(&bash)?
         .arg("-p")
         .arg("/provider/bootstrap.sh")
         .env("HOME", "/home/agent")
@@ -2837,49 +3465,33 @@ fn run_stage_state_in_mount_namespace(
     action: &str,
     mount_guest_home: bool,
 ) -> anyhow::Result<std::process::Output> {
-    let bwrap = executable_on_path("bwrap")?;
     let bash = executable_on_path("bash")?.canonicalize()?;
     let original_path = std::env::var("PATH").unwrap_or_default();
-    let mut command = Command::new(bwrap);
-    configure_spoofed_boundary_functions(&mut command);
-    command.args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--tmpfs",
-        "/",
-        "--ro-bind",
-        "/nix",
-        "/nix",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--dir",
-        "/tmp",
-        "--dir",
-        "/home",
-        "--dir",
-        "/home/agent",
-        "--dir",
-        "/results",
-    ]);
+    let mut guest = GuestRoot::new(GuestIdentity::Caller);
+    guest
+        .ro_bind("/nix", "/nix")
+        .proc("/proc")
+        .dev("/dev")
+        .dir("/tmp")
+        .dir("/home")
+        .dir("/home/agent")
+        .dir("/results");
     for system_root in ["/bin", "/usr", "/etc", "/run/current-system/sw"] {
         if Path::new(system_root).exists() {
-            command.args(["--ro-bind", system_root, system_root]);
+            guest.ro_bind(system_root, system_root);
         }
     }
     let setup = if mount_guest_home {
-        command.arg("--bind").arg(guest_home_fixture).arg("/home/agent");
+        guest.bind(guest_home_fixture, "/home/agent");
         "exec \"$1\" -p /home/agent/actions/check.sh \"$2\""
     } else {
-        command.arg("--ro-bind").arg(guest_home_fixture).arg("/fixture");
+        guest.ro_bind(guest_home_fixture, "/fixture");
         "cp -R /fixture/. /home/agent/ && exec \"$1\" -p /home/agent/actions/check.sh \"$2\""
     };
+    guest.bind(results, "/results");
+    let mut command = guest.command(&bash)?;
+    configure_spoofed_boundary_functions(&mut command);
     command
-        .arg("--bind")
-        .arg(results)
-        .arg("/results")
-        .arg(&bash)
         .args(["-c", setup, "--"])
         .arg(&bash)
         .arg(action)
@@ -2906,57 +3518,33 @@ fn run_stage_state_beneath_same_device_bind(
     results: &Path,
     action: &str,
 ) -> anyhow::Result<std::process::Output> {
-    let bwrap = executable_on_path("bwrap")?;
     let bash = executable_on_path("bash")?.canonicalize()?;
     let mount = sandbox_visible_mount()?;
     let stat = executable_on_path("stat")?.canonicalize()?;
-    let mut command = Command::new(bwrap);
-    configure_spoofed_boundary_functions(&mut command);
-    command.args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--uid",
-        "0",
-        "--gid",
-        "0",
-        "--cap-add",
-        "CAP_SYS_ADMIN",
-        "--tmpfs",
-        "/",
-        "--ro-bind",
-        "/nix",
-        "/nix",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--dir",
-        "/tmp",
-        "--dir",
-        "/mnt",
-        "--tmpfs",
-        "/mnt/volume",
-        "--dir",
-        "/provider",
-        "--dir",
-        "/results",
-    ]);
+    let mut guest = GuestRoot::new(GuestIdentity::Root {
+        capabilities: &["sys_admin"],
+    });
+    guest
+        .ro_bind("/nix", "/nix")
+        .proc("/proc")
+        .dev("/dev")
+        .dir("/tmp")
+        .dir("/mnt")
+        .tmpfs("/mnt/volume")
+        .dir("/provider")
+        .dir("/results");
     for system_root in ["/bin", "/usr", "/etc", "/run/current-system/sw"] {
         if Path::new(system_root).exists() {
-            command.args(["--ro-bind", system_root, system_root]);
+            guest.ro_bind(system_root, system_root);
         }
     }
+    guest
+        .ro_bind(guest_home_fixture, "/fixture")
+        .bind(results, "/results")
+        .ro_bind(&stat, "/provider/stat");
+    let mut command = guest.command(&bash)?;
+    configure_spoofed_boundary_functions(&mut command);
     command
-        .arg("--ro-bind")
-        .arg(guest_home_fixture)
-        .arg("/fixture")
-        .arg("--bind")
-        .arg(results)
-        .arg("/results")
-        .arg("--ro-bind")
-        .arg(&stat)
-        .arg("/provider/stat")
-        .arg(&bash)
         .args([
             "-c",
             "mkdir -p /home/source /home/agent; cp -R /fixture/. /home/source/; \"$2\" --bind /home/source /home/agent; /provider/stat -c '%d' /home/source /home/agent > /results/stage-device-ids; exec \"$1\" -p /home/agent/actions/check.sh \"$3\"",
@@ -10347,7 +10935,7 @@ fn linux_vm_bootstrap_installs_a_missing_agentharborfs_service_idempotently() {
         )?;
         fs::write(
             etc.join("group"),
-            // Bubblewrap maps only the invoking user to namespace UID/GID 0.
+            // The guest root maps only the invoking user to namespace UID/GID 0.
             // Give the named fixture group that mapped GID so GNU install can
             // exercise the production group-selection path inside the namespace.
             b"root:x:0:\nah-enroll-client:x:0:ah-enroll\n",
@@ -10596,62 +11184,27 @@ probe_daemon_as_enrollment_user
         );
         fs::write(&harness, harness_body)?;
 
-        let bwrap = executable_on_path("bwrap")?;
-        let output = Command::new(bwrap)
-            .args([
-                "--unshare-all",
-                "--die-with-parent",
-                "--uid",
-                "0",
-                "--gid",
-                "0",
-                "--tmpfs",
-                "/",
-                "--ro-bind",
-                "/nix",
-                "/nix",
-                "--proc",
-                "/proc",
-                "--dev",
-                "/dev",
-                "--dir",
-                "/tmp",
-                "--dir",
-                "/usr",
-                "--dir",
-                "/var",
-                "--dir",
-                "/provider",
-                "--dir",
-                "/input",
-                "--dir",
-                "/results",
-            ])
-            .arg("--bind")
-            .arg(&etc)
-            .arg("/etc")
-            .arg("--bind")
-            .arg(temp.path().join("run"))
-            .arg("/run")
-            .arg("--bind")
-            .arg(&usr_local)
-            .arg("/usr/local")
-            .arg("--bind")
-            .arg(&var_lib)
-            .arg("/var/lib")
-            .arg("--ro-bind")
-            .arg(&input)
-            .arg("/input")
-            .arg("--ro-bind")
-            .arg(&test_bin)
-            .arg("/test-bin")
-            .arg("--bind")
-            .arg(&results)
-            .arg("/results")
-            .arg("--ro-bind")
-            .arg(&harness)
-            .arg("/provider/harness.sh")
-            .arg(&bash)
+        let mut guest = GuestRoot::new(GuestIdentity::Root { capabilities: &[] });
+        guest
+            .ro_bind("/nix", "/nix")
+            .proc("/proc")
+            .dev("/dev")
+            .dir("/tmp")
+            .dir("/usr")
+            .dir("/var")
+            .dir("/provider")
+            .dir("/input")
+            .dir("/results")
+            .bind(&etc, "/etc")
+            .bind(temp.path().join("run"), "/run")
+            .bind(&usr_local, "/usr/local")
+            .bind(&var_lib, "/var/lib")
+            .ro_bind(&input, "/input")
+            .ro_bind(&test_bin, "/test-bin")
+            .bind(&results, "/results")
+            .ro_bind(&harness, "/provider/harness.sh");
+        let output = guest
+            .command(&bash)?
             .arg("-p")
             .arg("/provider/harness.sh")
             .env("PATH", "/test-bin")

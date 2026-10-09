@@ -88,7 +88,7 @@ pub const ENV_SESSION_ID: &str = "AH_SESSION_ID";
 ///
 /// It is exported by the component that displaces the child's inheritance —
 /// `agent_launchers::recording_infrastructure_env_vars_for_session` and
-/// `review.rs`'s reviewer environment — through
+/// `review/machinery.rs`'s reviewer environment — through
 /// [`supervisor_channel_env_for_children`], and **never** by a person.
 pub const ENV_SUPERVISOR_SESSION_ID: &str = "AH_SUPERVISOR_SESSION_ID";
 
@@ -152,7 +152,7 @@ impl ProgressChannel {
     /// when neither source names one.
     ///
     /// `registered_session` is the session **this run registered for itself**,
-    /// when it has one — `ReviewRunSessions::run_id`, threaded in from the
+    /// when it has one — `RunSessions::run_id`, threaded in from the
     /// caller because only the caller knows whether the registration happened.
     /// [`resolve_recipient_session`] decides between it and [`ENV_SESSION_ID`].
     ///
@@ -446,7 +446,7 @@ pub fn supervisor_channel_from_env() -> Option<SupervisorChannel> {
 /// launcher's recorded re-exec
 /// (`agent_launchers::recording_infrastructure_env_vars_for_session`, which
 /// overwrites `AH_SESSION_ID` with a recording id of its own) and `ah review`'s
-/// reviewer environment (`review.rs`, which repoints `AH_HOME` and
+/// reviewer environment (`review/machinery.rs`, which repoints `AH_HOME` and
 /// `AH_DAEMON_DB_PATH` at the run's private `daemon.sqlite`). Either break alone
 /// is enough to lose the supervisor, so each exports the pair.
 ///
@@ -537,7 +537,7 @@ pub struct Recipient {
 ///     that reader is concerned. Inverting the precedence would redirect every
 ///     detached child's `session.finished` away from the supervisor that
 ///     launched it, because a detached child *does* hold a registration of its
-///     own (`review_detach::DetachedChildSettlement`).
+///     own (`detach::DetachedChildSettlement`).
 ///
 ///     Which variable carries that agent's id depends on what the launch did to
 ///     the environment: [`ENV_SESSION_ID`] for every process a session

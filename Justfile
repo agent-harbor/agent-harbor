@@ -878,7 +878,11 @@ test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driv
 # build on the common case where the test lives in this workspace.
 
 # Run one test by name (falls through to the commercial platform workspace)
-test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
+# `build-loop-driver` because `ah review changes|codebase` (and `ah exec`'s
+# other workflows) run the compiled ah-lib loops: a test that drives the real
+# `ah review` against a checkout without `ah-lib/dist` would fail on a missing
+# artifact rather than on its own subject.
+test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
@@ -900,8 +904,9 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
 # membership probe is `cargo metadata --no-deps`, which reads manifests only and
 # does not build anything.
 
-# Run tests for a single package in either workspace
-test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries
+# Run tests for a single package in either workspace. `build-loop-driver` for the
+# same reason as `test-rust-single`: `ah review` runs the compiled ah-lib loop.
+test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     #!/usr/bin/env bash
     set -euo pipefail
     if [ -f "{{commercial-manifest}}" ] && \
@@ -1805,14 +1810,16 @@ test-tui-harness *args: build-rust-test-binaries
 test-tui-integration *args: build-rust-test-binaries
     cargo nextest run --test dashboard_integration_tests -p ah-tui {{args}}
 # Run Rust tests with verbose output
-test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
+test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run Rust tests with sharding (for CI parallelization)
 # Usage: just test-rust-shard <shard> <total>
 # Example: just test-rust-shard 1 3  (runs shard 1 of 3)
 # NOTE: For sharded CI, don't clean skipped tests here - clean once at start of CI run
-test-rust-shard shard total *args: build-rust-test-binaries
+# `build-loop-driver`: the full workspace includes the suites that drive the real
+# `ah review`, which runs the compiled ah-lib loop.
+test-rust-shard shard total *args: build-rust-test-binaries build-loop-driver
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}'
 
 # Run the library-unit baseline used by generic PR workers. The complete

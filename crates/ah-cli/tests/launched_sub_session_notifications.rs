@@ -54,7 +54,7 @@
 //!     `recording_infrastructure_env_vars_for_session` stops carrying the pair,
 //!     because in a review the coordinator has already exported it and the
 //!     agent would inherit it anyway;
-//!   * the reviewer cells are the only ones that fail if `review.rs`'s reviewer
+//!   * the reviewer cells are the only ones that fail if `review/machinery.rs`'s reviewer
 //!     environment stops carrying it, because the launcher inside the reviewer
 //!     would then re-derive the database from an `AH_DAEMON_DB_PATH` that has
 //!     already been repointed at the run's own file — the right session, named

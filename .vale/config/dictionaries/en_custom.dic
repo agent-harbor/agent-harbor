@@ -1,4 +1,4 @@
-3029
+3035
 "fa\xE7ade"
 "Fran\xE7ois"
 AAAAC
@@ -665,6 +665,7 @@ dynsyms
 EACCES
 EACCESS
 EADDRINUSE
+EAFNOSUPPORT
 EAGAIN
 eastus
 EBADF
@@ -1993,6 +1994,7 @@ quickget
 quickspec
 quiesces
 quiescing
+quotactl
 qwen
 Qwen
 QXFE
@@ -2340,6 +2342,7 @@ snapshotting
 socat
 sockaddr
 sockdiag
+socketcall
 socketpair
 socketserver
 sockfd
@@ -2580,6 +2583,7 @@ tini
 tinyirc
 TIOCFLUSH
 TIOCGWINSZ
+TIOCLINUX
 TIOCSCTTY
 TIOCSTI
 TIOCSWINSZ
@@ -2735,6 +2739,7 @@ unsets
 unshares
 unshelve
 unshimmed
+UNSPEC
 unsynchronized
 unticked
 Untimed
@@ -2770,6 +2775,7 @@ usec
 usename
 useradd
 userclient
+userfaultfd
 userland
 userlist
 Userlist

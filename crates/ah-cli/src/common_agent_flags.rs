@@ -1049,11 +1049,12 @@ pub fn empty_start_refusal(start: EmptyStart) -> Option<String> {
 /// property of Agent Harbor's own launches, and the empty start does not have
 /// it: **every launch Agent Harbor makes carries work**. Enumerated rather than
 /// asserted — ten sites in four families, every one of which carries a prompt:
-/// `ah review`'s five (`run_single_reviewer`, the parallel plan,
-/// `run_one_reviewer_directly` and the conflict resolver all through
+/// `ah review`'s five (the in-place plan, the prepared plan, the multiplexer
+/// pane command and the conflict resolver all through
 /// `build_launcher_args{,_with_account}`, whose `prompt_file` is a *required*
-/// parameter pushed unconditionally; the nudge through `args_with_prompt_file`,
-/// which replaces the flag's value or appends the flag); `ah implement` and
+/// parameter pushed unconditionally; the nudge through
+/// `launcher_args_with_prompt_file`, which replaces the flag's value or appends
+/// the flag); `ah implement` and
 /// `ah spec` through `crate::implement::build_agentic_launch_args`, which
 /// pushes `--prompt-file` unconditionally; the detached re-exec
 /// (`hand_off_to_a_detached_child` replays `args_os().skip(1)` verbatim); and
@@ -1143,7 +1144,7 @@ pub const DETACH_RESEARCH: LaunchingCommand = LaunchingCommand {
 };
 
 /// `ah review`: `auto` is `IN_AGENT_SHELL` only, and the argument for it is the
-/// one `crates/ah-cli/src/review_detach.rs` carries in full.
+/// one `crates/ah-cli/src/detach.rs` carries in full.
 pub const DETACH_REVIEW: LaunchingCommand = LaunchingCommand {
     name: "review",
     auto: DetachAuto::AgentShell,

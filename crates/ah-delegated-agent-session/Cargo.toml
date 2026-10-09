@@ -63,13 +63,10 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 
-# Linux sandbox provisioners.  `sandbox-core` backs the production
+# Linux sandbox provisioner.  `sandbox-core` backs the production
 # `LinuxSandboxProvisioner` (native user/mount/PID/net namespaces,
-# seccomp; Bwrap-Retirement M2).  `ah-sandbox-linux` backs the
-# deprecated bwrap-based `LinuxBwrapSandboxProvisioner`, which
-# Bwrap-Retirement M4 removes together with this dependency.
+# seccomp; Bwrap-Retirement M2).
 [target.'cfg(target_os = "linux")'.dependencies]
-ah-sandbox-linux = { workspace = true }
 # `geteuid` for the native provisioner's workspace ownership check.
 nix = { workspace = true, features = ["user"] }
 sandbox-core = { workspace = true }

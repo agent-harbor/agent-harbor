@@ -343,8 +343,8 @@ impl SessionReport {
     /// Whether the unit of work is still in flight.
     ///
     /// Read by `ah review`'s terminal-state backstop, which finishes a report
-    /// that a run died before finishing itself — see
-    /// `ReviewInvocation::finish_unreported_run`. Asking the report rather than
+    /// that a run died before finishing itself — see `ah review step settle`
+    /// (`crates/ah-cli/src/review/step.rs`). Asking the report rather than
     /// the error is what keeps that backstop from overwriting a detailed
     /// fan-out report with a bare "failed".
     #[must_use]

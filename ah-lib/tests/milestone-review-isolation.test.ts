@@ -32,7 +32,7 @@
  * to (`ah snapshot create`, `ah branch delete`, `ah review merge`,
  * `ah review cleanup`). What lives on the Rust side and is pinned there is the
  * merge ALGORITHM — `merge_review_branches_from_manifest` in
- * `crates/ah-cli/src/review.rs`, exercised by that crate's own tests.
+ * `crates/ah-cli/src/review/machinery.rs`, exercised by that crate's own tests.
  *
  * The SDK seam is scripted too, and it is scripted as TWO endpoints because
  * that is the distinction this milestone turns on:

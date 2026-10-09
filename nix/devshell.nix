@@ -344,8 +344,7 @@
           pkgs.tpm2-tools # tpm2_* CLI utilities for TPM test setup
           # User-mode networking for sandboxed processes
           pkgs.slirp4netns # Required for --allow-network in sandbox
-          # Sandbox runtimes for workspace isolation tests
-          pkgs.bubblewrap # bwrap binary for bubblewrap sandbox mode
+          # Sandbox runtime for workspace isolation tests
           pkgs.firejail # firejail binary for firejail sandbox mode
           # Linux package repository tools (for build-*-repo.sh scripts)
           pkgs.reprepro # APT repository management
@@ -889,6 +888,13 @@
         # with this browser. The nix-managed chromium works reliably on NixOS.
         # Chromium is not packaged for aarch64-darwin, so only set this on Linux.
         ${pkgs.lib.optionalString isLinux ''export AH_AGENT_BROWSER_EXECUTABLE="${pkgs.chromium}/bin/chromium"''}
+
+        # util-linux (unshare, setpriv, mount, umount, pivot_root) for the
+        # guest-root harness of crates/ah-vm-recipe/tests/agent_harbor_recipe.rs,
+        # which builds private mount namespaces for the VM bootstrap fixtures.
+        # Exported as a directory instead of added to PATH: util-linux's mount
+        # and umount would shadow the setuid wrappers NixOS puts on PATH.
+        ${pkgs.lib.optionalString isLinux ''export AH_TEST_UTIL_LINUX_BIN="${pkgs.util-linux.bin}/bin"''}
 
         # Convenience function for Docson
         docson () {

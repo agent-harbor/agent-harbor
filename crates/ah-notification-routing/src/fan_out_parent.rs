@@ -109,7 +109,7 @@ pub struct Child {
 /// the agent (`running`, which
 /// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
 /// measured for twenty minutes) and lying about the workspace (`completed`,
-/// over a clone still on disk). The batch in `ReviewRunSessions::finish_reviewer`
+/// over a clone still on disk). The batch in `RunSessions::finish_reviewer`
 /// existed to postpone that choice to a moment when it happened to be true.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildSessionStatus {
@@ -132,7 +132,7 @@ pub enum ChildSessionStatus {
     /// Never produced by [`Child::session_status`], because a [`Child`] that
     /// reached [`ChildState::Finished`] carries an outcome by construction. It
     /// is reached only from the LEDGER side, by the sweep in
-    /// `ReviewRunSessions::finish_run`, and only for a child whose row
+    /// `RunSessions::finish_run`, and only for a child whose row
     /// *already* reads `finished` at the moment the run settles with its
     /// children's resources released.
     ///
@@ -491,7 +491,7 @@ mod tests {
     ///
     /// ## Why this is the regression the milestone risks
     ///
-    /// The batch in `ReviewRunSessions::finish_reviewer` — every child marked
+    /// The batch in `RunSessions::finish_reviewer` — every child marked
     /// terminal in one write, immediately before the parent published — was a
     /// workaround for a missing status, and M3 removes it. It was also, by
     /// accident, what made the ordering hold: the children went terminal in

@@ -46,9 +46,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ah_sandbox_linux::landlock::LandlockAbi;
+use sandbox_landlock::LandlockAbi;
 
-const PROBE_BIN: &str = env!("CARGO_BIN_EXE_ah-sandbox-linux-conformance-probe");
+const PROBE_BIN: &str = env!("CARGO_BIN_EXE_third-party-profile-conformance-probe");
 const REQUIRE_LANDLOCK_ENV: &str = "AH_REQUIRE_LANDLOCK_FIXTURE";
 
 /// How long the collectors are given to observe the baseline's sends.
