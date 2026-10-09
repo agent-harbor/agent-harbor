@@ -709,6 +709,52 @@ mod tests {
         }
     }
 
+    /// Whether this host can run a trivial bwrap sandbox at all. A host
+    /// whose service account cannot (e.g. a capability-bounded CI runner
+    /// service) cannot observe a sandbox regression either: that is recorded
+    /// as a tracked CI skip carrying the probe's diagnostics, and the caller
+    /// returns.
+    #[cfg(target_os = "linux")]
+    async fn bwrap_runs_here(
+        provider: &BwrapSandboxProvider,
+        log: &mut std::fs::File,
+        regression: &str,
+    ) -> bool {
+        let probe_workspace = tempfile::TempDir::new().expect("create probe workspace");
+        let probe_policy = SandboxPolicy {
+            read_write_paths: vec![probe_workspace.path().to_path_buf()],
+            network_egress_allowlist: Some(Vec::new()),
+            ..SandboxPolicy::default()
+        };
+        let probe = provider
+            .execute_in_sandbox(
+                &probe_policy,
+                &["/bin/sh".into(), "-c".into(), "true".into()],
+                Some(probe_workspace.path()),
+                &[],
+            )
+            .await;
+        let probe_failure = match &probe {
+            Ok(result) if result.success() => None,
+            Ok(result) => Some(format!(
+                "exit={} stderr={:?}",
+                result.exit_code,
+                result.stderr_lossy()
+            )),
+            Err(error) => Some(format!("error={error:?}")),
+        };
+        let Some(detail) = probe_failure else {
+            return true;
+        };
+        writeln!(log, "probe_failed: {detail}").expect("write sandbox regression log");
+        let reason = format!(
+            "host cannot run a trivial bwrap sandbox, so {regression} is not observable here: {detail}"
+        );
+        tracing::warn!(%reason, "skipping bwrap sandbox regression");
+        ci_skip_tracker::record_skipped_test(&ci_skip_tracker::current_test_name(), &reason);
+        false
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn bwrap_workspace_below_dev_remains_visible_after_base_mounts() {
@@ -736,36 +782,7 @@ mod tests {
         // service) cannot observe it, and must not report it as a mount-order
         // bug. That case is a tracked CI skip carrying the probe's diagnostics.
         let provider = BwrapSandboxProvider::new().expect("bwrap available");
-        let probe_workspace = tempfile::TempDir::new().expect("create probe workspace");
-        let probe_policy = SandboxPolicy {
-            read_write_paths: vec![probe_workspace.path().to_path_buf()],
-            network_egress_allowlist: Some(Vec::new()),
-            ..SandboxPolicy::default()
-        };
-        let probe = provider
-            .execute_in_sandbox(
-                &probe_policy,
-                &["/bin/sh".into(), "-c".into(), "true".into()],
-                Some(probe_workspace.path()),
-                &[],
-            )
-            .await;
-        let probe_failure = match &probe {
-            Ok(result) if result.success() => None,
-            Ok(result) => Some(format!(
-                "exit={} stderr={:?}",
-                result.exit_code,
-                result.stderr_lossy()
-            )),
-            Err(error) => Some(format!("error={error:?}")),
-        };
-        if let Some(detail) = probe_failure {
-            writeln!(log, "probe_failed: {detail}").expect("write sandbox regression log");
-            let reason = format!(
-                "host cannot run a trivial bwrap sandbox, so the /dev mount-order regression is not observable here: {detail}"
-            );
-            tracing::warn!(%reason, "skipping bwrap /dev mount-order regression");
-            ci_skip_tracker::record_skipped_test(&ci_skip_tracker::current_test_name(), &reason);
+        if !bwrap_runs_here(&provider, &mut log, "the /dev mount-order regression").await {
             return;
         }
 
@@ -816,5 +833,94 @@ mod tests {
                 .expect("read host-side workspace probe"),
             "visible"
         );
+    }
+
+    /// The bubblewrap provider's seccomp filter denies terminal input
+    /// injection (`TIOCSTI`, `TIOCLINUX`) and `AF_VSOCK` sockets, also with
+    /// the upper half of the argument register set, and leaves ordinary
+    /// sockets alone. The probe is shared with sandbox-core's session test,
+    /// which installs the same program; see its docstring.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn bwrap_seccomp_denies_terminal_injection_and_vsock() {
+        const PROBE: &str =
+            include_str!("../../sandbox-seccomp/tests/fixtures/seccomp_argument_probe.py");
+
+        assert!(
+            BwrapSandboxProvider::is_available(),
+            "bwrap is required for the bubblewrap seccomp regression"
+        );
+        let python = std::env::split_paths(&std::env::var_os("PATH").expect("PATH is set"))
+            .map(|dir| dir.join("python3"))
+            .find(|candidate| candidate.is_file())
+            .expect("python3 is required on PATH for the seccomp probe");
+
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-logs/ah-sandbox-linux");
+        std::fs::create_dir_all(&log_dir).expect("create sandbox test log directory");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time after epoch")
+            .as_nanos();
+        let log_path = log_dir.join(format!(
+            "bwrap-seccomp-denies-terminal-injection-and-vsock-{}-{unique}.log",
+            std::process::id()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create unique sandbox test log");
+
+        let provider = BwrapSandboxProvider::new().expect("bwrap available");
+        if !bwrap_runs_here(&provider, &mut log, "the seccomp regression").await {
+            return;
+        }
+        let workspace = tempfile::TempDir::new().expect("create workspace");
+        let policy = SandboxPolicy {
+            read_write_paths: vec![workspace.path().to_path_buf()],
+            network_egress_allowlist: Some(Vec::new()),
+            ..SandboxPolicy::default()
+        };
+        let result = provider
+            .execute_in_sandbox(
+                &policy,
+                &[
+                    python.to_string_lossy().into_owned(),
+                    "-c".into(),
+                    PROBE.into(),
+                ],
+                Some(workspace.path()),
+                &[],
+            )
+            .await
+            .expect("execute the seccomp probe");
+        writeln!(
+            log,
+            "exit={}\nstdout={}\nstderr={}",
+            result.exit_code,
+            result.stdout_lossy(),
+            result.stderr_lossy()
+        )
+        .expect("write sandbox regression log");
+        log.flush().expect("flush sandbox regression log");
+        let hint = format!(
+            "log file: {} ({} bytes)",
+            log_path.display(),
+            log.metadata().map_or(0, |m| m.len())
+        );
+
+        assert!(result.success(), "the probe must succeed; {hint}");
+        let stdout = result.stdout_lossy();
+        for expected in [
+            "tiocsti=EPERM",
+            "tiocsti_high=EPERM",
+            "tioclinux=EPERM",
+            "vsock=EAFNOSUPPORT",
+            "vsock_high=EAFNOSUPPORT",
+            "unix=ok",
+            "inet=ok",
+        ] {
+            assert!(
+                stdout.lines().any(|l| l.trim_end() == expected),
+                "expected {expected}; {hint}"
+            );
+        }
     }
 }

@@ -644,6 +644,49 @@ impl ChildEnv {
     }
 }
 
+/// Keep the workload's `PWD` naming the directory it was started in.
+///
+/// `PWD` is inherited from the supervisor, so after the launcher moved the
+/// workload (to an explicit working directory, or out of the supervisor's
+/// directory into the sandbox's view of it, the workspace or `/`) it can
+/// name a directory the workload is not in, or one the sandbox hides.
+/// Programs that trust `$PWD` over `getcwd()` (Node/Bun agents, the
+/// AgentHarborFS interpose shim; see `ah_core::child_working_dir`) would
+/// then work in the wrong directory. An inherited `PWD` is kept only when
+/// it is absolute and names the current directory in the sandbox's view
+/// (same device and inode), which is the check POSIX shells make at
+/// start-up and keeps a symlinked logical path the user is used to;
+/// otherwise it is replaced by `dir` (made absolute). `bwrap` sets `PWD`
+/// to the directory it entered unconditionally
+/// (<https://github.com/containers/bubblewrap/blob/0f8073dd9b547e15e8ec9451371f9729830b083d/bubblewrap.c#L3468>).
+/// POSIX requires `PWD` to be "an absolute pathname of the current working
+/// directory"
+/// (<https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap08.html>).
+fn sync_pwd_with_working_directory(env: &mut ChildEnv, dir: &std::path::Path) {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let same_directory = |a: &std::path::Path, b: &std::path::Path| match (
+        std::fs::metadata(a),
+        std::fs::metadata(b),
+    ) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    };
+    let inherited_is_valid = env
+        .get("PWD")
+        .map(std::path::Path::new)
+        .is_some_and(|pwd| pwd.is_absolute() && same_directory(pwd, std::path::Path::new(".")));
+    if inherited_is_valid {
+        return;
+    }
+    // An explicit working directory may be relative; `PWD` must not be.
+    if dir.is_absolute() {
+        env.set("PWD", dir);
+    } else if let Ok(absolute) = std::env::current_dir() {
+        env.set("PWD", absolute);
+    }
+}
+
 /// `execvp(3)` with an explicit environment: run `args[0]` with `env`, looking
 /// it up on the `PATH` of `env` (not of the calling process) when it has no
 /// `/`, exactly as `execvp` would after the environment had been replaced.
@@ -1250,6 +1293,10 @@ impl ProcessManager {
         let inherited_env = ChildEnv::inherited();
         // Our own PID, for the parent-death race check in the first child.
         let supervisor_pid = nix::unistd::getpid();
+        // The supervisor's working directory, by path, for a launch that
+        // gives no working directory (see `enter_working_directory`).
+        // Captured here for the same reason as the environment.
+        let supervisor_cwd = std::env::current_dir().ok();
 
         // First fork: escape tokio's multi-threaded runtime
         // This is necessary because CLONE_NEWPID + CLONE_NEWUSER cannot be combined
@@ -1719,10 +1766,13 @@ impl ProcessManager {
                     }
                 }
 
-                // Set working directory if specified
-                if let Some(dir) = &self.config.working_dir {
-                    if let Err(e) = std::env::set_current_dir(dir) {
-                        error!("Failed to set working directory to {}: {}", dir, e);
+                // Enter the working directory through the sandbox's own view
+                // (every mount is in place by now).
+                match self.enter_working_directory(has_mount_ns, supervisor_cwd.as_deref()) {
+                    Ok(Some(dir)) => sync_pwd_with_working_directory(&mut child_env, &dir),
+                    Ok(None) => {}
+                    Err(e) => {
+                        error!("{}", e);
                         std::process::exit(1);
                     }
                 }
@@ -3810,6 +3860,97 @@ impl ProcessManager {
                 Err(Error::Execution(format!("Failed to wait for child: {}", e)))
             }
         }
+    }
+
+    /// Make the workload's current directory one that exists in the
+    /// sandbox's own view, and return it. Runs in the child once the mount
+    /// tree is final. `None` means the inherited directory was kept.
+    ///
+    /// An explicit [`ProcessConfig::working_dir`] is entered as given, and a
+    /// failure fails the launch.
+    ///
+    /// Without one, the child would otherwise keep the directory it
+    /// inherited from the supervisor. That is a reference to the *host*
+    /// dentry, taken before the sandbox's mounts were made: covering the
+    /// directory or one of its ancestors (a hidden or blacklisted path, a
+    /// tmpfs) does not move it, so relative paths keep reading host files
+    /// the sandbox hides (`cat Cargo.toml` from a checkout under a hidden
+    /// `/home`). Inside a mount namespace the directory is therefore
+    /// re-entered by its absolute path, which resolves entirely through the
+    /// sandbox's mounts (whatever a component resolves to in there, a
+    /// symlink included, is something the sandbox can already see):
+    ///
+    /// - a directory that is legitimately visible (the user's project, bound
+    ///   into the sandbox) is entered as before;
+    /// - a directory that is itself hidden resolves to the empty, read-only
+    ///   directory covering it. That is deliberate: relative paths then fail
+    ///   loudly (`ENOENT`, `EROFS`) instead of silently naming different
+    ///   files in another directory (`rm -r build` meant for the hidden
+    ///   checkout must not run in the workspace);
+    /// - when the path does not exist in the view (an ancestor is hidden),
+    ///   the workload starts in the filesystem configuration's working
+    ///   directory (the workspace), or else in `/`.
+    ///
+    /// If none of these can be entered the launch fails rather than run the
+    /// command in the supervisor's directory.
+    ///
+    /// This is `bwrap`'s rule: it records the old working directory with
+    /// `get_current_dir_name()` before building the new root, and after
+    /// `pivot_root` runs `chdir(old_cwd)` ("If the old cwd is mapped in the
+    /// sandbox, go there"), which succeeds on a covering mount too, and
+    /// otherwise tries `$HOME` and else stays in `/`
+    /// (<https://github.com/containers/bubblewrap/blob/0f8073dd9b547e15e8ec9451371f9729830b083d/bubblewrap.c#L3288>,
+    /// <https://github.com/containers/bubblewrap/blob/0f8073dd9b547e15e8ec9451371f9729830b083d/bubblewrap.c#L3448-L3468>).
+    /// The workspace replaces `$HOME`, which a sandbox usually hides. The
+    /// directory is the physical one (`getcwd`), not `$PWD`: a logical path
+    /// names a symlink on the host that the sandbox may resolve elsewhere.
+    ///
+    /// Without a mount namespace the view is the host's, so the inherited
+    /// directory exposes nothing the workload could not reach by path.
+    fn enter_working_directory(
+        &self,
+        has_mount_ns: bool,
+        supervisor_cwd: Option<&std::path::Path>,
+    ) -> Result<Option<std::path::PathBuf>> {
+        use std::path::Path;
+
+        if let Some(dir) = &self.config.working_dir {
+            return std::env::set_current_dir(dir).map(|()| Some(dir.into())).map_err(|e| {
+                Error::Execution(format!("Failed to set working directory to {dir}: {e}"))
+            });
+        }
+        if !has_mount_ns {
+            return Ok(None);
+        }
+        let workspace = self
+            .filesystem_config
+            .as_ref()
+            .and_then(|fs| fs.working_dir.as_deref())
+            .map(Path::new);
+        let candidates = supervisor_cwd.into_iter().chain(workspace).chain([Path::new("/")]);
+        for dir in candidates {
+            // Only absolute paths are resolved from the sandbox's root; a
+            // relative one would be resolved against the inherited host
+            // directory this function exists to leave. (`getcwd` reports a
+            // directory outside the process root as "(unreachable)/...".)
+            if !dir.is_absolute() {
+                continue;
+            }
+            match std::env::set_current_dir(dir) {
+                Ok(()) => {
+                    debug!(dir = %dir.display(), "entered the working directory in the sandbox view");
+                    return Ok(Some(dir.to_path_buf()));
+                }
+                Err(e) => {
+                    debug!(dir = %dir.display(), error = %e, "not reachable in the sandbox view")
+                }
+            }
+        }
+        Err(Error::Execution(
+            "no working directory is reachable in the sandbox view (not even /); \
+             refusing to run the command in the supervisor's directory"
+                .to_string(),
+        ))
     }
 
     /// Stop a child whose launch failed and reap it, so a failed launch

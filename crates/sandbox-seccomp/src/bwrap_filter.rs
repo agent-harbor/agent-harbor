@@ -35,6 +35,34 @@
 //! namespace creation **beyond** the initial bwrap setup (the child never
 //! needs to create further namespaces).
 //!
+//! Two syscalls are denied only for some arguments (see
+//! [`add_argument_rules`]):
+//!
+//! - `ioctl(TIOCSTI)` and `ioctl(TIOCLINUX)`, which inject input into a
+//!   terminal (a sandbox that can reach the user's terminal could type
+//!   commands into the shell outside it), as Flatpak's filter does
+//!   (bubblewrap itself answers `TIOCSTI` only with `--new-session`, whose
+//!   `setsid()` detaches the controlling terminal but does not cover a
+//!   terminal descriptor the sandbox inherits or opens by path);
+//! - `socket(2)` for every address family except `AF_UNIX`, `AF_INET`,
+//!   `AF_INET6` and `AF_NETLINK` (and `AF_UNSPEC`, which the kernel rejects
+//!   anyway). `AF_VSOCK` reaches the hypervisor or host over a channel that
+//!   no network namespace confines, so it would bypass the sandbox's
+//!   network isolation; the remaining families are rarely used, reached
+//!   through on-demand protocol module loading by unprivileged callers,
+//!   and a recurring source of kernel CVEs (DCCP, RDS, TIPC, `AF_ALG`).
+//!   This is Flatpak's base allowlist for arbitrary desktop applications,
+//!   which adds `AF_CAN` and `AF_BLUETOOTH` only for applications granted
+//!   those devices; no agent workload needs either.
+//!
+//! Both rules follow Flatpak's `setup_seccomp`
+//! (<https://github.com/flatpak/flatpak/blob/f2df7b090b69487f812f4ea389edffca0f5a4610/common/flatpak-run.c#L2075-L2080>
+//! for the ioctls,
+//! <https://github.com/flatpak/flatpak/blob/f2df7b090b69487f812f4ea389edffca0f5a4610/common/flatpak-run.c#L2115-L2129>
+//! and
+//! <https://github.com/flatpak/flatpak/blob/f2df7b090b69487f812f4ea389edffca0f5a4610/common/flatpak-run.c#L2258-L2279>
+//! for the socket families).
+//!
 //! Building this program never requires kernel privileges — `libseccomp`
 //! compiles it entirely in user space and we only *export* the bytes — so
 //! it is safe to construct in `bwrap`'s parent before fork.
@@ -99,6 +127,32 @@ const DENIED_SYSCALLS: &[&str] = &[
     "quotactl",
     "nfsservctl",
     "personality",
+];
+
+/// The address families `socket(2)` may create, in ascending order (see the
+/// module documentation). Every other family fails with `EAFNOSUPPORT`, as
+/// in Flatpak, so a library probing for an optional family sees it as
+/// unsupported rather than forbidden and falls back.
+const ALLOWED_SOCKET_FAMILIES: &[libc::c_int] = &[
+    libc::AF_UNSPEC,
+    libc::AF_UNIX,
+    libc::AF_INET,
+    libc::AF_INET6,
+    libc::AF_NETLINK,
+];
+
+/// The terminal ioctls that are denied with `EPERM`: `TIOCSTI` pushes bytes
+/// into a terminal's input queue (CVE-2017-5226 for bubblewrap), and
+/// `TIOCLINUX` lets a process on a Linux virtual console paste the
+/// console's selection into it, to the same effect (CVE-2023-28100 for
+/// Flatpak).
+///
+/// The cast is not a no-op everywhere: libc's `Ioctl` type is `c_ulong` on
+/// glibc but `c_int` on musl.
+#[allow(clippy::unnecessary_cast)]
+const DENIED_TERMINAL_IOCTLS: &[(&str, u64)] = &[
+    ("TIOCSTI", libc::TIOCSTI as u64),
+    ("TIOCLINUX", libc::TIOCLINUX as u64),
 ];
 
 /// A compiled bwrap seccomp program, materialized in an anonymous in-memory
@@ -221,6 +275,7 @@ pub fn build_bwrap_seccomp_program() -> Result<BwrapSeccompProgram> {
         }
         added += 1;
     }
+    added += add_argument_rules(guard.0)?;
     debug!("seccomp: bwrap deny-risky filter added {added} rules");
     if added == 0 {
         // Defensive: a filter that denies nothing is not a sandbox.
@@ -246,6 +301,117 @@ pub fn build_bwrap_seccomp_program() -> Result<BwrapSeccompProgram> {
     }
 
     Ok(BwrapSeccompProgram { fd })
+}
+
+/// Add the argument-conditioned denials: terminal input injection through
+/// `ioctl(2)` and `socket(2)` outside [`ALLOWED_SOCKET_FAMILIES`]. Returns
+/// the number of rules added.
+///
+/// Both syscalls take the argument as a 32-bit value (`unsigned int cmd`,
+/// `int family`), and the kernel ignores the upper half of the 64-bit
+/// register it arrives in, while seccomp compares all 64 bits. A filter
+/// comparing the full register is bypassed by setting any upper bit
+/// (CVE-2019-10063 for Flatpak's `TIOCSTI` rule,
+/// <https://nvd.nist.gov/vuln/detail/CVE-2019-10063>), so every equality
+/// here is a masked comparison of the low 32 bits, as in Flatpak's fix
+/// (`SCMP_A1 (SCMP_CMP_MASKED_EQ, 0xFFFFFFFFu, (int) TIOCSTI)`). The
+/// open-ended "every family above the last allowed one" rule compares the
+/// full register, so a family with any upper bit set is denied whatever its
+/// low half, an allowed family included: the kernel would read it as that
+/// family, but no C caller produces such a value (`int` arguments are
+/// zero- or sign-extended, and a negative family is invalid anyway).
+/// Flatpak compares the in-between families with a plain `SCMP_CMP_EQ`; the
+/// masked comparison here is redundant with that open-ended rule, and kept
+/// so each rule is correct on its own. Flatpak's rules are linked from the
+/// module documentation.
+///
+/// The rules are added with `seccomp_rule_add_exact_array`, so libseccomp
+/// fails rather than rewrites a rule it cannot express as given on the
+/// target architecture (on x86_64 and aarch64 every rule is exact).
+fn add_argument_rules(ctx: scmp_filter_ctx) -> Result<usize> {
+    const LOW_32_BITS: u64 = 0xffff_ffff;
+
+    let resolve = |name: &str| -> Result<libc::c_int> {
+        let cname = std::ffi::CString::new(name)
+            .map_err(|e| Error::FilterInstall(format!("syscall name {name:?}: {e}")))?;
+        let nr = unsafe { seccomp_syscall_resolve_name(cname.as_ptr()) };
+        if nr == __NR_SCMP_ERROR {
+            // Unlike the plain denials, these are not optional: an arch
+            // without `ioctl` or `socket` as syscalls (i386's `socketcall`)
+            // would leave the rule silently unenforced.
+            return Err(Error::FilterInstall(format!(
+                "syscall {name} does not resolve on this architecture"
+            )));
+        }
+        Ok(nr)
+    };
+    let add = |label: &str, action: u32, nr: libc::c_int, cmp: scmp_arg_cmp| -> Result<()> {
+        let ret = unsafe { seccomp_rule_add_exact_array(ctx, action, nr, 1, &cmp) };
+        if ret != 0 {
+            return Err(Error::FilterInstall(format!(
+                "seccomp_rule_add_exact for {label} failed: {ret}"
+            )));
+        }
+        Ok(())
+    };
+    let low_32_bits_equal = |arg: u32, value: u64| scmp_arg_cmp {
+        arg,
+        op: scmp_compare::SCMP_CMP_MASKED_EQ,
+        datum_a: LOW_32_BITS,
+        datum_b: value & LOW_32_BITS,
+    };
+
+    let mut added = 0usize;
+
+    let ioctl = resolve("ioctl")?;
+    let eperm = SCMP_ACT_ERRNO(libc::EPERM as u16);
+    for (name, request) in DENIED_TERMINAL_IOCTLS {
+        add(
+            &format!("ioctl({name})"),
+            eperm,
+            ioctl,
+            low_32_bits_equal(1, *request),
+        )?;
+        added += 1;
+    }
+
+    let socket = resolve("socket")?;
+    let unsupported = SCMP_ACT_ERRNO(libc::EAFNOSUPPORT as u16);
+    let mut next_denied: u64 = 0;
+    for &family in ALLOWED_SOCKET_FAMILIES {
+        let family = u64::try_from(family).map_err(|_| {
+            Error::FilterInstall(format!("negative address family {family} in the allowlist"))
+        })?;
+        if family < next_denied {
+            return Err(Error::FilterInstall(
+                "the socket family allowlist must be strictly ascending".into(),
+            ));
+        }
+        for denied in next_denied..family {
+            add(
+                &format!("socket(family {denied})"),
+                unsupported,
+                socket,
+                low_32_bits_equal(0, denied),
+            )?;
+            added += 1;
+        }
+        next_denied = family + 1;
+    }
+    add(
+        &format!("socket(family >= {next_denied})"),
+        unsupported,
+        socket,
+        scmp_arg_cmp {
+            arg: 0,
+            op: scmp_compare::SCMP_CMP_GE,
+            datum_a: next_denied,
+            datum_b: 0,
+        },
+    )?;
+    added += 1;
+
+    Ok(added)
 }
 
 /// Create an anonymous, in-memory file descriptor for the compiled program.

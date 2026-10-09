@@ -40,7 +40,7 @@
 *** Verification
     - test_name: cargo nextest run -p sandbox-core
       description: Verifies sandbox-core unit and process management tests pass natively without bwrap. (`cargo test` is disabled in the dev shell; nextest through `scripts/run-test-suite.sh` is its sanctioned equivalent.)
-      status: passing (118 passed, 1 skipped: the pre-existing #[ignore]d test_sandbox_blocks_ptrace_by_default)
+      status: passing (124 passed, 1 skipped: the pre-existing #[ignore]d test_sandbox_blocks_ptrace_by_default; 2026-10-09, after the review fixes below)
 
     - test_name: session_rootfs_is_read_only_and_host_is_untouched
       file: crates/sandbox-core/tests/session_sandbox_e2e.rs
@@ -137,6 +137,46 @@
     - `with_risky_syscalls_denied` exists without the `seccomp` feature and then fails the launch
       closed; a session can no longer run unfiltered because feature unification left the filter
       out.
+
+    Review fixes outside the session API (2026-10-09), each with a regression test that fails
+    without it:
+
+    - The launcher (`ProcessManager`) no longer leaves a command without a working directory in
+      the supervisor's inherited host directory, where relative paths read the checkout's
+      `Cargo.toml` under a hidden parent. In-tree only `sbx-helper` without `--working-dir`
+      launched that way (`ah sandbox`, the agent launchers and the session API pass one), but
+      the launcher is public API and M2 builds on it. Inside a mount namespace it re-enters
+      that directory by its physical path through the sandbox view, which is bwrap's rule
+      (`chdir(old_cwd)` after `pivot_root`, else `$HOME`, else `/`; `bubblewrap.c` L3448-3468 at
+      0f8073dd): a visible project, bound in, still works; a directory that is itself hidden is
+      entered as its empty, read-only cover, so relative paths fail instead of silently naming
+      workspace files; a path that does not exist in the view falls back to the filesystem
+      working directory (the workspace, standing in for bwrap's usually hidden `$HOME`), else
+      `/`, else the launch fails. `PWD` is then made to name the directory entered (an
+      inherited one is kept only if it names the same directory in the view, as shells check),
+      because Node/Bun agents and the interpose shim trust `$PWD` over `getcwd()`. Tests:
+      `launcher_without_working_dir_{cannot_reach_a_hidden_supervisor_dir,or_workspace_starts_in_the_sandbox_root,enters_the_cover_of_a_hidden_supervisor_dir}`
+      and `launcher_points_pwd_at_the_directory_it_entered` (each fails without the fix), plus
+      the guard `launcher_without_working_dir_keeps_a_visible_supervisor_dir`, in
+      `session_sandbox_e2e.rs`.
+    - The deny-risky seccomp program (bwrap's and the session's) denies `ioctl(TIOCSTI)` and
+      `ioctl(TIOCLINUX)` with `EPERM`, comparing the low 32 bits only (Flatpak's
+      CVE-2019-10063 fix), and limits `socket(2)` to `AF_UNSPEC`/`AF_UNIX`/`AF_INET`/
+      `AF_INET6`/`AF_NETLINK` (Flatpak's base allowlist, which adds `AF_CAN`/`AF_BLUETOOTH` only
+      for apps granted those devices; `EAFNOSUPPORT` otherwise): `AF_VSOCK` bypasses the network
+      namespace, the other families are kernel attack surface. A family with any of the upper 32
+      bits set is denied whatever its low half. The rules are native-arch only; libseccomp's
+      x86_64 program kills x32 and i386 calls, so `socketcall` and the x32 numbers cannot bypass
+      them. Tests: `crates/sandbox-seccomp/tests/bwrap_filter_enforcement.rs` (filter in a forked
+      child; every denied case must get a different answer without the filter),
+      `session_seccomp_denies_terminal_injection_and_vsock` and
+      `ah-sandbox-linux` `bwrap_seccomp_denies_terminal_injection_and_vsock` (real sandboxes).
+
+    Found during this review and left open (pre-existing, outside these fixes): the deny-risky
+    program does not deny `clone(CLONE_NEWUSER)` or `clone3` (Flatpak denies both, `clone3`
+    with `ENOSYS`), although its module documentation says namespace creation beyond the
+    initial setup is denied; only `unshare` and `setns` are. A workload can still create a
+    nested user namespace with `clone`. To be fixed before M2 relies on the filter.
 
     Remaining deviations from bwrap, accepted for M1:
     - `/etc` is the host's with the resolver files replaced in place; bwrap's allowlist mode

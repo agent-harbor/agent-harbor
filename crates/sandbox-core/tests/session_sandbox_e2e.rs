@@ -1350,3 +1350,344 @@ async fn session_without_working_dir_starts_in_the_workspace() {
         supervisor_cwd.display()
     );
 }
+
+// =============================================================================
+// Review fixes outside the session API (2026-10-09)
+// =============================================================================
+
+/// The seccomp argument probe shared with the bubblewrap provider's e2e test;
+/// see the script's docstring for what it prints and why.
+const SECCOMP_ARGUMENT_PROBE: &str =
+    include_str!("../../sandbox-seccomp/tests/fixtures/seccomp_argument_probe.py");
+
+/// The session's seccomp filter denies terminal input injection
+/// (`TIOCSTI`, `TIOCLINUX`) and `AF_VSOCK` sockets, which reach the host or
+/// hypervisor around the network namespace, including with the upper half of
+/// the argument register set; ordinary sockets keep working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_seccomp_denies_terminal_injection_and_vsock() {
+    let mut log = TestLog::new("session_seccomp_denies_terminal_injection_and_vsock");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let python = host_tool("python3");
+    check!(
+        log,
+        python.is_some(),
+        "python3 is required on PATH for the probe"
+    );
+    let python = python.unwrap();
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let sandbox = isolated_sandbox(workspace.path(), &[]);
+    let command = SessionCommand::new([
+        python.to_string_lossy().into_owned(),
+        "-c".to_string(),
+        SECCOMP_ARGUMENT_PROBE.to_string(),
+    ])
+    .env("PATH", host_path());
+    let output = sandbox.run(&command, Some(Duration::from_secs(60))).await.expect("run");
+    log.record("seccomp argument probes", &output);
+    let stdout = output.stdout_lossy();
+    check!(log, output.success(), "the probe must succeed");
+    for expected in [
+        "tiocsti=EPERM",
+        "tiocsti_high=EPERM",
+        "tioclinux=EPERM",
+        "vsock=EAFNOSUPPORT",
+        "vsock_high=EAFNOSUPPORT",
+        "unix=ok",
+        "inet=ok",
+    ] {
+        check!(
+            log,
+            stdout.lines().any(|l| l.trim_end() == expected),
+            "expected {expected}"
+        );
+    }
+}
+
+/// Launch `command` through [`ProcessManager`] directly, as `ah sandbox`,
+/// `sbx-helper` and the agent launchers do, with **no** working directory,
+/// `hidden` blacklisted, the extra `binds` writable, `fs_working_dir` as the
+/// filesystem configuration's working directory and the given environment
+/// policy (`PATH` is always the host's).
+async fn low_level_launch(
+    log: &mut TestLog,
+    hidden: &Path,
+    binds: &[&Path],
+    fs_working_dir: Option<&Path>,
+    command: &[&str],
+    environment_policy: sandbox_core::ProcessEnvironmentPolicy,
+) -> SandboxOutput {
+    use sandbox_core::{FilesystemConfig, NamespaceConfig, ProcessConfig, ProcessManager};
+
+    let string = |p: &Path| p.to_str().expect("UTF-8 test path").to_string();
+    let process_config = ProcessConfig {
+        command: command.iter().map(|s| s.to_string()).collect(),
+        working_dir: None,
+        env: vec![("PATH".to_string(), host_path())],
+        net_isolation: true,
+        ..ProcessConfig::default()
+    };
+    let uid = nix::unistd::getuid().as_raw();
+    let gid = nix::unistd::getgid().as_raw();
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: Some(format!("{uid} {uid} 1")),
+        gid_map: Some(format!("{gid} {gid} 1")),
+    };
+    let filesystem_config = FilesystemConfig {
+        readonly_paths: Vec::new(),
+        bind_mounts: binds.iter().map(|p| (string(p), string(p))).collect(),
+        working_dir: fs_working_dir.map(string),
+        overlay_paths: Vec::new(),
+        blacklist_paths: vec![string(hidden)],
+        session_state_dir: None,
+        static_mode: true,
+    };
+    log.note(format!(
+        "supervisor cwd={:?} PWD={:?} hidden={hidden:?} binds={binds:?} \
+         fs working dir={fs_working_dir:?} command={command:?}",
+        std::env::current_dir(),
+        std::env::var_os("PWD"),
+    ));
+    let output = ProcessManager::with_config(process_config)
+        .with_namespace_config(namespace_config)
+        .with_filesystem_config(filesystem_config)
+        .with_environment_policy(environment_policy)
+        .spawn_captured()
+        .await
+        .expect("launch")
+        .wait_with_output_timeout(Duration::from_secs(60))
+        .await
+        .expect("wait");
+    log.record("low-level launch", &output);
+    output
+}
+
+/// What a launch through the low-level [`ProcessManager`] with no working
+/// directory sees of the supervisor's directory.
+struct LowLevelCwdProbe {
+    /// `pwd -P` inside the sandbox.
+    pwd: String,
+    /// Whether `Cargo.toml`, resolved relative to the starting directory,
+    /// exists.
+    sees_relative_manifest: bool,
+    output: SandboxOutput,
+}
+
+/// [`low_level_launch`] of `pwd` and a relative probe for `Cargo.toml`.
+async fn low_level_cwd_probe(
+    log: &mut TestLog,
+    hidden: &Path,
+    binds: &[&Path],
+    fs_working_dir: Option<&Path>,
+) -> LowLevelCwdProbe {
+    let script = "echo \"pwd=$(pwd -P)\"; \
+                  if [ -e Cargo.toml ]; then echo relative=leaked; else echo relative=contained; fi";
+    let output = low_level_launch(
+        log,
+        hidden,
+        binds,
+        fs_working_dir,
+        &["sh", "-c", script],
+        sandbox_core::ProcessEnvironmentPolicy::Clear,
+    )
+    .await;
+    let stdout = output.stdout_lossy().into_owned();
+    LowLevelCwdProbe {
+        pwd: stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("pwd="))
+            .unwrap_or_default()
+            .to_string(),
+        sees_relative_manifest: stdout.lines().any(|l| l == "relative=leaked"),
+        output,
+    }
+}
+
+/// The supervisor's directory (the crate directory nextest runs the test
+/// binary in), checked to hold the `Cargo.toml` the probes look for.
+fn supervisor_crate_dir(log: &mut TestLog) -> PathBuf {
+    let cwd = std::fs::canonicalize(std::env::current_dir().expect("supervisor cwd"))
+        .expect("canonical supervisor cwd");
+    check!(
+        log,
+        cwd.join("Cargo.toml").is_file() && cwd.parent().is_some_and(|p| p != Path::new("/")),
+        "precondition: the supervisor runs from its crate directory, below a hideable parent"
+    );
+    cwd
+}
+
+/// Launched through the low-level launcher with no working directory, from a
+/// supervisor directory below a hidden path, the command starts in the
+/// workspace and relative paths do not reach the hidden host files. The
+/// launcher used to leave the command in the inherited host directory,
+/// where `Cargo.toml` stayed readable under the hidden parent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launcher_without_working_dir_cannot_reach_a_hidden_supervisor_dir() {
+    let mut log = TestLog::new("launcher_without_working_dir_cannot_reach_a_hidden_supervisor_dir");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let cwd = supervisor_crate_dir(&mut log);
+    let hidden = cwd.parent().unwrap().to_path_buf();
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let workspace_real = std::fs::canonicalize(workspace.path()).unwrap();
+    let probe =
+        low_level_cwd_probe(&mut log, &hidden, &[&workspace_real], Some(&workspace_real)).await;
+    check!(log, probe.output.success(), "the probe must succeed");
+    check!(
+        log,
+        !probe.sees_relative_manifest,
+        "{} leaked into the sandbox through the inherited directory",
+        cwd.join("Cargo.toml").display()
+    );
+    check!(
+        log,
+        Path::new(&probe.pwd) == workspace_real,
+        "the command must start in the workspace, not in {:?}",
+        probe.pwd
+    );
+}
+
+/// Without a workspace to fall back to, a hidden supervisor directory makes
+/// the command start in `/` of the sandbox view, still without the hidden
+/// files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launcher_without_working_dir_or_workspace_starts_in_the_sandbox_root() {
+    let mut log =
+        TestLog::new("launcher_without_working_dir_or_workspace_starts_in_the_sandbox_root");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let cwd = supervisor_crate_dir(&mut log);
+    let hidden = cwd.parent().unwrap().to_path_buf();
+    let probe = low_level_cwd_probe(&mut log, &hidden, &[], None).await;
+    check!(log, probe.output.success(), "the probe must succeed");
+    check!(
+        log,
+        !probe.sees_relative_manifest,
+        "{} leaked into the sandbox through the inherited directory",
+        cwd.join("Cargo.toml").display()
+    );
+    check!(
+        log,
+        probe.pwd == "/",
+        "the command must start in /, not in {:?}",
+        probe.pwd
+    );
+}
+
+/// A supervisor directory that is legitimately visible keeps working: the
+/// user running `ah sandbox` inside a project that is bound into the
+/// sandbox (below a hidden ancestor) starts in that project, as before, and
+/// not in the workspace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launcher_without_working_dir_keeps_a_visible_supervisor_dir() {
+    let mut log = TestLog::new("launcher_without_working_dir_keeps_a_visible_supervisor_dir");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let cwd = supervisor_crate_dir(&mut log);
+    let hidden = cwd.parent().unwrap().to_path_buf();
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let workspace_real = std::fs::canonicalize(workspace.path()).unwrap();
+    let probe = low_level_cwd_probe(
+        &mut log,
+        &hidden,
+        &[&workspace_real, &cwd],
+        Some(&workspace_real),
+    )
+    .await;
+    check!(log, probe.output.success(), "the probe must succeed");
+    check!(
+        log,
+        Path::new(&probe.pwd) == cwd,
+        "the command must start in the visible supervisor directory {}, not in {:?}",
+        cwd.display(),
+        probe.pwd
+    );
+    check!(
+        log,
+        probe.sees_relative_manifest,
+        "the bound project's Cargo.toml must be readable by relative path"
+    );
+}
+
+/// A supervisor directory that is itself hidden is entered as the sandbox
+/// shows it: the empty, read-only directory covering it (bwrap's rule), not
+/// the workspace, so relative paths fail instead of silently naming the
+/// workspace's files, and the hidden files stay out of reach.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launcher_without_working_dir_enters_the_cover_of_a_hidden_supervisor_dir() {
+    let mut log =
+        TestLog::new("launcher_without_working_dir_enters_the_cover_of_a_hidden_supervisor_dir");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let cwd = supervisor_crate_dir(&mut log);
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let workspace_real = std::fs::canonicalize(workspace.path()).unwrap();
+    // A manifest in the workspace too: a fallback to it would be visible.
+    std::fs::write(workspace_real.join("Cargo.toml"), "").expect("workspace manifest");
+    let probe =
+        low_level_cwd_probe(&mut log, &cwd, &[&workspace_real], Some(&workspace_real)).await;
+    check!(log, probe.output.success(), "the probe must succeed");
+    check!(
+        log,
+        Path::new(&probe.pwd) == cwd,
+        "the command must start in the hidden directory's cover {}, not in {:?}",
+        cwd.display(),
+        probe.pwd
+    );
+    check!(
+        log,
+        !probe.sees_relative_manifest,
+        "a relative Cargo.toml was reachable from the cover of {} (the hidden host file \
+         or the workspace's)",
+        cwd.display()
+    );
+}
+
+/// A command the launcher moves out of the supervisor's directory gets a
+/// `PWD` naming where it really starts, not the supervisor's inherited one:
+/// programs that trust `$PWD` (Node/Bun agents, the interpose shim) would
+/// otherwise work in a directory the sandbox hides. Run without a shell,
+/// which would repair `PWD` itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launcher_points_pwd_at_the_directory_it_entered() {
+    let mut log = TestLog::new("launcher_points_pwd_at_the_directory_it_entered");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let cwd = supervisor_crate_dir(&mut log);
+    let hidden = cwd.parent().unwrap().to_path_buf();
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let workspace_real = std::fs::canonicalize(workspace.path()).unwrap();
+    let printenv = host_tool("printenv");
+    check!(log, printenv.is_some(), "printenv is required on PATH");
+    let printenv = printenv.unwrap();
+    let output = low_level_launch(
+        &mut log,
+        &hidden,
+        &[&workspace_real],
+        Some(&workspace_real),
+        &[printenv.to_str().expect("UTF-8 path"), "PWD"],
+        sandbox_core::ProcessEnvironmentPolicy::Inherit,
+    )
+    .await;
+    check!(log, output.success(), "printenv PWD must succeed");
+    let pwd = output.stdout_lossy().trim_end().to_string();
+    check!(
+        log,
+        Path::new(&pwd) == workspace_real,
+        "PWD must name the workspace the command started in, not {pwd:?}"
+    );
+}
