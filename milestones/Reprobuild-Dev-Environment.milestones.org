@@ -2176,13 +2176,19 @@
           fingerprint, =portable-restore-failed=, …), so a reader can tell
           "not published yet" from "two hosts disagree on a key".
 
-          *Open decision: who repopulates.* Self-healing needs a publisher
-          to run at the new key. Either the CI job publishes what it had
-          to build (it needs the cache publishing key, and it then
-          publishes from an untrusted context), or the designated
-          publishing workstation builds the same revision, and CI waits
-          for it. The first heals in one run, the second keeps
-          publication on trusted hosts. Not decided.
+          *Decided 2026-10-10: CI publishes what it built.* Self-healing
+          needs a publisher to run at the new key, and the CI job that
+          missed is it: it publishes the records and outputs it had to
+          build, so the next run passes. That heals in one run, at the
+          cost of giving CI the cache publishing key and publishing from
+          CI rather than only from the designated workstation. The
+          alternative, waiting for the trusted workstation to build the
+          same revision, was rejected. Consequences for the
+          implementation: the job runs with the publishing key as a
+          secret, publication happens after the check has recorded its
+          verdict (a run that had to build still FAILS; it heals the
+          NEXT run), and the check's failure output says that it
+          published, so a re-run is the expected next step.
 
     - [-] A clean-machine rehearsal: a host with only =repro= installed
           reaches a working Agent Harbor dev env by substitution alone.
