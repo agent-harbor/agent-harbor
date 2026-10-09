@@ -190,5 +190,5 @@ change governed by existing authority. Preview never enables a draft implicitly.
 - [Graph Workflows](Graph-Workflows.md)
 - [Server-Initiated Workflows](Server-Initiated-Workflows.md)
 - [Scheduled Tasks](Scheduled-Tasks.md)
-- [Enabled Practices](ah-lib/Enabled-Practices.md)
+- [Enabled Practices](Enabled-Practices.md)
 - [Implementation campaign](../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org)

@@ -2,45 +2,83 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Review Enabled-Practices.md and Server-Initiated-Workflows.md before implementation.
-  :last_updated: 2026-10-06
+  :next_steps: Review Enabled-Practices.md, Persistent-Agents.md and Spec-Index-Agent.md; EP1, EP10 and EP14 can start in parallel after review.
+  :last_updated: 2026-10-09
   :current_milestone: EP1
-  :executive_summary: Proposed typed practices, server controllers, automatic promotion, optional Coordinator, and milestone landing branches.
+  :executive_summary: Practices as Extensions; persistent agents (Coordinator, Spec Index) with cheap forks; promotion; cost and cache accounting.
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Configure prompts and server automation through practices; reconcile promotion and Coordinator workflows; record milestone landing branches.
-  :related_specs: [[file:../specs/ah-lib/Enabled-Practices.md][Enabled Practices]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:../specs/Coordinator-Agent.md][Coordinator]]
+  :initiative_goals: Deliver configurable development practices as Extensions with a Practices view; assemble prompts from enabled Extensions; reconcile practice-owned schedules and persistent agents; automate agents-to-dev promotion; define persistent agents with cheap forks, aliases and fork-mode questions; ship the Coordinator and Spec Index agents; measure cost with cache reads and writes.
+  :related_specs: [[file:../specs/Enabled-Practices.md][Enabled Practices]], [[file:../specs/Extensions.md][Extensions]], [[file:../specs/Scheduled-Tasks.md][Scheduled Tasks]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:../specs/Persistent-Agents.md][Persistent Agents]], [[file:../specs/Coordinator-Agent.md][Coordinator]], [[file:../specs/Spec-Index-Agent.md][Spec Index]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/3rd-Party-Agents/Prompt-Caching.md][Prompt Caching]], [[file:../specs/Workflows.md][Workflow Commands]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/CLI/repo.md][Repo CLI]], [[file:../specs/CLI/ai-workflow.md][Implementation Workflow]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files]], [[file:../specs/ah-lib/ah-lib-overview.md][ah-lib Overview]]
   :END:
 
   Implementation is pending specification review. Verification names below are
   planned integration tests, not claims of existing coverage. The optional
   landing branch is intentionally absent until implementation begins.
 
+  Revised 2026-10-09: practices are Extensions (no =[practices]= namespace), the
+  generic level-triggered controller framework is deferred in favour of
+  practice-owned schedules running idempotent workflows, and the Coordinator is a
+  =[[persistent_agents]]= part whose per-agent fork cost is proven first.
+
+  Three tracks can start at once: EP1-EP7 (practice model, prompts, UI, schedules,
+  landing branch, repo init), EP10 (fork capability matrix) and EP14 (cost and
+  cache accounting). EP8 (forge client) gates the PR-gated route of EP6 and all of
+  EP9. EP11 defines the persistent-agent type that EP12 (Coordinator) and EP13
+  (Spec Index) instantiate.
+
+  The Graph-Workflows-and-Triggers (GW8/GW9) and
+  Workspace-and-Execution-Profiles (WA4/WA5) campaigns no longer depend on an EP
+  controller engine; generic level-triggered bindings, if needed, belong to
+  Trigger Bindings. Execution Profiles apply to scheduled workflow runs and
+  persistent agents once WA5 lands; until then they launch with the owning
+  Extension's principal and the default task profile.
+
+  The =ah-lib/extensions/= asset directory (formerly =ah-lib/extras/=) hosts the
+  built-in practices; the remaining Extras-to-Extensions renames are tracked in
+  [[file:2026-09-25-Extensions.milestones.org][Extensions Milestones]].
+
 * Milestones
 
-** EP1: Typed practice configuration and definitions
+** EP1: Practice extension points in manifests and enablement
    :PROPERTIES:
    :status: planned
    :depends_on:
    :complexity: medium
+   :prior_milestones: 2026-09-25-Extensions.milestones.org
    :END:
 
 *** Deliverables
-    - [ ] Review requirements and design; register typed practices, prompt/schedule/controller contributions, and defaults.
-    - [ ] Resolve boolean, choice, and scalar values with existing scopes, origins, and pins.
-    - [ ] Validate active dependencies and conflicts; explain inactive parameters.
+    - [ ] Add =categories=, =provides=, =requires= and =conflicts= to the Extension manifest schema; reject unknown categories.
+    - [ ] Register slots (=branching-model= exclusive with its option contract, =build-tool= exclusive) in a core slot registry.
+    - [ ] Add the final enablement-resolution step: exclusive-slot, contract, =requires= and =conflicts= checks, explained with every involved key's origin.
+    - [ ] Resolve built-in Extensions from =ah-lib://extensions/<name>= through the overlay chain, installed by default, contributing their default enablement as the lowest-precedence value.
+    - [ ] Expose "active provider of slot S" and its options to core code; add =ah extensions list --category=.
 
 *** Verification
-    - test_name: e2e_practices_config_types_precedence_and_pins
-      description: Load real scoped TOML files, round-trip types, verify origins and pins, and reject invalid active selections.
+    - test_name: e2e_practices_exclusive_slot_conflict_explained
+      description: Real scoped TOML files enable two branching-model providers; launch is refused and the error names both keys' origins.
+      status: pending
+    - test_name: e2e_practices_slot_contract_missing_option_rejected
+      description: A provider that omits a contract option fails enablement resolution before launch.
+      status: pending
+    - test_name: e2e_practices_builtin_default_enablement_and_pins
+      description: A built-in's default enablement is overridden by user and repo scopes and an org pin wins; =--explain= reports each layer.
+      status: pending
+    - test_name: e2e_practices_requires_and_conflicts
+      description: Missing required and present conflicting Extensions are rejected at resolution with origins.
       status: pending
 
-*** Outstanding Tasks
-    - [ ] Confirm initial compatibility defaults and definition schema during review.
+*** Key Source Files
+    - crates/ah-extensions/src/schema.rs - Manifest schema (=ExtraManifest=)
+    - crates/ah-extensions/src/role.rs - Effective-set resolution
+    - crates/ah-config-types/src/extensions.rs - Extension config section
+    - crates/ah-cli/src/extras/commands.rs - =ah extensions= subcommands
+    - ah-lib/extensions/ - Built-in Extensions
 
-** EP2: Shared prompt assembly and optional model assets
+** EP2: Shared prompt assembly and prompt fragments
    :PROPERTIES:
    :status: planned
    :depends_on: EP1
@@ -48,118 +86,480 @@
    :END:
 
 *** Deliverables
-    - [ ] Assemble base, role, and enabled practice fragments through existing asset resolution.
-    - [ ] Route workflow and agent launchers through the shared assembly contract.
-    - [ ] Extract selectable instructions; preserve mandatory platform and protocol boundaries.
-    - [ ] Package independently selectable agents branch workflow and reprobuild guidance.
-    - [ ] Record resolved snapshots for resumed and delegated sessions.
+    - [ ] Add a base-prompt layer (full/lite) to the role-prompt resolver; no launch path loads the base prompts today.
+    - [ ] Add the =[[prompt_fragments]]= part (file and program forms; target, roles, tiers, order) with install-time validation.
+    - [ ] Implement prompt programs on the workflow-command contract: overlay-chain resolution, JSON on stdin, no =@agents-setup=, sanitised environment.
+    - [ ] Route every launch path through one assembly function: role launchers, SDK/workflow spawns, delegated agents, review agents.
+    - [ ] Snapshot the expanded prompt (or a content-addressed reference), Extension versions and origins per session; resume, fork and delegation reuse it.
 
 *** Verification
-    - test_name: e2e_practices_prompt_assembly_and_session_snapshot
-      description: Render actual full/lite assets and overlays; verify deterministic output, disabled-rule absence, delegation and resume snapshots, and missing-asset refusal.
+    - test_name: e2e_practices_prompt_golden_per_combination
+      description: Golden files of the assembled full and lite prompts for each role and representative Extension sets; any drift shows in review.
       status: pending
-    - test_name: e2e_practices_branching_build_independent_selection
-      description: Verify agents branch workflow repository-class rules and reprobuild guidance appear independently only when selected.
+    - test_name: e2e_practices_prompt_reaches_agent_per_launch_path
+      description: For each launch path, a real agent run against the scenario LLM mock sends the assembled prompt, read from the proxy request log.
+      status: pending
+    - test_name: e2e_practices_disabled_practice_absent_from_new_sessions
+      description: Disabling a practice removes its text from new sessions while a running and a resumed session keep their snapshot.
+      status: pending
+    - test_name: e2e_practices_prompt_program_is_pure
+      description: A prompt program's output is identical across runs, clocks and working directories; clock or environment reads are not visible to it.
+      status: pending
+    - test_name: e2e_practices_prompt_assembly_refuses_missing_assets
+      description: A missing fragment file, failing program or unresolved option fails assembly before launch.
       status: pending
 
-** EP3: Milestone branch assignment and publication
+*** Key Source Files
+    - crates/ah-cli/src/role_prompt.rs - Role-prompt resolution and includes
+    - crates/ah-delegated-agent-session/src/system_prompt.rs - Separate delegated template to fold in
+    - crates/ah-rest-server/src/handlers/sdk.rs - SDK spawn path that carries a role but no prompt
+    - crates/ah-cli/src/review/machinery.rs - Review harness prompt
+    - crates/ah-lib-loader/src/lib.rs - Overlay resolution
+    - crates/ah-workflows/src/lib.rs - Workflow-command execution
+
+** EP3: Standard practice content
    :PROPERTIES:
    :status: planned
-   :depends_on: EP1, EP2
-   :complexity: large
-   :END:
-
-*** Deliverables
-    - [ ] Parse optional document landing branches in inline, indexed, and split-only plans.
-    - [ ] Assign missing designations at actual implementation dispatch; validate existing assignments and inheritance.
-    - [ ] Implement configurable commit and publication through the owning repository's permitted landing flow.
-    - [ ] Preserve unrelated work; handle concurrent starts and retries without duplicate commits.
-
-*** Verification
-    - test_name: e2e_practices_milestone_landing_branch_layouts
-      description: Use real Org fixtures to verify absence, subset selection, inheritance, overrides, conflicts, review and dry-run behavior.
-      status: pending
-    - test_name: e2e_practices_milestone_start_git_publication
-      description: Use local Git repositories and bare remotes to verify metadata-only commits, default local edits, hook rejection, failed-push retry, concurrent assignment, and dispatch gating.
-      status: pending
-    - test_name: e2e_practices_milestone_start_pr_gated_landing
-      description: Exercise the existing PR landing boundary to verify protected destinations use required checks and merge commits before dispatch.
-      status: pending
-
-** EP4: Repo init configuration and documentation
-   :PROPERTIES:
-   :status: planned
-   :depends_on: EP1, EP2, EP3, EP5, EP6, EP7
+   :depends_on: EP2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Populate repository practice selections through the configuration writer and map supported tooling flags.
-    - [ ] Preserve existing selections on rerun; explain inferred choices and pin conflicts.
-    - [ ] Display configuration delta, assembled prompt, and server contributions on dry run without writes, registration, or launch.
-    - [ ] Update specs to implemented behavior and add implementation and integration-test links.
+    - [ ] Extract spec-driven-development guidance from the base and role prompts into the =spec-driven-development= built-in, enabled by default.
+    - [ ] Author =feature-branches= and =agents-branch-workflow= (options, fragments, promotion schedule declaration) and =reprobuild=.
+    - [ ] Generate the agents-branch-workflow rules from, or test them against, the metacraft-dev-guidelines branching and promotion policies.
+    - [ ] Update the stale per-agent survey: Claude Code supports =--resume <id> --fork-session=.
 
 *** Verification
-    - test_name: e2e_practices_repo_init_persistence_and_dry_run
-      description: Initialize a temporary repository, reload its config for a later launch, rerun with pinned selections, and verify dry run leaves filesystem and VCS unchanged.
+    - test_name: e2e_practices_default_guidance_preserved
+      description: With default enablement, every role's assembled prompt contains the spec-driven guidance it carried before extraction.
+      status: pending
+    - test_name: e2e_practices_branching_policy_agreement
+      description: The agents-branch-workflow fragment agrees with the checked-out branching policy on mainlines, classes, promotion naming and merge rules.
+      status: pending
+    - test_name: e2e_practices_branching_and_build_independent
+      description: Branching and build practices appear only when selected and in any combination; users selecting neither see no change.
       status: pending
 
-** EP5: Practice-owned schedules and level-triggered server workflows
+*** Key Source Files
+    - ah-lib/AH-full-system-prompt.md - Spec-driven text to extract
+    - ah-lib/AH-lite-system-prompt.md - Spec-driven text to extract
+    - ah-lib/roles/ - Role prompts with spec-driven references
+    - ah-lib/guides/Spec-Driven-Development.md - Guide owned by the practice
+    - specs/3rd-Party-Agents/Claude-Code.md - Fork flag survey
+
+** EP4: Practices view in WebUI, TUI and CLI
    :PROPERTIES:
    :status: planned
-   :depends_on: EP1, EP2
+   :depends_on: EP1 EP2
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] REST endpoints to list practice Extensions with per-scope effective enablement, origins and pins, and to write workspace and repository database scopes.
+    - [ ] A preview endpoint returning a practice's rendered prompt contribution and the resources it would own.
+    - [ ] WebUI settings Practices tab: toggles, pin refusal naming the pinning scope, schema-driven options, slot switching, preview.
+    - [ ] TUI settings dialog Practices tab over its existing file scopes.
+
+*** Verification
+    - test_name: e2e_practices_rest_toggle_scopes_and_pins
+      description: Real server and database toggle a practice per scope, refuse a pinned key naming the pinning scope, and report effective origin.
+      status: pending
+    - test_name: e2e_practices_webui_view_toggle_options_preview
+      description: Browser test of the Practices tab against a real server: list, toggle, options form, slot switch, preview.
+      status: pending
+    - test_name: tui_practices_tab_writes_file_scope
+      description: TUI view-model toggles a practice and writes the selected file scope atomically.
+      status: pending
+
+*** Key Source Files
+    - webui/app/src/routes/(app)/settings.tsx - Settings tabs
+    - crates/ah-rest-server/src/handlers/extras_defaults.rs - Existing scoped defaults endpoint
+    - crates/ah-tui/src/view_model/settings_dialog.rs - TUI settings dialog
+
+** EP5: Extension-owned schedules and reconciliation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EP1
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Reconcile owned schedules/controllers from persisted effective configuration in enrolled scopes.
-    - [ ] Persist bindings, authority, generations, fenced leases, launch intent, and idempotency keys.
-    - [ ] Reuse task/session creation, delivery, and supervision for checkpointed fixpoint workflows.
-    - [ ] Reconcile events, startup, periodic repair, disable/re-enable, and deliberate stops without lost obligations.
+    - [ ] Scheduler: nullable owner key, workspace and repository scope, upsert by owner, retirement with revival, fire-time effectiveness check, =on_retire=.
+    - [ ] Add the =[[schedules]]= part with =${options.*}= interpolation and an optional =when= guard.
+    - [ ] Reconciler as a pure desired-set function plus an applier, run on fragment writes and reloads, Extension install/update/removal, startup and a periodic sweep.
+    - [ ] Show owned schedules as managed in WebUI and TUI; refuse direct deletion and recurrence edits, allow pause.
 
 *** Verification
-    - test_name: e2e_practices_server_binding_reconciliation
-      description: Use real configuration/task storage to verify owned resources, manual-resource preservation, pins, two-server races, obsolete-owner fencing, and disable/re-enable.
+    - test_name: e2e_practices_schedule_retired_on_toggle_off
+      description: Enabling materialises the schedule; toggling off retires it and an injected clock past the next fire creates no run.
       status: pending
-    - test_name: e2e_practices_level_triggered_session_recovery
-      description: Interrupt creation and reconciliation; verify stable task/session identity, coalesced/missed events, unknown observations, backoff, and deliberate-stop suppression.
+    - test_name: e2e_practices_schedule_retired_on_pin_false
+      description: An org pin to false retires a repository-enabled practice's schedule.
+      status: pending
+    - test_name: e2e_practices_schedule_retired_on_repo_config_commit
+      description: A commit removing the enablement from .agents/config.toml retires the schedule at the next sweep.
+      status: pending
+    - test_name: e2e_practices_schedule_retired_on_uninstall_disable_state_and_update
+      description: Uninstall, the admin disabled state, lapsed entitlement, and an update that drops the part each retire the schedule.
+      status: pending
+    - test_name: e2e_practices_schedule_option_change_updates_in_place
+      description: Changing the interval option updates the same row; no duplicate is created.
+      status: pending
+    - test_name: e2e_practices_schedule_manual_untouched
+      description: A manual schedule with similar name and target survives every reconciliation.
+      status: pending
+    - test_name: e2e_practices_schedule_startup_sweep_after_offline_disable
+      description: A practice disabled while the server is down is retired by the startup sweep before any fire.
+      status: pending
+    - test_name: e2e_practices_schedule_fire_races_disable
+      description: A fire that races a disable creates no task, through the fire-time check, with reconciliation deliberately delayed.
+      status: pending
+    - test_name: e2e_practices_schedule_reenable_revives_identity
+      description: Re-enabling revives the same schedule id with its run history.
+      status: pending
+    - test_name: e2e_practices_schedule_two_servers_no_duplicates
+      description: Postgres-gated; two servers reconciling concurrently produce exactly one owned row per key.
       status: pending
 
-** EP6: Automatic agents-to-dev promotion
+*** Key Source Files
+    - crates/ah-domain-types/src/scheduled_task.rs - ScheduledTask model
+    - crates/ah-local-db/src/scheduled_tasks.rs - Store
+    - crates/ah-local-db/migrations/ - Schema migrations (SQLite and Postgres)
+    - crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs - Fire-time check
+    - crates/ah-rest-server/src/handlers/scheduled_tasks.rs - REST surface
+
+** EP6: Milestone landing branch
    :PROPERTIES:
    :status: planned
-   :depends_on: EP5
+   :depends_on: EP1
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Track eligible repository divergence and existing promotion obligations independently of webhook delivery.
-    - [ ] Adopt/create one dated promotion branch and one PR per fixed cut; drive verification/fix loops automatically.
-    - [ ] Check required gates, merge into dev, back-merge into agents, clean up, and re-evaluate divergence.
-    - [ ] Recover ambiguous external writes and preserve features arriving during promotion.
+    - [ ] Make every milestone-file writer preserve unmodelled Document properties (the TypeScript whole-file writer drops them today).
+    - [ ] Parse optional =:landing_branch:= in inline, indexed and split-only plans, with root inheritance and page overrides.
+    - [ ] Assign at first actual implementation dispatch from task input or the active branching-model provider; never in dry run, planning or review.
+    - [ ] Publish a metadata-only commit by fast-forward push when =publish-landing-branch-on-start= is set; retries reuse the commit.
+    - [ ] Route PR-gated designations through the EP8 forge client.
+    - [ ] Once implemented, document =:landing_branch:= in the agent-facing =ah-lib/specs/Milestones-Files.md= (property table and wiki inheritance), stating only what agents must honour.
 
 *** Verification
-    - test_name: e2e_practices_agents_promotion_fixpoint
-      description: Use real Git remotes to verify fixed cuts, new feature arrivals, moving dev, branch/PR adoption, local gate failures, and eventual zero divergence after finite work.
+    - test_name: e2e_practices_milestone_writers_preserve_properties
+      description: Round-trip through each Rust and TypeScript writer keeps =:landing_branch:= and other unmodelled properties.
       status: pending
-    - test_name: e2e_practices_agents_promotion_restart_and_races
-      description: Interrupt branch/PR creation, merge, back-merge, and cleanup; verify one campaign, recovered external results, no gate bypass, and no duplicate promotion.
+    - test_name: e2e_practices_landing_branch_layouts_and_inheritance
+      description: Real Org fixtures cover absence, inline, indexed inheritance and override, split-only ownership, and subset starts.
+      status: pending
+    - test_name: e2e_practices_landing_branch_not_assigned_in_dry_run_or_review
+      description: Dry run, planning and standalone review leave the file and VCS unchanged.
+      status: pending
+    - test_name: e2e_practices_landing_branch_conflict_requires_reassignment
+      description: A conflicting existing designation is reported and kept until explicit reassignment.
+      status: pending
+    - test_name: e2e_practices_landing_branch_publish_metadata_only
+      description: Local repo and bare remote; the start commit contains only the transition while unrelated dirty work stays unstaged.
+      status: pending
+    - test_name: e2e_practices_landing_branch_push_failure_retry
+      description: A rejected push blocks dispatch, keeps the commit, and a retry publishes it without duplicating.
+      status: pending
+    - test_name: e2e_practices_landing_branch_hook_refusal
+      description: A refusing pre-push hook blocks dispatch and is never bypassed.
+      status: pending
+    - test_name: e2e_practices_landing_branch_concurrent_starts
+      description: Two concurrent starts reconcile a compatible assignment and report a conflicting one before dispatch.
+      status: pending
+    - test_name: e2e_practices_landing_branch_pr_gated_route
+      description: A PR-gated designation is published through the forge client's PR and merge-commit flow before dispatch.
       status: pending
 
-** EP7: Optional persistent workspace Coordinator
+*** Key Source Files
+    - js-libs/milestones-file/src/writer.ts - Whole-file writer that drops properties
+    - js-libs/milestones-file/src/parser.ts - TypeScript parser
+    - crates/ah-cli/src/milestone.rs - Rust parser
+    - crates/ah-cli/src/implement.rs - Dispatch point
+    - ah-lib/loops/milestone-execution.ts - Loop dispatch point
+    - crates/ah-repo/src/repo.rs - Commit and push helpers
+    - crates/ah-repo/src/test_helpers.rs - Bare-remote test fixtures
+
+** EP7: Repo init enables practices
    :PROPERTIES:
    :status: planned
-   :depends_on: EP5
+   :depends_on: EP3 EP5
+   :complexity: medium
+   :END:
+
+*** Deliverables
+    - [ ] Ask the practices' option schemas as setup questions; one choice per exclusive slot.
+    - [ ] Write enablement and options through the configuration writer; map existing tooling flags to practices.
+    - [ ] Preserve explicit values on rerun; report pin and slot conflicts before writing.
+    - [ ] Dry run shows the configuration delta, assembled prompt, and owned resources from the EP5 desired-set function, read-only.
+
+*** Verification
+    - test_name: e2e_practices_repo_init_writes_and_later_launch_uses
+      description: Initialise a temporary repository, then a later launch assembles its prompt from the written selections.
+      status: pending
+    - test_name: e2e_practices_repo_init_rerun_preserves_pins
+      description: A rerun keeps explicit selections and reports a pinned conflict without writing.
+      status: pending
+    - test_name: e2e_practices_repo_init_dry_run_read_only
+      description: Dry run leaves the filesystem, VCS and scheduler unchanged while reporting delta, prompt and owned resources.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-cli/src/repo.rs - =ah repo init=
+    - crates/ah-cli/src/config_commands.rs - Configuration writer
+    - ah-lib/workflows/repo-init.md - Init prompt
+
+** EP8: Forge write client
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: medium
+   :external_prereqs: specs/Forge-CI-Provider-Contracts.md
+   :END:
+
+*** Deliverables
+    - [ ] Create and look up pull requests by head branch, read required checks and approvals, merge with a merge commit on an up-to-date branch, delete branches.
+    - [ ] Idempotent operations: each write can be looked up after an ambiguous outcome.
+    - [ ] A justified fake forge for deterministic tests and an opt-in contract suite against a real sandbox repository.
+
+*** Verification
+    - test_name: forge_client_contract_fake_and_live
+      description: One contract suite run against the fake and, opt-in, a real sandbox repository, covering create, checks, merge and lookup after ambiguity.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-bot-manager/src/adapters/github/client.rs - Read-only GitHub client to extend or replace
+
+** EP9: Automatic agents-to-dev promotion
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EP3 EP5 EP8
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Register coordinator.enabled and its context-token-budget independently of branching and Auditor behavior.
-    - [ ] Maintain one durable session and wide-feed subscription per workspace, with consumption checkpoints.
-    - [ ] Resume/catch up after restart and re-enable; enforce compaction capability and budget requirements.
-    - [ ] Preserve cited messaging-only interventions and optional Manager forking.
+    - [ ] Promotion workflow run by the agents-branch-workflow schedule with =Forbid= concurrency, returning immediately when there is nothing to do.
+    - [ ] Adopt or create one dated promotion branch and PR per fixed cut; drive verification and fixes with the existing implementation loop under a Manager.
+    - [ ] Persist intent and idempotency keys before each external write; recover by lookup after interruption.
+    - [ ] Merge into dev, back-merge into agents, verify containment, clean up, re-evaluate.
 
 *** Verification
-    - test_name: e2e_practices_coordinator_lifecycle_and_event_replay
-      description: Verify singleton identity, cursor replay, intervention deduplication, disable/re-enable, bounded context, and independent Auditor/promotion behavior.
+    - test_name: e2e_practices_promotion_fixpoint_with_arrivals
+      description: Real Git remotes and the fake forge; features arrive during promotion and dev moves; the sequence ends at zero divergence with fixed cuts.
       status: pending
+    - test_name: e2e_practices_promotion_interrupt_at_each_external_write
+      description: Fault injection after each external write and before its checkpoint; the next fire resumes the same promotion with no duplicate branch, PR or merge.
+      status: pending
+    - test_name: e2e_practices_promotion_adopts_manual_promotion
+      description: A hand-started agents-to-dev branch and PR are adopted, not duplicated.
+      status: pending
+    - test_name: e2e_practices_promotion_waits_without_relaunch
+      description: Pending required checks keep the promotion waiting across fires without launching new agent sessions.
+      status: pending
+    - test_name: e2e_practices_promotion_non_product_owns_nothing
+      description: Specification, infrastructure and fork repository classes materialise no promotion schedule.
+      status: pending
+
+*** Key Source Files
+    - ah-lib/loops/agentic/implement.ts - Implementation loop reused for stabilization
+    - crates/ah-manager-agent/src/lib.rs - Manager
+    - crates/ah-scheduled-tasks-runtime/src/runner.rs - Scheduler runtime
+
+** EP10: Per-agent short-lived fork capability
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Per agent, select the fork mechanism: native separate-process fork (Claude Code =--fork-session=, Codex =codex fork= or app-server =thread/fork=, goose ACP =session/fork=), else =SessionForker= reconstruction.
+    - [ ] Fork at the parent's latest completed turn while the parent keeps running; the fork answers, returns its answer, and exits.
+    - [ ] Run each fork under its own proxy session; attribute Codex in-process forks by =thread_id=.
+    - [ ] Record the per-agent result (mechanism, prefix match, divergence point) as a capability matrix.
+
+*** Verification
+    - test_name: e2e_coordinator_fork_reproduces_parent_prefix
+      description: Per agent, real binary against the scenario LLM mock; the fork's first request equals the parent's last request plus the question, reporting the first divergent byte otherwise.
+      status: pending
+    - test_name: e2e_coordinator_fork_answer_returned_and_exits
+      description: The fork's answer reaches the asker and the fork process and its resources are released.
+      status: pending
+    - test_name: e2e_coordinator_fork_isolated_from_parent
+      description: The parent's next request contains neither the question nor the answer.
+      status: pending
+    - test_name: e2e_coordinator_fork_while_parent_busy
+      description: The parent processes a delivered event while a fork runs; neither blocks the other.
+      status: pending
+    - test_name: e2e_coordinator_fork_proxy_attribution
+      description: The proxy attributes fork traffic to the fork session, never to the parent.
+      status: pending
+    - test_name: live_coordinator_fork_cache_read
+      description: Opt-in, real provider; the fork's first response reports cache-read tokens covering the inherited prefix.
+      status: pending
+
+*** Key Source Files
+    - crates/ah-core/src/session_forker.rs - Session-file reconstruction
+    - crates/ah-agents/src/session_writer_registry.rs - Per-agent writers
+    - crates/ah-agents/src/acp_session.rs - ACP client without fork or load support
+    - crates/llm-api-proxy/src/main.rs - Sub-agent tracking
+    - tests/e2e-tests/acp-client-runs-scenario/ - Real-agent scenario harness
+
+** EP11: Persistent-agent type, aliases and fork-mode questions
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EP1 EP5 EP10
+   :complexity: large
+   :external_prereqs: specs/Agent-Session-Supervision.md
+   :END:
+
+*** Deliverables
+    - [ ] Session aliases and descriptions: =--alias=, =--description= at session start; =@NAME= resolution wherever a session ID is accepted; atomic re-pointing with recorded bindings; =ALIAS= and =DESCRIPTION= in =ah session list=.
+    - [ ] Prompt modes: =--prompt-mode turn|fork= at start; =ah session prompt --btw= forks, waits and prints the answer; =--inline= on fork-mode sessions requires driver permission.
+    - [ ] Add the =[[persistent_agents]]= part (alias, description, role, prompt mode, accumulating or materialized) and reconcile it through the EP5 ownership model.
+    - [ ] One session per owner key: persisted launch intent, supervision lease and fencing, suspension at a safe point on retirement, resumption on re-enable.
+    - [ ] Materialized agents: build a synthetic session over an artifact in a pinned environment, fold each artifact revision into one synthetic edit, rebuild and re-point the alias on cache expiry, edit-log growth or prefix-breaker change.
+
+*** Verification
+    - test_name: e2e_persistent_alias_resolution_and_listing
+      description: An alias resolves in prompt, show, logs and branch; list shows alias and description; a rebind is atomic and recorded.
+      status: pending
+    - test_name: e2e_persistent_btw_forks_and_discards
+      description: Real agent against the scenario mock; =--btw= on a turn-mode session prints the fork's answer and the parent's next request contains neither question nor answer.
+      status: pending
+    - test_name: e2e_persistent_fork_mode_and_inline_override
+      description: A fork-mode session answers prompts from forks; =--inline= adds a turn only for a driver.
+      status: pending
+    - test_name: e2e_persistent_single_session_per_owner_key
+      description: Concurrent creation, restart and two-server takeover with fencing leave exactly one live session per owner key.
+      status: pending
+    - test_name: e2e_persistent_retire_and_resume_same_session
+      description: Disabling suspends at a safe point; re-enabling resumes the same session with its checkpoint and alias.
+      status: pending
+    - test_name: e2e_materialized_revision_is_one_synthetic_edit
+      description: Each artifact revision appends exactly one synthetic edit; the next question's request extends the previous one's prefix.
+      status: pending
+    - test_name: e2e_materialized_rebuild_triggers
+      description: Edit-log growth, a predicted cache expiry and an agent version change each rebuild the session and re-point the alias.
+      status: pending
+
+*** Key Source Files
+    - specs/Persistent-Agents.md - Type definition
+    - crates/ah-core/src/session_writer.rs - Synthetic session construction
+    - crates/ah-agents/src/claude_code/session_writer.rs - Tool-call injection for Claude Code
+    - crates/ah-rest-server/src/session_delivery.rs - Session.deliver
+    - crates/ah-local-db/src/session_obligations.rs - Supervision lease and fencing columns
+    - crates/ah-session-supervision/src/lib.rs - Supervision runtime (deferred upstream)
+
+** EP12: The Coordinator
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EP11
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Workspace-wide event feed with durable per-subscriber consumption checkpoints.
+    - [ ] Accumulating lifecycle: batched wakeups via =Session.deliver=, checkpointing, replay after restart, intervention deduplication.
+    - [ ] Enforce the compaction budget through each agent's compaction trigger; refuse agents without one.
+    - [ ] Ship the =coordinator= built-in practice (=@coordinator=, fork mode).
+
+*** Verification
+    - test_name: e2e_coordinator_event_replay_from_checkpoint
+      description: Events past the checkpoint are redelivered after a crash; interventions are deduplicated by event and recipient.
+      status: pending
+    - test_name: e2e_coordinator_batched_wakeups
+      description: Events arriving within the cache lifetime are delivered together; an urgent event is delivered at once.
+      status: pending
+    - test_name: e2e_coordinator_compaction_budget_enforced
+      description: Reaching the budget triggers compaction with instructions on agents with a trigger; agents without one are refused.
+      status: pending
+    - test_name: e2e_coordinator_independent_of_auditor_and_promotion
+      description: Enabling or disabling the Coordinator changes neither Auditor nor promotion behaviour.
+      status: pending
+
+*** Key Source Files
+    - specs/Coordinator-Agent.md - Coordinator instance
+    - crates/ah-rest-server/src/session_delivery.rs - Delivery
+
+** EP13: The Spec Index agent and =ah spec ask=
+   :PROPERTIES:
+   :status: planned
+   :depends_on: EP11 EP14
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Maintainer task: index within =index-token-budget=, weighted entries, deterministic layout, line-range edit tool, one revision per run; triggered by spec commits and a periodic sweep.
+    - [ ] Oracle: materialized persistent agent =@spec-index= over the index in a pinned environment.
+    - [ ] =ah spec ask= with =session= and =semantic-index= backends, =[spec.ask]= configuration and flags, path validation, visible failure.
+    - [ ] Fill the Manager's =RELEVANT_CONTEXT= slot from =ah spec ask=.
+    - [ ] Ship the =spec-index= built-in practice.
+    - [ ] History-derived evaluation set and recall reporting per index revision.
+
+*** Verification
+    - test_name: e2e_spec_index_budget_and_determinism
+      description: Spec additions and removals keep the index within budget; two rebuilds from the same specs are byte-identical.
+      status: pending
+    - test_name: e2e_spec_index_edits_reach_oracle_cached
+      description: Scenario mock with cache-shaped usage; a question after a revision reads the cached prefix and writes only the new edit.
+      status: pending
+    - test_name: e2e_spec_ask_backends_and_config
+      description: Both backends answer; configuration selects the backend and session; flags override; invented paths are dropped and reported.
+      status: pending
+    - test_name: e2e_spec_ask_fails_visibly_without_backend
+      description: An unavailable backend fails the command rather than returning an empty answer.
+      status: pending
+    - test_name: e2e_manager_triage_carries_relevant_specs
+      description: The New-Task-Triage prompt contains the =ah spec ask= answer, or an explicit unavailability reason.
+      status: pending
+    - test_name: eval_spec_index_recall_on_history
+      description: Opt-in; recall of governing specs and invented-path rate on the history-derived evaluation set.
+      status: pending
+
+*** Key Source Files
+    - specs/Spec-Index-Agent.md - Instance definition
+    - crates/ah-semantic-index/ - Semantic Index backend
+    - crates/ah-manager-agent/src/decision/prompt.rs - RELEVANT_CONTEXT is filled with an empty string
+    - ah-lib/agents/manager/New-Task-Triage.md - Triage prompt
+
+** EP14: Cost and cache accounting
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+*** Deliverables
+    - [ ] Attribute captured requests to session, task, fork parent and alias instead of the provider host.
+    - [ ] Typed usage for every provider format: cache reads, writes by lifetime tier, OpenAI Chat and Responses cached and cache-write tokens, Gemini cached tokens; aggregate all of them per session.
+    - [ ] Record request-side cache directives (=cache_control= positions and TTLs, =prompt_cache_key=, retention options).
+    - [ ] Prefix fingerprints, hit/partial/miss classification, per-prefix last write and read times, predicted expiry.
+    - [ ] Versioned price table; per-request, session, fork, alias and practice cost reports; API-equivalent cost for subscriptions.
+    - [ ] Keep =specs/3rd-Party-Agents/Prompt-Caching.md= current from the per-agent fork tests.
+
+*** Verification
+    - test_name: e2e_cost_usage_fields_per_provider_format
+      description: Scenario mock returns Anthropic, OpenAI Chat, OpenAI Responses and Gemini usage, streaming and not; every cache field reaches typed storage and aggregation.
+      status: pending
+    - test_name: e2e_cost_attribution_session_fork_alias
+      description: Requests from a session and its fork are attributed separately and rolled up under the parent's alias.
+      status: pending
+    - test_name: e2e_cost_cache_miss_classification
+      description: A prefix change, an expired lifetime and a lookback overflow are each classified as a miss with the reason.
+      status: pending
+    - test_name: e2e_cost_price_table_report
+      description: A versioned price table yields the expected cost for writes by tier and reads.
+      status: pending
+    - test_name: live_cost_predicted_hit_billed_as_hit
+      description: Opt-in per provider; a request predicted to hit is billed with cache-read tokens.
+      status: pending
+
+*** Key Source Files
+    - crates/llm-api-proxy/src/mitm.rs - Capture, session field, stream usage merge
+    - crates/ah-tui/src/record.rs - Recorder usage parsing
+    - crates/ah-core/src/mitmproxy_parser.rs - Usage parsing
+    - crates/ah-analytics/src/processor.rs - Per-session aggregation
+    - crates/ah-rest-server/src/budget.rs - USD budgets refused for lack of prices

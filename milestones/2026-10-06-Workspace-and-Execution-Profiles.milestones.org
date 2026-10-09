@@ -16,7 +16,8 @@
 
   WA1-WA3 deliver workspace preparation; WA4 starts the independent profile-contract
   track. WA5 joins both. Coordinate with Graph-Workflows GW1/GW2/GW8 and
-  Enabled-Practices EP5-EP7: reuse their operation, trigger, and controller engines.
+  Enabled-Practices EP5/EP9/EP11: scheduled workflow runs and persistent agents adopt
+  execution profiles once WA5 lands.
   The platform Webhooks and Automation campaign owns connected accounts and managed
   ingress. WA7 owns the shared execution panel, not a second graph renderer.
   All milestones and tests below are planned; no implementation coverage is claimed.

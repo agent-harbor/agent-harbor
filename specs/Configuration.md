@@ -2209,27 +2209,43 @@ This automatically creates the nested JSON structure:
 
 ## Planned Changes: Enabled Practices
 
-☐ Add typed `[practices]` settings for ah-lib prompts, owned schedules, and
-persistent server workflows.
-Practices include independent booleans, mutually exclusive choices (such as
-branching model and build tool), and scalar parameters for selected practices.
-They use the existing configuration scopes, precedence, validation, origin
-reporting, and non-overridable pins. `ah repo init` populates repository-scope
-selections; subsequent edits reconcile server contributions and new sessions.
+☐ Enabled practices add **no configuration namespace**. A practice is an
+[Extension](Extensions.md) declaring `categories = ["practice"]`, so it is
+enabled with `extensions.<name>.enabled` and parameterised with
+`extensions.<name>.options.<key>`, under the existing scopes, precedence,
+validation, origin reporting and pins. For example, the built-in branching
+practice is configured as:
 
-☐ Add `practices.milestones.publish-landing-branch-on-start` (boolean, default
-`false`) to control immediate commit and publication of the optional milestone
-`:landing_branch:` assignment at actual implementation start.
+```toml
+[extensions.agents-branch-workflow]
+enabled = true
 
-☐ Add `practices.coordinator.enabled` (boolean, default `false`) and
-`practices.coordinator.context-token-budget` (positive integer, required when
-enabled) for the persistent workspace Coordinator, independently of the Auditor.
-Selecting the agents branch workflow enables automatic promotion controllers for
-enrolled product repositories.
+[extensions.agents-branch-workflow.options]
+repository-class = "product"
+publish-landing-branch-on-start = true
+```
 
-The proposed schema, contribution lifecycle, and publication semantics are defined in
-[Enabled Practices](ah-lib/Enabled-Practices.md). These keys are planned, not
-part of the implemented configuration inventory.
+☐ Add exclusive-slot, `requires` and `conflicts` checks to Extension enablement
+resolution, reported as configuration errors before launch and explained with
+the origins of every enablement key involved. Built-in Extensions contribute
+their default enablement as the lowest-precedence value of their `enabled` key.
+
+The practice model, its extension points and the standard set are defined in
+[Enabled Practices](Enabled-Practices.md) and
+[Extensions → Planned Changes: Practice Extension Points](Extensions.md#planned-changes-practice-extension-points).
+These are planned, not part of the implemented configuration inventory.
+
+## Planned Changes: `ah spec ask`
+
+☐ Add the `[spec.ask]` section read by
+[`ah spec ask`](Spec-Index-Agent.md#ah-spec-ask); each key has a same-named flag
+that overrides it.
+
+| Key                    | Type                             | Default                                                                    | Meaning                                |
+| ---------------------- | -------------------------------- | -------------------------------------------------------------------------- | -------------------------------------- |
+| `spec.ask.backend`     | enum `session`, `semantic-index` | `session` when a `spec-index` practice is effective, else `semantic-index` | Answering backend                      |
+| `spec.ask.session`     | string (alias or session ID)     | `@spec-index`                                                              | Session asked by the `session` backend |
+| `spec.ask.max-results` | positive integer                 | `10`                                                                       | Maximum specs returned                 |
 
 ## Planned Changes: Reusable Workflows and Trigger Bindings
 

@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-10-01
+last_updated: 2026-10-09
 ---
 
 # The Coordinator Agent — a persistent oracle for a workspace
@@ -20,6 +20,10 @@ taken. It intervenes by messaging the sessions concerned.
 A Manager agent can consult it as an **oracle**, and a Manager session can be started
 by **forking the Coordinator at its latest state**, so the Manager begins already
 knowing the project rather than rediscovering it.
+
+The Coordinator is an instance of the [persistent agent](Persistent-Agents.md) type,
+addressed as `@coordinator`. Identity, lifecycle, forking, cost and compaction are
+specified there; this document covers what is particular to the Coordinator.
 
 ## Motivation
 
@@ -84,9 +88,10 @@ agent.
 
 ## What it is allowed to assert
 
-**A Coordinator that is wrong is worse than no Coordinator**, because a Manager forked
-from it inherits its errors as background knowledge with no visible provenance. So its
-claims carry the same discipline the notification channel applies to prose:
+The type's [citation discipline](Persistent-Agents.md#what-a-persistent-agent-may-assert)
+applies. **A Coordinator that is wrong is worse than no Coordinator**, because a Manager
+forked from it inherits its errors as background knowledge with no visible provenance.
+So its claims carry the same discipline the notification channel applies to prose:
 
 - An overview **cites artifacts**: session ids, commit shas, issue filenames, milestone
   ids. "Two sessions are editing the credential vault" is only useful with the two ids.
@@ -114,121 +119,40 @@ and def456" — because the receiving session knows things the Coordinator does 
 
 ## Forking
 
-Two uses, both relying on the existing session-fork machinery
-(`crates/ah-core/src/session_forker.rs`):
+The Coordinator is a [persistent agent](Persistent-Agents.md) in `fork` prompt mode:
+a question sent to `@coordinator` is answered by a short-lived fork, by the
+mechanism and under the cache rules the type spec defines. It forks for two
+reasons:
 
 1. **Starting a Manager from the Coordinator's latest state**, so it begins informed.
-2. **The Coordinator forking itself** to do something bounded — investigate one
-   question, draft one intervention — without spending its own accumulated context on
-   the digression. This is expected to be its common tactic, and it is the reason
-   forking matters more here than for other roles: the Coordinator's context _is_ its
-   product, so anything that risks it should happen in a fork.
+2. **Doing something bounded** — investigating one question, drafting one
+   intervention — without spending its accumulated context on the digression. This
+   is expected to be its common tactic: the Coordinator's context _is_ its product.
 
 Forking makes the Coordinator's compaction quality load-bearing for every Manager
-started from it. That is a real coupling and is stated as a risk below, not hidden.
-It also has a quantitative consequence, because a fork inherits the parent's context:
-it is what sets the compaction budget in the next section, rather than the size of the
-context window.
+started from it, which is stated as a risk below.
 
 ## Cost, and compaction
 
-A persistent agent fed everything is the most expensive shape in the system if left
-alone. Two separate things go wrong, they call for different numbers, and only the
-second one sets the budget.
+The Coordinator is the **accumulating** kind of persistent agent, so the type
+spec's [cost analysis](Persistent-Agents.md#cost) and
+[compaction policy](Persistent-Agents.md#bounding-an-accumulating-agent-compaction)
+apply unchanged: a fixed token budget, chosen from the fork constraint, compaction
+with instructions toward references rather than recollection, and re-reading what
+those references point at on wakeup.
 
-**Lifetime cost grows faster than news volume.** Context grows roughly linearly in the
-number of events consumed, and every event re-reads the whole accumulated prefix, so
-cost over the agent's life is _quadratic_ in news volume. Prompt caching changes the
-constant and not the shape: a cache read is a fraction of base input price, which buys
-a discount on a curve that still bends upward. Only a ceiling on context makes the cost
-linear in the news. This is why "the context window has not filled yet" is not a reason
-to defer compaction — by the time the window is the binding problem, most of the money
-has already been spent.
+Two Coordinator-specific consequences:
 
-Sparse wakeups make this worse rather than better. An oracle woken by news arriving
-further apart than the cache TTL pays a cache _write_ on its entire prefix for each
-event, and a write costs more than uncached input does. A large-context agent woken
-every twenty minutes is close to the worst case for caching: it pays the write premium
-repeatedly and rarely collects the read discount.
+- **News-driven wakeups are the sparse-use worst case.** An oracle woken by events
+  arriving further apart than the cache lifetime pays a full cache write per event.
+  Wakeups should therefore be batched to the cache lifetime: deliver unread events
+  together rather than one at a time, unless an event warrants an immediate
+  intervention.
+- **The activity index belongs in the repository**, not only in the Coordinator's
+  context, because re-reading it after compaction is what keeps an aggressive
+  budget from steadily degrading the oracle.
 
-**A fork inherits the parent's context, so the Coordinator's size is a tax on every
-fork.** This is the binding constraint. Both uses in § "Forking" hand the child
-whatever the parent is carrying, deducted from the child's window before it has read a
-single file, so a Coordinator sitting at eighty per cent occupancy is individually
-healthy while producing forks with no room to work — and forking is supposed to be its
-common tactic. The usual policy of compacting when nearly full is therefore precisely
-wrong here. The ceiling is _the window minus what a real task needs_, not a fraction of
-the window.
-
-### The policy: a fixed token budget
-
-Deliberately not clever:
-
-1. The Coordinator accumulates news until its context reaches a configured token budget.
-2. On reaching it, it compacts, with instructions (below).
-3. It continues.
-
-No adaptive sizing, no tracking which events turned out to be valuable, no compaction
-scheduled around anticipated forks, no separate treatment of the fork's own context.
-Each of those is defensible and none earns its mechanism: one number is predictable,
-tunable, and fails visibly. Choose the number from the fork constraint above, since it
-is the smaller of the two.
-
-### Why the compaction carries instructions
-
-Compaction is lossy in a direction nobody chooses (§ "Risks, stated plainly"), so the
-instructions exist to aim the loss rather than to reduce it. They push the compacted
-form toward **references instead of recollection**: an issue filename rather than the
-issue's argument, a commit sha rather than a description of the diff, a milestone id
-rather than its deliverables.
-
-That is the same discipline that keeps the Coordinator's assertions honest
-(§ "What it is allowed to assert"), and the overlap is not a coincidence: a claim that
-cites an artifact is a claim that can be re-derived from the artifact.
-
-The other half of the mechanism is on the read side. **On wakeup the Coordinator
-re-reads the files its compacted context points at** instead of trusting what it
-remembers about them. Compaction then costs a re-read rather than a fact, which is what
-keeps an aggressive budget from steadily degrading the oracle, and it is the reason the
-activity index belongs in the repository rather than only in the agent's context.
-
-This does not make compaction safe, and the spec should not pretend it does. Anything
-the Coordinator noticed but never wrote down is gone at the budget boundary: a
-duplicated effort observed on Monday is absent on Friday unless it became a message or
-a file. The mitigation is writing it down, not remembering harder.
-
-### What is missing
-
-Both are prerequisites to running one continuously.
-
-**There is no implemented compaction configuration surface.** [Configuration.md](Configuration.md)
-defines no compaction keys; its only occurrence of the word is an unrelated "Compact
-Agent Catalog". The budget above is a number with nowhere to live.
-
-**There is no uniform way to trigger compaction.** Compaction is a client-side
-operation on a client's own context, so it is largely not expressible in the LLM API
-stream: the Active Proxy cannot cause one, and its `proxy-inject` tier can only ask an
-agent to do something the agent already has a way to do. None of the agents surveyed
-exposes compaction as a _tool_ the model can call, so a budget cannot be enforced by
-the agent itself — it is substrate work, per agent, in the same shape as the capability
-tiers in [Agent-Notification-Channel.md](Agent-Notification-Channel.md):
-
-| Agent           | How the substrate triggers it                                                                                      | How it observes one                                                   |
-| --------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| **Codex CLI**   | Programmatic: `Op::Compact` in the submission protocol, `thread/compactStart` over the app-server JSON-RPC surface | `ContextCompacted` event, `PreCompact`/`PostCompact` hooks            |
-| **Claude Code** | Terminal only: `/compact <instructions>` driven into the session's pty                                             | `PreCompact` hook, with `trigger` distinguishing `manual` from `auto` |
-| **Gemini CLI**  | Terminal only: `/compress` — note the different verb                                                               | not surveyed                                                          |
-
-Two consequences for the design. Claude Code's manual `/compact` accepts exactly the
-instructions this policy needs — its `PreCompact` hook input records them as
-`custom_instructions`, "from what the user passes into `/compact`"
-([Claude-Code-Hooks.md](3rd-Party-Agents/Claude-Code-Hooks.md)) — so the instruction
-channel exists wherever the trigger does. And the verb is not guessable across agents,
-so this table is a survey to be extended per agent, not a default to assume.
-
-Codex is the partial exception worth noting: its compaction involves a remote
-`/responses/compact` call, so a proxy can _observe_ Codex compaction even though it
-cannot initiate compaction anywhere.
+Its budget is the `context-token-budget` option of the `coordinator` practice.
 
 ## Risks, stated plainly
 
@@ -269,10 +193,10 @@ session supervision.
 
 ## Planned Changes: Coordinator Practice
 
-☐ `practices.coordinator.enabled` maintains this persistent workspace oracle;
-`practices.coordinator.context-token-budget` supplies its compaction budget.
-The server creates/resumes one durable workspace session, checkpoints the wide-feed
-cursor, and pauses/resumes ingestion on disable/re-enable. This is independent
-of the Auditor and automatic promotion workers. See
-[Enabled Practices](ah-lib/Enabled-Practices.md#coordinator-practice) and
-[Server-Initiated Workflows](Server-Initiated-Workflows.md#persistent-coordinator).
+☐ The built-in `coordinator` practice Extension declares this oracle as an
+accumulating `[[persistent_agents]]` part instantiated per workspace, aliased
+`@coordinator`, in `fork` prompt mode; its `context-token-budget` option supplies
+the compaction budget. Lifecycle, forking and cost follow
+[Persistent Agents](Persistent-Agents.md). It is independent of the Auditor and of
+automatic promotion. See
+[Enabled Practices](Enabled-Practices.md#the-coordinator-practice).

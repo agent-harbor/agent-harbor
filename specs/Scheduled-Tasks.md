@@ -906,14 +906,42 @@ Berlin")` returns the cron `0 9 * * 1-5` with
 - [WebUI-PRD](WebUI-PRD.md) — Scheduled Tasks dashboard view +
   Options dialog extensions
 
-## Planned Changes: Practice-Owned Schedules
+## Planned Changes: Extension-Owned Schedules
 
-☐ Enabled practices may contribute schedule templates. Reconcile them by stable
-practice/scope identity; preserve manually created schedules. See
-[Enabled Practices](ah-lib/Enabled-Practices.md#server-managed-contributions).
+☐ Extensions — in particular [enabled practices](Enabled-Practices.md) —
+declare `[[schedules]]` templates
+([Extensions → `[[schedules]]`](Extensions.md#schedules)) that the server
+materialises and retires by reconciliation. The scheduler needs four additions;
+everything else (recurrence, misfire, concurrency policy, run history) is reused
+unchanged.
 
-Level-triggered conditions use
-[Server-Initiated Workflows](Server-Initiated-Workflows.md), not schedule occurrences.
+1. **Ownership.** A nullable `owner` on `ScheduledTask` and its table: the key
+   `(extension, part id, instantiation scope)` within the tenant, unique when
+   present. A task with no owner is manual and is never modified or deleted by
+   reconciliation. The API refuses to delete an owned task or edit its recurrence
+   and target directly (they come from the Extension's options); pause and resume
+   remain allowed.
+2. **Workspace and repository scope.** Honour the already-specified
+   `workspace_id`, and add an optional canonical repository, so an owned task is
+   instantiated per scope. Today the implementation stores only `org_id` and
+   ignores the `workspace_id` filter.
+3. **Idempotent upsert by owner key.** Create-or-update keyed by `owner`, so
+   reconciliation never duplicates a schedule. A manual task's `(org_id, name)`
+   uniqueness is unchanged; owned tasks derive a reserved name from the owner key
+   so the two namespaces cannot collide.
+4. **Retirement and the fire-time check.** Reconciliation retires an owned task
+   (`retired_at`, not deletion) when its owner is no longer effective; a retired
+   task never fires, keeps its run history, and is revived — same id — when the
+   owner becomes effective again. The dispatcher additionally re-checks, at fire
+   time, that the owning Extension is still effective for the scope, closing the
+   window between a configuration change and the next reconciliation. An in-flight
+   run of a retired task is cancelled or allowed to finish per the template's
+   `on_retire`.
+
+Reconciliation runs on configuration-fragment writes and reloads, on Extension
+install, update and removal, at server startup, and on a periodic sweep; the full
+rules are in
+[Enabled Practices → Practice-owned server resources](Enabled-Practices.md#practice-owned-server-resources).
 
 ## Planned Changes: Shared Execution Profile
 
