@@ -153,7 +153,6 @@ pub struct TaskLaunchParams {
     environment_variables: Option<Vec<(String, String)>>,
     delivery_method: Option<String>,
     target_branch: Option<String>,
-    create_task_files: Option<bool>,
     create_metadata_commits: Option<bool>,
     notifications: Option<bool>,
     labels: Option<Vec<(String, String)>>,
@@ -204,7 +203,6 @@ pub struct TaskLaunchParamsBuilder {
     environment_variables: Option<Vec<(String, String)>>,
     delivery_method: Option<String>,
     target_branch: Option<String>,
-    create_task_files: Option<bool>,
     create_metadata_commits: Option<bool>,
     notifications: Option<bool>,
     labels: Option<Vec<(String, String)>>,
@@ -361,10 +359,6 @@ impl TaskLaunchParams {
         self.target_branch.as_deref()
     }
 
-    pub fn create_task_files(&self) -> Option<bool> {
-        self.create_task_files
-    }
-
     pub fn create_metadata_commits(&self) -> Option<bool> {
         self.create_metadata_commits
     }
@@ -460,7 +454,6 @@ impl TaskLaunchParamsBuilder {
             environment_variables: None,
             delivery_method: None,
             target_branch: None,
-            create_task_files: None,
             create_metadata_commits: None,
             notifications: None,
             labels: None,
@@ -647,13 +640,6 @@ impl TaskLaunchParamsBuilder {
     /// TODO: Map to --target-branch CLI flag when implemented
     pub fn target_branch(mut self, target_branch: String) -> Self {
         self.target_branch = Some(target_branch);
-        self
-    }
-
-    /// Set create task files
-    /// TODO: Map to --no-create-task-files CLI flag when implemented
-    pub fn create_task_files(mut self, create_task_files: bool) -> Self {
-        self.create_task_files = Some(create_task_files);
         self
     }
 
@@ -846,7 +832,6 @@ impl TaskLaunchParamsBuilder {
             environment_variables: self.environment_variables,
             delivery_method: self.delivery_method,
             target_branch: self.target_branch,
-            create_task_files: self.create_task_files,
             create_metadata_commits: self.create_metadata_commits,
             notifications: self.notifications,
             labels: self.labels,

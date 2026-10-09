@@ -174,8 +174,7 @@ Devcontainers:
 
 Commit step details:
 
-- If `create-task-files == yes`: write task file, then create a commit that includes the task file changes and standardized metadata lines.
-- If `create-task-files == no` and `create-metadata-commits == yes`: create a metadata-only commit (no task file) on the selected branch; this preserves auditability while keeping the workspace clean.
+- If `create-metadata-commits == yes`: create a metadata-only commit on the selected branch carrying the standardized metadata lines; this preserves auditability while keeping the workspace clean.
 - If both are disabled for commits: skip the commit step entirely.
 - Disabled sandbox local runs require explicit `--sandbox disabled` and may be disabled by admin policy.
 

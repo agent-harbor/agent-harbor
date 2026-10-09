@@ -989,7 +989,6 @@ impl AgentExecutor {
         // - timeout: --timeout (execution timeout setting)
         // - delivery_method: --delivery-method (PR/branch/patch delivery)
         // - target_branch: --target-branch (target branch for delivery)
-        // - create_task_files: --no-create-task-files (disable task file creation)
         // - create_metadata_commits: --no-create-metadata-commits (disable metadata commits)
         // - notifications: --notifications (enable notifications)
         // - labels: --label KEY=VALUE (task labeling)

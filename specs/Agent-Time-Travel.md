@@ -109,7 +109,7 @@ Baseline flows (ordered by fidelity):
    - Relaunch the agent in "resume prior session" mode pointing to the trimmed session artifacts in the branch, then inject the new user message.
 
 3. Prompt replay (fallback for stateless agents)
-   - Extract the prompt turns up to the target timestamp from the captured terminal stream and AH task files (initial and follow‑up tasks). Where feasible, prefer fetching structured prompts from agent logs instead of scraping terminal output.
+   - Extract the prompt turns up to the target timestamp from the captured terminal stream and the session's AHR record (initial and follow‑up tasks). Where feasible, prefer fetching structured prompts from agent logs instead of scraping terminal output.
    - Launch the agent fresh in the SessionBranch workspace and replay the concatenated turns to reconstruct approximate context, then inject the new user message.
    - Note: This yields lower fidelity than checkpoint/resume; we annotate the new SessionBranch with `contextReconstruction: "replay"` and surface a UI hint.
 

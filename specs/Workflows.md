@@ -177,7 +177,7 @@ instead of authoring time.
 
 ### Syntax
 
-Lines starting with `@agents-setup` in either task files or workflow outputs are interpreted as environment variable assignments:
+Lines starting with `@agents-setup` in a workflow output are interpreted as environment variable assignments:
 
 ```
 @agents-setup DEV_SHELL=csharp TESTED_COMPONENTS+=backend,db
@@ -268,8 +268,9 @@ fi
 
 ### Task Processing Sequence
 
-1. **Read Task File**: Load `.agents/tasks/YYYY/MM/DD-HHMM-branch` content
-2. **Split Tasks**: Divide into initial task and follow-up tasks (delimiter: `--- FOLLOW UP TASK ---`)
+1. **Read the task prompt**: take the prompt as given, or load it from the
+   session's AHR record for an existing task
+2. **Split Tasks**: divide into the initial task and its follow-ups
 3. **Process Each Task**:
    - Call `process_workflows(task_text)` to handle `/` commands and `@agents-setup` directives
    - Merge environment variables across all tasks

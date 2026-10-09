@@ -17,8 +17,12 @@ fn task_help_snapshot() {
         "--agent",
         "--delivery",
         "--follow",
-        "--create-task-files",
         "--notifications",
+        // `--executor` names the machine a task must run on, reaching
+        // `CreateTaskRequest.fleet.required_hosts`. Asserted here because the
+        // REST contract has always accepted it and the CLI silently sent
+        // `fleet: None`, so its absence was invisible from the outside.
+        "--executor",
     ] {
         assert!(
             help.contains(needle),

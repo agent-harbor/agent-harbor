@@ -733,7 +733,7 @@ Status: documented for agent-only task context retrieval, but not implemented as
 ah agent get-setup-env [OPTIONS]
 
 DESCRIPTION
-  Extract and print environment variables from @agents-setup directives across initial and follow-up tasks. Supports VAR=value and VAR+=value syntax, merges multi-task values, and outputs KEY=VALUE per line. Auto-discovers repos in multi-repo layouts and prefixes output per repo. Requires being on an agent branch with a valid task file.
+  Extract and print environment variables from @agents-setup directives across initial and follow-up tasks. Supports VAR=value and VAR+=value syntax, merges multi-task values, and outputs KEY=VALUE per line. Auto-discovers repos in multi-repo layouts and prefixes output per repo. Reads the task's prompts from the session's AHR record.
 
 OPTIONS
   --repo <PATH>           Repository path

@@ -1990,7 +1990,6 @@ impl ViewModel {
                 .environment_variables(options.environment_variables.clone())
                 .delivery_method(options.delivery_method.clone())
                 .target_branch(options.target_branch.clone())
-                .create_task_files(options.create_task_files)
                 .create_metadata_commits(options.create_metadata_commits)
                 .notifications(options.notifications)
                 .labels(options.labels.clone())
@@ -4349,7 +4348,6 @@ pub struct AdvancedLaunchOptions {
     // Task Management
     pub delivery_method: String,
     pub target_branch: String,
-    pub create_task_files: bool,
     pub create_metadata_commits: bool,
     pub notifications: bool,
     pub labels: Vec<(String, String)>,
@@ -4389,7 +4387,6 @@ impl Default for AdvancedLaunchOptions {
             environment_variables: vec![],
             delivery_method: "pr".to_string(),
             target_branch: "".to_string(),
-            create_task_files: true,
             create_metadata_commits: true,
             notifications: true,
             labels: vec![],
@@ -6093,8 +6090,8 @@ impl ViewModel {
                                             view_model.config.delivery_method =
                                                 selected_value.clone()
                                         }
-                                        // Index 28 is "Fleet"
-                                        28 => view_model.config.fleet = selected_value.clone(),
+                                        // Index 27 is "Fleet"
+                                        27 => view_model.config.fleet = selected_value.clone(),
                                         _ => {}
                                     }
                                     // Close the popup
@@ -6169,18 +6166,13 @@ impl ViewModel {
                                         view_model.config.arena_non_interactive =
                                             !view_model.config.arena_non_interactive
                                     }
-                                    // Index 24 is "Create Task Files"
+                                    // Index 24 is "Create Metadata Commits"
                                     24 => {
-                                        view_model.config.create_task_files =
-                                            !view_model.config.create_task_files
-                                    }
-                                    // Index 25 is "Create Metadata Commits"
-                                    25 => {
                                         view_model.config.create_metadata_commits =
                                             !view_model.config.create_metadata_commits
                                     }
-                                    // Index 26 is "Notifications"
-                                    26 => {
+                                    // Index 25 is "Notifications"
+                                    25 => {
                                         view_model.config.notifications =
                                             !view_model.config.notifications
                                     }
@@ -6320,8 +6312,8 @@ impl ViewModel {
                                         });
                                         self.exit_confirmation_armed = false;
                                     }
-                                    // Index 28 is "Fleet"
-                                    28 => {
+                                    // Index 27 is "Fleet"
+                                    27 => {
                                         view_model.inline_enum_popup = Some(InlineEnumPopup {
                                             options: vec!["default".to_string()], // TODO: add actual fleet options
                                             selected_index: 0,
@@ -6445,8 +6437,8 @@ impl ViewModel {
                                             launch_vm.config.delivery_method =
                                                 selected_value.clone()
                                         }
-                                        // Index 27 is "Fleet"
-                                        27 => launch_vm.config.fleet = selected_value.clone(),
+                                        // Index 26 is "Fleet"
+                                        26 => launch_vm.config.fleet = selected_value.clone(),
                                         _ => {}
                                     }
 

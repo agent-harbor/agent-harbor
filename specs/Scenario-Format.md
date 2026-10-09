@@ -234,11 +234,7 @@ timeline:
       path: 'hello.py'
       linesAdded: 1
       linesRemoved: 0
-  - screenshot: 'after_task_file_written'
   - baseTimeDelta: 50
-  - assert:
-      fs:
-        exists: ['.agents/tasks']
   - screenshot: 'after_commit'
   - applyPatch:
       path: './patches/add_file.patch'
@@ -246,9 +242,6 @@ timeline:
       message: 'Apply scenario patch'
 expect:
   exitCode: 0
-  artifacts:
-    - type: 'taskFile'
-      pattern: '.agents/tasks/*'
 ```
 
 ### Sections

@@ -426,12 +426,6 @@ fn get_renderable_options<'a>(config: &AdvancedLaunchOptions) -> Vec<RenderableO
         indent: 1,
     });
     options.push(RenderableOption {
-        label: "Create Task Files",
-        value: bool_to_yes_no(config.create_task_files),
-        is_header: false,
-        indent: 1,
-    });
-    options.push(RenderableOption {
         label: "Create Metadata Commits",
         value: bool_to_yes_no(config.create_metadata_commits),
         is_header: false,
