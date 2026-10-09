@@ -2957,11 +2957,11 @@ fn e2e_desktop_key_and_type_use_wtype_directly_for_managed_sway() {
     assert_eq!(type_report["success"], true);
     let wtype_calls = fs::read_to_string(&wtype_log).expect("wtype log");
     assert!(
-        wtype_calls.contains("args=-M ctrl -k s -m ctrl"),
+        wtype_calls.contains("args=-s 200 -M ctrl -k s -m ctrl"),
         "managed key should translate ctrl+s for wtype; log={wtype_calls}"
     );
     assert!(
-        wtype_calls.contains("args=-- hello webui"),
+        wtype_calls.contains("args=-s 200 -- hello webui"),
         "managed type should pass text after --; log={wtype_calls}"
     );
     assert!(
