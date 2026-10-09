@@ -18,8 +18,16 @@ import {
   getWebuiUrl,
   requestRestartAhWebui,
 } from './ah-webui-subprocess';
-import { createTray, updateTrayStatus, updateTrayActivity, destroyTray } from './tray';
+import {
+  createTray,
+  updateTrayStatus,
+  updateTrayActivity,
+  updateTrayFeedback,
+  destroyTray,
+} from './tray';
 import { createTrayMetricsFeed } from './tray-metrics-feed';
+import { createTrayFeedbackFeed } from './tray-feedback-feed';
+import { appFeedbackEntries, LAUNCHER_CHANNEL } from './tray-activity';
 import {
   getWebuiConfig,
   getWebuiConfigValue,
@@ -40,6 +48,7 @@ import {
   showWebuiRestartNotification,
   showWebuiErrorNotification,
   setupNotificationIpcHandlers,
+  showNotification,
 } from './notifications';
 // These imports are commented out because they're replaced by the onboarding wizard
 // import { checkAndPromptForCliSymlink } from './cli-symlink';
@@ -250,6 +259,41 @@ if (!isAutomationMode) {
 // Keep a global reference of the window object
 let mainWindow: BrowserWindow | null = null;
 const trayMetricsFeed = !isAutomationMode ? createTrayMetricsFeed(updateTrayActivity) : null;
+// Feedback requests from tasks that arrived on the tray come back to the tray
+// as announcements (specs/Communication-Channels.md § "Tray Channel"). New
+// ones also raise an OS notification that opens the request; withdrawn ones
+// leave the menu.
+const trayFeedbackFeed = !isAutomationMode
+  ? createTrayFeedbackFeed((entries, change) => {
+      updateTrayFeedback(entries);
+      for (const entry of change.announced) {
+        const needs = entry.missing.length > 0 ? ` It needs ${entry.missing.join(', ')}.` : '';
+        showNotification({
+          title: 'Agent Harbor needs your input',
+          body: `${entry.question}${needs} Open it from the tray.`,
+          onClick: () => openFeedbackInApp(entry.link),
+        });
+      }
+    })
+  : null;
+// Feedback requests from tasks the launcher submitted come back to the
+// launcher, and this app is the surface that serves them in full
+// (specs/Communication-Channels.md § "Launcher Channel"): a new one raises a
+// notification that opens the request in the app window.
+const launcherFeedbackFeed = !isAutomationMode
+  ? createTrayFeedbackFeed(
+      (_entries, change) => {
+        for (const entry of change.announced) {
+          showNotification({
+            title: 'Agent Harbor needs your input',
+            body: entry.question,
+            onClick: () => openFeedbackInApp(entry.link),
+          });
+        }
+      },
+      { channel: LAUNCHER_CHANNEL, toEntries: appFeedbackEntries },
+    )
+  : null;
 
 // Application constants
 const APP_NAME = 'Agent Harbor';
@@ -380,6 +424,8 @@ function createMainWindow(): void {
     // Load the WebUI URL
     if (webuiUrl) {
       trayMetricsFeed?.start(webuiUrl);
+      trayFeedbackFeed?.start(webuiUrl);
+      launcherFeedbackFeed?.start(webuiUrl);
       mainWindow
         ?.loadURL(webuiUrl)
         .then(() => {
@@ -522,6 +568,32 @@ function navigateToRoute(route: string): void {
   mainWindow.loadURL(fullUrl).catch(err => {
     console.error('[main] Failed to navigate to route:', err);
   });
+}
+
+/**
+ * Open a feedback request in the app window.
+ *
+ * `link` is the request's link as the daemon minted it (on its public
+ * origin, `/tasks/<task>?feedback=<id>`); the same route is opened in this
+ * app's window, whose WebUI serves the request in full. Used by the tray's
+ * feedback rows and by feedback notifications.
+ */
+function openFeedbackInApp(link: string): void {
+  let route: string;
+  try {
+    const url = new URL(link);
+    route = `${url.pathname}${url.search}`;
+  } catch {
+    console.error('[main] Ignoring malformed feedback link:', link);
+    return;
+  }
+  if (!mainWindow) createMainWindow();
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+  navigateToRoute(route);
 }
 
 /**
@@ -788,9 +860,13 @@ if (!isAutomationMode) {
       const webuiUrl = process.env.WEBUI_URL ?? getWebuiUrl();
       if (webuiUrl) {
         trayMetricsFeed?.start(webuiUrl);
+        trayFeedbackFeed?.start(webuiUrl);
+        launcherFeedbackFeed?.start(webuiUrl);
       }
     } else {
       trayMetricsFeed?.stop();
+      trayFeedbackFeed?.stop();
+      launcherFeedbackFeed?.stop();
     }
 
     // Show OS notifications for significant status changes (M6)
@@ -874,6 +950,7 @@ app.whenReady().then(async () => {
           console.log('[main] Tray: Quit requested');
           app.quit();
         },
+        onOpenFeedback: openFeedbackInApp,
       },
       initialStatus.status,
     );
@@ -989,6 +1066,8 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   console.log('[main] App quitting, cleaning up resources...');
   trayMetricsFeed?.stop();
+  trayFeedbackFeed?.stop();
+  launcherFeedbackFeed?.stop();
   // Destroy system tray
   destroyTray();
   // Stop ah webui subprocess
@@ -1000,6 +1079,8 @@ app.on('will-quit', () => {
   // Unregister global shortcuts to avoid orphaned shortcut registrations
   unregisterGlobalShortcuts();
   trayMetricsFeed?.stop();
+  trayFeedbackFeed?.stop();
+  launcherFeedbackFeed?.stop();
   stopAhWebui();
 });
 

@@ -542,3 +542,298 @@ export function fleetMenuSection(activity: TrayActivity): FleetMenuRow[] {
   }
   return rows;
 }
+
+// ============================================================================
+// Feedback announcements (specs/Communication-Channels.md § "Tray Channel")
+// ============================================================================
+//
+// The tray is a channel in Agent Harbor's channel model: a task can arrive on
+// it, and a feedback request from such a task is delivered back to it. Its
+// capabilities are what a native menu line has — a short label and a link.
+// It cannot show media, host HTML, let the user draw or take an answer, so
+// every request delivered to it is an *announcement*: the question, what it
+// needs that the tray cannot show, and a link to the Agent Harbor app, which
+// serves the request in full. The tray never renders a reduced request as if
+// it were the request.
+//
+// The deliveries come from the daemon's tray feed,
+// `GET /api/v1/feedback-deliveries?channel=tray`, whose wire shape is
+// `FeedbackDeliveryFeed` (crates/ah-rest-api-contract/src/channels.rs).
+
+/** The tray's channel identifier. */
+export const TRAY_CHANNEL = 'tray';
+
+/**
+ * The launcher's channel identifier (the keyboard-shortcut prompt box,
+ * specs/Slint-Tier1-Launcher-PRD.md). A request from a task the launcher
+ * submitted is served in full by this app, which reads the launcher's feed
+ * with the same parser (specs/Communication-Channels.md § "Launcher Channel").
+ */
+export const LAUNCHER_CHANNEL = 'launcher';
+
+/** Delivery lifecycle state of one request on the tray. */
+export type TrayFeedbackDeliveryState = 'delivered' | 'retracted' | 'failed';
+
+/** One delivery, as the daemon reports it (`FeedbackChannelDelivery`). */
+export interface TrayFeedbackDelivery {
+  channel: string;
+  mode: 'request' | 'announcement';
+  needs: string[];
+  unmet: string[];
+  link: string;
+  state: TrayFeedbackDeliveryState;
+  deliveredAt: string;
+  retractedAt?: string;
+  retraction?: string;
+  error?: string;
+}
+
+/** One item of the tray feed (`FeedbackDeliveryFeedItem`). */
+export interface TrayFeedbackItem {
+  feedbackId: string;
+  taskId: string;
+  type: string;
+  question: string;
+  status: string;
+  delivery: TrayFeedbackDelivery;
+}
+
+/** What the tray shows for one request. */
+export interface TrayFeedbackEntry {
+  feedbackId: string;
+  question: string;
+  /** The surface that serves the request in full. */
+  link: string;
+  /** Plain-language names of what the request needs that the tray lacks. */
+  missing: string[];
+  /** `announced` while the request is live; `retracted` once withdrawn. */
+  state: 'announced' | 'retracted';
+}
+
+/** The changes between two tray feeds, for notifications and menu updates. */
+export interface TrayFeedbackChange {
+  announced: TrayFeedbackEntry[];
+  retracted: TrayFeedbackEntry[];
+}
+
+/** One row of the tray menu's feedback section. */
+export interface FeedbackMenuRow {
+  label: string;
+  enabled: boolean;
+  /** Opened when the row is selected; absent for the heading. */
+  link?: string;
+}
+
+/** Plain-language names for the capabilities a request can need. */
+const CAPABILITY_PHRASES: Record<string, string> = {
+  rich_content: 'formatted content',
+  attachments: 'attached images or pages',
+  annotation: 'drawing on the design',
+  interactive_html: 'an interactive page',
+  variant_comparison: 'comparing variants side by side',
+  inline_reply: 'answering in place',
+};
+
+/** Longest question text shown in a menu row before it is ellipsized. */
+export const FEEDBACK_MENU_QUESTION_CHARS = 60;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function requireString(record: Record<string, unknown>, key: string, where: string): string {
+  const value = record[key];
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error(`tray feed: ${where}.${key} must be a non-empty string`);
+  }
+  return value;
+}
+
+function requireStringArray(record: Record<string, unknown>, key: string, where: string): string[] {
+  const value = record[key];
+  if (!Array.isArray(value) || !value.every(entry => typeof entry === 'string')) {
+    throw new Error(`tray feed: ${where}.${key} must be an array of strings`);
+  }
+  return value as string[];
+}
+
+function optionalString(record: Record<string, unknown>, key: string): string | undefined {
+  const value = record[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
+/**
+ * Parse the daemon's feedback feed for one of this app's channels (the tray
+ * by default, or the launcher).
+ *
+ * Strict on everything the app acts on: a feed for another channel, a
+ * delivery without an http(s) link, or an unknown mode or state is an error
+ * rather than something rendered. An announcement the tray cannot link from
+ * would be exactly the silent degradation the channel model forbids.
+ */
+export function parseTrayFeedbackFeed(
+  payload: unknown,
+  channel: string = TRAY_CHANNEL,
+): TrayFeedbackItem[] {
+  if (!isRecord(payload)) throw new Error('tray feed: payload must be an object');
+  if (payload['channel'] !== channel) {
+    throw new Error(
+      `tray feed: expected channel "${channel}", got ${JSON.stringify(payload['channel'])}`,
+    );
+  }
+  if (!Array.isArray(payload['items'])) throw new Error('tray feed: items must be an array');
+  return payload['items'].map((raw, index) => {
+    const where = `items[${index}]`;
+    if (!isRecord(raw)) throw new Error(`tray feed: ${where} must be an object`);
+    const rawDelivery = raw['delivery'];
+    if (!isRecord(rawDelivery)) throw new Error(`tray feed: ${where}.delivery must be an object`);
+    const dwhere = `${where}.delivery`;
+    const mode = requireString(rawDelivery, 'mode', dwhere);
+    if (mode !== 'request' && mode !== 'announcement') {
+      throw new Error(`tray feed: ${dwhere}.mode ${JSON.stringify(mode)} is unknown`);
+    }
+    const state = requireString(rawDelivery, 'state', dwhere);
+    if (state !== 'delivered' && state !== 'retracted' && state !== 'failed') {
+      throw new Error(`tray feed: ${dwhere}.state ${JSON.stringify(state)} is unknown`);
+    }
+    const link = requireString(rawDelivery, 'link', dwhere);
+    let parsedLink: URL;
+    try {
+      parsedLink = new URL(link);
+    } catch {
+      throw new Error(`tray feed: ${dwhere}.link ${JSON.stringify(link)} is not a URL`);
+    }
+    if (parsedLink.protocol !== 'http:' && parsedLink.protocol !== 'https:') {
+      throw new Error(`tray feed: ${dwhere}.link must be http(s), got ${parsedLink.protocol}`);
+    }
+    const delivery: TrayFeedbackDelivery = {
+      channel: requireString(rawDelivery, 'channel', dwhere),
+      mode,
+      needs: requireStringArray(rawDelivery, 'needs', dwhere),
+      unmet: requireStringArray(rawDelivery, 'unmet', dwhere),
+      link,
+      state,
+      deliveredAt: requireString(rawDelivery, 'deliveredAt', dwhere),
+    };
+    const retractedAt = optionalString(rawDelivery, 'retractedAt');
+    if (retractedAt !== undefined) delivery.retractedAt = retractedAt;
+    const retraction = optionalString(rawDelivery, 'retraction');
+    if (retraction !== undefined) delivery.retraction = retraction;
+    const error = optionalString(rawDelivery, 'error');
+    if (error !== undefined) delivery.error = error;
+    if (delivery.channel !== channel) {
+      throw new Error(`tray feed: ${dwhere}.channel is ${JSON.stringify(delivery.channel)}`);
+    }
+    return {
+      feedbackId: requireString(raw, 'feedbackId', where),
+      taskId: requireString(raw, 'taskId', where),
+      type: requireString(raw, 'type', where),
+      question: requireString(raw, 'question', where),
+      status: requireString(raw, 'status', where),
+      delivery,
+    };
+  });
+}
+
+/**
+ * What the tray shows for each feed item.
+ *
+ * Every live delivery is an announcement on the tray, whatever mode the
+ * daemon recorded: the tray cannot take an answer in place, so a request it
+ * showed as a bare question would be a request the user cannot answer where
+ * it appears. `missing` therefore always includes answering in place, plus
+ * whatever else the request needs.
+ */
+export function trayFeedbackEntries(items: TrayFeedbackItem[]): TrayFeedbackEntry[] {
+  return items.map(item => {
+    const unmet = new Set(item.delivery.unmet);
+    unmet.add('inline_reply');
+    const missing = item.delivery.needs
+      .filter(need => unmet.has(need))
+      .concat([...unmet].filter(need => !item.delivery.needs.includes(need)))
+      .map(need => CAPABILITY_PHRASES[need] ?? need);
+    return {
+      feedbackId: item.feedbackId,
+      question: item.question,
+      link: item.delivery.link,
+      missing,
+      state: item.delivery.state === 'retracted' ? 'retracted' : 'announced',
+    };
+  });
+}
+
+/**
+ * What the app shows for each item of the launcher's feed.
+ *
+ * The launcher's requests are served in full by this app (the WebUI task
+ * page it hosts), so unlike the tray nothing is added to what the daemon
+ * recorded: `missing` lists only what the delivery itself reports unmet,
+ * which is empty for a request the launcher channel serves.
+ */
+export function appFeedbackEntries(items: TrayFeedbackItem[]): TrayFeedbackEntry[] {
+  return items.map(item => ({
+    feedbackId: item.feedbackId,
+    question: item.question,
+    link: item.delivery.link,
+    missing: item.delivery.unmet.map(need => CAPABILITY_PHRASES[need] ?? need),
+    state: item.delivery.state === 'retracted' ? 'retracted' : 'announced',
+  }));
+}
+
+/**
+ * The announcements that appeared and the ones that were retracted between
+ * two successive tray feeds. A request that vanishes from the feed without a
+ * retraction (answered elsewhere, expired) also leaves the menu, and counts
+ * as retracted for the tray's purposes.
+ */
+export function diffTrayFeedback(
+  previous: TrayFeedbackEntry[],
+  next: TrayFeedbackEntry[],
+): TrayFeedbackChange {
+  const before = new Map(previous.map(entry => [entry.feedbackId, entry]));
+  const after = new Map(next.map(entry => [entry.feedbackId, entry]));
+  const announced = next.filter(
+    entry => entry.state === 'announced' && before.get(entry.feedbackId)?.state !== 'announced',
+  );
+  const retracted: TrayFeedbackEntry[] = [];
+  for (const entry of previous) {
+    if (entry.state !== 'announced') continue;
+    const now = after.get(entry.feedbackId);
+    if (!now) retracted.push({ ...entry, state: 'retracted' });
+    else if (now.state === 'retracted') retracted.push(now);
+  }
+  return { announced, retracted };
+}
+
+function ellipsize(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length <= max ? flat : `${flat.slice(0, max - 1)}…`;
+}
+
+/**
+ * The feedback section of the tray menu: a heading and one row per live
+ * announcement, each naming what the request needs and opening the Agent
+ * Harbor app at the request. Retracted announcements are not shown — a row
+ * for a withdrawn request would send the user to a request that no longer
+ * exists.
+ */
+export function feedbackMenuSection(entries: TrayFeedbackEntry[]): FeedbackMenuRow[] {
+  const live = entries.filter(entry => entry.state === 'announced');
+  if (live.length === 0) return [];
+  const rows: FeedbackMenuRow[] = [
+    {
+      label: `Needs your input — ${live.length === 1 ? '1 request' : `${live.length} requests`}`,
+      enabled: false,
+    },
+  ];
+  for (const entry of live) {
+    const question = ellipsize(entry.question, FEEDBACK_MENU_QUESTION_CHARS);
+    const needs = entry.missing.length > 0 ? ` (needs ${entry.missing.join(', ')})` : '';
+    rows.push({
+      label: `${question}${needs} — Open in Agent Harbor`,
+      enabled: true,
+      link: entry.link,
+    });
+  }
+  return rows;
+}

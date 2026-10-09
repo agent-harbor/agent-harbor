@@ -31,6 +31,8 @@ import {
   formatTooltip,
   type ActivityState,
   type TrayActivity,
+  type TrayFeedbackEntry,
+  feedbackMenuSection,
   fleetMenuSection,
 } from './tray-activity';
 
@@ -46,6 +48,10 @@ let currentStatus: WebuiStatus = 'stopped';
 // activity feed (REST + SSE consumer in the main process) drive the tray
 // without the tray module needing to know about its data source.
 let currentActivity: TrayActivity | null = null;
+// Feedback announcements delivered to the tray channel (see
+// `tray-feedback-feed.ts`); rendered as a menu section.
+let currentFeedback: TrayFeedbackEntry[] = [];
+let onOpenFeedback: ((link: string) => void) | null = null;
 let currentActivityState: ActivityState | null = null;
 // Animation timer + monotonic phase clock. We keep a single timer for the
 // whole tray; it ticks only while the current state's period is non-null.
@@ -441,6 +447,27 @@ function buildContextMenu(status: WebuiStatus): Menu {
     enabled: false,
   });
 
+  // Feedback requests delivered to the tray: announcements that open the
+  // Agent Harbor app at the request, which serves it in full. Retracted ones
+  // are already gone from `currentFeedback`'s rendering.
+  const feedbackRows = feedbackMenuSection(currentFeedback);
+  if (feedbackRows.length > 0) {
+    menuItems.push({ type: 'separator' });
+    for (const row of feedbackRows) {
+      const link = row.link;
+      menuItems.push({
+        label: row.label,
+        enabled: row.enabled,
+        click: link
+          ? () => {
+              if (onOpenFeedback) onOpenFeedback(link);
+              else if (onShowWindow) onShowWindow();
+            }
+          : undefined,
+      });
+    }
+  }
+
   // Fleet-Connect M8: a read-only listing of the machines the tray's numbers
   // now cover. Selecting one opens the WebUI fleet view; nothing here acts on
   // a machine, because the tray is not where a fleet gets administered.
@@ -525,6 +552,12 @@ export interface TrayCallbacks {
   onShowWindow: () => void;
   /** Called when "Quit" is clicked */
   onQuitApp: () => void;
+  /**
+   * Called with a request's link when a feedback announcement is selected;
+   * opens the Agent Harbor app at that request. Falls back to
+   * `onShowWindow` when absent.
+   */
+  onOpenFeedback?: (link: string) => void;
 }
 
 /**
@@ -556,6 +589,7 @@ export function createTray(callbacks: TrayCallbacks, initialStatus: WebuiStatus 
   onStopWebui = callbacks.onStopWebui;
   onShowWindow = callbacks.onShowWindow;
   onQuitApp = callbacks.onQuitApp;
+  onOpenFeedback = callbacks.onOpenFeedback ?? null;
 
   // Create the tray with the initial status icon
   const icon = getIconForStatus(initialStatus);
@@ -658,6 +692,19 @@ export function updateTrayStatus(status: WebuiStatus): void {
   tray.setContextMenu(buildContextMenu(status));
 
   console.log(`[tray] Status updated to: ${status}`);
+}
+
+/**
+ * Replace the feedback announcements the tray shows and rebuild its menu.
+ *
+ * @param entries - The tray feed's current entries (announced and retracted);
+ *                  only announced ones are listed.
+ */
+export function updateTrayFeedback(entries: TrayFeedbackEntry[]): void {
+  currentFeedback = entries;
+  if (tray && !tray.isDestroyed()) {
+    tray.setContextMenu(buildContextMenu(currentStatus));
+  }
 }
 
 /**
@@ -829,6 +876,8 @@ export const __testUtils = {
     onStopWebui = null;
     onShowWindow = null;
     onQuitApp = null;
+    onOpenFeedback = null;
+    currentFeedback = [];
   },
 
   /** Get current callbacks (for testing callback registration) */

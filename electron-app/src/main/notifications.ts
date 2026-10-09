@@ -39,6 +39,11 @@ export interface NotificationOptions {
   silent?: boolean;
   /** Optional urgency level (Linux only) */
   urgency?: 'normal' | 'critical' | 'low';
+  /**
+   * What clicking the notification does. Defaults to focusing the app
+   * window; a feedback notification opens the request instead.
+   */
+  onClick?: () => void;
 }
 
 /**
@@ -114,6 +119,11 @@ export function showNotification(options: NotificationOptions): NotificationResu
 
     // Handle notification click - focus the app window
     notification.on('click', () => {
+      if (options.onClick) {
+        console.log('[notifications] Notification clicked, running its action');
+        options.onClick();
+        return;
+      }
       console.log('[notifications] Notification clicked, focusing app window');
       focusAppWindow();
     });

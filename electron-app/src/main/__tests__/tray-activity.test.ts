@@ -9,7 +9,19 @@
  */
 
 import { test, expect } from '@playwright/test';
+import { readFileSync } from 'fs';
+import { createServer } from 'http';
+import type { AddressInfo } from 'net';
+import { fileURLToPath } from 'url';
+import { TrayFeedbackFeed } from '../tray-feedback-feed';
 import {
+  appFeedbackEntries,
+  feedbackMenuSection,
+  LAUNCHER_CHANNEL,
+  parseTrayFeedbackFeed,
+  trayFeedbackEntries,
+  type TrayFeedbackChange,
+  type TrayFeedbackEntry,
   ACTIVITY_COLORS,
   ACTIVITY_PERIOD_MS,
   ACTIVITY_PULSE_DEPTH,
@@ -628,6 +640,266 @@ test.describe('implicit fill-level plot', () => {
       // tokensPerSec=100 / target=100 → fill 1.0 → all lit.
       expect(opacities.length).toBe(13);
       for (const a of opacities) expect(a).toBeCloseTo(1, 5);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Feedback announcements on the tray channel
+// ---------------------------------------------------------------------------
+
+/**
+ * The tray feed the daemon served, before and after the request was
+ * withdrawn, as recorded by
+ * `crates/ah-rest-server/tests/feedback_channel_symmetry.rs`
+ * (`test_withdrawal_retracts_the_announcement_that_carried_it`), which fails
+ * if the daemon's output drifts from this file. Ids and times are normalized.
+ */
+const TRAY_FEED_FIXTURE = fileURLToPath(
+  new URL('../../../../tests/fixtures/feedback-channels/tray-feed.json', import.meta.url),
+);
+
+/**
+ * The launcher feed the daemon served for a variant-comparison request from a
+ * launcher-submitted task, recorded the same way by
+ * `test_a_launcher_request_gets_the_richest_surface`.
+ */
+const LAUNCHER_FEED_FIXTURE = fileURLToPath(
+  new URL('../../../../tests/fixtures/feedback-channels/launcher-feed.json', import.meta.url),
+);
+
+/**
+ * A local HTTP server that answers `GET /api/v1/feedback-deliveries` with the
+ * daemon's recorded feeds, one per request, in order, and records each
+ * request it received.
+ *
+ * Why a replay and not the daemon: the feed bodies are the daemon's own
+ * output (the Rust test above fails if the daemon stops producing exactly
+ * these bytes), and everything on the app's side runs for real — the feed
+ * poller's URL, its HTTP request through Node's real `fetch`, status and
+ * JSON handling, parsing, change detection and menu rendering. Booting the
+ * Rust daemon from the Electron unit runner would add a cargo build to every
+ * `just electron-test-unit` without exercising any more app code.
+ */
+async function startFeedReplay(bodies: unknown[]): Promise<{
+  baseUrl: string;
+  requests: string[];
+  close: () => Promise<void>;
+}> {
+  const queue = [...bodies];
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    requests.push(req.url ?? '');
+    const body = queue.shift();
+    if (!req.url?.startsWith('/api/v1/feedback-deliveries') || body === undefined) {
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'unexpected request' }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  return {
+    baseUrl: `http://127.0.0.1:${port}/`,
+    requests,
+    close: () => new Promise<void>(resolve => server.close(() => resolve())),
+  };
+}
+
+const silentLogger = { log: () => {}, warn: () => {}, error: () => {} };
+
+test.describe('tray feedback announcements', () => {
+  /**
+   * An annotated request delivered to the tray is announced with a link to a
+   * surface that can serve it, and the tray's feed shows both the
+   * announcement and its retraction.
+   *
+   * The real feed poller polls the daemon's recorded tray feed over real
+   * HTTP. The first poll yields one announcement — the question, what it
+   * needs that the tray cannot show (drawing on the design), and the link to
+   * the Agent Harbor app — and the menu row it becomes opens that link; no
+   * row offers the bare question as if it could be answered there. The
+   * second poll reports the withdrawal: the change lists the retraction and
+   * the menu no longer offers the request. Even a delivery recorded as
+   * `request` stays an announcement on the tray, and a delivery without a
+   * usable link is refused rather than shown. Fails if the lightweight
+   * surface degrades the request silently, which is the failure the symmetry
+   * rule exists to prevent.
+   *
+   * @tag ah-rest-server
+   * @spec specs/Communication-Channels.md
+   * @spec specs/Agent-Feedback.md
+   */
+  test('test_the_tray_announces_an_annotated_request_instead_of_flattening_it', async () => {
+    const fixture = JSON.parse(readFileSync(TRAY_FEED_FIXTURE, 'utf8')) as {
+      announced: unknown;
+      retracted: unknown;
+    };
+    const daemon = await startFeedReplay([fixture.announced, fixture.retracted]);
+    const published: Array<{ entries: TrayFeedbackEntry[]; change: TrayFeedbackChange }> = [];
+    let firstPoll: () => void = () => {};
+    const firstPollDone = new Promise<void>(resolve => {
+      firstPoll = resolve;
+    });
+    const feed = new TrayFeedbackFeed(
+      (entries, change) => {
+        published.push({ entries, change });
+        firstPoll();
+      },
+      // Real fetch and real timers; the interval is long so the test, not the
+      // clock, decides when the second poll happens.
+      { pollIntervalMs: 60_000, logger: silentLogger },
+    );
+
+    try {
+      // --- Announcement ---
+      feed.start(daemon.baseUrl);
+      await firstPollDone;
+      expect(daemon.requests).toEqual(['/api/v1/feedback-deliveries?channel=tray']);
+      const announced = published[0];
+      expect(announced.entries).toHaveLength(1);
+      const entry = announced.entries[0];
+      expect(entry.state).toBe('announced');
+      expect(entry.question).toBe('Is this the checkout you had in mind?');
+      expect(entry.link).toBe('http://ah.test/tasks/TASK_ID?feedback=FEEDBACK_ID');
+      expect(entry.missing).toEqual(
+        expect.arrayContaining(['drawing on the design', 'answering in place']),
+      );
+      expect(announced.change.announced.map(e => e.feedbackId)).toEqual(['FEEDBACK_ID']);
+      expect(announced.change.retracted).toEqual([]);
+
+      const rows = feedbackMenuSection(announced.entries);
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toEqual({ label: 'Needs your input — 1 request', enabled: false });
+      const row = rows[1];
+      expect(row.enabled).toBe(true);
+      expect(row.link).toBe(entry.link);
+      expect(row.label).toContain('Is this the checkout you had in mind?');
+      expect(row.label).toContain('drawing on the design');
+      expect(row.label).toContain('Open in Agent Harbor');
+      // Not flattened: every actionable row leads to the full surface, and
+      // none presents the question alone as something to answer in the menu.
+      for (const actionable of rows.filter(r => r.enabled)) {
+        expect(actionable.link).toBeTruthy();
+        expect(actionable.label).not.toBe(entry.question);
+      }
+
+      // --- Retraction ---
+      await feed.poll();
+      expect(daemon.requests).toHaveLength(2);
+      expect(published).toHaveLength(2);
+      const retracted = published[1];
+      expect(retracted.entries.map(e => [e.feedbackId, e.state])).toEqual([
+        ['FEEDBACK_ID', 'retracted'],
+      ]);
+      expect(retracted.change.announced).toEqual([]);
+      expect(retracted.change.retracted.map(e => e.feedbackId)).toEqual(['FEEDBACK_ID']);
+      expect(feedbackMenuSection(retracted.entries)).toEqual([]);
+
+      // A daemon error keeps the last good feed rather than emptying the
+      // menu (the replay has nothing left and answers 404).
+      await feed.poll();
+      expect(published).toHaveLength(2);
+      expect(feed.current().map(e => e.state)).toEqual(['retracted']);
+    } finally {
+      feed.stop();
+      await daemon.close();
+    }
+
+    // A delivery the daemon recorded as served in full is still only an
+    // announcement on the tray, which cannot take an answer in place.
+    const asRequest = JSON.parse(JSON.stringify(fixture.announced)) as {
+      items: Array<{ delivery: { mode: string; unmet: string[]; needs: string[] } }>;
+    };
+    asRequest.items[0].delivery.mode = 'request';
+    asRequest.items[0].delivery.needs = ['inline_reply'];
+    asRequest.items[0].delivery.unmet = [];
+    const [stillAnnounced] = trayFeedbackEntries(parseTrayFeedbackFeed(asRequest));
+    expect(stillAnnounced.state).toBe('announced');
+    expect(stillAnnounced.missing).toEqual(['answering in place']);
+    expect(feedbackMenuSection([stillAnnounced])[1].link).toBe(
+      'http://ah.test/tasks/TASK_ID?feedback=FEEDBACK_ID',
+    );
+
+    // A delivery with no usable link cannot be shown at all.
+    const linkless = JSON.parse(JSON.stringify(fixture.announced)) as {
+      items: Array<{ delivery: { link: string } }>;
+    };
+    linkless.items[0].delivery.link = '';
+    expect(() => parseTrayFeedbackFeed(linkless)).toThrow(/link/);
+    linkless.items[0].delivery.link = 'javascript:alert(1)';
+    expect(() => parseTrayFeedbackFeed(linkless)).toThrow(/http/);
+
+    // The tray's parser refuses another channel's feed.
+    expect(() =>
+      parseTrayFeedbackFeed(JSON.parse(readFileSync(LAUNCHER_FEED_FIXTURE, 'utf8'))),
+    ).toThrow(/expected channel "tray"/);
+  });
+
+  /**
+   * A request from a launcher-submitted task reaches the Agent Harbor app,
+   * which serves it in full.
+   *
+   * The app polls the launcher's feed (the daemon's recorded output for a
+   * variant comparison of annotatable mockups) over real HTTP with the same
+   * poller the tray uses. The request appears once, as something new to tell
+   * the user about, with nothing missing and the link the app opens in its
+   * window. Fails if launcher-originated requests have no consumer in the
+   * app, which would leave the dominant entry point's questions where no one
+   * is looking.
+   *
+   * @tag ah-rest-server
+   * @spec specs/Communication-Channels.md
+   * @spec specs/Slint-Tier1-Launcher-PRD.md
+   */
+  test('the app picks up a launcher request and opens it in full', async () => {
+    const fixture = JSON.parse(readFileSync(LAUNCHER_FEED_FIXTURE, 'utf8')) as unknown;
+    const daemon = await startFeedReplay([fixture, fixture]);
+    const published: Array<{ entries: TrayFeedbackEntry[]; change: TrayFeedbackChange }> = [];
+    let firstPoll: () => void = () => {};
+    const firstPollDone = new Promise<void>(resolve => {
+      firstPoll = resolve;
+    });
+    const feed = new TrayFeedbackFeed(
+      (entries, change) => {
+        published.push({ entries, change });
+        firstPoll();
+      },
+      {
+        channel: LAUNCHER_CHANNEL,
+        toEntries: appFeedbackEntries,
+        pollIntervalMs: 60_000,
+        logger: silentLogger,
+      },
+    );
+    try {
+      feed.start(daemon.baseUrl);
+      await firstPollDone;
+      expect(daemon.requests).toEqual(['/api/v1/feedback-deliveries?channel=launcher']);
+      const [first] = published;
+      expect(first.entries).toEqual([
+        {
+          feedbackId: 'FEEDBACK_ID',
+          question: 'Which checkout layout should we build?',
+          link: 'http://ah.test/tasks/TASK_ID?feedback=FEEDBACK_ID',
+          missing: [],
+          state: 'announced',
+        },
+      ]);
+      expect(first.change.announced.map(e => e.link)).toEqual([
+        'http://ah.test/tasks/TASK_ID?feedback=FEEDBACK_ID',
+      ]);
+
+      // The same request on the next poll is not news: one notification per
+      // request, not one per poll.
+      await feed.poll();
+      expect(published[1].change.announced).toEqual([]);
+      expect(published[1].change.retracted).toEqual([]);
+    } finally {
+      feed.stop();
+      await daemon.close();
     }
   });
 });
