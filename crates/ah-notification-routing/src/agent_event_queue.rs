@@ -414,6 +414,25 @@ impl AgentEventQueue {
         // failure this method exists to prevent.
         let mut tx = self.pool.begin().await?;
 
+        // Writer lock first. The SELECT below would otherwise open this
+        // deferred transaction with a read snapshot that the UPDATE then has to
+        // promote — which SQLite refuses at once, without the busy handler,
+        // when another connection holds the writer lock or has committed since
+        // (<https://www.sqlite.org/isolation.html>). The queue lives in the
+        // daemon's own ledger, which the daemon writes to constantly, so that
+        // is the ordinary case rather than a race. A no-op write takes the
+        // lock through the busy timeout before anything is read; it matches no
+        // row's content, so it changes nothing.
+        sqlx::query(
+            "UPDATE agent_session_events SET retracted = retracted \
+             WHERE org_id = ? AND session_id = ? AND id = ?",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(db_id)
+        .execute(&mut *tx)
+        .await?;
+
         // The pre-state, because `RETURNING` reports the row *after* the
         // update and so cannot say whether this retraction is the first one.
         let already_retracted: Option<bool> = sqlx::query_scalar::<_, i64>(
