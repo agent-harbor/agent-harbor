@@ -1,6 +1,6 @@
 {
   "name": "@agent-harbor/webui-shared",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "description": "Shared SolidJS ViewModels, services, and pure WebUI components for Agent Harbor frontends",
   "type": "module",
   "sideEffects": false,

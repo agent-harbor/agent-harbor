@@ -1,6 +1,6 @@
 {
   "name": "@agent-harbor/rest-client",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "description": "Shared REST API client for Agent Harbor",
   "type": "module",
   "main": "dist/index.js",
