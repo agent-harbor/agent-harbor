@@ -838,8 +838,11 @@ mod tests {
     /// The bubblewrap provider's seccomp filter denies terminal input
     /// injection (`TIOCSTI`, `TIOCLINUX`) and `AF_VSOCK` sockets, also with
     /// the upper half of the argument register set, and leaves ordinary
-    /// sockets alone. The probe is shared with sandbox-core's session test,
-    /// which installs the same program; see its docstring.
+    /// sockets alone. It denies a nested user namespace through `clone`
+    /// (`EPERM`) and `clone3` (`ENOSYS`), while threads, `fork`,
+    /// `posix_spawn` and `subprocess` keep working. The probe is shared with
+    /// sandbox-core's session test, which installs the same program; see its
+    /// docstring.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn bwrap_seccomp_denies_terminal_injection_and_vsock() {
@@ -916,6 +919,13 @@ mod tests {
             "vsock_high=EAFNOSUPPORT",
             "unix=ok",
             "inet=ok",
+            "clone_newuser=EPERM",
+            "clone3_newuser=ENOSYS",
+            "clone_plain=ok",
+            "thread=ok",
+            "fork=ok",
+            "posix_spawn=ok",
+            "subprocess=ok",
         ] {
             assert!(
                 stdout.lines().any(|l| l.trim_end() == expected),

@@ -172,11 +172,28 @@
       `session_seccomp_denies_terminal_injection_and_vsock` and
       `ah-sandbox-linux` `bwrap_seccomp_denies_terminal_injection_and_vsock` (real sandboxes).
 
-    Found during this review and left open (pre-existing, outside these fixes): the deny-risky
-    program does not deny `clone(CLONE_NEWUSER)` or `clone3` (Flatpak denies both, `clone3`
-    with `ENOSYS`), although its module documentation says namespace creation beyond the
-    initial setup is denied; only `unshare` and `setns` are. A workload can still create a
-    nested user namespace with `clone`. To be fixed before M2 relies on the filter.
+    - Found during this review (pre-existing) and fixed since: the deny-risky program denied
+      only `unshare` and `setns`, although its module documentation said namespace creation
+      beyond the initial setup is denied, so a workload could still create a nested user
+      namespace with `clone(CLONE_NEWUSER)` or `clone3`. It now denies `clone` with `EPERM`
+      when its flags carry any `CLONE_NEW*` bit (`NEWNS`, `NEWCGROUP`, `NEWUTS`, `NEWIPC`,
+      `NEWUSER`, `NEWPID`, `NEWNET`; one masked test per bit, so upper bits cannot hide one;
+      `CLONE_NEWTIME` is not expressible through `clone`), and answers every `clone3` with
+      `ENOSYS`, since its flags sit in a struct the filter cannot read. That is Flatpak's rule
+      (`flatpak-run.c` L2066-L2086 at f2df7b09), widened from `CLONE_NEWUSER` alone to every
+      namespace flag to match the outright `unshare` denial. glibc falls back to `clone` on
+      `ENOSYS` (musl never calls `clone3`), so threads, `fork`, `posix_spawn`, Python
+      `subprocess`, `git`, Node.js and a multi-threaded tokio runtime keep working (with
+      `EPERM` instead, Python cannot start a thread and Node.js aborts at start-up, unable to
+      create its platform threads). The flags are the first `clone` argument on x86_64 and
+      aarch64 (the second only on s390x). Tests:
+      `deny_risky_filter_blocks_{user_namespace_creation_through_clone,every_namespace_flag_of_clone}`,
+      `deny_risky_filter_keeps_{process_and_thread_creation,node,a_tokio_runtime}_working` in
+      `bwrap_filter_enforcement.rs`, `session_seccomp_denies_nested_namespaces_and_keeps_process_creation`
+      and `session_seccomp_keeps_node_working`, and the `clone` lines of `ah-sandbox-linux`
+      `bwrap_seccomp_denies_terminal_injection_and_vsock`; each namespace case succeeds without
+      the filter on this host (nested user namespaces included, inside both sandboxes), and the
+      Python, Node.js and tokio workloads fail when `clone3` answers `EPERM`.
 
     Remaining deviations from bwrap, accepted for M1:
     - `/etc` is the host's with the resolver files replaced in place; bwrap's allowlist mode

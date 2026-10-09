@@ -31,13 +31,23 @@
 //! `userfaultfd`, `io_uring_setup`/`io_uring_*` (notoriously exploitable),
 //! `ptrace`/`process_vm_*` (cross-process introspection),
 //! `open_by_handle_at` (mount-namespace escape), the module/kexec/mount
-//! family, and `unshare`/`setns`/`clone3`-into-new-user-ns style
-//! namespace creation **beyond** the initial bwrap setup (the child never
-//! needs to create further namespaces).
+//! family, and namespace creation **beyond** the initial bwrap setup (the
+//! child never needs to create further namespaces): `unshare` and `setns`
+//! outright, `clone` with any `CLONE_NEW*` flag, and `clone3` (see below).
 //!
-//! Two syscalls are denied only for some arguments (see
+//! Three syscalls are denied only for some arguments (see
 //! [`add_argument_rules`]):
 //!
+//! - `clone(2)` when its flags request a new namespace (any of
+//!   [`CLONE_NAMESPACE_FLAGS`]), so `fork`, `vfork`, `posix_spawn` and thread
+//!   creation keep working. `clone3(2)` passes its flags inside a
+//!   `struct clone_args` in user memory, which a seccomp filter cannot read,
+//!   so it is denied outright with `ENOSYS`: glibc (which tries `clone3`
+//!   first since 2.34, for `pthread_create`, `posix_spawn` and its internal
+//!   clones) treats `ENOSYS` as "kernel too old" and falls back to `clone`,
+//!   which the rule above then inspects; musl does not call `clone3`. `EPERM`
+//!   would instead fail glibc thread creation outright. This is Flatpak's
+//!   rule (CVE-2021-41133);
 //! - `ioctl(TIOCSTI)` and `ioctl(TIOCLINUX)`, which inject input into a
 //!   terminal (a sandbox that can reach the user's terminal could type
 //!   commands into the shell outside it), as Flatpak's filter does
@@ -55,13 +65,21 @@
 //!   which adds `AF_CAN` and `AF_BLUETOOTH` only for applications granted
 //!   those devices; no agent workload needs either.
 //!
-//! Both rules follow Flatpak's `setup_seccomp`
-//! (<https://github.com/flatpak/flatpak/blob/f2df7b090b69487f812f4ea389edffca0f5a4610/common/flatpak-run.c#L2075-L2080>
+//! All three follow Flatpak's `setup_seccomp`
+//! (<https://github.com/flatpak/flatpak/blob/f2df7b090b69487f812f4ea389edffca0f5a4610/common/flatpak-run.c#L2066-L2073>
+//! for `clone`,
+//! <https://github.com/flatpak/flatpak/blob/f2df7b090b69487f812f4ea389edffca0f5a4610/common/flatpak-run.c#L2082-L2086>
+//! for `clone3`,
+//! <https://github.com/flatpak/flatpak/blob/f2df7b090b69487f812f4ea389edffca0f5a4610/common/flatpak-run.c#L2075-L2080>
 //! for the ioctls,
 //! <https://github.com/flatpak/flatpak/blob/f2df7b090b69487f812f4ea389edffca0f5a4610/common/flatpak-run.c#L2115-L2129>
 //! and
 //! <https://github.com/flatpak/flatpak/blob/f2df7b090b69487f812f4ea389edffca0f5a4610/common/flatpak-run.c#L2258-L2279>
-//! for the socket families).
+//! for the socket families), except that Flatpak's `clone` rule checks
+//! `CLONE_NEWUSER` alone: the other namespace flags need `CAP_SYS_ADMIN`,
+//! which a Flatpak app lacks once it cannot create a user namespace. Here
+//! every `CLONE_NEW*` flag is denied, matching the outright `unshare` denial
+//! and not relying on the workload's capability set.
 //!
 //! Building this program never requires kernel privileges — `libseccomp`
 //! compiles it entirely in user space and we only *export* the bytes — so
@@ -140,6 +158,35 @@ const ALLOWED_SOCKET_FAMILIES: &[libc::c_int] = &[
     libc::AF_INET6,
     libc::AF_NETLINK,
 ];
+
+/// The `clone(2)` flags that create a namespace. A `clone` carrying any of
+/// them fails with `EPERM`, like `unshare(2)`, which takes the same flags.
+///
+/// `CLONE_NEWTIME` (`0x80`) is absent on purpose: `clone(2)` reads the low
+/// byte of its flags as the child's exit signal (`CSIGNAL`), so a time
+/// namespace can only be requested through `unshare(2)` or `clone3(2)`, both
+/// denied outright, and masking `0x80` would deny clones with an exit signal
+/// of 128 or above instead.
+const CLONE_NAMESPACE_FLAGS: &[(&str, libc::c_int)] = &[
+    ("CLONE_NEWNS", libc::CLONE_NEWNS),
+    ("CLONE_NEWCGROUP", libc::CLONE_NEWCGROUP),
+    ("CLONE_NEWUTS", libc::CLONE_NEWUTS),
+    ("CLONE_NEWIPC", libc::CLONE_NEWIPC),
+    ("CLONE_NEWUSER", libc::CLONE_NEWUSER),
+    ("CLONE_NEWPID", libc::CLONE_NEWPID),
+    ("CLONE_NEWNET", libc::CLONE_NEWNET),
+];
+
+/// The index of the flags argument of `clone(2)`.
+///
+/// The raw syscall's argument order differs by architecture
+/// (<https://man7.org/linux/man-pages/man2/clone.2.html>, "C library/kernel
+/// differences"): x86_64 takes `(flags, stack, parent_tid, child_tid, tls)`
+/// and aarch64 (`CONFIG_CLONE_BACKWARDS`) takes `(flags, stack, parent_tid,
+/// tls, child_tid)`, so the flags come first on both; only the
+/// `CONFIG_CLONE_BACKWARDS2` architectures (s390, CRIS) swap the first two
+/// and pass `(stack, flags, ...)`, as Flatpak's rule accounts for.
+const CLONE_FLAGS_ARG: u32 = if cfg!(target_arch = "s390x") { 1 } else { 0 };
 
 /// The terminal ioctls that are denied with `EPERM`: `TIOCSTI` pushes bytes
 /// into a terminal's input queue (CVE-2017-5226 for bubblewrap), and
@@ -303,12 +350,19 @@ pub fn build_bwrap_seccomp_program() -> Result<BwrapSeccompProgram> {
     Ok(BwrapSeccompProgram { fd })
 }
 
-/// Add the argument-conditioned denials: terminal input injection through
-/// `ioctl(2)` and `socket(2)` outside [`ALLOWED_SOCKET_FAMILIES`]. Returns
-/// the number of rules added.
+/// Add the argument-conditioned denials: namespace creation through
+/// `clone(2)` (and `clone3(2)`, whose flags cannot be inspected), terminal
+/// input injection through `ioctl(2)` and `socket(2)` outside
+/// [`ALLOWED_SOCKET_FAMILIES`]. Returns the number of rules added.
 ///
-/// Both syscalls take the argument as a 32-bit value (`unsigned int cmd`,
-/// `int family`), and the kernel ignores the upper half of the 64-bit
+/// The `clone` rules are one masked test per namespace flag (`(flags & bit)
+/// == bit`; libseccomp ORs the rules of one syscall), so the rest of the
+/// flags word is free. The kernel reads only the low 32 bits of the legacy
+/// `clone` flags (`lower_32_bits(clone_flags)` in `kernel/fork.c`), and
+/// every namespace bit is among them, so upper bits cannot hide a request.
+///
+/// `ioctl` and `socket` take the argument as a 32-bit value (`unsigned int
+/// cmd`, `int family`), and the kernel ignores the upper half of the 64-bit
 /// register it arrives in, while seccomp compares all 64 bits. A filter
 /// comparing the full register is bypassed by setting any upper bit
 /// (CVE-2019-10063 for Flatpak's `TIOCSTI` rule,
@@ -338,7 +392,8 @@ fn add_argument_rules(ctx: scmp_filter_ctx) -> Result<usize> {
         if nr == __NR_SCMP_ERROR {
             // Unlike the plain denials, these are not optional: an arch
             // without `ioctl` or `socket` as syscalls (i386's `socketcall`)
-            // would leave the rule silently unenforced.
+            // would leave the rule silently unenforced, and a libseccomp
+            // too old to know `clone3` (before 2.5) would let it through.
             return Err(Error::FilterInstall(format!(
                 "syscall {name} does not resolve on this architecture"
             )));
@@ -362,9 +417,45 @@ fn add_argument_rules(ctx: scmp_filter_ctx) -> Result<usize> {
     };
 
     let mut added = 0usize;
+    let eperm = SCMP_ACT_ERRNO(libc::EPERM as u16);
+
+    let clone = resolve("clone")?;
+    for (name, flag) in CLONE_NAMESPACE_FLAGS {
+        let flag = u64::try_from(*flag)
+            .map_err(|_| Error::FilterInstall(format!("negative clone flag {name}")))?;
+        add(
+            &format!("clone({name})"),
+            eperm,
+            clone,
+            scmp_arg_cmp {
+                arg: CLONE_FLAGS_ARG,
+                op: scmp_compare::SCMP_CMP_MASKED_EQ,
+                datum_a: flag,
+                datum_b: flag,
+            },
+        )?;
+        added += 1;
+    }
+    // `ENOSYS`, not `EPERM`, so that the C libraries fall back to `clone`
+    // (see the module documentation).
+    let clone3 = resolve("clone3")?;
+    let ret = unsafe {
+        seccomp_rule_add_exact_array(
+            ctx,
+            SCMP_ACT_ERRNO(libc::ENOSYS as u16),
+            clone3,
+            0,
+            std::ptr::null(),
+        )
+    };
+    if ret != 0 {
+        return Err(Error::FilterInstall(format!(
+            "seccomp_rule_add_exact for clone3 failed: {ret}"
+        )));
+    }
+    added += 1;
 
     let ioctl = resolve("ioctl")?;
-    let eperm = SCMP_ACT_ERRNO(libc::EPERM as u16);
     for (name, request) in DENIED_TERMINAL_IOCTLS {
         add(
             &format!("ioctl({name})"),

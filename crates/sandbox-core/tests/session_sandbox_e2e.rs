@@ -1406,6 +1406,119 @@ async fn session_seccomp_denies_terminal_injection_and_vsock() {
     }
 }
 
+/// A session workload cannot create a nested user namespace through
+/// `clone(2)` (`EPERM`) or `clone3(2)` (`ENOSYS`, whatever its flags, which
+/// the filter cannot read); `unshare(2)` was already denied, but `unshare(1)`
+/// uses that syscall, so the probe issues the raw `clone`/`clone3` calls.
+/// Ordinary process and thread creation keep working: Python threads (glibc's
+/// `pthread_create` tries `clone3` first and falls back to `clone` on
+/// `ENOSYS`), `fork`, `posix_spawn`, `subprocess` and `git`.
+///
+/// Without the filter the session's unprivileged user namespace may nest
+/// another, so both namespace probes then succeed (checked by reverting the
+/// filter's `clone`/`clone3` rules).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_seccomp_denies_nested_namespaces_and_keeps_process_creation() {
+    let mut log =
+        TestLog::new("session_seccomp_denies_nested_namespaces_and_keeps_process_creation");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let python = host_tool("python3");
+    check!(
+        log,
+        python.is_some(),
+        "python3 is required on PATH for the probe"
+    );
+    check!(
+        log,
+        host_tool("git").is_some(),
+        "git is required on PATH for the probe"
+    );
+    let python = python.unwrap();
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let sandbox = isolated_sandbox(workspace.path(), &[]);
+    let command = SessionCommand::new([
+        python.to_string_lossy().into_owned(),
+        "-c".to_string(),
+        SECCOMP_ARGUMENT_PROBE.to_string(),
+    ])
+    .env("PATH", host_path());
+    let output = sandbox.run(&command, Some(Duration::from_secs(60))).await.expect("run");
+    log.record("namespace and process creation probes", &output);
+    let stdout = output.stdout_lossy();
+    check!(log, output.success(), "the probe must succeed");
+    for expected in [
+        "clone_newuser=EPERM",
+        "clone3_newuser=ENOSYS",
+        "clone_plain=ok",
+        "thread=ok",
+        "fork=ok",
+        "posix_spawn=ok",
+        "subprocess=ok",
+        "git=ok",
+    ] {
+        check!(
+            log,
+            stdout.lines().any(|l| l.trim_end() == expected),
+            "expected {expected}"
+        );
+    }
+}
+
+/// The Node.js workload probe shared with sandbox-seccomp's enforcement
+/// test; see the script's header comment.
+const NODE_WORKLOAD_PROBE: &str =
+    include_str!("../../sandbox-seccomp/tests/fixtures/seccomp_node_workload_probe.js");
+
+/// Node.js, the runtime of most coding agents, keeps working in a session
+/// whose filter answers `clone3(2)` with `ENOSYS`: V8 and libuv threads, a
+/// `worker_threads` worker, thread-pool work and child processes (`spawn`,
+/// `spawnSync`, `execFile`, `git` on `PATH`). With `EPERM` instead, Node
+/// aborts at start-up because it cannot create its platform threads (checked
+/// by changing the filter's `clone3` action).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_seccomp_keeps_node_working() {
+    let mut log = TestLog::new("session_seccomp_keeps_node_working");
+    if !host_supports_unprivileged_sandboxes(&mut log) {
+        return;
+    }
+    let node = host_tool("node");
+    check!(
+        log,
+        node.is_some(),
+        "node is required on PATH for the probe"
+    );
+    let node = node.unwrap();
+    let workspace = tempfile::TempDir::new().expect("workspace");
+    let sandbox = isolated_sandbox(workspace.path(), &[]);
+    let command = SessionCommand::new([
+        node.to_string_lossy().into_owned(),
+        "-e".to_string(),
+        NODE_WORKLOAD_PROBE.to_string(),
+    ])
+    .env("PATH", host_path());
+    let output = sandbox.run(&command, Some(Duration::from_secs(60))).await.expect("run");
+    log.record("node workload probe", &output);
+    let stdout = output.stdout_lossy();
+    check!(log, output.success(), "the probe must succeed");
+    for expected in [
+        "seccomp=2",
+        "worker=ok",
+        "threadpool=ok",
+        "spawn=ok",
+        "spawn_sync=ok",
+        "exec_file=ok",
+        "git=ok",
+    ] {
+        check!(
+            log,
+            stdout.lines().any(|l| l.trim_end() == expected),
+            "expected {expected}"
+        );
+    }
+}
+
 /// Launch `command` through [`ProcessManager`] directly, as `ah sandbox`,
 /// `sbx-helper` and the agent launchers do, with **no** working directory,
 /// `hidden` blacklisted, the extra `binds` writable, `fs_working_dir` as the
