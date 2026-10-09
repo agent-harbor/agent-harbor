@@ -11,7 +11,15 @@
  */
 
 import { Title } from '@solidjs/meta';
-import { createEffect, createResource, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import {
+  createEffect,
+  createResource,
+  createSignal,
+  For,
+  onCleanup,
+  onMount,
+  Show,
+} from 'solid-js';
 import type {
   CredentialHealthView,
   CredentialFactorView,
@@ -115,16 +123,13 @@ export default function PortalCredentialsPage() {
     if (!c) return;
     const keep = keepSignedIn() && c.keepSignedIn.available;
     const enroll: EnrollFactor[] = keep && method() ? [method() as EnrollFactor] : [];
-    const purpose = mintToken() && c.issuedToken.available
-      ? 'mint_issued_token'
-      : keep
-        ? 'persistent_account'
-        : 'session_only';
-    const autonomy = keep
-      ? unattended()
-        ? c.defaultAutonomy
-        : 'stored_factors'
-      : 'human_always';
+    const purpose =
+      mintToken() && c.issuedToken.available
+        ? 'mint_issued_token'
+        : keep
+          ? 'persistent_account'
+          : 'session_only';
+    const autonomy = keep ? (unattended() ? c.defaultAutonomy : 'stored_factors') : 'human_always';
     void startAdd(c.provider, { purpose, autonomy, enroll });
   };
 
@@ -144,8 +149,11 @@ export default function PortalCredentialsPage() {
           onAhHost: false,
           hasLocalDisplay: false,
         });
-        if (surface.handle) {
-          setActiveLogin(prev => (prev && prev.id === requestId ? { ...prev, handle: surface.handle } : prev));
+        // Bind the handle first: narrowing `surface.handle` does not carry into
+        // the updater closure, and `ActiveLogin.handle` cannot hold `undefined`.
+        const handle = surface.handle;
+        if (handle) {
+          setActiveLogin(prev => (prev && prev.id === requestId ? { ...prev, handle } : prev));
           break;
         }
       } catch {
@@ -159,7 +167,9 @@ export default function PortalCredentialsPage() {
       if (pollCancelled) break;
       try {
         const req = await apiClient.getLoginRequest(requestId);
-        setActiveLogin(prev => (prev && prev.id === requestId ? { ...prev, status: req.status } : prev));
+        setActiveLogin(prev =>
+          prev && prev.id === requestId ? { ...prev, status: req.status } : prev,
+        );
         if (req.status === 'completed') {
           await refetch();
           break;
@@ -180,12 +190,15 @@ export default function PortalCredentialsPage() {
     run(async () => {
       setAdding(true);
       try {
+        // Omit unset options rather than sending explicit `undefined`s: the
+        // request type's optional fields are absent-or-valued, and an absent
+        // field is what selects the server-side default.
         const resp = await apiClient.createLoginRequest({
           provider,
           profilePath: `~/.local/share/agent-browser-profiles/${provider}`,
-          purpose: opts?.purpose,
-          autonomy: opts?.autonomy,
-          enroll: opts?.enroll,
+          ...(opts?.purpose !== undefined && { purpose: opts.purpose }),
+          ...(opts?.autonomy !== undefined && { autonomy: opts.autonomy }),
+          ...(opts?.enroll !== undefined && { enroll: opts.enroll }),
         });
         setActiveLogin({ id: resp.id, provider, status: resp.status });
         setCaps(null);
@@ -220,10 +233,10 @@ export default function PortalCredentialsPage() {
     try {
       const resp = await apiClient.listLoginRequests('pending');
       const items = resp?.items ?? [];
-      if (items.length === 0) return;
-      const latest = [...items].sort((a, b) =>
-        (a.createdAt || '').localeCompare(b.createdAt || ''),
-      )[items.length - 1];
+      const latest = [...items]
+        .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''))
+        .at(-1);
+      if (!latest) return;
       setActiveLogin({ id: latest.id, provider: latest.provider, status: latest.status });
       void pollSurfaceAndStatus(latest.id);
     } catch {
@@ -257,8 +270,9 @@ export default function PortalCredentialsPage() {
     if (!el) return;
     try {
       if (el.requestFullscreen) await el.requestFullscreen();
-      const kb = (navigator as unknown as { keyboard?: { lock?: (keys?: string[]) => Promise<void> } })
-        .keyboard;
+      const kb = (
+        navigator as unknown as { keyboard?: { lock?: (keys?: string[]) => Promise<void> } }
+      ).keyboard;
       if (kb?.lock) await kb.lock();
     } catch {
       /* fullscreen / keyboard-lock unavailable in this browser */
@@ -362,9 +376,8 @@ export default function PortalCredentialsPage() {
             Loading options…
           </div>
         </Show>
-        <Show when={caps() && !activeLogin()}>
-          {() => {
-            const c = () => caps() as LoginCapabilitiesResponse;
+        <Show when={!activeLogin() && caps()}>
+          {c => {
             return (
               <div
                 class="space-y-4 rounded-lg border border-white/10 bg-white/5 p-4"
@@ -496,7 +509,10 @@ export default function PortalCredentialsPage() {
                           {' '}
                           <span class="text-xs font-normal text-secondary">
                             ({c().issuedToken.label}
-                            <Show when={c().issuedToken.lifetime}>, {c().issuedToken.lifetime}</Show>)
+                            <Show when={c().issuedToken.lifetime}>
+                              , {c().issuedToken.lifetime}
+                            </Show>
+                            )
                           </span>
                         </Show>
                         <Show when={c().issuedToken.recommended}>
@@ -571,11 +587,10 @@ export default function PortalCredentialsPage() {
             >
               <div class="mb-3 flex items-center justify-between gap-4">
                 <div>
-                  <p class="text-sm font-semibold text-heading">
-                    Signing into {login().provider}
-                  </p>
+                  <p class="text-sm font-semibold text-heading">Signing into {login().provider}</p>
                   <p class="text-xs text-secondary">
-                    Request {login().id} — status: <span data-testid="login-surface-status">{login().status}</span>
+                    Request {login().id} — status:{' '}
+                    <span data-testid="login-surface-status">{login().status}</span>
                   </p>
                 </div>
                 <div class="flex items-center gap-2">
@@ -612,8 +627,9 @@ export default function PortalCredentialsPage() {
                 }
               >
                 <p class="mb-2 text-[11px] text-secondary">
-                  Tip: click the remote view, then use <strong>Fullscreen &amp; capture keys</strong> so
-                  shortcuts like Ctrl+W act inside the remote browser — not on this tab.
+                  Tip: click the remote view, then use{' '}
+                  <strong>Fullscreen &amp; capture keys</strong> so shortcuts like Ctrl+W act inside
+                  the remote browser — not on this tab.
                 </p>
                 <iframe
                   ref={surfaceIframeRef}
