@@ -879,7 +879,15 @@ fn validate_auth_args(args: &RestTargetArgs) -> Result<()> {
     Ok(())
 }
 
-fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
+/// Resolve the credential a REST call should present.
+///
+/// `pub(crate)` so the task surface can use it: `launch_task_via_rest` built
+/// its client with `AuthConfig::default()`, i.e. no credential at all, which
+/// silently ignored `--api-key`, `--bearer-token` and the `AH_API_KEY`
+/// fallback. A server that requires authentication — which every non-loopback
+/// server does — then refused the task with "Missing or invalid Authorization
+/// header", and no flag the user could pass would have helped.
+pub(crate) fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
     let cfg = if let Some(key) = args.api_key.clone().or_else(|| env_nonempty("AH_API_KEY")) {
         AuthConfig {
             method: AuthMethod::api_key(key),

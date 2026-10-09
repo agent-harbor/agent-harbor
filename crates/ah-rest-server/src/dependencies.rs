@@ -3372,9 +3372,14 @@ impl DefaultServerDependencies {
             branch_maintenance_service: Some(branch_maintenance_service),
             branch_maintenance_tracked_refs,
             branch_maintenance_shutdown_tx: std::sync::Arc::new(std::sync::Mutex::new(None)),
-            host_registry: Arc::new(
-                crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
-            ),
+            // EMPTY, not `with_standard_hosts()`. That helper seeds from
+            // `MockHostRegistry::standard_multi_os()`, so the production server
+            // advertised fictional hosts — `linux-01`, `linux-02`, `macos-01`
+            // — and `GET /api/v1/executors` reported machines that do not
+            // exist. Fleet assignment could then only ever "succeed" against
+            // them, while a genuinely enrolled executor was unplaceable. Real
+            // executors register themselves when they claim their gateway.
+            host_registry: Arc::new(crate::fleet_assignment::DynamicHostRegistry::new()),
             enrollment_service,
             sandbox_host_capacity: Arc::new(
                 crate::sandbox_defaults::SystemSandboxHostCapacityProvider,

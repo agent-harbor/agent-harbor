@@ -125,6 +125,14 @@ pub struct UnifiedServerConfig {
     /// that only REST endpoints see, which is fine for `ah daemon
     /// serve` (no fleet-QUIC listener) but breaks LR4 end-to-end.
     pub executor_presence: Option<Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>>,
+    /// Shared fleet-assignment host registry.
+    ///
+    /// Same reason as `executor_presence`: the fleet QUIC accept loop registers
+    /// a connected executor as an assignable host, and the REST assignment path
+    /// resolves `fleet.requiredHosts` against this registry. Two separate
+    /// instances mean an executor registers somewhere no handler reads, which
+    /// is why naming a real machine failed while seeded fictional hosts worked.
+    pub host_registry: Option<Arc<ah_rest_server::fleet_assignment::DynamicHostRegistry>>,
 
     /// SC22 D1: optional pre-constructed static executor router. When
     /// `Some`, the runtime installs this exact instance into
@@ -516,6 +524,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         upgrade_from,
         svid_issuer,
         executor_presence,
+        host_registry,
         executor_session_router,
     } = config;
 
@@ -1016,6 +1025,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // the REST `/vm-sessions/launch` handler polls.
         if let Some(shared_presence) = executor_presence.clone() {
             state.executor_presence = shared_presence;
+        }
+        // Same for the assignment host registry, so an executor registered by
+        // `handle_executor_connection` is visible to the assignment path.
+        if let Some(shared_hosts) = host_registry.clone() {
+            state.host_registry = shared_hosts;
         }
         let presence_tick_interval = resolve_presence_tick_interval();
         let _presence_tick_loop = spawn_executor_presence_tick_loop(
@@ -2978,6 +2992,7 @@ mod tests {
             upgrade_from: None,
             svid_issuer: None,
             executor_presence: None,
+            host_registry: None,
             executor_session_router: None,
         };
 

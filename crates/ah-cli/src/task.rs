@@ -1181,8 +1181,18 @@ impl TaskCreateArgs {
             Some(url) => url.to_string(),
             None => self.local_rest_base_url().await?,
         };
-        let client = RestClient::from_url(&base_url, AuthConfig::default())
-            .with_context(|| format!("Failed to create REST client for {base_url}"))?;
+        // The caller's credential, NOT `AuthConfig::default()`. With the
+        // default this call presented no Authorization header at all, so
+        // `--api-key`, `--bearer-token` and the `AH_API_KEY` fallback were
+        // silently discarded and any server requiring authentication refused
+        // the task — which is every non-loopback server, because
+        // `ah server start` will not expose an unauthenticated REST listener
+        // off loopback.
+        let client = RestClient::from_url(
+            &base_url,
+            crate::rest_cli::resolve_auth(&self.schedule_rest),
+        )
+        .with_context(|| format!("Failed to create REST client for {base_url}"))?;
         client
             .create_task(request)
             .await
