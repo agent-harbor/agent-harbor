@@ -14,7 +14,7 @@ flags, environment, layered configuration, a selected
 `SandboxSpec` at the edge. Sandbox backends and the execution core consume only
 `SandboxSpec`. They never see configuration keys, layers, flags or profile names.
 
-Serves: SBP-AREQ4, SBP-AREQ5 ([Sandbox-Profiles.md § Authoritative Requirements](../Sandbox-Profiles.md#authoritative-requirements-statusproposed)).
+Serves: SBP-AREQ4, SBP-AREQ5 ([Sandbox-Profiles.md § Authoritative Requirements](../Sandbox-Profiles.md#authoritative-requirements)).
 
 ## The type
 

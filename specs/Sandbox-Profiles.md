@@ -48,9 +48,9 @@ Known gaps in the Linux realization, stated here rather than left to be discover
   boundary itself is Landlock plus the network namespace, both of which are default-deny by
   construction.
 
-## Authoritative Requirements [status:proposed]
+## Authoritative Requirements
 
-Stated by the developer on 2026-10-09; awaiting confirmation of the wording.
+Stated and confirmed by the developer on 2026-10-09.
 
 ### SBP-AREQ1: Define a sandbox configuration once, reuse it by name
 

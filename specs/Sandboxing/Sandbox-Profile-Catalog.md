@@ -20,7 +20,7 @@ Profiles are ordinary configuration. They live in files and in the
 merge by the ordinary precedence, honour non-overridable pins and report
 provenance. There is no profile-specific storage or merge logic.
 
-Serves: SBP-AREQ1, SBP-AREQ2, SBP-AREQ3 ([Sandbox-Profiles.md § Authoritative Requirements](../Sandbox-Profiles.md#authoritative-requirements-statusproposed)).
+Serves: SBP-AREQ1, SBP-AREQ2, SBP-AREQ3 ([Sandbox-Profiles.md § Authoritative Requirements](../Sandbox-Profiles.md#authoritative-requirements)).
 
 ## Configuration representation
 

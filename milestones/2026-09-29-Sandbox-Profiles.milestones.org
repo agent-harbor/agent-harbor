@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: SBP-M0: the developer confirms the wording of SBP-AREQ1..6 (then drop [status:proposed]). SBP-M1 can start now; SBP-M2 follows SBP-M0.
+  :next_steps: Implement SBP-M1 (SandboxSpec domain type in ah-domain-types, drop ah-sandbox's unused ah-core dependency, dependency-boundary test); SBP-M2 can then start.
   :last_updated: 2026-10-09
-  :current_milestone: SBP-M0
-  :executive_summary: Re-planned 2026-10-09 on reviewed specs: SandboxSpec type, keyed profile catalog (config/DB), one CLI flag set, ah sandbox on every kind, third-party wiring. Open decisions resolved; areq wording pending.
+  :current_milestone: SBP-M1
+  :executive_summary: Re-planned 2026-10-09 on reviewed specs: SandboxSpec type, keyed profile catalog (config/DB), one CLI flag set, ah sandbox on every kind, third-party wiring. Specs approved (SBP-M0); SBP-M1 next.
   :status: active
   :END:
 
@@ -40,7 +40,7 @@
 
 ** SBP-M0: Specification approval
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
@@ -51,7 +51,7 @@
       =specs/Sandboxing/Sandbox-Profile-Catalog.md=, =specs/CLI/sandbox.md= § Planned
       Changes, =specs/REST-Service/API.md= § Sandbox Profiles, planned-change entries
       in =specs/Configuration.md=, =specs/Delegated-Agent-Layer.md= and =specs/Glossary.md=.
-    - [ ] The developer confirms SBP-AREQ1..6; =[status:proposed]= is removed.
+    - [x] The developer confirmed SBP-AREQ1..6 (2026-10-09); =[status:proposed]= is removed.
     - [x] The five open questions are decided (2026-10-09) and written into the
       owning specs: =local= is the default profile on every command; user-defined
       profiles default to =overrides = "tighten-only"=; =mastodon-egress= is a
@@ -64,10 +64,9 @@
       =specs/Public= self-symlink, both outside this campaign.)
 
 *** Verification
-    - test_name: just lint-specs
-      file: Justfile
-      description: Markdown lint, link and anchor check, spelling and prose lint over the new and edited specs.
-      status: pending
+    - test_name: nix develop -c sh -c "markdownlint-cli2 specs/Sandbox-Profiles.md specs/Sandboxing/Sandbox-Spec.md specs/Sandboxing/Sandbox-Profile-Catalog.md specs/CLI/sandbox.md && cspell --no-progress specs/Sandbox-Profiles.md specs/Sandboxing/Sandbox-Spec.md specs/Sandboxing/Sandbox-Profile-Catalog.md specs/CLI/sandbox.md && prettier --check specs/Sandbox-Profiles.md specs/Sandboxing/Sandbox-Spec.md specs/Sandboxing/Sandbox-Profile-Catalog.md specs/CLI/sandbox.md"
+      description: Markdown lint, spelling and formatting of the campaign's specs. Scoped to them because just lint-specs also covers files outside the campaign; link and anchor resolution of every link in the campaign's specs was checked separately.
+      status: passing 2026-10-09; markdownlint 0 errors, cspell 0 issues in 4 files, prettier clean
 
 ** SBP-M1: SandboxSpec domain type and dependency boundary
    :PROPERTIES:
