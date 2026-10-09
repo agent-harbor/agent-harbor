@@ -54,13 +54,19 @@ Prerequisites:
   - A working Codex (or Claude) credential bundle for the agent
     invocation.
 
-Step 0 (SC2 hygiene). Make sure no stale daemon from a pre-SC2 run
-is still holding either the legacy `daemon.pid` lock or the new
-`server.pid` lock. The SC2 alias warns and re-dispatches, but a live
-pre-SC2 process blocks the consolidated server's PID file:
+Step 0 (SC2 hygiene). Make sure the ports this procedure binds are
+free. A server left over from an earlier run of this procedure (or a
+pre-SC2 `ah daemon serve`) stops the consolidated server from binding:
 
-    pkill -f "ah daemon serve" 2>/dev/null || true
-    pkill -f "ah server start" 2>/dev/null || true
+    lsof -nP -iTCP:4111 -sTCP:LISTEN
+    lsof -nP -iUDP:4433
+
+If either reports a process, stop THAT process by its PID (`kill
+<pid>`) once you have confirmed it is a leftover of this procedure.
+Never stop servers by name (`pkill -f "ah server"`): that also stops
+every other `ah server` / `ah daemon` on the host, including the
+user's own. Then clear the stale PID files:
+
     rm -f ~/.local/state/agent-harbor/daemon/server.pid \
           ~/.local/state/agent-harbor/daemon/daemon.pid 2>/dev/null
 
@@ -121,6 +127,7 @@ unrelated CAs and the in-VM mTLS handshake failed:
         --acp-agent-cmd /bin/echo \
         --acp-uds /tmp/sc3/acp.sock \
         > /tmp/sc3/server.log 2>&1 &
+    SERVER_PID=$!
 
     sleep 6
     curl -fsS http://127.0.0.1:4111/api/v1/healthz
@@ -190,9 +197,9 @@ the in-VM `ah server enrollment-agent` should self-terminate:
 Expected: `state = stopped` (the daemon Goodbye'd cleanly after the
 idle window).
 
-Step 10. Tear down:
+Step 10. Tear down — the server started in step 5, by its PID:
 
-    pkill -f "ah server start"
+    kill "$SERVER_PID"
     tart list | awk '/ah-test-runner-macos-v2/{print $2}' | xargs -I{} sh -c '
         tart stop "$1" 2>/dev/null || true
         tart delete "$1"
@@ -285,10 +292,21 @@ fn live_e2e_session_runs_in_new_vm() {
         "tart CLI not on PATH"
     );
 
-    // Tear down any leftover server / VM session from a previous run.
-    let _ = Command::new("pkill").arg("-f").arg("ah server").output();
-    let _ = Command::new("pkill").arg("-f").arg("ah daemon").output();
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    // The server below binds fixed ports. Refuse to start when something
+    // already holds them rather than stopping servers by name: a
+    // `pkill -f "ah server"` here used to take down every `ah server` /
+    // `ah daemon` on the host — other runs' and the user's own. A test may
+    // only stop processes it started. (The probe sockets are dropped at
+    // the end of the statement, before the server binds.)
+    assert!(
+        std::net::TcpListener::bind("0.0.0.0:4111").is_ok()
+            && std::net::UdpSocket::bind("0.0.0.0:4433").is_ok(),
+        "TCP 4111 or UDP 4433 is already in use; stop the process holding it \
+         (`lsof -nP -iTCP:4111 -sTCP:LISTEN`, `lsof -nP -iUDP:4433`) before running \
+         this test"
+    );
+
+    // Tear down any leftover VM session from a previous run.
     let out = Command::new("tart").arg("list").output().expect("tart list");
     let listing = String::from_utf8_lossy(&out.stdout);
     for line in listing.lines() {
@@ -309,7 +327,7 @@ fn live_e2e_session_runs_in_new_vm() {
     let data_dir = "/tmp/sc3-live/data";
     std::fs::create_dir_all("/tmp/sc3-live").expect("mkdir tmp");
     let log = std::fs::File::create("/tmp/sc3-live/server.log").expect("open log");
-    let mut server = Command::new(&ah_bin)
+    let server = Command::new(&ah_bin)
         .args([
             "server",
             "start",
@@ -335,6 +353,9 @@ fn live_e2e_session_runs_in_new_vm() {
         .stderr(log)
         .spawn()
         .expect("spawn ah server start");
+    // Stops exactly the server this test spawned — on the normal path and
+    // on every panic below alike.
+    let server = KillOnDrop(server);
 
     // Give the consolidated server a beat to bind both ports.
     std::thread::sleep(std::time::Duration::from_secs(8));
@@ -370,11 +391,9 @@ fn live_e2e_session_runs_in_new_vm() {
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
 
     // Always tear down — even on assertion failure the cleanup runs
-    // because we capture in `stdout` first.
-    let _ = Command::new("pkill").arg("-f").arg("ah server").output();
-    // pkill -f also takes the spawned child down; reap it so clippy
-    // (and the OS) doesn't flag a zombie.
-    let _ = server.wait();
+    // because we capture in `stdout` first. Stops our server through its
+    // own process handle, not every `ah server` on the host by name.
+    drop(server);
     let listing = Command::new("tart").arg("list").output().expect("tart list cleanup");
     let listing_s = String::from_utf8_lossy(&listing.stdout);
     for line in listing_s.lines() {
@@ -392,6 +411,19 @@ fn live_e2e_session_runs_in_new_vm() {
         "expected `status:ready` in launch response; got: {}",
         stdout
     );
+}
+
+/// Owns a child process this test spawned and stops it — through its own
+/// handle, so nothing else on the host — when dropped.
+#[cfg(target_os = "macos")]
+struct KillOnDrop(std::process::Child);
+
+#[cfg(target_os = "macos")]
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -440,6 +472,17 @@ mod docs {
             "SC3 — manual procedure must demonstrate the separate REST + \
              fleet URLs in the /vm-sessions/launch request body"
         );
+        // A reviewer's Mac may be running other `ah` servers (their own,
+        // other checkouts'); the procedure stops only what it started.
+        for by_name in ["pkill", "killall"] {
+            assert!(
+                !MANUAL_VALIDATION_PROCEDURE
+                    .lines()
+                    .any(|line| line.split_whitespace().next() == Some(by_name)),
+                "manual procedure must not stop processes by name with `{by_name}`; \
+                 stop the server it started by its PID"
+            );
+        }
         assert!(
             MANUAL_VALIDATION_PROCEDURE.contains("AH_FLEET_SERVER_EXTRA_SANS"),
             "SC3 — manual procedure must document the AH_FLEET_SERVER_EXTRA_SANS \

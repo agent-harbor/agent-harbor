@@ -2558,6 +2558,11 @@ test-fs-snapshots-unit:
 test-zfs-cleanup-scope:
     scripts/tests/test-zfs-cleanup-scope.sh
 
+# Verify that umount-fuse.sh stops only the FUSE host serving the mount point it
+# was given, never every agentharborfs-fuse-host on the machine (Linux only).
+test-umount-fuse-scope:
+    scripts/tests/test-umount-fuse-scope.sh
+
 # Verify complete and inherited ZFS test delegation without mutating host ZFS.
 test-zfs-test-delegation:
     @scripts/tests/test-zfs-test-delegation.sh
