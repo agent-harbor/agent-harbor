@@ -2992,6 +2992,7 @@
     "winapi",
     "wincmd",
     "winfsp",
+    "winfsps",
     "winfstest",
     "winget",
     "winioctl",

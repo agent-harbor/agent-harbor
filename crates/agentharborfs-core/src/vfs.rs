@@ -370,7 +370,22 @@ pub(crate) enum HandleType {
         /// ([`FsCore::readdir_all_with_identities`]); `None` for a listing
         /// of a host directory outside the workspace.
         listed: Option<(BranchId, PathBuf)>,
+        /// The directory was removed while this handle held it: its node is
+        /// kept for the handles that hold it, as a removed file's is
+        /// (`File::deleted`), and goes with the last of them
+        /// ([`FsCore::close`]).
+        deleted: bool,
     },
+}
+
+impl HandleType {
+    /// Whether the object this handle holds lost its last name while the
+    /// handle held it ([`FsCore::mark_handles_deleted`]).
+    fn deleted(&self) -> bool {
+        match self {
+            HandleType::File { deleted, .. } | HandleType::Directory { deleted, .. } => *deleted,
+        }
+    }
 }
 
 /// The entries of a directory handle.
@@ -7940,18 +7955,7 @@ impl FsCore {
     /// node is already detached from every parent and no observer can reach
     /// it via path lookup.
     fn unlink_displaced_after_rename(&self, displaced_id: NodeId) {
-        let mut handles = self.handles.lock().unwrap();
-        let has_open_handles = handles.values().any(|h| h.node_id == displaced_id);
-        if has_open_handles {
-            for handle in handles.values_mut() {
-                if handle.node_id == displaced_id {
-                    if let HandleType::File { deleted, .. } = &mut handle.kind {
-                        *deleted = true;
-                    }
-                }
-            }
-        }
-        drop(handles);
+        let has_open_handles = self.mark_handles_deleted(displaced_id);
         if !has_open_handles {
             let mut nodes = self.nodes.lock().unwrap();
             let nlink = nodes.get(&displaced_id).map(|n| n.nlink).unwrap_or(0);
@@ -11287,7 +11291,7 @@ impl FsCore {
         let mut handles = self.handles.lock().unwrap();
         let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
         let node_id = handle.node_id;
-        let was_deleted = matches!(handle.kind, HandleType::File { deleted: true, .. });
+        let was_deleted = handle.kind.deleted();
 
         handles.remove(&handle_id);
 
@@ -11301,7 +11305,8 @@ impl FsCore {
         }
         drop(locks);
 
-        // If this was the last handle to a deleted file with no remaining links, remove the node
+        // If this was the last handle to a deleted object with no remaining
+        // links, remove the node.
         if was_deleted {
             let remaining_handles = handles.values().any(|h| h.node_id == node_id);
             if !remaining_handles && self.node_link_count(node_id) == 0 {
@@ -12379,6 +12384,7 @@ impl FsCore {
                             position: 0,
                             listing: DirListing::Deferred(DirListingSource::Host(listed_dir)),
                             listed: None,
+                            deleted: false,
                         },
                     };
 
@@ -12449,6 +12455,7 @@ impl FsCore {
                     .effective_vfs_path(path)
                     .ok()
                     .map(|dir| (self.branch_for_process(pid), dir)),
+                deleted: false,
             },
         };
 
@@ -12584,18 +12591,31 @@ impl FsCore {
     /// reads the host's directories); of two first reads racing on one
     /// handle, the listing stored first is the handle's.
     fn take_dir_listing(&self, handle_id: HandleId) -> FsResult<()> {
-        let source = {
+        let (source, node_id) = {
             let handles = self.handles.lock().unwrap();
-            match &handles.get(&handle_id).ok_or(FsError::InvalidArgument)?.kind {
+            let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
+            match &handle.kind {
                 HandleType::Directory {
                     listing: DirListing::Deferred(source),
                     ..
-                } => source.clone(),
+                } => (source.clone(), handle.node_id),
                 HandleType::Directory { .. } => return Ok(()),
                 HandleType::File { .. } => return Err(FsError::InvalidArgument),
             }
         };
-        let entries = self.list_dir_source(&source)?;
+        let entries = match &source {
+            // A branch directory's handle lists its own directory, wherever
+            // it is named now: another open may have renamed it, or removed
+            // it — removed only when empty, it lists nothing, as NTFS lists
+            // a directory a POSIX-semantics delete took the name of.
+            DirListingSource::Branch { branch, pid, path } if node_id != NodeId(0) => {
+                match self.node_path_in_branch(*branch, pid, node_id, path) {
+                    Some(now) => self.list_branch_dir(*branch, pid, &now)?,
+                    None => Vec::new(),
+                }
+            }
+            _ => self.list_dir_source(&source)?,
+        };
         let mut handles = self.handles.lock().unwrap();
         if let Some(Handle {
             kind: HandleType::Directory { listing, .. },
@@ -14501,6 +14521,123 @@ impl FsCore {
         self.attributes_to_stat_data(attrs, Some(node_id), None)
     }
 
+    /// The node of the object the open `handle_id` was made on — the
+    /// object itself, which keeps it whatever is done to its names — or
+    /// `None` for a handle of a directory only the lower layer has, which
+    /// the open made no node for ([`Self::opendir_in_branch`]).
+    fn handle_node(&self, handle_id: HandleId) -> FsResult<Option<NodeId>> {
+        let node_id = self.lookup_node_for_handle(handle_id)?;
+        Ok((node_id != NodeId(0)).then_some(node_id))
+    }
+
+    /// The attributes of the object the open `handle_id` of `branch` was
+    /// made on — opened at `opened_at` — whatever name it has now and
+    /// whether or not it has one.
+    ///
+    /// A program that queries an open queries the object it opened: on
+    /// Windows by handle (`GetFileInformationByHandle`,
+    /// `NtQueryInformationFile`), which an object whose name another open
+    /// took with a POSIX-semantics delete or a rename still answers on the
+    /// host
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>).
+    /// Looking `opened_at` up again — what the WinFsp adapter did until
+    /// 2026-10-09 — fails for an object that lost its name and answers for
+    /// another object once something else has it. A lower-layer directory
+    /// the open made no node for is looked up at `opened_at`.
+    pub fn getattr_by_handle(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        handle_id: HandleId,
+        opened_at: &Path,
+    ) -> FsResult<Attributes> {
+        match self.handle_node(handle_id)? {
+            Some(node_id) => {
+                self.refresh_node_backing_size_if_passthrough(node_id);
+                self.get_node_attributes(node_id)
+            }
+            None => self.getattr_in_branch(branch, pid, opened_at),
+        }
+    }
+
+    /// Set the times of the object the open `handle_id` of `branch` was made
+    /// on — opened at `opened_at` — whatever name it has now and whether or
+    /// not it has one ([`Self::getattr_by_handle`]).
+    pub fn set_times_by_handle(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        handle_id: HandleId,
+        opened_at: &Path,
+        times: FileTimes,
+    ) -> FsResult<()> {
+        match self.handle_node(handle_id)? {
+            Some(node_id) => {
+                self.update_node_times(node_id, times);
+                Ok(())
+            }
+            None => self.set_times_in_branch(branch, pid, opened_at, times),
+        }
+    }
+
+    /// The name the object the open `handle_id` of `branch` was made on —
+    /// opened at `opened_at` — has in the branch now, or `None` when it has
+    /// none (another open removed it, or renamed another object onto its
+    /// name). `opened_at` when it still names the object, which is the
+    /// usual case and costs one lookup; otherwise the branch's tree is
+    /// searched for the object ([`Self::node_path_in_branch`]).
+    pub fn handle_path_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        handle_id: HandleId,
+        opened_at: &Path,
+    ) -> FsResult<Option<PathBuf>> {
+        Ok(match self.handle_node(handle_id)? {
+            Some(node_id) => self.node_path_in_branch(branch, pid, node_id, opened_at),
+            None => Some(opened_at.to_path_buf()),
+        })
+    }
+
+    /// The name `node_id` has in `branch` now: `last_known` when that still
+    /// names it, else the first name a walk of the branch's tree finds for
+    /// it; `None` when no name in the branch leads to it.
+    fn node_path_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        node_id: NodeId,
+        last_known: &Path,
+    ) -> Option<PathBuf> {
+        let user_opt = self.user_for_process(pid);
+        if matches!(
+            self.resolve_path_impl(branch, last_known, user_opt),
+            Ok((found, _)) if found == node_id
+        ) {
+            return Some(last_known.to_path_buf());
+        }
+        let root = self.branches.lock().unwrap().get(&branch)?.root_id;
+        let root_path = PathBuf::from("/");
+        if root == node_id {
+            return Some(root_path);
+        }
+        let nodes = self.nodes.lock().unwrap();
+        let mut pending = vec![(root, root_path)];
+        while let Some((dir_id, dir_path)) = pending.pop() {
+            let Some(NodeKind::Directory { children }) = nodes.get(&dir_id).map(|n| &n.kind) else {
+                continue;
+            };
+            for (name, &child) in children {
+                let child_path = dir_path.join(name);
+                if child == node_id {
+                    return Some(child_path);
+                }
+                pending.push((child, child_path));
+            }
+        }
+        None
+    }
+
     /// Get file status (fstatat) relative to a directory file descriptor
     pub fn fstatat(&self, pid: &PID, path: &Path, flags: u32) -> FsResult<StatData> {
         // Now that path resolution is done client-side, this just calls stat/lstat with resolved path
@@ -16370,14 +16507,26 @@ impl FsCore {
     /// `branch` now? Answers exactly what it would, without changing
     /// anything — see [`FsCore::check_rmdir`] for why a caller asks first.
     pub fn check_rmdir_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+        self.copy_up_lower_object_in_branch(branch, pid, path)?;
         self.plan_rmdir_in_branch(branch, pid, path).map(|_| ())
     }
 
     /// Remove a directory in a specific branch
     pub fn rmdir_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
+        self.copy_up_lower_object_in_branch(branch, pid, path)?;
         let (node_id, parent_id, name) = self.plan_rmdir_in_branch(branch, pid, path)?;
         self.unlink_child_from_parent(parent_id, &name);
-        self.nodes.lock().unwrap().remove(&node_id);
+        // A directory held open stays the object of the opens that hold it
+        // (its node goes with the last of them, `Self::close`): until
+        // 2026-10-09 its node was dropped here, and every query and listing
+        // through such an open failed `NotFound`.
+        if self.mark_handles_deleted(node_id) {
+            if let Some(node) = self.nodes.lock().unwrap().get_mut(&node_id) {
+                node.nlink = 0;
+            }
+        } else {
+            self.nodes.lock().unwrap().remove(&node_id);
+        }
         self.branch_object_left(branch, path, None);
 
         #[cfg(feature = "events")]
@@ -16425,7 +16574,24 @@ impl FsCore {
     /// Unlink a file in a specific branch
     pub fn unlink_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
         let user_opt = self.user_for_process(pid);
-        let (node_id, parent_info) = self.resolve_path_impl(branch, path, user_opt)?;
+        let (node_id, parent_info) = match self.resolve_path_impl(branch, path, user_opt) {
+            // A file only the lower layer has: the branch takes the name
+            // (a whiteout), and the lower object is left as the host has it.
+            // Until 2026-10-09 this was `NotFound`.
+            Err(FsError::NotFound) if self.lower_visible_in_branch(branch, path) => {
+                let attrs = self.lower_stat_in_branch(branch, path)?;
+                if attrs.is_dir && !attrs.is_symlink {
+                    return Err(FsError::IsADirectory);
+                }
+                self.branch_object_left(branch, path, None);
+                #[cfg(feature = "events")]
+                self.emit_event(EventKind::Removed {
+                    path: path.to_string_lossy().to_string(),
+                });
+                return Ok(());
+            }
+            other => other?,
+        };
 
         let Some((parent_id, name)) = parent_info else {
             return Err(FsError::InvalidArgument); // Can't unlink root
@@ -16441,20 +16607,8 @@ impl FsCore {
         }
         self.check_dir_permissions(pid, parent_id, Some(&node))?;
 
-        let mut handles = self.handles.lock().unwrap();
-        let has_open_handles = handles.values().any(|h| h.node_id == node_id);
+        let has_open_handles = self.mark_handles_deleted(node_id);
         let remaining_links = self.decrement_link_count(node_id);
-
-        if has_open_handles {
-            for handle in handles.values_mut() {
-                if handle.node_id == node_id {
-                    if let HandleType::File { deleted, .. } = &mut handle.kind {
-                        *deleted = true;
-                    }
-                }
-            }
-        }
-        drop(handles);
 
         let (sec, nsec) = FsCore::current_time_components();
         {
@@ -16469,6 +16623,11 @@ impl FsCore {
         }
 
         self.unlink_child_from_parent(parent_id, &name);
+        // The lower layer's object at the name is gone from the branch too,
+        // as `rmdir_in_branch` and a rename leave it: until 2026-10-09 a file
+        // of the lower layer removed through the WinFsp volume read as
+        // present again once its copy's node was unlinked.
+        self.branch_object_left(branch, path, None);
 
         #[cfg(feature = "events")]
         self.emit_event(EventKind::Removed {
@@ -16476,6 +16635,77 @@ impl FsCore {
         });
 
         Ok(())
+    }
+
+    /// Give `branch` a node of its own for the lower-layer object at `path`
+    /// when it has none — a directory the branch has not changed, which an
+    /// open of it does not copy up ([`Self::opendir_in_branch`]) — so it can
+    /// be removed or renamed; nothing when the branch has a node there or
+    /// no object at all. The handles opened on the directory before it had a
+    /// node take the node ([`Self::adopt_lower_dir_handles`]), so they keep
+    /// their object through what follows.
+    ///
+    /// Until 2026-10-09 removing or renaming such a directory through the
+    /// WinFsp volume failed `NotFound`.
+    fn copy_up_lower_object_in_branch(
+        &self,
+        branch: BranchId,
+        pid: &PID,
+        path: &Path,
+    ) -> FsResult<()> {
+        let user_opt = self.user_for_process(pid);
+        match self.resolve_path_impl(branch, path, user_opt.clone()) {
+            Err(FsError::NotFound)
+                if self.lower_visible_in_branch(branch, path)
+                    && self.lower_stat_in_branch(branch, path).is_ok() =>
+            {
+                self.copy_up_for_move(branch, pid, path)?;
+                let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
+                self.adopt_lower_dir_handles(branch, path, node_id);
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Bind every handle of `branch` opened on the lower-layer directory at
+    /// `path` while the branch had no node for it ([`NodeId`] 0) to
+    /// `node_id`, the node the branch now has for it.
+    fn adopt_lower_dir_handles(&self, branch: BranchId, path: &Path, node_id: NodeId) {
+        let key = self.whiteout_key(path);
+        let mut handles = self.handles.lock().unwrap();
+        for handle in handles.values_mut().filter(|h| h.node_id == NodeId(0)) {
+            if let HandleType::Directory {
+                listed: Some((listed_branch, listed_path)),
+                ..
+            } = &handle.kind
+            {
+                if *listed_branch == branch && self.whiteout_key(listed_path) == key {
+                    handle.node_id = node_id;
+                }
+            }
+        }
+    }
+
+    /// Mark every open handle of `node_id` as holding an object that lost a
+    /// name ([`HandleType::deleted`]), so the last of them to close removes
+    /// the node when no name is left ([`Self::close`]); whether any handle
+    /// holds it. A removed object stays the object of every open that holds
+    /// it, as on POSIX file systems and on NTFS with POSIX-semantics deletes
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>):
+    /// those opens read, write and query it until they close.
+    fn mark_handles_deleted(&self, node_id: NodeId) -> bool {
+        let mut handles = self.handles.lock().unwrap();
+        let mut held = false;
+        for handle in handles.values_mut().filter(|h| h.node_id == node_id) {
+            held = true;
+            match &mut handle.kind {
+                HandleType::File { deleted, .. } | HandleType::Directory { deleted, .. } => {
+                    *deleted = true;
+                }
+            }
+        }
+        held
     }
 
     /// Rename a file/directory in a specific branch
@@ -16499,6 +16729,7 @@ impl FsCore {
         new: &Path,
         how: RenameReplace,
     ) -> FsResult<()> {
+        self.copy_up_lower_object_in_branch(branch, pid, old)?;
         let user_opt = self.user_for_process(pid);
         let (old_node_id, old_parent_info) =
             self.resolve_path_impl(branch, old, user_opt.clone())?;
@@ -17234,6 +17465,7 @@ impl FsCore {
                     path: path.to_path_buf(),
                 }),
                 listed: Some((branch, path.to_path_buf())),
+                deleted: false,
             },
         };
 

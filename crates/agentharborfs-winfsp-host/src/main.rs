@@ -397,9 +397,14 @@ impl PassthroughPath {
 #[derive(Debug)]
 struct FileContext {
     handle_id: Option<HandleId>,
+    /// The name the object was opened by. WinFsp hands every callback that
+    /// acts on a name the object's current one (`Cleanup`, `SetDelete`,
+    /// `Rename`); what acts on the object itself — a query, a time change,
+    /// a listing — acts on the open's object (`handle_id`), which another
+    /// open may have renamed or taken the name of since
+    /// ([`AgentHarborFsWinFsp::branch_open`]).
     path: String,
     is_dir: bool,
-    pending_delete: Mutex<bool>,
     /// Set when this handle names a **link node of the branch itself**
     /// (opened with `FILE_OPEN_REPARSE_POINT`): there is no `FsCore` handle
     /// (`handle_id` is `None`), the object is the link — its data reads as
@@ -1789,6 +1794,75 @@ impl AgentHarborFsWinFsp {
     }
 
     /// The `ResolvedPath` a handle's (or callback's) virtual path names.
+    /// Remove the object of `context` — a branch or workspace object — by
+    /// `name`, the name WinFsp reports it by at the cleanup that carries its
+    /// delete (`FspCleanupDelete`).
+    ///
+    /// WinFsp's contract is that the delete is made there
+    /// (<https://github.com/winfsp/winfsp/blob/master/inc/winfsp/winfsp.h>,
+    /// `Cleanup`: "Deletion should happen during Cleanup with the
+    /// FspCleanupDelete flag set"), and with POSIX semantics that cleanup is
+    /// the deleting open's own while other opens hold the object, whose name
+    /// must be gone when the program's `CloseHandle` returns. Until
+    /// 2026-10-09 the adapter made it at that open's `Close`, which WinFsp
+    /// sends once the last reference to the file object goes — later, and
+    /// by the name the open was made by, which another open may have renamed
+    /// since. The opens that still hold the object keep it: the core keeps a
+    /// removed object's node for the handles that hold it.
+    fn remove_at_cleanup(&self, context: &FileContext, name: &str) {
+        match self.resolve_context_path(name) {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                // Deleting a link removes the link, never its target; a link
+                // node is no directory node even when it is a directory link.
+                let is_link = self.core.link_query_in_branch(branch_id, &pid, &branch_path).is_ok();
+                let result = if context.is_dir && !is_link {
+                    self.core.rmdir_in_branch(branch_id, &pid, &branch_path)
+                } else {
+                    self.core.unlink_in_branch(branch_id, &pid, &branch_path)
+                };
+                if let Err(err) = result {
+                    error!(?err, "delete-on-close failed");
+                }
+            }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                let result = if context.is_dir {
+                    self.core.rmdir(&pid, &ws_path)
+                } else {
+                    self.core.unlink(&pid, &ws_path)
+                };
+                if let Err(err) = result {
+                    error!(?err, "delete-on-close failed");
+                }
+            }
+            // Ghost dirs, branch container, root, control dir: no
+            // backing entry to delete.
+            _ => {}
+        }
+    }
+
+    /// The core handle an open of a branch object holds its object by —
+    /// `None` for a link node opened as itself and every open with no core
+    /// handle.
+    ///
+    /// What a program does through an open acts on the object it opened,
+    /// wherever that object is named now and whether or not it still has a
+    /// name: on NTFS an open whose object another open renamed, removed with
+    /// POSIX semantics, or replaced by renaming another file onto its name
+    /// with POSIX semantics, goes on reading, writing and querying that
+    /// object until it is closed
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>).
+    /// The core keeps the object's node for the handles that hold it, so the
+    /// adapter asks for it by this handle (`FsCore::getattr_by_handle`,
+    /// `set_times_by_handle`, `handle_path_in_branch`) instead of looking up
+    /// the name the open was made by again, which until 2026-10-09 failed
+    /// for an object that had lost its name and answered for whatever had
+    /// taken it.
+    fn branch_open(context: &FileContext) -> Option<HandleId> {
+        context.handle_id.filter(|_| !context.link_node)
+    }
+
     fn resolve_context_path(&self, context_path: &str) -> ResolvedPath {
         let virtual_path = PathBuf::from(if context_path.starts_with('\\') {
             context_path.to_string()
@@ -2353,13 +2427,14 @@ impl AgentHarborFsWinFsp {
         Self::map_fs_error(err)
     }
 
-    /// May the directory behind `context` be removed? Asked by `set_delete`
+    /// May the directory `name` — the name WinFsp reports the open's
+    /// directory by now — be removed? Asked by `set_delete`
     /// when a delete disposition is set on a directory handle
     /// (`FileDispositionInformation{,Ex}`): NTFS refuses the disposition of a
     /// non-empty directory at that call with `STATUS_DIRECTORY_NOT_EMPTY`
     /// (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>),
-    /// and `close`, which makes the removal, cannot report one. Answers for
-    /// exactly the removal `close` makes: a branch directory
+    /// and `cleanup`, which makes the removal, cannot report one. Answers for
+    /// exactly the removal `cleanup` makes: a branch directory
     /// (`FsCore::check_rmdir_in_branch`; a link node is removed itself, so
     /// it is not asked about) or a workspace directory
     /// (`FsCore::check_rmdir`) — the rule `rmdir` applies, in the branch's
@@ -2368,10 +2443,10 @@ impl AgentHarborFsWinFsp {
     /// host's, set on the host directory, which judges it itself.
     ///
     /// WinFsp does not call `SetDelete` for an open with
-    /// `FILE_DELETE_ON_CLOSE`; such a directory is judged by `close` alone,
+    /// `FILE_DELETE_ON_CLOSE`; such a directory is judged by `cleanup` alone,
     /// which keeps a non-empty one, as NTFS does.
-    fn check_directory_removal(&self, context: &FileContext) -> WinFspResult<()> {
-        let result = match self.resolve_context_path(&context.path) {
+    fn check_directory_removal(&self, name: &str) -> WinFspResult<()> {
+        let result = match self.resolve_context_path(name) {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 let pid = self.get_client_pid();
                 if self.core.link_query_in_branch(branch_id, &pid, &branch_path).is_ok() {
@@ -3288,7 +3363,6 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     handle_id: None,
                     path: file_name.to_string_lossy(),
                     is_dir: true,
-                    pending_delete: Mutex::new(false),
                     link_node: false,
                     passthrough: None,
                     // The mount's own namespace, which no sandboxed program
@@ -3305,7 +3379,6 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     handle_id: None,
                     path: file_name.to_string_lossy(),
                     is_dir: true,
-                    pending_delete: Mutex::new(false),
                     link_node: false,
                     passthrough: None,
                     index_number,
@@ -3326,7 +3399,6 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                         handle_id: None,
                         path: file_name.to_string_lossy(),
                         is_dir: true,
-                        pending_delete: Mutex::new(false),
                         link_node: false,
                         passthrough: None,
                         index_number,
@@ -3347,7 +3419,6 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     handle_id: Some(handle_id),
                     path: file_name.to_string_lossy(),
                     is_dir: true,
-                    pending_delete: Mutex::new(false),
                     link_node: false,
                     passthrough: None,
                     index_number,
@@ -3375,7 +3446,6 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                         handle_id: None,
                         path: file_name.to_string_lossy(),
                         is_dir,
-                        pending_delete: Mutex::new(false),
                         link_node: true,
                         passthrough: None,
                         index_number,
@@ -3408,7 +3478,6 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     handle_id: Some(handle_id),
                     path: file_name.to_string_lossy(),
                     is_dir: attrs.is_dir,
-                    pending_delete: Mutex::new(false),
                     link_node: false,
                     passthrough: None,
                     index_number,
@@ -3479,7 +3548,6 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     handle_id: None,
                     path: file_name.to_string_lossy(),
                     is_dir,
-                    pending_delete: Mutex::new(false),
                     link_node: false,
                     passthrough: Some(passthrough),
                     index_number: meta.file_index,
@@ -3493,7 +3561,6 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     handle_id: None,
                     path: file_name.to_string_lossy(),
                     is_dir: false,
-                    pending_delete: Mutex::new(false),
                     link_node: false,
                     passthrough: None,
                     index_number: 0,
@@ -3523,7 +3590,6 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     handle_id: Some(handle_id),
                     path: file_name.to_string_lossy(),
                     is_dir: attrs.is_dir,
-                    pending_delete: Mutex::new(false),
                     link_node: false,
                     passthrough: None,
                     // The mount's default workspace, outside every branch: no
@@ -3608,7 +3674,6 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     handle_id: Some(handle_id),
                     path: file_name.to_string_lossy(),
                     is_dir: attrs.is_dir,
-                    pending_delete: Mutex::new(false),
                     link_node: false,
                     passthrough: None,
                     index_number,
@@ -3642,7 +3707,6 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     handle_id: Some(handle_id),
                     path: file_name.to_string_lossy(),
                     is_dir: attrs.is_dir,
-                    pending_delete: Mutex::new(false),
                     link_node: false,
                     passthrough: None,
                     index_number: 0,
@@ -3693,7 +3757,6 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     handle_id: None,
                     path: file_name.to_string_lossy(),
                     is_dir: is_dir_create,
-                    pending_delete: Mutex::new(false),
                     link_node: false,
                     passthrough: Some(PassthroughContext::carveout(
                         host,
@@ -3829,7 +3892,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
     /// then the object is delete-pending while another open holds it. Every
     /// other object is removed at the `close` of the open whose cleanup
     /// carried the delete.
-    fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
+    fn cleanup(&self, context: &Self::FileContext, file_name: Option<&U16CStr>, flags: u32) {
         let _t = op_counters::timed(op_counters::Op::Cleanup);
         op_counters::record(op_counters::Op::Cleanup);
         let delete = FspCleanupFlags::FspCleanupDelete.is_flagged(flags);
@@ -3840,9 +3903,10 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             return;
         }
         if delete {
-            if let Ok(mut pending) = context.pending_delete.lock() {
-                *pending = true;
-            }
+            // The name WinFsp reports the object by now: another open may
+            // have renamed it since this one opened it.
+            let name = file_name.map(U16CStr::to_string_lossy);
+            self.remove_at_cleanup(context, name.as_deref().unwrap_or(&context.path));
         }
     }
 
@@ -3855,44 +3919,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 error!(?err, "failed to close handle");
             }
         }
-
-        let pending_delete = context.pending_delete.lock().map(|p| *p).unwrap_or(false);
-        // A carve-out object's delete was made at its cleanup; its host
-        // handles close with the context.
-        if !pending_delete || context.passthrough.is_some() {
-            return;
-        }
-
-        match self.resolve_context_path(&context.path) {
-            ResolvedPath::BranchPath(branch_id, branch_path) => {
-                let pid = self.get_client_pid();
-                // Deleting a link removes the link, never its target; a link
-                // node is no directory node even when it is a directory link.
-                let is_link = self.core.link_query_in_branch(branch_id, &pid, &branch_path).is_ok();
-                let result = if context.is_dir && !is_link {
-                    self.core.rmdir_in_branch(branch_id, &pid, &branch_path)
-                } else {
-                    self.core.unlink_in_branch(branch_id, &pid, &branch_path)
-                };
-                if let Err(err) = result {
-                    error!(?err, "delete-on-close failed");
-                }
-            }
-            ResolvedPath::WorkspacePath(ws_path) => {
-                let pid = self.get_client_pid();
-                let result = if context.is_dir {
-                    self.core.rmdir(&pid, &ws_path)
-                } else {
-                    self.core.unlink(&pid, &ws_path)
-                };
-                if let Err(err) = result {
-                    error!(?err, "delete-on-close failed");
-                }
-            }
-            // Ghost dirs, branch container, root, control dir: no
-            // backing entry to delete.
-            _ => {}
-        }
+        // Every delete was made at the cleanup that carried it; a carve-out
+        // open's host handles close with the context.
     }
 
     fn flush(
@@ -4018,10 +4046,13 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             }
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 let pid = self.get_client_pid();
-                let attrs = self
-                    .core
-                    .getattr_in_branch(branch_id, &pid, &branch_path)
-                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                let attrs = match Self::branch_open(context) {
+                    Some(handle) => {
+                        self.core.getattr_by_handle(branch_id, &pid, handle, &branch_path)
+                    }
+                    None => self.core.getattr_in_branch(branch_id, &pid, &branch_path),
+                }
+                .map_err(AgentHarborFsWinFsp::map_fs_error)?;
                 *file_info = self.branch_file_info(branch_id, &pid, &branch_path, &attrs);
                 file_info.index_number = context.index_number;
                 Ok(())
@@ -4262,9 +4293,17 @@ impl FileSystemContext for AgentHarborFsWinFsp {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
                 let handle =
                     context.handle_id.ok_or(FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
+                // The directory the handle lists is its own, wherever it is
+                // named now (the core lists it so); its entries' identities
+                // are asked for there. One another open removed lists nothing.
+                let pid = self.get_client_pid();
+                let listed_at = self
+                    .core
+                    .handle_path_in_branch(branch_id, &pid, handle, &branch_path)
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
                 self.list_branch_path(
                     handle,
-                    Some((branch_id, &branch_path)),
+                    listed_at.as_deref().map(|dir| (branch_id, dir)),
                     &context.listing_index_numbers,
                     marker,
                     buffer,
@@ -4282,7 +4321,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
     fn set_delete(
         &self,
         context: &Self::FileContext,
-        _file_name: &U16CStr,
+        file_name: &U16CStr,
         delete_file: bool,
     ) -> WinFspResult<()> {
         let _t = op_counters::timed(op_counters::Op::SetDelete);
@@ -4315,7 +4354,9 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 .map_err(FspError::NTSTATUS);
         }
         if delete_file && context.is_dir {
-            self.check_directory_removal(context)?;
+            // By the name WinFsp reports it by now: another open may have
+            // renamed it since this one opened it.
+            self.check_directory_removal(&file_name.to_string_lossy())?;
         }
         // Nothing is marked on the open: WinFsp keeps the delete with its
         // file node, as NTFS keeps it with the object, and reports it at the
@@ -4430,10 +4471,15 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         // omits.
         let current =
             match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
-                ResolvedPath::BranchPath(branch_id, ref branch_path) => self
-                    .core
-                    .getattr_in_branch(branch_id, &pid, branch_path)
-                    .map_err(AgentHarborFsWinFsp::map_fs_error)?,
+                ResolvedPath::BranchPath(branch_id, ref branch_path) => {
+                    match Self::branch_open(context) {
+                        Some(handle) => {
+                            self.core.getattr_by_handle(branch_id, &pid, handle, branch_path)
+                        }
+                        None => self.core.getattr_in_branch(branch_id, &pid, branch_path),
+                    }
+                    .map_err(AgentHarborFsWinFsp::map_fs_error)?
+                }
                 ResolvedPath::WorkspacePath(ref ws_path) => {
                     self.core.getattr(&pid, ws_path).map_err(AgentHarborFsWinFsp::map_fs_error)?
                 }
@@ -4489,9 +4535,17 @@ impl FileSystemContext for AgentHarborFsWinFsp {
 
         match resolve_winfsp_path(&virtual_path, |id| self.branch_prefix_components(id)) {
             ResolvedPath::BranchPath(branch_id, branch_path) => {
-                self.core
-                    .set_times_in_branch(branch_id, &pid, &branch_path, new_times)
-                    .map_err(AgentHarborFsWinFsp::map_fs_error)?;
+                match Self::branch_open(context) {
+                    Some(handle) => self.core.set_times_by_handle(
+                        branch_id,
+                        &pid,
+                        handle,
+                        &branch_path,
+                        new_times,
+                    ),
+                    None => self.core.set_times_in_branch(branch_id, &pid, &branch_path, new_times),
+                }
+                .map_err(AgentHarborFsWinFsp::map_fs_error)?;
             }
             ResolvedPath::WorkspacePath(ws_path) => {
                 self.core
@@ -4547,8 +4601,24 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 ResolvedPath::BranchPath(new_branch, new_rel),
             ) if old_branch == new_branch => {
                 let pid = self.get_client_pid();
+                // The rename is the open's, of the object it holds: by the
+                // name that object has now, and refused for one that has
+                // none — removed with POSIX semantics, or replaced by another
+                // file renamed onto its name — as NTFS refuses it
+                // (`ERROR_ACCESS_DENIED`, the object reading delete-pending,
+                // measured with `drive_alias_probe surviving-handle`). Until
+                // 2026-10-09 the name WinFsp gave was renamed, which then
+                // named the file that had replaced the open's object.
+                let source = match Self::branch_open(context) {
+                    Some(handle) => self
+                        .core
+                        .handle_path_in_branch(old_branch, &pid, handle, &old_rel)
+                        .map_err(AgentHarborFsWinFsp::map_fs_error)?
+                        .ok_or(FspError::NTSTATUS(STATUS_DELETE_PENDING))?,
+                    None => old_rel,
+                };
                 self.core
-                    .rename_in_branch_with(old_branch, &pid, &old_rel, &new_rel, how)
+                    .rename_in_branch_with(old_branch, &pid, &source, &new_rel, how)
                     .map_err(AgentHarborFsWinFsp::map_fs_error)
             }
             (ResolvedPath::WorkspacePath(old_ws), ResolvedPath::WorkspacePath(new_ws)) => {
@@ -7803,7 +7873,6 @@ mod reparse_point_tests {
                 handle_id: None,
                 path: self.virtual_name(host),
                 is_dir: true,
-                pending_delete: Mutex::new(false),
                 link_node: false,
                 passthrough: Some(PassthroughContext {
                     host_path: host.to_path_buf(),
@@ -8029,7 +8098,6 @@ mod reparse_point_tests {
             handle_id: None,
             path: f.virtual_name(&link),
             is_dir: true,
-            pending_delete: Mutex::new(false),
             link_node: false,
             passthrough: None,
             index_number: 0,
@@ -8101,7 +8169,6 @@ mod reparse_point_tests {
             handle_id: None,
             path: f.virtual_name(&link),
             is_dir: true,
-            pending_delete: Mutex::new(false),
             link_node: true,
             passthrough: None,
             index_number: 0,
@@ -9075,16 +9142,15 @@ mod delete_disposition_tests {
     //! refuses the disposition of a directory that is not empty at that call
     //! with `STATUS_DIRECTORY_NOT_EMPTY`
     //! (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>),
-    //! and the removal `Close` makes later cannot report a failure. Until
+    //! and the removal `Cleanup` makes later cannot report a failure. Until
     //! 2026-10-06 `SetDelete` did not look: a non-empty workspace directory's
     //! disposition succeeded, and the close then kept it
     //! (`issues/2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted.md`).
     //!
-    //! The check answers as the removal `Close` makes would: for a branch
-    //! path that is `rmdir_in_branch`, which cannot yet remove a directory
-    //! only the lower layer has
-    //! (`issues/2026-10-06-the-branch-explicit-entry-points-cannot-delete-a-host-only-file-or-directory.org`),
-    //! so these cases use directories made in the branch.
+    //! The check answers as the removal `Cleanup` makes would: for a branch
+    //! path that is `rmdir_in_branch`, which since 2026-10-09 also removes a
+    //! directory only the lower layer has (it gives the branch a node for it
+    //! first).
     use super::overwrite_tests::{Fixture, fixture, with_open_file_info};
     use super::*;
 
@@ -9333,5 +9399,127 @@ mod delete_disposition_tests {
             matches!(f.open(&file, FILE_READ_DATA), Err(FspError::NTSTATUS(s)) if s == STATUS_OBJECT_NAME_NOT_FOUND),
             "the object is gone from the branch after the last close"
         );
+    }
+
+    /// Create the branch file `host` holding `content`, and release it.
+    fn made_with(f: &Fixture, host: &Path, content: &[u8]) {
+        let context = create(f, host, false);
+        f.host
+            .write(&context, content, 0, false, false, &mut FileInfo::default())
+            .expect("write");
+        release(f, context, 0);
+    }
+
+    /// The size `GetFileInfo` reports through `context`.
+    fn size_through(f: &Fixture, context: &FileContext) -> u64 {
+        let mut info = FileInfo::default();
+        f.host
+            .get_file_info(context, &mut info)
+            .unwrap_or_else(|e| panic!("GetFileInfo through the open: {e:?}"));
+        info.file_size
+    }
+
+    /// An open keeps its object once another open takes the name with
+    /// POSIX semantics, which WinFsp reports with `FspCleanupDelete` at the
+    /// deleting open's own cleanup: the name goes there — before that open's
+    /// `Close` — and the surviving open still queries, writes and times its
+    /// object (`Local-Sandboxing-on-Windows.md` § 5.8). Until 2026-10-09 the
+    /// name went at the deleting open's `Close`, and the surviving open's
+    /// queries looked the name up and failed `STATUS_OBJECT_NAME_NOT_FOUND`.
+    #[test]
+    fn an_open_keeps_its_object_once_a_posix_delete_takes_its_name() {
+        let f = fixture();
+        let file = f.workspace.join("survivor.txt");
+        made_with(&f, &file, b"SURVIVOR");
+        let survivor = f.open(&file, FILE_READ_DATA | FILE_WRITE_DATA).expect("the surviving open");
+        let marker = f.open(&file, DELETE_ACCESS).expect("the deleting open");
+        f.host
+            .set_delete(&marker, &f.branch_name(&file), true)
+            .expect("the disposition");
+        f.host.cleanup(
+            &marker,
+            Some(&f.branch_name(&file)),
+            FspCleanupFlags::FspCleanupDelete as u32,
+        );
+        assert!(
+            matches!(f.open(&file, FILE_READ_DATA), Err(FspError::NTSTATUS(s)) if s == STATUS_OBJECT_NAME_NOT_FOUND),
+            "the name is gone at the deleting open's cleanup"
+        );
+        assert_eq!(
+            size_through(&f, &survivor),
+            8,
+            "the surviving open queries its object"
+        );
+        let mut info = FileInfo::default();
+        f.host
+            .write(&survivor, b"+w", 8, false, false, &mut info)
+            .expect("the surviving open writes its object");
+        assert_eq!(info.file_size, 10);
+        f.host
+            .set_basic_info(&survivor, 0, 0, 0, 132_539_328_000_000_000, 0, &mut info)
+            .expect("the surviving open sets its object's times");
+        assert_eq!(info.last_write_time, 132_539_328_000_000_000);
+        f.host.close(marker);
+        release(&f, survivor, 0);
+        assert!(
+            matches!(f.open(&file, FILE_READ_DATA), Err(FspError::NTSTATUS(s)) if s == STATUS_OBJECT_NAME_NOT_FOUND),
+            "still gone once every open is closed"
+        );
+    }
+
+    /// An open whose object another open renamed queries it at its new
+    /// name; one whose object another file replaced queries its own object,
+    /// not the replacement, and a rename through it is refused as NTFS
+    /// refuses it, leaving the replacement its name. Until 2026-10-09 the
+    /// first failed `STATUS_OBJECT_NAME_NOT_FOUND`, the second answered for
+    /// the replacement and renamed it.
+    #[test]
+    fn an_open_follows_its_object_through_a_rename_or_a_replace() {
+        let f = fixture();
+        let moved = f.workspace.join("moved.txt");
+        made_with(&f, &moved, b"MOVED");
+        let follower = f.open(&moved, FILE_READ_DATA).expect("the open of the moved file");
+        let mover = f.open(&moved, DELETE_ACCESS).expect("the renaming open");
+        let elsewhere = f.workspace.join("elsewhere.txt");
+        f.host
+            .rename(
+                &mover,
+                &f.branch_name(&moved),
+                &f.branch_name(&elsewhere),
+                false,
+            )
+            .expect("rename");
+        release(&f, mover, 0);
+        assert_eq!(size_through(&f, &follower), 5, "queried at its new name");
+        release(&f, follower, 0);
+
+        let old = f.workspace.join("old.txt");
+        let other = f.workspace.join("other.txt");
+        made_with(&f, &old, b"OLD");
+        made_with(&f, &other, b"REPLACEMENT");
+        let survivor = f.open(&old, FILE_READ_DATA | DELETE_ACCESS).expect("the surviving open");
+        let replacer = f.open(&other, DELETE_ACCESS).expect("the replacing open");
+        f.host
+            .rename(
+                &replacer,
+                &f.branch_name(&other),
+                &f.branch_name(&old),
+                true,
+            )
+            .expect("replace");
+        release(&f, replacer, 0);
+        assert_eq!(size_through(&f, &survivor), 3, "the open's own object");
+        let renamed = f.workspace.join("renamed.txt");
+        assert!(
+            matches!(
+                f.host.rename(&survivor, &f.branch_name(&old), &f.branch_name(&renamed), false),
+                Err(FspError::NTSTATUS(s)) if s == STATUS_DELETE_PENDING
+            ),
+            "a rename through an open whose object has no name is refused"
+        );
+        let replacement = f.open(&old, FILE_READ_DATA).expect("the replacement keeps the name");
+        assert_eq!(size_through(&f, &replacement), 11);
+        release(&f, replacement, 0);
+        release(&f, survivor, 0);
     }
 }
