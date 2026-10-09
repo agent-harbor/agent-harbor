@@ -7917,10 +7917,28 @@ impl CreateFeedbackRequest {
             }
         }
 
-        if let Some(attachments) = &self.attachments {
-            for attachment in attachments {
-                if attachment.src.trim().is_empty() {
-                    return Err("Feedback attachment src cannot be empty".to_string());
+        // Attachment ids are what annotations name, so they must be usable and
+        // unambiguous across the whole request: a variant comparison puts each
+        // candidate's attachments under a different option, and a duplicated
+        // id would let a mark on one candidate resolve to another.
+        let mut seen_ids = std::collections::HashSet::new();
+        for (attachment, _) in
+            request_attachments_with_owner(self.attachments.as_deref(), self.options.as_deref())
+        {
+            if attachment.src.trim().is_empty() {
+                return Err("Feedback attachment src cannot be empty".to_string());
+            }
+            if let Some(id) = &attachment.id {
+                if id.trim().is_empty() {
+                    return Err("Feedback attachment id cannot be empty".to_string());
+                }
+                if id.chars().count() > MAX_ATTACHMENT_ID_CHARS {
+                    return Err(format!(
+                        "Feedback attachment id exceeds {MAX_ATTACHMENT_ID_CHARS} characters"
+                    ));
+                }
+                if !seen_ids.insert(id.as_str()) {
+                    return Err(format!("Duplicate feedback attachment id: {id}"));
                 }
             }
         }
@@ -7962,6 +7980,11 @@ pub enum FeedbackAttachmentType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct FeedbackAttachment {
+    /// Stable identifier annotations use to name this attachment
+    /// (`FeedbackAnnotation::attachment_id`). Unique within one request. When
+    /// absent, the attachment is addressed by its `src`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Attachment kind.
     #[serde(rename = "type")]
     pub attachment_type: FeedbackAttachmentType,
@@ -7976,6 +7999,501 @@ pub struct FeedbackAttachment {
     /// Optional caption for display.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
+}
+
+impl FeedbackAttachment {
+    /// The key annotations use to address this attachment: its `id` when the
+    /// agent supplied one, otherwise its `src`.
+    pub fn annotation_key(&self) -> &str {
+        self.id.as_deref().unwrap_or(&self.src)
+    }
+
+    /// Whether a user may annotate this attachment.
+    ///
+    /// `specs/Agent-Feedback.md` § "Annotations" admits images and rendered
+    /// HTML (`url`). A video has no single frame a mark could refer to.
+    pub fn is_annotatable(&self) -> bool {
+        matches!(
+            self.attachment_type,
+            FeedbackAttachmentType::Image | FeedbackAttachmentType::Url
+        )
+    }
+
+    /// The reference frame, in CSS pixels, that annotation coordinates on a
+    /// rendered-HTML (`url`) attachment are fractions of.
+    ///
+    /// Rendered HTML has no intrinsic size, so `specs/Agent-Feedback.md`
+    /// § "Coordinate contract" makes its `width` x `height` hints the extent,
+    /// each missing hint falling back to
+    /// [`DEFAULT_RENDERED_HTML_REFERENCE_WIDTH`] /
+    /// [`DEFAULT_RENDERED_HTML_REFERENCE_HEIGHT`]. Renderers lay the page out
+    /// at exactly this size, so an agent resolves an annotation to the page's
+    /// own CSS pixels with [`AnnotationPoint::to_pixels`]. Returns `None` for
+    /// an image, whose extent is the image itself, and for a video.
+    pub fn annotation_reference_size(&self) -> Option<(u32, u32)> {
+        match self.attachment_type {
+            FeedbackAttachmentType::Url => Some((
+                self.width
+                    .filter(|width| *width > 0)
+                    .unwrap_or(DEFAULT_RENDERED_HTML_REFERENCE_WIDTH),
+                self.height
+                    .filter(|height| *height > 0)
+                    .unwrap_or(DEFAULT_RENDERED_HTML_REFERENCE_HEIGHT),
+            )),
+            FeedbackAttachmentType::Image | FeedbackAttachmentType::Video => None,
+        }
+    }
+}
+
+/// Reference width, in CSS pixels, of a rendered-HTML attachment without a
+/// `width` hint (see [`FeedbackAttachment::annotation_reference_size`]).
+pub const DEFAULT_RENDERED_HTML_REFERENCE_WIDTH: u32 = 1280;
+
+/// Reference height, in CSS pixels, of a rendered-HTML attachment without a
+/// `height` hint (see [`FeedbackAttachment::annotation_reference_size`]).
+pub const DEFAULT_RENDERED_HTML_REFERENCE_HEIGHT: u32 = 800;
+
+// =============================================================================
+// Feedback Annotations (Design-First Product Development M1)
+// =============================================================================
+// A response may carry marks drawn on, and comments anchored to, the request's
+// attachments. They travel as structured data under the reserved
+// `response.annotations` key so every existing consumer of the response payload
+// (the durable session delivery, the audit trail, polling agents) carries them
+// without a schema migration. The coordinate contract is specified in
+// specs/Agent-Feedback.md § "Annotations".
+
+/// Reserved key under which a feedback response payload carries annotations.
+pub const FEEDBACK_ANNOTATIONS_KEY: &str = "annotations";
+
+/// Number of steps per unit of the normalized annotation coordinate space
+/// (2^20).
+///
+/// Coordinates are fractions of the attachment's extent. Quantizing them to a
+/// power-of-two grid makes `normalized -> pixels -> normalized` exact in IEEE
+/// double precision (the product `k * width` is an exact integer and the
+/// division by 2^20 is exact), so no conversion drifts however often an
+/// attachment is re-rendered. The grid is finer than a pixel for any
+/// attachment narrower than 2^20 pixels.
+pub const ANNOTATION_COORDINATE_RESOLUTION: f64 = 1_048_576.0;
+
+/// Maximum number of annotations one response may carry.
+pub const MAX_FEEDBACK_ANNOTATIONS: usize = 500;
+
+/// Maximum number of points in one freehand mark.
+pub const MAX_ANNOTATION_FREEHAND_POINTS: usize = 4096;
+
+/// Maximum length, in characters, of an anchored comment.
+pub const MAX_ANNOTATION_COMMENT_CHARS: usize = 4000;
+
+/// Maximum length, in characters, of an attachment id or annotation target.
+pub const MAX_ATTACHMENT_ID_CHARS: usize = 256;
+
+/// Snap a normalized coordinate onto the [`ANNOTATION_COORDINATE_RESOLUTION`]
+/// grid, clamping it into `[0, 1]` first.
+///
+/// Non-finite input clamps to `0.0` so a malformed pointer event can never
+/// produce a NaN on the wire.
+pub fn quantize_annotation_coordinate(value: f64) -> f64 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    (value.clamp(0.0, 1.0) * ANNOTATION_COORDINATE_RESOLUTION).round()
+        / ANNOTATION_COORDINATE_RESOLUTION
+}
+
+/// A point in an attachment's own coordinate space.
+///
+/// `x` and `y` are fractions of the attachment's width and height, measured
+/// from its top-left corner: `(0, 0)` is the top-left and `(1, 1)` the
+/// bottom-right. The space is independent of the size at which the attachment
+/// is displayed, which `specs/Agent-Feedback.md` § "Viewport behaviour" makes
+/// depend on the viewer's display.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AnnotationPoint {
+    /// Horizontal position as a fraction of the attachment width, in `[0, 1]`.
+    pub x: f64,
+    /// Vertical position as a fraction of the attachment height, in `[0, 1]`.
+    pub y: f64,
+}
+
+impl AnnotationPoint {
+    /// Build a point from normalized fractions, quantized onto the coordinate
+    /// grid and clamped into the attachment.
+    pub fn normalized(x: f64, y: f64) -> Self {
+        Self {
+            x: quantize_annotation_coordinate(x),
+            y: quantize_annotation_coordinate(y),
+        }
+    }
+
+    /// Convert a position measured in pixels of a box of `width` x `height`
+    /// pixels — the image's natural pixels, or the size it is displayed at —
+    /// into the attachment's coordinate space.
+    ///
+    /// Positions outside the box clamp to its edge: a stroke that leaves the
+    /// attachment still marks the edge it left through.
+    pub fn from_pixels(x: f64, y: f64, width: f64, height: f64) -> Result<Self, String> {
+        if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) {
+            return Err(format!(
+                "Annotation extent must be positive and finite, got {width}x{height}"
+            ));
+        }
+        if !(x.is_finite() && y.is_finite()) {
+            return Err("Annotation pixel position must be finite".to_string());
+        }
+        Ok(Self::normalized(x / width, y / height))
+    }
+
+    /// Resolve this point to pixels of a box of `width` x `height` pixels.
+    pub fn to_pixels(self, width: f64, height: f64) -> (f64, f64) {
+        (self.x * width, self.y * height)
+    }
+
+    /// Check the point lies inside the attachment and is finite.
+    pub fn validate(&self) -> Result<(), String> {
+        for (axis, value) in [("x", self.x), ("y", self.y)] {
+            if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                return Err(format!(
+                    "Annotation coordinate {axis}={value} is outside the attachment's [0, 1] space"
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The geometry of one annotation, in the attachment's coordinate space.
+///
+/// Serialized with an explicit `kind` tag. An unknown kind fails to
+/// deserialize, so a response cannot smuggle a bitmap of scribbles in place of
+/// marks an agent can enumerate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AnnotationMark {
+    /// A single point: the minimal anchor for a comment.
+    Pin {
+        /// The anchored location.
+        at: AnnotationPoint,
+    },
+    /// A freehand stroke, as the ordered points the pointer passed through.
+    Freehand {
+        /// Stroke points in drawing order (at least two).
+        points: Vec<AnnotationPoint>,
+    },
+    /// A rectangle spanned by two opposite corners.
+    Rectangle {
+        /// One corner.
+        from: AnnotationPoint,
+        /// The opposite corner.
+        to: AnnotationPoint,
+    },
+    /// An ellipse inscribed in the rectangle spanned by two opposite corners.
+    Ellipse {
+        /// One corner of the bounding box.
+        from: AnnotationPoint,
+        /// The opposite corner of the bounding box.
+        to: AnnotationPoint,
+    },
+    /// An arrow from `from` pointing at `to`.
+    Arrow {
+        /// Tail of the arrow.
+        from: AnnotationPoint,
+        /// Head of the arrow: the location it points at.
+        to: AnnotationPoint,
+    },
+    /// A line striking through content the user wants removed.
+    Strikethrough {
+        /// Start of the strike line.
+        from: AnnotationPoint,
+        /// End of the strike line.
+        to: AnnotationPoint,
+    },
+}
+
+impl AnnotationMark {
+    /// The wire `kind` of this mark.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            AnnotationMark::Pin { .. } => "pin",
+            AnnotationMark::Freehand { .. } => "freehand",
+            AnnotationMark::Rectangle { .. } => "rectangle",
+            AnnotationMark::Ellipse { .. } => "ellipse",
+            AnnotationMark::Arrow { .. } => "arrow",
+            AnnotationMark::Strikethrough { .. } => "strikethrough",
+        }
+    }
+
+    /// Every point that defines this mark.
+    pub fn points(&self) -> Vec<AnnotationPoint> {
+        match self {
+            AnnotationMark::Pin { at } => vec![*at],
+            AnnotationMark::Freehand { points } => points.clone(),
+            AnnotationMark::Rectangle { from, to }
+            | AnnotationMark::Ellipse { from, to }
+            | AnnotationMark::Arrow { from, to }
+            | AnnotationMark::Strikethrough { from, to } => vec![*from, *to],
+        }
+    }
+
+    /// The single location a remark attached to this mark refers to.
+    ///
+    /// A pin's own point; an arrow's head; the centre of the bounding box of
+    /// every other mark.
+    pub fn anchor_point(&self) -> AnnotationPoint {
+        match self {
+            AnnotationMark::Pin { at } => *at,
+            AnnotationMark::Arrow { to, .. } => *to,
+            other => {
+                let points = other.points();
+                let (mut min_x, mut min_y, mut max_x, mut max_y) =
+                    (1.0_f64, 1.0_f64, 0.0_f64, 0.0_f64);
+                for point in &points {
+                    min_x = min_x.min(point.x);
+                    min_y = min_y.min(point.y);
+                    max_x = max_x.max(point.x);
+                    max_y = max_y.max(point.y);
+                }
+                if points.is_empty() {
+                    return AnnotationPoint { x: 0.0, y: 0.0 };
+                }
+                // The mean of two values on the 2^-20 grid lies on the 2^-21
+                // grid, which an f64 represents exactly.
+                AnnotationPoint {
+                    x: (min_x + max_x) / 2.0,
+                    y: (min_y + max_y) / 2.0,
+                }
+            }
+        }
+    }
+
+    /// Validate the geometry: every point inside the attachment, and a
+    /// freehand stroke with a bounded, non-trivial number of points.
+    pub fn validate(&self) -> Result<(), String> {
+        if let AnnotationMark::Freehand { points } = self {
+            if points.len() < 2 {
+                return Err("A freehand annotation needs at least two points".to_string());
+            }
+            if points.len() > MAX_ANNOTATION_FREEHAND_POINTS {
+                return Err(format!(
+                    "A freehand annotation may have at most {MAX_ANNOTATION_FREEHAND_POINTS} points"
+                ));
+            }
+        }
+        for point in self.points() {
+            point.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// One mark or anchored comment placed by the user on a feedback attachment.
+///
+/// The *anchor* of an annotation is its `attachmentId` plus its `mark`: the
+/// subject a remark is about. An *anchored comment* is an annotation whose
+/// `comment` is set, so the remark and its subject arrive together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct FeedbackAnnotation {
+    /// The annotated attachment, by [`FeedbackAttachment::annotation_key`].
+    #[serde(rename = "attachmentId")]
+    pub attachment_id: String,
+    /// The mark's geometry in the attachment's coordinate space.
+    pub mark: AnnotationMark,
+    /// Optional remark anchored to the mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+    /// The option (candidate design) that owns the annotated attachment.
+    ///
+    /// The server resolves this from `attachmentId` when the response is
+    /// recorded, so a variant-comparison response attributes every mark to
+    /// its candidate without the agent joining tables. A client that supplies
+    /// it must agree with the attachment's owner or the response is refused.
+    #[serde(rename = "optionId", default, skip_serializing_if = "Option::is_none")]
+    pub option_id: Option<String>,
+}
+
+impl FeedbackAnnotation {
+    /// Validate the annotation's own shape; resolving its target needs the
+    /// request (see [`resolve_feedback_annotation_targets`]).
+    pub fn validate(&self) -> Result<(), String> {
+        let target = self.attachment_id.trim();
+        if target.is_empty() {
+            return Err("Annotation attachmentId cannot be empty".to_string());
+        }
+        if self.attachment_id.chars().count() > MAX_ATTACHMENT_ID_CHARS {
+            return Err(format!(
+                "Annotation attachmentId exceeds {MAX_ATTACHMENT_ID_CHARS} characters"
+            ));
+        }
+        if self
+            .comment
+            .as_ref()
+            .is_some_and(|comment| comment.chars().count() > MAX_ANNOTATION_COMMENT_CHARS)
+        {
+            return Err(format!(
+                "Annotation comment exceeds {MAX_ANNOTATION_COMMENT_CHARS} characters"
+            ));
+        }
+        self.mark.validate()
+    }
+
+    /// The location this annotation's remark refers to.
+    pub fn anchor_point(&self) -> AnnotationPoint {
+        self.mark.anchor_point()
+    }
+}
+
+/// Read the annotations carried by a response payload.
+///
+/// A payload without the reserved [`FEEDBACK_ANNOTATIONS_KEY`] (or one that is
+/// not a JSON object, as a `custom_form` payload may be) carries none. A
+/// present key must hold an array of well-formed annotations.
+pub fn feedback_annotations_from_response(
+    response: &serde_json::Value,
+) -> Result<Vec<FeedbackAnnotation>, String> {
+    let Some(raw) = response.as_object().and_then(|object| object.get(FEEDBACK_ANNOTATIONS_KEY))
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = raw.as_array() else {
+        return Err("response.annotations must be an array of annotations".to_string());
+    };
+    if items.len() > MAX_FEEDBACK_ANNOTATIONS {
+        return Err(format!(
+            "A response may carry at most {MAX_FEEDBACK_ANNOTATIONS} annotations"
+        ));
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let annotation: FeedbackAnnotation = serde_json::from_value(item.clone())
+                .map_err(|error| format!("response.annotations[{index}] is malformed: {error}"))?;
+            annotation
+                .validate()
+                .map_err(|error| format!("response.annotations[{index}]: {error}"))?;
+            Ok(annotation)
+        })
+        .collect()
+}
+
+/// Return `response` with its annotations replaced by `annotations`.
+///
+/// An empty list removes the key. Annotations require an object payload; a
+/// non-object payload is returned unchanged when there is nothing to attach.
+pub fn response_with_feedback_annotations(
+    response: &serde_json::Value,
+    annotations: &[FeedbackAnnotation],
+) -> Result<serde_json::Value, String> {
+    let mut object = match response {
+        serde_json::Value::Object(object) => object.clone(),
+        _ if annotations.is_empty() => return Ok(response.clone()),
+        _ => {
+            return Err("Annotations require a JSON object response payload".to_string());
+        }
+    };
+    if annotations.is_empty() {
+        object.remove(FEEDBACK_ANNOTATIONS_KEY);
+    } else {
+        let value = serde_json::to_value(annotations)
+            .map_err(|error| format!("Failed to serialize annotations: {error}"))?;
+        object.insert(FEEDBACK_ANNOTATIONS_KEY.to_string(), value);
+    }
+    Ok(serde_json::Value::Object(object))
+}
+
+/// Every attachment of a request together with the option that owns it
+/// (`None` for the request's own attachments).
+fn request_attachments_with_owner<'a>(
+    attachments: Option<&'a [FeedbackAttachment]>,
+    options: Option<&'a [FeedbackOption]>,
+) -> Vec<(&'a FeedbackAttachment, Option<&'a str>)> {
+    let mut all: Vec<(&FeedbackAttachment, Option<&str>)> = attachments
+        .unwrap_or_default()
+        .iter()
+        .map(|attachment| (attachment, None))
+        .collect();
+    for option in options.unwrap_or_default() {
+        for attachment in option.attachments.as_deref().unwrap_or_default() {
+            all.push((attachment, Some(option.id.as_str())));
+        }
+    }
+    all
+}
+
+/// Find the attachment an annotation target names, together with its owning
+/// option.
+///
+/// Returns `Ok(None)` for an unknown target and an error when the target is
+/// ambiguous (two attachments without ids sharing a `src`).
+pub fn find_feedback_attachment<'a>(
+    target: &str,
+    attachments: Option<&'a [FeedbackAttachment]>,
+    options: Option<&'a [FeedbackOption]>,
+) -> Result<Option<(&'a FeedbackAttachment, Option<&'a str>)>, String> {
+    let mut matches = request_attachments_with_owner(attachments, options)
+        .into_iter()
+        .filter(|(attachment, _)| attachment.annotation_key() == target);
+    let first = matches.next();
+    if first.is_some() && matches.next().is_some() {
+        return Err(format!(
+            "Annotation target '{target}' is ambiguous: several attachments share it; give the attachments distinct ids"
+        ));
+    }
+    Ok(first)
+}
+
+/// Resolve every annotation against the request it answers.
+///
+/// Each target must name exactly one annotatable attachment of the request.
+/// The returned annotations carry the owning option's id in `option_id`, which
+/// is what attributes a mark to its candidate in a variant comparison. A
+/// client-supplied `option_id` that disagrees with the attachment's owner is an
+/// error rather than being silently corrected, because it means the client
+/// attributed the mark to a different candidate than the one it drew on.
+pub fn resolve_feedback_annotation_targets(
+    annotations: &[FeedbackAnnotation],
+    attachments: Option<&[FeedbackAttachment]>,
+    options: Option<&[FeedbackOption]>,
+) -> Result<Vec<FeedbackAnnotation>, String> {
+    annotations
+        .iter()
+        .enumerate()
+        .map(|(index, annotation)| {
+            annotation.validate().map_err(|error| format!("annotations[{index}]: {error}"))?;
+            let (attachment, owner) =
+                find_feedback_attachment(&annotation.attachment_id, attachments, options)
+                    .map_err(|error| format!("annotations[{index}]: {error}"))?
+                    .ok_or_else(|| {
+                        format!(
+                            "annotations[{index}] targets unknown attachment '{}'",
+                            annotation.attachment_id
+                        )
+                    })?;
+            if !attachment.is_annotatable() {
+                return Err(format!(
+                    "annotations[{index}] targets attachment '{}', which is not an image or rendered HTML",
+                    annotation.attachment_id
+                ));
+            }
+            if let Some(claimed) = annotation.option_id.as_deref().filter(|claimed| Some(*claimed) != owner) {
+                return Err(format!(
+                    "annotations[{index}] claims option '{claimed}' but attachment '{}' belongs to {}",
+                    annotation.attachment_id,
+                    owner.map_or_else(|| "the request itself".to_string(), |id| format!("option '{id}'"))
+                ));
+            }
+            Ok(FeedbackAnnotation {
+                option_id: owner.map(str::to_string),
+                ..annotation.clone()
+            })
+        })
+        .collect()
 }
 
 /// Response body for feedback request creation.
@@ -8182,7 +8700,59 @@ impl RespondToFeedbackRequest {
             }
         }
 
+        // Annotations ride under a reserved key of every response shape; their
+        // geometry is checked here, their targets by `resolve_annotations`.
+        self.annotations()?;
+
         Ok(())
+    }
+
+    /// The annotations this response carries under `response.annotations`.
+    pub fn annotations(&self) -> Result<Vec<FeedbackAnnotation>, String> {
+        feedback_annotations_from_response(&self.response)
+    }
+
+    /// The response payload with every annotation resolved against the
+    /// request it answers (see [`resolve_feedback_annotation_targets`]).
+    ///
+    /// A payload without annotations is returned unchanged.
+    pub fn resolve_annotations(
+        &self,
+        attachments: Option<&[FeedbackAttachment]>,
+        options: Option<&[FeedbackOption]>,
+    ) -> Result<serde_json::Value, String> {
+        let annotations = self.annotations()?;
+        if annotations.is_empty() {
+            return Ok(self.response.clone());
+        }
+        let resolved = resolve_feedback_annotation_targets(&annotations, attachments, options)?;
+        response_with_feedback_annotations(&self.response, &resolved)
+    }
+}
+
+impl FeedbackResponse {
+    /// The annotations carried by the recorded response, as data an agent can
+    /// enumerate. Empty while the request is unanswered.
+    pub fn annotations(&self) -> Result<Vec<FeedbackAnnotation>, String> {
+        self.response
+            .as_ref()
+            .map_or_else(|| Ok(Vec::new()), feedback_annotations_from_response)
+    }
+
+    /// The attachment an annotation is anchored to, together with the option
+    /// that owns it (`None` for the request's own attachments).
+    ///
+    /// With the attachment's `width`/`height` this resolves an annotation to
+    /// pixels via [`AnnotationPoint::to_pixels`].
+    pub fn annotated_attachment(
+        &self,
+        annotation: &FeedbackAnnotation,
+    ) -> Result<Option<(&FeedbackAttachment, Option<&str>)>, String> {
+        find_feedback_attachment(
+            &annotation.attachment_id,
+            self.attachments.as_deref(),
+            self.options.as_deref(),
+        )
     }
 }
 
@@ -12275,6 +12845,122 @@ mod tests {
                 .expect("deserialized inner event JSON"),
             serde_json::from_str::<serde_json::Value>(inner_json)
                 .expect("expected inner event JSON")
+        );
+    }
+
+    /// A mark stored in the attachment's own coordinate space converts to
+    /// image pixels at two different rendered widths and back without drift.
+    ///
+    /// `specs/Agent-Feedback.md` § "Viewport behaviour" makes the width an
+    /// attachment is displayed at depend on the viewer's display, so the same
+    /// visual spot is a different display-pixel position on every screen. The
+    /// contract stores the spot as a fraction of the attachment, quantized to a
+    /// 2^-20 grid. This asserts the three properties that make that sound:
+    ///
+    /// 1. the same spot marked at two rendered widths stores *identically* —
+    ///    storing display pixels would produce two different wire values;
+    /// 2. the stored point resolves to the same natural image pixel whichever
+    ///    width it was marked at;
+    /// 3. `stored -> pixels -> stored` is exact (bit-for-bit), at both
+    ///    display sizes and in natural pixels, however many times it is
+    ///    repeated — so a re-render never moves a mark.
+    ///
+    /// @tag agent-question
+    /// @tag ah-rest-api-contract
+    /// @spec specs/Agent-Feedback.md
+    #[test]
+    fn test_normalized_annotation_coordinates_convert_losslessly_to_image_pixels() {
+        // A 1919x1079 natural-size mockup (odd sizes, so no power-of-two
+        // shortcut hides rounding) shown at a desktop and a phone width.
+        let (natural_w, natural_h) = (1919.0_f64, 1079.0_f64);
+        let renders = [
+            (1366.0_f64, 1366.0 * natural_h / natural_w),
+            (390.0, 390.0 * natural_h / natural_w),
+        ];
+
+        // Spots the user marks, given in natural image pixels, including both
+        // edges and awkward interior positions.
+        let image_spots = [
+            (0.0, 0.0),
+            (1367.0, 211.0),
+            (959.0, 539.0),
+            (1.0, 1078.0),
+            (1919.0, 1079.0),
+        ];
+
+        for (image_x, image_y) in image_spots {
+            let stored: Vec<AnnotationPoint> = renders
+                .iter()
+                .map(|&(display_w, display_h)| {
+                    // Where the user's pointer is when they mark that spot on
+                    // this display.
+                    let display_x = image_x * display_w / natural_w;
+                    let display_y = image_y * display_h / natural_h;
+                    AnnotationPoint::from_pixels(display_x, display_y, display_w, display_h)
+                        .expect("display position converts")
+                })
+                .collect();
+
+            // (1) Identical stored value — and identical wire bytes — at both
+            // rendered widths.
+            assert_eq!(
+                stored[0], stored[1],
+                "spot ({image_x},{image_y}) stored differently at two widths"
+            );
+            assert_eq!(
+                serde_json::to_string(&stored[0]).unwrap(),
+                serde_json::to_string(&stored[1]).unwrap()
+            );
+            let point = stored[0];
+            point.validate().expect("stored point lies inside the attachment");
+
+            // (2) Resolves to the marked natural pixel. The grid step is
+            // natural_w / 2^20 px, so the residual is far below a pixel and
+            // rounding recovers the integer position exactly.
+            let (px, py) = point.to_pixels(natural_w, natural_h);
+            assert!((px - image_x).abs() < 0.01 && (py - image_y).abs() < 0.01);
+            assert_eq!((px.round(), py.round()), (image_x, image_y));
+
+            // (3) No drift: repeated conversions through every pixel space
+            // return the stored value bit-for-bit.
+            let mut current = point;
+            for _ in 0..1000 {
+                for &(w, h) in renders.iter().chain(std::iter::once(&(natural_w, natural_h))) {
+                    let (x, y) = current.to_pixels(w, h);
+                    current = AnnotationPoint::from_pixels(x, y, w, h).unwrap();
+                }
+            }
+            assert_eq!(current.x.to_bits(), point.x.to_bits());
+            assert_eq!(current.y.to_bits(), point.y.to_bits());
+        }
+
+        // The anchor of a mark built from those points survives the same way:
+        // the bounding-box centre of a rectangle is exact on the grid.
+        let rect = AnnotationMark::Rectangle {
+            from: AnnotationPoint::from_pixels(100.0, 50.0, natural_w, natural_h).unwrap(),
+            to: AnnotationPoint::from_pixels(301.0, 77.0, natural_w, natural_h).unwrap(),
+        };
+        let centre = rect.anchor_point();
+        let (cx, cy) = centre.to_pixels(natural_w, natural_h);
+        assert!((cx - 200.5).abs() < 0.01 && (cy - 63.5).abs() < 0.01);
+
+        // Degenerate extents are refused rather than producing NaN or
+        // infinities on the wire, and out-of-range values fail validation.
+        assert!(AnnotationPoint::from_pixels(1.0, 1.0, 0.0, 10.0).is_err());
+        assert!(AnnotationPoint::from_pixels(f64::NAN, 1.0, 10.0, 10.0).is_err());
+        assert!(AnnotationPoint { x: 1.5, y: 0.0 }.validate().is_err());
+        assert!(
+            AnnotationPoint {
+                x: f64::NAN,
+                y: 0.0
+            }
+            .validate()
+            .is_err()
+        );
+        // A pointer dragged past the edge clamps onto it.
+        assert_eq!(
+            AnnotationPoint::from_pixels(-5.0, 120.0, 100.0, 100.0).unwrap(),
+            AnnotationPoint { x: 0.0, y: 1.0 }
         );
     }
 }

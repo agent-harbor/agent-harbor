@@ -1490,3 +1490,639 @@ async fn test_scenario_playback_status_reaches_the_durable_session_row() -> anyh
     server.stop().await;
     Ok(())
 }
+
+// =============================================================================
+// Design-First Product Development M1: annotated visual feedback
+// =============================================================================
+//
+// Every test below runs the real handler stack over the production database
+// store. Attachments are fixture images uploaded through the real content
+// endpoint, the respond side is driven by the test as the WebUI would drive
+// it, and no test renders through a design tool or a model.
+
+/// A 2x1 RGBA PNG: the smallest fixture that is a real, decodable image.
+const FIXTURE_MOCKUP_PNG: &[u8] = &[
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0xf4, 0x22, 0x7f,
+    0x8a, 0x00, 0x00, 0x00, 0x0e, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+    0x42, 0xff, 0x01, 0x0f, 0xf9, 0x03, 0xfd, 0x85, 0x11, 0x99, 0x76, 0x00, 0x00, 0x00, 0x00, 0x49,
+    0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+];
+
+/// Create a feedback request from a raw JSON body and return its id.
+async fn create_feedback_with(
+    http: &reqwest::Client,
+    base_url: &str,
+    task_id: &str,
+    body: serde_json::Value,
+) -> anyhow::Result<String> {
+    let response = http
+        .post(format!("{base_url}/api/v1/tasks/{task_id}/feedback"))
+        .json(&body)
+        .send()
+        .await?;
+    let status = response.status();
+    let text = response.text().await?;
+    assert_eq!(status, StatusCode::OK, "create feedback body={text}");
+    let body: serde_json::Value = serde_json::from_str(&text)?;
+    Ok(body["id"].as_str().expect("feedback id").to_string())
+}
+
+/// Upload a fixture image into a feedback content directory, as a remote agent
+/// would (`PUT .../content/{path}`).
+async fn upload_fixture_image(
+    http: &reqwest::Client,
+    base_url: &str,
+    task_id: &str,
+    feedback_id: &str,
+    path: &str,
+) -> anyhow::Result<()> {
+    let response = http
+        .put(format!(
+            "{base_url}/api/v1/tasks/{task_id}/feedback/{feedback_id}/content/{path}"
+        ))
+        .header("content-type", "image/png")
+        .body(FIXTURE_MOCKUP_PNG.to_vec())
+        .send()
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK, "upload {path}");
+    Ok(())
+}
+
+/// Every string anywhere inside a JSON value.
+fn json_strings(value: &serde_json::Value, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text.clone()),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| json_strings(item, out)),
+        serde_json::Value::Object(map) => map.values().for_each(|item| json_strings(item, out)),
+        _ => {}
+    }
+}
+
+/// A comment placed at a point on an attachment is returned with that location
+/// in a coordinate space the agent can resolve.
+///
+/// The request is session-bound, so the answer crosses the real durable
+/// delivery into the asking session. The test checks the location on both
+/// paths an agent reads it from — the recorded row (`GET /feedback/{fid}`) and
+/// the message the session received — and resolves it to the attachment's own
+/// pixels with nothing but the response and the contract helpers. Fails if the
+/// anchor is lost, which leaves the agent with prose it must disambiguate --
+/// the round trip this milestone removes.
+///
+/// @tag agent-question
+/// @tag ah-rest-server
+/// @spec specs/Agent-Feedback.md
+#[tokio::test]
+async fn test_an_anchored_comment_round_trips_with_its_location() -> anyhow::Result<()> {
+    let mut log = TestLog::new("feedback-anchored-comment");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let (server, state, controller) = create_m17_delivery_server(temp.path()).await?;
+    let (task_id, session_id) = create_task_with_session_status(
+        &server,
+        &state,
+        &workspace,
+        "m17 anchored comment",
+        SessionStatus::Running,
+    )
+    .await?;
+    let http = reqwest::Client::new();
+
+    let request = |src: &str| {
+        json!({
+            "type": "question",
+            "question": "Is this checkout screen what you had in mind?",
+            "sessionId": session_id,
+            "attachments": [{
+                "id": "checkout",
+                "type": "image",
+                "src": src,
+                "width": 640,
+                "height": 360,
+                "caption": "Checkout mockup"
+            }]
+        })
+    };
+    let anchored = |target: &str| {
+        json!({
+            "response": {
+                "text": "Mostly right",
+                "annotations": [{
+                    "attachmentId": target,
+                    "mark": { "kind": "pin", "at": { "x": 0.25, "y": 0.75 } },
+                    "comment": "This button is too small"
+                }]
+            }
+        })
+    };
+
+    // Failure path first, on the same scaffolding: an anchor naming an
+    // attachment the request never offered is refused, nothing is delivered,
+    // and the request stays answerable.
+    let rejected_id = create_feedback_with(
+        &http,
+        &server.base_url,
+        &task_id,
+        request("assets/checkout.png"),
+    )
+    .await?;
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &rejected_id,
+        anchored("checkout-v1"),
+    )
+    .await?;
+    log.record(format!(
+        "unknown-target respond status={status} body={body}"
+    ));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+    assert!(
+        controller.prompts_for(&session_id).is_empty(),
+        "a refused anchor must not reach the agent"
+    );
+    let still_pending = get_feedback(&http, &server.base_url, &task_id, &rejected_id).await?;
+    assert_eq!(still_pending["status"], "pending");
+
+    // The accepted case.
+    let feedback_id = create_feedback_with(
+        &http,
+        &server.base_url,
+        &task_id,
+        request("assets/checkout.png"),
+    )
+    .await?;
+    upload_fixture_image(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        "assets/checkout.png",
+    )
+    .await?;
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        anchored("checkout"),
+    )
+    .await?;
+    log.record(format!("respond status={status} body={body}"));
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert_eq!(body["status"], "answered", "body={body}");
+
+    // Path 1: the recorded row, read with the typed contract as an agent
+    // using the SDK would.
+    let stored = get_feedback(&http, &server.base_url, &task_id, &feedback_id).await?;
+    log.record(format!("stored={stored}"));
+    let recorded: ah_rest_api_contract::FeedbackResponse = serde_json::from_value(stored)?;
+    let annotations = recorded.annotations().map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        annotations.len(),
+        1,
+        "the anchored comment must be returned"
+    );
+    let comment = &annotations[0];
+    assert_eq!(comment.comment.as_deref(), Some("This button is too small"));
+    assert_eq!(comment.attachment_id, "checkout");
+    let at = comment.anchor_point();
+    assert_eq!((at.x, at.y), (0.25, 0.75));
+    // Resolvable: the response alone names the attachment and its extent, so
+    // the agent lands on the exact pixel of the 640x360 mockup.
+    let (attachment, owner) = recorded
+        .annotated_attachment(comment)
+        .map_err(anyhow::Error::msg)?
+        .expect("the anchored attachment is part of the response");
+    assert_eq!(owner, None);
+    assert_eq!(attachment.src, "assets/checkout.png");
+    let (width, height) = (
+        f64::from(attachment.width.expect("width")),
+        f64::from(attachment.height.expect("height")),
+    );
+    assert_eq!(at.to_pixels(width, height), (160.0, 270.0));
+
+    // Path 2: what the asking session actually received carries the same
+    // anchor, so an agent reading its own transcript needs no second lookup.
+    let delivered = controller.prompts_for(&session_id);
+    assert_eq!(delivered.len(), 1, "delivered={delivered:?}");
+    let delivered_answer: serde_json::Value = serde_json::from_str(&delivered[0])?;
+    assert_eq!(
+        ah_rest_api_contract::feedback_annotations_from_response(&delivered_answer)
+            .map_err(anyhow::Error::msg)?,
+        annotations
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+/// The response exposes marks and anchors as data an agent can enumerate, not
+/// as a composited image.
+///
+/// One mark of each drawing kind is submitted; the recorded response must hold
+/// them as an array of typed geometry whose every coordinate is a number in the
+/// attachment's `[0, 1]` space, and nothing in it may be image data. The same
+/// scaffolding with the payload swapped for a picture — a data URL in place of
+/// the array, a `bitmap` mark, a mark on a video — is refused. Fails if an
+/// agent has to look at a picture of the feedback to act on it.
+///
+/// @tag agent-question
+/// @tag ah-rest-server
+/// @spec specs/Agent-Feedback.md
+#[tokio::test]
+async fn test_annotations_are_returned_as_structured_data() -> anyhow::Result<()> {
+    let mut log = TestLog::new("feedback-annotations-structured");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let server = create_m17_server(temp.path()).await?;
+    let rest_client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = rest_client
+        .create_task(&sample_task_request(
+            &workspace,
+            "m17 structured annotations",
+        ))
+        .await?;
+    let task_id = task.task_id;
+    let http = reqwest::Client::new();
+
+    let feedback_id = create_feedback_with(
+        &http,
+        &server.base_url,
+        &task_id,
+        json!({
+            "type": "confirmation",
+            "question": "Ship this settings page?",
+            "attachments": [
+                { "id": "settings", "type": "image", "src": "assets/settings.png", "width": 800, "height": 600 },
+                { "id": "walkthrough", "type": "video", "src": "assets/walkthrough.mp4" }
+            ]
+        }),
+    )
+    .await?;
+    upload_fixture_image(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        "assets/settings.png",
+    )
+    .await?;
+
+    let respond_with = |annotations: serde_json::Value| json!({ "response": { "confirmed": false, "annotations": annotations } });
+    let pin = |target: &str| json!({ "attachmentId": target, "mark": { "kind": "pin", "at": { "x": 0.5, "y": 0.5 } } });
+
+    for (label, payload) in [
+        (
+            "composited bitmap instead of marks",
+            json!(
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lP0wYQAAAABJRU5ErkJggg=="
+            ),
+        ),
+        (
+            "bitmap mark kind",
+            json!([{ "attachmentId": "settings", "mark": { "kind": "bitmap", "png": "iVBORw0KGgo=" } }]),
+        ),
+        ("mark on a video", json!([pin("walkthrough")])),
+    ] {
+        let (status, body) = respond_to_feedback(
+            &http,
+            &server.base_url,
+            &task_id,
+            &feedback_id,
+            respond_with(payload),
+        )
+        .await?;
+        log.record(format!("{label}: status={status} body={body}"));
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{label} must be refused: {body}"
+        );
+    }
+    assert_eq!(
+        get_feedback(&http, &server.base_url, &task_id, &feedback_id).await?["status"],
+        "pending"
+    );
+
+    let marks = json!([
+        {
+            "attachmentId": "settings",
+            "mark": { "kind": "freehand", "points": [
+                { "x": 0.1, "y": 0.2 }, { "x": 0.15, "y": 0.25 }, { "x": 0.2, "y": 0.2 }
+            ] }
+        },
+        {
+            "attachmentId": "settings",
+            "mark": { "kind": "rectangle", "from": { "x": 0.5, "y": 0.1 }, "to": { "x": 0.9, "y": 0.3 } },
+            "comment": "Group these toggles"
+        },
+        {
+            "attachmentId": "settings",
+            "mark": { "kind": "strikethrough", "from": { "x": 0.1, "y": 0.8 }, "to": { "x": 0.7, "y": 0.8 } }
+        },
+        {
+            "attachmentId": "settings",
+            "mark": { "kind": "pin", "at": { "x": 0.95, "y": 0.05 } },
+            "comment": "Where is the close button?"
+        }
+    ]);
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        respond_with(marks),
+    )
+    .await?;
+    log.record(format!("respond status={status} body={body}"));
+    assert_eq!(status, StatusCode::OK, "body={body}");
+
+    let stored = get_feedback(&http, &server.base_url, &task_id, &feedback_id).await?;
+    log.record(format!("stored={stored}"));
+    let returned = stored["response"]["annotations"]
+        .as_array()
+        .expect("annotations are returned as a JSON array");
+    let kinds: Vec<&str> = returned
+        .iter()
+        .map(|item| item["mark"]["kind"].as_str().expect("kind"))
+        .collect();
+    assert_eq!(kinds, ["freehand", "rectangle", "strikethrough", "pin"]);
+
+    // Every coordinate is plain numeric data inside the attachment.
+    let mut coordinates = 0;
+    for item in returned {
+        let mark = &item["mark"];
+        let points: Vec<&serde_json::Value> = match mark["kind"].as_str() {
+            Some("freehand") => mark["points"].as_array().expect("points").iter().collect(),
+            Some("pin") => vec![&mark["at"]],
+            _ => vec![&mark["from"], &mark["to"]],
+        };
+        for point in points {
+            for axis in ["x", "y"] {
+                let value = point[axis].as_f64().expect("coordinate is a number");
+                assert!((0.0..=1.0).contains(&value), "{axis}={value}");
+                coordinates += 1;
+            }
+        }
+    }
+    assert_eq!(coordinates, 2 * (3 + 2 + 2 + 1));
+
+    // Nothing in the recorded answer is image data an agent would have to
+    // look at.
+    let mut strings = Vec::new();
+    json_strings(&stored["response"], &mut strings);
+    assert!(
+        strings
+            .iter()
+            .all(|text| !text.starts_with("data:") && !text.contains("base64")),
+        "response contains image data: {strings:?}"
+    );
+
+    // The typed view enumerates the same marks.
+    let recorded: ah_rest_api_contract::FeedbackResponse = serde_json::from_value(stored.clone())?;
+    let typed = recorded.annotations().map_err(anyhow::Error::msg)?;
+    assert_eq!(
+        typed.iter().map(|annotation| annotation.mark.kind()).collect::<Vec<_>>(),
+        kinds
+    );
+    assert_eq!(
+        typed
+            .iter()
+            .filter_map(|annotation| annotation.comment.as_deref())
+            .collect::<Vec<_>>(),
+        ["Group these toggles", "Where is the close button?"]
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+/// Several candidate designs in one request carry their own annotations and
+/// one expressed preference.
+///
+/// Three candidates are offered as options, each with its own mockup. The user
+/// prefers B, marks B twice and C once, and leaves A alone. The recorded
+/// response must attribute every mark to the candidate it was drawn on, and
+/// still carry exactly one preference. Fails if a mark on the second candidate
+/// arrives attributed to the first, which makes a comparison request worse than
+/// three separate ones.
+///
+/// @tag agent-question
+/// @tag ah-rest-server
+/// @spec specs/Agent-Feedback.md
+#[tokio::test]
+async fn test_variant_comparison_annotates_each_candidate_independently() -> anyhow::Result<()> {
+    let mut log = TestLog::new("feedback-variant-comparison");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let server = create_m17_server(temp.path()).await?;
+    let rest_client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = rest_client
+        .create_task(&sample_task_request(&workspace, "m17 variant comparison"))
+        .await?;
+    let task_id = task.task_id;
+    let http = reqwest::Client::new();
+
+    let candidates = |ids: [&str; 3]| {
+        let options: Vec<serde_json::Value> = ["a", "b", "c"]
+            .iter()
+            .zip(ids)
+            .map(|(option, id)| {
+                json!({
+                    "id": option,
+                    "label": format!("Layout {}", option.to_uppercase()),
+                    "attachments": [{
+                        "id": id,
+                        "type": "image",
+                        "src": format!("assets/layout-{option}.png"),
+                        "width": 1200,
+                        "height": 800
+                    }]
+                })
+            })
+            .collect();
+        json!({
+            "type": "options",
+            "question": "Which dashboard layout? Mark what you would change.",
+            "options": options
+        })
+    };
+
+    // Ids are what keep candidates apart, so two candidates sharing one is
+    // refused at creation rather than left to misattribute marks later.
+    let clash = http
+        .post(format!(
+            "{}/api/v1/tasks/{task_id}/feedback",
+            server.base_url
+        ))
+        .json(&candidates(["layout-a", "layout-b", "layout-a"]))
+        .send()
+        .await?;
+    assert_eq!(clash.status(), StatusCode::BAD_REQUEST);
+
+    let feedback_id = create_feedback_with(
+        &http,
+        &server.base_url,
+        &task_id,
+        candidates(["layout-a", "layout-b", "layout-c"]),
+    )
+    .await?;
+    for option in ["a", "b", "c"] {
+        upload_fixture_image(
+            &http,
+            &server.base_url,
+            &task_id,
+            &feedback_id,
+            &format!("assets/layout-{option}.png"),
+        )
+        .await?;
+    }
+
+    let mark_on = |target: &str, claimed: Option<&str>, comment: &str| {
+        let mut annotation = json!({
+            "attachmentId": target,
+            "mark": { "kind": "rectangle", "from": { "x": 0.1, "y": 0.1 }, "to": { "x": 0.4, "y": 0.3 } },
+            "comment": comment
+        });
+        if let Some(claimed) = claimed {
+            annotation["optionId"] = json!(claimed);
+        }
+        annotation
+    };
+
+    // A client that attributes a mark on B to A is refused, not corrected.
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": {
+            "selectedOptions": ["b"],
+            "annotations": [mark_on("layout-b", Some("a"), "misattributed")]
+        } }),
+    )
+    .await?;
+    log.record(format!("misattributed: status={status} body={body}"));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({
+            "response": {
+                "selectedOptions": ["b"],
+                "annotations": [
+                    mark_on("layout-b", None, "Sidebar too wide"),
+                    {
+                        "attachmentId": "layout-c",
+                        "mark": { "kind": "strikethrough", "from": { "x": 0.2, "y": 0.5 }, "to": { "x": 0.8, "y": 0.5 } },
+                        "comment": "Never this chart"
+                    },
+                    {
+                        "attachmentId": "layout-b",
+                        "mark": { "kind": "pin", "at": { "x": 0.9, "y": 0.1 } },
+                        "comment": "Keep this avatar menu"
+                    }
+                ]
+            },
+            "comment": "B, with the two changes marked"
+        }),
+    )
+    .await?;
+    log.record(format!("respond status={status} body={body}"));
+    assert_eq!(status, StatusCode::OK, "body={body}");
+
+    let stored = get_feedback(&http, &server.base_url, &task_id, &feedback_id).await?;
+    log.record(format!("stored={stored}"));
+    let recorded: ah_rest_api_contract::FeedbackResponse = serde_json::from_value(stored.clone())?;
+    let annotations = recorded.annotations().map_err(anyhow::Error::msg)?;
+
+    // Each mark is attributed to the candidate it was drawn on...
+    let attributed: Vec<(Option<&str>, &str)> = annotations
+        .iter()
+        .map(|annotation| {
+            (
+                annotation.option_id.as_deref(),
+                annotation.attachment_id.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        attributed,
+        [
+            (Some("b"), "layout-b"),
+            (Some("c"), "layout-c"),
+            (Some("b"), "layout-b")
+        ]
+    );
+    // ...so grouping by candidate needs no join and leaves A untouched.
+    let per_candidate = |option: &str| {
+        annotations
+            .iter()
+            .filter(|annotation| annotation.option_id.as_deref() == Some(option))
+            .filter_map(|annotation| annotation.comment.as_deref())
+            .collect::<Vec<_>>()
+    };
+    assert!(per_candidate("a").is_empty());
+    assert_eq!(
+        per_candidate("b"),
+        ["Sidebar too wide", "Keep this avatar menu"]
+    );
+    assert_eq!(per_candidate("c"), ["Never this chart"]);
+    // Every attribution agrees with the attachment the response itself lists
+    // under that option.
+    for annotation in &annotations {
+        let (_, owner) = recorded
+            .annotated_attachment(annotation)
+            .map_err(anyhow::Error::msg)?
+            .expect("annotated attachment");
+        assert_eq!(owner, annotation.option_id.as_deref());
+    }
+    // ...and the comparison still expresses exactly one preference.
+    assert_eq!(stored["response"]["selectedOptions"], json!(["b"]));
+    assert_eq!(stored["comment"], "B, with the two changes marked");
+
+    // Candidates that share an image source and carry no ids cannot be told
+    // apart, so a mark addressed by that source is refused as ambiguous.
+    let ambiguous_id = create_feedback_with(
+        &http,
+        &server.base_url,
+        &task_id,
+        json!({
+            "type": "options",
+            "question": "Same mockup, two captions",
+            "options": [
+                { "id": "x", "label": "X", "attachments": [{ "type": "image", "src": "assets/same.png" }] },
+                { "id": "y", "label": "Y", "attachments": [{ "type": "image", "src": "assets/same.png" }] }
+            ]
+        }),
+    )
+    .await?;
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &ambiguous_id,
+        json!({ "response": {
+            "selectedOptions": ["x"],
+            "annotations": [mark_on("assets/same.png", None, "which one?")]
+        } }),
+    )
+    .await?;
+    log.record(format!("ambiguous: status={status} body={body}"));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+
+    server.stop().await;
+    Ok(())
+}

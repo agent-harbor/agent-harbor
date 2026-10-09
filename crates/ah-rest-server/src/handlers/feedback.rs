@@ -88,7 +88,11 @@ const FEEDBACK_CLIENT_JS: &str = r#"(function () {
     feedbackId,
     ready: function () { post('ah.feedback.ready'); },
     resize: function (payload) { post('ah.feedback.resize', payload || {}); },
-    submit: function (response) { post('ah.feedback.submit', { response }); },
+    submit: function (response, annotations) {
+      const payload = { response };
+      if (annotations !== undefined) payload.annotations = annotations;
+      post('ah.feedback.submit', payload);
+    },
     cancel: function () { post('ah.feedback.cancel'); },
     log: function (level, message) { post('ah.feedback.log', { level: level || 'info', message: String(message || '') }); },
     onInit: function (handler) { if (typeof handler === 'function') initHandlers.push(handler); }
@@ -183,9 +187,7 @@ fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResponse {
     let options = record.options.as_ref().and_then(|v| {
         serde_json::from_value::<Vec<ah_rest_api_contract::FeedbackOption>>(v.clone()).ok()
     });
-    let attachments = record.attachments.as_ref().and_then(|v| {
-        serde_json::from_value::<Vec<ah_rest_api_contract::FeedbackAttachment>>(v.clone()).ok()
-    });
+    let attachments = parse_record_attachments(record);
     let feedback_type = db_to_contract_feedback_type(&record.feedback_type);
     let links = build_feedback_links(
         &record.task_id,
@@ -245,6 +247,14 @@ fn parse_record_options(
 ) -> Option<Vec<ah_rest_api_contract::FeedbackOption>> {
     record.options.as_ref().and_then(|value| {
         serde_json::from_value::<Vec<ah_rest_api_contract::FeedbackOption>>(value.clone()).ok()
+    })
+}
+
+fn parse_record_attachments(
+    record: &FeedbackRequestRecord,
+) -> Option<Vec<ah_rest_api_contract::FeedbackAttachment>> {
+    record.attachments.as_ref().and_then(|value| {
+        serde_json::from_value::<Vec<ah_rest_api_contract::FeedbackAttachment>>(value.clone()).ok()
     })
 }
 
@@ -741,7 +751,17 @@ pub async fn respond_to_feedback(
         .validate_for_feedback(feedback_type, options.as_deref())
         .map_err(ServerError::BadRequest)?;
 
-    let response_payload = request.response.clone();
+    // Annotations (`response.annotations`) are resolved against the request
+    // they answer before anything is persisted or delivered: every mark must
+    // name an annotatable attachment the agent actually offered, and is
+    // stamped with the option that owns it so a variant comparison arrives
+    // attributed per candidate (specs/Agent-Feedback.md § "Annotations").
+    // Resolution is deterministic, so the exact-replay comparison below sees
+    // the same normalized payload on a retry.
+    let attachments = parse_record_attachments(&existing);
+    let response_payload = request
+        .resolve_annotations(attachments.as_deref(), options.as_deref())
+        .map_err(ServerError::BadRequest)?;
     let comment = request.comment.clone();
     let responder_user_id = authenticated
         .user_id

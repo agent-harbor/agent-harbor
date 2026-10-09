@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.1"
+    "version": "0.6.4"
   },
   "servers": [
     {
@@ -1242,6 +1242,175 @@
           "project",
           "global"
         ]
+      },
+      "AnnotationMark": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "A single point: the minimal anchor for a comment.",
+            "required": [
+              "at",
+              "kind"
+            ],
+            "properties": {
+              "at": {
+                "$ref": "#/components/schemas/AnnotationPoint",
+                "description": "The anchored location."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "pin"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A freehand stroke, as the ordered points the pointer passed through.",
+            "required": [
+              "points",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "freehand"
+                ]
+              },
+              "points": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/AnnotationPoint"
+                },
+                "description": "Stroke points in drawing order (at least two)."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A rectangle spanned by two opposite corners.",
+            "required": [
+              "from",
+              "to",
+              "kind"
+            ],
+            "properties": {
+              "from": {
+                "$ref": "#/components/schemas/AnnotationPoint",
+                "description": "One corner."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "rectangle"
+                ]
+              },
+              "to": {
+                "$ref": "#/components/schemas/AnnotationPoint",
+                "description": "The opposite corner."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An ellipse inscribed in the rectangle spanned by two opposite corners.",
+            "required": [
+              "from",
+              "to",
+              "kind"
+            ],
+            "properties": {
+              "from": {
+                "$ref": "#/components/schemas/AnnotationPoint",
+                "description": "One corner of the bounding box."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "ellipse"
+                ]
+              },
+              "to": {
+                "$ref": "#/components/schemas/AnnotationPoint",
+                "description": "The opposite corner of the bounding box."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "An arrow from `from` pointing at `to`.",
+            "required": [
+              "from",
+              "to",
+              "kind"
+            ],
+            "properties": {
+              "from": {
+                "$ref": "#/components/schemas/AnnotationPoint",
+                "description": "Tail of the arrow."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "arrow"
+                ]
+              },
+              "to": {
+                "$ref": "#/components/schemas/AnnotationPoint",
+                "description": "Head of the arrow: the location it points at."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A line striking through content the user wants removed.",
+            "required": [
+              "from",
+              "to",
+              "kind"
+            ],
+            "properties": {
+              "from": {
+                "$ref": "#/components/schemas/AnnotationPoint",
+                "description": "Start of the strike line."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "strikethrough"
+                ]
+              },
+              "to": {
+                "$ref": "#/components/schemas/AnnotationPoint",
+                "description": "End of the strike line."
+              }
+            }
+          }
+        ],
+        "description": "The geometry of one annotation, in the attachment's coordinate space.\n\nSerialized with an explicit `kind` tag. An unknown kind fails to\ndeserialize, so a response cannot smuggle a bitmap of scribbles in place of\nmarks an agent can enumerate."
+      },
+      "AnnotationPoint": {
+        "type": "object",
+        "description": "A point in an attachment's own coordinate space.\n\n`x` and `y` are fractions of the attachment's width and height, measured\nfrom its top-left corner: `(0, 0)` is the top-left and `(1, 1)` the\nbottom-right. The space is independent of the size at which the attachment\nis displayed, which `specs/Agent-Feedback.md` § \"Viewport behaviour\" makes\ndepend on the viewer's display.",
+        "required": [
+          "x",
+          "y"
+        ],
+        "properties": {
+          "x": {
+            "type": "number",
+            "format": "double",
+            "description": "Horizontal position as a fraction of the attachment width, in `[0, 1]`."
+          },
+          "y": {
+            "type": "number",
+            "format": "double",
+            "description": "Vertical position as a fraction of the attachment height, in `[0, 1]`."
+          }
+        },
+        "additionalProperties": false
       },
       "AppendContextFileRequest": {
         "type": "object",
@@ -4731,6 +4900,39 @@
           }
         }
       },
+      "FeedbackAnnotation": {
+        "type": "object",
+        "description": "One mark or anchored comment placed by the user on a feedback attachment.\n\nThe *anchor* of an annotation is its `attachmentId` plus its `mark`: the\nsubject a remark is about. An *anchored comment* is an annotation whose\n`comment` is set, so the remark and its subject arrive together.",
+        "required": [
+          "attachmentId",
+          "mark"
+        ],
+        "properties": {
+          "attachmentId": {
+            "type": "string",
+            "description": "The annotated attachment, by [`FeedbackAttachment::annotation_key`]."
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional remark anchored to the mark."
+          },
+          "mark": {
+            "$ref": "#/components/schemas/AnnotationMark",
+            "description": "The mark's geometry in the attachment's coordinate space."
+          },
+          "optionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The option (candidate design) that owns the annotated attachment.\n\nThe server resolves this from `attachmentId` when the response is\nrecorded, so a variant-comparison response attributes every mark to\nits candidate without the agent joining tables. A client that supplies\nit must agree with the attachment's owner or the response is refused."
+          }
+        },
+        "additionalProperties": false
+      },
       "FeedbackAttachment": {
         "type": "object",
         "description": "Rich feedback attachment metadata.",
@@ -4754,6 +4956,13 @@
             "format": "int32",
             "description": "Optional height hint in CSS pixels.",
             "minimum": 0
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable identifier annotations use to name this attachment\n(`FeedbackAnnotation::attachment_id`). Unique within one request. When\nabsent, the attachment is addressed by its `src`."
           },
           "src": {
             "type": "string",

@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start at M1. Annotation is the capability the whole design depends on, because an unanchored "this isn't quite right" costs a round trip to disambiguate and a human round trip is the most expensive thing in the loop. M2 then makes a request reach a user who is not watching a browser tab, which is what makes the asynchronous model work at all. M3 and M4 serve the existing-product entry path and can proceed in parallel. M5 is the largest and the most speculative; it is last deliberately.
-  :last_updated: 2026-10-01
-  :current_milestone: M1
-  :executive_summary: Builds the capabilities design-first product development needs and does not have: annotated visual feedback over HTML, requests returned on the channel the task arrived on with capabilities modelled honestly, a screenshot-to-mockup pipeline for existing products with an enforced "this is a mockup" disclaimer, and research that explores every answer the user might give and prunes when they answer.
+  :next_steps: M1 is complete. Start M2: record the originating channel on every feedback request, add annotation to ChannelCapabilities (an annotated request is now a real, structured thing whose deliverability M2 must model -- see specs/Agent-Feedback.md § "Annotations"), and model the launcher and tray as channels. M3 and M4 remain independent of each other; M5 stays last.
+  :last_updated: 2026-10-09
+  :current_milestone: M2
+  :executive_summary: M1 done -- structured annotations and anchored comments over images and rendered HTML, attributed per candidate; M2 next.
   :END:
 
 * Introduction
@@ -94,7 +94,7 @@
 
 ** M1: Annotated visual feedback
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :END:
 
@@ -105,22 +105,22 @@
     expensive thing in this loop.
 
 *** Deliverables
-    - [ ] A feedback response may carry *annotations* over an =image= or rendered
+    - [x] A feedback response may carry *annotations* over an =image= or rendered
       HTML attachment: freehand marks, shapes, and strikethrough
-    - [ ] A comment may be *anchored to a location* on an attachment, so the remark
+    - [x] A comment may be *anchored to a location* on an attachment, so the remark
       and its subject arrive together rather than requiring the agent to guess
-    - [ ] Annotations are expressed in a coordinate space that survives the
+    - [x] Annotations are expressed in a coordinate space that survives the
       attachment being re-rendered at another size, since § "Viewport behaviour"
       already makes the rendered width depend on the display
-    - [ ] The =postMessage= envelope in § "Iframe rendering" carries annotations
+    - [x] The =postMessage= envelope in § "Iframe rendering" carries annotations
       back, so the existing one renderer shared by the WebUI and the editor
       extensions keeps parity rather than forking
-    - [ ] Variant comparison: several candidate designs in one request, annotated
+    - [x] Variant comparison: several candidate designs in one request, annotated
       independently, with the user's preference expressible
-    - [ ] An agent reads annotations as structured data, not as an image it must
+    - [x] An agent reads annotations as structured data, not as an image it must
       interpret. A returned bitmap of scribbles would reproduce the problem this
       milestone exists to solve
-    - [ ] =specs/Agent-Feedback.md= gains the annotation type and the coordinate
+    - [x] =specs/Agent-Feedback.md= gains the annotation type and the coordinate
       contract
 
 *** Verification
@@ -133,43 +133,123 @@
 
     - test_name: test_normalized_annotation_coordinates_convert_losslessly_to_image_pixels
       description: A mark stored in the attachment's own coordinate space converts to image pixels at two different rendered widths and back without drift. Fails if coordinates are stored in display pixels, which the spec's own viewport behaviour makes variable
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-api-contract/src/types.rs
 
     - test_name: test_an_anchor_is_representable_on_both_the_request_and_the_response
       description: The annotation and anchor types round-trip through the feedback request and response schemas, including the variant-comparison case with several candidates. Fails if an anchor can be sent and not returned, which loses the remark's subject on the way back
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
 
     - test_name: test_an_anchored_comment_round_trips_with_its_location
       description: A comment placed at a point on an attachment is returned with that location in a coordinate space the agent can resolve. Fails if the anchor is lost, which leaves the agent with prose it must disambiguate -- the round trip this milestone removes
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-server/tests/complete_rest_m17_feedback.rs
 
     - test_name: test_annotations_are_returned_as_structured_data
       description: The response exposes marks and anchors as data an agent can enumerate, not as a composited image. Fails if an agent has to look at a picture of the feedback to act on it
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-server/tests/complete_rest_m17_feedback.rs
 
     - test_name: test_variant_comparison_annotates_each_candidate_independently
       description: Several candidate designs in one request carry their own annotations and one expressed preference. Fails if a mark on the second candidate arrives attributed to the first, which makes a comparison request worse than three separate ones
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-server/tests/complete_rest_m17_feedback.rs
 
     - test_name: test_annotations_survive_a_re_render_at_a_different_width
       description: Annotations made at one rendered width resolve to the same image locations at another. Fails if coordinates are stored in display pixels, which the spec's own viewport behaviour makes variable
-      status: pending
+      status: passing 2026-10-09
       file: webui/shared/src/viewmodel/feedback-annotation-vm.test.ts
 
     - test_name: test_the_webui_and_editor_renderers_stay_at_parity
       description: Both consumers of the postMessage contract handle annotated responses identically. Fails if annotation forks the single shared renderer the spec requires
-      status: pending
+      status: passing 2026-10-09
       file: webui/app/src/components/task-details/__tests__/feedback-postmessage.test.ts
 
     - test_name: test_a_user_can_mark_a_mockup_in_the_browser_and_the_agent_reads_the_marks
       description: A browser run draws on an attachment, submits, and the recorded response carries enumerable marks. Fails if annotation works in the viewmodel and not through a real pointer in a real browser, which is the only layer the user actually touches
-      status: pending
+      status: passing 2026-10-09
       file: webui/e2e-tests/tests/complete-rest-m17-custom-form-feedback.spec.ts
+
+    - test_name: test_a_user_can_mark_rendered_html_in_the_browser_and_the_agent_reads_the_marks
+      description: A browser run marks a rendered-HTML (url) attachment with real pointer gestures, answers, and the recorded pin resolves against the attachment's reference frame onto the page element it was placed over. Fails if the WebUI offers no surface over rendered HTML, or lays the page out at the display width, where reflow moves content out from under the mark
+      status: passing 2026-10-09
+      file: webui/e2e-tests/tests/complete-rest-m17-custom-form-feedback.spec.ts
+
+*** Implementation Details
+    Annotations travel as structured data under the reserved
+    =response.annotations= key of every response shape, so the durable
+    session delivery, polling agents and the audit trail carry them without a
+    schema migration (=specs/Agent-Feedback.md= § "Annotations"). A mark is a
+    =kind=-tagged geometry (=pin=, =freehand=, =rectangle=, =ellipse=,
+    =arrow=, =strikethrough=) plus an optional anchored =comment=; unknown
+    kinds and unknown fields fail to deserialize, so a bitmap cannot stand in
+    for marks.
+
+    Coordinate contract: fractions of the attachment's extent, quantized to a
+    2^-20 grid. The power-of-two grid makes =point -> pixels -> point= exact
+    in IEEE doubles at every rendered size; rendered HTML (=url=) uses the
+    attachment's =width= x =height= hints as its reference frame.
+
+    Attachments gained an optional =id=; =POST .../respond= resolves every
+    annotation against the request (unknown, ambiguous or video targets are
+    =400=) and stamps =optionId= with the owning option, which is what
+    attributes marks per candidate in a variant comparison. A client-supplied
+    =optionId= that disagrees is refused, not corrected.
+
+    The =postMessage= contract moved to =webui/shared/src/lib/feedback-postmessage.ts=
+    (the WebUI module is now a pure re-export) and gained
+    =ah.feedback.submit { response, annotations? }=; malformed annotations
+    drop the message. =AhFeedback.submit(response, annotations?)= in the served
+    helper matches.
+
+    The WebUI renders one drawing surface (Draw / Box / Strike / Comment) over
+    every annotatable attachment of a pending request, the request's own and
+    each option's, and merges the marks into whatever response it submits. An
+    =image= is drawn at its displayed size. A =url= (rendered HTML) is shown in
+    a sandboxed iframe laid out at its reference frame -- the =width= x
+    =height= hints, each missing hint defaulting to 1280 x 800
+    (=FeedbackAttachment::annotation_reference_size= /
+    =annotationReferenceSize=) -- and scaled by a CSS transform, so the page
+    never reflows under a mark; the surface over it takes the pointer and a
+    link beside it opens the page interactively.
+
+    Editor parity: the VS Code extension consumes webui-shared through the
+    package =exports= map, i.e. the built module in =webui/shared/dist/client=.
+    =test_the_webui_and_editor_renderers_stay_at_parity= asserts the WebUI
+    module is the shared implementation itself, then drives the same annotated
+    envelope stream through the WebUI entry, the editor's source entry, and the
+    built artifact the editor bundles, so a fork or a stale build fails it. The
+    extension does not host feedback iframes, which is the limit this plan's
+    "Known testing limitations" anticipates for M4.
+
+    The published OpenAPI bundle (=public-repo/api/openapi.json=) was
+    regenerated from =openapi_schema()= (=ah server --dump-openapi=): it now
+    carries =FeedbackAttachment.id= and the =AnnotationPoint=,
+    =AnnotationMark= and =FeedbackAnnotation= schemas, and its =info.version=
+    caught up with the crate (0.6.1 -> 0.6.4), which had kept the two golden
+    contract tests red.
+
+    The browser tests click into the agent's form only after the form is in
+    view and the page has rendered a frame. The form iframe is sandboxed and
+    therefore out of process in Chromium, whose input routing to such a frame
+    uses compositor hit-test data that lags a scroll by one frame; Playwright's
+    scroll-then-click inside the 40vh feedback panel landed on the parent's
+    =<iframe>= element (confirmed with capture listeners in both documents).
+    No person can scroll and click within one frame, so this is a harness
+    timing issue, not a WebUI defect; the earlier click-retry loop is gone and
+    a single click is asserted.
+
+*** Key Source Files
+    - crates/ah-rest-api-contract/src/types.rs - =AnnotationPoint=, =AnnotationMark=, =FeedbackAnnotation=, attachment =id=, =annotation_reference_size=, resolution helpers, coordinate test
+    - crates/ah-rest-api-contract/src/lib.rs - annotation schemas registered in the published OpenAPI document
+    - crates/ah-rest-server/src/handlers/feedback.rs - respond-time annotation resolution; =AhFeedback.submit(response, annotations?)=
+    - webui/shared/src/viewmodel/feedback-annotation-vm.ts - coordinate helpers, reference frame, strict wire parsing, drawing viewmodel
+    - webui/shared/src/lib/feedback-postmessage.ts - the single =postMessage= contract implementation, with annotations
+    - webui/app/src/components/task-details/FeedbackResponse.tsx - annotation surface over images and rendered HTML, and the annotation panel
+    - js-libs/rest-client/src/types.ts - TypeScript annotation types
+    - public-repo/api/openapi.json - regenerated public contract
+    - specs/Agent-Feedback.md - § "Annotations": type, coordinate contract, variant comparison, envelope
 
 ** M2: A request returns on the channel the task arrived on
    :PROPERTIES:

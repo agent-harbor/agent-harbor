@@ -1,7 +1,7 @@
 ---
 title: Agent Feedback Subsystem
 status: Draft
-last_updated: 2026-05-12
+last_updated: 2026-10-09
 ---
 
 # Agent Feedback Subsystem
@@ -98,6 +98,12 @@ according to its `type`:
 
 ```typescript
 interface MediaAttachment {
+  /** Stable identifier annotations use to name this attachment (see
+   *  "Annotations"). Unique across the whole request, including the
+   *  attachments of every option. Optional; an attachment without an id is
+   *  addressed by its `src`. */
+  id?: string;
+
   type: 'image' | 'video' | 'url';
 
   /** For `image` and `video`: a path relative to the feedback content
@@ -128,6 +134,187 @@ available width, and switches to a horizontal carousel with prev/next
 controls otherwise. Sizing hints (`width` / `height`) make the choice
 deterministic. Two 600 px wide screenshots show side-by-side on a desktop;
 a single 1200 px panoramic mockup forces the carousel.
+
+## Annotations
+
+"This isn't quite right" is not actionable; a region plus two words usually is.
+A response may therefore carry **annotations**: marks the user drew on an
+attachment, and comments anchored to a location on it. They exist so that the
+remark and its subject arrive together, and so that the agent never has to
+guess which part of a design the user meant
+([Design-First-Product-Development.md](Design-First-Product-Development.md)
+§ "Collecting the answer").
+
+Annotations are **structured data an agent enumerates**, never a composited
+image. A returned bitmap of scribbles would hand the agent a picture it must
+interpret, which is the ambiguity annotations exist to remove; the contract has
+no representation for one and the server refuses anything that is not one of
+the mark kinds below.
+
+### Data model
+
+```typescript
+/** A point in the attachment's own coordinate space (see below). */
+interface AnnotationPoint {
+  x: number; // fraction of the attachment width,  0 = left edge, 1 = right edge
+  y: number; // fraction of the attachment height, 0 = top edge,  1 = bottom edge
+}
+
+type AnnotationMark =
+  | { kind: 'pin'; at: AnnotationPoint } // the minimal anchor for a comment
+  | { kind: 'freehand'; points: AnnotationPoint[] } // stroke, in drawing order (2..4096 points)
+  | { kind: 'rectangle'; from: AnnotationPoint; to: AnnotationPoint } // opposite corners
+  | { kind: 'ellipse'; from: AnnotationPoint; to: AnnotationPoint } // bounding-box corners
+  | { kind: 'arrow'; from: AnnotationPoint; to: AnnotationPoint } // tail -> head
+  | { kind: 'strikethrough'; from: AnnotationPoint; to: AnnotationPoint }; // strike line
+
+interface FeedbackAnnotation {
+  /** The annotated attachment: its `id`, or its `src` when it has no id. */
+  attachmentId: string;
+  /** The mark's geometry. */
+  mark: AnnotationMark;
+  /** Optional remark anchored to the mark (at most 4000 characters). */
+  comment?: string;
+  /** The option that owns the annotated attachment. Resolved by the server
+   *  when the response is recorded; see "Variant comparison". */
+  optionId?: string;
+}
+```
+
+The **anchor** of an annotation is its `attachmentId` plus its `mark`. An
+**anchored comment** is an annotation whose `comment` is set. A comment may be
+anchored to any mark; `pin` is the mark for a comment about a point. The single
+location a remark refers to is the pin's point, the arrow's head, or the centre
+of the bounding box of any other mark.
+
+Images (`image`) and rendered HTML (`url`) are annotatable. Videos are not: a
+mark on a video has no frame to refer to.
+
+### Where annotations travel
+
+Annotations ride in the response payload under the reserved key
+`annotations`, beside the type-specific fields:
+
+```json
+{ "selectedOptions": ["b"], "annotations": [FeedbackAnnotation, ...] }
+```
+
+The key is reserved in **every** response shape, `custom_form` included (a
+`custom_form` payload that carries annotations must be a JSON object). Keeping
+them inside the payload means everything that already carries a response —
+`GET /feedback/{fid}`, the `feedback_responded` event, the durable delivery of
+the answer into the asking session, and the audit trail — carries the
+annotations without a second channel.
+
+When `POST .../respond` receives a payload with annotations, the server:
+
+1. validates every annotation's shape and that every coordinate lies in
+   `[0, 1]`;
+2. resolves every `attachmentId` against the request being answered. It must
+   name exactly one annotatable attachment of the request or of one of its
+   options. An unknown target, an ambiguous one (two attachments without ids
+   sharing a `src`), or a video is refused with `400`;
+3. sets `optionId` on every annotation to the option that owns its attachment
+   (absent for the request's own attachments). A client-supplied `optionId`
+   that disagrees with the owner is refused with `400`, not corrected, because
+   it means the client attributed the mark to a candidate it was not drawn on;
+4. records and delivers the payload with the resolved annotations.
+
+Request creation refuses attachment ids that are empty or duplicated anywhere
+in the request, since an id that names two attachments could attribute a mark
+on one candidate to another.
+
+### Coordinate contract
+
+Annotation coordinates are expressed in the **attachment's own coordinate
+space**: fractions of the attachment's extent, `(0, 0)` at its top-left corner
+and `(1, 1)` at its bottom-right. They are never display pixels. § "Viewport
+behaviour" makes the width an attachment is shown at depend on the viewer's
+display, so the same spot is a different display-pixel position on a laptop, a
+phone and an editor panel. A fraction of the attachment is the same on all of
+them.
+
+- **Extent.** For an `image`, the extent is the image itself: a renderer
+  measures a pointer against the box the image is drawn in, and the image fills
+  that box. For rendered HTML (`url`), the extent is the reference frame given
+  by the attachment's `width` x `height` hints, each missing hint falling back
+  to a default reference frame of 1280 x 800 CSS pixels. A renderer that lets
+  a user annotate HTML MUST lay the page out at that reference size and scale
+  the result, so that layout reflow cannot move content under a mark. An agent
+  that cares about the page's aspect SHOULD therefore declare `width` and
+  `height`. `FeedbackAttachment::annotation_reference_size` (Rust) and
+  `annotationReferenceSize` (TypeScript) compute the frame.
+- **Resolving to pixels.** A point resolves to pixels of any box of
+  `W` x `H` as `(x * W, y * H)`: to natural image pixels with the image's
+  natural size, to the attachment's declared size with its `width`/`height`
+  hints, and to the screen with the displayed size.
+- **Quantization.** Producers quantize every coordinate onto a grid of 2^-20
+  (`round(v * 2^20) / 2^20`) after clamping it into `[0, 1]`. Because the grid
+  is a power of two, `point -> pixels -> point` is exact in IEEE double
+  precision at every size, so a mark never drifts however often the attachment
+  is re-rendered, and the same spot marked at two display widths stores
+  bit-for-bit identically. The grid is finer than one pixel for any attachment
+  narrower than 2^20 pixels, so rounding a resolved position to the nearest
+  integer recovers the pixel that was marked. Consumers MUST accept any finite
+  value in `[0, 1]`, quantized or not.
+- **Out of range.** A pointer dragged past the attachment's edge is clamped
+  onto the edge by the producer. A value outside `[0, 1]` on the wire, or a
+  non-finite one, is refused.
+
+The reference implementations are `AnnotationPoint::from_pixels` /
+`to_pixels` in `crates/ah-rest-api-contract/src/types.rs` and
+`displayToNormalized` / `normalizedToPixels` in
+`webui/shared/src/viewmodel/feedback-annotation-vm.ts`.
+
+### Variant comparison
+
+The common visual question is several candidate designs rather than one. A
+variant comparison is an `options` request whose options are the candidates,
+each carrying its own attachments (with distinct `id`s). The user annotates each
+candidate independently and expresses one preference through the usual
+`selectedOptions`. Because the server resolves `optionId` on every annotation,
+the agent groups marks by candidate directly:
+
+```json
+{
+  "selectedOptions": ["b"],
+  "annotations": [
+    {
+      "attachmentId": "layout-b",
+      "optionId": "b",
+      "mark": { "kind": "rectangle", "from": { "x": 0.1, "y": 0.1 }, "to": { "x": 0.4, "y": 0.3 } },
+      "comment": "Sidebar too wide"
+    },
+    {
+      "attachmentId": "layout-c",
+      "optionId": "c",
+      "mark": {
+        "kind": "strikethrough",
+        "from": { "x": 0.2, "y": 0.5 },
+        "to": { "x": 0.8, "y": 0.5 }
+      },
+      "comment": "Never this chart"
+    }
+  ]
+}
+```
+
+### Producing annotations
+
+- The WebUI renders an annotation surface over every annotatable attachment
+  of a pending request, the request's own and each option's (freehand,
+  rectangle, strikethrough and pin tools, plus a comment field per mark), and
+  merges what the user drew into the response it submits. An `image` is drawn
+  at its displayed size. A `url` is rendered in a sandboxed iframe
+  (`sandbox="allow-scripts"`, as for `custom_form`) laid out at its reference
+  frame and scaled to the available width; the surface over it takes the
+  pointer, and a link beside it opens the page for interactive use.
+- Agent-authored HTML (`custom_form`, or a `url` preview it hosts) may
+  implement its own marking UI and return annotations through the
+  `ah.feedback.submit` message (see "Iframe → parent messages").
+
+Both paths go through one shared implementation in `webui/shared`, so the
+WebUI and the editor extensions handle annotated responses identically.
 
 ## Options
 
@@ -242,13 +429,24 @@ interface AhFeedbackEnvelope {
 
 ### Iframe → parent messages
 
-| `type`               | Payload                                               | Meaning                                                                                                                                               |
-| -------------------- | ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah.feedback.ready`  | `{ }`                                                 | The page has finished loading and is ready to receive `init`.                                                                                         |
-| `ah.feedback.resize` | `{ width?: number, height?: number }`                 | Request a new viewport size. The parent may honour or cap it.                                                                                         |
-| `ah.feedback.submit` | `{ response: unknown }`                               | The user has submitted a response. The parent forwards it to `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond` with `response` as the body. |
-| `ah.feedback.cancel` | `{ }`                                                 | The user cancelled. The parent closes the iframe without submitting. (The feedback request stays `pending`; the user can re-open it later.)           |
-| `ah.feedback.log`    | `{ level: "info"\|"warn"\|"error", message: string }` | For agent diagnostics. The parent may surface in a dev console.                                                                                       |
+| `type`               | Payload                                                     | Meaning                                                                                                                                                                                                                                        |
+| -------------------- | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah.feedback.ready`  | `{ }`                                                       | The page has finished loading and is ready to receive `init`.                                                                                                                                                                                  |
+| `ah.feedback.resize` | `{ width?: number, height?: number }`                       | Request a new viewport size. The parent may honour or cap it.                                                                                                                                                                                  |
+| `ah.feedback.submit` | `{ response: unknown, annotations?: FeedbackAnnotation[] }` | The user has submitted a response. The parent forwards it to `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond` with `response` as the body. `annotations`, when present, are merged into `response.annotations` (see "Annotations"). |
+| `ah.feedback.cancel` | `{ }`                                                       | The user cancelled. The parent closes the iframe without submitting. (The feedback request stays `pending`; the user can re-open it later.)                                                                                                    |
+| `ah.feedback.log`    | `{ level: "info"\|"warn"\|"error", message: string }`       | For agent diagnostics. The parent may surface in a dev console.                                                                                                                                                                                |
+
+An `ah.feedback.submit` whose `annotations` is present but malformed — not an
+array, an unknown mark kind, a coordinate outside `[0, 1]` — is dropped like any
+other invalid message, rather than forwarded without its annotations: silently
+losing the marks would deliver the remark without its subject. The parent
+merges the iframe's annotations after any `response.annotations` the page put
+there itself and after those the user drew on the parent's own attachments,
+and submits once. This logic lives in the shared `feedback-postmessage` module
+in `webui/shared`, which every renderer of the contract uses.
+
+The helper library exposes it as `AhFeedback.submit(response, annotations?)`.
 
 ### Parent → iframe messages
 
@@ -448,6 +646,7 @@ GET /api/v1/tasks/{taskId}/feedback/{feedbackId}
     // - confirmation: { confirmed: boolean }
     // - information:  { acknowledged: true }
     // - custom_form:  whatever JSON the iframe posted
+    // Any shape may also carry "annotations": FeedbackAnnotation[] (see "Annotations").
     "comment"?: "Optional free-text comment the WebUI lets the user append to any structured response"
   },
   "respondedBy": "user@acme.dev",
@@ -457,7 +656,8 @@ GET /api/v1/tasks/{taskId}/feedback/{feedbackId}
 
 The agent reads `response` and acts on it. For `custom_form`, the agent
 is responsible for validating the shape — the server does no schema
-enforcement.
+enforcement, except for the reserved `annotations` key, which it validates
+and resolves for every type.
 
 ## Language wrappers for the feedback endpoints
 

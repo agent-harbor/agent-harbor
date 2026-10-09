@@ -2443,6 +2443,11 @@ export type FeedbackAttachmentType = 'image' | 'video' | 'url';
  * Rich media or external link attached to a feedback request.
  */
 export interface FeedbackAttachment {
+  /**
+   * Stable identifier annotations use to name this attachment. Unique across
+   * the whole request; when absent the attachment is addressed by `src`.
+   */
+  id?: string;
   /** Attachment kind */
   type: FeedbackAttachmentType;
   /** Relative feedback content path or external URL */
@@ -2453,6 +2458,49 @@ export interface FeedbackAttachment {
   height?: number;
   /** Optional display caption */
   caption?: string;
+}
+
+/**
+ * A point in a feedback attachment's own coordinate space: fractions of the
+ * attachment's width and height, `(0, 0)` top-left to `(1, 1)` bottom-right.
+ * Never display pixels. See specs/Agent-Feedback.md § "Annotations".
+ */
+export interface AnnotationPoint {
+  x: number;
+  y: number;
+}
+
+/** The kinds of mark a user can place on an attachment. */
+export type AnnotationMarkKind =
+  | 'pin'
+  | 'freehand'
+  | 'rectangle'
+  | 'ellipse'
+  | 'arrow'
+  | 'strikethrough';
+
+/** The geometry of one annotation, tagged by `kind`. */
+export type AnnotationMark =
+  | { kind: 'pin'; at: AnnotationPoint }
+  | { kind: 'freehand'; points: AnnotationPoint[] }
+  | { kind: 'rectangle'; from: AnnotationPoint; to: AnnotationPoint }
+  | { kind: 'ellipse'; from: AnnotationPoint; to: AnnotationPoint }
+  | { kind: 'arrow'; from: AnnotationPoint; to: AnnotationPoint }
+  | { kind: 'strikethrough'; from: AnnotationPoint; to: AnnotationPoint };
+
+/**
+ * A mark or anchored comment placed on a feedback attachment. Carried under
+ * the reserved `response.annotations` key of a feedback response.
+ */
+export interface FeedbackAnnotation {
+  /** The annotated attachment: its `id`, else its `src`. */
+  attachmentId: string;
+  /** The mark's geometry in the attachment's coordinate space. */
+  mark: AnnotationMark;
+  /** Optional remark anchored to the mark. */
+  comment?: string;
+  /** Option (candidate) owning the attachment; resolved by the server. */
+  optionId?: string;
 }
 
 /**
