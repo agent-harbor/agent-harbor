@@ -1279,6 +1279,7 @@ dependencies = [
  "orgize",
  "pbkdf2",
  "pem",
+ "png 0.18.1",
  "prost",
  "prost-types",
  "quinn",

@@ -16,6 +16,7 @@ fn sample_attachment() -> FeedbackAttachment {
         width: Some(640),
         height: Some(360),
         caption: Some("Preview".to_string()),
+        source_capture: None,
     }
 }
 
@@ -39,6 +40,7 @@ fn test_feedback_contract_round_trips_all_types() {
             width: None,
             height: None,
             caption: Some("External details".to_string()),
+            source_capture: None,
         },
     ];
     let context = json!({
@@ -264,6 +266,7 @@ fn candidate(id: &str) -> FeedbackOption {
             width: Some(1200),
             height: Some(800),
             caption: None,
+            source_capture: None,
         }]),
     }
 }
@@ -278,6 +281,7 @@ fn annotation(attachment: &str, mark: AnnotationMark, comment: Option<&str>) -> 
         mark,
         comment: comment.map(str::to_string),
         option_id: None,
+        source_capture: None,
     }
 }
 
@@ -308,6 +312,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
         width: Some(1280),
         height: Some(720),
         caption: Some("Checkout flow".to_string()),
+        source_capture: None,
     }];
     let create = CreateFeedbackRequest {
         feedback_type: FeedbackType::Options,

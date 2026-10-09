@@ -190,6 +190,17 @@ describe('feedback annotation viewmodel', () => {
       parseFeedbackAnnotations([{ ...pin, mark: { kind: 'pin', at: { x: 1.5, y: 0 } } }]),
     ).toBeNull();
     expect(parseFeedbackAnnotations([{ ...pin, image: 'data:...' }])).toBeNull();
+    // The server-resolved source capture of a derived mockup (Design-First
+    // M3) is accepted in its exact shape and nothing looser.
+    const derived = {
+      ...pin,
+      sourceCapture: { screen: 'settings', src: 'assets/captures/settings.png' },
+    };
+    expect(parseFeedbackAnnotations([derived])).toEqual([derived]);
+    expect(
+      parseFeedbackAnnotations([{ ...pin, sourceCapture: { ...derived.sourceCapture, png: 'A' } }]),
+    ).toBeNull();
+    expect(parseFeedbackAnnotations([{ ...pin, sourceCapture: 'settings' }])).toBeNull();
     expect(appendAnnotationsToResponse('text', [pin])).toMatchObject({ ok: false });
     expect(appendAnnotationsToResponse({ text: 'x' }, [pin])).toEqual({
       ok: true,

@@ -355,6 +355,89 @@ pub(crate) fn quicktime_properties(bytes: &[u8]) -> Result<VideoProperties> {
 }
 
 // ---------------------------------------------------------------------------
+// Why a capture cannot work — Design-First Product Development M3
+// ---------------------------------------------------------------------------
+//
+// Pure, and therefore compiled and asserted on every platform's CI: the
+// capture pass's macOS arm must refuse to run where no frame can be had, and
+// must name the reason when `screencapture` fails, and both decisions are
+// functions of strings the OS hands back.
+
+/// The caveat every `screencapture` failure carries, because the tool prints
+/// one message for two different causes.
+pub(crate) const SCREENCAPTURE_AMBIGUITY_NOTE: &str = "Note that `could not create image from \
+     display` is printed for ANY failure to obtain a frame, a TCC refusal included — it does not \
+     mean the guest has no display.";
+
+/// Decide whether a still can be captured from this process before the pass
+/// takes a single step.
+///
+/// macOS has no headless capture: ScreenCaptureKit needs an Aqua (GUI)
+/// session, and outside one it does not refuse — it never calls back (see
+/// the module docs) — so asking first is what turns a hang into a reason.
+/// Two things satisfy it:
+///
+/// * an isolated executor session the capture is dispatched into
+///   (`isolated_route`), whose LaunchAgent runs in `gui/<uid>`; or
+/// * this process already being in one, which `launchctl managername` reports
+///   as `Aqua`. Over SSH it reports `Background`; a daemon sees `System`; a
+///   machine at its login window reports `LoginWindow`, which has a display
+///   and no user session to capture.
+///
+/// `launchctl_manager` is `None` when `launchctl` could not be asked.
+pub(crate) fn gui_session_verdict(
+    isolated_route: bool,
+    launchctl_manager: Option<&str>,
+) -> Result<(), super::capture::CaptureUnavailable> {
+    if isolated_route {
+        return Ok(());
+    }
+    match launchctl_manager.map(str::trim) {
+        Some("Aqua") => Ok(()),
+        Some(other) => Err(super::capture::CaptureUnavailable::NoGuiSession {
+            detail: format!(
+                "this process runs in launchd's '{other}' session, not in an Aqua (GUI) session"
+            ),
+        }),
+        None => Err(super::capture::CaptureUnavailable::NoGuiSession {
+            detail: "`launchctl managername` could not say which launchd session this process \
+                     runs in, so there is no evidence of an Aqua (GUI) session"
+                .to_string(),
+        }),
+    }
+}
+
+/// Name the reason behind a failed `screencapture` still, from the error the
+/// capture produced (which carries the tool's stderr), or `None` when the
+/// failure is not one of the known capture refusals.
+///
+/// `-3801` is ScreenCaptureKit's `SCStreamErrorUserDeclined`, the TCC
+/// refusal; the explicit refusal wordings are the same decision spelled out.
+/// `could not create image from display` is printed for *any* failure to
+/// obtain a frame, the TCC refusal included (see the module docs), so it is
+/// reported as exactly that ambiguity rather than guessed into one of the two.
+pub(crate) fn classify_still_failure(message: &str) -> Option<super::capture::CaptureUnavailable> {
+    // Our own failure message quotes the ambiguous wording in its note; only
+    // what the tool itself said may decide the reason.
+    let message = message.replace(SCREENCAPTURE_AMBIGUITY_NOTE, "");
+    let lower = message.to_ascii_lowercase();
+    let detail = || message.trim().lines().last().unwrap_or_default().trim().to_string();
+    if lower.contains("-3801")
+        || lower.contains("declined tcc")
+        || lower.contains("not authorized to capture")
+        || lower.contains("screen recording permission")
+    {
+        return Some(super::capture::CaptureUnavailable::ScreenRecordingDenied {
+            detail: detail(),
+        });
+    }
+    if lower.contains("could not create image from display") {
+        return Some(super::capture::CaptureUnavailable::NoFrameObtained { detail: detail() });
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Running the capture
 // ---------------------------------------------------------------------------
 
@@ -368,9 +451,7 @@ fn run_screencapture(argv: &[String], what: &str) -> Result<()> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stderr = stderr.trim();
         bail!(
-            "{SCREENCAPTURE} {} failed while capturing {what} ({}){}. \
-             Note that `could not create image from display` is printed for ANY failure to \
-             obtain a frame, a TCC refusal included — it does not mean the guest has no display.",
+            "{SCREENCAPTURE} {} failed while capturing {what} ({}){}. {SCREENCAPTURE_AMBIGUITY_NOTE}",
             argv.join(" "),
             output.status,
             if stderr.is_empty() {
@@ -650,5 +731,69 @@ mod tests {
         assert_eq!(video_mime_for(Path::new("/x/clip.mov")), "video/quicktime");
         assert_eq!(video_mime_for(Path::new("/x/clip.MOV")), "video/quicktime");
         assert_eq!(video_mime_for(Path::new("/x/clip.mp4")), "video/mp4");
+    }
+
+    /// The macOS arm of the capture pass refuses to run where no frame can be
+    /// had, and names the reason when `screencapture` fails, without a Mac.
+    ///
+    /// Both decisions are functions of strings macOS hands back —
+    /// `launchctl managername` and the capture tool's stderr — so they are
+    /// asserted here on every platform. The rows are the ones the Computer-Use
+    /// M0.c/M3.d investigations met: an SSH caller (`Background`), a daemon
+    /// (`System`), a machine at its login window (`LoginWindow`), the TCC
+    /// refusal (`-3801`), and the one message `screencapture` prints for both
+    /// a refusal and a missing session. Our own failure message quotes that
+    /// message in its caveat, and the caveat alone must not classify a
+    /// failure as anything. Fails if the macOS pass would hang outside a GUI
+    /// session or report a refusal as a generic failure.
+    ///
+    /// @tag ah-cli
+    /// @tag computer-use
+    /// @spec specs/Computer-Use/Skills/Desktop-Automation.md
+    #[test]
+    fn test_macos_capture_unavailability_is_named_before_and_after_capture() {
+        use super::super::capture::CaptureUnavailable;
+
+        // Preflight: an isolated route or an Aqua session can capture.
+        assert_eq!(gui_session_verdict(true, None), Ok(()));
+        assert_eq!(gui_session_verdict(true, Some("Background")), Ok(()));
+        assert_eq!(gui_session_verdict(false, Some("Aqua\n")), Ok(()));
+        for manager in ["Background", "System", "LoginWindow"] {
+            let refusal = gui_session_verdict(false, Some(manager)).unwrap_err();
+            assert_eq!(refusal.code(), "no-gui-session");
+            let message = refusal.to_string();
+            assert!(
+                message.contains(manager) && message.contains("no headless capture"),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            gui_session_verdict(false, None).unwrap_err().code(),
+            "no-gui-session"
+        );
+
+        // After a failed capture: the reason in what the tool said.
+        let composed = |stderr: &str| {
+            format!(
+                "{SCREENCAPTURE} -x -t png /tmp/a.png failed while capturing a screenshot \
+                 (exit status: 1): {stderr}. {SCREENCAPTURE_AMBIGUITY_NOTE}"
+            )
+        };
+        assert!(matches!(
+            classify_still_failure(&composed("Error -3801: The user declined TCCs")),
+            Some(CaptureUnavailable::ScreenRecordingDenied { .. })
+        ));
+        assert!(matches!(
+            classify_still_failure(&composed("could not create image from display")),
+            Some(CaptureUnavailable::NoFrameObtained { .. })
+        ));
+        assert_eq!(
+            classify_still_failure(&composed("No such file or directory")),
+            None,
+            "the caveat quoting the ambiguous message must not classify every failure"
+        );
+        assert_eq!(classify_still_failure(""), None);
+        let no_frame = classify_still_failure("could not create image from display").unwrap();
+        assert!(no_frame.to_string().contains("TCC") && no_frame.to_string().contains("Aqua"));
     }
 }

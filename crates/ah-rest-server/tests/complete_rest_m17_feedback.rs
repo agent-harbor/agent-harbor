@@ -2127,3 +2127,243 @@ async fn test_variant_comparison_annotates_each_candidate_independently() -> any
     server.stop().await;
     Ok(())
 }
+
+/// A mockup built from a capture carries that association through to the
+/// feedback request.
+///
+/// The request offers the captured screen exactly as `ah desktop capture-pass`
+/// lays it out (`assets/captures/fixture-settings.png`) and a mockup derived
+/// from it whose attachment names it as `sourceCapture`. The association must
+/// survive creation and `GET`, the capture must be reachable through the
+/// content endpoint at the path the association names, and a mark the user
+/// draws on the mockup must come back carrying the source capture — in the
+/// recorded row and in what the asking session receives — so the agent can
+/// resolve it onto the real screen's own pixels. The same scaffolding refuses a
+/// source capture that is not a content path or sits on a video, and an
+/// annotation that claims a different source than its mockup has. Fails if the
+/// link is lost, which is what makes an annotation unmappable back to the real
+/// product.
+///
+/// @tag ah-cli
+/// @tag computer-use
+/// @tag agent-question
+/// @tag ah-rest-server
+/// @spec specs/Computer-Use/Skills/Desktop-Automation.md
+/// @spec specs/Design-First-Product-Development.md
+/// @spec specs/Agent-Feedback.md
+#[tokio::test]
+async fn test_a_derived_mockup_names_its_source_capture() -> anyhow::Result<()> {
+    let mut log = TestLog::new("feedback-derived-mockup-source-capture");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+
+    let (server, state, controller) = create_m17_delivery_server(temp.path()).await?;
+    let (task_id, session_id) = create_task_with_session_status(
+        &server,
+        &state,
+        &workspace,
+        "m3 derived mockup",
+        SessionStatus::Running,
+    )
+    .await?;
+    let http = reqwest::Client::new();
+
+    const CAPTURE_SRC: &str = "assets/captures/fixture-settings.png";
+    let source = json!({ "screen": "fixture-settings", "src": CAPTURE_SRC });
+    let request = |mockup_source: serde_json::Value, mockup_type: &str| {
+        json!({
+            "type": "question",
+            "question": "Is this the change you want on the settings screen?",
+            "sessionId": session_id,
+            "attachments": [
+                {
+                    "id": "capture-fixture-settings",
+                    "type": "image",
+                    "src": CAPTURE_SRC,
+                    "width": 484,
+                    "height": 322,
+                    "caption": "Captured screen: Fixture Settings"
+                },
+                {
+                    "id": "mockup-settings",
+                    "type": mockup_type,
+                    "src": "assets/mockup-settings.png",
+                    "width": 968,
+                    "height": 644,
+                    "caption": "Proposed settings",
+                    "sourceCapture": mockup_source
+                }
+            ]
+        })
+    };
+
+    // Refused on the same scaffolding: a source that is not a content path,
+    // and a source capture on a video, which no mark can be drawn on.
+    for (label, body) in [
+        (
+            "traversal",
+            request(
+                json!({ "screen": "fixture-settings", "src": "../captures/x.png" }),
+                "image",
+            ),
+        ),
+        (
+            "url",
+            request(
+                json!({ "screen": "fixture-settings", "src": "https://example.test/x.png" }),
+                "image",
+            ),
+        ),
+        ("video", request(source.clone(), "video")),
+    ] {
+        let response = http
+            .post(format!(
+                "{}/api/v1/tasks/{task_id}/feedback",
+                server.base_url
+            ))
+            .json(&body)
+            .send()
+            .await?;
+        let status = response.status();
+        let text = response.text().await?;
+        log.record(format!("refused {label}: status={status} body={text}"));
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: body={text}");
+        assert!(
+            text.contains("sourceCapture"),
+            "{label}: the refusal names the field: {text}"
+        );
+    }
+
+    // The accepted case.
+    let feedback_id = create_feedback_with(
+        &http,
+        &server.base_url,
+        &task_id,
+        request(source.clone(), "image"),
+    )
+    .await?;
+    upload_fixture_image(&http, &server.base_url, &task_id, &feedback_id, CAPTURE_SRC).await?;
+    upload_fixture_image(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        "assets/mockup-settings.png",
+    )
+    .await?;
+
+    // The association survives creation, typed as the contract reads it.
+    let created = get_feedback(&http, &server.base_url, &task_id, &feedback_id).await?;
+    log.record(format!("created={created}"));
+    let created: ah_rest_api_contract::FeedbackResponse = serde_json::from_value(created)?;
+    let attachments = created.attachments.as_deref().expect("attachments");
+    let mockup = attachments.iter().find(|a| a.id.as_deref() == Some("mockup-settings")).unwrap();
+    let named = mockup.source_capture.as_ref().expect("the mockup names its source capture");
+    assert_eq!(
+        (named.screen.as_str(), named.src.as_str()),
+        ("fixture-settings", CAPTURE_SRC)
+    );
+    // ...and names a file the request actually serves.
+    let capture_file = http
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/feedback/{feedback_id}/content/{}",
+            server.base_url, named.src
+        ))
+        .send()
+        .await?;
+    assert_eq!(capture_file.status(), StatusCode::OK);
+    assert_eq!(capture_file.bytes().await?.as_ref(), FIXTURE_MOCKUP_PNG);
+
+    // An annotation that claims another source than its mockup's is refused.
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": { "text": "no", "annotations": [{
+            "attachmentId": "mockup-settings",
+            "mark": { "kind": "pin", "at": { "x": 0.5, "y": 0.5 } },
+            "sourceCapture": { "screen": "about-fixture", "src": "assets/captures/about-fixture.png" }
+        }] } }),
+    )
+    .await?;
+    log.record(format!(
+        "mismatched source respond status={status} body={body}"
+    ));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={body}");
+    assert!(controller.prompts_for(&session_id).is_empty());
+
+    // The user marks the mockup (and, separately, the real capture).
+    let (status, body) = respond_to_feedback(
+        &http,
+        &server.base_url,
+        &task_id,
+        &feedback_id,
+        json!({ "response": { "text": "Close, but the banner is too tall", "annotations": [
+            {
+                "attachmentId": "mockup-settings",
+                "mark": { "kind": "rectangle",
+                          "from": { "x": 0.25, "y": 0.125 }, "to": { "x": 0.75, "y": 0.25 } },
+                "comment": "Too tall"
+            },
+            {
+                "attachmentId": "capture-fixture-settings",
+                "mark": { "kind": "pin", "at": { "x": 0.5, "y": 0.5 } },
+                "comment": "Keep this as it is today"
+            }
+        ] } }),
+    )
+    .await?;
+    log.record(format!("respond status={status} body={body}"));
+    assert_eq!(status, StatusCode::OK, "body={body}");
+
+    let stored = get_feedback(&http, &server.base_url, &task_id, &feedback_id).await?;
+    log.record(format!("stored={stored}"));
+    let recorded: ah_rest_api_contract::FeedbackResponse = serde_json::from_value(stored)?;
+    let annotations = recorded.annotations().map_err(anyhow::Error::msg)?;
+    assert_eq!(annotations.len(), 2);
+    let on_mockup = &annotations[0];
+    assert_eq!(
+        on_mockup.source_capture.as_ref(),
+        Some(named),
+        "a mark on the mockup carries the screen it derives from"
+    );
+    assert_eq!(
+        annotations[1].source_capture, None,
+        "a mark on the capture itself derives from nothing"
+    );
+
+    // Mappable back to the real product: the source names the capture
+    // attachment, and the mark's location resolves onto the capture's own
+    // pixels, whatever size the mockup was drawn at.
+    let source = on_mockup.source_capture.as_ref().unwrap();
+    let capture = recorded
+        .attachments
+        .as_deref()
+        .unwrap()
+        .iter()
+        .find(|attachment| attachment.src == source.src)
+        .expect("the source capture is one of the request's attachments");
+    let anchor = on_mockup.anchor_point();
+    assert_eq!(
+        anchor.to_pixels(
+            f64::from(capture.width.unwrap()),
+            f64::from(capture.height.unwrap())
+        ),
+        (242.0, 60.375)
+    );
+
+    // What the asking session received carries the same association.
+    let delivered = controller.prompts_for(&session_id);
+    assert_eq!(delivered.len(), 1, "delivered={delivered:?}");
+    let delivered_answer: serde_json::Value = serde_json::from_str(&delivered[0])?;
+    assert_eq!(
+        ah_rest_api_contract::feedback_annotations_from_response(&delivered_answer)
+            .map_err(anyhow::Error::msg)?,
+        annotations
+    );
+
+    server.stop().await;
+    Ok(())
+}

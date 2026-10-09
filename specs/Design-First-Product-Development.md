@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-10-01
+last_updated: 2026-10-09
 ---
 
 # Design-First Product Development
@@ -14,8 +14,8 @@ the background, but a visual mockup is rushed to the front and used as the
 instrument for discovering what the user actually meant.
 
 The mockup is delivered as an asynchronous feedback request
-([Agent-Feedback.md](Agent-Feedback.md)) and asks one question: *is this what you
-had in mind?* While the user considers it, research continues — speculatively,
+([Agent-Feedback.md](Agent-Feedback.md)) and asks one question: _is this what you
+had in mind?_ While the user considers it, research continues — speculatively,
 across the answers the user might give — and each answer prunes it.
 
 ## Why the mockup comes first
@@ -43,7 +43,7 @@ after the pipeline and names one tool:
 > For UI-heavy projects, early milestones create UI mockups using Storybook […]
 > User feedback on mockups is collected via the feedback mechanism
 
-Early *milestones* is late. By then Phase 1 research has run, the catalog has been
+Early _milestones_ is late. By then Phase 1 research has run, the catalog has been
 refined, and the user has prioritized it in Phase 4 — all of it conditioned on an
 untested premise. This specification moves the first mockup ahead of Phase 4 and
 runs it concurrently with Phase 1.
@@ -102,7 +102,7 @@ answers costs four branches rather than four checkouts. A speculative branch who
 premise the user rejects is discarded at the cost of the work already done, not at
 the cost of the serialized delay that asking-then-researching would have incurred.
 
-The consequence that matters is about *research*, not about documents:
+The consequence that matters is about _research_, not about documents:
 
 - **An answer reshapes the remaining research.** A reply that rules out a whole
   direction should cancel the sessions exploring it, not merely be recorded.
@@ -126,13 +126,34 @@ their intent. Expect to be wrong, early, cheaply.
 **The first order of business is a screenshot-grabbing process**, so that mockups
 are derived from the software as it actually is rather than from an agent's guess
 about it. Screens are captured through Agent Harbor's desktop-automation
-capability, which provides `desktop_screenshot` for exactly this.
+capability with a **capture pass** (`ah desktop capture-pass`,
+[Computer-Use/Skills/Desktop-Automation.md](Computer-Use/Skills/Desktop-Automation.md)
+§ "Gathering visual source material"): the agent writes the routes that reach each
+screen of the running application, and the pass captures every distinct screen
+once, recording every route that reached it — a screen reached two ways records
+both — so a capture can always be traced back to how a person opens that screen.
 
-Note that this inverts that capability's usual guidance. The Desktop-Automation
-skill tells agents to prefer the accessibility tree and to use screenshots "for
-visual verification only" — correct when the goal is *understanding* a UI, and
-wrong here, where the goal is *visual source material*. Both uses are legitimate
-and the skill should say which is which.
+The captures land in the feedback content directory's own layout
+(`assets/captures/<screen>.png`, with the manifest at `data/captures.json`;
+[Agent-Feedback.md](Agent-Feedback.md) § "Captured screens"), so they attach to a
+request as they stand. A mockup built from a capture names it in its attachment's
+`sourceCapture`, and every mark the user draws on the mockup comes back carrying
+that same `sourceCapture`: an annotation on a mockup is always relatable to the
+real screen it is about.
+
+A capture that cannot be real is refused rather than returned. A display that
+cannot be captured — none, one whose compositor is gone, or on macOS no logged-in
+GUI session or no Screen Recording permission — is an error naming the reason, and
+a frame that decodes to a single color is rejected rather than stored, because an
+agent shown a black rectangle will believe it is looking at a sparse UI. Capture
+works headless where the platform allows it: on Linux in the headless compositor
+`ah desktop session new` starts; macOS has no headless capture.
+
+Note that this inverts that capability's guidance for _understanding_ a UI. The
+Desktop-Automation skill tells agents to prefer the accessibility tree and to use
+screenshots for visual verification only _while understanding a UI_, and separately
+how to gather _visual source material_. Both uses are legitimate, and the skill says
+which is which.
 
 Mockups are then prepared from that source material as HTML or another suitable
 format.
@@ -220,7 +241,13 @@ Already specified and built out:
   charts, diagrams", iframe rendering with a `postMessage` protocol, the
   request/wait/respond lifecycle, withdrawal, remote content upload, and SDK
   wrappers ([Agent-Feedback.md](Agent-Feedback.md)).
-- Screen capture, via the desktop-automation capability's `desktop_screenshot`.
+- Screen capture, via the desktop-automation capability's `desktop_screenshot`,
+  and the capture pass that turns an existing product into mockup source material
+  (`ah desktop capture-pass`; see "An existing product to be modified").
+- Annotation over image and rendered-HTML attachments, with anchored comments and
+  variant comparison ([Agent-Feedback.md](Agent-Feedback.md) § "Annotations").
+- Channel symmetry and capability modelling, the launcher and tray included
+  ([Communication-Channels.md](Communication-Channels.md) § "Channel Symmetry").
 - Component-isolation workspaces as a choice among equivalents
   (`ah-lib/guides/Visual-Design-Iteration.md` § "Component Isolation for Visual
   Testing"), and mockups in later milestones
@@ -228,21 +255,15 @@ Already specified and built out:
 - The tray icon, and channel capability reporting via `capabilities()`
   ([Communication-Channels.md](Communication-Channels.md)).
 
-Not specified anywhere, and therefore the work this design requires:
+Not specified anywhere, and therefore the work this design still requires:
 
-1. **Annotation.** No specification covers drawing on an attachment or anchoring a
-   comment to a location; the feedback types are text, choice and structured
-   responses.
-2. **Channel symmetry and capability modelling.** Nothing says a request returns on
-   the channel the task arrived on. `ChannelCapabilities` cannot express annotation,
-   and the launcher and tray — the expected dominant entry point, already
-   implemented — are not modelled as channels at all.
-3. **The screenshot-to-mockup pipeline** for an existing product, including where
-   captures are stored and how a mockup records which screen it derives from.
-4. **The disclaimer as an enforced property** of a derived mockup rather than a
+1. **The disclaimer as an enforced property** of a derived mockup rather than a
    habit of whoever wrote it.
-5. **Speculative research that prunes.** Nothing expresses "explore all four
+2. **Speculative research that prunes.** Nothing expresses "explore all four
    answers now and cancel three when the user replies".
+
+The delivery plan for the whole design, including what has landed, is
+`milestones/2026-10-01-design-first-product-development.milestones.org`.
 
 ## Cross-references
 

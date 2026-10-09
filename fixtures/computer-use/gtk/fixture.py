@@ -13,8 +13,20 @@
 #   - Slider / drag widget
 #   - Status label that changes on form submission
 #   - Accessibility labels on all widgets
+#   - Two secondary screens reachable only through keyboard navigation, each a
+#     top-level window with its own title, so a compositor can report which
+#     screen is showing (the Design-First capture pass, M3):
+#       ctrl+p             -> "Fixture Settings"
+#       ctrl+i             -> "About Fixture"
+#       ctrl+i, Return     -> "Fixture Settings" again, through About's default
+#                             "Open Settings" button: the same screen by a
+#                             second route
+#       Escape             -> closes a secondary screen, back to the main window
+#     The shortcuts add no widget to the main window, so its accessibility tree
+#     (golden-contract.json) is unchanged.
 
 import os
+import sys
 
 import gi
 gi.require_version("Gtk", "4.0")
@@ -123,8 +135,23 @@ class FixtureWindow(Gtk.ApplicationWindow):
         self.canvas.set_draw_func(self._draw_canvas)
         vbox.append(self.canvas)
 
+        # Secondary screens. The controller runs in the capture phase so the
+        # focused entry cannot swallow the shortcut before the window sees it.
+        self._settings_window = None
+        self._about_window = None
+        shortcuts = Gtk.ShortcutController()
+        shortcuts.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        shortcuts.add_shortcut(_shortcut("<Control>p", self._open_settings))
+        shortcuts.add_shortcut(_shortcut("<Control>i", self._open_about))
+        self.add_controller(shortcuts)
+
         # Pointer tests disable the dialog so it cannot intercept coordinates.
+        # `--no-timer-dialog` does the same for a launch whose environment the
+        # launcher does not forward (`ah desktop launch` into a managed sway
+        # session runs the command through `swaymsg exec`).
         timer_ms = int(os.environ.get("AH_COMPUTER_USE_FIXTURE_TIMER_MS", "1000"))
+        if "--no-timer-dialog" in sys.argv[1:]:
+            timer_ms = 0
         if timer_ms > 0:
             GLib.timeout_add(timer_ms, self._show_timer_dialog)
 
@@ -143,6 +170,40 @@ class FixtureWindow(Gtk.ApplicationWindow):
         cr.rectangle(50, 25, 100, 50)
         cr.fill()
 
+    def _open_settings(self, *_args):
+        if self._settings_window is None:
+            self._settings_window = SecondaryScreen(
+                self, "Fixture Settings", "Settings", (0.95, 0.55, 0.15),
+                ["Dark mode", "Notifications", "Auto-save"],
+                on_close=lambda: setattr(self, "_settings_window", None),
+            )
+        self._settings_window.present()
+        return True
+
+    def _open_about(self, *_args):
+        if self._about_window is None:
+            about = SecondaryScreen(
+                self, "About Fixture", "Agent Harbor Test Fixture", (0.20, 0.65, 0.35),
+                ["Version 1.0.0", "Deterministic computer-use fixture"],
+                on_close=lambda: setattr(self, "_about_window", None),
+            )
+            open_settings = Gtk.Button(label="Open Settings")
+            open_settings.connect("clicked", self._about_opens_settings)
+            about.body.append(open_settings)
+            # Return activates the default widget: the second route to Settings.
+            about.set_default_widget(open_settings)
+            open_settings.grab_focus()
+            self._about_window = about
+        self._about_window.present()
+        return True
+
+    def _about_opens_settings(self, _button):
+        if self._about_window is not None:
+            self._about_window.close()
+        # Opened once the key event that pressed the button has been fully
+        # handled, so the new window starts with a clean keyboard state.
+        GLib.idle_add(lambda: self._open_settings() and GLib.SOURCE_REMOVE)
+
     def _show_timer_dialog(self):
         dialog = Gtk.MessageDialog(
             transient_for=self,
@@ -155,6 +216,57 @@ class FixtureWindow(Gtk.ApplicationWindow):
         dialog.connect("response", lambda d, _r: d.destroy())
         dialog.present()
         return GLib.SOURCE_REMOVE
+
+
+def _shortcut(trigger, callback):
+    def activate(*_args):
+        callback()
+        return True  # handled: the key event stops here
+
+    return Gtk.Shortcut.new(
+        Gtk.ShortcutTrigger.parse_string(trigger),
+        Gtk.CallbackAction.new(activate),
+    )
+
+
+class SecondaryScreen(Gtk.Window):
+    """A titled secondary screen with deterministic, distinct content."""
+
+    def __init__(self, parent, title, heading, rgb, lines, on_close):
+        super().__init__(title=title, transient_for=parent)
+        self.set_default_size(480, 320)
+        self._rgb = rgb
+        self.body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for margin in ("top", "bottom", "start", "end"):
+            getattr(self.body, f"set_margin_{margin}")(16)
+        self.set_child(self.body)
+
+        header = Gtk.Label()
+        header.set_markup(f"<big><b>{GLib.markup_escape_text(heading)}</b></big>")
+        header.set_halign(Gtk.Align.START)
+        self.body.append(header)
+
+        banner = Gtk.DrawingArea()
+        banner.set_content_width(240)
+        banner.set_content_height(48)
+        banner.set_draw_func(self._draw_banner)
+        self.body.append(banner)
+
+        for line in lines:
+            label = Gtk.Label(label=line)
+            label.set_halign(Gtk.Align.START)
+            self.body.append(label)
+
+        close = Gtk.ShortcutController()
+        close.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        close.add_shortcut(_shortcut("Escape", self.close))
+        self.add_controller(close)
+        self.connect("close-request", lambda _w: on_close() or False)
+
+    def _draw_banner(self, _area, cr, width, height):
+        cr.set_source_rgb(*self._rgb)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
 
 
 def on_activate(app):

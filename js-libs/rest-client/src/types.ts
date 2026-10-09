@@ -2464,6 +2464,24 @@ export interface FeedbackAttachment {
   height?: number;
   /** Optional display caption */
   caption?: string;
+  /**
+   * On a mockup derived from a captured screen of an existing product: the
+   * capture it was built from, as the capture manifest names it. Only an
+   * `image` or `url` attachment may carry one. See specs/Agent-Feedback.md
+   * § "Captured screens".
+   */
+  sourceCapture?: SourceCapture;
+}
+
+/**
+ * A captured screen of an existing product, named by the capture manifest
+ * (`data/captures.json`) that `ah desktop capture-pass` writes.
+ */
+export interface SourceCapture {
+  /** The screen's id in the capture manifest. */
+  screen: string;
+  /** The capture image, relative to the feedback content directory. */
+  src: string;
 }
 
 /**
@@ -2507,6 +2525,8 @@ export interface FeedbackAnnotation {
   comment?: string;
   /** Option (candidate) owning the attachment; resolved by the server. */
   optionId?: string;
+  /** The captured screen the annotated mockup derives from; resolved by the server. */
+  sourceCapture?: SourceCapture;
 }
 
 /**

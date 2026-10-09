@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 and M2 are complete. Start M3: a desktop-automation capture pass that records the navigation route to each screen and writes captures into the feedback content directory layout, with blank-frame rejection. M3 and M4 remain independent of each other (M4 may go first); M5 stays last. Feedback requests now carry their origin channel and a recorded delivery (specs/Communication-Channels.md § "Channel Symmetry"), which M4's disclaimer must also reach on the tray's announcement path.
+  :next_steps: M1, M2 and M3 are complete. Start M4: a derived mockup marked as such cannot be shown without its disclaimer -- one field pair on the wire, refused at creation and at render, shown on the WebUI, tray and editor surfaces. M3's `sourceCapture` on an attachment is the natural marker of a derived mockup and its contract and server validation are the place to start. M4's disclaimer must also reach the tray's announcement path (specs/Communication-Channels.md § "Channel Symmetry"). M5 stays last.
   :last_updated: 2026-10-09
-  :current_milestone: M3
-  :executive_summary: M1 done -- structured annotations and anchored comments over images and rendered HTML, attributed per candidate. M2 done -- every feedback request records the channel its task arrived on and is delivered there, served in full or announced with a link according to modelled channel capabilities (annotation included), from local and remote sessions alike, and retracted on withdrawal. M3 next.
+  :current_milestone: M4
+  :executive_summary: M1 done -- structured annotations and anchored comments over images and rendered HTML, attributed per candidate. M2 done -- every feedback request records the channel its task arrived on and is delivered there, served in full or announced with a link according to modelled channel capabilities (annotation included), from local and remote sessions alike, and retracted on withdrawal. M3 done -- `ah desktop capture-pass` walks a running application through planned routes and stores one capture per distinct screen with every route that reached it, in the feedback content directory layout, refusing unusable displays and blank frames; a mockup names its source capture and every annotation on it carries that link back. M4 next.
   :END:
 
 * Introduction
@@ -81,11 +81,28 @@
     end to end over HTTP and records the feed it served; the app's consumer
     is tested against that recording. The Slint process itself only has to
     send =origin= when it lands.
-  - *M3's headless-capture guarantee is Linux-only in automation.*
-    =crates/ah-cli/tests/desktop_session.rs= is =#![cfg(target_os = "linux")]=, and
-    the macOS arm is reachable only through =tests/computer-use/e2e_macos_*.sh=,
-    which need a SIP-off VM. The macOS half stays a manual or VM-gated step rather
-    than a CI assertion.
+  - *M3's headless-capture guarantee was Linux-only in automation.* Resolved
+    by splitting every decision the macOS arm makes from the call that needs a
+    Mac. The pass's bookkeeping (routes, screen identity, layout, frame
+    inspection, cleanup) is one platform-free function over a =CaptureDriver=,
+    so the code the Linux end-to-end tests run is the code macOS runs. The
+    macOS-only decisions -- refusing a process outside an Aqua session
+    (=launchctl managername=), and naming a =screencapture= failure as a
+    Screen Recording refusal or an ambiguous no-frame -- are pure functions of
+    the strings macOS returns, compiled and asserted on every platform by
+    =test_macos_capture_unavailability_is_named_before_and_after_capture=. The
+    calls themselves reuse paths the Computer-Use macOS VM suites already
+    exercise: the still capture is the very function =ah desktop screenshot=
+    runs (=macos_capture_still=, extracted unchanged and shared), keystrokes
+    are =ah desktop key=, and screen identity is =ah desktop windows=
+    (=provider::list_windows=). macOS is therefore verified by those shared
+    unit tests on every platform plus the existing
+    =tests/computer-use/e2e_macos_*.sh= VM suites for the shared capture,
+    input and window paths; nothing in M3 needs a macOS-only assertion of its
+    own. The macOS-only arms themselves were type-checked and linted for
+    =aarch64-apple-darwin= from Linux (=cargo clippy --target
+    aarch64-apple-darwin -p ah-cli=, with and without the test profile), and
+    CI's =aarch64-darwin= Rust shard compiles them on every pull request.
   - *M4's "editor extensions" surface is covered only transitively.*
     =ide-plugins/vscode= has its own runner, for which no entry was added; the
     editor is reached through the shared viewmodel and the M1 =postMessage= parity
@@ -519,7 +536,7 @@
 
 ** M3: Screenshots of an existing product become mockup source material
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :END:
 
@@ -528,19 +545,19 @@
     first step, and keep each mockup tied to the screen it came from.
 
 *** Deliverables
-    - [ ] A capture pass over a running application through the desktop-automation
+    - [x] A capture pass over a running application through the desktop-automation
       capability, producing a durable set of screens with the navigation that
       reached each one recorded
-    - [ ] Captures live in the feedback content directory's conventions, so a mockup
+    - [x] Captures live in the feedback content directory's conventions, so a mockup
       built from them needs no bespoke plumbing to be attachable
-    - [ ] Each derived mockup records *which* capture it derives from, so a user's
+    - [x] Each derived mockup records *which* capture it derives from, so a user's
       annotation can be related back to the real screen
-    - [ ] The Desktop-Automation skill is corrected: it currently tells agents to
+    - [x] The Desktop-Automation skill is corrected: it currently tells agents to
       prefer the accessibility tree and to use screenshots "for visual verification
       only", which is right for *understanding* a UI and wrong for gathering
       *visual source material*. Both uses are legitimate; the skill must say which
       is which
-    - [ ] Capture works headless where the platform allows it, and fails with a
+    - [x] Capture works headless where the platform allows it, and fails with a
       clear reason where it does not, rather than producing blank images
 
 *** Verification
@@ -553,38 +570,188 @@
 
     - test_name: test_a_capture_records_the_navigation_route_that_reached_it
       description: Each capture written by a pass carries the route that reached its screen, and a screen reached two ways records both. Fails if screens arrive without provenance, leaving an agent unable to say which screen a mockup or an annotation refers to
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-cli/src/use_cmd/desktop/capture.rs
 
     - test_name: test_a_capture_lands_in_the_feedback_content_directory_layout
       description: A capture is written where the feedback content conventions put attachable files, so a mockup built from it needs no bespoke plumbing. Fails if captures land in a private directory an attachment cannot name
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-cli/src/use_cmd/desktop/capture.rs
 
     - test_name: test_an_unusable_display_is_an_error_rather_than_a_blank_image
       description: With no usable display the capture path returns an error naming the reason, and a frame that decodes to a single colour is rejected rather than stored. Fails if blank or black images reach the caller, which an agent will mistake for a sparse UI
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-cli/src/use_cmd/desktop/capture.rs
+
+    - test_name: test_macos_capture_unavailability_is_named_before_and_after_capture
+      description: The macOS arm refuses a process outside an Aqua session before taking a step, naming the launchd session it found, and names a failed screencapture as a Screen Recording refusal or as the tool's ambiguous no-frame, never letting its own caveat classify every failure. Asserted on every platform because both decisions are functions of strings macOS returns. Fails if the macOS pass would hang outside a GUI session or report a refusal as a generic failure
+      status: passing 2026-10-09
+      file: crates/ah-cli/src/use_cmd/desktop/macos_capture.rs
 
     - test_name: test_a_capture_pass_records_screens_with_their_navigation
       description: Capturing an application yields images plus the route to each screen. Fails if screens arrive without provenance, leaving an agent unable to say which screen a mockup or an annotation refers to
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-cli/tests/desktop_session.rs
 
     - test_name: test_capture_fails_loudly_rather_than_returning_blank_images
       description: On a platform or display configuration where capture cannot work, the pass errors with the reason. Fails if blank or black images are returned, which an agent will mistake for a sparse UI
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-cli/tests/desktop_session.rs
 
     - test_name: test_a_derived_mockup_names_its_source_capture
       description: A mockup built from a capture carries that association through to the feedback request. Fails if the link is lost, which is what makes an annotation unmappable back to the real product
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-server/tests/complete_rest_m17_feedback.rs
 
     - test_name: test_the_desktop_automation_skill_separates_understanding_from_source_material
       description: The skill names both uses of a screenshot -- visual verification of a UI being understood, and gathering visual source material -- and says which guidance applies to which. Fails if the skill keeps telling agents that screenshots are for verification only, which steers them away from the capture pass this milestone adds
-      status: pending
+      status: passing 2026-10-09
       file: ah-lib/tests/desktop-automation-skill.test.ts
+
+*** Implementation Details
+    =ah desktop capture-pass --plan <plan.json> --content-dir <dir>
+    [--session <id>] [--full-screen] [--json]= walks a running application.
+    The plan is JSON: =reset= steps back to the start screen and named
+    =routes=, each a list of steps (={"key": ...}=, ={"type": ...}=,
+    ={"click": {x, y}}=, ={"action": {path, action, value?}}=, ={"wait": ms}=)
+    and an optional declared =screen=. Unknown steps fail to parse; duplicate
+    route names, empty steps and over-long waits are refused before anything
+    runs. Each step is executed by re-invoking the running =ah= as the
+    matching =ah desktop= verb (=key=, =type=, =click=, =action=) with the
+    session pinned, so a pass drives the application exactly as an agent's own
+    calls do, on either platform.
+
+    The pass (=run_capture_pass=) is platform-free and talks to the desktop
+    only through =CaptureDriver= (=preflight=, =perform=, =probe=, =capture=).
+    It refuses an unusable display before the first step; runs the reset and
+    records the start screen; for every route, resets, checks the start screen
+    is showing again (a reset that does not reset fails the route by name),
+    runs the steps and waits until two consecutive probes agree. A screen is
+    identified by what the platform reports -- the focused window's title --
+    or by the route's declared =screen=, never by the route taken, so two
+    routes reaching one screen are recorded as one screen with both routes. A
+    new screen is captured into a private staging directory and inspected
+    there; only once every route has succeeded are the captures moved to
+    =assets/captures/<screen>.png= and then the manifest to
+    =data/captures.json= (=ah.desktop.capture-pass/v1=: id, title, =src=,
+    size, SHA-256, routes, a ready-made =FeedbackAttachment= and the
+    =SourceCapture= pair for derived mockups). A failed pass therefore stores
+    nothing and leaves an earlier pass in the same directory untouched. By default a screen is captured as its focused window
+    (sway's =rect=); =--full-screen= takes the whole display.
+
+    Linux driver: the session is resolved like every other verb but never
+    created (a new session has no application in it); a mock session is
+    refused (its screenshots are 1x1 placeholders). Preflight reads the
+    session's raw metadata and probes the display with the module's own
+    =DisplayProbe=: no display handle, or one whose socket is gone, is an
+    error naming it, and a session with metadata never falls back to the
+    caller's ambient =WAYLAND_DISPLAY=/=DISPLAY= -- otherwise a session whose
+    compositor died would be "captured" by photographing the developer's own
+    desktop. Screens are identified through sway IPC (=get_tree=, focused
+    =con=/=floating_con= with a client =pid=), which works headless and needs
+    no accessibility bus; captures go through =ScreenshotArgs::capture_with_available_backend=
+    (grim, then ffmpeg). Headless capture is the managed session
+    =ah desktop session new= starts (=WLR_BACKENDS=headless=).
+
+    macOS driver: preflight accepts an isolated executor route or an =Aqua=
+    =launchctl managername=, and otherwise refuses with the session launchd
+    reports, because outside an Aqua session ScreenCaptureKit never calls
+    back. The still is =macos_capture_still=, the =ah desktop screenshot=
+    implementation extracted unchanged so both share it, and a
+    =screencapture= failure is classified from the tool's own words (the
+    caveat the error message quotes is stripped first, so it cannot classify
+    every failure as "no frame"). Screen identity is the focused window from
+    =provider::list_windows=, with its bounds.
+
+    Blank frames: =inspect_captured_frame= decodes the PNG (=png= crate,
+    normalised to 8-bit) and rejects a frame whose every pixel is one color,
+    or that is fully transparent, or that does not decode. The check is exact
+    rather than a threshold, because a real screen is never one color and a
+    threshold would reject sparse genuine screens. Every refusal is a typed
+    =CaptureUnavailable= whose message names the reason and the remedy;
+    =--json= prints it as =reason= (=no-display=, =display-gone=,
+    =no-gui-session=, =screen-recording-denied=, =no-frame-obtained=,
+    =blank-frame=, =transparent-frame=, =undecodable-frame=), and the exit
+    status is non-zero either way.
+
+    Provenance through the feedback contract: =FeedbackAttachment= gained
+    =sourceCapture: { screen, src }= (=SourceCapture=). Request creation
+    validates it -- a non-empty screen, a =src= that is a content-directory
+    path (=validate_feedback_content_path=: relative, no =..=, no URL), only
+    on an =image= or =url=, never naming the attachment itself -- and
+    =resolve_feedback_annotation_targets= copies it onto every annotation of
+    that attachment when a response is recorded, refusing a client-supplied
+    one that disagrees, exactly as M1 does for =optionId=. An agent therefore
+    reads the real screen off any mark on a mockup, and maps the mark's
+    fractional coordinates onto the capture's own pixels. The WebUI's strict
+    annotation parser accepts the field in its exact shape.
+    =public-repo/api/openapi.json= was regenerated.
+
+    A defect surfaced and was fixed on the way: =ah desktop key= / =type= on a
+    managed sway session lost keystrokes into a GTK 4 window. The session has
+    no physical keyboard, so the seat offers a keyboard only while a virtual
+    one exists; every =wtype= run creates one, waits for the compositor alone,
+    and sends its first key before the focused client has bound a
+    =wl_keyboard= for it, so the press is lost and only the release arrives
+    (=WAYLAND_DEBUG= shows the key already held in =wl_keyboard.enter=).
+    Measured: Escape into a secondary window landed 3 of 10 without a delay
+    and 15 of 15 with 20 to 200 ms. =wtype= now waits
+    =WTYPE_KEYBOARD_BIND_SETTLE_MS= (=-s 200=) before the first key; the
+    constant's comment records the mechanism, the measurements, and why a
+    session-wide persistent virtual keyboard was not chosen instead. Removing
+    the delay makes =test_a_capture_pass_records_screens_with_their_navigation=
+    fail (a reset Escape is dropped), and
+    =test_wtype_waits_for_the_client_keyboard_before_the_first_key= pins the
+    argument.
+
+    A second defect surfaced under the standard test runner: a caller pinned to
+    X11 (the Xvfb wrapper exports =GDK_BACKEND=x11=) leaked that backend
+    through the compositor into applications launched into a managed Wayland
+    session, where with =DISPLAY= removed they could not open a display and
+    never appeared. =ah desktop launch= now unsets =GDK_BACKEND= and
+    =QT_QPA_PLATFORM= for a Wayland session (=WAYLAND_SESSION_BACKEND_OVERRIDES=),
+    and the capture-pass end-to-end test drives its session from such a caller
+    on purpose, so it fails if the leak returns.
+
+    The deterministic application is =fixtures/computer-use/gtk/fixture.py=,
+    extended with two titled secondary screens reachable only by keyboard
+    (=ctrl+p= Settings; =ctrl+i= About, whose default =Open Settings= button
+    reaches Settings a second way; =Escape= back) and a =--no-timer-dialog=
+    flag for launches whose environment is not forwarded. The shortcuts add no
+    widget to the main window, so its golden accessibility contract is
+    unchanged. The two desktop-session tests run the real stack -- headless
+    sway, the fixture, =wtype=, sway IPC, grim -- and fail by name rather than
+    skip when a tool is missing; the dev shell provides every one.
+
+    The Desktop-Automation skill (=ah-lib/skills/Desktop-Automation.md=, and
+    its specification copy, now asserted identical) names both uses of a
+    screenshot up front, keeps "visual verification only" scoped to
+    understanding a UI, and adds "Gathering visual source material" for the
+    capture pass. The Design-First skill and specification point at the
+    capture pass and =sourceCapture= instead of =desktop_screenshot=.
+
+*** Key Source Files
+    - crates/ah-cli/src/use_cmd/desktop/capture.rs - capture plan and manifest types, =run_capture_pass=, =CaptureDriver= and the live driver, =CaptureUnavailable=, frame inspection, the Linux display verdict, sway focus parsing, =CapturePassArgs=, =macos_capture_still=, the unit tests
+    - crates/ah-cli/src/use_cmd/desktop/macos_capture.rs - =gui_session_verdict=, =classify_still_failure=, =SCREENCAPTURE_AMBIGUITY_NOTE=, the macOS reason test
+    - crates/ah-cli/src/use_cmd/desktop/actions.rs - =wtype= keyboard-bind settle delay and its regression test
+    - crates/ah-cli/src/use_cmd/desktop/mod.rs - the =capture-pass= verb
+    - crates/ah-cli/src/use_cmd/desktop/convenience.rs - =WAYLAND_SESSION_BACKEND_OVERRIDES=: launches into a Wayland session ignore the caller's X11 toolkit pins
+    - crates/ah-cli/src/main.rs - dispatch of the =capture-pass= verb
+    - crates/ah-cli/tests/desktop_session.rs - the real-stack capture tests and their session/fixture helpers
+    - fixtures/computer-use/gtk/fixture.py - secondary screens and =--no-timer-dialog=
+    - crates/ah-rest-api-contract/src/types.rs - =SourceCapture=, =sourceCapture= on attachments and annotations, =validate_feedback_content_path=, =FEEDBACK_CAPTURES_DIR=, =FEEDBACK_CAPTURE_MANIFEST_PATH=, creation and respond-time resolution
+    - crates/ah-rest-api-contract/src/lib.rs - =SourceCapture= in the published OpenAPI document
+    - crates/ah-rest-server/tests/complete_rest_m17_feedback.rs - the derived-mockup provenance test
+    - js-libs/rest-client/src/types.ts - TypeScript =SourceCapture=
+    - js-libs/rest-client/src/index.ts - =SourceCapture= export
+    - webui/shared/src/viewmodel/feedback-annotation-vm.ts - strict parsing of =sourceCapture= on annotations
+    - public-repo/api/openapi.json - regenerated public contract
+    - ah-lib/skills/Desktop-Automation.md - the corrected skill agents receive
+    - specs/Computer-Use/Skills/Desktop-Automation.md - the skill's specification, identical to the shipped skill
+    - ah-lib/tests/desktop-automation-skill.test.ts - the skill tests
+    - ah-lib/skills/Design-First-Product-Development.md - points at the capture pass and =sourceCapture=
+    - specs/Agent-Feedback.md - § "Captured screens", =sourceCapture= in the attachment and annotation models
+    - specs/Design-First-Product-Development.md - the existing-product path, what exists and what remains
 
 ** M4: A derived mockup cannot be shown without its disclaimer
    :PROPERTIES:

@@ -270,7 +270,10 @@ function parseMark(value: unknown): AnnotationMark | null {
 }
 
 function parseAnnotation(value: unknown): FeedbackAnnotation | null {
-  if (!isRecord(value) || !hasOnlyKeys(value, ['attachmentId', 'mark', 'comment', 'optionId'])) {
+  if (
+    !isRecord(value) ||
+    !hasOnlyKeys(value, ['attachmentId', 'mark', 'comment', 'optionId', 'sourceCapture'])
+  ) {
     return null;
   }
   const attachmentId = value['attachmentId'];
@@ -299,6 +302,20 @@ function parseAnnotation(value: unknown): FeedbackAnnotation | null {
       return null;
     }
     annotation.optionId = optionId;
+  }
+  const sourceCapture = value['sourceCapture'];
+  if (sourceCapture !== undefined) {
+    // The server resolves this from the annotated mockup (Design-First M3);
+    // a client may echo it, in exactly this shape and nothing else.
+    if (
+      !isRecord(sourceCapture) ||
+      !hasOnlyKeys(sourceCapture, ['screen', 'src']) ||
+      typeof sourceCapture['screen'] !== 'string' ||
+      typeof sourceCapture['src'] !== 'string'
+    ) {
+      return null;
+    }
+    annotation.sourceCapture = { screen: sourceCapture['screen'], src: sourceCapture['src'] };
   }
   return annotation;
 }
