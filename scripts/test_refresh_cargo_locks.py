@@ -540,6 +540,58 @@ class RefreshCargoLocksTests(LoggedRefresherTestCase):
             )
         self.assert_both_locked(fixture)
 
+    @unittest.skipIf(os.name == "nt", "POSIX permission bits are not modelled on Windows")
+    def test_the_version_bump_preserves_package_json_modes(self) -> None:
+        """Rewriting a package.json must not change its permission bits.
+
+        `update_package_json` rewrites each manifest through `jq` into a
+        `mktemp` file. `mktemp` creates that file 0600, so moving it over the
+        manifest (what the script used to do) left every bumped package.json
+        readable only by its owner. The fixture modes are deliberately unusual
+        (0640 and 0755): a result that merely matches the umask default, or
+        mktemp's 0600, cannot pass by accident.
+        """
+
+        # Only the jq branch replaces the file; the sed fallback edits in place.
+        # Without jq this test would exercise the branch that was never broken.
+        self.assertIsNotNone(
+            shutil.which("jq"),
+            self.detail("jq is required to exercise update_package_json's rewrite path"),
+        )
+        fixture = self._fixture()
+        modes = {
+            "electron-app/package.json": 0o640,
+            "webui/app/package.json": 0o755,
+        }
+        for relative, mode in modes.items():
+            path = fixture.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(
+                '{\n  "name": "fixture",\n  "version": "%s"\n}\n' % INITIAL_VERSION,
+                encoding="utf-8",
+                newline="\n",
+            )
+            path.chmod(mode)
+
+        result = fixture.run_bump("minor")
+        self.record("bump-version.sh minor with package.json files", result)
+        self.assertEqual(result.returncode, 0, self.detail("the version bump failed"))
+        for relative, mode in modes.items():
+            path = fixture.root / relative
+            self.assertIn(
+                f'"version": "{BUMPED_VERSION}"',
+                path.read_text(encoding="utf-8"),
+                self.detail(f"{relative} was not bumped"),
+            )
+            actual = path.stat().st_mode & 0o777
+            self.assertEqual(
+                actual,
+                mode,
+                self.detail(
+                    f"{relative} mode changed from {mode:o} to {actual:o} by the version bump"
+                ),
+            )
+
     def test_a_failed_refresh_fails_the_version_bump(self) -> None:
         """A bump that cannot refresh every lock must not report success.
 

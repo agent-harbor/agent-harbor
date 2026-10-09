@@ -274,8 +274,18 @@ update_package_json() {
   if command -v jq >/dev/null 2>&1; then
     local tmp_file
     tmp_file=$(mktemp)
-    jq ".version = \"${new_version}\"" "$full_path" >"$tmp_file"
-    mv "$tmp_file" "$full_path"
+    if ! jq ".version = \"${new_version}\"" "$full_path" >"$tmp_file"; then
+      rm -f "$tmp_file"
+      error "Could not rewrite the version in $file with jq."
+      exit 1
+    fi
+    # Copy rather than mv, as regenerate_openapi does: mktemp creates the file
+    # 0600, and mv would replace the package.json with that inode, leaving a
+    # tracked file unreadable to group/other (and recorded as a mode change if
+    # the checkout tracks permissions). Writing through the existing file keeps
+    # its mode and ownership.
+    cat "$tmp_file" >"$full_path"
+    rm -f "$tmp_file"
   else
     sed_inplace "s/\"version\": \"[^\"]*\"/\"version\": \"${new_version}\"/" "$full_path"
   fi
