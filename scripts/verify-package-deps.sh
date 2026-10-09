@@ -218,16 +218,25 @@ extract_rpm() {
   if command -v bsdtar >/dev/null 2>&1; then
     bsdtar -xf "$abs_pkg" -C "$dest" 2>/dev/null
   elif command -v rpm2cpio >/dev/null 2>&1 && command -v cpio >/dev/null 2>&1; then
-    # Fallback to rpm2cpio + cpio
+    # Fallback to rpm2cpio + cpio. Keep cpio's diagnostics: discarding them
+    # made the 0.6.4 release failure report only "exit code 2", with the
+    # cause (a payload of /nix/store symlinks) invisible in the CI log.
+    local cpio_log
+    cpio_log=$(mktemp)
+    local result=0
     (
       set -o pipefail
-      cd "$dest" && rpm2cpio "$abs_pkg" | cpio -idmv 2>/dev/null
-    )
-    local result=$?
+      cd "$dest" && rpm2cpio "$abs_pkg" | cpio -idm
+    ) 2>"$cpio_log" || result=$?
     if [[ $result -ne 0 ]]; then
       error "rpm2cpio/cpio failed with exit code $result for: $abs_pkg"
+      tail -n 10 "$cpio_log" | while IFS= read -r line; do
+        echo "      ${line}" >&2
+      done
+      rm -f "$cpio_log"
       return 1
     fi
+    rm -f "$cpio_log"
   else
     error "Neither bsdtar nor rpm2cpio+cpio is available for .rpm extraction"
     return 1
@@ -438,6 +447,61 @@ check_binary() {
 # Package Verification
 # -----------------------------------------------------------------------------
 
+# Fail when any symlink in an extracted package targets /nix/store.
+# Arguments: extracted package root, package name (for messages).
+# Uses GNU find's -lname, which matches the link's target text without
+# following it, so dangling links are caught as well:
+# https://www.gnu.org/software/findutils/manual/html_node/find_html/Symbolic-Links.html
+check_store_symlinks() {
+  local extract_dir="$1"
+  local pkg_basename="$2"
+
+  local store_links
+  store_links=$(find "$extract_dir" -type l -lname '/nix/store/*' -printf '%P -> %l\n')
+  if [[ -z "$store_links" ]]; then
+    return 0
+  fi
+
+  local count
+  count=$(printf '%s\n' "$store_links" | wc -l)
+  error "$count symlink(s) point into /nix/store in: $pkg_basename"
+  printf '%s\n' "$store_links" | head -n 5 | while IFS= read -r link; do
+    echo "      ${link}" >&2
+  done
+  if [[ $count -gt 5 ]]; then
+    echo "      ... and $((count - 5)) more" >&2
+  fi
+  error "Stage the files themselves (cp -L / --dereference), not links to them"
+  return 1
+}
+
+# Fail when an extracted package contains a directory without the execute
+# (search) bit for user, group and other. Arguments: extracted package root,
+# package name (for messages). The extraction root itself (a mktemp dir) is
+# excluded. Relies on the extractors keeping the archived modes, which tar,
+# bsdtar and dpkg-deb do.
+check_directory_modes() {
+  local extract_dir="$1"
+  local pkg_basename="$2"
+
+  local bad_dirs
+  bad_dirs=$(find "$extract_dir" -mindepth 1 -type d ! -perm -0111 -printf '%m %P\n')
+  if [[ -z "$bad_dirs" ]]; then
+    return 0
+  fi
+
+  local count
+  count=$(printf '%s\n' "$bad_dirs" | wc -l)
+  error "$count director(y/ies) not traversable by all users in: $pkg_basename"
+  printf '%s\n' "$bad_dirs" | head -n 5 | while IFS= read -r entry; do
+    echo "      ${entry}" >&2
+  done
+  if [[ $count -gt 5 ]]; then
+    echo "      ... and $((count - 5)) more" >&2
+  fi
+  return 1
+}
+
 # Verify a single package file
 verify_package() {
   local pkg_path="$1"
@@ -468,10 +532,34 @@ verify_package() {
     return 1
   fi
 
+  # Before normalising permissions below, reject directories that are not
+  # traversable by everyone: packaged software must be usable by non-root
+  # users. A tree entry with `file_info: mode: 0644` packaged every
+  # claude-code-acp directory as drw-r--r-- (nfpm applies a tree's mode to its
+  # directories too), which broke the tree for non-root users and the cpio
+  # extraction of the .rpm alike.
+  if ! check_directory_modes "$extract_dir" "$pkg_basename"; then
+    rm -rf "$extract_dir"
+    trap - EXIT
+    return 1
+  fi
+
   # Ensure we have read/traverse access to all extracted files.
   # Nix store files often have restrictive permissions that prevent find from
   # traversing directories (e.g., mode 444 files, mode 555 directories).
   chmod -R u+rwX "$extract_dir" 2>/dev/null || true
+
+  # A symlink into /nix/store is as unportable as a binary linked against the
+  # store: on a non-Nix host it dangles. The ELF scan below only visits regular
+  # files, so it cannot see one. The 0.6.0 ai-tools packages shipped ~5,650 of
+  # them (the claude-code-acp tree was staged with a `cp -r` that preserved the
+  # store symlinks), and only the .rpm leg ever failed, by accident, when cpio
+  # could not create files beneath a symlinked directory.
+  if ! check_store_symlinks "$extract_dir" "$pkg_basename"; then
+    rm -rf "$extract_dir"
+    trap - EXIT
+    return 1
+  fi
 
   # Find all files and check for ELF binaries
   info "Scanning for ELF binaries..."

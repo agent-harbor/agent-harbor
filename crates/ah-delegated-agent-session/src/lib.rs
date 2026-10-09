@@ -31,16 +31,20 @@
 //!   calls without actually launching sandboxes.  Suitable for the
 //!   F.4 state-machine tests and the lifecycle integration test;
 //!   production code uses a real provisioner.
+//! - `LinuxSandboxProvisioner` (Linux only) - the production
+//!   provisioner: native sandbox-core sandboxes for the Wave F
+//!   profiles ([`DEFAULT_TIGHT_PROFILE`], [`MASTODON_EGRESS_PROFILE`]).
+//!   It replaces the deprecated bubblewrap-based
+//!   `LinuxBwrapSandboxProvisioner`.
 //! - [`SessionReaper`] - the background TTL reaper.
 //!
-//! # NOT for production (yet)
+//! # Production provisioners
 //!
-//! The [`StubSandboxProvisioner`] is wired into integration tests
-//! only.  A real production provisioner that mounts containers /
-//! micro-VMs / restricted-local processes per
-//! `sandbox_profile_id` ships in a follow-up milestone.  Until then,
-//! consumers that need a production-grade session lifecycle must
-//! supply their own [`SandboxProvisioner`] implementation.
+//! On Linux, `LinuxSandboxProvisioner` is the production provisioner.
+//! Other platforms have no production provisioner yet, and the REST
+//! server does not wire a session runtime at boot on any platform
+//! (its sessions endpoints answer `503` until the F-track wiring
+//! lands); tests use the [`StubSandboxProvisioner`].
 
 #![deny(missing_docs)]
 
@@ -104,11 +108,18 @@ pub use quota_gate::{
 };
 pub use reaper::{DEFAULT_REAPER_INTERVAL, SessionReaper, reap_idle_sessions};
 #[cfg(target_os = "linux")]
+#[allow(deprecated)] // Kept exported until Bwrap-Retirement M4 removes it.
 pub use sandbox::LinuxBwrapSandboxProvisioner;
 pub use sandbox::{
-    ProvisionCall, SandboxError, SandboxHandle, SandboxProvisioner, StubSandboxProvisioner,
-    TeardownCall,
+    DEFAULT_TIGHT_PROFILE, MASTODON_EGRESS_PROFILE, ProvisionCall, SandboxError, SandboxHandle,
+    SandboxProvisioner, StubSandboxProvisioner, TeardownCall,
 };
+#[cfg(target_os = "linux")]
+pub use sandbox::{LINUX_NATIVE_HANDLE_KIND_PREFIX, LinuxSandboxProvisioner};
+// The sandbox-core command and output types
+// `LinuxSandboxProvisioner::run` takes and returns.
+#[cfg(target_os = "linux")]
+pub use sandbox_core::{SandboxOutput, SessionCommand};
 pub use scope_key::{ScopeKeyInputs, compute_scope_key};
 pub use self_reflection::{
     AuditReader, SelfReflectionError, SelfReflectionTool, StoreBackedAuditReader,

@@ -1,0 +1,17 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-transparency-log"
+description = "RFC 6962 append-only Merkle transparency log with inclusion and consistency proofs. Shared by the native root of trust (TPWI M23) and the platform SDK release path (TPWI M13); it lives in the parent workspace because the dependency direction is platform -> parent."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# The only dependency the log has: RFC 6962 hashing is SHA-256 and nothing else.
+# Keeping the crate at one dependency is what lets both the parent's native root
+# and the platform's SDK release verifier link it without pulling a tree in.
+sha2 = { workspace = true }

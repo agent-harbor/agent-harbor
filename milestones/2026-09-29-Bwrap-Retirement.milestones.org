@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: sandbox-core Capability Parity for Delegated Agent Sessions
-  :last_updated: 2026-09-29
-  :current_milestone: M1
+  :next_steps: Implement M3: migrate sandbox_boundary_integration.rs to LinuxSandboxProvisioner (provision a Wave F profile, run probes through LinuxSandboxProvisioner::run) and drop its #![allow(deprecated)]
+  :last_updated: 2026-10-09
+  :current_milestone: M3
   :executive_summary: Complete retirement of Bubblewrap (bwrap) wrapper and consolidation of all Linux sandboxing onto native sandbox-core architecture.
   :status: active
   :END:
@@ -25,49 +25,332 @@
 
 ** M1: sandbox-core Capability Parity for Delegated Agent Sessions
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Verify `sandbox-core::process::ProcessManager` and `sandbox-fs` support:
+    - [x] Verify `sandbox-core::process::ProcessManager` and `sandbox-fs` support:
       - Strictly read-only rootfs mount with a single writable workspace bind-mount.
       - Network namespace isolation (`sandbox-net` / `slirp4netns`) with synthesized `/etc/hosts` and empty `/etc/resolv.conf` for DNS-restricted allowlists.
       - Unprivileged user namespace mappings without requiring host setuid binaries.
-    - [ ] Expose an ergonomic programmatic execution API in `sandbox-core` for session process lifecycle management.
+    - [x] Expose an ergonomic programmatic execution API in `sandbox-core` for session process lifecycle management.
 
 *** Verification
-    - test_name: cargo test -p sandbox-core
-      description: Verifies sandbox-core unit and process management tests pass natively without bwrap.
-      status: pending
+    - test_name: cargo nextest run -p sandbox-core
+      description: Verifies sandbox-core unit and process management tests pass natively without bwrap. (`cargo test` is disabled in the dev shell; nextest through `scripts/run-test-suite.sh` is its sanctioned equivalent.)
+      status: passing (124 passed, 1 skipped: the pre-existing #[ignore]d test_sandbox_blocks_ptrace_by_default; 2026-10-09, after the review fixes below)
+
+    - test_name: session_rootfs_is_read_only_and_host_is_untouched
+      file: crates/sandbox-core/tests/session_sandbox_e2e.rs
+      description: Writes outside the workspace (a user-writable host directory, an existing host file, /nix) fail with EROFS even when the command starts there; the workspace write reaches the host; the host is untouched.
+      status: passing
+
+    - test_name: session_default_view_hides_host_files_and_daemon_sockets
+      file: crates/sandbox-core/tests/session_sandbox_e2e.rs
+      description: The default read view is bwrap's (/nix, /usr, /etc, /run/current-system, ...): a host file under /home is hidden and no host Unix socket under /run is reachable (connect(2) ignores read-only mounts; this host exposes rootful podman and libvirt there), while the default PATH works and the workspace below the hidden /home stays writable. A whole-tree control run (readable_paths = ["/"]) sees the marker and the sockets.
+      status: passing
+
+    - test_name: session_dev_is_minimal_with_private_pseudo_terminals
+      file: crates/sandbox-core/tests/session_sandbox_e2e.rs
+      description: /dev is bwrap's minimal tree (null, zero, full, random, urandom, tty, pts, ptmx, shm, fd links); no host terminal or device such as /dev/kvm is reachable, and a pseudo-terminal can still be allocated in the private devpts instance. session_workspace_below_dev_shm_stays_writable covers a workspace below /dev/shm.
+      status: passing
+
+    - test_name: session_without_working_dir_starts_in_the_workspace
+      file: crates/sandbox-core/tests/session_sandbox_e2e.rs
+      description: A command without a working directory starts in the workspace; relative paths cannot reach the supervisor's directory under the hidden /home.
+      status: passing
+
+    - test_name: session_inherited_descriptors_do_not_reach_the_workload
+      file: crates/sandbox-core/tests/session_sandbox_e2e.rs
+      description: A descriptor the supervisor left inheritable (no O_CLOEXEC) is not open in the workload, which holds only its standard streams.
+      status: passing
+
+    - test_name: session_isolated_network_resolves_only_allowlisted_names
+      file: crates/sandbox-core/tests/session_sandbox_e2e.rs
+      description: Isolated session has only lo; mastodon.social resolves to 127.0.0.1, example.com does not; resolv.conf is empty, nsswitch hosts is files-only, /etc/hosts is read-only, nscd is hidden, the host /etc/hosts is unchanged.
+      status: passing
+
+    - test_name: session_runs_unprivileged_without_setuid_helpers
+      file: crates/sandbox-core/tests/session_sandbox_e2e.rs
+      description: Runs as the caller through a single-line identity uid/gid map written directly (no newuidmap), with empty capability sets, NoNewPrivs 1, seccomp mode 2, and namespace creation denied.
+      status: passing
+
+    - test_name: session_kill_tears_down_the_whole_sandbox
+      file: crates/sandbox-core/tests/session_sandbox_e2e.rs
+      description: SandboxedChild::kill stops every sandbox process, including background ones, as observed from the host /proc; timeout, drop, a cancelled wait, exit-status and output capture have sibling tests in the same file.
+      status: passing
+
+*** Implementation Details
+    Audit: the read-only rootfs already existed as `sandbox-fs` static mode (seal the tree with
+    `mount_setattr(RDONLY, AT_RECURSIVE)`, re-open only the planned writable binds, private `/tmp`
+    and `/dev/shm`); the private network namespace with loopback, the unprivileged user namespace
+    and the identity map written straight to `/proc/<pid>/uid_map`, the capability drop and
+    `NO_NEW_PRIVS` already existed in `ProcessManager`. The existing `dns_filter` is the *online*
+    allowlist (slirp4netns + nftables + filtering resolver); bwrap's semantics are the *offline*
+    one, which was missing. Gaps filled:
+
+    - `process::hosts_only` (new): `ProcessManager::with_hosts_only_resolution` replaces
+      `/etc/hosts` (allowlisted names → 127.0.0.1), `/etc/resolv.conf` (empty) and the `hosts:`
+      line of `/etc/nsswitch.conf` (`files`) with read-only binds staged in a detached tmpfs, and
+      hides the host nscd socket. Host names are validated (RFC 1123; wildcards rejected). It is
+      refused unless the sandbox has a private netns without internet, so `sandbox-net` and
+      slirp4netns are not involved.
+    - `ProcessManager::with_risky_syscalls_denied`: installs the same deny-risky seccomp filter
+      bwrap gets (`sandbox_seccomp::BwrapSeccompProgram::instructions`, new) right before exec.
+    - `process::supervised` (new): `ProcessManager::spawn_captured` → `SandboxedChild`
+      (`kill`, `wait_with_output`, `wait_with_output_timeout`, kill-on-drop) with stdout/stderr
+      capture; the sandbox runs in its own session (bwrap `--new-session`) and dies with its
+      supervisor (bwrap `--die-with-parent`); kills are race-free (`waitid(WNOWAIT)` before reap).
+    - `session` (new): `SessionSandbox` / `SessionSandboxConfig` / `SessionNetwork` /
+      `SessionCommand` mirror bwrap's `SandboxPolicy` + `execute_in_sandbox` one to one, so M2's
+      provisioner is a thin adapter.
+    - Robustness for concurrent sessions: the launcher no longer mutates the process environment
+      (`_AH_HOST_*` variables in the parent, `set_var` in the forked children). A fork from a
+      multi-threaded supervisor could deadlock the child on std's environment lock; the inherited
+      environment is captured before forking and the workload environment is built from that copy
+      and passed to `execve` (PATH searched in the sandbox's own environment, as `execvp` did).
+      Sync pipes are `O_CLOEXEC`; failed launches reap their child.
+
+    Review fixes (2026-10-09), each with a regression test that fails without it:
+
+    - Read visibility is part of the boundary. The first cut exposed the whole host tree
+      read-only; a read-only mount does not stop `connect(2)` to a Unix socket, and on this host
+      `/run/podman/podman.sock` (rootful podman; the user is in the `podman` group) and the
+      world-writable `/run/libvirt/libvirt-sock` were reachable from an isolated session: a
+      host-root escape bwrap never had (it bound only `/nix`, `/usr`, `/etc`, ...).
+      `SessionSandboxConfig::readable_paths` (default `DEFAULT_SESSION_READABLE_PATHS`, bwrap's
+      exact set) hides every other entry along the way; `["/"]` keeps the whole-tree view as an
+      explicit opt-in. `hidden_paths` rejects symlinks (the mount would cover the target).
+    - `/dev` is bwrap's minimal tree (`with_minimal_dev`): the host `/dev` exposed writable
+      devices (`/dev/kvm`, `/dev/vhost-*`, `/dev/net/tun`, render nodes) and the caller's own
+      terminals in `/dev/pts` (writable; `TIOCSTI` injection where `dev.tty.legacy_tiocsti`
+      allows it). A workspace below `/dev/shm` (bwrap's mount-order regression case) is carried
+      across it.
+    - The workload inherits only its standard streams (`close_range(CLOSE_RANGE_CLOEXEC)` before
+      exec), as a multi-session supervisor cannot vouch for every descriptor a library opened.
+    - `SandboxedChild` kills on drop even when a `wait_with_output*` future was cancelled.
+    - A command without a working directory starts in the workspace. It used to inherit the
+      supervisor's directory, whose host dentry stays reachable through relative paths even
+      after the sandbox covers it (e.g. the caller's checkout under the hidden `/home`).
+    - `with_risky_syscalls_denied` exists without the `seccomp` feature and then fails the launch
+      closed; a session can no longer run unfiltered because feature unification left the filter
+      out.
+
+    Review fixes outside the session API (2026-10-09), each with a regression test that fails
+    without it:
+
+    - The launcher (`ProcessManager`) no longer leaves a command without a working directory in
+      the supervisor's inherited host directory, where relative paths read the checkout's
+      `Cargo.toml` under a hidden parent. In-tree only `sbx-helper` without `--working-dir`
+      launched that way (`ah sandbox`, the agent launchers and the session API pass one), but
+      the launcher is public API and M2 builds on it. Inside a mount namespace it re-enters
+      that directory by its physical path through the sandbox view, which is bwrap's rule
+      (`chdir(old_cwd)` after `pivot_root`, else `$HOME`, else `/`; `bubblewrap.c` L3448-3468 at
+      0f8073dd): a visible project, bound in, still works; a directory that is itself hidden is
+      entered as its empty, read-only cover, so relative paths fail instead of silently naming
+      workspace files; a path that does not exist in the view falls back to the filesystem
+      working directory (the workspace, standing in for bwrap's usually hidden `$HOME`), else
+      `/`, else the launch fails. `PWD` is then made to name the directory entered (an
+      inherited one is kept only if it names the same directory in the view, as shells check),
+      because Node/Bun agents and the interpose shim trust `$PWD` over `getcwd()`. Tests:
+      `launcher_without_working_dir_{cannot_reach_a_hidden_supervisor_dir,or_workspace_starts_in_the_sandbox_root,enters_the_cover_of_a_hidden_supervisor_dir}`
+      and `launcher_points_pwd_at_the_directory_it_entered` (each fails without the fix), plus
+      the guard `launcher_without_working_dir_keeps_a_visible_supervisor_dir`, in
+      `session_sandbox_e2e.rs`.
+    - The deny-risky seccomp program (bwrap's and the session's) denies `ioctl(TIOCSTI)` and
+      `ioctl(TIOCLINUX)` with `EPERM`, comparing the low 32 bits only (Flatpak's
+      CVE-2019-10063 fix), and limits `socket(2)` to `AF_UNSPEC`/`AF_UNIX`/`AF_INET`/
+      `AF_INET6`/`AF_NETLINK` (Flatpak's base allowlist, which adds `AF_CAN`/`AF_BLUETOOTH` only
+      for apps granted those devices; `EAFNOSUPPORT` otherwise): `AF_VSOCK` bypasses the network
+      namespace, the other families are kernel attack surface. A family with any of the upper 32
+      bits set is denied whatever its low half. The rules are native-arch only; libseccomp's
+      x86_64 program kills x32 and i386 calls, so `socketcall` and the x32 numbers cannot bypass
+      them. Tests: `crates/sandbox-seccomp/tests/bwrap_filter_enforcement.rs` (filter in a forked
+      child; every denied case must get a different answer without the filter),
+      `session_seccomp_denies_terminal_injection_and_vsock` and
+      `ah-sandbox-linux` `bwrap_seccomp_denies_terminal_injection_and_vsock` (real sandboxes).
+
+    - Found during this review (pre-existing) and fixed since: the deny-risky program denied
+      only `unshare` and `setns`, although its module documentation said namespace creation
+      beyond the initial setup is denied, so a workload could still create a nested user
+      namespace with `clone(CLONE_NEWUSER)` or `clone3`. It now denies `clone` with `EPERM`
+      when its flags carry any `CLONE_NEW*` bit (`NEWNS`, `NEWCGROUP`, `NEWUTS`, `NEWIPC`,
+      `NEWUSER`, `NEWPID`, `NEWNET`; one masked test per bit, so upper bits cannot hide one;
+      `CLONE_NEWTIME` is not expressible through `clone`), and answers every `clone3` with
+      `ENOSYS`, since its flags sit in a struct the filter cannot read. That is Flatpak's rule
+      (`flatpak-run.c` L2066-L2086 at f2df7b09), widened from `CLONE_NEWUSER` alone to every
+      namespace flag to match the outright `unshare` denial. glibc falls back to `clone` on
+      `ENOSYS` (musl never calls `clone3`), so threads, `fork`, `posix_spawn`, Python
+      `subprocess`, `git`, Node.js and a multi-threaded tokio runtime keep working (with
+      `EPERM` instead, Python cannot start a thread and Node.js aborts at start-up, unable to
+      create its platform threads). The flags are the first `clone` argument on x86_64 and
+      aarch64 (the second only on s390x). Tests:
+      `deny_risky_filter_blocks_{user_namespace_creation_through_clone,every_namespace_flag_of_clone}`,
+      `deny_risky_filter_keeps_{process_and_thread_creation,node,a_tokio_runtime}_working` in
+      `bwrap_filter_enforcement.rs`, `session_seccomp_denies_nested_namespaces_and_keeps_process_creation`
+      and `session_seccomp_keeps_node_working`, and the `clone` lines of `ah-sandbox-linux`
+      `bwrap_seccomp_denies_terminal_injection_and_vsock`; each namespace case succeeds without
+      the filter on this host (nested user namespaces included, inside both sandboxes), and the
+      Python, Node.js and tokio workloads fail when `clone3` answers `EPERM`.
+
+    Remaining deviations from bwrap, accepted for M1:
+    - `/etc` is the host's with the resolver files replaced in place; bwrap's allowlist mode
+      synthesized a minimal `/etc` (root-only `passwd`/`group`, `host.conf`). Read exposure of
+      host account names only; bwrap's no-allowlist mode exposed the host `/etc` too.
+    - Hosts-only names are validated as RFC 1123 host names (bwrap only rejected empty or
+      whitespace-containing names); `mastodon.social` passes.
+    - The environment also carries `container=agent-harbor-sandbox`.
+    - No user namespace means no sandbox (bwrap's `--unshare-user-try` degraded); fail closed.
+
+    M2 must: build the Wave F profiles with `SessionSandboxConfig::isolated` (or keep
+    `readable_paths` at `DEFAULT_SESSION_READABLE_PATHS`); never pass `["/"]` for delegated
+    agents. The host has unprivileged user namespaces (verified); the e2e tests probe that kernel
+    capability independently of sandbox-core and record a tracked CI skip only where it is absent.
 
 *** Key Source Files
     - crates/sandbox-core/src/lib.rs
     - crates/sandbox-core/src/process/mod.rs
+    - crates/sandbox-core/src/process/hosts_only.rs
+    - crates/sandbox-core/src/process/supervised.rs
+    - crates/sandbox-core/src/process/fs_policy.rs
+    - crates/sandbox-core/src/session.rs
+    - crates/sandbox-core/tests/session_sandbox_e2e.rs
+    - crates/sandbox-seccomp/src/bwrap_filter.rs
     - crates/sandbox-fs/src/lib.rs
     - crates/sandbox-net/src/lib.rs
 
 ** M2: Native LinuxSandboxProvisioner in ah-delegated-agent-session
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] In `crates/ah-delegated-agent-session/src/sandbox.rs`, implement `LinuxSandboxProvisioner` backed by `sandbox-core`.
-    - [ ] Support Wave F profiles (`default-tight` and `mastodon-egress`) via native `sandbox-core` configuration types.
-    - [ ] Deprecate `LinuxBwrapSandboxProvisioner`.
+    - [x] In `crates/ah-delegated-agent-session/src/sandbox.rs`, implement `LinuxSandboxProvisioner` backed by `sandbox-core`.
+    - [x] Support Wave F profiles (`default-tight` and `mastodon-egress`) via native `sandbox-core` configuration types.
+    - [x] Deprecate `LinuxBwrapSandboxProvisioner`.
 
 *** Verification
-    - test_name: cargo test -p ah-delegated-agent-session --lib sandbox
-      description: Verifies LinuxSandboxProvisioner constructs, provisions, and tears down session handles cleanly.
-      status: pending
+    - test_name: cargo nextest run -p ah-delegated-agent-session --lib sandbox
+      description: Verifies LinuxSandboxProvisioner constructs, provisions, and tears down session handles cleanly. (`cargo test` is disabled in the dev shell; nextest through `scripts/run-test-suite.sh` is its sanctioned equivalent.)
+      status: passing (10 passed; whole crate including integration tests 166 passed, sandbox-core 126 passed + 1 pre-existing #[ignore]; 2026-10-09)
+
+    - test_name: native_profiles_map_to_isolated_configs_with_the_bwrap_read_view
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: Both Wave F profiles map to the workspace as the only writable path, DEFAULT_SESSION_READABLE_PATHS (never ["/"]) and an isolated network; default-tight resolves no name, mastodon-egress only mastodon.social; an unknown profile is an actionable error.
+      status: passing
+
+    - test_name: native_profile_host_names_are_strict_rfc1123
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: Every profile host name passes sandbox-core's strict RFC 1123 validator, which rejects wildcards, underscores, edge hyphens, empty labels and whitespace.
+      status: passing
+
+    - test_name: native_default_tight_session_runs_isolated_and_tears_down_cleanly
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: A real default-tight sandbox writes the workspace (seen on the host), cannot write /nix, sees /etc but not a host file under /var/tmp (outside bwrap's read view; fails if the profile exposes the whole tree), has only lo and resolves neither mastodon.social nor example.com; teardown retires the handle idempotently and leaves no process, no mount in the supervisor's table and no stray workspace file.
+      status: passing
+
+    - test_name: native_mastodon_egress_session_resolves_only_mastodon_social
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: A real mastodon-egress sandbox has only lo; mastodon.social resolves to 127.0.0.1 through the hosts-only allowlist, example.com does not; /nix is read-only and the /var/tmp host marker is hidden.
+      status: passing
+
+    - test_name: native_teardown_kills_running_commands
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: Teardown during a running command (with a background child) kills the whole sandbox, fails that run with a "torn down" error and does not hang; when teardown returns every process of the command is dead or has SIGKILL pending (current-thread runtime, so this fails if teardown returns before the run dropped its sandbox), and soon none is left.
+      status: passing
+
+    - test_name: native_run_timeout_kills_the_sandbox
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: A run past its timeout is reported as timed out (an output, not an error), ends well within an outer 30 s bound, and its processes are gone.
+      status: passing
+
+    - test_name: native_provisioner_rejects_invalid_profiles_workspaces_and_handles
+      file: crates/ah-delegated-agent-session/src/sandbox.rs
+      description: Unknown profiles and missing workspaces fail provisioning with the profile and path in the error; a never-issued handle and an issued handle with an altered workspace do not run; tearing down a foreign handle is Ok.
+      status: passing
+
+*** Implementation Details
+    `LinuxSandboxProvisioner` (Linux only, exported from the crate root) is a thin adapter over
+    `sandbox_core::SessionSandbox`:
+
+    - `config_for_profile(profile, workspace)` maps a Wave F profile to
+      `SessionSandboxConfig::isolated(workspace, hosts)`: the workspace as the only writable path,
+      `DEFAULT_SESSION_READABLE_PATHS` as the read view, a private network namespace with only
+      loopback, and the profile's names (none for `default-tight`, `mastodon.social` for
+      `mastodon-egress`) as the hosts-only allowlist, each re-validated with
+      `hosts_only::validate_hostname` (strict RFC 1123). The profile table (`WAVE_F_PROFILES`,
+      ids exported as `DEFAULT_TIGHT_PROFILE` / `MASTODON_EGRESS_PROFILE`) is shared with the
+      deprecated bwrap provisioner, so the two cannot drift before M4.
+    - `provision` validates the configuration into a `SessionSandbox` (the workspace must exist;
+      it is canonicalized, and the handle's `workspace_path` is that canonical path, where the
+      sandbox binds it) and keeps it in memory under a fresh handle id; `kind` is
+      `linux-native:<profile>`.
+    - `run(handle, SessionCommand, timeout)` runs one command in a fresh sandbox of the handle
+      (sandboxes stay per command, as with bwrap) and returns sandbox-core's `SandboxOutput`; a
+      handle that is not live, or whose `workspace_path` differs from the provisioned one, is
+      refused. `SessionCommand` and `SandboxOutput` are re-exported from the crate root.
+    - `teardown` removes the handle, signals every running command of it (each drops its
+      `SandboxedChild`, whose kill-on-drop sends `SIGKILL` to the PID-namespace init and its
+      process group; the run returns an error), and returns once every such run has sent that
+      kill and released its shared hold on an in-flight `tokio::sync::RwLock` (a run still
+      launching finishes the launch first, so no sandbox escapes). The kernel then takes the
+      namespace down and sandbox-core reaps it asynchronously: the processes are gone moments
+      after teardown returns, not strictly before (as for sandbox-core's own `kill`). Sandbox
+      mounts live only in the sandbox's mount namespace and the session API creates nothing on
+      the host. Teardown is idempotent, and an unknown handle tears down as `Ok(())`; a second
+      teardown racing the first returns at once without waiting for the first one's kills.
+    - sandbox-core errors become `SandboxError`s carrying what the provisioner was doing (profile
+      and workspace, or argv and handle id) followed by the sandbox-core error.
+
+    Review fixes (2026-10-09): the teardown test passed even with teardown's wait for running
+    commands removed (a multi-threaded runtime let the run kill its sandbox concurrently); it
+    now runs on a current-thread runtime and checks, the moment teardown returns, that every
+    process of the command is dead or has `SIGKILL` pending, which fails without the wait. The
+    session tests passed with a profile exposing the whole host tree (only the mapping unit test
+    caught it); they now probe a host file under `/var/tmp`, outside bubblewrap's read view,
+    which fails them. The timeout test got an outer bound so a broken timeout fails rather than
+    hangs. The teardown documentation now states the guarantee as it is (`SIGKILL` sent before
+    return; reaped asynchronously). Sabotage-checked: readable `["/"]`, no in-flight wait, no
+    teardown flag and no workspace check in `run` each fail at least one test.
+
+    Deprecation: `LinuxBwrapSandboxProvisioner` is `#[deprecated]` with a note pointing to
+    `LinuxSandboxProvisioner`; its own impls and the crate-root re-export carry targeted
+    `#[allow(deprecated)]`, and so does `tests/sandbox_boundary_integration.rs` (crate-level,
+    with a comment), the bwrap suite M3 migrates.
+
+    Construction sites: the workspace had no production construction of
+    `LinuxBwrapSandboxProvisioner` or `BwrapSandboxProvider` to switch. The only constructions
+    were in `tests/sandbox_boundary_integration.rs` (M3's migration). `ah-rest-server` boots
+    with `delegated_agent_session_runtime: None` (its sessions endpoints answer 503 until the
+    F-track wiring), and its tests, `lifecycle_integration.rs` and `session_expiry_integration.rs`
+    use `StubSandboxProvisioner`; no daemon, `ah-cli` path or `test_support` fixture constructs a
+    Linux provisioner. `LinuxSandboxProvisioner` is therefore the production provisioner by being
+    the only non-deprecated one; wiring a session runtime into the REST server stays with the
+    F-track.
+
+    Deviations:
+    - Handles are held in memory only; a handle persisted by an earlier process is not live, and
+      `run` refuses it (fail closed) rather than re-deriving a sandbox from the persisted `kind`.
+      `SessionManager::get_or_create_session` reuses an Active row's persisted handle, so after a
+      restart such a session cannot run commands until it expires; the F-track wiring that
+      first calls `run` must re-provision (or reconcile) live rows at boot. Likewise a handle
+      whose session row fails to insert after `provision` stays in memory until teardown (a
+      validated configuration, no process).
+    - The unit tests treat unprivileged user namespaces as a hard requirement (the crate's
+      `sandbox_boundary_integration` convention for the production provisioner) instead of the
+      tracked skip the sandbox-core e2e tests record.
+    - `mastodon-egress` remains the structural, resolution-only allowlist bwrap provided (an
+      isolated network namespace; `mastodon.social` resolves to loopback), not real egress.
 
 *** Key Source Files
     - crates/ah-delegated-agent-session/src/sandbox.rs
     - crates/ah-delegated-agent-session/src/lib.rs
+    - crates/ah-delegated-agent-session/Cargo.toml
+    - crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
 
 ** M3: Delegated Agent Session Test Suite Migration
    :PROPERTIES:

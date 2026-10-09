@@ -71,7 +71,7 @@ use {
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::{
     Foundation::{
-        ERROR_PATH_NOT_FOUND, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL,
+        ERROR_PATH_NOT_FOUND, STATUS_ACCESS_DENIED, STATUS_BUFFER_TOO_SMALL, STATUS_DELETE_PENDING,
         STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE, STATUS_FILE_IS_A_DIRECTORY,
         STATUS_INVALID_DEVICE_REQUEST, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
         STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
@@ -136,6 +136,21 @@ struct Args {
     /// (intended for controlled CI environments).
     #[arg(long, value_parser = ["lazy", "eager"])]
     materialization_mode: Option<String>,
+
+    /// Instance nonce chosen by whoever launched this host. Returned
+    /// verbatim, with this process's id, by the `HostIdentity` control
+    /// request, so the launcher can tell that the host answering at the
+    /// mount point is the one it started rather than another host that
+    /// already owned the mount point (`agentharborfs_proto::host_identity`).
+    #[arg(long = "instance-nonce", value_parser = parse_instance_nonce)]
+    instance_nonce: Option<String>,
+}
+
+/// `clap` parser for `--instance-nonce`: the protocol crate's rule, so the
+/// launcher and the host cannot disagree on what a nonce may contain.
+fn parse_instance_nonce(raw: &str) -> Result<String, String> {
+    agentharborfs_proto::host_identity::validate_instance_nonce(raw)?;
+    Ok(raw.to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -419,18 +434,153 @@ struct PassthroughContext {
     host_path: PathBuf,
     /// `None` for directories; `Some` for files.
     file: Mutex<Option<std::fs::File>>,
+    /// A writable carve-out directory's own host handle ([`open_carveout_handle`];
+    /// a file's is `file`); `None` for a file and in read-only passthrough.
+    dir: Mutex<Option<std::fs::File>>,
     /// `true` only when the target classifies as
     /// [`PathCategory::WritableCarveout`] — spec §5.2 row 4, "Persistent
     /// carve-out (opt-in)": *direct host R/W, survives past teardown*.
     /// Every other passthrough target is row 3, read-only, and its
     /// [`std::fs::File`] is opened without write access.
     writable: bool,
+    /// The open was made `FILE_DELETE_ON_CLOSE`: its object is marked for
+    /// deletion at its cleanup (`AgentHarborFsWinFsp::cleanup`).
+    delete_on_close: bool,
+}
+
+/// `NtCreateFile`'s `FILE_DELETE_ON_CLOSE` create option (`wdm.h`), as WinFsp
+/// passes the open's options.
+#[cfg(target_os = "windows")]
+const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+
+/// `DELETE` (`winnt.h`).
+#[cfg(target_os = "windows")]
+const DELETE_ACCESS: u32 = 0x0001_0000;
+
+/// Open the adapter's host handle on the object `host` of a writable
+/// carve-out (spec § 5.2 row 4), made when a program opens or creates the
+/// object through the volume and held for as long as that open lasts: a
+/// directory for its attributes, a file for reading and, when `write`,
+/// writing. `flags` are added to the open's flags — a link is opened as
+/// itself (`FILE_FLAG_OPEN_REPARSE_POINT`), as `Open` opens it — and
+/// `create` makes a new file (`CREATE_NEW`) with the settable attributes it
+/// holds.
+///
+/// A carve-out is host passthrough, so a delete in it is the host's, kept
+/// with the object as the host keeps it (`Local-Sandboxing-on-Windows.md`
+/// § 1.2): a program's delete is set on this handle (`set_delete`, a
+/// `FILE_DELETE_ON_CLOSE` open's `cleanup`), and from then on the host
+/// itself answers every open of the name `STATUS_DELETE_PENDING`, refuses a
+/// create of it and a lookup below it, takes a cancel through any open, and
+/// keeps the object while any open of it is held — every open of the object
+/// through the volume holds one of these handles, so the host counts the
+/// opens (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information>).
+/// WinFsp reports the last cleanup of a deleted object with
+/// `FspCleanupDelete` (<https://github.com/winfsp/winfsp/blob/master/inc/winfsp/winfsp.h>,
+/// `Cleanup`), where the name goes (`win_host_object::unlink_at_close`).
+///
+/// The handle asks for `DELETE` so it can carry the delete, sharing
+/// everything as every adapter handle does; a host that refuses `DELETE`
+/// (an ACL) gets a handle without it, and the deletes it would carry are
+/// refused as the host refuses them.
+#[cfg(target_os = "windows")]
+fn open_carveout_handle(
+    host: &Path,
+    is_dir: bool,
+    write: bool,
+    flags: u32,
+    create: Option<u32>,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    };
+    let base = if is_dir {
+        FILE_READ_ATTRIBUTES
+    } else if write {
+        GENERIC_READ | GENERIC_WRITE
+    } else {
+        GENERIC_READ
+    };
+    let open = |access: u32| {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(write).access_mode(access).custom_flags(if is_dir {
+            flags | FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            flags
+        });
+        if let Some(attributes) = create {
+            options.create_new(true).attributes(attributes);
+        }
+        options.open(host)
+    };
+    match open(base | DELETE_ACCESS) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => open(base),
+        result => result,
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl PassthroughContext {
+    /// The context of a writable carve-out open: `handle` is the file's data
+    /// handle, or the directory's own handle.
+    fn carveout(
+        host_path: PathBuf,
+        is_dir: bool,
+        handle: std::fs::File,
+        delete_on_close: bool,
+    ) -> Self {
+        let (file, dir) = if is_dir {
+            (None, Some(handle))
+        } else {
+            (Some(handle), None)
+        };
+        PassthroughContext {
+            host_path,
+            file: Mutex::new(file),
+            dir: Mutex::new(dir),
+            writable: true,
+            delete_on_close,
+        }
+    }
+
+    /// `op` on the adapter's host handle on the object — the file's or the
+    /// directory's — or `None` when it holds none (read-only passthrough, or
+    /// closed at the object's delete).
+    fn with_host_handle<R>(
+        &self,
+        op: impl FnOnce(std::os::windows::io::BorrowedHandle<'_>) -> R,
+    ) -> Option<R> {
+        use std::os::windows::io::AsHandle;
+        for slot in [&self.file, &self.dir] {
+            let guard = slot.lock().ok()?;
+            if let Some(file) = guard.as_ref() {
+                return Some(op(file.as_handle()));
+            }
+        }
+        None
+    }
+
+    /// Close the adapter's host handles on the object now, rather than at
+    /// `Close`: at the object's delete its name goes as the last of them is
+    /// closed.
+    fn close_host_handles(&self) {
+        for slot in [&self.file, &self.dir] {
+            if let Ok(mut guard) = slot.lock() {
+                guard.take();
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
 struct AgentHarborFsWinFsp {
     core: Arc<FsCore>,
     volume_label: Mutex<String>,
+    /// The `--instance-nonce` this host was started with (empty without
+    /// one), returned by the `HostIdentity` control request.
+    instance_nonce: Vec<u8>,
     /// Resolves 8.3 spellings before every § 5.2 classification; see
     /// [`ClassificationSpeller`].
     speller: ClassificationSpeller,
@@ -570,6 +720,7 @@ impl ClassificationSpeller {
 /// every reparse point; on Windows it returns a `\\?\` verbatim path, so the
 /// prefix is stripped for a componentwise comparison against the policy roots
 /// (which are stored in their plain drive-letter / UNC spelling).
+#[cfg(target_os = "windows")]
 fn resolve_reparse_target(path: &Path) -> Option<PathBuf> {
     let resolved = std::fs::canonicalize(path).ok()?;
     #[cfg(target_os = "windows")]
@@ -1225,8 +1376,15 @@ impl AgentHarborFsWinFsp {
         Self {
             core,
             volume_label: Mutex::new("AgentHarborFS".to_string()),
+            instance_nonce: Vec::new(),
             speller: ClassificationSpeller::default(),
         }
+    }
+
+    /// Set the instance nonce the `HostIdentity` control request returns.
+    fn with_instance_nonce(mut self, nonce: Option<&str>) -> Self {
+        self.instance_nonce = nonce.map(|n| n.as_bytes().to_vec()).unwrap_or_default();
+        self
     }
 
     /// The § 5.2 class of the host path `path` under `branch_id`'s policy —
@@ -1488,6 +1646,16 @@ impl AgentHarborFsWinFsp {
         Ok((object, tag))
     }
 
+    /// [`Self::host_object`] read from the adapter's own handle on it, which
+    /// answers while a delete is pending on the object and its name cannot be
+    /// opened.
+    fn host_object_of_handle(file: &std::fs::File) -> std::io::Result<(HostObject, u32)> {
+        use std::os::windows::io::AsHandle;
+        let object = win_host_object::query_handle(file.as_handle())?;
+        let tag = reparse::link_tag_of(object.attributes, object.reparse_tag);
+        Ok((object, tag))
+    }
+
     /// Is the host object `meta` describes a directory — a directory link
     /// included?
     fn host_is_dir(meta: &HostObject) -> bool {
@@ -1706,6 +1874,55 @@ impl AgentHarborFsWinFsp {
         // length WinFsp will report.
         let wide: Vec<u16> = name.encode_utf16().collect();
         dir_info.set_name_raw(wide.as_slice())
+    }
+
+    /// [`FileSystemContext::cleanup`] of a writable carve-out open (§ 5.2 row
+    /// 4), whose deletes are the host's ([`open_carveout_handle`]): a
+    /// `FILE_DELETE_ON_CLOSE` open marks the host object for deletion, and the
+    /// object's last cleanup (`delete`) deletes it — its name gone once the
+    /// adapter's handle of this open is closed, which it is here, though the
+    /// handles of opens whose `Close` has not come yet still hold it. A
+    /// directory with entries is kept, silently, as NTFS keeps one opened
+    /// `FILE_DELETE_ON_CLOSE`. Cleanup cannot fail, so a host refusal is
+    /// logged.
+    fn cleanup_carveout(pt: &PassthroughContext, delete: bool) {
+        if pt.delete_on_close && !delete {
+            if let Some(Err(status)) =
+                pt.with_host_handle(|h| win_host_object::set_delete_disposition(h, true))
+            {
+                tracing::debug!(status = format!("{status:#010x}"), path = %pt.host_path.display(),
+                    "carve-out delete-on-close kept by the host");
+            }
+        }
+        if !delete {
+            return;
+        }
+        match pt.with_host_handle(win_host_object::unlink_at_close) {
+            Some(Ok(())) => {}
+            Some(Err(status)) => {
+                tracing::debug!(status = format!("{status:#010x}"), path = %pt.host_path.display(),
+                    "carve-out delete kept by the host");
+            }
+            None => error!(path = %pt.host_path.display(),
+                "carve-out delete with no host handle to make it"),
+        }
+        pt.close_host_handles();
+    }
+
+    /// A failed open of the host object at `host` (by its name) as the host
+    /// reports it: [`Self::passthrough_io_error`], except that a name whose
+    /// object has a delete pending — which Win32 flattens into
+    /// `ERROR_ACCESS_DENIED` — is `STATUS_DELETE_PENDING`, the status NTFS
+    /// gives every open of it
+    /// (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information>),
+    /// told by asking the host for it ([`win_host_object::delete_state`]).
+    fn passthrough_path_error(err: &std::io::Error, host: &Path) -> FspError {
+        if err.kind() == std::io::ErrorKind::PermissionDenied
+            && win_host_object::delete_state(host) == win_host_object::DeleteState::Pending
+        {
+            return FspError::NTSTATUS(STATUS_DELETE_PENDING);
+        }
+        Self::passthrough_io_error(err)
     }
 
     fn passthrough_io_error(err: &std::io::Error) -> FspError {
@@ -1979,6 +2196,22 @@ impl AgentHarborFsWinFsp {
         unsafe { self.with_operation_request(|req| req.Req.Create.ShareAccess) }
     }
 
+    /// The `FILE_RENAME_*` flags of the rename being served — WinFsp's
+    /// `FSP_FSCTL_TRANSACT_REQ::Req::SetInformation::Info::RenameEx::Flags`,
+    /// which the FSD fills for `FileRenameInformation` (`ReplaceIfExists`
+    /// alone) and `FileRenameInformationEx` (with `FILE_RENAME_POSIX_SEMANTICS`
+    /// and `FILE_RENAME_IGNORE_READONLY_ATTRIBUTE`) alike
+    /// (<https://github.com/winfsp/winfsp/blob/master/src/sys/fileinfo.c>,
+    /// `FspFsvolSetRenameInformation`). The `Rename` callback carries only
+    /// `ReplaceIfExists`, so this reads the in-flight request as
+    /// [`Self::current_share_access`] does; `None` outside a callback.
+    fn current_rename_flags(&self) -> Option<u32> {
+        // SAFETY: called only from the `rename` callback, where WinFsp
+        // guarantees a live thread-local operation context whose request is
+        // a `SetInformation` one; `Flags` is a plain `UINT32`.
+        unsafe { self.with_operation_request(|req| req.Req.SetInformation.Info.RenameEx.Flags) }
+    }
+
     /// Translate a WinFsp create/open into core's [`OpenOptions`].
     ///
     /// `granted_access` is an NT **`ACCESS_MASK`** and `share_access` is an
@@ -2126,40 +2359,33 @@ impl AgentHarborFsWinFsp {
     /// non-empty directory at that call with `STATUS_DIRECTORY_NOT_EMPTY`
     /// (<https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>),
     /// and `close`, which makes the removal, cannot report one. Answers for
-    /// exactly the removal `close` makes: the host directory of a writable
-    /// carve-out (`FsCore::check_host_rmdir`), a branch directory
+    /// exactly the removal `close` makes: a branch directory
     /// (`FsCore::check_rmdir_in_branch`; a link node is removed itself, so
     /// it is not asked about) or a workspace directory
     /// (`FsCore::check_rmdir`) — the rule `rmdir` applies, in the branch's
-    /// merged view (`Local-Sandboxing-on-Windows.md` § 1.2).
+    /// merged view (`Local-Sandboxing-on-Windows.md` § 1.2). A writable
+    /// carve-out directory is not asked about here: its disposition is the
+    /// host's, set on the host directory, which judges it itself.
     ///
     /// WinFsp does not call `SetDelete` for an open with
     /// `FILE_DELETE_ON_CLOSE`; such a directory is judged by `close` alone,
     /// which keeps a non-empty one, as NTFS does.
     fn check_directory_removal(&self, context: &FileContext) -> WinFspResult<()> {
-        let result = if let Some(ref pt) = context.passthrough {
-            // A read-only passthrough handle was refused above as a write.
-            if !pt.writable {
-                return Ok(());
-            }
-            FsCore::check_host_rmdir(&pt.host_path)
-        } else {
-            match self.resolve_context_path(&context.path) {
-                ResolvedPath::BranchPath(branch_id, branch_path) => {
-                    let pid = self.get_client_pid();
-                    if self.core.link_query_in_branch(branch_id, &pid, &branch_path).is_ok() {
-                        return Ok(());
-                    }
-                    self.core.check_rmdir_in_branch(branch_id, &pid, &branch_path)
+        let result = match self.resolve_context_path(&context.path) {
+            ResolvedPath::BranchPath(branch_id, branch_path) => {
+                let pid = self.get_client_pid();
+                if self.core.link_query_in_branch(branch_id, &pid, &branch_path).is_ok() {
+                    return Ok(());
                 }
-                ResolvedPath::WorkspacePath(ws_path) => {
-                    let pid = self.get_client_pid();
-                    self.core.check_rmdir(&pid, &ws_path)
-                }
-                // Ghost dirs, branch container, root, control dir: `close`
-                // removes nothing there.
-                _ => return Ok(()),
+                self.core.check_rmdir_in_branch(branch_id, &pid, &branch_path)
             }
+            ResolvedPath::WorkspacePath(ws_path) => {
+                let pid = self.get_client_pid();
+                self.core.check_rmdir(&pid, &ws_path)
+            }
+            // Ghost dirs, branch container, root, control dir: `close`
+            // removes nothing there.
+            _ => return Ok(()),
         };
         result.map_err(|err| match err {
             agentharborfs_core::FsError::DirectoryNotEmpty => {
@@ -2613,6 +2839,13 @@ impl AgentHarborFsWinFsp {
                 let response = Response::branch_list(infos);
                 Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
             }
+            // Which host serves this mount — what a launcher checks before it
+            // reports the mount ready (`agentharborfs_proto::host_identity`).
+            Request::HostIdentity(_) => {
+                let response =
+                    Response::host_identity(std::process::id(), self.instance_nonce.clone());
+                Ok(Self::frame_response_bytes(response.as_ssz_bytes()))
+            }
             Request::BranchBind((_, _)) | Request::BranchUnbind((_, _)) => {
                 let response = Response::error(
                     "Branch bind operations are not supported in WinFSP path mode".to_string(),
@@ -2954,8 +3187,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let host = self
                     .passthrough_host_path(branch_id, &rel)
                     .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
-                let (meta, tag) =
-                    Self::host_object(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                let (meta, tag) = Self::host_object(&host)
+                    .map_err(|e| Self::passthrough_path_error(&e, &host))?;
                 Ok(FileSecurity {
                     reparse: false,
                     sz_security_descriptor: 0,
@@ -3190,8 +3423,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let host = self
                     .passthrough_host_path(branch_id, &rel)
                     .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
-                let (meta, tag) =
-                    Self::host_object(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                let (meta, tag) = Self::host_object(&host)
+                    .map_err(|e| Self::passthrough_path_error(&e, &host))?;
                 let is_dir = Self::host_is_dir(&meta);
                 *file_info.as_mut() = Self::passthrough_file_info(&meta, tag);
                 // Only ask the host for write access when the caller asked
@@ -3210,18 +3443,37 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 } else {
                     0
                 };
-                let file = if is_dir {
-                    None
-                } else {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    Some(
-                        std::fs::OpenOptions::new()
-                            .read(true)
-                            .write(wants_write && writable)
-                            .custom_flags(link_flags)
-                            .open(&host)
-                            .map_err(|e| Self::passthrough_io_error(&e))?,
+                let passthrough = if writable {
+                    // A writable carve-out object is held by a host handle
+                    // that can carry a delete ([`open_carveout_handle`]).
+                    let handle = open_carveout_handle(&host, is_dir, wants_write, link_flags, None)
+                        .map_err(|e| Self::passthrough_path_error(&e, &host))?;
+                    PassthroughContext::carveout(
+                        host,
+                        is_dir,
+                        handle,
+                        create_options & FILE_DELETE_ON_CLOSE != 0,
                     )
+                } else {
+                    let file = if is_dir {
+                        None
+                    } else {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        Some(
+                            std::fs::OpenOptions::new()
+                                .read(true)
+                                .custom_flags(link_flags)
+                                .open(&host)
+                                .map_err(|e| Self::passthrough_io_error(&e))?,
+                        )
+                    };
+                    PassthroughContext {
+                        host_path: host,
+                        file: Mutex::new(file),
+                        dir: Mutex::new(None),
+                        writable,
+                        delete_on_close: false,
+                    }
                 };
                 Ok(FileContext {
                     handle_id: None,
@@ -3229,11 +3481,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     is_dir,
                     pending_delete: Mutex::new(false),
                     link_node: false,
-                    passthrough: Some(PassthroughContext {
-                        host_path: host,
-                        file: Mutex::new(file),
-                        writable,
-                    }),
+                    passthrough: Some(passthrough),
                     index_number: meta.file_index,
                     listing_index_numbers: Default::default(),
                 })
@@ -3414,12 +3662,14 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 // (read-only, hidden, …: the settable ones), as on the host.
                 let requested =
                     file_attributes & FILE_ATTRIBUTE_VALID_SET_FLAGS & !FILE_ATTRIBUTE_NORMAL;
-                let file = if is_dir_create {
-                    std::fs::create_dir(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                let handle = if is_dir_create {
+                    std::fs::create_dir(&host)
+                        .map_err(|e| Self::passthrough_path_error(&e, &host))?;
                     if requested != 0 {
                         set_host_basic_info(&host, requested, [0; 4])?;
                     }
-                    None
+                    open_carveout_handle(&host, true, false, 0, None)
+                        .map_err(|e| Self::passthrough_path_error(&e, &host))?
                 } else {
                     // `create` makes a new file and never opens an existing
                     // one: WinFsp dispatches an exclusive create
@@ -3433,19 +3683,11 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     // Opening it truncated instead let an exclusive create
                     // of an existing carve-out file succeed, truncating it
                     // and reporting `FILE_CREATED`.
-                    use std::os::windows::fs::OpenOptionsExt;
-                    Some(
-                        std::fs::OpenOptions::new()
-                            .read(true)
-                            .write(true)
-                            .create_new(true)
-                            .attributes(requested)
-                            .open(&host)
-                            .map_err(|e| Self::passthrough_io_error(&e))?,
-                    )
+                    open_carveout_handle(&host, false, true, 0, Some(requested))
+                        .map_err(|e| Self::passthrough_path_error(&e, &host))?
                 };
-                let (meta, tag) =
-                    Self::host_object(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                let (meta, tag) = Self::host_object_of_handle(&handle)
+                    .map_err(|e| Self::passthrough_io_error(&e))?;
                 *file_info.as_mut() = Self::passthrough_file_info(&meta, tag);
                 Ok(FileContext {
                     handle_id: None,
@@ -3453,11 +3695,12 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     is_dir: is_dir_create,
                     pending_delete: Mutex::new(false),
                     link_node: false,
-                    passthrough: Some(PassthroughContext {
-                        host_path: host,
-                        file: Mutex::new(file),
-                        writable: true,
-                    }),
+                    passthrough: Some(PassthroughContext::carveout(
+                        host,
+                        is_dir_create,
+                        handle,
+                        create_options & FILE_DELETE_ON_CLOSE != 0,
+                    )),
                     index_number: meta.file_index,
                     listing_index_numbers: Default::default(),
                 })
@@ -3537,16 +3780,19 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 // so this handle is reopened with write access (and keeps
                 // it — WinFsp still checks every later request against the
                 // caller's granted access). `FILE_FLAG_OPEN_REPARSE_POINT`:
-                // a link is opened as itself, as `Open` opened it.
-                use std::os::windows::fs::OpenOptionsExt;
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(&pt.host_path)
-                    .map_err(|e| Self::passthrough_io_error(&e))?;
-                overwrite_host_file(&file, file_attributes, replace_file_attributes)?;
-                *slot = Some(file);
+                // a link is opened as itself, as `Open` opened it. It asks
+                // for `DELETE` as the handle it replaces did
+                // ([`open_carveout_handle`]).
+                let handle = open_carveout_handle(
+                    &pt.host_path,
+                    false,
+                    true,
+                    FILE_FLAG_OPEN_REPARSE_POINT,
+                    None,
+                )
+                .map_err(|e| Self::passthrough_path_error(&e, &pt.host_path))?;
+                overwrite_host_file(&handle, file_attributes, replace_file_attributes)?;
+                *slot = Some(handle);
             }
             return self.get_file_info(context, file_info);
         }
@@ -3569,10 +3815,31 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         self.get_file_info(context, file_info)
     }
 
+    /// The last cleanup of an object a program deleted carries
+    /// `FspCleanupDelete` — WinFsp counts the opens of the object and keeps
+    /// the delete with it, so the open whose cleanup this is need not be the
+    /// one that asked (<https://github.com/winfsp/winfsp/blob/master/inc/winfsp/winfsp.h>,
+    /// `Cleanup`).
+    ///
+    /// A writable carve-out object is deleted here, on the host: its name
+    /// goes as this cleanup returns, though handles of the adapter's other
+    /// opens whose `Close` has not come yet still hold it
+    /// ([`win_host_object::unlink_at_close`]). A `FILE_DELETE_ON_CLOSE` open
+    /// of one marks it for deletion at its own cleanup, as NTFS does: from
+    /// then the object is delete-pending while another open holds it. Every
+    /// other object is removed at the `close` of the open whose cleanup
+    /// carried the delete.
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
         let _t = op_counters::timed(op_counters::Op::Cleanup);
         op_counters::record(op_counters::Op::Cleanup);
-        if FspCleanupFlags::FspCleanupDelete.is_flagged(flags) {
+        let delete = FspCleanupFlags::FspCleanupDelete.is_flagged(flags);
+        if let Some(ref pt) = context.passthrough {
+            if pt.writable {
+                Self::cleanup_carveout(pt, delete);
+            }
+            return;
+        }
+        if delete {
             if let Ok(mut pending) = context.pending_delete.lock() {
                 *pending = true;
             }
@@ -3590,26 +3857,9 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         }
 
         let pending_delete = context.pending_delete.lock().map(|p| *p).unwrap_or(false);
-        if !pending_delete {
-            return;
-        }
-
-        // Spec §5.2 row 4: a delete inside a `--mount-rw` carve-out is a
-        // host mutation like any other write, and `set_delete` already
-        // enforced the classification.  Row-3 handles never reach here
-        // with `writable` set.
-        if let Some(ref pt) = context.passthrough {
-            if pt.writable {
-                let result = if context.is_dir {
-                    std::fs::remove_dir(&pt.host_path)
-                } else {
-                    std::fs::remove_file(&pt.host_path)
-                };
-                if let Err(err) = result {
-                    error!(?err, path = %pt.host_path.display(),
-                        "carve-out delete-on-close failed");
-                }
-            }
+        // A carve-out object's delete was made at its cleanup; its host
+        // handles close with the context.
+        if !pending_delete || context.passthrough.is_some() {
             return;
         }
 
@@ -3742,11 +3992,27 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 Ok(())
             }
             ResolvedPath::BranchPassthrough(branch_id, rel) => {
-                let host = self
-                    .passthrough_host_path(branch_id, &rel)
-                    .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
-                let (meta, tag) =
-                    Self::host_object(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                // A writable carve-out object is read through the adapter's
+                // handle on it, which answers while a delete is pending on
+                // it; the others by name.
+                let held = context.passthrough.as_ref().and_then(|pt| {
+                    pt.with_host_handle(|h| {
+                        win_host_object::query_handle(h).map(|object| {
+                            let tag = reparse::link_tag_of(object.attributes, object.reparse_tag);
+                            (object, tag)
+                        })
+                    })
+                });
+                let (meta, tag) = match held {
+                    Some(result) => result.map_err(|e| Self::passthrough_io_error(&e))?,
+                    None => {
+                        let host = self
+                            .passthrough_host_path(branch_id, &rel)
+                            .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
+                        Self::host_object(&host)
+                            .map_err(|e| Self::passthrough_path_error(&e, &host))?
+                    }
+                };
                 *file_info = Self::passthrough_file_info(&meta, tag);
                 Ok(())
             }
@@ -4029,15 +4295,38 @@ impl FileSystemContext for AgentHarborFsWinFsp {
         // if the target is now classified read-only.
         if delete_file {
             self.deny_if_readonly_write_by_context_path(&context.path)?;
-            if context.is_dir {
-                self.check_directory_removal(context)?;
-            }
         }
-        let mut pending = context
-            .pending_delete
-            .lock()
-            .map_err(|_| FspError::NTSTATUS(STATUS_INVALID_DEVICE_REQUEST))?;
-        *pending = delete_file;
+        // A writable carve-out's delete is the host's (§ 5.2 row 4): the
+        // disposition is set on — or cleared from — the host object through
+        // the adapter's handle on it, and the host judges it (a read-only
+        // file, a directory with entries) and keeps it with the object
+        // ([`open_carveout_handle`]).
+        if let Some(ref pt) = context.passthrough {
+            if !pt.writable {
+                return if delete_file {
+                    Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED))
+                } else {
+                    Ok(())
+                };
+            }
+            return pt
+                .with_host_handle(|h| win_host_object::set_delete_disposition(h, delete_file))
+                .unwrap_or(Err(STATUS_ACCESS_DENIED))
+                .map_err(FspError::NTSTATUS);
+        }
+        if delete_file && context.is_dir {
+            self.check_directory_removal(context)?;
+        }
+        // Nothing is marked on the open: WinFsp keeps the delete with its
+        // file node, as NTFS keeps it with the object, and reports it at the
+        // object's last cleanup (`FspCleanupDelete`), whichever open that is
+        // — the open that set it may close long before
+        // (<https://github.com/winfsp/winfsp/blob/master/inc/winfsp/winfsp.h>,
+        // `SetDelete`: "This function should NEVER delete the file …
+        // Deletion should happen during Cleanup with the FspCleanupDelete
+        // flag set"). Until 2026-10-08 the open that set it was marked and
+        // made the delete at its own close, while another open held the
+        // object.
         Ok(())
     }
 
@@ -4218,7 +4507,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
 
     fn rename(
         &self,
-        _context: &Self::FileContext,
+        context: &Self::FileContext,
         file_name: &U16CStr,
         new_file_name: &U16CStr,
         replace_if_exists: bool,
@@ -4239,16 +4528,15 @@ impl FileSystemContext for AgentHarborFsWinFsp {
 
         // WinFsp hands the file system `FileRenameInformation`'s
         // `ReplaceIfExists` and leaves it to decide whether an existing
-        // name may be replaced (the FSD itself refuses an open target): a
-        // session rename replaces only as NTFS would
-        // (`agentharborfs_core::RenameReplace`; `Local-Sandboxing-on-Windows.md`
-        // § 1.2). The volume does not take `FileRenameInformationEx`, so no
-        // POSIX semantics reach it.
-        let how = agentharborfs_core::RenameReplace::Windows {
-            replace_if_exists,
-            posix_semantics: false,
-            ignore_readonly_attribute: false,
-        };
+        // name may be replaced (the FSD itself refuses an open target unless
+        // the rename has POSIX semantics): a session rename replaces only as
+        // NTFS would (`agentharborfs_core::RenameReplace`;
+        // `Local-Sandboxing-on-Windows.md` § 1.2). The volume takes
+        // `FileRenameInformationEx` (`SupportsPosixUnlinkRename`), whose
+        // flags the callback does not carry; they are read from the request
+        // being served ([`Self::current_rename_flags`]).
+        let flags = self.current_rename_flags().unwrap_or(u32::from(replace_if_exists));
+        let how = agentharborfs_core::RenameReplace::windows(flags);
 
         match (
             resolve_winfsp_path(&old_path, |id| self.branch_prefix_components(id)),
@@ -4285,15 +4573,32 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                     .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
                 // The host renames, replacing only as the caller asked and
                 // then by its own rules (a directory, a read-only or an open
-                // file is not replaced), and its NTSTATUS is the answer.
-                win_host_object::rename_as_host(&old_host, &new_host, replace_if_exists).map_err(
-                    |e| match e {
-                        win_host_object::HostRenameError::Open(e) => Self::passthrough_io_error(&e),
-                        win_host_object::HostRenameError::Status(status) => {
-                            FspError::NTSTATUS(status)
-                        }
-                    },
-                )
+                // file is not replaced), and its NTSTATUS is the answer. The
+                // rename is the program's through its own open, so it is
+                // made through the adapter's handle of that open: the host
+                // judges it with what the handle holds — a delete pending on
+                // the object refuses it — where an open of the name would
+                // fail before the rename is asked.
+                let through_handle = context.passthrough.as_ref().and_then(|pt| {
+                    pt.with_host_handle(|h| {
+                        win_host_object::rename_handle_as_host(h, &new_host, flags)
+                    })
+                });
+                match through_handle {
+                    Some(result) => result.map_err(FspError::NTSTATUS),
+                    None => {
+                        win_host_object::rename_as_host(&old_host, &new_host, flags).map_err(|e| {
+                            match e {
+                                win_host_object::HostRenameError::Open(e) => {
+                                    Self::passthrough_path_error(&e, &old_host)
+                                }
+                                win_host_object::HostRenameError::Status(status) => {
+                                    FspError::NTSTATUS(status)
+                                }
+                            }
+                        })
+                    }
+                }
             }
             _ => Err(FspError::NTSTATUS(STATUS_ACCESS_DENIED)),
         }
@@ -4346,8 +4651,8 @@ impl FileSystemContext for AgentHarborFsWinFsp {
                 let host = self
                     .passthrough_host_path(branch_id, &rel)
                     .ok_or(FspError::NTSTATUS(STATUS_OBJECT_NAME_NOT_FOUND))?;
-                let (meta, tag) =
-                    Self::host_object(&host).map_err(|e| Self::passthrough_io_error(&e))?;
+                let (meta, tag) = Self::host_object(&host)
+                    .map_err(|e| Self::passthrough_path_error(&e, &host))?;
                 *out_dir_info.file_info_mut() = Self::passthrough_file_info(&meta, tag);
                 Ok(())
             }
@@ -5195,6 +5500,21 @@ fn describe_mount_point_problem(mount_point: &Path) -> Option<String> {
     }
 }
 
+/// Whether a `FspFileSystemSetMountPoint` failure means the mount point is
+/// already in use — owned by another host or volume — as opposed to unusable
+/// for any other reason.
+///
+/// `STATUS_OBJECT_NAME_COLLISION` is what WinFsp reports for a drive letter
+/// that is already defined and for a directory mount point that already
+/// exists (`FspMountSet_*` in
+/// <https://github.com/winfsp/winfsp/blob/master/src/dll/mount.c>). Both the
+/// plain NTSTATUS and its `HRESULT_FROM_NT` form are accepted.
+#[cfg(target_os = "windows")]
+fn mount_status_means_in_use(status: u32) -> bool {
+    let collision = STATUS_OBJECT_NAME_COLLISION as u32;
+    status == collision || status == collision | FACILITY_NT_BIT
+}
+
 /// Context line attached to a `FspFileSystemSetMountPoint` failure.
 #[cfg(target_os = "windows")]
 fn mount_point_hint(mount_point: &Path) -> String {
@@ -5236,7 +5556,8 @@ fn startup_banner(args: &Args) -> String {
          \x20 --backstore-root      : {backstore_root}\n\
          \x20 --overlay             : {overlay}\n\
          \x20 --overlay-lower-root  : {overlay_lower}\n\
-         \x20 --materialization-mode: {materialization}",
+         \x20 --materialization-mode: {materialization}\n\
+         \x20 --instance-nonce      : {nonce}",
         pid = std::process::id(),
         mount = args.mount_point,
         config = show(&args.config),
@@ -5246,6 +5567,7 @@ fn startup_banner(args: &Args) -> String {
         overlay = args.overlay.as_deref().unwrap_or("<unset>"),
         overlay_lower = show(&args.overlay_lower_root),
         materialization = args.materialization_mode.as_deref().unwrap_or("<unset>"),
+        nonce = args.instance_nonce.as_deref().unwrap_or("<unset>"),
     )
 }
 
@@ -5375,7 +5697,8 @@ fn main() -> Result<()> {
         let core = Arc::new(
             FsCore::new(config).map_err(|err| anyhow::anyhow!("FsCore::new failed: {err:?}"))?,
         );
-        let context = AgentHarborFsWinFsp::new(core);
+        let context =
+            AgentHarborFsWinFsp::new(core).with_instance_nonce(args.instance_nonce.as_deref());
 
         // -- Cygwin/MSYS2 fork compatibility on WinFsp overlay --
         //
@@ -5494,6 +5817,18 @@ fn main() -> Result<()> {
             // `Local-Sandboxing-on-Windows.md` § 5.8).
             .named_streams(true)
             .device_control(true)
+            // POSIX semantics (2026-10-08): WinFsp's driver passes
+            // `FileDispositionInformationEx` and `FileRenameInformationEx`
+            // through instead of refusing them `STATUS_INVALID_PARAMETER`.
+            // A POSIX-semantics delete then reaches `Cleanup` with
+            // `FspCleanupDelete` at the deleting open's own cleanup, while
+            // other opens hold the object, and the adapter takes the name
+            // there (a carve-out's on the host, `cleanup_carveout`) — as NTFS
+            // does, and as `DeleteFileW` asks for first. A rename's
+            // `FILE_RENAME_*` flags are read from the request
+            // (`current_rename_flags`). (winfsp.h, `Cleanup`;
+            // <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information_ex>.)
+            .supports_posix_unlink_rename(true)
             .read_only_volume(false)
             .file_info_timeout(cygwin_guard_file_info_timeout_ms())
             .flush_and_purge_on_cleanup(cygwin_guard_flush_and_purge_on_cleanup())
@@ -5521,14 +5856,29 @@ fn main() -> Result<()> {
                 err,
             )
         })?;
-        host.mount(args.mount_point.clone()).map_err(|err| {
-            fsp_failure(
+        if let Err(err) = host.mount(args.mount_point.clone()) {
+            let err: FspError = err.into();
+            let in_use = mount_status_means_in_use(err.to_ntstatus() as u32);
+            let error = fsp_failure(
                 "FspFileSystemSetMountPoint (FileSystemHost::mount)",
                 &args.mount_point,
                 err,
             )
-            .context(mount_point_hint(Path::new(&args.mount_point)))
-        })?;
+            .context(mount_point_hint(Path::new(&args.mount_point)));
+            if in_use {
+                // Another host (or volume) owns the mount point. Exit at once,
+                // with the code the launcher recognizes, rather than through
+                // `main`'s generic error code 1: a launcher that sees this code
+                // knows the mount point is taken and that whatever answers
+                // there is not this host (`agentharborfs_proto::host_identity`).
+                // Rendered exactly as `main` returning the error would be.
+                eprintln!("Error: {error:?}");
+                std::process::exit(
+                    agentharborfs_proto::host_identity::EXIT_MOUNT_POINT_IN_USE as i32,
+                );
+            }
+            return Err(error);
+        }
         host.start().map_err(|err| {
             fsp_failure(
                 "FspFileSystemStartDispatcher (FileSystemHost::start)",
@@ -7458,7 +7808,9 @@ mod reparse_point_tests {
                 passthrough: Some(PassthroughContext {
                     host_path: host.to_path_buf(),
                     file: Mutex::new(None),
+                    dir: Mutex::new(None),
                     writable,
+                    delete_on_close: false,
                 }),
                 index_number: 0,
                 listing_index_numbers: Default::default(),
@@ -8837,6 +9189,149 @@ mod delete_disposition_tests {
         assert!(
             !empty.exists(),
             "the empty carve-out directory is removed on the host"
+        );
+    }
+
+    // ── A delete belongs to the object, not to the open (2026-10-08) ─────
+    //
+    // NTFS keeps a delete with the object: marked through one open and that
+    // open closed while another holds the object, the object stays,
+    // delete-pending, until the last handle of any open is closed
+    // (<https://learn.microsoft.com/windows-hardware/drivers/ddi/ntddk/ns-ntddk-_file_disposition_information>).
+    // WinFsp keeps it with its file node and reports it at the object's last
+    // cleanup (`FspCleanupDelete`). Until 2026-10-08 the adapter marked the
+    // open that set it and made the delete at that open's close — a carve-out
+    // object went from the host while another open held it — (agent-harbor-pm
+    // `issues/2026-10-08-a-delete-in-a-carve-out-is-made-at-the-marking-opens-close.md`).
+    // These drive the callbacks as WinFsp sends them: `SetDelete` on one
+    // open, `Cleanup` without the flag and `Close` of it, then the other
+    // open's `Cleanup` with `FspCleanupDelete`.
+
+    use agentharborfs_core::win_host_object::{DeleteState, delete_state};
+
+    /// `Open` of `host` with `create_options` (`FILE_DELETE_ON_CLOSE`).
+    fn open_with(
+        f: &Fixture,
+        host: &Path,
+        create_options: u32,
+        access: FILE_ACCESS_RIGHTS,
+    ) -> WinFspResult<FileContext> {
+        let name = f.branch_name(host);
+        with_open_file_info(|info| f.host.open(&name, create_options, access, info))
+    }
+
+    fn release(f: &Fixture, context: FileContext, flags: u32) {
+        f.host.cleanup(&context, None, flags);
+        f.host.close(context);
+    }
+
+    fn delete_pending(result: WinFspResult<FileContext>) -> bool {
+        matches!(result, Err(FspError::NTSTATUS(s)) if s == STATUS_DELETE_PENDING)
+    }
+
+    /// A carve-out file and empty directory marked through one open, that
+    /// open closed while another holds the object: the host object is
+    /// delete-pending — an open of the name through the adapter fails
+    /// `STATUS_DELETE_PENDING`, the holding open still reads it — and goes at
+    /// the holding open's cleanup.
+    #[test]
+    fn a_carveout_delete_waits_for_every_open_of_the_object() {
+        let f = fixture();
+        let file = f.carveout.join("held.txt");
+        let dir = f.carveout.join("held-dir");
+        std::fs::write(&file, "HELD").expect("seed");
+        std::fs::create_dir(&dir).expect("seed");
+        for object in [&file, &dir] {
+            let keeper = f.open(object, FILE_READ_DATA).expect("the other open");
+            let marker = f.open(object, DELETE_ACCESS).expect("the marking open");
+            f.host
+                .set_delete(&marker, &f.branch_name(object), true)
+                .expect("the disposition");
+            release(&f, marker, 0);
+            assert_eq!(
+                delete_state(object),
+                DeleteState::Pending,
+                "{}: the marking open's close must leave the object delete-pending on the host",
+                object.display()
+            );
+            assert!(
+                delete_pending(f.open(object, FILE_READ_DATA)),
+                "{}: an open of a delete-pending name fails STATUS_DELETE_PENDING",
+                object.display()
+            );
+            let mut info = FileInfo::default();
+            f.host
+                .get_file_info(&keeper, &mut info)
+                .expect("the holding open still reads its object");
+            f.host.cleanup(&keeper, None, FspCleanupFlags::FspCleanupDelete as u32);
+            assert_eq!(
+                delete_state(object),
+                DeleteState::Gone,
+                "{}: the name goes at the last cleanup",
+                object.display()
+            );
+            f.host.close(keeper);
+        }
+    }
+
+    /// A carve-out delete cancelled through another open leaves an ordinary
+    /// object, which stays when every open is closed.
+    #[test]
+    fn a_carveout_delete_cancelled_through_another_open_keeps_the_object() {
+        let f = fixture();
+        let file = f.carveout.join("kept.txt");
+        std::fs::write(&file, "KEPT").expect("seed");
+        let keeper = f.open(&file, DELETE_ACCESS).expect("the other open");
+        let marker = f.open(&file, DELETE_ACCESS).expect("the marking open");
+        let name = f.branch_name(&file);
+        f.host.set_delete(&marker, &name, true).expect("the disposition");
+        release(&f, marker, 0);
+        assert_eq!(delete_state(&file), DeleteState::Pending);
+        f.host.set_delete(&keeper, &name, false).expect("the cancel");
+        assert_eq!(delete_state(&file), DeleteState::Present);
+        release(&f, keeper, 0);
+        assert_eq!(std::fs::read_to_string(&file).expect("still there"), "KEPT");
+    }
+
+    /// A carve-out object opened `FILE_DELETE_ON_CLOSE` is an ordinary object
+    /// while that open is held, delete-pending once it is closed while
+    /// another open holds the object, and gone at the other's cleanup.
+    #[test]
+    fn a_carveout_delete_on_close_marks_the_object_at_its_cleanup() {
+        let f = fixture();
+        let file = f.carveout.join("doc.txt");
+        std::fs::write(&file, "DOC").expect("seed");
+        let keeper = f.open(&file, FILE_READ_DATA).expect("the other open");
+        let doc = open_with(&f, &file, FILE_DELETE_ON_CLOSE, DELETE_ACCESS).expect("doc open");
+        assert_eq!(delete_state(&file), DeleteState::Present);
+        release(&f, doc, 0);
+        assert_eq!(delete_state(&file), DeleteState::Pending);
+        release(&f, keeper, FspCleanupFlags::FspCleanupDelete as u32);
+        assert_eq!(delete_state(&file), DeleteState::Gone);
+    }
+
+    /// A branch object's delete set through one open is not made at that
+    /// open's close: the object stays until the cleanup WinFsp reports the
+    /// delete with.
+    #[test]
+    fn a_branch_delete_set_through_one_open_waits_for_the_last_cleanup() {
+        let f = fixture();
+        let file = f.workspace.join("made.txt");
+        let context = create(&f, &file, false);
+        release(&f, context, 0);
+        let keeper = f.open(&file, FILE_READ_DATA).expect("the other open");
+        let marker = f.open(&file, DELETE_ACCESS).expect("the marking open");
+        f.host
+            .set_delete(&marker, &f.branch_name(&file), true)
+            .expect("the disposition");
+        release(&f, marker, 0);
+        f.open(&file, FILE_READ_DATA)
+            .map(|c| release(&f, c, 0))
+            .expect("the object stays in the branch while another open holds it");
+        release(&f, keeper, FspCleanupFlags::FspCleanupDelete as u32);
+        assert!(
+            matches!(f.open(&file, FILE_READ_DATA), Err(FspError::NTSTATUS(s)) if s == STATUS_OBJECT_NAME_NOT_FOUND),
+            "the object is gone from the branch after the last close"
         );
     }
 }

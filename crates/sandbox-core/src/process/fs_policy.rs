@@ -11,6 +11,8 @@
 //!
 //! 1. the private `/tmp` is mounted with the sandbox's own mounts carried
 //!    across it (they are cloned first and re-attached inside the tmpfs);
+//!    The same carrying keeps a workspace below `/dev/shm` across the private
+//!    `/dev/shm` and, for session sandboxes, the minimal `/dev`;
 //! 2. ephemeral overlays are mounted **before** anything is hidden, so an
 //!    overlay (whose lower layer ignores submounts) can never re-expose a
 //!    hidden path;
@@ -25,11 +27,12 @@
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
+use nix::mount::{MsFlags, mount};
 use sandbox_fs::mount_api;
 use sandbox_fs::policy::{self, PolicyInputs, WritePlan};
 use tracing::{debug, info, warn};
 
-use super::ProcessManager;
+use super::{ChildEnv, ProcessManager};
 use crate::Result;
 use crate::error::Error;
 
@@ -84,15 +87,22 @@ impl ProcessManager {
 
     /// Build the write plan for this launch from the process and filesystem
     /// configuration. Fails closed on invalid inputs.
-    pub(super) fn write_plan(&self) -> Result<WritePlan> {
+    ///
+    /// `host_uid` is the caller's UID on the host (inside the user namespace
+    /// `getuid()` may report a different, inside-ns id); it names the host
+    /// session runtime directory to hide, together with the caller's
+    /// `XDG_RUNTIME_DIR` (passed in from the environment captured before
+    /// forking: this runs in the forked child, which must not read the
+    /// process environment).
+    pub(super) fn write_plan(
+        &self,
+        host_uid: u32,
+        xdg_runtime_dir: Option<&std::ffi::OsStr>,
+    ) -> Result<WritePlan> {
         let Some(fs) = self.filesystem_config.as_ref() else {
             return Ok(WritePlan::default());
         };
-        let host_uid: u32 = std::env::var("_AH_HOST_UID")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| nix::unistd::getuid().as_raw());
-        let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+        let xdg = xdg_runtime_dir.and_then(std::ffi::OsStr::to_str);
         let inputs = PolicyInputs {
             static_mode: fs.static_mode,
             working_dir: fs
@@ -110,7 +120,7 @@ impl ProcessManager {
             readonly_paths: fs.readonly_paths.iter().map(PathBuf::from).collect(),
             blacklist_paths: fs.blacklist_paths.iter().map(PathBuf::from).collect(),
             private_tmp: self.private_tmp_enabled(),
-            session_runtime_dirs: policy::session_runtime_dirs(host_uid, xdg.as_deref()),
+            session_runtime_dirs: policy::session_runtime_dirs(host_uid, xdg),
             preserved_ipc_paths: self
                 .config
                 .agentharborfs_interpose_runtime_dir
@@ -154,7 +164,7 @@ impl ProcessManager {
     /// (workspace, snapshot mounts, AgentHarborFS branch view, interpose
     /// runtime) at their paths. Replaces the old "skip `/tmp` isolation when a
     /// bind target is under `/tmp`" behaviour (agent-harbor#589).
-    pub(super) fn mount_private_tmp_carrying_mounts(&self) -> Result<()> {
+    pub(super) fn mount_private_tmp_carrying_mounts(&self, child_env: &mut ChildEnv) -> Result<()> {
         let mut carry = self.sandbox_mount_targets();
         if let Some(rt) = self.config.agentharborfs_interpose_runtime_dir.as_deref() {
             let rt = PathBuf::from(rt);
@@ -174,10 +184,10 @@ impl ProcessManager {
 
         // The inherited TMPDIR may name a directory under the host /tmp that no
         // longer exists; `std::env::temp_dir()` users would fail with ENOENT.
-        if let Ok(tmpdir) = std::env::var("TMPDIR") {
-            if (tmpdir.starts_with("/tmp/") || tmpdir == "/tmp") && !Path::new(&tmpdir).is_dir() {
-                debug!(%tmpdir, "resetting TMPDIR to /tmp after mounting the private /tmp");
-                std::env::set_var("TMPDIR", "/tmp");
+        if let Some(tmpdir) = child_env.get("TMPDIR").map(PathBuf::from) {
+            if tmpdir.starts_with("/tmp") && !tmpdir.is_dir() {
+                debug!(tmpdir = %tmpdir.display(), "resetting TMPDIR to /tmp after mounting the private /tmp");
+                child_env.set("TMPDIR", "/tmp");
             }
         }
         Ok(())
@@ -193,9 +203,80 @@ impl ProcessManager {
         if !plan.private_dev_shm || !Path::new("/dev/shm").is_dir() {
             return Ok(());
         }
+        // A workspace below /dev/shm (test harnesses use it as a fast
+        // scratch area) stays at its path, as it does below /tmp.
+        let carried =
+            self.clone_mounts_under(Path::new("/dev/shm"), &self.sandbox_mount_targets())?;
         let options = format!("size={},mode=1777", self.tmpfs_size());
         mount_api::mount_tmpfs(Path::new("/dev/shm"), &options)
-            .map_err(|e| fs_err("mount private /dev/shm", e))
+            .map_err(|e| fs_err("mount private /dev/shm", e))?;
+        Self::reattach(carried)
+    }
+
+    /// Replace `/dev` with a minimal tree, like `bwrap --dev` (see
+    /// `LaunchOptions::minimal_dev`): the harmless character devices, a
+    /// private pseudo-terminal instance, the `/proc/self/fd` links and an
+    /// empty `/dev/shm` (made private by [`Self::mount_private_dev_shm`],
+    /// which must run afterwards).
+    ///
+    /// The host's device nodes, and the sandbox's own mounts below `/dev`
+    /// (a workspace below `/dev/shm`), are cloned (`open_tree`) before a
+    /// tmpfs covers `/dev` and re-attached inside it, so the nodes keep their
+    /// host identity without the sandbox needing `mknod`. The `devpts`
+    /// instance has no `gid=` option because the host's `tty` group is
+    /// generally not mapped into the user namespace.
+    /// See <https://docs.kernel.org/filesystems/devpts.html>.
+    pub(super) fn mount_minimal_dev(&self) -> Result<()> {
+        /// The devices `bwrap --dev` provides (it also has `console`, which a
+        /// session without a terminal does not need).
+        const DEVICES: &[&str] = &["null", "zero", "full", "random", "urandom", "tty"];
+        /// `/proc/self/fd` links every shell and many tools rely on.
+        const LINKS: &[(&str, &str)] = &[
+            ("fd", "/proc/self/fd"),
+            ("stdin", "/proc/self/fd/0"),
+            ("stdout", "/proc/self/fd/1"),
+            ("stderr", "/proc/self/fd/2"),
+            ("ptmx", "pts/ptmx"),
+        ];
+        let dev = Path::new("/dev");
+        let fail = |what: String| Error::Execution(format!("minimal /dev: {what}"));
+
+        let mut devices = Vec::with_capacity(DEVICES.len());
+        for name in DEVICES {
+            let host = dev.join(name);
+            let tree = mount_api::clone_tree(&host)
+                .map_err(|e| fail(format!("clone {}: {e}", host.display())))?;
+            devices.push((host, tree));
+        }
+        let carried = self.clone_mounts_under(dev, &self.sandbox_mount_targets())?;
+
+        mount_api::mount_tmpfs(dev, "size=64k,mode=0755")
+            .map_err(|e| fail(format!("mount tmpfs: {e}")))?;
+        for (path, tree) in &devices {
+            mount_api::ensure_mountpoint(path, true)
+                .and_then(|()| mount_api::attach_tree(tree, path))
+                .map_err(|e| fail(format!("attach {}: {e}", path.display())))?;
+        }
+        Self::reattach(carried)?;
+        for dir in ["pts", "shm"] {
+            // `shm` may exist already, holding a carried workspace.
+            std::fs::create_dir_all(dev.join(dir))
+                .map_err(|e| fail(format!("create /dev/{dir}: {e}")))?;
+        }
+        mount(
+            Some("devpts"),
+            "/dev/pts",
+            Some("devpts"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+            Some("newinstance,ptmxmode=0666,mode=0620"),
+        )
+        .map_err(|e| fail(format!("mount a private devpts: {e}")))?;
+        for (name, target) in LINKS {
+            std::os::unix::fs::symlink(target, dev.join(name))
+                .map_err(|e| fail(format!("link /dev/{name}: {e}")))?;
+        }
+        debug!("minimal /dev with a private devpts instance mounted");
+        Ok(())
     }
 
     /// Mount the planned ephemeral overlays. Their upper layers live in one

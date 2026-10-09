@@ -134,7 +134,8 @@ pub fn validate_request(request: &Request) -> Result<(), ValidationError> {
         }
         Request::SnapshotList(version)
         | Request::BranchList(version)
-        | Request::ListCrossProcessHandlesForPid(version) => {
+        | Request::ListCrossProcessHandlesForPid(version)
+        | Request::HostIdentity(version) => {
             if version != b"1" {
                 return Err(ValidationError::Schema("version must be '1'".to_string()));
             }
@@ -265,5 +266,15 @@ pub fn validate_response(response: &Response) -> Result<(), ValidationError> {
         | Response::ShareOpen(_)
         | Response::StatByName(_)
         | Response::Error(_) => Ok(()),
+        Response::HostIdentity(identity) => {
+            if identity.instance_nonce.len() > crate::host_identity::MAX_INSTANCE_NONCE_LEN {
+                return Err(ValidationError::Schema(format!(
+                    "instance_nonce is {} bytes; at most {} are allowed",
+                    identity.instance_nonce.len(),
+                    crate::host_identity::MAX_INSTANCE_NONCE_LEN
+                )));
+            }
+            Ok(())
+        }
     }
 }

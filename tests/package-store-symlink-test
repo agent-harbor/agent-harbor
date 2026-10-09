@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Regression test for scripts/verify-package-deps.sh: a Linux package whose
+# payload contains symlinks into /nix/store, or directories that non-root
+# users cannot traverse, must be rejected, and a package with ordinary
+# relative symlinks and 0755 directories must still pass.
+#
+# The 0.6.0 agent-harbor-ai-tools packages shipped ~5,650 links from the
+# claude-code-acp tree into a store path that exists only on the build host.
+# The verifier scanned regular ELF files only, so every .deb passed; the .rpm
+# leg failed in the 0.6.4 release only because cpio could not create files
+# beneath a symlinked directory, and it discarded cpio's diagnostics, so the
+# log said only "exit code 2".
+#
+# No mocks: the fixtures are real .tar.gz and .rpm packages (the .rpm built by
+# nfpm, the same packager the release uses) checked by the real script.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+verifier="${root}/scripts/verify-package-deps.sh"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/package-store-symlink.XXXXXX.log")"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+fail() {
+  printf 'package store-symlink regression failed: %s; log: %s (%s bytes)\n' \
+    "$1" "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+}
+
+for tool in nfpm patchelf; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "${tool} is required (enter the dev shell)" >"$log_file"
+    fail "${tool} not found"
+  fi
+done
+
+# The verifier rejects a package with no ELF at all, so each payload carries
+# one portable ELF: a dev-shell binary re-pointed at the standard loader with
+# its Nix RPATH removed, which is exactly what the verifier accepts.
+portable_elf="${work}/portable-elf"
+cp -L "$(command -v env)" "$portable_elf"
+chmod u+w "$portable_elf"
+patchelf --set-interpreter /lib64/ld-linux-x86-64.so.2 --remove-rpath "$portable_elf"
+
+# Payload trees. Both carry a relative link, which is legitimate (node_modules
+# trees are full of them); only the bad one links into the store. The store
+# target need not exist: on a user's host it would not.
+make_payload() {
+  local dir="$1" store_link="$2"
+  mkdir -p "${dir}/usr/lib/fixture/node_modules/pkg" "${dir}/usr/lib/fixture/bin"
+  cp "$portable_elf" "${dir}/usr/lib/fixture/bin/tool"
+  printf 'module.exports = 1;\n' >"${dir}/usr/lib/fixture/node_modules/pkg/index.js"
+  ln -s pkg/index.js "${dir}/usr/lib/fixture/node_modules/main.js"
+  if [[ "$store_link" == yes ]]; then
+    ln -s /nix/store/00000000000000000000000000000000-fixture/lib/index.js \
+      "${dir}/usr/lib/fixture/node_modules/store.js"
+  fi
+}
+
+make_payload "${work}/clean" no
+make_payload "${work}/dirty" yes
+tar -C "${work}/clean" -czf "${work}/clean-fixture.tar.gz" .
+tar -C "${work}/dirty" -czf "${work}/dirty-fixture.tar.gz" .
+
+make_rpm() {
+  local name="$1" payload="$2" tree_mode="${3:-}"
+  cat >"${work}/${name}.yaml" <<EOF
+name: ${name}
+arch: amd64
+version: 1.0.0
+release: 1
+maintainer: 'Fixture <fixture@example.invalid>'
+description: verify-package-deps regression fixture
+license: 'AGPL-3.0-only'
+contents:
+  - src: ${payload}/usr/lib/fixture
+    dst: /usr/lib/fixture
+    type: tree
+EOF
+  if [[ -n "$tree_mode" ]]; then
+    printf '    file_info:\n      mode: %s\n' "$tree_mode" >>"${work}/${name}.yaml"
+  fi
+  nfpm package --config "${work}/${name}.yaml" --packager rpm --target "${work}/" >>"$log_file" 2>&1
+}
+
+make_rpm clean-fixture "${work}/clean" || fail "could not build the clean fixture rpm"
+make_rpm dirty-fixture "${work}/dirty" || fail "could not build the dirty fixture rpm"
+# The 0.6.x ai-tools tree entry: nfpm applies a tree's file_info.mode to its
+# directories too, so 0644 packages every directory untraversable.
+make_rpm modes-fixture "${work}/clean" 0644 || fail "could not build the modes fixture rpm"
+
+# expect <package> <exit code> [<required output fragment>]
+expect() {
+  local pkg="$1" want="$2" fragment="${3:-}"
+  local out rc=0
+  out="$("$verifier" "$pkg" 2>&1)" || rc=$?
+  printf '=== %s (exit %s)\n%s\n' "$(basename "$pkg")" "$rc" "$out" >>"$log_file"
+  [[ "$rc" == "$want" ]] || fail "$(basename "$pkg") exited ${rc}, expected ${want}"
+  if [[ -n "$fragment" && "$out" != *"$fragment"* ]]; then
+    fail "$(basename "$pkg") output lacks '${fragment}'"
+  fi
+}
+
+expect "${work}/clean-fixture.tar.gz" 0
+expect "${work}/dirty-fixture.tar.gz" 1 "point into /nix/store"
+expect "$(echo "${work}"/clean-fixture-*.rpm)" 0
+# The rpm leg must fail too. Which check reports it depends on the extractor
+# on PATH (bsdtar extracts the dangling link and the symlink scan reports it;
+# cpio may fail first), so require only a non-zero exit with a stated cause.
+expect "$(echo "${work}"/dirty-fixture-*.rpm)" 1 "[FAIL]"
+expect "$(echo "${work}"/modes-fixture-*.rpm)" 1 "not traversable by all users"
+
+# Repeat the rpm cases through the rpm2cpio | cpio fallback, which is the path
+# the release runner took. Hide bsdtar by dropping every PATH entry holding it.
+if command -v rpm2cpio >/dev/null 2>&1 && command -v cpio >/dev/null 2>&1; then
+  no_bsdtar_path=""
+  IFS=: read -r -a path_entries <<<"$PATH"
+  for entry in "${path_entries[@]}"; do
+    [[ -x "${entry}/bsdtar" ]] && continue
+    no_bsdtar_path+="${no_bsdtar_path:+:}${entry}"
+  done
+  PATH="$no_bsdtar_path" command -v bsdtar >/dev/null 2>&1 &&
+    fail "could not hide bsdtar from PATH"
+  PATH="$no_bsdtar_path" expect "$(echo "${work}"/clean-fixture-*.rpm)" 0
+  PATH="$no_bsdtar_path" expect "$(echo "${work}"/dirty-fixture-*.rpm)" 1 "[FAIL]"
+  PATH="$no_bsdtar_path" expect "$(echo "${work}"/modes-fixture-*.rpm)" 1 "[FAIL]"
+else
+  echo "rpm2cpio/cpio absent: cpio fallback not exercised" >>"$log_file"
+fi
+
+printf 'ok: packages with /nix/store links or untraversable directories are rejected; clean ones pass\n'

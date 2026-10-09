@@ -985,7 +985,9 @@ fn corrected_items_reencode_over_http2_and_websocket() {
             let corrected_sse = sse_payloads(&reference);
             let payloads: Vec<String> = downstream
                 .iter()
-                .map(|m| m.to_text().map(str::to_owned))
+                // Box the error at the closure: `tungstenite::Error` is 136+ bytes,
+                // which clippy's `result_large_err` refuses on the closure's return.
+                .map(|m| m.to_text().map(str::to_owned).map_err(Box::<dyn Error>::from))
                 .collect::<Result<_, _>>()?;
             if payloads != corrected_sse || downstream.len() != messages.len() {
                 return Err(format!(

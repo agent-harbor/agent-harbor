@@ -179,8 +179,16 @@ collect_binaries() {
   cp "${ai_tools_portable}/bin/codex" "${staging_dir}/bin/"
   cp "${ai_tools_portable}/bin/codex-acp" "${staging_dir}/bin/"
   cp "${ai_tools_portable}/bin/claude-code-acp" "${staging_dir}/bin/"
+  # ai-coding-agents-portable is a symlink join: every entry of its
+  # lib/claude-code-acp tree is a link into claude-code-acp-portable's store
+  # path. A plain `cp -r` keeps those links, which dangle on any host without
+  # that store path (the 0.6.0 ai-tools packages shipped ~5,650 of them), so
+  # dereference (-L) and stage the files themselves. The copies inherit the
+  # store's read-only modes; make them writable so the staging dir can be
+  # removed.
   mkdir -p "${staging_dir}/lib/claude-code-acp"
-  cp -r "${ai_tools_portable}/lib/claude-code-acp/"* "${staging_dir}/lib/claude-code-acp/"
+  cp -rL "${ai_tools_portable}/lib/claude-code-acp/"* "${staging_dir}/lib/claude-code-acp/"
+  chmod -R u+w "${staging_dir}/lib/claude-code-acp"
 
   # Appium desktop automation server. This is a Node.js payload, not an ELF
   # binary, so stage it as versioned package data and use the target system's

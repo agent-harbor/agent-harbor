@@ -104,6 +104,9 @@ jobs:
       - name: Verify macOS server plist fileset
         run: just test-macos-server-plist-fileset-contract
 
+      - name: Verify Linux packages reject /nix/store symlinks
+        run: just test-package-store-symlinks
+
       - name: Verify private submodule checkouts
         run: just test-private-submodule-checkout-contract
 

@@ -14,13 +14,11 @@ repository.workspace = true
 name = "ah_credential_broker"
 path = "src/lib.rs"
 
-[features]
-default = []
-# The broker's introspection surface. It exists ONLY so the crate's own tests can
-# assert what it would expose; enabling it outside a test build is a compile
-# error (see `admin.rs`), which is what makes "no debug endpoints in production" a
-# reachability property rather than a checked flag.
-insecure-debug-endpoints = []
+# No `[features]` table, deliberately. The broker's introspection surface is gated
+# on `cfg(test)` alone (see `admin.rs`), so "no debug endpoints in production" is a
+# reachability property with no knob a release build could set. A unit test in
+# `admin.rs` reads this manifest and fails if a feature or optional dependency is
+# added.
 
 [dependencies]
 # The closed credential-storage mode set, the session trust class, and the
@@ -40,6 +38,8 @@ libc = { workspace = true }
 ci-skip-tracker = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+# Parses this crate's own manifest in `admin.rs`'s no-feature guard test.
+toml = { workspace = true }
 
 # The two-UID isolation probe. It is a real binary because the property under test
 # is a property of two processes with different real UIDs; there is no in-process

@@ -732,10 +732,30 @@ fn ensure_process_winfsp_host(workspace_root: &Path) -> anyhow::Result<()> {
     // whose ancestor `D:\ah\dev` holds several sibling VCS roots, so the
     // detector picks `D:\ah\dev` and every in-branch `/koch.nim` read
     // misses).  See `WinFspHost::start_shared_at_default_for_workspace`.
-    crate::winfsp_host::WinFspHost::start_shared_at_default_for_workspace(
+    match crate::winfsp_host::WinFspHost::start_shared_at_default_for_workspace(
         workspace_root,
         &mount_job,
-    )?;
+    ) {
+        Ok(()) => {}
+        // A host that did not take the spawn lock mounted the shared path
+        // between the re-check above and our host's mount. The shared mount
+        // is reused by design — the probes above would have reused that host
+        // had it been one moment earlier — so reuse it rather than fail. (A
+        // *dedicated* mount never does this: there another host's mount is
+        // never acceptable; see `winfsp_host::MountPointInUse`.)
+        Err(error)
+            if crate::winfsp_host::is_mount_point_in_use(&error)
+                && crate::winfsp_host::probe_control_file(&control_path)? =>
+        {
+            tracing::warn!(
+                mount = %mount_point.display(),
+                error = %format!("{error:#}"),
+                "another AgentHarborFS WinFsp host claimed the shared mount while this \
+                 process was starting one; reusing it"
+            );
+        }
+        Err(error) => return Err(error),
+    }
     drop(spawn_lock);
     *guard = Some(mount_job);
     Ok(())
@@ -4410,6 +4430,11 @@ mod compute_branch_exec_path_tests {
     }
 }
 
+// The WinFsp launcher's readiness check asks the host it started who it is
+// through the same control-file transport (see `fuse::query_host_identity`).
+#[cfg(target_os = "windows")]
+pub(crate) use fuse::query_host_identity;
+
 // On Linux, FUSE is the primary mechanism for AgentHarborFS.
 // On macOS, FUSE can be used alongside or instead of interpose (requires macFUSE).
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -4424,6 +4449,7 @@ mod fuse {
     use std::os::fd::AsRawFd;
     #[cfg(target_os = "windows")]
     use std::os::windows::io::AsRawHandle;
+    use std::time::Duration;
     #[cfg(target_os = "windows")]
     use windows_sys::Win32::Foundation::HANDLE;
     #[cfg(target_os = "windows")]
@@ -4642,6 +4668,98 @@ mod fuse {
         Ok(frame)
     }
 
+    /// One framed request/response exchange over the control file at
+    /// `control_path`, bounded by `timeout`. A [`Response::Error`] reply is
+    /// returned as an error.
+    fn control_rpc(control_path: &Path, request: Request, timeout: Duration) -> Result<Response> {
+        // The ioctl uses a fixed 4096-byte buffer for both request and response.
+        // The request is written at the start, and the response overwrites it.
+        const IOCTL_BUFFER_SIZE: usize = 4096;
+
+        let payload = request.as_ssz_bytes();
+        if payload.len() + 4 > IOCTL_BUFFER_SIZE {
+            return Err(Error::provider(format!(
+                "AgentHarborFS control request too large ({} bytes)",
+                payload.len()
+            )));
+        }
+
+        let mut frame = Vec::with_capacity(IOCTL_BUFFER_SIZE);
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload);
+        frame.resize(IOCTL_BUFFER_SIZE, 0); // Ensure buffer is large enough for response
+
+        // Run the blocking open+ioctl exchange under a deadline.  Both
+        // halves are synchronous round-trips into the filesystem driver
+        // serving the mount, so when the host behind that mount stops
+        // answering — killed mid-request, suspended, deadlocked — they
+        // never return and this process parks in the kernel until
+        // something external kills it.  That is precisely how the
+        // `sandbox_workspace_agentharborfs_windows` cases turned into ~20
+        // anonymous 720-second nextest timeouts.  The macOS FSKit client
+        // below already guards its equivalent exchange the same way; this
+        // is the FUSE/WinFsp sibling.  See `crate::mount_probe`.
+        let owned_path = control_path.to_path_buf();
+        let frame = crate::mount_probe::run_bounded(
+            "AgentHarborFS control RPC",
+            control_path,
+            timeout,
+            move || control_ioctl_exchange(&owned_path, frame),
+        )
+        .map_err(|e| provider_error("AgentHarborFS control RPC", e))??;
+
+        if frame.len() < 4 {
+            return Err(Error::provider(
+                "AgentHarborFS control response truncated".to_string(),
+            ));
+        }
+        let mut len_bytes = [0u8; 4];
+        len_bytes.copy_from_slice(&frame[..4]);
+        let resp_len = u32::from_le_bytes(len_bytes) as usize;
+        if resp_len == 0 || 4 + resp_len > frame.len() {
+            return Err(Error::provider(format!(
+                "invalid AgentHarborFS control response length {}",
+                resp_len
+            )));
+        }
+
+        let response = Response::from_ssz_bytes(&frame[4..4 + resp_len]).map_err(|err| {
+            Error::provider(format!(
+                "failed to decode AgentHarborFS control response: {:?}",
+                err
+            ))
+        })?;
+
+        if let Response::Error(err) = &response {
+            return Err(Error::provider(format!(
+                "AgentHarborFS control error: {} (errno={})",
+                String::from_utf8_lossy(&err.error),
+                err.code.unwrap_or_default()
+            )));
+        }
+
+        Ok(response)
+    }
+
+    /// Ask the host serving the mount whose control file is `control_path`
+    /// who it is ([`Request::HostIdentity`]), within `timeout`.
+    ///
+    /// For the WinFsp launcher's readiness check
+    /// (`crate::winfsp_host::wait_for_host_ready`): the caller has already
+    /// seen the control file, so this does not probe for it again.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn query_host_identity(
+        control_path: &Path,
+        timeout: Duration,
+    ) -> Result<agentharborfs_proto::HostIdentityResponse> {
+        match control_rpc(control_path, Request::host_identity(), timeout)? {
+            Response::HostIdentity(identity) => Ok(identity),
+            other => Err(Error::provider(format!(
+                "unexpected response to host_identity: {other:?}"
+            ))),
+        }
+    }
+
     impl ControlClient {
         pub(super) fn new(control_path: PathBuf) -> Result<Self> {
             // Bounded: the control file lives ON the mount, so this predicate
@@ -4659,73 +4777,11 @@ mod fuse {
         }
 
         fn send_request(&self, request: Request) -> Result<Response> {
-            // The ioctl uses a fixed 4096-byte buffer for both request and response.
-            // The request is written at the start, and the response overwrites it.
-            const IOCTL_BUFFER_SIZE: usize = 4096;
-
-            let payload = request.as_ssz_bytes();
-            if payload.len() + 4 > IOCTL_BUFFER_SIZE {
-                return Err(Error::provider(format!(
-                    "AgentHarborFS control request too large ({} bytes)",
-                    payload.len()
-                )));
-            }
-
-            let mut frame = Vec::with_capacity(IOCTL_BUFFER_SIZE);
-            frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-            frame.extend_from_slice(&payload);
-            frame.resize(IOCTL_BUFFER_SIZE, 0); // Ensure buffer is large enough for response
-
-            // Run the blocking open+ioctl exchange under a deadline.  Both
-            // halves are synchronous round-trips into the filesystem driver
-            // serving the mount, so when the host behind that mount stops
-            // answering — killed mid-request, suspended, deadlocked — they
-            // never return and this process parks in the kernel until
-            // something external kills it.  That is precisely how the
-            // `sandbox_workspace_agentharborfs_windows` cases turned into ~20
-            // anonymous 720-second nextest timeouts.  The macOS FSKit client
-            // below already guards its equivalent exchange the same way; this
-            // is the FUSE/WinFsp sibling.  See `crate::mount_probe`.
-            let control_path = self.control_path.clone();
-            let frame = crate::mount_probe::run_bounded(
-                "AgentHarborFS control RPC",
+            control_rpc(
                 &self.control_path,
+                request,
                 crate::mount_probe::control_rpc_timeout(),
-                move || control_ioctl_exchange(&control_path, frame),
             )
-            .map_err(|e| provider_error("AgentHarborFS control RPC", e))??;
-
-            if frame.len() < 4 {
-                return Err(Error::provider(
-                    "AgentHarborFS control response truncated".to_string(),
-                ));
-            }
-            let mut len_bytes = [0u8; 4];
-            len_bytes.copy_from_slice(&frame[..4]);
-            let resp_len = u32::from_le_bytes(len_bytes) as usize;
-            if resp_len == 0 || 4 + resp_len > frame.len() {
-                return Err(Error::provider(format!(
-                    "invalid AgentHarborFS control response length {}",
-                    resp_len
-                )));
-            }
-
-            let response = Response::from_ssz_bytes(&frame[4..4 + resp_len]).map_err(|err| {
-                Error::provider(format!(
-                    "failed to decode AgentHarborFS control response: {:?}",
-                    err
-                ))
-            })?;
-
-            if let Response::Error(err) = &response {
-                return Err(Error::provider(format!(
-                    "AgentHarborFS control error: {} (errno={})",
-                    String::from_utf8_lossy(&err.error),
-                    err.code.unwrap_or_default()
-                )));
-            }
-
-            Ok(response)
         }
 
         pub fn snapshot_create(

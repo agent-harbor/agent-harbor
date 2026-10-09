@@ -18,7 +18,7 @@
 //! | credentials only inside the broker; auth injected at egress | [`egress`], [`vault`] | the credential has one reader, and it counts |
 //! | separate UID/label; no `ptrace`, no `/proc`, no admin socket | [`isolation`] | a witness with no other constructor |
 //! | the broker API is not a general proxy | [`destination`], [`redirect`] | a closed endpoint set + a validated-destination token |
-//! | no debug endpoints; no crash dumps | [`admin`], [`isolation`] | a `compile_error!` and two `prctl`s |
+//! | no debug endpoints; no crash dumps | [`admin`], [`isolation`] | a `cfg(test)`-only module in a featureless crate, and two `prctl`s |
 //!
 //! [`escape`] is the fifth: the enumerated **stages** at which a credential could
 //! leave, which is what an open-domain red-team test must be driven from rather

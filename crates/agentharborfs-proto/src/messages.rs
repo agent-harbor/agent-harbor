@@ -311,6 +311,20 @@ pub enum Request {
     /// Added at the END of the union so existing variant selectors are
     /// byte-stable.
     StatByName((Vec<u8>, StatByNameRequest)),
+    /// Which host process serves this mount: its process id and the
+    /// instance nonce its launcher gave it ([`HostIdentityResponse`]).
+    ///
+    /// A launcher that starts a host for a mount point asks this before it
+    /// reports the mount ready, because the presence of
+    /// `<mount>\.agentharborfs\control` proves only that *some* host serves
+    /// the mount point — another host that already owned the drive letter
+    /// answers there just as well while the launcher's own host exits with
+    /// `STATUS_OBJECT_NAME_COLLISION` (`crate::host_identity`). Payload: the
+    /// version alone.
+    ///
+    /// Added at the END of the union so existing variant selectors are
+    /// byte-stable.
+    HostIdentity(Vec<u8>),
 }
 
 /// Response union - operation-specific success responses or errors
@@ -527,6 +541,8 @@ pub enum Response {
     /// as the payload itself) so it does not grow every `Response`: it
     /// carries a whole `StatData` and the host's reply.
     StatByName(std::sync::Arc<StatByNameResponse>),
+    /// Reply to [`Request::HostIdentity`].
+    HostIdentity(HostIdentityResponse),
 }
 
 /// Error response
@@ -1157,6 +1173,18 @@ pub struct ShareOpenRequest {
 pub struct ShareOpenResponse {
     /// The shared open's id ([`PassedHandleShare::share_id`]).
     pub share_id: u64,
+}
+
+/// [`Response::HostIdentity`] payload: who serves the mount the request
+/// reached.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct HostIdentityResponse {
+    /// The serving host's process id.
+    pub pid: u32,
+    /// The instance nonce the host was started with
+    /// (`crate::host_identity::INSTANCE_NONCE_ARG`), byte for byte; empty
+    /// when it was started without one.
+    pub instance_nonce: Vec<u8>,
 }
 
 /// [`Request::StatByName`] payload.
@@ -3477,6 +3505,11 @@ impl Request {
         ))
     }
 
+    /// [`Request::HostIdentity`]: ask which host serves the mount.
+    pub fn host_identity() -> Self {
+        Self::HostIdentity(b"1".to_vec())
+    }
+
     /// [`Request::StatByName`]: query `path` by name in information class
     /// `class`, whose reply is `length` bytes.
     pub fn stat_by_name(path: String, class: u32, length: u32) -> Self {
@@ -4000,6 +4033,14 @@ impl Response {
     }
 
     /// Reply to [`Request::StatByName`].
+    /// [`Response::HostIdentity`]: this host's process id and instance nonce.
+    pub fn host_identity(pid: u32, instance_nonce: Vec<u8>) -> Self {
+        Self::HostIdentity(HostIdentityResponse {
+            pid,
+            instance_nonce,
+        })
+    }
+
     pub fn stat_by_name(response: StatByNameResponse) -> Self {
         Self::StatByName(std::sync::Arc::new(response))
     }

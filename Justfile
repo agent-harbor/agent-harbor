@@ -3923,6 +3923,10 @@ test-production-webui-deploy-workflow:
 test-attic-workflow-contract:
     @"{{root-dir}}/tests/attic-workflow-contract-test"
 
+# Validate that the Linux package verifier rejects symlinks into /nix/store.
+test-package-store-symlinks:
+    @"{{root-dir}}/tests/package-store-symlink-test"
+
 # Validate the shared CI repository identity and benchmark workflow boundary.
 test-devops-modules-ci-contract:
     @bash "{{root-dir}}/tests/devops-modules-ci-contract-test"
