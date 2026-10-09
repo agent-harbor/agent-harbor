@@ -3,7 +3,7 @@
 
 #![cfg(target_os = "macos")]
 
-//! macOS file-isolation integration tests for `ah agent sandbox` with
+//! macOS file-isolation integration tests for `ah sandbox` with
 //! the AgentHarborFS interpose provider.
 //!
 //! Why this file exists
@@ -20,7 +20,7 @@
 //! opens to the AgentHarborFS daemon over a Unix socket using `SCM_RIGHTS`.
 //! This test pins the end-to-end property by:
 //!
-//!   1. Invoking the real `ah agent sandbox` binary as a subprocess.
+//!   1. Invoking the real `ah sandbox` binary as a subprocess.
 //!   2. Writing a uniquely-named file FROM INSIDE the sandbox.
 //!   3. Asserting the file does NOT exist on the host workspace
 //!      afterwards.
@@ -91,7 +91,7 @@ fn fresh_git_workspace() -> tempfile::TempDir {
     dir
 }
 
-/// Run `ah agent sandbox --fs-snapshots <provider> -- bash -c '<cmd>'`
+/// Run `ah sandbox --fs-snapshots <provider> -- bash -c '<cmd>'`
 /// and return (exit_code, stdout, stderr). Inherits the daemon-socket
 /// env var.
 fn run_sandbox(
@@ -103,7 +103,6 @@ fn run_sandbox(
 ) -> (i32, String, String) {
     let output = Command::new(ah)
         .args([
-            "agent",
             "sandbox",
             "--fs-snapshots",
             provider,
@@ -115,7 +114,7 @@ fn run_sandbox(
         .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket_path)
         .current_dir(cwd)
         .output()
-        .expect("ah agent sandbox spawn");
+        .expect("ah sandbox spawn");
     (
         output.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -153,7 +152,7 @@ fn assert_sandbox_does_not_leak(provider: &str) {
 
     assert_eq!(
         rc, 0,
-        "ah agent sandbox --fs-snapshots {provider} exited non-zero ({rc}).\n\
+        "ah sandbox --fs-snapshots {provider} exited non-zero ({rc}).\n\
          stdout:\n{stdout}\n\
          stderr:\n{stderr}",
     );
@@ -172,7 +171,7 @@ fn assert_sandbox_does_not_leak(provider: &str) {
 }
 
 /// macOS-side regression detector for the AgentHarborFS interpose mode.
-/// Asserts that `ah agent sandbox --fs-snapshots agentharborfs-interpose --
+/// Asserts that `ah sandbox --fs-snapshots agentharborfs-interpose --
 /// bash -c 'touch <marker>'` does NOT leave `<marker>` on the host
 /// workspace.
 ///
@@ -626,7 +625,6 @@ int main(void) {
 
     let output = Command::new(ah)
         .args([
-            "agent",
             "sandbox",
             "--fs-snapshots",
             "disable",
@@ -637,7 +635,7 @@ int main(void) {
         ])
         .current_dir(ws_path)
         .output()
-        .expect("ah agent sandbox spawn");
+        .expect("ah sandbox spawn");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);

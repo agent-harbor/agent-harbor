@@ -11,7 +11,7 @@
 //! Substrates are pluggable through [`SubstrateBackend`] — the same pattern as
 //! [`crate::vm_session_launcher::VmSessionLauncher`]: the daemon (the `ah`
 //! binary) installs the real `local-sandbox` backend, whose argv builder wraps
-//! every job in `ah agent sandbox`. Substrates without a backend answer
+//! every job in `ah sandbox`. Substrates without a backend answer
 //! `501 substrate-unavailable` before anything is recorded.
 //!
 //! Leak-safety rules R1–R7 of `specs/Using-Agent-Harbor-for-CI-Purposes.md`

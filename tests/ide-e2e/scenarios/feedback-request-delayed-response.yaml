@@ -20,12 +20,23 @@ server:
     manager_agent:
       llmApiStyle: anthropic
       promptContains: 'Editor M2 manager kickoff'
+      promptExcludes:
+        - '# Implementation Task'
+        - '# Coordinator Review Task'
+        - '# code-quality Review Task'
+        - '# Supervisor Decision Task'
     implementation:
       llmApiStyle: anthropic
-      promptContains: 'You are an Implementation Agent'
+      promptContains: '# Implementation Task'
+    coordinator:
+      llmApiStyle: anthropic
+      promptContains: '# Coordinator Review Task'
+    reviewer:
+      llmApiStyle: anthropic
+      promptContains: '# code-quality Review Task'
     supervisor:
       llmApiStyle: anthropic
-      promptContains: 'You are the Supervisor Agent'
+      promptContains: '# Supervisor Decision Task'
 
 timeline:
   - role: manager_agent
@@ -43,7 +54,7 @@ timeline:
   - role: implementation
     userInputs:
       - relativeTime: 80
-        input: 'You are an Implementation Agent. Record the delayed feedback decision for ide-task-feedback-delayed.'
+        input: '# Implementation Task'
         expectedResponse:
           stopReason: tool_use
   - role: implementation
@@ -74,10 +85,63 @@ timeline:
           linesRemoved: 0
       verifyWrite: true
 
+  - role: coordinator
+    userInputs:
+      - relativeTime: 120
+        input: '# Coordinator Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 128
+            content: 'Coordinator selected the code-quality reviewer for the recorded decision file.'
+  - role: coordinator
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: delayed-coordinator-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_coordinator_output.json
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "Review the recorded decision file before the supervisor waits on the editor.",
+            "abandoned": false
+          }
+      result: 'coordinator output written'
+      status: ok
+
+  - role: reviewer
+    userInputs:
+      - relativeTime: 140
+        input: '# code-quality Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 148
+            content: 'Review approved the recorded decision file with no blocking issues.'
+  - role: reviewer
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: delayed-reviewer-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+      result: 'reviewer output written'
+      status: ok
+
   - role: supervisor
     userInputs:
       - relativeTime: 160
-        input: 'You are the Supervisor Agent. Request delayed confirmation for ide-task-feedback-delayed.'
+        input: '# Supervisor Decision Task'
         expectedResponse:
           stopReason: tool_use
   - role: supervisor
@@ -85,12 +149,24 @@ timeline:
       - assistant:
           - relativeTime: 180
             content: 'Supervisor opened feedback request feedback-delayed-001; the task is blocked until the editor replies.'
+  # The gate writes the decision itself, rather than a separate writeFile,
+  # because this scenario's whole point is that the task stays unfinished
+  # while the request is pending. mock-agent replays every writeFile before
+  # any runCmd whatever their timeline order, so a declarative decision event
+  # would land before the gate ever blocked and the loop would complete the
+  # task while the editor was still looking at the question.
   - role: supervisor
     agentToolUse:
       toolName: runCmd
       toolCallId: delayed-feedback-request
       args:
-        cmd: 'node .ah/feedback/wait-for-feedback-answer.mjs .ah/feedback/delayed-response-gate.json'
+        cmd: >-
+          node .ah/feedback/wait-for-feedback-answer.mjs
+          .ah/feedback/delayed-response-gate.json && mkdir -p
+          .ah/loop-state/agent-outputs && printf '%s' '{ "decision":
+          "DEVELOPMENT_COMPLETE", "reasoning": "The editor answered the pending
+          question and the review is clean." }' >
+          .ah/loop-state/agent-outputs/m1_supervisor_decision.json
         cwd: '.'
       result: 'm7 feedback gate observed delayed editor approval'
       status: ok

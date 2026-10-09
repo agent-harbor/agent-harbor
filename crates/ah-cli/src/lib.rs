@@ -501,15 +501,6 @@ pub enum Commands {
 pub enum AgentCommands {
     /// Interactive branch management (create, enter, list, delete)
     Branch(agent::branch::BranchArgs),
-    /// Run a command inside an isolated sandbox environment.
-    ///
-    /// The same command as top-level `ah sandbox`, under the spelling the
-    /// specifications use: `specs/CLI/server.md` documents it as
-    /// `ah agent sandbox`, and the composition rules elsewhere
-    /// (`specs/CLI/snapshot.md` "Stacking with `ah agent sandbox`",
-    /// `specs/Composable-Branch-Agent-Workflow.md`) name it that way too.
-    /// Both spellings dispatch to the same implementation.
-    Sandbox(sandbox::SandboxRunArgs),
     Fs {
         #[command(subcommand)]
         subcommand: agent::fs::AgentHarborFsCommands,

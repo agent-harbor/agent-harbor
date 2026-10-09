@@ -2600,8 +2600,11 @@ async fn task_responses_from_records(
         if !task_status_is_terminal(response.status)
             || session_statuses.iter().any(session_status_keeps_task_active)
         {
-            response.status =
-                reconcile_task_status_with_session_statuses(response.status, &session_statuses);
+            response.status = reconcile_task_status_with_session_statuses(
+                response.status,
+                &session_statuses,
+                response.phase.as_deref(),
+            );
         }
         reconcile_task_loop_state_with_session_statuses(response, &statuses);
         response.status =
@@ -2800,9 +2803,29 @@ fn task_response_loop_state_session_ids(loop_state: &serde_json::Value) -> Vec<S
         .collect()
 }
 
+/// Project a task's status from the statuses of the sessions bound to it.
+///
+/// `loop_phase` is the task's loop-driver phase when it has one. A phase that
+/// is present and not terminal means the driver still owns the task: between
+/// two phases every session it has started so far is `completed` and the next
+/// one does not exist yet, and a phase session that exits without producing
+/// its decision artifact leaves exactly that shape while the driver goes on to
+/// the following iteration. Reading "every session is completed" as "the task
+/// is completed" inside that window reports a terminal status for a task that
+/// is still working — including one whose supervisor is blocked on a pending
+/// feedback request — and because a task that is already terminal keeps the
+/// status it reached (`specs/REST-Service/API.md`), that momentary answer is
+/// what every client ends up remembering. Only the driver's own phase may
+/// complete such a task, through [`reconcile_task_status_with_loop_phase`].
+///
+/// The abnormal projections are deliberately NOT gated on the phase: a running
+/// loop whose sessions have all stopped, failed or been cancelled has lost
+/// them and is not going to continue, which is what
+/// `task_status_projects_failed_when_running_loop_loses_all_sessions` pins.
 fn reconcile_task_status_with_session_statuses(
     status: ah_rest_api_contract::TaskStatus,
     session_statuses: &[SessionStatus],
+    loop_phase: Option<&str>,
 ) -> ah_rest_api_contract::TaskStatus {
     if session_statuses.iter().any(session_status_keeps_task_active) {
         ah_rest_api_contract::TaskStatus::Running
@@ -2827,6 +2850,8 @@ fn reconcile_task_status_with_session_statuses(
             .any(|session_status| matches!(session_status, SessionStatus::Cancelled))
         {
             ah_rest_api_contract::TaskStatus::Cancelled
+        } else if loop_phase.is_some() && !loop_phase_is_terminal(loop_phase) {
+            status
         } else {
             ah_rest_api_contract::TaskStatus::Completed
         }
@@ -2964,7 +2989,7 @@ fn clear_active_session(response: &mut LongHorizonTaskResponse) {
     object.insert("activeSessionId".to_string(), serde_json::Value::Null);
 }
 
-fn loop_phase_is_terminal(phase: Option<&str>) -> bool {
+pub(crate) fn loop_phase_is_terminal(phase: Option<&str>) -> bool {
     matches!(
         phase,
         Some("completed" | "failed" | "cancelled" | "stopped")
@@ -2972,7 +2997,7 @@ fn loop_phase_is_terminal(phase: Option<&str>) -> bool {
 }
 
 #[derive(Debug)]
-struct LoopStateMetadata {
+pub(crate) struct LoopStateMetadata {
     loop_type: ah_rest_api_contract::LoopType,
     state_json: serde_json::Value,
     iteration: i32,
@@ -2993,13 +3018,24 @@ impl Default for LoopStateMetadata {
         }
     }
 }
+impl LoopStateMetadata {
+    /// Whether a loop driver still owns the task this metadata describes.
+    ///
+    /// The driver records a phase for exactly as long as it is executing the
+    /// task and a terminal one once it is done, so a present non-terminal phase
+    /// is the authority on "still working". A task with no loop state at all
+    /// has no driver and is decided by its sessions as before.
+    pub(crate) fn is_live(&self) -> bool {
+        self.phase.is_some() && !loop_phase_is_terminal(self.phase.as_deref())
+    }
+}
 
 /// Read loop driver metadata from the task's workspace.
 ///
 /// Attempts to find and parse `.ah/loop-state/loop-state.json` in the
 /// workspace directory. If the loop driver wrote a dump subdirectory, the
 /// newest task-matching `loop-state.json` is used.
-fn read_loop_state_metadata(
+pub(crate) fn read_loop_state_metadata(
     workspace_path: &str,
     task_id: &str,
     session_ids: &[String],
@@ -5049,7 +5085,8 @@ mod tests {
         assert_eq!(
             reconcile_task_status_with_session_statuses(
                 ah_rest_api_contract::TaskStatus::Completed,
-                &[SessionStatus::Running]
+                &[SessionStatus::Running],
+                None
             ),
             ah_rest_api_contract::TaskStatus::Running,
             "GET /tasks/:id must not report completed while a linked loop-driver session is still active"
@@ -5057,9 +5094,136 @@ mod tests {
         assert_eq!(
             reconcile_task_status_with_session_statuses(
                 ah_rest_api_contract::TaskStatus::Completed,
-                &[SessionStatus::Completed]
+                &[SessionStatus::Completed],
+                None
             ),
             ah_rest_api_contract::TaskStatus::Completed
+        );
+    }
+
+    #[test]
+    fn loop_state_is_live_only_while_the_driver_still_owns_the_task() {
+        // One rule, read by both layers that can end a task: the REST status
+        // projection and the executor's per-session reconcile, which writes
+        // `tasks.status`. Between two phases every session the driver has
+        // started is terminal and the next does not exist yet, so neither layer
+        // may read that shape as an outcome while this says the driver is live.
+        fn metadata_for(phase: Option<&str>) -> LoopStateMetadata {
+            LoopStateMetadata {
+                phase: phase.map(ToOwned::to_owned),
+                ..LoopStateMetadata::default()
+            }
+        }
+
+        assert!(metadata_for(Some("supervision")).is_live());
+        assert!(metadata_for(Some("implementation")).is_live());
+        assert!(metadata_for(Some("review")).is_live());
+
+        for terminal in ["completed", "failed", "cancelled", "stopped"] {
+            assert!(
+                !metadata_for(Some(terminal)).is_live(),
+                "a {terminal} loop no longer owns its task"
+            );
+        }
+
+        assert!(
+            !metadata_for(None).is_live(),
+            "a task with no loop driver is decided by its sessions, as before"
+        );
+        assert!(!LoopStateMetadata::default().is_live());
+    }
+
+    #[test]
+    fn task_status_stays_running_when_a_live_loop_is_between_phases() {
+        // Regression: `scenario_neovim_feedback_delayed` /
+        // `scenario_emacs_feedback_delayed` observed `GET /tasks` reporting
+        // `completed` while the loop driver's supervisor session was blocked on
+        // a pending feedback request. The driver's own record said
+        // `phase: "supervision"`, `endedAt: null` and still named an active
+        // session, so the task was demonstrably mid-flight; the terminal answer
+        // came from projecting "every bound session is completed" onto the task
+        // in the window between two phases.
+        let temp = tempfile::tempdir().expect("temp workspace");
+        let run_dir = temp
+            .path()
+            .join(".ah")
+            .join("loop-state")
+            .join("2026-10-07T11-35-24Z_editor-m2-delayed-feedback");
+        std::fs::create_dir_all(&run_dir).expect("loop-state dump dir");
+        write_matching_task_config(&run_dir, "task-test", None);
+        std::fs::write(
+            run_dir.join("loop-state.json"),
+            serde_json::json!({
+                "loopId": "loop-test",
+                "strategy": "PLANNING",
+                "iteration": 0,
+                "phase": "supervision",
+                "activeSessionId": "session-supervisor",
+                "endedAt": null,
+                "sessionIds": ["session-implementation", "session-supervisor"]
+            })
+            .to_string(),
+        )
+        .expect("loop-state file");
+
+        let task = ah_local_db::TaskRecord {
+            id: TaskId("task-test".to_string()),
+            prompt: "Editor M2 manager kickoff: delayed feedback request".to_string(),
+            workspace_path: Some(temp.path().to_string_lossy().to_string()),
+            status: "running".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            created_by_user_id: None,
+        };
+
+        let mut response = task_response_from_parts(task, 2, Vec::new());
+        assert_eq!(response.phase.as_deref(), Some("supervision"));
+        let session_statuses_by_id = BTreeMap::from([
+            (
+                "session-implementation".to_string(),
+                SessionStatus::Completed,
+            ),
+            ("session-supervisor".to_string(), SessionStatus::Completed),
+        ]);
+        let session_statuses = session_statuses_by_id.values().cloned().collect::<Vec<_>>();
+        response.status = reconcile_task_status_with_session_statuses(
+            response.status,
+            &session_statuses,
+            response.phase.as_deref(),
+        );
+        reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
+        response.status =
+            reconcile_task_status_with_loop_phase(response.status, response.phase.as_deref());
+
+        assert_eq!(
+            response.status,
+            ah_rest_api_contract::TaskStatus::Running,
+            "GET /tasks must not report completed while the loop driver's phase is still running"
+        );
+        assert_eq!(response.phase.as_deref(), Some("supervision"));
+    }
+
+    #[test]
+    fn task_without_a_loop_phase_still_completes_from_its_sessions() {
+        // The guard above must stay scoped to live loops: a plain task carries
+        // no loop phase, and its sessions finishing is the only signal that it
+        // is done.
+        assert_eq!(
+            reconcile_task_status_with_session_statuses(
+                ah_rest_api_contract::TaskStatus::Running,
+                &[SessionStatus::Completed],
+                None
+            ),
+            ah_rest_api_contract::TaskStatus::Completed
+        );
+        assert_eq!(
+            reconcile_task_status_with_session_statuses(
+                ah_rest_api_contract::TaskStatus::Running,
+                &[SessionStatus::Completed],
+                Some("completed")
+            ),
+            ah_rest_api_contract::TaskStatus::Completed,
+            "a loop that has reached its terminal phase completes like any other task"
         );
     }
 
@@ -5103,6 +5267,7 @@ mod tests {
             response.status = reconcile_task_status_with_session_statuses(
                 response.status,
                 &[SessionStatus::Running],
+                response.phase.as_deref(),
             );
         }
         let session_statuses_by_id =
@@ -5157,8 +5322,11 @@ mod tests {
         };
 
         let mut response = task_response_from_parts(task, 0, Vec::new());
-        response.status =
-            reconcile_task_status_with_session_statuses(response.status, &[SessionStatus::Running]);
+        response.status = reconcile_task_status_with_session_statuses(
+            response.status,
+            &[SessionStatus::Running],
+            response.phase.as_deref(),
+        );
         let session_statuses_by_id =
             BTreeMap::from([("startup-session".to_string(), SessionStatus::Running)]);
         reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
@@ -5285,8 +5453,11 @@ mod tests {
             ("session-implementation".to_string(), SessionStatus::Stopped),
         ]);
         let session_statuses = session_statuses_by_id.values().cloned().collect::<Vec<_>>();
-        response.status =
-            reconcile_task_status_with_session_statuses(response.status, &session_statuses);
+        response.status = reconcile_task_status_with_session_statuses(
+            response.status,
+            &session_statuses,
+            response.phase.as_deref(),
+        );
         reconcile_task_loop_state_with_session_statuses(&mut response, &session_statuses_by_id);
 
         assert_eq!(response.status, ah_rest_api_contract::TaskStatus::Failed);

@@ -167,7 +167,22 @@ fn milestone_check(plan: &Path) -> (bool, String) {
 
 const PROJECT_GOAL: &str = "Build a task manager with offline-first sync";
 /// `deriveProjectName` over `PROJECT_GOAL`: stopwords out, first three words.
+/// This is `ah research`/`ah spec`'s project directory, NOT `ah plan`'s.
 const PROJECT_DIR: &str = "specs/task-manager-offline-first";
+/// Where `ah plan` puts a plan for `PROJECT_GOAL` with no `--output`/`--directory`.
+///
+/// Two independent derivations meet here, and they are deliberately different
+/// from `PROJECT_DIR`:
+///
+/// * the directory is `--directory`, whose default is `milestones` — see the
+///   option table in `specs/Iterative-Planning.md` and
+///   `crates/ah-cli/src/plan.rs`. It is NOT the derived `specs/<Project>/`
+///   segment, which only `ah research` and `ah spec` write under;
+/// * the filename is `kebabStemFromGoal` per `specs/Iterative-Planning.md`
+///   §"Output path": the leading verb `Build` is stripped and the stopwords
+///   `a`/`with` dropped, leaving four substantive words — one more than
+///   `deriveProjectName` keeps.
+const PLAN_FILE: &str = "milestones/task-manager-offline-first-sync.milestones.org";
 
 /// A discovery answer that conforms to `ah-lib/specs/Feature-Catalog.md`.
 fn catalog_answer() -> String {
@@ -425,7 +440,7 @@ fn research_then_spec_then_plan_produces_a_plan_that_passes_milestone_check() {
     assert!(tmp.path().join(PROJECT_DIR).join("Authoritative-Requirements.md").exists());
 
     // The plan itself, gated by the loop AND, independently, here.
-    let plan = tmp.path().join("specs/task-manager-offline-first-sync.milestones.org");
+    let plan = tmp.path().join(PLAN_FILE);
     assert!(plan.exists(), "the plan must land at the inferred path");
     assert!(
         results[2].stdout.contains("Generated plan passes `ah milestone check`."),
@@ -469,7 +484,7 @@ fn plan_skeleton_the_template_publishes_passes_the_gate() {
         results[0].error, results[0].stdout
     );
 
-    let plan = tmp.path().join("specs/task-manager-offline-first-sync.milestones.org");
+    let plan = tmp.path().join(PLAN_FILE);
     let (passed, output) = milestone_check(&plan);
     assert!(
         passed,
@@ -535,7 +550,7 @@ fn a_plan_the_gate_refuses_fails_the_command_and_stays_on_disk() {
     // Written anyway, and that is deliberate: a generation run is expensive and
     // a rejected plan is repairable. What must not survive is the report of
     // success.
-    let plan = tmp.path().join("specs/task-manager-offline-first-sync.milestones.org");
+    let plan = tmp.path().join(PLAN_FILE);
     assert!(
         plan.exists(),
         "the refused plan must stay on disk so it can be repaired"

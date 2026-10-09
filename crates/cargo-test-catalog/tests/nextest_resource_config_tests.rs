@@ -50,6 +50,78 @@ const PRODUCTION_LAYER4_BUDGET_TEST: &str =
     "vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget";
 const PRODUCTION_LAYER4_BUDGET_SELECTOR: &str = "package(=ah-cli) & binary(=ah_cli) & test(=vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget)";
 const PRODUCTION_LAYER2_BUDGET_SELECTOR: &str = "package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)";
+/// Slowest recorded wall time of the shipped Layer-2 archive build, rounded UP
+/// to whole seconds from the 6463s observation documented beside the override in
+/// `.config/nextest.toml` (`nix build` of
+/// `.#packages.x86_64-linux.ah-devcontainer-nixos-base` on a 24-core Linux host
+/// at 1-minute load average 70-150, cold for the working tree's source), plus
+/// the 265s the test then spends indexing the 19.6 GB result.
+///
+/// Derived rather than pinned, for the reason `PRODUCTION_LAYER4_MIN_BUDGET_MARGIN`
+/// records: this check used to assert the literal pair `(300, 1_800)`, and that
+/// 1800s was sized for a Nix store HIT while the work is a from-scratch release
+/// build of the whole Rust closure. A guard that pins a number cannot tell the
+/// difference between a budget that fits its work and one that does not.
+const PRODUCTION_LAYER2_SLOWEST_OBSERVED_SECS: u64 = 6_728;
+/// The build half of the figure above, asserted against the raw text of
+/// `.config/nextest.toml` so a re-measurement cannot update the documented
+/// observation and silently leave this file's copy behind.
+const PRODUCTION_LAYER2_SLOWEST_BUILD_MARKER: &str = "6463s";
+/// The index-pass half, asserted the same way. Both halves are checked because
+/// the budget has to cover the build AND the 19.6 GB gzip pass that follows it;
+/// recording only the larger one would make the sum unverifiable.
+const PRODUCTION_LAYER2_INDEX_PASS_MARKER: &str = "265s";
+/// Minimum ratio of termination budget to slowest observation, as
+/// (numerator, denominator). The same 5/4 the Layer-4 entry requires, and for
+/// the same reason: the measurement swings by orders of magnitude between a
+/// store hit and a cold closure build, so a budget that merely matches the
+/// slowest observation is a flake waiting to happen.
+const PRODUCTION_LAYER2_MIN_BUDGET_MARGIN: (u64, u64) = (5, 4);
+/// Every `agent_harbor_recipe` test that evaluates the production Nix flake.
+///
+/// Deliberately a name PATTERN, unlike the three exact selectors above it. Those
+/// three are why this family had to be rediscovered one timeout at a time: the
+/// policy for "whole-flake Nix work in this binary" was a hand-kept list of test
+/// names, so each new member inherited the 60s unit-test default and was found
+/// only by failing. A pattern makes a new sibling inherit the family's budget
+/// when it is written.
+const PRODUCTION_NIX_EVALUATION_SELECTOR: &str =
+    "package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(/^nixos_/)";
+const PRODUCTION_NIX_EVALUATION_GROUP: &str = "production-nix-evaluation";
+/// The seven members the pattern above is meant to cover. Asserted against
+/// `cargo nextest list` so a renamed or newly added `nixos_*` test shows up as a
+/// failure here rather than as a timeout in a full run weeks later.
+const PRODUCTION_NIX_EVALUATION_MEMBERS: &[&str] = &[
+    "nixos_aarch64_base_embeds_aarch64_remote_session_daemon",
+    "nixos_layer2_devcontainer_exposes_python3_before_devshell_bootstrap",
+    "nixos_layer2_devcontainer_provisions_restricted_privileged_home",
+    "nixos_layer2_qemu_exposes_python3_before_devshell_bootstrap",
+    "nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget",
+    "nixos_qemu_base_evaluates_enrollment_daemon_runtime_path",
+    "nixos_qemu_base_handles_acpi_powerdown",
+];
+/// Slowest recorded wall time of a production-flake evaluation in this family,
+/// rounded UP to whole seconds from the 48.53s observation documented beside the
+/// override in `.config/nextest.toml`
+/// (`nixos_layer2_devcontainer_provisions_restricted_privileged_home`, measured
+/// serialized at one test thread with a warm Nix store on a 24-core Linux host
+/// at 1-minute load average 100-120). Rounding up keeps the derived floor from
+/// ever being laxer than the observation it came from.
+const PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_SECS: u64 = 49;
+/// The literal the seconds figure above was transcribed from, asserted against
+/// the raw text of `.config/nextest.toml` for the same reason as
+/// `PRODUCTION_LAYER4_SLOWEST_OBSERVED_MARKER`.
+const PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_MARKER: &str = "48.53s";
+/// Minimum ratio of termination budget to slowest observation, as
+/// (numerator, denominator) so the comparison stays in integer arithmetic.
+///
+/// Larger than the Layer-4 margin on purpose. The 48.53s observation is a WARM
+/// measurement: the first whole-flake evaluation in a run additionally pays the
+/// flake ingestion, measured at 60s cold against 26s warm for the same `nix
+/// eval`, so whichever member the scheduler starts first can legitimately need
+/// roughly 83s. Six times the warm figure clears that with room for the
+/// contention the group cap does not remove.
+const PRODUCTION_NIX_EVALUATION_MIN_BUDGET_MARGIN: (u64, u64) = (6, 1);
 /// Slowest recorded wall time of the production Layer-4 evaluation, rounded UP
 /// to whole seconds from the 1105.76s observation documented beside the override
 /// in `.config/nextest.toml` (`cargo test -- --exact` outside nextest on a
@@ -1486,10 +1558,64 @@ fn e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout()
         3,
         "the production Layer-2 timeout must contain only period, termination count, and grace period; {context}"
     );
+    let (_, layer2_declared_budget) =
+        nextest_slow_timeout_budget(layer2_timeout).unwrap_or_else(|| {
+            panic!(
+                "the production Layer-2 timeout must state a parseable `period` and an \
+                 integer `terminate-after`; {context}"
+            )
+        });
+    let (layer2_margin_numerator, layer2_margin_denominator) = PRODUCTION_LAYER2_MIN_BUDGET_MARGIN;
+    let minimum_layer2_budget = (PRODUCTION_LAYER2_SLOWEST_OBSERVED_SECS * layer2_margin_numerator)
+        .div_ceil(layer2_margin_denominator);
+    assert!(
+        layer2_declared_budget >= minimum_layer2_budget,
+        "the production Layer-2 termination budget is {layer2_declared_budget}s, but the \
+         slowest recorded archive build plus its index pass is \
+         {PRODUCTION_LAYER2_SLOWEST_OBSERVED_SECS}s and the budget must clear it by at least \
+         {layer2_margin_numerator}/{layer2_margin_denominator}, i.e. {minimum_layer2_budget}s. \
+         This test does not stall and is not starved -- it already reserves every nextest \
+         worker -- so a budget below the work only stops a completed build from producing a \
+         verdict. Either raise `slow-timeout` on the Layer-2 override in \
+         `.config/nextest.toml`, or -- if the build genuinely got cheaper, for instance \
+         because `rustWorkspaceSource` in `nix/packages.nix` stopped pulling unrelated \
+         workspace members into the release derivation -- re-measure it, record the new \
+         figures WITH their host conditions in that file's comment block, and update \
+         PRODUCTION_LAYER2_SLOWEST_OBSERVED_SECS, PRODUCTION_LAYER2_SLOWEST_BUILD_MARKER and \
+         PRODUCTION_LAYER2_INDEX_PASS_MARKER here to match; {context}"
+    );
+    for marker in [
+        PRODUCTION_LAYER2_SLOWEST_BUILD_MARKER,
+        PRODUCTION_LAYER2_INDEX_PASS_MARKER,
+    ] {
+        assert!(
+            config_text.contains(marker),
+            "the Layer-2 measurement {marker} this guard derives its floor from is no longer \
+             recorded in `.config/nextest.toml`. Do not simply delete it: the budget has no \
+             justification without the measurement it came from; {context}"
+        );
+    }
+    let layer2_marker_secs = [
+        PRODUCTION_LAYER2_SLOWEST_BUILD_MARKER,
+        PRODUCTION_LAYER2_INDEX_PASS_MARKER,
+    ]
+    .iter()
+    .map(|marker| {
+        marker.trim_end_matches('s').parse::<f64>().unwrap_or_else(|err| {
+            panic_with_log(
+                &format!("the Layer-2 marker {marker:?} must be a duration literal: {err}"),
+                &log,
+            )
+        })
+    })
+    .sum::<f64>();
     assert_eq!(
-        nextest_slow_timeout_budget(layer2_timeout),
-        Some((300, 1_800)),
-        "the production Layer-2 archive build must retain its 30-minute budget; {context}"
+        PRODUCTION_LAYER2_SLOWEST_OBSERVED_SECS,
+        layer2_marker_secs.ceil() as u64,
+        "PRODUCTION_LAYER2_SLOWEST_OBSERVED_SECS must be the SUM of \
+         {PRODUCTION_LAYER2_SLOWEST_BUILD_MARKER} and \
+         {PRODUCTION_LAYER2_INDEX_PASS_MARKER}, rounded UP, so the derived floor can never be \
+         laxer than the measurements it came from; {context}"
     );
     // The Layer-4 ceiling is derived here rather than pinned beside the floor
     // above, because the Layer-2 archive build is what the Layer-4 evaluation
@@ -1592,6 +1718,269 @@ fn e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout()
             "the Layer-4 subject test is compiled only on linux/macOS, so the selector              must match nothing elsewhere; a match here means the subject's cfg gate              changed and this platform split is now stale; {context}"
         );
     }
+}
+
+#[test]
+fn e2e_production_nix_evaluation_family_is_serialized_with_a_derived_budget() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let overrides = profile_overrides(&config, "default");
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(PRODUCTION_NIX_EVALUATION_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer);
+    let family_matches = overrides
+        .iter()
+        .enumerate()
+        .filter(|(_, override_table)| {
+            override_table.get("filter").and_then(toml::Value::as_str)
+                == Some(PRODUCTION_NIX_EVALUATION_SELECTOR)
+        })
+        .collect::<Vec<_>>();
+    let webui_index = overrides.iter().position(|override_table| {
+        override_table.get("filter").and_then(toml::Value::as_str)
+            == Some(PRODUCTION_WEBUI_CSR_BUILD_SELECTOR)
+    });
+    let pgcrypto_index = overrides.iter().position(|override_table| {
+        override_table.get("test-group").and_then(toml::Value::as_str)
+            == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP)
+    });
+    let layer2_match = overrides.iter().enumerate().find(|(_, override_table)| {
+        override_table.get("filter").and_then(toml::Value::as_str)
+            == Some(PRODUCTION_LAYER2_BUDGET_SELECTOR)
+    });
+    let layer4_index = overrides.iter().position(|override_table| {
+        override_table.get("filter").and_then(toml::Value::as_str)
+            == Some(PRODUCTION_LAYER4_BUDGET_SELECTOR)
+    });
+    let list_result = run_nextest_list_for_production_nix_evaluation_family(&root);
+    let mut evidence = format!(
+        "selector={PRODUCTION_NIX_EVALUATION_SELECTOR}\n\
+         group={PRODUCTION_NIX_EVALUATION_GROUP} max-threads={max_threads:?}\n\
+         family indexes={:?}\n\
+         production WebUI index={webui_index:?}\n\
+         shared pgcrypto authority index={pgcrypto_index:?}\n\
+         production Layer-2 index={:?}\n\
+         production Layer-4 index={layer4_index:?}\n",
+        family_matches.iter().map(|(index, _)| index).collect::<Vec<_>>(),
+        layer2_match.map(|(index, _)| index),
+    )
+    .into_bytes();
+    match &list_result {
+        Ok(output) => {
+            evidence.extend_from_slice(
+                format!("nextest-list-status={}\n--- stdout ---\n", output.status).as_bytes(),
+            );
+            evidence.extend_from_slice(&output.stdout);
+            evidence.extend_from_slice(b"\n--- stderr ---\n");
+            evidence.extend_from_slice(&output.stderr);
+        }
+        Err(error) => {
+            evidence.extend_from_slice(format!("nextest-list-error={error}\n").as_bytes());
+        }
+    }
+    let log = write_resource_config_log(&root, "production-nix-evaluation-family", evidence);
+    let context = test_log_context(&log);
+
+    assert_eq!(
+        max_threads,
+        Some(1),
+        "the {PRODUCTION_NIX_EVALUATION_GROUP} group must admit one production-flake \
+         evaluation at a time. Each member spawns a single-threaded `nix` process that \
+         imports nixpkgs and evaluates a whole NixOS module system or dockerTools image, so \
+         N concurrent members are N copies of the same evaluation competing for one host -- \
+         which is what the four simultaneous 60s timeouts on `f725a32f8` measured. Nextest \
+         queues group members before process start, so the wait never counts against a \
+         member's own budget; {context}"
+    );
+    assert_eq!(
+        family_matches.len(),
+        1,
+        "profile.default must define exactly one production-flake evaluation family \
+         override; {context}"
+    );
+    let (family_index, family_override) = family_matches[0];
+    assert_eq!(
+        family_override.len(),
+        3,
+        "the family override must contain only its pattern filter, resource group, and \
+         bounded timeout; {context}"
+    );
+    assert_eq!(
+        family_override.get("test-group").and_then(toml::Value::as_str),
+        Some(PRODUCTION_NIX_EVALUATION_GROUP),
+        "the family override must bind its members to the serialized group; {context}"
+    );
+    let family_timeout = family_override
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .unwrap_or_else(|| panic!("the family override must define a bounded timeout; {context}"));
+    assert_eq!(
+        family_timeout.len(),
+        3,
+        "the family timeout must contain only period, termination count, and grace \
+         period; {context}"
+    );
+    let (family_period, family_budget) = nextest_slow_timeout_budget(family_timeout)
+        .unwrap_or_else(|| {
+            panic!(
+                "the family timeout must state a parseable `period` and an integer \
+                 `terminate-after`; {context}"
+            )
+        });
+    let (margin_numerator, margin_denominator) = PRODUCTION_NIX_EVALUATION_MIN_BUDGET_MARGIN;
+    let minimum_family_budget = (PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_SECS
+        * margin_numerator)
+        .div_ceil(margin_denominator);
+    assert!(
+        family_budget >= minimum_family_budget,
+        "the production-flake evaluation budget is {family_budget}s, but the slowest \
+         recorded member is {PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_SECS}s and the budget \
+         must clear it by at least {margin_numerator}/{margin_denominator}, i.e. \
+         {minimum_family_budget}s. Either raise `slow-timeout` on the family override in \
+         `.config/nextest.toml`, or -- if the evaluations genuinely got faster -- re-measure \
+         them, record the new figure WITH its host conditions in that file's comment block, \
+         and update PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_SECS and \
+         PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_MARKER here to match; {context}"
+    );
+    let config_text = fs::read_to_string(root.join(".config/nextest.toml")).unwrap_or_else(|err| {
+        panic_with_log(
+            &format!("failed to re-read .config/nextest.toml: {err}"),
+            &log,
+        )
+    });
+    assert!(
+        config_text.contains(PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_MARKER),
+        "the slowest family measurement this guard derives its floor from \
+         ({PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_MARKER}) is no longer recorded in \
+         `.config/nextest.toml`. If the family was re-measured, update \
+         PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_SECS and \
+         PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_MARKER to the new slowest observation so \
+         the floor tracks it; do not simply delete the measurement, because the budget has no \
+         justification without one; {context}"
+    );
+    let marker_secs = PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_MARKER
+        .trim_end_matches('s')
+        .parse::<f64>()
+        .unwrap_or_else(|err| {
+            panic_with_log(
+                &format!(
+                    "PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_MARKER \
+                     ({PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_MARKER:?}) must be a duration \
+                     literal in whole or fractional seconds: {err}"
+                ),
+                &log,
+            )
+        });
+    assert_eq!(
+        PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_SECS,
+        marker_secs.ceil() as u64,
+        "PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_SECS must be \
+         {PRODUCTION_NIX_EVALUATION_SLOWEST_OBSERVED_MARKER} rounded UP to whole seconds, so \
+         the derived floor can never be laxer than the measurement it came from; {context}"
+    );
+    let family_terminate_after = family_timeout
+        .get("terminate-after")
+        .and_then(toml::Value::as_integer)
+        .unwrap_or_else(|| {
+            panic!("the family timeout must set `terminate-after` to an integer; {context}")
+        });
+    assert!(
+        family_terminate_after >= 2,
+        "the family timeout terminates after {family_terminate_after} period(s) of \
+         {family_period}s. Nextest emits a SLOW notice once per period and kills the test on \
+         the last one, so a count below 2 kills a member without ever marking it slow -- the \
+         run log then cannot distinguish a slow evaluation from a terminated one; {context}"
+    );
+
+    let webui_index = webui_index.unwrap_or_else(|| {
+        panic!("profile.default must define the production WebUI reservation; {context}")
+    });
+    let pgcrypto_index = pgcrypto_index.unwrap_or_else(|| {
+        panic!("profile.default must define the shared pgcrypto authority override; {context}")
+    });
+    let (layer2_index, layer2_override) = layer2_match.unwrap_or_else(|| {
+        panic!("profile.default must define the production Layer-2 reservation; {context}")
+    });
+    let layer4_index = layer4_index.unwrap_or_else(|| {
+        panic!("profile.default must define the production Layer-4 reservation; {context}")
+    });
+    assert!(
+        family_index > webui_index && family_index > pgcrypto_index,
+        "the family override (index {family_index}) must stay after the production WebUI \
+         reservation (index {webui_index}) and the pgcrypto authority allowlist (index \
+         {pgcrypto_index}); nextest resolves each setting from the FIRST matching override, \
+         and this one sets `test-group`, so placing it earlier would take the pgcrypto \
+         allowlist's group away from whatever it also matched; {context}"
+    );
+    // The load-bearing half of the ordering. The family pattern MATCHES the
+    // archive build, so if it came first its 300s would resolve before the
+    // archive's own measured budget and silently cut a nearly two-hour cold
+    // closure build down to five minutes. Keeping it after means the archive
+    // still resolves its own
+    // `slow-timeout` and `threads-required` and only picks up the group.
+    assert!(
+        layer2_index < family_index,
+        "the exact Layer-2 archive reservation (index {layer2_index}) must precede the family \
+         override (index {family_index}). The family pattern matches the archive test too, so \
+         reversing them does not error -- it silently replaces the archive's measured \
+         cold-build budget with the family's much smaller one; {context}"
+    );
+    let layer2_budget = layer2_override
+        .get("slow-timeout")
+        .and_then(toml::Value::as_table)
+        .and_then(nextest_slow_timeout_budget)
+        .map(|(_, budget)| budget)
+        .unwrap_or_else(|| {
+            panic!("the production Layer-2 budget must be parseable to bound the family; {context}")
+        });
+    assert!(
+        family_budget < layer2_budget,
+        "the family budget is {family_budget}s, which does not stay below the {layer2_budget}s \
+         budget of the archive BUILD in the same family. The evaluations assert over \
+         expressions that build produces; letting one of them outlive the build is not a \
+         meaningful bound; {context}"
+    );
+    assert!(
+        family_index < layer4_index,
+        "the family override (index {family_index}) must precede the production Layer-4 \
+         reservation (index {layer4_index}), which is the relative first-match order \
+         `e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout` \
+         asserts; {context}"
+    );
+
+    let list_output = list_result.unwrap_or_else(|error| {
+        panic_with_log(
+            &format!("failed to list the production-flake evaluation family: {error}"),
+            &log,
+        )
+    });
+    assert!(
+        list_output.status.success(),
+        "cargo nextest list must accept the family selector; {context}"
+    );
+    let listed_tests = String::from_utf8_lossy(&list_output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let expected_tests = PRODUCTION_NIX_EVALUATION_MEMBERS
+        .iter()
+        .map(|name| format!("ah-vm-recipe::agent_harbor_recipe {name}"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        listed_tests, expected_tests,
+        "the family pattern must match exactly the production-flake evaluation tests. A \
+         missing entry means a member was renamed and has silently dropped back to the 60s \
+         unit-test default; an extra entry means a `nixos_*` test that is not a production \
+         flake evaluation has been pulled into a serialized group. Update \
+         PRODUCTION_NIX_EVALUATION_MEMBERS only after deciding which of those it is; {context}"
+    );
 }
 
 #[test]
@@ -7068,8 +7457,20 @@ done
     );
 }
 
-/// Exercises two real wrapper invocations and a daemon-shaped live child. The
-/// inner wrapper's startup and exit cleanup must leave the outer child alive.
+/// Exercises two real wrapper invocations, a daemon-shaped live child and a
+/// leaked temp directory inside the outer suite's run root. The inner wrapper's
+/// startup and exit cleanup must leave BOTH alive.
+///
+/// The temp-root half is the second nesting leak this covers. `TMPDIR` is the
+/// outer suite's `run-<pid>` root by the time a test invokes the wrapper again,
+/// and the stale-temp sweep used to take that inherited value as its own: a
+/// nested invocation deleted the enclosing run's live `tempfile::TempDir`
+/// fixtures as soon as the run outlived `AH_TEST_TEMP_CLEANUP_MINUTES` (2h),
+/// and paid a `mount` + `ps -A` + `du -sk` probe per directory on the way,
+/// which is what timed out every `run_test_suite_*` case here late in a long
+/// run. An aged, marker-bearing directory is the exact shape the sweep claims,
+/// so planting one is what distinguishes "declined the outer namespace" from
+/// "found nothing to do".
 ///
 /// @tag process-lifecycle
 /// @tag nested-cargo
@@ -7117,6 +7518,12 @@ run_root=$2
 nested_wrapper=$3
 nested_log=$4
 readiness_file=$5
+# A leaked `tempfile::TempDir` of the LIVE outer suite: inside the run root the
+# outer wrapper just exported as TMPDIR, carrying the marker the stale-temp
+# sweep keys on, and older than the sweep's default 2h age gate.
+outer_leaked_tmp="$TMPDIR/.tmpOuterSuiteFixture"
+mkdir -p "$outer_leaked_tmp/.agent-harbor"
+touch -d '-5 hours' "$outer_leaked_tmp"
 AH_TEST_PARENT_DEATH_READY_FILE="$readiness_file" "$fake_ah" \
   --log-file "$run_root/ah-home/daemon.log" \
   daemon serve --daemon-child \
@@ -7142,6 +7549,12 @@ printf 'outer_run_id=%s fixture_pid=%s\n' "$AH_TEST_SUITE_RUN_ID" "$fixture_pid"
 "$nested_wrapper" true >>"$nested_log" 2>&1
 kill -0 "$fixture_pid"
 printf 'outer fixture survived nested startup and exit cleanup\n' >>"$nested_log"
+if [[ -d "$outer_leaked_tmp" ]]; then
+  printf 'outer temp root survived nested startup and exit cleanup\n' >>"$nested_log"
+else
+  printf 'nested wrapper swept %s out of the live outer run root\n' \
+    "$outer_leaked_tmp" >>"$nested_log"
+fi
 cleanup_fixture
 trap - EXIT
 "#;
@@ -7190,6 +7603,11 @@ trap - EXIT
     assert!(
         nested_output.contains("outer fixture survived nested startup and exit cleanup"),
         "nested wrapper did not preserve the outer suite process; {}",
+        test_log_context(&log)
+    );
+    assert!(
+        nested_output.contains("outer temp root survived nested startup and exit cleanup"),
+        "nested wrapper swept the live outer suite's temp root; {}",
         test_log_context(&log)
     );
 }
@@ -8477,6 +8895,28 @@ fn run_nextest_list_for_layer4_budget_test(root: &Path) -> io::Result<Output> {
             "--lib",
             "-E",
             PRODUCTION_LAYER4_BUDGET_SELECTOR,
+        ])
+        .output()
+}
+
+fn run_nextest_list_for_production_nix_evaluation_family(root: &Path) -> io::Result<Output> {
+    Command::new("cargo")
+        .current_dir(root)
+        .args([
+            "nextest",
+            "list",
+            "--cargo-quiet",
+            "--offline",
+            "--manifest-path",
+        ])
+        .arg(root.join("Cargo.toml"))
+        .args([
+            "-p",
+            "ah-vm-recipe",
+            "--test",
+            "agent_harbor_recipe",
+            "-E",
+            PRODUCTION_NIX_EVALUATION_SELECTOR,
         ])
         .output()
 }

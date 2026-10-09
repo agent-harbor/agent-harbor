@@ -359,14 +359,57 @@ fn spawn_local_reconciler_send(
     branch_control: Option<std::sync::Arc<dyn crate::resource_provider::BranchControl>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = SpawnedLocalReconciler> + Send + 'static>> {
     Box::pin(async move {
-        // Share ONE inventory scan per provider across the M4→M3→M10 startup
-        // passes: the caching decorator serves `inventory` from its cache and
-        // invalidates itself on exactly the mutation outcomes that change the
-        // substrate (Destroyed/Reestablished/Recovered/Ok-create/Ok-renew), so
-        // a pass that changes nothing costs the next pass no re-scan, while a
-        // pass that reaps, re-mounts, recovers, creates, or renews forces the
-        // next pass to re-read. The periodic loop below invalidates up front
-        // every tick so external drift between ticks is never hidden.
+        let reconciler = Reconciler::new(config);
+
+        // The AWAITED startup passes run against a LEDGER-SCOPED view of each
+        // substrate: they only ever ask "is *this* branch's resource up?", and
+        // the ledger names every resource they can ask about. Enumerating the
+        // whole substrate to answer that is pure cost on the path the daemon
+        // awaits before writing its PID file — for ZFS, a whole-pool
+        // `zfs list` the kernel serves behind a pool-wide lock, so concurrent
+        // daemons serialize instead of overlapping. See
+        // [`crate::resource_provider::scoped`] for why that is safe and what
+        // the background pass below recovers.
+        let StartupProviderStack {
+            providers: startup_providers,
+            scoped_kinds,
+        } = scoped_startup_providers(
+            &pool,
+            &reconciler.config().deployment_id,
+            branch_control.clone(),
+        )
+        .await;
+
+        // Exactly the providers whose startup pass was scoped need the
+        // catch-up full pass below. A provider that enumerated everything at
+        // startup must NOT be scanned again straight away: `decide_quarantine`
+        // requires an unknown resource to persist across `min_scans` DISTINCT
+        // scans, and two scans seconds apart are far weaker evidence of a real
+        // orphan than two an interval apart. So the catch-up pass covers the
+        // scoped providers only, and is skipped entirely when none was scoped.
+        let background_providers: Vec<Box<dyn ResourceProvider>> =
+            local_resource_providers_with_branch_control(branch_control.clone())
+                .into_iter()
+                .filter(|p| scoped_kinds.contains(&p.kind()))
+                .map(|p| {
+                    Box::new(crate::resource_provider::CachingResourceProvider::new(p))
+                        as Box<dyn ResourceProvider>
+                })
+                .collect();
+
+        // The background + periodic passes keep the FULL inventory: discovery
+        // of resources no intent claims is exactly what they are for.
+        //
+        // Share ONE inventory scan per provider across the passes: the caching
+        // decorator serves `inventory` from its cache and invalidates itself on
+        // exactly the mutation outcomes that change the substrate
+        // (Destroyed/Reestablished/Recovered/Ok-create/Ok-renew), so a pass
+        // that changes nothing costs the next pass no re-scan, while a pass
+        // that reaps, re-mounts, recovers, creates, or renews forces the next
+        // pass to re-read. The periodic loop below invalidates up front every
+        // tick so external drift between ticks is never hidden. This stack and
+        // its cache are distinct objects from the scoped startup stack above,
+        // so a scoped result can never be served here as a full inventory.
         let providers: Vec<Box<dyn crate::resource_provider::ResourceProvider>> =
             local_resource_providers_with_branch_control(branch_control)
                 .into_iter()
@@ -375,7 +418,6 @@ fn spawn_local_reconciler_send(
                         as Box<dyn crate::resource_provider::ResourceProvider>
                 })
                 .collect();
-        let reconciler = Reconciler::new(config);
         let now = SystemTime::now();
 
         // M10: the level-triggered cleanup notification loop. Build a REAL
@@ -411,14 +453,14 @@ fn spawn_local_reconciler_send(
 
         // M4: startup re-establishment — re-mount/re-attach durable branches, reap
         // intents whose on-disk data is gone. Runs BEFORE serving new work.
-        match reconciler.reestablish_once(&pool, &providers, now).await {
+        match reconciler.reestablish_once(&pool, &startup_providers, now).await {
             Ok(report) => {
                 let (reestablished, reaped): (usize, usize) =
                     report.providers.iter().fold((0, 0), |(re, rp), p| {
                         (re + p.reestablished.len(), rp + p.reaped_missing_data.len())
                     });
                 tracing::info!(
-                    providers = providers.len(),
+                    providers = startup_providers.len(),
                     reestablished,
                     reaped_missing_data = reaped,
                     "M4: startup re-establishment pass complete (before serving new work)"
@@ -431,7 +473,7 @@ fn spawn_local_reconciler_send(
 
         // M3: startup reconcile — adopt/renew, reap past salvage, quarantine
         // unknowns, degraded→recover. Runs BEFORE serving new work.
-        match reconciler.reconcile_once(&pool, &providers, SystemTime::now()).await {
+        match reconciler.reconcile_once(&pool, &startup_providers, SystemTime::now()).await {
             Ok(_) => {
                 tracing::info!("M3: startup reconcile pass complete (before serving new work)");
             }
@@ -449,7 +491,7 @@ fn spawn_local_reconciler_send(
                 crate::cleanup::local_cleanup_recipient(),
                 &cleanup_scope,
                 &pool,
-                &providers,
+                &startup_providers,
                 &cleanup_cfg,
                 SystemTime::now(),
             )
@@ -467,12 +509,44 @@ fn spawn_local_reconciler_send(
             }
         }
 
-        // M3: periodic reconcile on a timer.
+        // The scoped stack has served its purpose; its cache must not outlive
+        // the startup passes.
+        drop(startup_providers);
+
+        // M3: full discovery in the background, then periodically on a timer.
         SpawnedLocalReconciler(tokio::spawn(async move {
+            // Whichever providers answered the startup passes from a scoped
+            // view have not yet been asked about AH-owned resources that no
+            // intent claims. Do that NOW, off the readiness path, rather than
+            // leaving the first full sighting a whole `interval` (5 minutes by
+            // default) away: an orphan is never destroyed on first sight —
+            // `decide_quarantine` requires it to persist across `min_scans`
+            // inventories and meet a minimum age — so what matters for the
+            // guard is that the counter starts promptly, not that it starts
+            // before the daemon serves work.
+            if !background_providers.is_empty() {
+                run_full_discovery_pass(
+                    &reconciler,
+                    &pool,
+                    &background_providers,
+                    cleanup_router.as_ref(),
+                    &cleanup_scope,
+                    &cleanup_cfg,
+                    "background",
+                )
+                .await;
+                tracing::info!(
+                    providers = background_providers.len(),
+                    "M3/M10: background full-inventory pass complete (orphan discovery, after \
+                     readiness)"
+                );
+            }
+            drop(background_providers);
+
             let mut tick = tokio::time::interval(interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // The first `interval` tick fires immediately; consume it so the first
-            // *periodic* pass runs one interval AFTER the startup pass above.
+            // *periodic* pass runs one interval AFTER the background pass above.
             tick.tick().await;
             loop {
                 tick.tick().await;
@@ -484,31 +558,147 @@ fn spawn_local_reconciler_send(
                 for provider in &providers {
                     provider.invalidate_inventory_cache();
                 }
-                if let Err(e) =
-                    reconciler.reconcile_once(&pool, &providers, SystemTime::now()).await
-                {
-                    tracing::warn!(error = %e, "M3: periodic reconcile pass failed; continuing");
-                }
-                // M10: each periodic pass, publish/update/retract the cleanup
-                // inbox item and consume any pending "Clean up selected" response.
-                if let Some(router) = cleanup_router.as_ref() {
-                    if let Err(e) = crate::cleanup::run_cleanup_reconcile_pass(
-                        router,
-                        crate::cleanup::local_cleanup_recipient(),
-                        &cleanup_scope,
-                        &pool,
-                        &providers,
-                        &cleanup_cfg,
-                        SystemTime::now(),
-                    )
-                    .await
-                    {
-                        tracing::warn!(error = %e, "M10: periodic cleanup pass failed; continuing");
-                    }
-                }
+                run_full_discovery_pass(
+                    &reconciler,
+                    &pool,
+                    &providers,
+                    cleanup_router.as_ref(),
+                    &cleanup_scope,
+                    &cleanup_cfg,
+                    "periodic",
+                )
+                .await;
             }
         }))
     })
+}
+
+/// Build the provider stack the daemon's **awaited** startup passes run
+/// against: each provider restricted to the substrate names the ledger's
+/// active intents for it already authorize, when the provider can answer such
+/// a query more cheaply than a full enumeration.
+///
+/// Best-effort, like every other step on this path: a provider that cannot
+/// derive a complete target set, or a ledger read that fails, simply keeps the
+/// full enumeration rather than risking an inventory that hides a resource.
+///
+/// The caching decorator goes **outside** the scoped view, and this stack is
+/// built fresh and dropped when the startup passes finish, so the scoped
+/// answers it caches can never be served to the background or periodic passes
+/// as if they were a full inventory.
+async fn scoped_startup_providers(
+    pool: &AnyPool,
+    deployment_id: &str,
+    branch_control: Option<std::sync::Arc<dyn crate::resource_provider::BranchControl>>,
+) -> StartupProviderStack {
+    let store = ResourceIntentStore::new(pool);
+    let mut stack: Vec<Box<dyn ResourceProvider>> = Vec::new();
+    let mut scoped_kinds: Vec<ResourceProviderKind> = Vec::new();
+    for provider in local_resource_providers_with_branch_control(branch_control) {
+        let kind = provider.kind();
+        let scope = match store.list_active(ledger_provider(kind)).await {
+            Ok(rows) => {
+                let intents: Vec<ReestablishTarget> = rows
+                    .iter()
+                    .map(|r| ReestablishTarget {
+                        branch_id: r.branch_id.clone(),
+                        deployment_id: deployment_id.to_string(),
+                        identity: r.resource_identity.clone(),
+                        planned_name: r.planned_name.clone(),
+                        resource_kind: r.resource_kind.clone(),
+                    })
+                    .collect();
+                provider.startup_inventory_scope(&intents)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    provider = kind.as_tag(),
+                    error = %error,
+                    "could not read the ledger's active intents; startup inventory stays unscoped"
+                );
+                None
+            }
+        };
+        if scope.is_some() {
+            scoped_kinds.push(kind);
+        }
+        stack.push(scoped_startup_provider(provider, scope));
+    }
+    StartupProviderStack {
+        providers: stack,
+        scoped_kinds,
+    }
+}
+
+/// The provider stack the awaited startup passes run against, plus which
+/// provider kinds were actually scoped (and therefore still owe a full
+/// enumeration once the daemon is ready).
+struct StartupProviderStack {
+    providers: Vec<Box<dyn ResourceProvider>>,
+    scoped_kinds: Vec<ResourceProviderKind>,
+}
+
+/// Compose one provider's startup stack from its derived `scope`.
+///
+/// The caching decorator goes **outside** the scoped view so the cache belongs
+/// to the throwaway startup stack and holds scoped answers that the
+/// background/periodic stack — a separate object with its own cache — can
+/// never reach. A `None` scope leaves the provider enumerating as before.
+fn scoped_startup_provider(
+    provider: Box<dyn ResourceProvider>,
+    scope: Option<Vec<String>>,
+) -> Box<dyn ResourceProvider> {
+    let kind = provider.kind();
+    let provider: Box<dyn ResourceProvider> = match scope {
+        Some(targets) => {
+            tracing::debug!(
+                provider = kind.as_tag(),
+                targets = targets.len(),
+                "startup inventory scoped to the ledger's active targets"
+            );
+            Box::new(crate::resource_provider::ScopedInventoryProvider::new(
+                provider, targets,
+            ))
+        }
+        None => provider,
+    };
+    Box::new(crate::resource_provider::CachingResourceProvider::new(
+        provider,
+    ))
+}
+
+/// One **full** reconcile + cleanup-candidate pass over `providers`: the pass
+/// that both adopts/reaps known intents and discovers AH-owned resources no
+/// intent claims. Best-effort throughout, mirroring the startup passes.
+async fn run_full_discovery_pass(
+    reconciler: &Reconciler,
+    pool: &AnyPool,
+    providers: &[Box<dyn ResourceProvider>],
+    cleanup_router: Option<&ah_notification_routing::BasicNotificationRouter>,
+    cleanup_scope: &str,
+    cleanup_cfg: &crate::cleanup::CleanupConfig,
+    phase: &'static str,
+) {
+    if let Err(e) = reconciler.reconcile_once(pool, providers, SystemTime::now()).await {
+        tracing::warn!(phase, error = %e, "M3: full reconcile pass failed; continuing");
+    }
+    // M10: each pass, publish/update/retract the cleanup inbox item and
+    // consume any pending "Clean up selected" response.
+    if let Some(router) = cleanup_router {
+        if let Err(e) = crate::cleanup::run_cleanup_reconcile_pass(
+            router,
+            crate::cleanup::local_cleanup_recipient(),
+            cleanup_scope,
+            pool,
+            providers,
+            cleanup_cfg,
+            SystemTime::now(),
+        )
+        .await
+        {
+            tracing::warn!(phase, error = %e, "M10: cleanup pass failed; continuing");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -886,5 +1076,181 @@ mod tests {
             "uncertain absence must remain retryable, never terminal; log={}",
             log.display()
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Startup scoping: the AWAITED passes must never enumerate a substrate
+    // that can answer a targeted query.
+    // ------------------------------------------------------------------
+
+    /// A provider that records whether it was asked to enumerate everything or
+    /// only about named targets.
+    #[derive(Default)]
+    struct ScopeProbeProvider {
+        full_scans: AtomicUsize,
+        scoped_calls: Mutex<Vec<Vec<String>>>,
+        supports_scoping: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl ResourceProvider for ScopeProbeProvider {
+        fn kind(&self) -> ResourceProviderKind {
+            ResourceProviderKind::Zfs
+        }
+        fn plan(&self, branch_id: &str) -> ResourcePlan {
+            ResourcePlan {
+                branch_id: branch_id.to_string(),
+                kind: ResourceProviderKind::Zfs,
+                resource_kind: "clone".to_string(),
+                planned_name: format!("tank/work-ah_branch_{branch_id}"),
+                idempotency_token: format!("zfs:{branch_id}"),
+            }
+        }
+        async fn create(
+            &self,
+            plan: &ResourcePlan,
+            owner: &OwnerTags,
+        ) -> ProviderResult<ResourceHandle> {
+            Ok(ResourceHandle {
+                kind: ResourceProviderKind::Zfs,
+                resource_kind: "clone".to_string(),
+                identity: plan.planned_name.clone(),
+                token: plan.idempotency_token.clone(),
+                owning_branch_id: owner.branch_id.clone(),
+                deployment_id: owner.deployment_id.clone(),
+            })
+        }
+        async fn inventory(&self, _deployment_id: &str) -> ProviderResult<Vec<DiscoveredResource>> {
+            self.full_scans.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+        async fn inventory_targets(
+            &self,
+            _deployment_id: &str,
+            targets: &[String],
+        ) -> ProviderResult<Vec<DiscoveredResource>> {
+            self.scoped_calls.lock().unwrap().push(targets.to_vec());
+            Ok(Vec::new())
+        }
+        fn startup_inventory_scope(&self, intents: &[ReestablishTarget]) -> Option<Vec<String>> {
+            self.supports_scoping
+                .then(|| intents.iter().map(|i| i.planned_name.clone()).collect())
+        }
+        async fn destroy(&self, _target: &DiscoveredResource) -> ProviderResult<DestroyOutcome> {
+            Ok(DestroyOutcome::AlreadyGone)
+        }
+    }
+
+    struct SharedScopeProbe(Arc<ScopeProbeProvider>);
+
+    #[async_trait::async_trait]
+    impl ResourceProvider for SharedScopeProbe {
+        fn kind(&self) -> ResourceProviderKind {
+            self.0.kind()
+        }
+        fn plan(&self, branch_id: &str) -> ResourcePlan {
+            self.0.plan(branch_id)
+        }
+        async fn create(
+            &self,
+            plan: &ResourcePlan,
+            owner: &OwnerTags,
+        ) -> ProviderResult<ResourceHandle> {
+            self.0.create(plan, owner).await
+        }
+        async fn inventory(&self, deployment_id: &str) -> ProviderResult<Vec<DiscoveredResource>> {
+            self.0.inventory(deployment_id).await
+        }
+        async fn inventory_targets(
+            &self,
+            deployment_id: &str,
+            targets: &[String],
+        ) -> ProviderResult<Vec<DiscoveredResource>> {
+            self.0.inventory_targets(deployment_id, targets).await
+        }
+        fn startup_inventory_scope(&self, intents: &[ReestablishTarget]) -> Option<Vec<String>> {
+            self.0.startup_inventory_scope(intents)
+        }
+        async fn destroy(&self, target: &DiscoveredResource) -> ProviderResult<DestroyOutcome> {
+            self.0.destroy(target).await
+        }
+    }
+
+    fn startup_intent(planned_name: &str) -> ReestablishTarget {
+        ReestablishTarget {
+            branch_id: "b1".to_string(),
+            deployment_id: "ah-local".to_string(),
+            identity: None,
+            planned_name: planned_name.to_string(),
+            resource_kind: "workspace-clone".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_awaited_startup_stack_never_enumerates_a_scopable_substrate() {
+        let probe = Arc::new(ScopeProbeProvider {
+            supports_scoping: true,
+            ..Default::default()
+        });
+        let intents = [startup_intent("tank/work-ah_branch_b1")];
+        let scope = probe.startup_inventory_scope(&intents);
+        let stack = scoped_startup_provider(Box::new(SharedScopeProbe(probe.clone())), scope);
+
+        // M4 -> M3 -> M10.
+        for _ in 0..3 {
+            stack.inventory("ah-local").await.expect("startup inventory");
+        }
+
+        assert_eq!(
+            probe.full_scans.load(Ordering::SeqCst),
+            0,
+            "the startup path must issue no full enumeration"
+        );
+        assert_eq!(
+            *probe.scoped_calls.lock().unwrap(),
+            vec![vec!["tank/work-ah_branch_b1".to_string()]],
+            "one targeted query, shared across the three startup passes"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_scoped_providers_owe_a_catch_up_enumeration() {
+        // A provider that enumerated everything at startup must not be
+        // re-scanned seconds later: `decide_quarantine` counts DISTINCT scans,
+        // and two back-to-back scans are far weaker evidence of a real orphan
+        // than two an interval apart. So the catch-up pass is keyed on exactly
+        // the kinds whose startup inventory WAS scoped.
+        let db = Database::open_in_memory().await.expect("open db");
+        let stack = scoped_startup_providers(db.pool(), "ah-local", None).await;
+
+        assert_eq!(
+            stack.providers.len(),
+            crate::resource_provider::local_resource_providers().len(),
+            "every provider must still be present in the startup stack"
+        );
+        assert_eq!(
+            stack.scoped_kinds,
+            vec![ResourceProviderKind::Zfs],
+            "only ZFS can answer a targeted inventory today, so only ZFS owes a catch-up scan"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_without_targeted_inventory_keeps_enumerating() {
+        // The scoping is an optimization a provider opts into. One that cannot
+        // answer a targeted query more cheaply keeps its startup behavior
+        // bit-for-bit, including the orphan set `classify` derives from it.
+        let probe = Arc::new(ScopeProbeProvider::default());
+        let intents = [startup_intent("tank/work-ah_branch_b1")];
+        let scope = probe.startup_inventory_scope(&intents);
+        assert!(scope.is_none());
+        let stack = scoped_startup_provider(Box::new(SharedScopeProbe(probe.clone())), scope);
+
+        for _ in 0..3 {
+            stack.inventory("ah-local").await.expect("startup inventory");
+        }
+
+        assert_eq!(probe.full_scans.load(Ordering::SeqCst), 1);
+        assert!(probe.scoped_calls.lock().unwrap().is_empty());
     }
 }

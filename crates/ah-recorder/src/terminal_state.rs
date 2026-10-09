@@ -796,7 +796,7 @@ impl TerminalState {
     ///   GitHub Copilot CLI tool rows
     /// - `✓ WriteFile ...` / `✓ Edit ...` and related Gemini CLI tool rows
     /// - `developer__*:`, `─── <tool> | developer ...`, and
-    ///   `▸ <tool> developer` — Goose developer tool rows
+    ///   `▸ <tool> developer`, and `▸ <tool>` — Goose developer tool rows
     ///
     /// Extend this function to support additional agent patterns.
     pub fn is_tool_marker(line: &str) -> bool {
@@ -1786,10 +1786,23 @@ impl TerminalState {
 
     /// Extract the tool name from a completed Goose developer-tool header.
     ///
-    /// This accepts both the legacy `─── <tool> | developer` rendering and the
-    /// current `▸ <tool> developer` rendering while rejecting surrounding prose.
-    /// The current rendering must contain exactly those two label tokens; the
-    /// legacy rendering may retain its decorative separator tail.
+    /// Three renderings are accepted, one per Goose generation, while
+    /// surrounding prose is rejected:
+    ///
+    /// - `─── <tool> | developer ───` — the 1.2x betas; the decorative
+    ///   separator tail may follow the two label tokens.
+    /// - `▸ <tool> developer` — 1.28.
+    /// - `▸ <tool>` — 1.50.1 (the pinned build): the glyph is followed by the
+    ///   bare tool name and nothing else.
+    ///
+    /// 1.50.1 dropped the extension label from the header row, the same release
+    /// that dropped the `developer__` prefix from the tool names it declares on
+    /// the wire. `▸` is the only occurrence of that glyph in the 1.50.1 binary,
+    /// so the one-token form cannot collide with other Goose chrome; what it can
+    /// no longer do is tell a `developer` tool from another extension's tool, so
+    /// the extension is not part of the one-token form's identity. The bare
+    /// extension label (`▸ developer`) still names no tool, exactly as
+    /// `developer__` and `─── | developer ───` name none, and is rejected.
     pub fn goose_text_tool_header_tool_name(line: &str) -> Option<&str> {
         let trimmed = line.trim_start();
         let valid_tool_name = |tool_name: &str| {
@@ -1804,15 +1817,24 @@ impl TerminalState {
             return (extension == "developer" && valid_tool_name(tool_name)).then_some(tool_name);
         }
 
-        // Goose 1.28 renders completed tool blocks as `▸ <tool> developer`.
-        // Require the complete two-token label so ordinary output containing
-        // the same words cannot become a snapshot boundary.
+        // Goose 1.28 renders completed tool blocks as `▸ <tool> developer`;
+        // 1.50.1 renders `▸ <tool>`. Accept at most those two label tokens so
+        // ordinary output carrying the same words cannot become a snapshot
+        // boundary.
         let rest = trimmed.strip_prefix("▸ ")?;
         let mut parts = rest.split_whitespace();
         let tool_name = parts.next().unwrap_or("");
-        let extension = parts.next().unwrap_or("");
-        (extension == "developer" && parts.next().is_none() && valid_tool_name(tool_name))
-            .then_some(tool_name)
+        let extension = parts.next();
+        if parts.next().is_some() {
+            return None;
+        }
+        let extension_names_the_developer_tools = match extension {
+            Some(extension) => extension == "developer",
+            // 1.50.1 omits the label; only the extension's own name standing
+            // alone is still not a tool.
+            None => tool_name != "developer",
+        };
+        (extension_names_the_developer_tools && valid_tool_name(tool_name)).then_some(tool_name)
     }
 
     pub fn is_goose_text_tool_header_marker(line: &str) -> bool {
@@ -4492,6 +4514,11 @@ mod tests {
             "  ▸ tree developer",
             "▸ write developer",
             "▸ edit developer",
+            // Goose 1.50.1 drops the extension label from the header row.
+            "▸ shell",
+            "  ▸ tree",
+            "▸ write",
+            "▸ edit",
         ] {
             log.record(&format!("accepted marker: {marker:?}"));
             assert!(TerminalState::is_tool_marker(marker), "{marker:?}");
@@ -4500,6 +4527,8 @@ mod tests {
         for (marker, expected_tool_name) in [
             ("▸ shell developer", "shell"),
             ("  ▸ tree developer", "tree"),
+            ("▸ shell", "shell"),
+            ("  ▸ tree", "tree"),
             (
                 "─── text_editor | developer ───────────────────",
                 "text_editor",
@@ -4524,6 +4553,10 @@ mod tests {
             "▸ shell developer trailing",
             "▸ developer",
             "▸ bad/tool developer",
+            // The one-token form must not swallow prose or a bad tool name.
+            "prefix ▸ shell",
+            "▸ bad/tool",
+            "▸ ran the shell",
         ] {
             log.record(&format!("rejected marker: {non_marker:?}"));
             assert!(!TerminalState::is_tool_marker(non_marker), "{non_marker:?}");

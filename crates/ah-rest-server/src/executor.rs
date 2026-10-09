@@ -4965,6 +4965,29 @@ impl TaskExecutor {
             return Ok(());
         };
 
+        // A loop-driver task is finished when its driver says so, never when its
+        // sessions happen to all be terminal. The driver runs one phase session
+        // at a time, so between two phases every session it has started is
+        // terminal and the next one does not exist yet — which is exactly the
+        // shape `final_task_status_from_session_records` reads as a final
+        // status. Writing it here ended tasks that were still working: the
+        // delayed-feedback editor suites caught a task reported `completed`
+        // while its supervisor was still blocked on an unanswered question, and
+        // because a terminal task keeps the status it reached, nothing later
+        // undoes it. See
+        // `issues/2026-10-07-a-live-loop-driver-task-is-reported-completed-between-phases.md`.
+        if let Some(workspace_path) = task.workspace_path.as_deref() {
+            let session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+            let loop_state = crate::handlers::tasks::read_loop_state_metadata(
+                workspace_path,
+                task_id.0.as_str(),
+                &session_ids,
+            );
+            if loop_state.is_live() {
+                return Ok(());
+            }
+        }
+
         task_store
             .update(
                 &task_id,

@@ -26,7 +26,7 @@
 //! `crates/ah-sandbox-windows` + `crates/ah-cli/src/sandbox.rs`'s
 //! Windows branch).
 //!
-//! File-isolation coverage for the `ah agent sandbox` CLI lives in:
+//! File-isolation coverage for the `ah sandbox` CLI lives in:
 //!
 //!   * `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`
 //!     (Windows-gated, asserts host workspace stays clean after
@@ -99,7 +99,7 @@ fn sh_process(script: &str) -> sandbox_core::ProcessConfig {
     }
 }
 
-/// The full namespace set the product uses (`ah agent sandbox`).
+/// The full namespace set the product uses (`ah sandbox`).
 #[cfg(all(test, target_os = "linux"))]
 fn all_namespaces() -> sandbox_core::NamespaceConfig {
     sandbox_core::NamespaceConfig {
@@ -1173,7 +1173,7 @@ async fn test_filesystem_isolation_readonly_mount() {
 /// Verifies that init_files in ProcessConfig are written inside the sandbox's
 /// private /tmp tmpfs and visible to the child process.
 ///
-/// This is the mechanism used by `ah agent sandbox` to pass snapshot context
+/// This is the mechanism used by `ah sandbox` to pass snapshot context
 /// to `ah agent fs snapshot` without relying on environment variable inheritance.
 #[cfg(target_os = "linux")]
 #[tokio::test]

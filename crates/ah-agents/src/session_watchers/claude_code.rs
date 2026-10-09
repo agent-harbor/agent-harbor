@@ -39,7 +39,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
@@ -50,8 +51,8 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
-    SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, ParentChainGate, SessionEntryType,
+    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
     reopen_session_file_if_size_changed,
 };
 
@@ -81,6 +82,10 @@ pub struct ClaudeCodeSessionWatcher {
     running: Arc<AtomicBool>,
     /// Current byte offset in the file
     offset: Arc<AtomicU64>,
+    /// How many parsed records the causal gate is still holding for a parent
+    /// that has not arrived. Shared with the watch loop so `is_caught_up`
+    /// reports "drained" only once the gate is empty too.
+    held_records: Arc<AtomicUsize>,
     /// Shutdown signal sender (used to stop the background task)
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -101,25 +106,40 @@ impl ClaudeCodeSessionWatcher {
             session_path,
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
+            held_records: Arc::new(AtomicUsize::new(0)),
             shutdown_tx: None,
         }
     }
 
-    /// Parse a Claude session entry into a SessionFileEvent.
+    /// Parse a Claude session entry into a [`SessionFileEvent`], discarding
+    /// its thread position.
     ///
-    /// # Arguments
-    ///
-    /// * `line_offset` - Byte offset where this line started in the file
-    /// * `json_line` - The raw JSON string to parse
-    ///
-    /// # Returns
-    ///
-    /// A `SessionFileEvent` if parsing succeeds, or an error if the JSON is invalid.
+    /// Kept for the tests that only assert the lowered event. The watch loop
+    /// always goes through [`Self::parse_entry_with_lineage`], because the
+    /// causal gate needs the `parentUuid` thread.
+    #[cfg(test)]
     fn parse_entry(
         &self,
         line_offset: u64,
         json_line: &str,
     ) -> SessionWatcherResult<SessionFileEvent> {
+        self.parse_entry_with_lineage(line_offset, json_line).map(|(event, _, _)| event)
+    }
+
+    /// Parse an entry and also return its `(uuid, parentUuid)` thread position.
+    ///
+    /// The lineage is what [`ParentChainGate`] needs to restore causal order
+    /// when Claude Code writes a turn's batches out of order. It is
+    /// deliberately NOT carried on [`SessionFileEvent`]: nothing downstream of
+    /// the watcher consumes `parentUuid`, and the gate resolves the ordering
+    /// before anything is forwarded. Empty strings become `None` — the fields
+    /// default to `""` when a record (an `ai-title` or `mode` row, say) has no
+    /// identity in the thread at all.
+    fn parse_entry_with_lineage(
+        &self,
+        line_offset: u64,
+        json_line: &str,
+    ) -> SessionWatcherResult<(SessionFileEvent, Option<String>, Option<String>)> {
         let entry: ClaudeSessionEntry =
             serde_json::from_str(json_line).map_err(|e| SessionWatcherError::JsonParse {
                 offset: line_offset,
@@ -158,7 +178,10 @@ impl ClaudeCodeSessionWatcher {
             }
         }
 
-        Ok(event)
+        let non_empty = |value: String| (!value.is_empty()).then_some(value);
+        let uuid = non_empty(entry.uuid);
+        let parent = entry.parent_uuid.and_then(non_empty);
+        Ok((event, uuid, parent))
     }
 
     /// Convert a ClaudeSessionEntry into a SessionEntryType.
@@ -259,6 +282,66 @@ impl ClaudeCodeSessionWatcher {
         }
     }
 
+    /// Seed a [`ParentChainGate`] with every `uuid` in `[0, end)`.
+    ///
+    /// A `start_from_end` watcher never forwards the prefix, but the first
+    /// records it DOES forward thread onto it. Without this the gate would
+    /// hold the entire tail until the hold limit expired on every record.
+    async fn seed_gate_from_prefix(session_path: &Path, end: u64, gate: &mut ParentChainGate) {
+        if end == 0 {
+            return;
+        }
+        let Ok(mut file) = File::open(session_path).await else {
+            return;
+        };
+        let mut parser = IncrementalJsonlParser::new(0);
+        let mut buffer = vec![0u8; 8192];
+        let mut remaining = end;
+        while remaining > 0 {
+            let want = buffer.len().min(remaining as usize);
+            match file.read(&mut buffer[..want]).await {
+                Ok(0) => break,
+                Ok(read) => {
+                    remaining -= read as u64;
+                    for (_, line) in parser.parse_new_content(&buffer[..read]) {
+                        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                            continue;
+                        };
+                        if let Some(uuid) = value.get("uuid").and_then(|value| value.as_str()) {
+                            if !uuid.is_empty() {
+                                gate.mark_seen(uuid);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        "ClaudeCodeSessionWatcher: Error seeding causal gate from {}: {}",
+                        session_path.display(),
+                        error
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Hand a batch of released events to the channel.
+    ///
+    /// Returns `false` once the receiver is gone, which ends the watch loop.
+    async fn send_released(
+        event_tx: &mpsc::Sender<SessionFileEvent>,
+        released: Vec<SessionFileEvent>,
+    ) -> bool {
+        for event in released {
+            if event_tx.send(event).await.is_err() {
+                debug!("ClaudeCodeSessionWatcher: Event channel closed");
+                return false;
+            }
+        }
+        true
+    }
+
     /// Watch the file and emit events on the channel.
     ///
     /// This is the main loop that runs in a background task.
@@ -266,6 +349,7 @@ impl ClaudeCodeSessionWatcher {
         session_path: PathBuf,
         running: Arc<AtomicBool>,
         offset: Arc<AtomicU64>,
+        held_records: Arc<AtomicUsize>,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
@@ -274,11 +358,17 @@ impl ClaudeCodeSessionWatcher {
             session_path: session_path.clone(),
             running: running.clone(),
             offset: offset.clone(),
+            held_records: held_records.clone(),
             shutdown_tx: None,
         };
 
         let mut parser = IncrementalJsonlParser::new(0);
         let mut buffer = vec![0u8; 8192]; // Read buffer
+        // Claude Code can write a turn's post-response batch before its
+        // pre-response batch under load. Forwarding in file order would then
+        // publish the answer before the prompt; the gate restores the order
+        // the `parentUuid` chain still records.
+        let mut gate = ParentChainGate::new();
 
         // Wait for file to exist or be created
         let mut file = loop {
@@ -322,6 +412,7 @@ impl ClaudeCodeSessionWatcher {
                 Ok(pos) => {
                     offset.store(pos, Ordering::Relaxed);
                     parser.reset(pos);
+                    Self::seed_gate_from_prefix(&session_path, pos, &mut gate).await;
                     debug!(
                         "ClaudeCodeSessionWatcher: Starting from end at offset {}",
                         pos
@@ -341,12 +432,30 @@ impl ClaudeCodeSessionWatcher {
         loop {
             if !running.load(Ordering::Relaxed) {
                 debug!("ClaudeCodeSessionWatcher: Shutdown requested");
+                // Never drop a held record on the floor: a parent that will
+                // now never arrive must not cost us its children.
+                let released = gate.drain();
+                held_records.store(gate.held_count(), Ordering::Relaxed);
+                Self::send_released(&event_tx, released).await;
                 return;
             }
 
             // Check for shutdown signal
             if shutdown_rx.try_recv().is_ok() {
                 debug!("ClaudeCodeSessionWatcher: Shutdown signal received");
+                running.store(false, Ordering::Relaxed);
+                let released = gate.drain();
+                held_records.store(gate.held_count(), Ordering::Relaxed);
+                Self::send_released(&event_tx, released).await;
+                return;
+            }
+
+            // Bound the wait on every tick, EOF ticks included: a record whose
+            // parent lives in another file (a resumed or forked session, or a
+            // compaction root) would otherwise be held forever.
+            let expired = gate.release_expired(Instant::now());
+            held_records.store(gate.held_count(), Ordering::Relaxed);
+            if !expired.is_empty() && !Self::send_released(&event_tx, expired).await {
                 running.store(false, Ordering::Relaxed);
                 return;
             }
@@ -400,11 +509,13 @@ impl ClaudeCodeSessionWatcher {
                     // Parse new content
                     let lines = parser.parse_new_content(data);
 
+                    let now = Instant::now();
                     for (line_offset, json_line) in lines {
-                        match watcher.parse_entry(line_offset, &json_line) {
-                            Ok(event) => {
-                                if event_tx.send(event).await.is_err() {
-                                    debug!("ClaudeCodeSessionWatcher: Event channel closed");
+                        match watcher.parse_entry_with_lineage(line_offset, &json_line) {
+                            Ok((event, uuid, parent)) => {
+                                let released = gate.admit(event, uuid, parent, now);
+                                held_records.store(gate.held_count(), Ordering::Relaxed);
+                                if !Self::send_released(&event_tx, released).await {
                                     running.store(false, Ordering::Relaxed);
                                     return;
                                 }
@@ -481,12 +592,14 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
         let session_path = self.session_path.clone();
         let running = self.running.clone();
         let offset = self.offset.clone();
+        let held_records = self.held_records.clone();
 
         tokio::spawn(async move {
             Self::watch_loop(
                 session_path,
                 running,
                 offset,
+                held_records,
                 event_tx,
                 shutdown_rx,
                 start_from_end,
@@ -527,6 +640,21 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
     fn current_offset(&self) -> u64 {
         self.offset.load(Ordering::Relaxed)
     }
+
+    /// Bytes consumed is not enough for this watcher: a record whose parent
+    /// has not arrived is read but not yet forwarded. Reporting "caught up"
+    /// while the causal gate still holds something would let the recorder's
+    /// drain loop stop the watcher with events still inside it.
+    fn is_caught_up(&self) -> bool {
+        if self.held_records.load(Ordering::Relaxed) > 0 {
+            return false;
+        }
+        match std::fs::metadata(self.session_path()) {
+            Ok(metadata) => self.current_offset() >= metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -564,6 +692,17 @@ mod tests {
             r#"{{"parentUuid":"{}","isSidechain":false,"userType":"external","cwd":"/workspace","sessionId":"test-session","version":"2.0.15","type":"assistant","message":{{"role":"assistant","content":[{{"type":"tool_use","id":"{}","name":"{}","input":{{"path":"test.txt"}}}}],"id":"msg_456","type":"message"}},"uuid":"{}","timestamp":"2025-01-15T12:00:02.000Z"}}"#,
             parent_uuid, tool_id, tool_name, uuid
         )
+    }
+
+    /// The `uuid` a generated fixture entry carries, so the next entry can be
+    /// threaded onto it. A real Claude transcript is a `parentUuid` chain, and
+    /// [`ParentChainGate`] holds a record whose parent it has never seen, so a
+    /// fixture with invented parents is not a transcript the watcher can order.
+    fn entry_uuid(json: &str) -> String {
+        serde_json::from_str::<serde_json::Value>(json).expect("fixture entry is JSON")["uuid"]
+            .as_str()
+            .expect("fixture entry carries a uuid")
+            .to_string()
     }
 
     fn make_tool_result(tool_use_id: &str, content: &str, parent_uuid: &str) -> String {
@@ -722,7 +861,7 @@ mod tests {
             .await
             .expect("Failed to open file for append");
 
-        let entry2 = make_assistant_message("Response", "parent-uuid");
+        let entry2 = make_assistant_message("Response", &entry_uuid(&entry1));
         file.write_all(format!("{}\n", entry2).as_bytes())
             .await
             .expect("Failed to append");
@@ -750,7 +889,7 @@ mod tests {
 
         // Create file with multiple entries
         let entry1 = make_user_message("Old message 1", None);
-        let entry2 = make_assistant_message("Old message 2", "uuid-1");
+        let entry2 = make_assistant_message("Old message 2", &entry_uuid(&entry1));
         fs::write(&session_path, format!("{}\n{}\n", entry1, entry2))
             .await
             .expect("Failed to write initial file");
@@ -770,7 +909,7 @@ mod tests {
             .await
             .expect("Failed to open file");
 
-        let entry3 = make_user_message("New message", Some("uuid-2"));
+        let entry3 = make_user_message("New message", Some(&entry_uuid(&entry2)));
         file.write_all(format!("{}\n", entry3).as_bytes())
             .await
             .expect("Failed to append");
@@ -803,14 +942,13 @@ mod tests {
         let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
         let mut rx = watcher.start(false).await.expect("Failed to start watcher");
 
-        // Write multiple entries at once
-        let entries = [
-            make_user_message("Message 1", None),
-            make_assistant_message("Response 1", "uuid-1"),
-            make_user_message("Message 2", None),
-            make_assistant_message("Response 2", "uuid-2"),
-            make_user_message("Message 3", None),
-        ];
+        // Write multiple entries at once, threaded as a real transcript is.
+        let first = make_user_message("Message 1", None);
+        let second = make_assistant_message("Response 1", &entry_uuid(&first));
+        let third = make_user_message("Message 2", Some(&entry_uuid(&second)));
+        let fourth = make_assistant_message("Response 2", &entry_uuid(&third));
+        let fifth = make_user_message("Message 3", Some(&entry_uuid(&fourth)));
+        let entries = [first, second, third, fourth, fifth];
 
         let content = entries.join("\n") + "\n";
         fs::write(&session_path, content).await.expect("Failed to write");
@@ -961,5 +1099,372 @@ mod tests {
         assert!(watcher.is_running());
 
         watcher.stop().await.expect("Failed to stop again");
+    }
+
+    // ========================================================================
+    // Causal-order tests (`ParentChainGate`)
+    // ========================================================================
+
+    /// An `attachment` record: carries a `uuid` and threads the chain, but is
+    /// never projected downstream. Skipping these in the gate's `seen` set
+    /// would strand the `assistant` record that chains THROUGH them.
+    fn make_attachment(kind: &str, parent_uuid: &str) -> String {
+        let uuid = Uuid::new_v4().to_string();
+        format!(
+            r#"{{"parentUuid":"{parent_uuid}","isSidechain":false,"attachment":{{"type":"{kind}"}},"type":"attachment","uuid":"{uuid}","timestamp":"2026-09-29T23:41:28.148Z"}}"#
+        )
+    }
+
+    /// A `system` record (Claude's `turn_duration` row).
+    fn make_system_record(parent_uuid: &str) -> String {
+        let uuid = Uuid::new_v4().to_string();
+        format!(
+            r#"{{"parentUuid":"{parent_uuid}","isSidechain":false,"type":"system","subtype":"turn_duration","durationMs":433,"uuid":"{uuid}","timestamp":"2026-09-29T23:41:28.474Z"}}"#
+        )
+    }
+
+    /// The 2026-09-30 transcript shape, trimmed.
+    ///
+    /// Verbatim in structure from
+    /// `live-claude-current-session-captured-in-ahr-2669089-*.log`: Claude Code
+    /// 2.1.272 flushed the whole POST-response batch (`assistant`, its
+    /// `prompt_snapshot` attachment, the `turn_duration` system row) ahead of
+    /// the whole PRE-response batch (`file-history-snapshot`, `user`, its
+    /// attachment chain ending in the `prompt_snapshot` the assistant points
+    /// at). Returns the lines in that inverted FILE order.
+    fn inverted_batch_transcript() -> Vec<String> {
+        let user = make_user_message("What is 2+2?", None);
+        let environment = make_attachment("environment", &entry_uuid(&user));
+        let model = make_attachment("model", &entry_uuid(&environment));
+        let prompt_snapshot = make_attachment("prompt_snapshot", &entry_uuid(&model));
+        let assistant = make_assistant_message("The answer is 4.", &entry_uuid(&prompt_snapshot));
+        let turn_snapshot = make_attachment("prompt_snapshot", &entry_uuid(&assistant));
+        let turn_duration = make_system_record(&entry_uuid(&turn_snapshot));
+        // Records with no identity of their own: Claude writes these around
+        // every batch and they must keep flowing straight through.
+        let file_history = r#"{"type":"file-history-snapshot","messageId":"x","snapshot":{}}"#;
+        vec![
+            // post-response batch, first on disk
+            assistant,
+            turn_snapshot,
+            turn_duration,
+            // pre-response batch, second on disk
+            file_history.to_string(),
+            user,
+            environment,
+            model,
+            prompt_snapshot,
+        ]
+    }
+
+    /// Collect the conversational events the watcher forwards, in order.
+    fn conversational_order(events: &[SessionFileEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match &event.entry_type {
+                SessionEntryType::UserMessage { content } => Some(format!("user:{content}")),
+                SessionEntryType::AgentMessage { content, .. } => {
+                    Some(format!("assistant:{content}"))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The e2e cannot reproduce the inversion on demand; this does.
+    ///
+    /// Write the whole inverted transcript in ONE write, so the watcher reads
+    /// both batches in a single poll and the only thing that can order them is
+    /// the `parentUuid` chain.
+    #[tokio::test]
+    async fn claude_watcher_restores_causal_order_when_child_batch_precedes_parent_batch() {
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let session_path = temp_dir.path().join("session.jsonl");
+        let lines = inverted_batch_transcript();
+        fs::write(&session_path, lines.join("\n") + "\n")
+            .await
+            .expect("write transcript");
+
+        let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
+        let mut rx = watcher.start(false).await.expect("start watcher");
+
+        let mut events = Vec::new();
+        while events.len() < lines.len() {
+            match timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => panic!("channel closed after {} events", events.len()),
+                Err(_) => panic!(
+                    "timed out after {} of {} events: {:?}",
+                    events.len(),
+                    lines.len(),
+                    conversational_order(&events)
+                ),
+            }
+        }
+        watcher.stop().await.expect("stop watcher");
+
+        assert_eq!(
+            conversational_order(&events),
+            vec![
+                "user:What is 2+2?".to_string(),
+                "assistant:The answer is 4.".to_string()
+            ],
+            "the watcher must publish the prompt before the answer it caused, whatever order \
+             the batches reached the file in"
+        );
+    }
+
+    /// The same inversion, but the batches arrive in two separate writes: the
+    /// child batch is on disk and fully consumed while the parent batch has
+    /// not been written at all. The child must be HELD, not forwarded.
+    #[tokio::test]
+    async fn claude_watcher_holds_child_until_late_parent_batch_arrives() {
+        let temp_dir = TempDir::new().expect("create temp dir");
+        let session_path = temp_dir.path().join("session.jsonl");
+        let lines = inverted_batch_transcript();
+        let (child_batch, parent_batch) = lines.split_at(3);
+        fs::write(&session_path, child_batch.join("\n") + "\n")
+            .await
+            .expect("write child batch");
+
+        let mut watcher = ClaudeCodeSessionWatcher::new(session_path.clone());
+        let mut rx = watcher.start(false).await.expect("start watcher");
+
+        // Wait for the watcher to consume every byte on disk, then require it
+        // to stay silent — far below the 5 s hold limit, so a release here
+        // could only be the gate failing to hold.
+        let child_bytes = (child_batch.join("\n") + "\n").len() as u64;
+        let caught_up = timeout(Duration::from_secs(2), async {
+            while watcher.current_offset() < child_bytes {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(caught_up.is_ok(), "watcher never consumed the child batch");
+
+        match timeout(Duration::from_millis(300), rx.recv()).await {
+            Err(_) => {}
+            Ok(event) => panic!("child batch was published before its parent: {event:?}"),
+        }
+        assert!(
+            !watcher.is_caught_up(),
+            "a watcher still holding records is not drained, even at EOF"
+        );
+
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&session_path)
+            .await
+            .expect("open for append");
+        file.write_all((parent_batch.join("\n") + "\n").as_bytes())
+            .await
+            .expect("append parent batch");
+        file.flush().await.expect("flush");
+
+        let mut events = Vec::new();
+        while events.len() < lines.len() {
+            match timeout(Duration::from_secs(2), rx.recv()).await {
+                Ok(Some(event)) => events.push(event),
+                Ok(None) => panic!("channel closed after {} events", events.len()),
+                Err(_) => panic!("timed out after {} of {} events", events.len(), lines.len()),
+            }
+        }
+        watcher.stop().await.expect("stop watcher");
+
+        assert_eq!(
+            conversational_order(&events),
+            vec![
+                "user:What is 2+2?".to_string(),
+                "assistant:The answer is 4.".to_string()
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod parent_chain_gate_tests {
+    use super::super::{CAUSAL_HOLD_LIMIT, ParentChainGate, SessionEntryType, SessionFileEvent};
+    use ah_core::observed_events::AgentType;
+    use chrono::{DateTime, TimeZone, Utc};
+    use std::time::{Duration, Instant};
+
+    fn event(offset: u64, label: &str, at_ms: i64) -> SessionFileEvent {
+        let mut event = SessionFileEvent::new(
+            format!("event-{label}"),
+            SessionEntryType::UserMessage {
+                content: label.to_string(),
+            },
+            offset,
+            AgentType::ClaudeCode,
+        );
+        event.detected_at = stamp(at_ms);
+        event
+    }
+
+    fn stamp(at_ms: i64) -> DateTime<Utc> {
+        Utc.timestamp_millis_opt(at_ms).single().expect("valid millisecond stamp")
+    }
+
+    fn labels(events: &[SessionFileEvent]) -> Vec<String> {
+        events
+            .iter()
+            .map(|event| match &event.entry_type {
+                SessionEntryType::UserMessage { content } => content.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    /// A grandchild held behind a child held behind a parent is released in
+    /// one cascade, in causal order.
+    #[test]
+    fn releases_a_multi_level_chain_when_the_root_arrives() {
+        let mut gate = ParentChainGate::new();
+        let now = Instant::now();
+
+        assert!(
+            gate.admit(
+                event(200, "grandchild", 300),
+                Some("c".into()),
+                Some("b".into()),
+                now
+            )
+            .is_empty()
+        );
+        assert!(
+            gate.admit(
+                event(100, "child", 200),
+                Some("b".into()),
+                Some("a".into()),
+                now
+            )
+            .is_empty()
+        );
+        assert_eq!(gate.held_count(), 2);
+
+        let released = gate.admit(event(0, "root", 100), Some("a".into()), None, now);
+        assert_eq!(labels(&released), vec!["root", "child", "grandchild"]);
+        assert_eq!(gate.held_count(), 0);
+    }
+
+    /// A record whose parent lives in another file (a resumed or forked
+    /// session) must not be held forever: the bound releases it in file order.
+    #[test]
+    fn releases_an_orphan_at_the_hold_limit() {
+        let mut gate = ParentChainGate::new();
+        let now = Instant::now();
+
+        assert!(
+            gate.admit(
+                event(0, "orphan", 100),
+                Some("child".into()),
+                Some("parent-in-another-file".into()),
+                now
+            )
+            .is_empty()
+        );
+        assert!(
+            gate.release_expired(now + CAUSAL_HOLD_LIMIT - Duration::from_millis(1))
+                .is_empty()
+        );
+
+        let released = gate.release_expired(now + CAUSAL_HOLD_LIMIT);
+        assert_eq!(labels(&released), vec!["orphan"]);
+        assert_eq!(gate.held_count(), 0);
+
+        // Releasing the orphan marks it seen, so its own children flow.
+        let follow_up = gate.admit(
+            event(10, "follow-up", 200),
+            Some("g".into()),
+            Some("child".into()),
+            now,
+        );
+        assert_eq!(labels(&follow_up), vec!["follow-up"]);
+    }
+
+    /// Records with no identity of their own (Claude's `mode`, `ai-title`,
+    /// `file-history-snapshot` rows) pass straight through: nothing can be
+    /// waiting on them, so holding them would only add latency.
+    #[test]
+    fn passes_through_records_without_a_uuid() {
+        let mut gate = ParentChainGate::new();
+        let now = Instant::now();
+        let released = gate.admit(event(0, "no-uuid", 100), None, Some("unseen".into()), now);
+        assert_eq!(labels(&released), vec!["no-uuid"]);
+        assert_eq!(gate.held_count(), 0);
+    }
+
+    /// A reordered release must not move a downstream timestamp backwards:
+    /// the AHR payload and the REST projection both read `detected_at`.
+    #[test]
+    fn re_stamps_released_events_so_time_never_runs_backwards() {
+        let mut gate = ParentChainGate::new();
+        let now = Instant::now();
+
+        // The child was DETECTED first (it reached the file first) but is
+        // caused by a parent detected later.
+        assert!(
+            gate.admit(
+                event(0, "child", 5_000),
+                Some("b".into()),
+                Some("a".into()),
+                now
+            )
+            .is_empty()
+        );
+        let released = gate.admit(event(100, "parent", 9_000), Some("a".into()), None, now);
+
+        assert_eq!(labels(&released), vec!["parent", "child"]);
+        assert_eq!(released[0].detected_at, stamp(9_000));
+        assert_eq!(
+            released[1].detected_at,
+            stamp(9_000),
+            "the child's earlier detection stamp must be lifted to the parent's"
+        );
+    }
+
+    /// `mark_seen` is what lets a `start_from_end` watcher forward the tail
+    /// immediately instead of holding every record for the full limit.
+    #[test]
+    fn seeded_parents_release_immediately() {
+        let mut gate = ParentChainGate::new();
+        gate.mark_seen("skipped-prefix-uuid");
+        let released = gate.admit(
+            event(0, "tail", 100),
+            Some("tail-uuid".into()),
+            Some("skipped-prefix-uuid".into()),
+            Instant::now(),
+        );
+        assert_eq!(labels(&released), vec!["tail"]);
+    }
+
+    /// Shutdown must not swallow a held record.
+    #[test]
+    fn drain_releases_everything_still_held() {
+        let mut gate = ParentChainGate::new();
+        let now = Instant::now();
+        assert!(
+            gate.admit(
+                event(100, "second", 200),
+                Some("c".into()),
+                Some("b".into()),
+                now
+            )
+            .is_empty()
+        );
+        assert!(
+            gate.admit(
+                event(0, "first", 100),
+                Some("b".into()),
+                Some("a".into()),
+                now
+            )
+            .is_empty()
+        );
+        assert_eq!(gate.held_count(), 2);
+
+        let released = gate.drain();
+        assert_eq!(labels(&released), vec!["first", "second"]);
+        assert_eq!(gate.held_count(), 0);
     }
 }

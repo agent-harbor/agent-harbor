@@ -3130,7 +3130,7 @@ fn test_u15_hostfs_backstore_io() {
 /// Regressing this gate is exactly what broke every WinFsp/FUSE host's
 /// `prepare_writable_workspace` round-trip — `FsCore::snapshot_create_for_branch`
 /// took the native branch, the stub returned `FsError::Unsupported`, and
-/// `ah agent sandbox --fs-snapshots agentharborfs-interpose` failed setup before any
+/// `ah sandbox --fs-snapshots agentharborfs-interpose` failed setup before any
 /// sandboxed command ran.  The reflink branch (handled by `snapshot_clonefile_materialize`)
 /// is the production path on ReFS/APFS/Btrfs+reflink filesystems today.
 #[test]

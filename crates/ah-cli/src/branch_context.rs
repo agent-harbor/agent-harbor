@@ -25,13 +25,13 @@
 //! isolation … on Linux we use ZFS/Btrfs for CoW and namespaces/binds for path
 //! preservation."
 //!
-//! That machinery already exists and is what `ah agent sandbox` uses
+//! That machinery already exists and is what `ah sandbox` uses
 //! ([`sandbox_core::AgentHarborFsOverlayConfig`], applied by
 //! `sandbox-core`'s `mount_agentharborfs_overlay`, configured for ZFS/Btrfs in
 //! `crate::sandbox`). This module calls it, in its
 //! [`MountNamespaceScope::PathPreservingViewOnly`] mode — the branch is
 //! *filesystem* isolation, and process isolation stays the separate, composable
-//! `ah agent sandbox` layer the same spec describes under "Stacking".
+//! `ah sandbox` layer the same spec describes under "Stacking".
 //!
 //! ## `AH_BRANCH_PATH` vs `AH_BRANCH_EXEC_PATH`
 //!
@@ -438,7 +438,7 @@ impl std::error::Error for SpawnFailure {
 /// [`MountNamespaceScope::PathPreservingViewOnly`] stops before the sandbox's
 /// process-isolation mounts (`/proc`, a private `/tmp`, tmpfs masks over the
 /// user's credential directories, hidden devices). Process isolation remains the
-/// separate `ah agent sandbox` layer that stacks on top of this one.
+/// separate `ah sandbox` layer that stacks on top of this one.
 #[cfg(target_os = "linux")]
 async fn run_in_bound_view(
     branch_id: &str,

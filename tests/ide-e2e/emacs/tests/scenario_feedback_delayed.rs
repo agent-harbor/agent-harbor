@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio as StdStdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use ide_e2e_harness::{ScenarioHarness, resolve_or_build_workspace_binary};
@@ -33,7 +33,7 @@ async fn scenario_emacs_feedback_delayed() -> Result<()> {
     harness.health_check().await?;
 
     let posted = post_feedback_task(&harness, "emacs-m11-feedback-delayed").await?;
-    let session_id = wait_for_first_session(&harness, &posted.task_id).await?;
+    let session_id = wait_for_supervisor_session(&harness, &posted.task_id).await?;
 
     let feedback = create_feedback_request(
         &harness,
@@ -239,7 +239,18 @@ async fn create_feedback_request(
     .await
 }
 
-async fn wait_for_first_session(harness: &ScenarioHarness, task_id: &str) -> Result<String> {
+/// Wait for the running supervisor sub-session of TASK_ID and return its id.
+///
+/// This is the session that opens the delayed request and then blocks on it,
+/// so it is the one the answer has to reach. The first session the task lists
+/// is the task's own parent, which for an `engine: agent-harbor` task runs the
+/// loop driver: it registers no structured-prompt consumer and owns no
+/// recorder, so `POST .../feedback/<id>/respond` against it fails both
+/// delivery routes with 409 and the request stays pending for ever. A
+/// `queued` phase session is no better — it has produced nothing and may never
+/// run. The sibling immediate-feedback tests already avoid both by taking the
+/// session the editor has selected.
+async fn wait_for_supervisor_session(harness: &ScenarioHarness, task_id: &str) -> Result<String> {
     let client = http_client()?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -256,16 +267,31 @@ async fn wait_for_first_session(harness: &ScenarioHarness, task_id: &str) -> Res
             .json()
             .await
             .context("parsing task sessions")?;
-        if let Some(session_id) = sessions["sessions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find_map(|session| session["id"].as_str())
-        {
-            return Ok(session_id.to_owned());
+        let listed = sessions["sessions"].as_array().cloned().unwrap_or_default();
+        let supervisor = listed.iter().find_map(|session| {
+            if session["role"].as_str() != Some("supervisor")
+                || session["status"].as_str() == Some("queued")
+            {
+                return None;
+            }
+            session["id"].as_str().map(ToOwned::to_owned)
+        });
+        if let Some(session_id) = supervisor {
+            return Ok(session_id);
         }
         if Instant::now() >= deadline {
-            bail!("timed out waiting for first session for task {task_id}");
+            bail!(
+                "timed out waiting for the running supervisor session of task {task_id}; \
+                 listed={:?}",
+                listed
+                    .iter()
+                    .map(|session| (
+                        session["id"].as_str(),
+                        session["role"].as_str(),
+                        session["status"].as_str()
+                    ))
+                    .collect::<Vec<_>>()
+            );
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -424,9 +450,10 @@ fn extract_marked_json(stdout: &str) -> Result<Value> {
 
 fn prepare_workspace(name: &str) -> Result<String> {
     let suffix = format!(
-        "fd{}-{}",
+        "fd{}-{}-{}",
         std::process::id(),
-        WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        WORKSPACE_COUNTER.fetch_add(1, Ordering::Relaxed),
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
     );
     let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
         .or_else(|_| {
@@ -447,6 +474,14 @@ fn prepare_workspace(name: &str) -> Result<String> {
                 .into_owned()
         });
     let workspace = PathBuf::from(runtime_dir).join("ah3").join(format!("{name}-{suffix}"));
+    // Integration-test binaries have independent counters and run
+    // concurrently, and PIDs are reused across runs, so the timestamp is what
+    // keeps one binary from reusing another run's directory. A reused
+    // workspace still holds the previous run's `.status.org` with M1 marked
+    // completed; the loop driver loads it, finds no incomplete milestone and
+    // finishes with zero sessions, which silently skips the feedback round
+    // trip this test exists to prove. Start from a pristine directory.
+    let _ = std::fs::remove_dir_all(&workspace);
     std::fs::create_dir_all(workspace.join("src"))?;
     std::fs::write(
         workspace.join("Cargo.toml"),

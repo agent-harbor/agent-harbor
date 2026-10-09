@@ -707,7 +707,7 @@ enum FsProviderArg {
 ///
 /// ```sh
 /// # From CLI flags
-/// ah agent sandbox --allow-network yes -- curl https://example.com
+/// ah sandbox --allow-network yes -- curl https://example.com
 ///
 /// # From config file (~/.config/agent-harbor/config.toml)
 /// # [sandbox]
@@ -1697,7 +1697,7 @@ impl SandboxRunArgs {
                     agentharborfs_interpose_runtime_dir,
                     allow_containers,
                     init_files,
-                    // `ah agent sandbox` does not derive an Extras egress
+                    // `ah sandbox` does not derive an Extras egress
                     // allowlist; egress posture is applied by the agent-launch
                     // path (EX8). Empty ⇒ no per-host egress filter here.
                     egress_allowlist_ips: Vec::new(),
@@ -4169,7 +4169,7 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
     //
     // The subordinate variant is appropriate for *building* containers where
     // the workload doesn't need to read the caller's `$HOME`.  For
-    // ``ah agent sandbox``'s typical workload — running tests / agents in a
+    // ``ah sandbox``'s typical workload — running tests / agents in a
     // workspace under ``$HOME`` — it breaks: the grandchild runs as the
     // subordinate UID during mount setup and chdir, and the kernel refuses
     // path traversal of ``~/`` (mode 0700, owner = caller's UID).  CAP_DAC_OVERRIDE
@@ -8044,7 +8044,7 @@ mod tests {
     /// macOS uses the Interpose provider which doesn't require the test
     /// to run from inside a pre-mounted FUSE filesystem.  Linux uses the
     /// FUSE provider, which requires the working directory to be inside
-    /// the AgentHarborFS mount before `ah agent sandbox --fs-snapshots agentharborfs`
+    /// the AgentHarborFS mount before `ah sandbox --fs-snapshots agentharborfs`
     /// will accept it — that's covered separately by the bench-self-host
     /// suite (`just bench-ah-self-host-all`) which sets the working dir
     /// inside the daemon-managed mount.  Keeping this test macOS-only
@@ -8093,8 +8093,7 @@ mod tests {
             "agentharborfs test",
         ]);
 
-        let output =
-            cmd.output().expect("Failed to run ah agent sandbox with agentharborfs command");
+        let output = cmd.output().expect("Failed to run ah sandbox with agentharborfs command");
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
 
@@ -8145,9 +8144,8 @@ mod tests {
             "disable test",
         ]);
 
-        let output_disable = cmd_disable
-            .output()
-            .expect("Failed to run ah agent sandbox with disable command");
+        let output_disable =
+            cmd_disable.output().expect("Failed to run ah sandbox with disable command");
         let stdout_disable = String::from_utf8_lossy(&output_disable.stdout);
         let stderr_disable = String::from_utf8_lossy(&output_disable.stderr);
 

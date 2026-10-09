@@ -16,7 +16,7 @@
 // file-scope `allow` regardless, because it keeps the format in one
 // place.  Same pattern as `crates/agentharborfs-daemon/tests/windows_fd_open.rs`.
 
-//! Windows file-isolation integration tests for `ah agent sandbox` with
+//! Windows file-isolation integration tests for `ah sandbox` with
 //! the AgentHarborFS provider.
 //!
 //! Why this file exists
@@ -25,11 +25,11 @@
 //! Prior to 2026-05, the entire Windows-sandbox e2e suite at
 //! `crates/ah-sandbox-windows-e2e-tests/tests/*.rs` exercised Detours-based
 //! DLL injection using a test-only helper `inject::launch_with_dll()`.
-//! That helper bypassed the real `ah agent sandbox` CLI path. Meanwhile
+//! That helper bypassed the real `ah sandbox` CLI path. Meanwhile
 //! the production `ah-cli/src/sandbox.rs` Windows branch was calling
 //! `ah_sandbox_windows::run_in_job_object()` — a function explicitly
 //! documented to NOT inject any DLL ("DLL injection is intentionally
-//! NOT used here..."). As a result, every `ah agent sandbox --fs-snapshots
+//! NOT used here..."). As a result, every `ah sandbox --fs-snapshots
 //! agentharborfs-interpose` invocation spawned an un-hooked bash that wrote
 //! straight to host NTFS, and the test suite passed because no test
 //! exercised the actual CLI path with a real file-isolation assertion.
@@ -38,7 +38,7 @@
 //! `run_in_job_object_with_dlls` entry point and the CLI now passes
 //! the AgentHarborFS interpose shim into it. These tests pin that behavior
 //! by:
-//!   1. Invoking the real `ah agent sandbox` binary as a subprocess.
+//!   1. Invoking the real `ah sandbox` binary as a subprocess.
 //!   2. Writing a uniquely-named file FROM INSIDE the sandbox.
 //!   3. Asserting the file does NOT exist on the host workspace afterwards.
 //!
@@ -371,7 +371,7 @@ fn assert_network_posture_matches_probe(bash_cmd: &str, network: SandboxNetwork)
     }
 }
 
-/// Run `ah agent sandbox --fs-snapshots <provider> -- bash -c '<cmd>'` and
+/// Run `ah sandbox --fs-snapshots <provider> -- bash -c '<cmd>'` and
 /// return (exit_code, stdout, stderr). Inherits `AGENTHARBORFS_CONTROL_PATH`.
 ///
 /// `extra_env` is applied on top; every caller goes through this so the
@@ -641,7 +641,7 @@ fn network_posture_guard_flags_remote_probes_and_ignores_local_ones() {
          fail loudly in the harness rather than as an opaque non-zero exit from git"
     );
 
-    // `--allow-network true` is the spelling `ah agent sandbox` parses
+    // `--allow-network true` is the spelling `ah sandbox` parses
     // (`parse_bool_flag`), and the isolated posture must pass NO flag so it
     // keeps taking the production default code path.
     assert_eq!(
@@ -666,7 +666,7 @@ fn network_posture_guard_flags_remote_probes_and_ignores_local_ones() {
 #[test]
 fn shim_log_root_never_lands_on_the_workspace_drive() {
     // Drive-letter extraction, including the extended-length spelling
-    // `ah agent sandbox` may hand around.
+    // `ah sandbox` may hand around.
     assert_eq!(
         drive_letter_of(std::path::Path::new(r"d:\ah-temp\x")),
         Some('D')
@@ -755,7 +755,7 @@ fn assert_sandbox_does_not_leak(provider: &str) {
 
     assert_eq!(
         rc, 0,
-        "ah agent sandbox --fs-snapshots {provider} exited non-zero ({rc}).\n\
+        "ah sandbox --fs-snapshots {provider} exited non-zero ({rc}).\n\
          stdout:\n{stdout}\n\
          stderr:\n{stderr}",
     );
@@ -822,7 +822,7 @@ fn windows_sandbox_agentharborfs_interpose_git_clone_creates_refs_directory() {
     assert_eq!(
         rc,
         0,
-        "ah agent sandbox git-clone regression exited non-zero ({rc}). \
+        "ah sandbox git-clone regression exited non-zero ({rc}). \
          Full capture: {} ({} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
         log_path.display(),
         log_size
@@ -886,7 +886,7 @@ fn windows_sandbox_agentharborfs_interpose_git_clone_existing_empty_directory() 
     assert_eq!(
         rc,
         0,
-        "ah agent sandbox existing-empty git-clone regression exited non-zero ({rc}). \
+        "ah sandbox existing-empty git-clone regression exited non-zero ({rc}). \
          Full capture: {} ({} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
         log_path.display(),
         log_size
@@ -951,7 +951,7 @@ fn windows_sandbox_agentharborfs_interpose_rm_after_executing_exe() {
     assert_eq!(
         rc,
         0,
-        "ah agent sandbox executable-delete regression exited non-zero ({rc}). \
+        "ah sandbox executable-delete regression exited non-zero ({rc}). \
          Full capture: {} ({} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
         log_path.display(),
         log_size
@@ -1100,7 +1100,7 @@ fn windows_sandbox_agentharborfs_interpose_mount_is_case_insensitive_preserving(
 // by the helper-based tests in
 // `crates/ah-sandbox-windows-e2e-tests/tests/*.rs` (which call the
 // test-only `inject::launch_with_dll()` helper). The counterparts here
-// invoke the real `ah agent sandbox` binary so that any regression in
+// invoke the real `ah sandbox` binary so that any regression in
 // the CLI path — DLL injection wiring, shim path-rewrite, daemon-
 // forwarding — surfaces with a real end-to-end assertion.
 //
@@ -1159,7 +1159,7 @@ fn assert_sandbox_does_not_modify_existing(provider: &str, write_via: WriteVia) 
 
     assert_eq!(
         rc, 0,
-        "ah agent sandbox --fs-snapshots {provider} exited non-zero ({rc}).\n\
+        "ah sandbox --fs-snapshots {provider} exited non-zero ({rc}).\n\
          stdout:\n{stdout}\n\
          stderr:\n{stderr}",
     );
@@ -1245,7 +1245,7 @@ fn windows_sandbox_agentharborfs_interpose_can_read_workspace_file() {
 
     assert_eq!(
         rc, 0,
-        "ah agent sandbox --fs-snapshots agentharborfs-interpose -- bash -c 'cat ...' \
+        "ah sandbox --fs-snapshots agentharborfs-interpose -- bash -c 'cat ...' \
          exited non-zero ({rc}).\nstdout:\n{stdout}\nstderr:\n{stderr}",
     );
     assert!(
@@ -1319,7 +1319,7 @@ fn e2e_windows_sandbox_interpose_reads_lower_layer_file() {
 
     assert_eq!(
         rc, 0,
-        "`ah agent sandbox --fs-snapshots agentharborfs-interpose -- bash -c 'test -f X && cat X'` \
+        "`ah sandbox --fs-snapshots agentharborfs-interpose -- bash -c 'test -f X && cat X'` \
          exited non-zero ({rc}).  The bench's `[ -f koch.nim ]` FATAL is the \
          direct production symptom of this failure — the shim is either failing \
          to forward FdOpen to the daemon, or the daemon is not registering the \
@@ -1622,7 +1622,7 @@ fn windows_sandbox_agentharborfs_interpose_win32_dir_enumeration_is_not_truncate
 /// `crates/ah-sandbox-windows-e2e-tests/tests/*.rs` that assert
 /// **filesystem-isolation** properties (i.e. that mutating, reading, or
 /// enumerating overlay paths through the shim produces the expected
-/// view) and therefore MUST have an `ah agent sandbox` CLI-level
+/// view) and therefore MUST have an `ah sandbox` CLI-level
 /// counterpart in this file.
 ///
 /// Tests in the e2e crate that exercise *non-filesystem* properties
@@ -1698,7 +1698,7 @@ const FS_ISOLATION_INJECT_TESTS: &[(&str, &[&str])] = &[
 
 /// Helper-based tests that intentionally have NO CLI-level counterpart
 /// because they exercise mechanics that are not surfaced through the
-/// `ah agent sandbox` CLI. Listed here so the meta-test below can
+/// `ah sandbox` CLI. Listed here so the meta-test below can
 /// distinguish "explicitly out of scope" from "missing — add a
 /// counterpart".
 const NON_FS_ISOLATION_INJECT_TESTS: &[&str] = &[
@@ -2272,7 +2272,7 @@ fn match_balanced_brace(src: &str, open_idx: usize) -> Option<usize> {
 // The loader test additionally skips with `[skip] MSYS2 bash not
 // available` when `bash.exe` cannot be located.
 
-/// Run `ah agent sandbox` with `AGENTHARBORFS_INTERPOSE_LOG=1` injected, and
+/// Run `ah sandbox` with `AGENTHARBORFS_INTERPOSE_LOG=1` injected, and
 /// return `(exit_code, stdout, stderr)`.  Mirrors `run_sandbox` above
 /// but adds the env-var that triggers per-hook structured logging in
 /// the child's shim.
@@ -2367,7 +2367,7 @@ fn e2e_windows_sandbox_interpose_hook_coverage_complete() {
 
     assert_eq!(
         rc, 0,
-        "ah agent sandbox (M5 coverage) exited non-zero ({rc}).\nstderr:\n{stderr}",
+        "ah sandbox (M5 coverage) exited non-zero ({rc}).\nstderr:\n{stderr}",
     );
 
     // Each expected operation maps to one OR another hook name.  We
@@ -2504,7 +2504,7 @@ fn e2e_windows_sandbox_interpose_loader_can_find_runtime_dlls() {
 
     assert_eq!(
         rc, 0,
-        "ah agent sandbox -- bash -c 'echo hello' exited non-zero \
+        "ah sandbox -- bash -c 'echo hello' exited non-zero \
          ({rc}).  If the rc is something like 127 or the stderr \
          mentions a missing DLL, the skip-list isn't matching the \
          MSYS2 runtime DLL paths — check \
@@ -2621,7 +2621,7 @@ fn e2e_windows_sandbox_interpose_handle_based_ops_routed() {
 
     assert_eq!(
         rc, 0,
-        "ah agent sandbox (M3.6 handle-based) exited non-zero ({rc}).\nstderr:\n{stderr}",
+        "ah sandbox (M3.6 handle-based) exited non-zero ({rc}).\nstderr:\n{stderr}",
     );
 
     // The handle-based hook surface lives in
@@ -2716,7 +2716,7 @@ fn e2e_windows_sandbox_interpose_get_final_path_returns_original() {
 
     // The helper runs INSIDE the sandbox (so the shim is injected
     // into it).  We use the helper's Windows-side path because
-    // `ah agent sandbox` on Windows runs the command via bash but
+    // `ah sandbox` on Windows runs the command via bash but
     // expands `$(...)` and forwards argv as-is to the child.  We
     // pass the helper path with forward slashes (bash-safe) and
     // the file's basename — the helper resolves it against its
@@ -2734,7 +2734,7 @@ fn e2e_windows_sandbox_interpose_get_final_path_returns_original() {
 
     assert_eq!(
         rc, 0,
-        "ah agent sandbox (M3.6 GetFinalPathNameByHandleW probe) exited \
+        "ah sandbox (M3.6 GetFinalPathNameByHandleW probe) exited \
          non-zero ({rc}).\nstdout:\n{stdout}\nstderr:\n{stderr}",
     );
 
@@ -2882,7 +2882,7 @@ fn e2e_windows_sandbox_interpose_get_final_path_honors_all_flag_variants() {
 
     assert_eq!(
         rc, 0,
-        "ah agent sandbox (M3.8 all-flag-variants probe) exited non-zero ({rc}).\n\
+        "ah sandbox (M3.8 all-flag-variants probe) exited non-zero ({rc}).\n\
          stdout:\n{stdout}\nstderr:\n{stderr}",
     );
 
@@ -3070,7 +3070,7 @@ fn e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts() {
 
     assert_eq!(
         rc, 0,
-        "ah agent sandbox (M3.7 NtQueryDirectoryFile probe) exited non-zero ({rc}).\n\
+        "ah sandbox (M3.7 NtQueryDirectoryFile probe) exited non-zero ({rc}).\n\
          stdout:\n{stdout}\nstderr:\n{stderr}",
     );
 
@@ -4034,7 +4034,7 @@ fn e2e_windows_sandbox_interpose_git_fetch_head_visibility() {
     assert_eq!(
         rc, 0,
         "git fetch → git checkout FETCH_HEAD in the same subshell must \
-         succeed inside `ah agent sandbox --fs-snapshots \
+         succeed inside `ah sandbox --fs-snapshots \
          agentharborfs-interpose`. This is the exact shape of \
          ah_git_init_fetch_checkout's HEAD branch at \
          bench/scripts/builtin/bench-nim-bootstrap.sh line 124-127. \
@@ -4191,7 +4191,7 @@ fn assert_winfsp_sandbox_resolves_cwd_without_leaking(provider: &str) {
     assert_eq!(
         rc,
         0,
-        "`ah agent sandbox --fs-snapshots {provider}` exited non-zero ({rc}). \
+        "`ah sandbox --fs-snapshots {provider}` exited non-zero ({rc}). \
          The sandboxed child could not resolve its own working directory: the \
          WinFsp per-process device map was not installed, so the child was \
          launched at the raw `<mount>\\branches\\<id>\\...` backing path \
@@ -4371,7 +4371,7 @@ fn assert_passthrough_reachable_and_read_only(provider: &str) {
     assert_eq!(
         rc,
         0,
-        "`ah agent sandbox --fs-snapshots {provider}` exited {rc}. Full capture: {}.\n\
+        "`ah sandbox --fs-snapshots {provider}` exited {rc}. Full capture: {}.\n\
          stdout:\n{stdout}\nstderr:\n{stderr}",
         log_path.display(),
     );
@@ -4656,7 +4656,7 @@ fn windows_sandbox_agentharborfs_interpose_concurrent_processes_all_succeed() {
     assert_eq!(
         rc,
         0,
-        "`ah agent sandbox --fs-snapshots agentharborfs-interpose` exited {rc} \
+        "`ah sandbox --fs-snapshots agentharborfs-interpose` exited {rc} \
          running {chains} concurrent file-I/O chains.  Full capture: {} \
          ({log_size} bytes).\nstdout:\n{stdout}\nstderr:\n{stderr}",
         log_path.display(),
@@ -6998,18 +6998,13 @@ fn e2e_windows_sandbox_interpose_volume_device_spellings_do_not_escape() {
         );
 
         let mut cmd = Command::new(&ah);
-        cmd.args([
-            "agent",
-            "sandbox",
-            "--fs-snapshots",
-            "agentharborfs-interpose",
-        ])
-        .arg("--blacklist")
-        .arg(blacklist.path())
-        .args(["--", &bash, "-c", &bash_cmd])
-        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
-        .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", safety_net)
-        .current_dir(ws_path);
+        cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
+            .arg("--blacklist")
+            .arg(blacklist.path())
+            .args(["--", &bash, "-c", &bash_cmd])
+            .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+            .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", safety_net)
+            .current_dir(ws_path);
         let output = bounded_command::output_bounded(cmd);
         let (rc, stdout, stderr) = (
             output.status_code.unwrap_or(-1),
@@ -7276,18 +7271,13 @@ fn e2e_windows_sandbox_interpose_short_name_spellings_classify_like_long_ones() 
     let ah = ah_binary_path();
     let bash = resolve_test_bash();
     let mut cmd = Command::new(&ah);
-    cmd.args([
-        "agent",
-        "sandbox",
-        "--fs-snapshots",
-        "agentharborfs-interpose",
-    ])
-    .arg("--blacklist")
-    .arg(&secret)
-    .args(["--", &bash, "-c", &bash_cmd])
-    .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
-    .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "0")
-    .current_dir(&workspace);
+    cmd.args(["sandbox", "--fs-snapshots", "agentharborfs-interpose"])
+        .arg("--blacklist")
+        .arg(&secret)
+        .args(["--", &bash, "-c", &bash_cmd])
+        .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+        .env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", "0")
+        .current_dir(&workspace);
     let output = bounded_command::output_bounded(cmd);
     let (stdout, stderr) = (output.stdout, output.stderr);
     let capture = write_sandbox_capture_log(TEST, &stdout, &stderr);
