@@ -480,7 +480,6 @@ dependencies = [
  "agentharborfs-daemon",
  "agentharborfs-proto",
  "agentharborfs-test-helper",
- "ah-domain-types",
  "ah-fs-snapshots",
  "ah-passthrough-protocol",
  "ah-recorder",

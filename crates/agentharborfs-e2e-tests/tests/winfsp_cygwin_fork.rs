@@ -67,6 +67,10 @@
 //! "dofork: child -1" or "fork: Resource temporarily unavailable"
 //! strings.
 //!
+//! The sandbox runs against a private AgentHarborFS host this test starts
+//! on a free drive letter and stops again through its own guard; the test
+//! never touches any other host on the machine (see `start_private_host`).
+//!
 //! The test SKIPS gracefully when WinFsp / `bash` / `ah` are not
 //! available, mirroring the established `ah-cli/tests/
 //! sandbox_workspace_agentharborfs_windows.rs` pattern.
@@ -75,6 +79,8 @@
 
 use std::path::PathBuf;
 use std::process::Command;
+
+use ah_fs_snapshots::winfsp_host::WinFspHost;
 use std::time::{Duration, Instant};
 
 /// Fork-heavy reproducer.  Three escalating rounds, all run from a
@@ -187,23 +193,36 @@ fn ah_binary_path() -> Option<PathBuf> {
     None
 }
 
-fn resolve_agentharborfs_control_path() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("AGENTHARBORFS_CONTROL_PATH") {
-        let candidate = PathBuf::from(p);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    let default = ah_domain_types::get_default_mount_point()
-        .join(".agentharborfs")
-        .join("control");
-    if default.exists() {
-        return Some(default);
-    }
-    match ah_fs_snapshots::winfsp_host::WinFspHost::spawn_detached_for_tests_at_default() {
-        Ok(()) => default.exists().then_some(default),
+/// Start a private AgentHarborFS WinFsp host for this test alone: on a free
+/// drive letter, with its overlay lower-root pinned to `workspace`.
+///
+/// The returned [`WinFspHost`] guard is the ONLY handle this test has on a
+/// host, and dropping it terminates exactly the process it spawned (by the
+/// PID its own spawn returned, backed by a private kill-on-close Job
+/// Object — see `ah_fs_snapshots::winfsp_host`). This replaces the earlier
+/// `taskkill /IM agentharborfs-winfsp-host.exe /F`, which cleared the way
+/// for a default-mount host rooted at the test workspace by killing EVERY
+/// AgentHarborFS host on the machine: other test runs', other agents', and
+/// the user's shared per-user mount. A test may only stop what it started.
+///
+/// `--workspace-root` is what the old kill-and-respawn was really after: the
+/// sandbox resolves the per-branch path against the host's lower root, so a
+/// host rooted anywhere else cannot see the `repro.sh` this test writes into
+/// `workspace` ("bash: repro.sh: No such file or directory").
+///
+/// Returns `None` (the caller skips) when no host can be started — WinFsp
+/// not installed, host binary not built, or no drive letter free — matching
+/// the skip-when-unavailable contract in the module header.
+fn start_private_host(workspace: &std::path::Path) -> Option<WinFspHost> {
+    use ah_fs_snapshots::winfsp_host::DEFAULT_READY_TIMEOUT;
+    let extra_args = [
+        std::ffi::OsString::from("--workspace-root"),
+        workspace.as_os_str().to_os_string(),
+    ];
+    match WinFspHost::start_on_free_drive_letter(DEFAULT_READY_TIMEOUT, &extra_args) {
+        Ok(host) => Some(host),
         Err(e) => {
-            eprintln!("[skip] WinFsp host auto-spawn failed: {e:#}");
+            eprintln!("[skip] private AgentHarborFS WinFsp host failed to start: {e:#}");
             None
         }
     }
@@ -329,27 +348,16 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
         }
     }
 
-    // Resolve the WinFsp control path AFTER cd'ing the test process to
-    // the workspace.  When the AgentHarborFS WinFsp host is auto-spawned by
-    // `resolve_agentharborfs_control_path` (no `AGENTHARBORFS_CONTROL_PATH` set and
-    // no host already running), it captures the spawner's cwd as
-    // `--workspace-root`.  If we capture cwd from the cargo invocation
-    // dir instead, the daemon's lower_root points at the wrong tree
-    // and the script we write to `workspace.path()/repro.sh` is
-    // invisible to the sandbox at runtime ("bash: repro.sh: No such
-    // file or directory").  Kill any pre-existing host first so we get
-    // a clean spawn rooted at the test workspace.
-    let _ = Command::new("taskkill")
-        .args(["/IM", "agentharborfs-winfsp-host.exe", "/F"])
-        .output();
-    std::env::set_current_dir(workspace.path()).expect("cd to workspace");
-    let Some(control_path) = resolve_agentharborfs_control_path() else {
+    // A host of this test's own, rooted at the test workspace. Kept alive
+    // until the end of the test; its drop stops that host and nothing else.
+    let Some(host) = start_private_host(workspace.path()) else {
         skip(
-            "AgentHarborFS WinFsp mount not available — set AGENTHARBORFS_CONTROL_PATH or \
-             start `agentharborfs-winfsp-host Z:` before running this test.",
+            "AgentHarborFS WinFsp host could not be started — install WinFsp and \
+             build `agentharborfs-winfsp-host` before running this test.",
         );
         return;
     };
+    let control_path = host.control_path();
 
     // Materialise the script INSIDE the workspace so bash opens it from
     // the WinFsp overlay (rather than reading it from the test crate's

@@ -42,10 +42,9 @@ fsevent-sys = { workspace = true }
 [target.'cfg(target_os = "windows")'.dependencies]
 agentharborfs-test-helper = { workspace = true }
 
-# Windows integration tests (under `tests/`) need the WinFSP host
-# auto-spawn helper plus the canonical mount-point lookup.
+# Windows integration tests (under `tests/`) start their own private WinFSP
+# host through the shared launcher.
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-ah-domain-types = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

@@ -2438,6 +2438,138 @@ mod host_log_tests {
     }
 }
 
+/// Stopping a host must stop THAT host and nothing else.
+///
+/// `agentharborfs-e2e-tests/tests/winfsp_cygwin_fork.rs` used to clear the
+/// way for its own host with `taskkill /IM agentharborfs-winfsp-host.exe /F`,
+/// which kills every process with that image name on the machine — other test
+/// runs' hosts, other agents' hosts, and the user's shared per-user mount. It
+/// now holds a private [`WinFspHost`] and lets that guard's drop stop its
+/// host. This pins the property the fix relies on: the drop terminates the
+/// process the guard's own spawn produced, never "everything that looks like
+/// a host".
+///
+/// The test needs no WinFsp. Both processes are copies of the inbox
+/// `ping.exe` under one unique image name, so they are indistinguishable by
+/// name exactly as two real hosts are, and a by-name kill under test can only
+/// ever reach these two dummies — never a real host on the machine.
+#[cfg(all(test, windows))]
+mod host_cleanup_scope_tests {
+    use super::host_log_tests::TestLog;
+    use super::{ChildHandle, WinFspHost};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    /// Long enough to outlive the test by a wide margin; the guard below
+    /// stops the process long before the count runs out.
+    const PING_COUNT: &str = "600";
+
+    /// Kills a dummy this test spawned, through its own `Child` handle, on
+    /// every exit path — including a failed assertion.
+    struct OwnedDummy(Child);
+
+    impl Drop for OwnedDummy {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Copy `ping.exe` into `dir` as `image_name` and start a long-running
+    /// ping from that copy.
+    fn spawn_dummy(dir: &Path, image_name: &str) -> OwnedDummy {
+        let system_root = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
+        let ping = PathBuf::from(system_root).join("System32").join("PING.EXE");
+        let exe = dir.join(image_name);
+        std::fs::copy(&ping, &exe)
+            .unwrap_or_else(|e| panic!("copy {} to {}: {e}", ping.display(), exe.display()));
+        let child = Command::new(&exe)
+            .args(["-n", PING_COUNT, "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {}: {e}", exe.display()));
+        OwnedDummy(child)
+    }
+
+    /// Whether `child` exits within `timeout`.
+    fn exits_within(child: &mut Child, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if child.try_wait().expect("try_wait").is_some() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// **The regression.** Drop the guard for "our" host while a bystander
+    /// with the very same image name runs alongside it: ours must be gone,
+    /// the bystander must be untouched.
+    ///
+    /// Replace the `drop(host)` below with the old cleanup —
+    /// `Command::new("taskkill").args(["/IM", &image_name, "/F"])` — and the
+    /// bystander dies with it, failing the final assertion.
+    #[test]
+    fn dropping_a_host_guard_spares_processes_that_share_its_image_name() {
+        let mut log = TestLog::new("winfsp-host-drop-spares-same-image-bystander");
+        // Unique per run, so a by-name kill can never reach a real host or a
+        // concurrent run of this test.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let image_name = format!("ah-host-cleanup-dummy-{}-{nonce}.exe", std::process::id());
+        let ours_dir = tempfile::tempdir().expect("tempdir for our dummy host");
+        let bystander_dir = tempfile::tempdir().expect("tempdir for the bystander");
+
+        let mut ours = spawn_dummy(ours_dir.path(), &image_name);
+        let mut bystander = spawn_dummy(bystander_dir.path(), &image_name);
+        log.record(format!(
+            "image={image_name} ours_pid={} bystander_pid={}",
+            ours.0.id(),
+            bystander.0.id()
+        ));
+
+        // `ChildHandle::new(pid, None)` is the "no job object" shape, so the
+        // guard's own `terminate_and_wait` is the only thing that can stop
+        // our dummy — the path under test. `ours` keeps its process handle
+        // open, so the PID cannot be recycled before the drop uses it.
+        let host = WinFspHost {
+            child: Some(ChildHandle::new(ours.0.id(), None)),
+            // Never read by the drop; no mount exists for a dummy host.
+            mount_point: PathBuf::from("unused-mount-point"),
+            backstore_base: None,
+        };
+        drop(host);
+
+        let ours_exited = exits_within(&mut ours.0, Duration::from_secs(10));
+        log.record(format!("ours exited after drop: {ours_exited}"));
+        assert!(
+            ours_exited,
+            "dropping the WinFspHost guard did not stop the process it owns (log: {})",
+            log.path().display()
+        );
+
+        // Give a wrongly-scoped kill time to land before judging the
+        // bystander: `taskkill /F` returns before its targets are reaped.
+        let bystander_exited = exits_within(&mut bystander.0, Duration::from_secs(2));
+        log.record(format!("bystander exited: {bystander_exited}"));
+        assert!(
+            !bystander_exited,
+            "dropping the WinFspHost guard also killed a bystander with the same image \
+             name ({image_name}) — host cleanup must be scoped to the host it started \
+             (log: {})",
+            log.path().display()
+        );
+    }
+}
+
 #[cfg(test)]
 mod workspace_root_tests {
     use super::resolve_host_workspace_root;
