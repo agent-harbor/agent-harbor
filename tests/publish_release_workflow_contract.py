@@ -25,7 +25,10 @@ regressing:
   `contents: write` (https://github.com/actions/create-github-app-token#inputs);
 * every expected artifact must download. The download step is executed
   against a fake `gh` to prove the exact artifact set per mode, and that a
-  missing artifact fails the job after all others were attempted;
+  missing artifact fails the job after all others were attempted. The one
+  exception is `allow_missing_arm64`: with it set, and only then, an absent
+  arm64 artifact is left out and named in a warning; any other absence
+  still fails;
 * every mode is internally consistent. `check_job_runs` executes the whole
   job, step by step with each step's real `if:` and `env:`, against fake
   `gh`, `nix`, `rclone` and Homebrew staging, but with the REAL Cloudflare
@@ -103,6 +106,10 @@ FULL_ARTIFACTS = R2_ARTIFACTS + [
     (WINDOWS_RUN, "electron-windows-x64"),
     (WINDOWS_RUN, "electron-windows-arm64"),
 ]
+
+# The artifacts `allow_missing_arm64` may leave out: the best-effort arm64
+# builds of release.yml. The macOS artifacts are arm64 too, but required.
+ARM64_ARTIFACTS = {"portable-linux-aarch64", "electron-linux-arm64", "electron-windows-arm64"}
 
 HOMEBREW_STEP = "Stage macOS CLI in Homebrew tap"
 HOMEBREW_SECRET = "HOMEBREW_TAP_SSH_KEY"
@@ -472,7 +479,9 @@ def check_validation_step(text: str) -> None:
 def check_download_step(text: str) -> None:
     script = step_named(steps_of(load(text)), DOWNLOAD_STEP)["run"]
 
-    def attempt(r2_only: str, missing: str = "") -> tuple[int, list[tuple[str, str]], str]:
+    def attempt(
+        r2_only: str, missing: str = "", allow_missing_arm64: str = "false"
+    ) -> tuple[int, list[tuple[str, str]], str]:
         with tempfile.TemporaryDirectory(prefix="publish-release-download-") as tmp:
             cwd = Path(tmp)
             bin_dir = cwd / "bin"
@@ -490,6 +499,7 @@ def check_download_step(text: str) -> None:
                     "FAKE_GH_MISSING": missing,
                     "GH_TOKEN": "fake",
                     "R2_ONLY": r2_only,
+                    "ALLOW_MISSING_ARM64": allow_missing_arm64,
                     "RUN_ID": LINUX_RUN,
                     "WINDOWS_RUN_ID": WINDOWS_RUN,
                 },
@@ -529,6 +539,44 @@ def check_download_step(text: str) -> None:
         for name in missing.split():
             require(name in out, f"{DOWNLOAD_STEP}: missing {name} was not reported")
 
+    # allow_missing_arm64 leaves out absent arm64 artifacts, and says so.
+    for r2_only, expected, missing in (
+        ("true", R2_ARTIFACTS, "portable-linux-aarch64"),
+        ("false", FULL_ARTIFACTS, " ".join(sorted(ARM64_ARTIFACTS))),
+    ):
+        status, calls, out = attempt(r2_only, missing, allow_missing_arm64="true")
+        require(
+            status == 0,
+            f"{DOWNLOAD_STEP} (r2_only={r2_only}, allow_missing_arm64) failed "
+            f"with only arm64 {missing} missing: {out}",
+        )
+        require(
+            sorted(calls) == sorted(expected),
+            f"{DOWNLOAD_STEP}: allow_missing_arm64 must not change what is "
+            f"attempted, attempted {sorted(calls)}",
+        )
+        require(
+            "::warning::" in out and all(name in out for name in missing.split()),
+            f"{DOWNLOAD_STEP}: allow_missing_arm64 left out {missing} without "
+            f"naming it in a warning: {out}",
+        )
+
+    # ...and nothing else: every other absence still fails the job.
+    for r2_only, missing in (
+        ("true", "macos-dmg"),
+        ("true", "portable-linux-x86_64 portable-linux-aarch64"),
+        ("false", "electron-windows-x64 electron-windows-arm64"),
+    ):
+        status, _, out = attempt(r2_only, missing, allow_missing_arm64="true")
+        required = [name for name in missing.split() if name not in ARM64_ARTIFACTS]
+        require(
+            status != 0,
+            f"{DOWNLOAD_STEP} (r2_only={r2_only}): allow_missing_arm64 let "
+            f"{required} go missing",
+        )
+        for name in required:
+            require(name in out, f"{DOWNLOAD_STEP}: missing {name} was not reported")
+
 
 EXPRESSION = re.compile(r"^\$\{\{\s*(.*?)\s*\}\}$", re.DOTALL)
 # Outputs of the `uses:` steps the simulation does not execute.
@@ -541,6 +589,9 @@ class Scenario:
 
     r2_only: bool = False
     dry_run: bool = False
+    allow_missing_arm64: bool = False
+    # Space-separated artifacts the fake `gh` reports as absent.
+    missing: str = ""
     unset_secrets: frozenset[str] = frozenset()
     homebrew_status: int = 0
 
@@ -551,6 +602,7 @@ class Scenario:
             "windows_run_id": WINDOWS_RUN,
             "dry_run": str(self.dry_run).lower(),
             "r2_only": str(self.r2_only).lower(),
+            "allow_missing_arm64": str(self.allow_missing_arm64).lower(),
         }
 
 
@@ -670,7 +722,7 @@ def simulate_job(text: str, scenario: Scenario) -> JobRun:
             "FAKE_GH_LOG": str(logs["downloads"]),
             "FAKE_GH_RELEASES": str(logs["releases"]),
             "FAKE_GH_FILES": "\n".join(f"{k} {v}" for k, v in ARTIFACT_FILES.items()),
-            "FAKE_GH_MISSING": "",
+            "FAKE_GH_MISSING": scenario.missing,
             "FAKE_RCLONE_LOG": str(logs["rclone"]),
             "FAKE_HOMEBREW_LOG": str(logs["homebrew"]),
             "FAKE_HOMEBREW_STATUS": str(scenario.homebrew_status),
@@ -749,6 +801,35 @@ def check_r2_only(text: str) -> None:
     )
 
 
+def check_r2_only_without_arm64(text: str) -> None:
+    # The arm64 Linux build fails in every run so far, so this is the r2_only
+    # publish a Linux x86_64 + macOS release actually gets.
+    r2 = simulate_job(
+        text,
+        Scenario(
+            r2_only=True,
+            allow_missing_arm64=True,
+            missing="portable-linux-aarch64",
+            unset_secrets=NO_HOMEBREW_KEY,
+        ),
+    )
+    require(
+        r2.failed_step is None,
+        f"r2_only with allow_missing_arm64 failed without the aarch64 "
+        f"tarball: {r2.describe()}",
+    )
+    expected = {obj for obj in EXPECTED_R2_OBJECTS if "aarch64" not in obj}
+    require(
+        r2.r2_objects == expected,
+        f"r2_only with allow_missing_arm64 must publish every R2 object but "
+        f"the aarch64 ones: {r2.describe()}",
+    )
+    require(
+        not r2.releases and not r2.homebrew_calls,
+        f"r2_only must not touch GitHub releases or Homebrew: {r2.describe()}",
+    )
+
+
 def check_dry_run(text: str) -> None:
     dry = simulate_job(text, Scenario(dry_run=True, unset_secrets=NO_HOMEBREW_KEY))
     require(dry.failed_step is None, f"dry run failed: {dry.describe()}")
@@ -776,6 +857,7 @@ def check_homebrew_key_required_up_front(text: str) -> None:
 JOB_CHECKS: tuple[Callable[[str], None], ...] = (
     check_full_publish,
     check_r2_only,
+    check_r2_only_without_arm64,
     check_dry_run,
     check_homebrew_failure_fails_job,
     check_homebrew_key_required_up_front,
@@ -969,7 +1051,23 @@ def mutation_suite(text: str) -> int:
             "--dir dist; then\n", "--dir dist || true; then\n"
         ),
         "download-forgets-missing": mutate(
-            '              missing+=("${name} (run ${run_id})")\n', "              :\n"
+            '                missing+=("${name} (run ${run_id})")\n', "                :\n"
+        ),
+        "arm64-allowance-unconditional": mutate(
+            '"${ALLOW_MISSING_ARM64}" == "true" && ', ""
+        ),
+        "arm64-allowance-covers-everything": mutate(
+            ' && "${arm64_artifacts}" == *" ${name} "*', ""
+        ),
+        "arm64-allowance-silent": mutate(
+            '            echo "::warning::publishing without', '            : "::notice::publishing without'
+        ),
+        "arm64-allowance-drops-macos": (
+            mutate(
+                'arm64_artifacts=" portable-linux-aarch64',
+                'arm64_artifacts=" macos-dmg portable-linux-aarch64',
+            ),
+            check_download_step,
         ),
         "download-drops-expected-artifact": mutate("            macos-dmg\n", ""),
         "download-windows-from-linux-run": mutate(
