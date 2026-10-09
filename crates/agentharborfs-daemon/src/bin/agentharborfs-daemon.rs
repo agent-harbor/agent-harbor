@@ -109,6 +109,15 @@ struct Cli {
     #[arg(long = "carveout-path", value_name = "PATH")]
     carveout_paths: Vec<PathBuf>,
 
+    /// A workspace directory the session's branch holds from its start —
+    /// the session's `TMP` directory, say — made in the branch before any
+    /// client connects and never on the host
+    /// (`AgentHarborFsDaemon::create_branch_directories`). Repeatable;
+    /// requires `--lower-dir`. The daemon refuses to start if one cannot be
+    /// made.
+    #[arg(long = "branch-dir", value_name = "PATH", requires = "lower_dir")]
+    branch_dirs: Vec<PathBuf>,
+
     #[command(flatten)]
     logging: CliLoggingArgs,
 }
@@ -233,6 +242,17 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    // Before the listener exists, so no client can name the workspace
+    // before these are there.
+    if let Err(e) = daemon.lock().unwrap().create_branch_directories(&cli.branch_dirs) {
+        error!(
+            component = COMPONENT,
+            dirs = ?cli.branch_dirs,
+            "Refusing to start: cannot make the session's branch directories: {e}"
+        );
+        std::process::exit(1);
+    }
 
     info!(
         component = COMPONENT,

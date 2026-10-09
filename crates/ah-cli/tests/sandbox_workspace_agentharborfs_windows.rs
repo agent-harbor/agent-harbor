@@ -16885,14 +16885,14 @@ fn rename_refused(result: &str) -> bool {
     )
 }
 
-/// The entries of a [`tree_snapshot`] of a workspace that are its own: not
-/// git's, nor the sandbox's scoped temporary directory.
+/// The entries of a [`tree_snapshot`] of a workspace that are its own, not
+/// git's. The session's temporary directory is not among them: it is made
+/// in the branch, never in the host workspace
+/// ([`e2e_windows_sandbox_session_leaves_the_host_workspace_root_untouched`]).
 fn workspace_entries(
     tree: std::collections::BTreeMap<String, String>,
 ) -> std::collections::BTreeMap<String, String> {
-    tree.into_iter()
-        .filter(|(k, _)| !k.starts_with(".git/") && !k.starts_with(".ah-tmp"))
-        .collect()
+    tree.into_iter().filter(|(k, _)| !k.starts_with(".git/")).collect()
 }
 
 /// **A rename replaces an existing name only when the caller asks, and then
@@ -17576,6 +17576,214 @@ fn e2e_windows_sandbox_listings_report_what_an_open_reports() {
             capture.display(),
             lines.join("\n")
         ));
+    }
+    diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
+    assert!(
+        violations.is_empty(),
+        "{TEST}: {} violation(s):\n{}\n\n{}",
+        violations.len(),
+        violations.join("\n"),
+        contexts.join("\n")
+    );
+}
+
+/// What a host process sees of a directory: the names of its entries, and
+/// its `LastWriteTime` and `ChangeTime` (`FILE_BASIC_INFO`,
+/// <https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_basic_info>).
+///
+/// The times are read through a `FILE_READ_ATTRIBUTES` open, which moves
+/// none of them; NTFS moves a directory's `LastWriteTime` and `ChangeTime`
+/// whenever an entry is created in it or removed from it, so a sandbox that
+/// makes and removes something in the host directory shows here even when
+/// the listing afterwards is the same.
+#[derive(Debug, PartialEq, Eq)]
+struct HostDirRecord {
+    entries: std::collections::BTreeSet<String>,
+    last_write_time: i64,
+    change_time: i64,
+}
+
+fn host_dir_record(dir: &std::path::Path) -> HostDirRecord {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    let entries = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("list {}: {e}", dir.display()))
+        .map(|e| e.expect("directory entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .unwrap_or_else(|e| panic!("open {} for its attributes: {e}", dir.display()));
+    // SAFETY: an all-zero FILE_BASIC_INFO is a valid value of the plain-data
+    // struct, and the call writes at most `size_of::<FILE_BASIC_INFO>()`
+    // bytes into it through a handle that stays open for the call.
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle() as _,
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    assert_ne!(
+        ok,
+        0,
+        "GetFileInformationByHandleEx(FileBasicInfo) on {}: {}",
+        dir.display(),
+        std::io::Error::last_os_error()
+    );
+    HostDirRecord {
+        entries,
+        last_write_time: info.LastWriteTime,
+        change_time: info.ChangeTime,
+    }
+}
+
+/// **A session does not touch the host workspace: not its entries, not its
+/// root directory's times — while it runs or after it ends**
+/// (`Local-Sandboxing-on-Windows.md` § 1 "Isolate the branch from the host",
+/// § 1.2 isolation, § 5.1 "The session's temporary directory").
+///
+/// On the interpose transport with the § 5.8 map on and off, and on the
+/// WinFsp transport, two sessions run in a fresh workspace: one that does
+/// nothing, and one that writes in the workspace root (a new file, an
+/// appended host file, a new directory tree, a removed host file) and spools
+/// a file into its `TMP` directory, as gcc does (`mktemp`). Each
+/// then signals through a `--mount-rw` carve-out and waits there, so the
+/// host's view of the workspace is read while the session is live, and
+/// again once it has ended. Required: the root's entries, `LastWriteTime`
+/// and `ChangeTime` are the ones it had before the session, at both reads;
+/// and the session saw its own writes.
+///
+/// Until 2026-10-09 `ah sandbox` made the session's `TMP` directory,
+/// `.ah-tmp-<pid>`, in the host workspace root before launching the child
+/// and removed it afterwards: the entry was there for any host process to
+/// see for the session's whole life, and every session moved the root's
+/// `LastWriteTime` and `ChangeTime`.
+#[test]
+fn e2e_windows_sandbox_session_leaves_the_host_workspace_root_untouched() {
+    const TEST: &str = "session_leaves_the_host_workspace_root_untouched";
+    let Some(control_path) = resolve_agentharborfs_control_path() else {
+        skip(TEST, "AgentHarborFS WinFsp host not available");
+        return;
+    };
+    let ah = ah_binary_path();
+    let bash = resolve_test_bash();
+    let mut violations: Vec<String> = Vec::new();
+    let mut contexts: Vec<String> = Vec::new();
+    for (label, provider, safety_net) in [
+        ("interpose/net-on", "agentharborfs-interpose", Some("1")),
+        ("interpose/net-off", "agentharborfs-interpose", Some("0")),
+        ("winfsp", "agentharborfs-winfsp", None),
+    ] {
+        for (scenario, work) in [
+            ("idle", ":"),
+            (
+                "writes",
+                "echo made > new.txt && echo appended >> README.md && mkdir -p made/sub \
+                 && echo deep > made/sub/f.txt && rm seeded.txt \
+                 && t=\"$(mktemp)\" && echo spooled > \"$t\" && grep -q spooled \"$t\" \
+                 && echo \"TMP_FILE=$t\"",
+            ),
+        ] {
+            let context = format!("{label}/{scenario}");
+            let workspace = fresh_git_workspace();
+            let ws = workspace.path();
+            std::fs::write(ws.join("README.md"), "host readme\n").expect("seed README.md");
+            std::fs::write(ws.join("seeded.txt"), "host file\n").expect("seed seeded.txt");
+            std::fs::create_dir(ws.join("dir")).expect("seed dir");
+            let signals = tempfile::tempdir().expect("signal carve-out");
+            let (ready, go) = (signals.path().join("ready"), signals.path().join("go"));
+            let before = host_dir_record(ws);
+
+            // The session does its work, says it is ready, and waits (at
+            // most a minute) for the host to have looked; then shows what
+            // it made, so a session that did nothing cannot pass.
+            let script = format!(
+                "{work} || echo WORK_FAILED; : > {ready}; i=0; \
+                 while [ ! -e {go} ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; \
+                 [ -e {go} ] || echo GO_NEVER_CAME; ls -a; \
+                 cat new.txt made/sub/f.txt 2>/dev/null; echo SESSION_DONE",
+                ready = bash_single_quote(&path_for_bash(&ready)),
+                go = bash_single_quote(&path_for_bash(&go)),
+            );
+            let mut cmd = Command::new(&ah);
+            cmd.args(["sandbox", "--fs-snapshots", provider])
+                .arg("--mount-rw")
+                .arg(signals.path())
+                .args(["--", &bash, "-c", &script])
+                .env("AGENTHARBORFS_CONTROL_PATH", &control_path)
+                .current_dir(ws);
+            if let Some(net) = safety_net {
+                cmd.env("AGENTHARBORFS_INTERPOSE_SAFETY_NET", net);
+            }
+            let session = std::thread::spawn(move || bounded_command::output_bounded(cmd));
+
+            // Read the host's view while the session waits in its loop.
+            let mut during = None;
+            while !session.is_finished() {
+                if ready.exists() {
+                    during = Some(host_dir_record(ws));
+                    std::fs::write(&go, "").expect("signal the session");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let output = session.join().expect("session thread");
+            let after = host_dir_record(ws);
+            let capture = write_sandbox_capture_log(
+                &format!("{TEST}-{}", context.replace('/', "-")),
+                &output.stdout,
+                &output.stderr,
+            );
+
+            if !output.stdout.contains("SESSION_DONE") || output.stdout.contains("GO_NEVER_CAME") {
+                violations.push(format!(
+                    "({context}) the session did not run to completion (exit {:?})",
+                    output.status_code
+                ));
+            }
+            if output.stdout.contains("WORK_FAILED") {
+                violations.push(format!("({context}) the session's writes failed"));
+            }
+            if scenario == "writes"
+                && !(output.stdout.contains("made\n")
+                    && output.stdout.contains("deep")
+                    && output.stdout.contains("TMP_FILE="))
+            {
+                violations.push(format!(
+                    "({context}) the session does not see what it wrote in its branch"
+                ));
+            }
+            match &during {
+                None => violations.push(format!(
+                    "({context}) the session never signalled that it was ready"
+                )),
+                Some(during) if *during != before => violations.push(format!(
+                    "({context}) while the session ran, the host workspace root was \
+                     {during:?}; before it, {before:?}"
+                )),
+                Some(_) => {}
+            }
+            if after != before {
+                violations.push(format!(
+                    "({context}) after the session, the host workspace root is \
+                     {after:?}; before it, {before:?}"
+                ));
+            }
+            contexts.push(format!(
+                "[{context}] exit {:?}, capture: {}",
+                output.status_code,
+                capture.display()
+            ));
+        }
     }
     diag(&format!("[{TEST}]\n{}", contexts.join("\n")));
     assert!(

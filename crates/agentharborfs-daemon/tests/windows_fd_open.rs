@@ -86,54 +86,17 @@ impl Drop for DaemonProcess {
 /// a HostFs backstore rooted in a sibling tempdir so we can read/write the
 /// upper-layer files from the test for verification.
 ///
-/// Variant that allows the caller to pass an additional environment
-/// variable to the daemon process.  Used by the panic-recovery test to
-/// inject the `AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH` trigger.
-fn start_daemon_with_env(
+/// Variant that allows the caller to pass additional arguments and
+/// environment variables to the daemon process.  Used by the
+/// panic-recovery test to inject the
+/// `AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH` trigger, and by the
+/// branch-directory test to pass `--branch-dir`.
+fn start_daemon_with(
     daemon_binary: &Path,
     lower_dir: &Path,
     backstore_root: &Path,
+    extra_args: &[&std::ffi::OsStr],
     extra_env: &[(&str, &str)],
-) -> Option<(DaemonProcess, PathBuf)> {
-    let pid = std::process::id();
-    let nonce = Instant::now().elapsed().as_nanos();
-    let socket_path =
-        std::env::temp_dir().join(format!("agentharborfs-daemon-test-{}-{}.sock", pid, nonce));
-
-    let mut cmd = Command::new(daemon_binary);
-    cmd.arg(socket_path.to_string_lossy().as_ref())
-        .arg("--lower-dir")
-        .arg(lower_dir)
-        .arg("--backstore-mode")
-        .arg("HostFs")
-        .arg("--backstore-root")
-        .arg(backstore_root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
-
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return None,
-    };
-    let pipe_name = ah_ipc::to_pipe_name(&socket_path);
-    let pipe_path = PathBuf::from(&pipe_name);
-    thread::sleep(Duration::from_millis(150));
-    Some((
-        DaemonProcess {
-            child,
-            pipe_path: pipe_path.clone(),
-        },
-        pipe_path,
-    ))
-}
-
-fn start_daemon(
-    daemon_binary: &Path,
-    lower_dir: &Path,
-    backstore_root: &Path,
 ) -> Option<(DaemonProcess, PathBuf)> {
     // Use a unique socket path; ah-ipc::to_pipe_name will sanitize it into
     // a valid `\\.\pipe\<name>` form on Windows.
@@ -151,7 +114,11 @@ fn start_daemon(
         .arg("--backstore-root")
         .arg(backstore_root)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .args(extra_args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
 
     let child = match cmd.spawn() {
         Ok(c) => c,
@@ -159,14 +126,12 @@ fn start_daemon(
     };
     let pipe_name = ah_ipc::to_pipe_name(&socket_path);
     let pipe_path = PathBuf::from(&pipe_name);
-
     // Don't probe the pipe here — the named-pipe server accepts one
     // outstanding instance at a time, and a probe-connect would race the
     // accept loop and consume the instance before the real handshake
     // could use it.  Instead, give the daemon a short grace period and
     // let `connect_and_handshake` perform its own retry-with-backoff.
     thread::sleep(Duration::from_millis(150));
-
     Some((
         DaemonProcess {
             child,
@@ -174,6 +139,14 @@ fn start_daemon(
         },
         pipe_path,
     ))
+}
+
+fn start_daemon(
+    daemon_binary: &Path,
+    lower_dir: &Path,
+    backstore_root: &Path,
+) -> Option<(DaemonProcess, PathBuf)> {
+    start_daemon_with(daemon_binary, lower_dir, backstore_root, &[], &[])
 }
 
 /// Open a named-pipe client connection to the daemon and complete the
@@ -1077,10 +1050,11 @@ fn test_daemon_dispatcher_catches_handler_panic_and_serves_next_request() {
     let panicky_dir = lower.path().join(format!("{}_dir", trigger));
     let panicky_path = panicky_dir.join("does_not_matter.txt");
 
-    let (_daemon, pipe_path) = match start_daemon_with_env(
+    let (_daemon, pipe_path) = match start_daemon_with(
         &daemon_bin,
         lower.path(),
         backstore.path(),
+        &[],
         &[("AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH", trigger)],
     ) {
         Some(d) => d,
@@ -1838,4 +1812,115 @@ fn test_daemon_windows_a_delete_waits_for_every_open_of_the_object() {
             "{name}: gone once the last handle of any open is closed"
         );
     }
+}
+
+/// A host directory's entries and its `LastWriteTime` and `ChangeTime`
+/// (`FILE_BASIC_INFO`,
+/// <https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_basic_info>),
+/// read through a `FILE_READ_ATTRIBUTES` open, which moves none of them.
+fn host_dir_record(dir: &Path) -> (Vec<String>, i64, i64) {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    let mut entries: Vec<String> = std::fs::read_dir(dir)
+        .expect("list the host directory")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    let handle = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(dir)
+        .expect("open the host directory for its attributes");
+    // SAFETY: an all-zero FILE_BASIC_INFO is a valid value of the
+    // plain-data struct; the call writes at most its size through a handle
+    // that stays open for the call.
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle() as _,
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    assert_ne!(ok, 0, "FileBasicInfo: {}", std::io::Error::last_os_error());
+    (entries, info.LastWriteTime, info.ChangeTime)
+}
+
+/// **A `--branch-dir` is a directory of the session's branch from the
+/// daemon's start, and never one of the host** (`Local-Sandboxing-on-Windows.md`
+/// § 1 "Isolate the branch from the host", § 5.1 "The session's temporary
+/// directory"; `AgentHarborFsDaemon::create_branch_directories`).
+///
+/// The daemon is started with a `--branch-dir` in its workspace. Required:
+/// a client finds it there as a directory and can create a file in it, and
+/// the host workspace has neither, and keeps its entries, `LastWriteTime`
+/// and `ChangeTime`. The sandbox launcher used to make the session's `TMP`
+/// directory in the host workspace instead.
+#[test]
+fn test_daemon_windows_branch_dir_is_made_in_the_branch_not_on_the_host() {
+    const TEST: &str = "test_daemon_windows_branch_dir_is_made_in_the_branch_not_on_the_host";
+    let Some(daemon_bin) = try_daemon_binary() else {
+        skip(TEST, "agentharborfs-daemon binary not found");
+        return;
+    };
+    let lower = tempfile::tempdir().expect("create lower tempdir");
+    let backstore = tempfile::tempdir().expect("create backstore tempdir");
+    std::fs::write(lower.path().join("seeded.txt"), b"host file").expect("seed lower file");
+    let branch_dir = lower.path().join(".ah-tmp-branch-dir-test");
+    let before = host_dir_record(lower.path());
+
+    let (_daemon, pipe_path) = start_daemon_with(
+        &daemon_bin,
+        lower.path(),
+        backstore.path(),
+        &["--branch-dir".as_ref(), branch_dir.as_os_str()],
+        &[],
+    )
+    .expect("spawn agentharborfs-daemon");
+    // The daemon makes the directory before it listens, and exits if it
+    // cannot: a handshake that fails is a failure, not a reason to skip.
+    let mut stream = connect_and_handshake(&pipe_path)
+        .unwrap_or_else(|e| panic!("the daemon did not come up with --branch-dir: {e}"));
+
+    match send_stat(&mut stream, &branch_dir.to_string_lossy()).expect("Stat round-trip") {
+        Response::Stat(reply) => assert_eq!(
+            reply.stat.st_mode & 0o170000,
+            0o040000,
+            "the branch directory must be a directory; st_mode=0o{:o}",
+            reply.stat.st_mode
+        ),
+        other => panic!("Stat of the branch directory: expected Stat, got {other:?}"),
+    }
+    let file = branch_dir.join("made-in-tmp.txt");
+    match send_fd_open(
+        &mut stream,
+        &file.to_string_lossy(),
+        o::O_WRONLY | o::O_CREAT | o::O_EXCL,
+        0o600,
+    )
+    .expect("FdOpen round-trip")
+    {
+        Response::FdOpenWindows(reply) => {
+            // SAFETY: a HANDLE the daemon duplicated into this process.
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(reply.handle as _) };
+        }
+        other => panic!("creating a file in the branch directory: got {other:?}"),
+    }
+
+    assert!(
+        !branch_dir.exists(),
+        "the branch directory reached the host workspace at {}",
+        branch_dir.display()
+    );
+    assert_eq!(
+        host_dir_record(lower.path()),
+        before,
+        "the host workspace root's (entries, LastWriteTime, ChangeTime) changed"
+    );
 }

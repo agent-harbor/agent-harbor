@@ -2830,16 +2830,28 @@ impl SandboxRunArgs {
             // session needs the daemon and the `AGENTHARBORFS_INTERPOSE_*`
             // environment, full stop.
             let needs_interpose_plumbing = agentharborfs_windows_mode;
-            // Host-side path of the workspace-scoped TMPDIR created below,
-            // remembered so teardown can remove it again.  The directory is
-            // created on the HOST workspace purely so the logical path
-            // exists for `CreateProcess`; the child's writes into it are
-            // routed through the overlay, so what is left behind on the host
-            // is an empty directory.  Leaving it there dirties the user's
-            // workspace (`.ah-tmp-<pid>/` shows up in `git status
-            // --ignored`, which the benchmark harness's post-run integrity
-            // check treats as a sandbox leak).
-            let mut scoped_tmp_to_cleanup: Option<PathBuf> = None;
+            // The session's TMP directory
+            // (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.1 "The
+            // session's temporary directory"): a workspace path, so that
+            // what tools spool into `%TEMP%` (gcc's assembler intermediates,
+            // e.g. `ccBmzHIe.s`) is written where the session may write and
+            // not refused by the M4 outside-workspace write-deny. It is the
+            // logical workspace path the child names through the shim — not
+            // `exec_dir`, which the shim would treat as outside
+            // `AGENTHARBORFS_INTERPOSE_WORKDIR`.
+            //
+            // It is a directory of the BRANCH, never of the host: the daemon
+            // makes it in the branch before any process connects
+            // (`--branch-dir`). Until 2026-10-09 it was made here in the host
+            // workspace and removed after the child exited, so every host
+            // process saw it for the session's whole life, a killed session
+            // left it behind, and every session moved the host workspace
+            // root's `LastWriteTime` / `ChangeTime` (§ 1 "Isolate the branch
+            // from the host"; agent-harbor-pm
+            // `issues/2026-10-09-a-session-makes-its-temporary-directory-in-the-host-workspace.md`).
+            // In the branch it goes with the session's backstore, killed
+            // session included, and there is nothing to clean up here.
+            let session_tmp_dir = workspace_path.join(format!(".ah-tmp-{}", std::process::id()));
             if needs_interpose_plumbing {
                 let daemon = match spawn_windows_interpose_daemon(
                     &workspace_path,
@@ -2847,6 +2859,7 @@ impl SandboxRunArgs {
                     &overlay_paths_for_shim,
                     &effective_config.blacklist_paths,
                     &effective_config.rw_paths,
+                    std::slice::from_ref(&session_tmp_dir),
                 ) {
                     Ok(d) => d,
                     Err(e) => {
@@ -3058,54 +3071,41 @@ impl SandboxRunArgs {
                     "Configured AGENTHARBORFS_INTERPOSE_PIPE / WORKDIR / BACKSTORE for sandbox child"
                 );
 
-                // Milestone M4 follow-up: scope TMPDIR/TEMP/TMP into a
-                // workspace subdirectory so tools like gcc — which spool
-                // intermediate assembler files (e.g. `ccBmzHIe.s`) into
-                // `%TEMP%` — land INSIDE the workspace and pass the M4
-                // outside-workspace write-deny.  Mirrors the macOS block
-                // at ~line 1157-1181.
-                //
-                // Guard 1: only set the env vars when `create_dir_all`
-                // actually succeeded — otherwise MSYS bash, gcc, etc.
-                // would see a TMP that doesn't exist and fail in unrelated
-                // ways (this is what broke the M3/M4/M5 sandbox_path_classes
-                // tests in a prior attempt).
-                //
-                // Guard 2: use `workspace_path` (the logical host path the
-                // child sees through the shim), NOT `exec_dir` (the WinFsp
-                // backstore path).  Writes under `workspace_path` are
-                // routed through the shim to the AgentHarborFS branch — same as
-                // any other in-workspace file — and are therefore exempt
-                // from the M4 outside-workspace deny.  A path under
-                // `exec_dir` would be OUTSIDE `AGENTHARBORFS_INTERPOSE_WORKDIR`
-                // as far as the shim is concerned, which would defeat the
-                // whole point of this scoping.
-                let scoped_tmp = workspace_path.join(format!(".ah-tmp-{}", std::process::id()));
-                match std::fs::create_dir_all(&scoped_tmp) {
-                    Ok(()) => {
-                        let tmp_value = scoped_tmp.to_string_lossy().into_owned();
-                        for key in ["TMPDIR", "TEMP", "TMP"] {
-                            env_vars.retain(|(k, _)| k != key);
-                            env_vars.push((key.to_string(), tmp_value.clone()));
+                // Point TMP at the session's TMP directory, which the daemon
+                // has made in its branch (it refuses to start otherwise).
+                let tmp_value = session_tmp_dir.to_string_lossy().into_owned();
+                for key in ["TMPDIR", "TEMP", "TMP"] {
+                    env_vars.retain(|(k, _)| k != key);
+                    env_vars.push((key.to_string(), tmp_value.clone()));
+                }
+                // With the § 5.8 map installed, a call that reaches the
+                // workspace's drive without the shim resolves into the
+                // mounted WinFsp branch (`exec_dir` is the workspace there),
+                // not into the daemon's: give that branch the directory too,
+                // so both views of the workspace hold it, as both did when it
+                // was made on the host. Without a map `exec_dir` is the host
+                // workspace itself, and nothing is made.
+                if winfsp_overlay_map.is_some() && exec_dir != workspace_path {
+                    if let Some(name) = session_tmp_dir.file_name() {
+                        let mounted = exec_dir.join(name);
+                        if let Err(err) = std::fs::create_dir(&mounted) {
+                            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                                tracing::warn!(
+                                    target: "ah::sandbox::agentharborfs",
+                                    path = %mounted.display(),
+                                    error = %ErrorChain(&err),
+                                    "failed to make the session's TMP directory in the \
+                                     mounted branch; only calls the shim serves will find it"
+                                );
+                            }
                         }
-                        scoped_tmp_to_cleanup = Some(scoped_tmp.clone());
-                        tracing::debug!(
-                            target: "ah::sandbox::agentharborfs",
-                            tmp = %tmp_value,
-                            "Scoped TMPDIR/TEMP/TMP into workspace subdir for interpose child"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            path = %scoped_tmp.display(),
-                            error = %ErrorChain(&err),
-                            "failed to create workspace-scoped temp directory; \
-                             leaving TMPDIR/TEMP/TMP inherited from parent \
-                             (may trigger M4 outside-workspace write-deny for \
-                             tools that spool into %TEMP%)"
-                        );
                     }
                 }
+                tracing::debug!(
+                    target: "ah::sandbox::agentharborfs",
+                    tmp = %tmp_value,
+                    "Pointed TMPDIR/TEMP/TMP at the session's branch TMP directory"
+                );
 
                 _interpose_daemon = Some(daemon);
             }
@@ -3207,28 +3207,6 @@ impl SandboxRunArgs {
                     safety_net.as_ref(),
                 )
             };
-
-            // Remove the workspace-scoped TMPDIR we materialised on the host
-            // before launching.  Runs on BOTH the success and the
-            // launch-failure path so a failed spawn does not leave
-            // `.ah-tmp-<pid>/` behind in the user's workspace either.
-            if let Some(ref scoped_tmp) = scoped_tmp_to_cleanup {
-                match std::fs::remove_dir_all(scoped_tmp) {
-                    Ok(()) => tracing::debug!(
-                        target: "ah::sandbox::agentharborfs",
-                        path = %scoped_tmp.display(),
-                        "Removed workspace-scoped temp directory"
-                    ),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => tracing::warn!(
-                        target: "ah::sandbox::agentharborfs",
-                        path = %scoped_tmp.display(),
-                        error = %ErrorChain(&err),
-                        "failed to remove workspace-scoped temp directory; it \
-                         will show up as an untracked entry in the host workspace"
-                    ),
-                }
-            }
 
             let exit_code = launch_outcome.map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -6257,6 +6235,7 @@ fn spawn_windows_interpose_daemon(
     overlay_paths: &[String],
     blacklist_paths: &[String],
     carveout_paths: &[String],
+    branch_dirs: &[std::path::PathBuf],
 ) -> anyhow::Result<WindowsInterposeDaemon> {
     let daemon_path = find_agentharborfs_daemon_binary().ok_or_else(|| {
         anyhow::anyhow!(
@@ -6359,6 +6338,13 @@ fn spawn_windows_interpose_daemon(
     }
     for carveout in carveout_paths {
         cmd.arg("--carveout-path").arg(carveout);
+    }
+    // Directories the branch holds from its start — the session's TMP
+    // directory — made by the daemon in the branch before it listens, so
+    // never on the host workspace (`Local-Sandboxing-on-Windows.md` § 5.1
+    // "The session's temporary directory").
+    for dir in branch_dirs {
+        cmd.arg("--branch-dir").arg(dir);
     }
     // When AH_AGENTHARBORFS_DAEMON_DEBUG_LOG is set to a directory path, enable
     // verbose daemon logging into that directory.  This is a diagnostic-only

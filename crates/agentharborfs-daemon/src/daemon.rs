@@ -1317,6 +1317,59 @@ impl AgentHarborFsDaemon {
         Ok(registered_pid)
     }
 
+    /// Make each of `dirs` — workspace paths, spelled as the session's
+    /// processes name them — a directory of the session's branch, before
+    /// any process connects.
+    ///
+    /// For the directories the sandbox launcher gives the session from its
+    /// start, such as its `TMP` directory (`--branch-dir`;
+    /// `Local-Sandboxing-on-Windows.md` § 5.1 "The session's temporary
+    /// directory"). The launcher used to make those in the host workspace,
+    /// where every host process saw them for the session's whole life and
+    /// their creation and removal moved the host directory's times
+    /// (§ 1 "Isolate the branch from the host"). Made here, a directory is
+    /// an object of the branch like any the session makes itself: the host
+    /// never sees it, and it goes with the session's backstore — also when
+    /// the session is killed, since the next session's sweep reclaims that.
+    ///
+    /// Made before the first process registers, so before the branch takes
+    /// the workspace root's record from the host
+    /// (`FsCore::register_process_with_groups`): the root reports the host
+    /// root's times, as a directory the session has not changed does. One
+    /// that already exists in the branch is kept; any other failure, a
+    /// non-directory in the way included, is returned.
+    pub fn create_branch_directories(&self, dirs: &[PathBuf]) -> FsResult<()> {
+        use agentharborfs_core::error::FsError;
+        if dirs.is_empty() {
+            return Ok(());
+        }
+        let core = self.core.lock().unwrap();
+        // No client has registered; the daemon asks as itself, on the
+        // default branch the session's processes are served on, with the
+        // identity the workspace's objects are given (`FsCore` refuses a
+        // path from a process with none while it checks permissions). The
+        // identity alone — `register_process_identity`, not the interpose
+        // registration — so the root's record is still the host's to take
+        // when the first real process registers.
+        let security = &core.config().security;
+        let (uid, gid) = (security.default_uid, security.default_gid);
+        let pid = core.register_process_identity(std::process::id(), uid, gid, &[gid]);
+        for dir in dirs {
+            match core.mkdir(&pid, dir, 0o700) {
+                Ok(()) => {}
+                Err(FsError::AlreadyExists) if core.getattr(&pid, dir)?.is_dir => {}
+                Err(FsError::AlreadyExists) => return Err(FsError::NotADirectory),
+                Err(e) => return Err(e),
+            }
+            info!(
+                component = COMPONENT,
+                path = %dir.display(),
+                "made a directory of the session's branch"
+            );
+        }
+        Ok(())
+    }
+
     /// Register a connection for sending unsolicited messages to a process
     #[cfg(any(unix, windows))]
     pub fn register_connection(&mut self, pid: u32, stream: ConnectionStream) {
