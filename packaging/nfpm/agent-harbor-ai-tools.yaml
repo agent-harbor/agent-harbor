@@ -100,13 +100,15 @@ contents:
       mode: 0755
 
   # claude-code-acp npm package contents (dist/ and node_modules/)
-  # Note: For tree type, nfpm uses default directory permissions (0755).
-  # File mode specified applies to regular files only.
+  # No file_info here: nfpm applies a tree's file_info.mode to its directories
+  # as well as its files, so the former `mode: 0644` packaged every directory
+  # as drw-r--r--, untraversable by non-root users (and by cpio extracting the
+  # .rpm), and stripped the execute bit of node_modules scripts. The staged
+  # tree carries the right modes itself (build-lightweight-packages.sh copies
+  # it dereferenced and makes it owner-writable).
   - src: ${LIBDIR}/claude-code-acp
     dst: /usr/lib/agent-harbor/pkg/${VERSION}/lib/agent-harbor/claude-code-acp
     type: tree
-    file_info:
-      mode: 0644
 
   # Note: No bundled libraries needed - musl static binaries are self-contained
 
