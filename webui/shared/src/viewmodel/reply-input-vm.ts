@@ -173,7 +173,10 @@ export function createReplyInputSnapshot(args: ReplyInputVMArgs): ReplyInputSnap
       banner,
       quickActions,
       pendingFeedback: feedback,
-      responsePayload: payload,
+      // Absent rather than `undefined` when there is nothing to send yet
+      // (`exactOptionalPropertyTypes`, which the VS Code extension compiles
+      // this module under).
+      ...(payload ? { responsePayload: payload } : {}),
     };
   }
 
@@ -193,7 +196,7 @@ export function createReplyInputSnapshot(args: ReplyInputVMArgs): ReplyInputSnap
     banner,
     quickActions,
     pendingFeedback: feedback,
-    responsePayload: payload,
+    ...(payload ? { responsePayload: payload } : {}),
     ...(!payload && supportsTypedSubmit && feedback.type !== 'information'
       ? { validationError: 'Response is required' }
       : {}),
