@@ -32,6 +32,22 @@
 //! cleanup-token decoder and the real ledger state machine, with the substrate's
 //! *observed* absence supplied by the test. Verifying against a live pool needs
 //! a delegated ZFS test dataset and is a separate concern.
+//!
+//! "Everywhere" means every platform on which the crate's `zfs` feature is on:
+//! the cleanup-token decoder (`zfs_cleanup_targets`) only exists under that
+//! feature, so without it this target has nothing to compile against. That is
+//! what broke `just test-rust-package-focused ah-fs-snapshots` on Windows: the
+//! package's only route to the feature in a package-scoped build is the unix
+//! `fs-snapshots-test-harness` dev-dependency (features `zfs`, `btrfs`), so a
+//! Windows `cargo nextest run -p ah-fs-snapshots` built this file without it.
+//! Every run that has the feature still runs the test: package-scoped runs on
+//! Linux and macOS (via that dev-dependency), and workspace-wide runs on every
+//! OS (`just test-rust`, CI's `cargo nextest run --workspace`), where
+//! `ah-cli`'s default `zfs` feature turns on `ah-fs-snapshots/zfs` through
+//! Cargo's feature unification. On Windows, `-p ah-fs-snapshots --features zfs`
+//! runs it package-scoped.
+
+#![cfg(feature = "zfs")]
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
