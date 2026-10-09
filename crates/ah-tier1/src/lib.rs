@@ -8,7 +8,6 @@
 //! the form, tray, and Tier-2 RPC integration.
 
 use std::{
-    collections::VecDeque,
     env,
     ffi::OsString,
     future::Future,
@@ -41,6 +40,7 @@ use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString,
 mod animation;
 mod audio;
 pub mod autostart;
+mod mentions;
 pub mod tray;
 mod view_model;
 
@@ -75,52 +75,50 @@ pub use tray::{
 };
 pub use view_model::{
     AdvancedDelivery, AdvancedOptions, AdvancedSplitMode, AdvancedWorkspaceMode, AgentDefinition,
-    AgentOptionView, AutocompleteKind, AutocompleteOptionView, AutocompleteSnapshot,
-    BranchDefinition, BrowserProfileDefinition, ChatOptions, ChatResultHandling,
+    AutocompleteKind, AutocompleteOptionView, AutocompleteSnapshot, BranchDefinition,
+    BrowserProfileDefinition, ChatCapability, ChatOptions, ChatResultHandling,
     ChatServiceAvailability, ChatServiceDefinition, ChatServiceOptionView, ChatServiceRunStatus,
     DesktopAudioCaptureMode, DesktopAudioCaptureState, DesktopCaptureArtifactView,
     DesktopCaptureEventView, DesktopScreenContextMode, FileAutocompleteDefinition,
-    LaunchParamsValidationError, LauncherMode, LauncherViewModel, PromptEnterResult,
-    RepoDefinition, SelectedAgentView, SelectorOptionView, ValidationState,
-    VoiceLocalBackendAvailability, VoiceLocalBackendDefinition, VoiceLocalBackendOptionView,
-    WorkflowAutocompleteDefinition,
+    LaunchParamsValidationError, LauncherMode, LauncherPanel, LauncherViewModel, MentionChipView,
+    PanelRowKind, PanelRowView, PromptEnterResult, RepoDefinition, SelectorOptionView,
+    ValidationState, VoiceLocalBackendAvailability, VoiceLocalBackendDefinition,
+    VoiceLocalBackendOptionView, WorkflowAutocompleteDefinition,
 };
 
 slint::include_modules!();
 
-/// Default window width required by M12a.
-pub const DEFAULT_WINDOW_WIDTH: u32 = 800;
+/// Launcher window width in logical pixels. The height follows the content:
+/// the composer grows with the prompt, autocomplete and open panels.
+pub const DEFAULT_WINDOW_WIDTH: u32 = 640;
 
-/// Default window height required by M12a.
-pub const DEFAULT_WINDOW_HEIGHT: u32 = 600;
+/// Bounds for the content-driven launcher height, in logical pixels.
+pub const MIN_WINDOW_HEIGHT: u32 = 90;
+pub const MAX_WINDOW_HEIGHT: u32 = 760;
 
 /// Visual configuration applied to the Slint launcher window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LauncherVisualConfig {
     /// Width in logical screen pixels; the backend maps this through the
-    /// platform scale factor for high-DPI displays.
+    /// platform scale factor for high-DPI displays. The height is driven by
+    /// the composer content.
     pub logical_width: u32,
-    /// Height in logical screen pixels; the backend maps this through the
-    /// platform scale factor for high-DPI displays.
-    pub logical_height: u32,
     /// Platform-native font family preferred by the launcher. Slint and the
     /// renderer retain their normal fallback chain when the family is absent.
     pub font_family: &'static str,
 }
 
 impl LauncherVisualConfig {
-    /// Expected physical backing size for a scale factor. This mirrors Slint's
-    /// logical-to-physical sizing contract and is kept as testable policy.
-    pub fn physical_size_for_scale_factor(&self, scale_factor: f32) -> (u32, u32) {
+    /// Expected physical backing width for a scale factor. This mirrors
+    /// Slint's logical-to-physical sizing contract and is kept as testable
+    /// policy.
+    pub fn physical_width_for_scale_factor(&self, scale_factor: f32) -> u32 {
         let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
             scale_factor
         } else {
             1.0
         };
-        (
-            (self.logical_width as f32 * scale_factor).round().max(1.0) as u32,
-            (self.logical_height as f32 * scale_factor).round().max(1.0) as u32,
-        )
+        (self.logical_width as f32 * scale_factor).round().max(1.0) as u32
     }
 }
 
@@ -128,7 +126,6 @@ impl LauncherVisualConfig {
 pub fn launcher_visual_config() -> LauncherVisualConfig {
     LauncherVisualConfig {
         logical_width: DEFAULT_WINDOW_WIDTH,
-        logical_height: DEFAULT_WINDOW_HEIGHT,
         font_family: default_launcher_font_family(),
     }
 }
@@ -224,6 +221,9 @@ pub enum Tier1Mode {
     MeasureTtfp { cycles: usize, timeout: Duration },
     /// Render the deterministic Slint visual review matrix to PNG files.
     CaptureVisuals { output_dir: PathBuf },
+    /// Show the real launcher window with one visual-review scenario applied
+    /// and keep it on screen, for checking it on the actual desktop.
+    Preview { scenario: String },
     /// Install per-user login autostart for this Tier-1 binary.
     Install { binary_path: Option<PathBuf> },
     /// Remove per-user login autostart for this Tier-1 binary.
@@ -489,6 +489,13 @@ impl Tier1Config {
                     Duration::from_millis(1),
                 )?;
                 config.set_measure_ttfp_timeout(timeout)?;
+            } else if arg == "--preview" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--preview requires a scenario slug"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--preview value must be valid UTF-8"))?;
+                config.set_mode(Tier1Mode::Preview { scenario: value })?;
             } else if arg == "--capture-visuals" {
                 let value = args
                     .next()
@@ -757,386 +764,156 @@ impl LauncherController {
             }
         });
 
-        let weak_for_prompt = ui.as_weak();
-        let view_model_for_prompt = Arc::clone(&view_model);
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
         ui.on_prompt_changed(move |prompt| {
-            view_model_for_prompt
-                .lock()
-                .expect("launcher view model mutex poisoned")
-                .update_prompt_autocomplete(prompt.as_str());
-            if let Some(ui) = weak_for_prompt.upgrade() {
-                sync_view_model_to_ui(
-                    &ui,
-                    &view_model_for_prompt.lock().expect("launcher view model mutex poisoned"),
-                );
-            }
+            sync_after(&weak, &vm, |model| {
+                model.update_prompt_autocomplete(prompt.as_str())
+            });
         });
 
-        let weak_for_autocomplete_nav = ui.as_weak();
-        let view_model_for_autocomplete_nav = Arc::clone(&view_model);
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
         ui.on_autocomplete_navigate(move |delta| {
-            view_model_for_autocomplete_nav
-                .lock()
-                .expect("launcher view model mutex poisoned")
-                .navigate_autocomplete(delta);
-            if let Some(ui) = weak_for_autocomplete_nav.upgrade() {
-                sync_view_model_to_ui(
-                    &ui,
-                    &view_model_for_autocomplete_nav
-                        .lock()
-                        .expect("launcher view model mutex poisoned"),
-                );
-            }
+            sync_after(&weak, &vm, |model| model.navigate_autocomplete(delta));
         });
 
-        let weak_for_autocomplete_accept = ui.as_weak();
-        let view_model_for_autocomplete_accept = Arc::clone(&view_model);
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
+        ui.on_autocomplete_select(move |index| {
+            sync_after(&weak, &vm, |model| {
+                model.select_autocomplete_row(index.max(0) as usize)
+            });
+        });
+
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
         ui.on_autocomplete_accept(move |prompt| {
-            let next_prompt = view_model_for_autocomplete_accept
-                .lock()
-                .expect("launcher view model mutex poisoned")
-                .accept_autocomplete(prompt.as_str())
-                .unwrap_or_else(|| prompt.to_string());
-            if let Some(ui) = weak_for_autocomplete_accept.upgrade() {
-                sync_view_model_to_ui(
-                    &ui,
-                    &view_model_for_autocomplete_accept
-                        .lock()
-                        .expect("launcher view model mutex poisoned"),
-                );
-            }
-            shared(next_prompt)
+            let next = sync_after(&weak, &vm, |model| {
+                model.accept_autocomplete(prompt.as_str())
+            });
+            shared(next.unwrap_or_else(|| prompt.to_string()))
         });
 
-        let weak_for_autocomplete_dismiss = ui.as_weak();
-        let view_model_for_autocomplete_dismiss = Arc::clone(&view_model);
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
+        ui.on_autocomplete_adjust_count(move |delta| {
+            sync_after(&weak, &vm, |model| model.adjust_autocomplete_count(delta))
+        });
+
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
         ui.on_autocomplete_dismiss(move || {
-            view_model_for_autocomplete_dismiss
+            sync_after(&weak, &vm, LauncherViewModel::dismiss_autocomplete);
+        });
+
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
+        ui.on_mention_remove(move |index| {
+            let next = sync_after(&weak, &vm, |model| {
+                model.remove_mention(index.max(0) as usize)
+            });
+            match next {
+                Some(prompt) => shared(prompt),
+                None => weak.upgrade().map(|ui| ui.get_prompt_text()).unwrap_or_default(),
+            }
+        });
+
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
+        ui.on_panel_toggle(move |kind| {
+            sync_after(&weak, &vm, |model| {
+                if let Ok(panel) = kind.as_str().parse::<LauncherPanel>() {
+                    model.toggle_panel(panel);
+                }
+            });
+        });
+
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
+        ui.on_panel_close(move || {
+            sync_after(&weak, &vm, LauncherViewModel::close_panel);
+        });
+
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
+        ui.on_panel_back(move || {
+            sync_after(&weak, &vm, LauncherViewModel::panel_back);
+        });
+
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
+        ui.on_panel_navigate(move |delta| {
+            sync_after(&weak, &vm, |model| model.navigate_panel(delta));
+        });
+
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
+        ui.on_panel_activate(move |id| {
+            sync_after(&weak, &vm, |model| model.activate_panel_row(id.as_str()));
+        });
+
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
+        ui.on_panel_adjust(move |id, delta| {
+            sync_after(&weak, &vm, |model| {
+                model.adjust_panel_row(id.as_str(), delta)
+            });
+        });
+
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
+        ui.on_panel_activate_highlighted(move || {
+            sync_after(
+                &weak,
+                &vm,
+                LauncherViewModel::activate_highlighted_panel_row,
+            );
+        });
+
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
+        ui.on_panel_adjust_highlighted(move |delta| {
+            sync_after(&weak, &vm, |model| {
+                model.adjust_highlighted_panel_row(delta)
+            });
+        });
+
+        let audio_controller_for_press = Arc::clone(&audio_controller);
+        ui.on_hold_to_talk_pressed(move || {
+            // Without a running audio entry controller (tests, or audio
+            // disabled in config) the button has nothing to drive.
+            if let Some(controller) = audio_controller_for_press
                 .lock()
-                .expect("launcher view model mutex poisoned")
-                .dismiss_autocomplete();
-            if let Some(ui) = weak_for_autocomplete_dismiss.upgrade() {
-                sync_view_model_to_ui(
-                    &ui,
-                    &view_model_for_autocomplete_dismiss
-                        .lock()
-                        .expect("launcher view model mutex poisoned"),
-                );
+                .expect("audio controller mutex poisoned")
+                .clone()
+            {
+                controller.send(AudioEntryCommand::HoldToTalkPressed);
             }
         });
 
-        let weak_for_filter = ui.as_weak();
-        let view_model_for_filter = Arc::clone(&view_model);
-        ui.on_agent_filter_changed(move |filter| {
-            view_model_for_filter
+        let audio_controller_for_release = Arc::clone(&audio_controller);
+        ui.on_hold_to_talk_released(move || {
+            if let Some(controller) = audio_controller_for_release
                 .lock()
-                .expect("launcher view model mutex poisoned")
-                .set_agent_filter(filter.as_str());
-            if let Some(ui) = weak_for_filter.upgrade() {
-                sync_view_model_to_ui(
-                    &ui,
-                    &view_model_for_filter.lock().expect("launcher view model mutex poisoned"),
-                );
+                .expect("audio controller mutex poisoned")
+                .clone()
+            {
+                controller.send(AudioEntryCommand::HoldToTalkReleased);
             }
         });
 
-        let weak_for_nav = ui.as_weak();
-        let view_model_for_nav = Arc::clone(&view_model);
-        ui.on_agent_navigate(move |delta| {
-            view_model_for_nav
-                .lock()
-                .expect("launcher view model mutex poisoned")
-                .navigate_agent(delta);
-            if let Some(ui) = weak_for_nav.upgrade() {
-                sync_view_model_to_ui(
-                    &ui,
-                    &view_model_for_nav.lock().expect("launcher view model mutex poisoned"),
-                );
-            }
+        ui.on_show_error_details(|| {
+            // TODO(launch-error-details): show the full failure (daemon
+            // startup output, RPC error chain, log path) behind the concise
+            // status-row message. specs/Slint-Tier1-Launcher-PRD.md "Coding
+            // Launch Behavior" requires a concise error with a retry path;
+            // the detail view is not specified yet. Until then the button is
+            // inert.
         });
 
-        let weak_for_add = ui.as_weak();
-        let view_model_for_add = Arc::clone(&view_model);
-        ui.on_agent_add_highlighted(move || {
-            view_model_for_add
-                .lock()
-                .expect("launcher view model mutex poisoned")
-                .add_highlighted_agent();
-            if let Some(ui) = weak_for_add.upgrade() {
-                sync_view_model_to_ui(
-                    &ui,
-                    &view_model_for_add.lock().expect("launcher view model mutex poisoned"),
-                );
-            }
-        });
-
-        let weak_for_adjust = ui.as_weak();
-        let view_model_for_adjust = Arc::clone(&view_model);
-        ui.on_agent_adjust_highlighted_count(move |delta| {
-            view_model_for_adjust
-                .lock()
-                .expect("launcher view model mutex poisoned")
-                .adjust_highlighted_agent_count(delta);
-            if let Some(ui) = weak_for_adjust.upgrade() {
-                sync_view_model_to_ui(
-                    &ui,
-                    &view_model_for_adjust.lock().expect("launcher view model mutex poisoned"),
-                );
-            }
-        });
-
-        let weak_for_repo = ui.as_weak();
-        let view_model_for_repo = Arc::clone(&view_model);
-        ui.on_repo_selected(move |repo_id| {
-            view_model_for_repo
-                .lock()
-                .expect("launcher view model mutex poisoned")
-                .select_repo(repo_id.as_str());
-            if let Some(ui) = weak_for_repo.upgrade() {
-                sync_view_model_to_ui(
-                    &ui,
-                    &view_model_for_repo.lock().expect("launcher view model mutex poisoned"),
-                );
-            }
-        });
-
-        let weak_for_repo_nav = ui.as_weak();
-        let view_model_for_repo_nav = Arc::clone(&view_model);
-        ui.on_repo_navigate(move |delta| {
-            lock_view_model(&view_model_for_repo_nav).navigate_repo(delta);
-            if let Some(ui) = weak_for_repo_nav.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_repo_nav));
-            }
-        });
-
-        let weak_for_branch = ui.as_weak();
-        let view_model_for_branch = Arc::clone(&view_model);
-        ui.on_branch_selected(move |branch_id| {
-            view_model_for_branch
-                .lock()
-                .expect("launcher view model mutex poisoned")
-                .select_branch(branch_id.as_str());
-            if let Some(ui) = weak_for_branch.upgrade() {
-                sync_view_model_to_ui(
-                    &ui,
-                    &view_model_for_branch.lock().expect("launcher view model mutex poisoned"),
-                );
-            }
-        });
-
-        let weak_for_branch_nav = ui.as_weak();
-        let view_model_for_branch_nav = Arc::clone(&view_model);
-        ui.on_branch_navigate(move |delta| {
-            lock_view_model(&view_model_for_branch_nav).navigate_branch(delta);
-            if let Some(ui) = weak_for_branch_nav.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_branch_nav));
-            }
-        });
-
-        let weak_for_advanced_open = ui.as_weak();
-        let view_model_for_advanced_open = Arc::clone(&view_model);
-        ui.on_advanced_open(move || {
-            lock_view_model(&view_model_for_advanced_open).show_advanced_options();
-            if let Some(ui) = weak_for_advanced_open.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_advanced_open));
-                ui.invoke_focus_advanced_context_for_test();
-            }
-        });
-
-        let weak_for_advanced_close = ui.as_weak();
-        let view_model_for_advanced_close = Arc::clone(&view_model);
-        ui.on_advanced_close(move || {
-            lock_view_model(&view_model_for_advanced_close).hide_advanced_options();
-            if let Some(ui) = weak_for_advanced_close.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_advanced_close));
-            }
-        });
-
-        let weak_for_split = ui.as_weak();
-        let view_model_for_split = Arc::clone(&view_model);
-        ui.on_advanced_cycle_split(move || {
-            lock_view_model(&view_model_for_split).cycle_split_mode();
-            if let Some(ui) = weak_for_split.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_split));
-            }
-        });
-
-        let weak_for_workspace = ui.as_weak();
-        let view_model_for_workspace = Arc::clone(&view_model);
-        ui.on_advanced_cycle_workspace(move || {
-            lock_view_model(&view_model_for_workspace).cycle_workspace_mode();
-            if let Some(ui) = weak_for_workspace.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_workspace));
-            }
-        });
-
-        let weak_for_timeout = ui.as_weak();
-        let view_model_for_timeout = Arc::clone(&view_model);
-        ui.on_advanced_timeout_adjust(move |delta| {
-            lock_view_model(&view_model_for_timeout).adjust_timeout_minutes(delta);
-            if let Some(ui) = weak_for_timeout.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_timeout));
-            }
-        });
-
-        let weak_for_record = ui.as_weak();
-        let view_model_for_record = Arc::clone(&view_model);
-        ui.on_advanced_record_mode_changed(move |enabled| {
-            lock_view_model(&view_model_for_record).set_record_mode(enabled);
-            if let Some(ui) = weak_for_record.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_record));
-            }
-        });
-
-        let weak_for_delivery = ui.as_weak();
-        let view_model_for_delivery = Arc::clone(&view_model);
-        ui.on_advanced_cycle_delivery(move || {
-            lock_view_model(&view_model_for_delivery).cycle_delivery();
-            if let Some(ui) = weak_for_delivery.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_delivery));
-            }
-        });
-
-        let weak_for_web_search = ui.as_weak();
-        let view_model_for_web_search = Arc::clone(&view_model);
-        ui.on_advanced_web_search_changed(move |enabled| {
-            lock_view_model(&view_model_for_web_search).set_allow_web_search(enabled);
-            if let Some(ui) = weak_for_web_search.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_web_search));
-            }
-        });
-
-        let weak_for_network = ui.as_weak();
-        let view_model_for_network = Arc::clone(&view_model);
-        ui.on_advanced_network_changed(move |enabled| {
-            lock_view_model(&view_model_for_network).set_allow_network(enabled);
-            if let Some(ui) = weak_for_network.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_network));
-            }
-        });
-
-        let weak_for_containers = ui.as_weak();
-        let view_model_for_containers = Arc::clone(&view_model);
-        ui.on_advanced_containers_changed(move |enabled| {
-            lock_view_model(&view_model_for_containers).set_allow_containers(enabled);
-            if let Some(ui) = weak_for_containers.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_containers));
-            }
-        });
-
-        let weak_for_context = ui.as_weak();
-        let view_model_for_context = Arc::clone(&view_model);
-        ui.on_advanced_context_summary_changed(move |value| {
-            lock_view_model(&view_model_for_context).set_context_summary(value.as_str());
-            if let Some(ui) = weak_for_context.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_context));
-            }
-        });
-
-        let weak_for_attachments = ui.as_weak();
-        let view_model_for_attachments = Arc::clone(&view_model);
-        ui.on_advanced_attachments_changed(move |value| {
-            lock_view_model(&view_model_for_attachments).set_attachments(value.as_str());
-            if let Some(ui) = weak_for_attachments.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_attachments));
-            }
-        });
-
-        let weak_for_chat_service = ui.as_weak();
-        let view_model_for_chat_service = Arc::clone(&view_model);
-        ui.on_chat_service_selected(move |service_id| {
-            lock_view_model(&view_model_for_chat_service).toggle_chat_service(service_id.as_str());
-            if let Some(ui) = weak_for_chat_service.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_service));
-            }
-        });
-
-        let weak_for_chat_service_nav = ui.as_weak();
-        let view_model_for_chat_service_nav = Arc::clone(&view_model);
-        ui.on_chat_service_navigate(move |delta| {
-            lock_view_model(&view_model_for_chat_service_nav).navigate_chat_service(delta);
-            if let Some(ui) = weak_for_chat_service_nav.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_service_nav));
-                ui.set_chat_service_focus_visible(true);
-            }
-        });
-
-        let weak_for_chat_service_toggle = ui.as_weak();
-        let view_model_for_chat_service_toggle = Arc::clone(&view_model);
-        ui.on_chat_service_toggle_highlighted(move || {
-            lock_view_model(&view_model_for_chat_service_toggle).toggle_highlighted_chat_service();
-            if let Some(ui) = weak_for_chat_service_toggle.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_service_toggle));
-                ui.set_chat_service_focus_visible(true);
-            }
-        });
-
-        let weak_for_chat_profile = ui.as_weak();
-        let view_model_for_chat_profile = Arc::clone(&view_model);
-        ui.on_chat_profile_selected(move |profile_id| {
-            lock_view_model(&view_model_for_chat_profile)
-                .select_browser_profile(profile_id.as_str());
-            if let Some(ui) = weak_for_chat_profile.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_profile));
-            }
-        });
-
-        let weak_for_chat_profile_nav = ui.as_weak();
-        let view_model_for_chat_profile_nav = Arc::clone(&view_model);
-        ui.on_chat_profile_navigate(move |delta| {
-            lock_view_model(&view_model_for_chat_profile_nav).navigate_browser_profile(delta);
-            if let Some(ui) = weak_for_chat_profile_nav.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_profile_nav));
-            }
-        });
-
-        let weak_for_chat_research = ui.as_weak();
-        let view_model_for_chat_research = Arc::clone(&view_model);
-        ui.on_chat_deep_research_changed(move |enabled| {
-            lock_view_model(&view_model_for_chat_research).set_chat_deep_research(enabled);
-            if let Some(ui) = weak_for_chat_research.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_research));
-            }
-        });
-
-        let weak_for_chat_think = ui.as_weak();
-        let view_model_for_chat_think = Arc::clone(&view_model);
-        ui.on_chat_deep_think_changed(move |enabled| {
-            lock_view_model(&view_model_for_chat_think).set_chat_deep_think(enabled);
-            if let Some(ui) = weak_for_chat_think.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_think));
-            }
-        });
-
-        let weak_for_chat_streaming = ui.as_weak();
-        let view_model_for_chat_streaming = Arc::clone(&view_model);
-        ui.on_chat_streaming_changed(move |enabled| {
-            lock_view_model(&view_model_for_chat_streaming).set_chat_streaming(enabled);
-            if let Some(ui) = weak_for_chat_streaming.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_streaming));
-            }
-        });
-
-        let weak_for_chat_timeout = ui.as_weak();
-        let view_model_for_chat_timeout = Arc::clone(&view_model);
-        ui.on_chat_timeout_adjust(move |delta| {
-            lock_view_model(&view_model_for_chat_timeout).adjust_chat_timeout_minutes(delta);
-            if let Some(ui) = weak_for_chat_timeout.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_timeout));
-            }
-        });
-
-        let weak_for_chat_results = ui.as_weak();
-        let view_model_for_chat_results = Arc::clone(&view_model);
-        ui.on_chat_cycle_result_handling(move || {
-            lock_view_model(&view_model_for_chat_results).cycle_chat_result_handling();
-            if let Some(ui) = weak_for_chat_results.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_chat_results));
-            }
-        });
-
-        let weak_for_stop_audio = ui.as_weak();
-        let view_model_for_stop_audio = Arc::clone(&view_model);
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
         let audio_controller_for_stop = Arc::clone(&audio_controller);
         ui.on_desktop_stop_audio(move || {
             if let Some(controller) = audio_controller_for_stop
@@ -1146,29 +923,21 @@ impl LauncherController {
             {
                 controller.send(AudioEntryCommand::StopAudioCapture);
             }
-            lock_view_model(&view_model_for_stop_audio).stop_desktop_audio_capture();
-            if let Some(ui) = weak_for_stop_audio.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_stop_audio));
-            }
+            sync_after(&weak, &vm, LauncherViewModel::stop_desktop_audio_capture);
         });
 
-        let weak_for_stop_screen = ui.as_weak();
-        let view_model_for_stop_screen = Arc::clone(&view_model);
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
         ui.on_desktop_stop_screen_context(move || {
-            lock_view_model(&view_model_for_stop_screen).stop_desktop_screen_context();
-            if let Some(ui) = weak_for_stop_screen.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_stop_screen));
-            }
+            sync_after(&weak, &vm, LauncherViewModel::stop_desktop_screen_context);
         });
 
-        let weak_for_delete_artifact = ui.as_weak();
-        let view_model_for_delete_artifact = Arc::clone(&view_model);
+        let weak = ui.as_weak();
+        let vm = Arc::clone(&view_model);
         ui.on_desktop_delete_artifact(move |artifact_id| {
-            lock_view_model(&view_model_for_delete_artifact)
-                .delete_desktop_capture_artifact(artifact_id.as_str());
-            if let Some(ui) = weak_for_delete_artifact.upgrade() {
-                sync_view_model_to_ui(&ui, &lock_view_model(&view_model_for_delete_artifact));
-            }
+            sync_after(&weak, &vm, |model| {
+                model.delete_desktop_capture_artifact(artifact_id.as_str());
+            });
         });
 
         Ok(Self {
@@ -1307,6 +1076,9 @@ impl LauncherController {
     #[doc(hidden)]
     pub fn set_prompt_text_for_test(&self, prompt: &str) {
         self.ui.set_prompt_text(prompt.into());
+        let mut view_model = lock_view_model(&self.view_model);
+        view_model.update_prompt_autocomplete(prompt);
+        sync_view_model_to_ui(&self.ui, &view_model);
     }
 
     #[doc(hidden)]
@@ -1325,6 +1097,11 @@ impl LauncherController {
     }
 
     #[doc(hidden)]
+    pub fn invoke_autocomplete_adjust_count_for_test(&self, delta: i32) -> bool {
+        self.ui.invoke_autocomplete_adjust_count(delta)
+    }
+
+    #[doc(hidden)]
     pub fn invoke_autocomplete_accept_for_test(&self, prompt: &str) -> String {
         self.ui.invoke_autocomplete_accept(prompt.into()).to_string()
     }
@@ -1338,101 +1115,155 @@ impl LauncherController {
     }
 
     #[doc(hidden)]
+    pub fn autocomplete_rows_for_test(&self) -> Vec<(String, String, bool)> {
+        collect_model(self.ui.get_autocomplete_rows())
+            .into_iter()
+            .map(|row| (row.label.to_string(), row.kind.to_string(), row.highlighted))
+            .collect()
+    }
+
+    #[doc(hidden)]
     pub fn autocomplete_visible_for_test(&self) -> bool {
         self.ui.get_autocomplete_visible()
     }
 
     #[doc(hidden)]
     pub fn autocomplete_ghost_text_for_test(&self) -> String {
-        self.ui.get_autocomplete_ghost_text().to_string()
+        let prompt = self.ui.get_prompt_text();
+        lock_view_model(&self.view_model).autocomplete_ghost_text(prompt.as_str())
     }
 
     #[doc(hidden)]
-    pub fn invoke_agent_filter_changed_for_test(&self, filter: &str) {
-        self.ui.invoke_agent_filter_changed(filter.into());
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_agent_navigate_for_test(&self, delta: i32) {
-        self.ui.invoke_agent_navigate(delta);
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_agent_add_highlighted_for_test(&self) {
-        self.ui.invoke_agent_add_highlighted();
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_agent_adjust_highlighted_count_for_test(&self, delta: i32) {
-        self.ui.invoke_agent_adjust_highlighted_count(delta);
-    }
-
-    #[doc(hidden)]
-    pub fn agent_row_ids_for_test(&self) -> Vec<String> {
-        collect_model(self.ui.get_agent_rows())
+    pub fn mention_chips_for_test(&self) -> Vec<(String, String)> {
+        collect_model(self.ui.get_mention_chips())
             .into_iter()
-            .map(|agent| agent.id.to_string())
+            .map(|chip| (chip.kind.to_string(), chip.label.to_string()))
             .collect()
     }
 
     #[doc(hidden)]
-    pub fn selected_agent_badges_for_test(&self) -> Vec<(String, i32)> {
-        collect_model(self.ui.get_selected_agent_badges())
+    pub fn invoke_mention_remove_for_test(&self, index: i32) -> String {
+        let next = self.ui.invoke_mention_remove(index);
+        self.ui.set_prompt_text(next.clone());
+        next.to_string()
+    }
+
+    /// `(agents, agents_from_prompt, services, services_from_prompt, profile)`.
+    #[doc(hidden)]
+    pub fn toolbar_summary_for_test(&self) -> (String, bool, String, bool, String) {
+        let (agents, agents_from_prompt) = lock_view_model(&self.view_model).agent_summary();
+        (
+            agents,
+            agents_from_prompt,
+            self.ui.get_service_summary().to_string(),
+            self.ui.get_service_summary_from_prompt(),
+            self.ui.get_profile_label().to_string(),
+        )
+    }
+
+    /// `(workspace, manager model)` shown in the task-mode toolbar.
+    #[doc(hidden)]
+    pub fn task_toolbar_for_test(&self) -> (String, String) {
+        (
+            self.ui.get_workspace_label().to_string(),
+            self.ui.get_manager_label().to_string(),
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_hold_to_talk_for_test(&self, pressed: bool) {
+        if pressed {
+            self.ui.invoke_hold_to_talk_pressed();
+        } else {
+            self.ui.invoke_hold_to_talk_released();
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_panel_toggle_for_test(&self, kind: &str) {
+        self.ui.invoke_panel_toggle(kind.into());
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_panel_navigate_for_test(&self, delta: i32) {
+        self.ui.invoke_panel_navigate(delta);
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_panel_activate_for_test(&self, id: &str) {
+        self.ui.invoke_panel_activate(id.into());
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_panel_adjust_for_test(&self, id: &str, delta: i32) {
+        self.ui.invoke_panel_adjust(id.into(), delta);
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_panel_activate_highlighted_for_test(&self) {
+        self.ui.invoke_panel_activate_highlighted();
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_panel_adjust_highlighted_for_test(&self, delta: i32) {
+        self.ui.invoke_panel_adjust_highlighted(delta);
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_panel_back_for_test(&self) {
+        self.ui.invoke_panel_back();
+    }
+
+    #[doc(hidden)]
+    pub fn invoke_panel_close_for_test(&self) {
+        self.ui.invoke_panel_close();
+    }
+
+    #[doc(hidden)]
+    pub fn focus_panel_for_test(&self) {
+        self.ui.invoke_focus_panel_for_test();
+    }
+
+    #[doc(hidden)]
+    pub fn panel_kind_for_test(&self) -> String {
+        self.ui.get_panel_kind().to_string()
+    }
+
+    /// `(id, value, checked, enabled, highlighted)` for each panel row.
+    #[doc(hidden)]
+    pub fn panel_rows_for_test(&self) -> Vec<(String, String, bool, bool, bool)> {
+        collect_model(self.ui.get_panel_rows())
             .into_iter()
-            .map(|agent| (agent.id.to_string(), agent.count))
+            .map(|row| {
+                (
+                    row.id.to_string(),
+                    row.value.to_string(),
+                    row.checked,
+                    row.enabled,
+                    row.highlighted,
+                )
+            })
             .collect()
     }
 
     #[doc(hidden)]
-    pub fn invoke_repo_selected_for_test(&self, repo_id: &str) {
-        self.ui.invoke_repo_selected(repo_id.into());
+    pub fn selected_repo_for_test(&self) -> String {
+        lock_view_model(&self.view_model).selected_repo_id().to_owned()
     }
 
     #[doc(hidden)]
-    pub fn invoke_repo_navigate_for_test(&self, delta: i32) {
-        self.ui.invoke_repo_navigate(delta);
+    pub fn selected_branch_for_test(&self) -> String {
+        lock_view_model(&self.view_model).selected_branch_id().to_owned()
     }
 
     #[doc(hidden)]
-    pub fn invoke_branch_selected_for_test(&self, branch_id: &str) {
-        self.ui.invoke_branch_selected(branch_id.into());
+    pub fn advanced_options_for_test(&self) -> AdvancedOptions {
+        lock_view_model(&self.view_model).advanced_options().clone()
     }
 
     #[doc(hidden)]
-    pub fn invoke_branch_navigate_for_test(&self, delta: i32) {
-        self.ui.invoke_branch_navigate(delta);
-    }
-
-    #[doc(hidden)]
-    pub fn selected_repo_for_test(&self) -> Option<String> {
-        collect_model(self.ui.get_repo_options())
-            .into_iter()
-            .find(|repo| repo.selected)
-            .map(|repo| repo.id.to_string())
-    }
-
-    #[doc(hidden)]
-    pub fn selected_branch_for_test(&self) -> Option<String> {
-        collect_model(self.ui.get_branch_options())
-            .into_iter()
-            .find(|branch| branch.selected)
-            .map(|branch| branch.id.to_string())
-    }
-
-    #[doc(hidden)]
-    pub fn selected_repo_validation_for_test(&self) -> Option<String> {
-        collect_model(self.ui.get_repo_options())
-            .into_iter()
-            .find(|repo| repo.selected)
-            .map(|repo| repo.validation_state.to_string())
-    }
-
-    #[doc(hidden)]
-    pub fn selected_branch_validation_for_test(&self) -> Option<String> {
-        collect_model(self.ui.get_branch_options())
-            .into_iter()
-            .find(|branch| branch.selected)
-            .map(|branch| branch.validation_state.to_string())
+    pub fn chat_options_for_test(&self) -> ChatOptions {
+        lock_view_model(&self.view_model).chat_options().clone()
     }
 
     #[doc(hidden)]
@@ -1441,122 +1272,13 @@ impl LauncherController {
     }
 
     #[doc(hidden)]
-    pub fn invoke_advanced_open_for_test(&self) {
-        self.ui.invoke_advanced_open();
+    pub fn submission_retryable_for_test(&self) -> bool {
+        self.ui.get_submission_retryable()
     }
 
     #[doc(hidden)]
-    pub fn invoke_advanced_cycle_split_for_test(&self) {
-        self.ui.invoke_advanced_cycle_split();
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_advanced_cycle_workspace_for_test(&self) {
-        self.ui.invoke_advanced_cycle_workspace();
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_advanced_timeout_adjust_for_test(&self, delta: i32) {
-        self.ui.invoke_advanced_timeout_adjust(delta);
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_advanced_record_mode_changed_for_test(&self, enabled: bool) {
-        self.ui.invoke_advanced_record_mode_changed(enabled);
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_advanced_cycle_delivery_for_test(&self) {
-        self.ui.invoke_advanced_cycle_delivery();
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_advanced_web_search_changed_for_test(&self, enabled: bool) {
-        self.ui.invoke_advanced_web_search_changed(enabled);
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_advanced_network_changed_for_test(&self, enabled: bool) {
-        self.ui.invoke_advanced_network_changed(enabled);
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_advanced_containers_changed_for_test(&self, enabled: bool) {
-        self.ui.invoke_advanced_containers_changed(enabled);
-    }
-
-    #[doc(hidden)]
-    pub fn set_advanced_context_summary_for_test(&self, value: &str) {
-        self.ui.set_advanced_context_summary(value.into());
-        self.ui.invoke_advanced_context_summary_changed(value.into());
-    }
-
-    #[doc(hidden)]
-    pub fn set_advanced_attachments_for_test(&self, value: &str) {
-        self.ui.set_advanced_attachments(value.into());
-        self.ui.invoke_advanced_attachments_changed(value.into());
-    }
-
-    #[doc(hidden)]
-    pub fn advanced_summary_for_test(
-        &self,
-    ) -> (bool, String, String, i32, bool, String, bool, bool, bool) {
-        (
-            self.ui.get_advanced_visible(),
-            self.ui.get_advanced_split_label().to_string(),
-            self.ui.get_advanced_workspace_label().to_string(),
-            self.ui.get_advanced_timeout_minutes(),
-            self.ui.get_advanced_record_mode(),
-            self.ui.get_advanced_delivery_label().to_string(),
-            self.ui.get_advanced_allow_web_search(),
-            self.ui.get_advanced_allow_network(),
-            self.ui.get_advanced_allow_containers(),
-        )
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_chat_service_navigate_for_test(&self, delta: i32) {
-        self.ui.invoke_chat_service_navigate(delta);
-    }
-
-    #[doc(hidden)]
-    pub fn focus_chat_service_selector_for_test(&self) {
-        self.ui.invoke_focus_chat_service_selector_for_test();
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_chat_service_toggle_highlighted_for_test(&self) {
-        self.ui.invoke_chat_service_toggle_highlighted();
-    }
-
-    #[doc(hidden)]
-    pub fn invoke_chat_profile_navigate_for_test(&self, delta: i32) {
-        self.ui.invoke_chat_profile_navigate(delta);
-    }
-
-    #[doc(hidden)]
-    pub fn selected_chat_services_for_test(&self) -> Vec<String> {
-        collect_model(self.ui.get_chat_service_rows())
-            .into_iter()
-            .filter(|service| service.selected)
-            .map(|service| service.id.to_string())
-            .collect()
-    }
-
-    #[doc(hidden)]
-    pub fn highlighted_chat_service_for_test(&self) -> Option<String> {
-        collect_model(self.ui.get_chat_service_rows())
-            .into_iter()
-            .find(|service| service.highlighted)
-            .map(|service| service.id.to_string())
-    }
-
-    #[doc(hidden)]
-    pub fn selected_chat_profile_for_test(&self) -> Option<String> {
-        collect_model(self.ui.get_chat_profile_options())
-            .into_iter()
-            .find(|profile| profile.selected)
-            .map(|profile| profile.id.to_string())
+    pub fn window_logical_height_for_test(&self) -> f32 {
+        self.ui.get_preferred_window_height()
     }
 
     #[doc(hidden)]
@@ -1672,80 +1394,64 @@ impl LauncherController {
     }
 }
 
+/// Fraction of the monitor height above the composer's top edge. The window
+/// grows downward with its content, so it starts high, like other launchers.
+const LAUNCHER_TOP_FRACTION: f64 = 0.2;
+
+/// Center the composer horizontally and pin its top edge near the top of the
+/// monitor, so growing content (autocomplete, panels) has room below.
+/// Wayland compositors ignore client positioning; there the compositor
+/// decides.
+fn place_launcher_window(window: &slint::Window) {
+    use slint::winit_030::{WinitWindowAccessor, winit::dpi::LogicalPosition};
+
+    window.with_winit_window(|winit_window| {
+        let Some(monitor) =
+            winit_window.current_monitor().or_else(|| winit_window.primary_monitor())
+        else {
+            return;
+        };
+        let scale = monitor.scale_factor();
+        let origin = monitor.position().to_logical::<f64>(scale);
+        let size = monitor.size().to_logical::<f64>(scale);
+        let x = origin.x + (size.width - DEFAULT_WINDOW_WIDTH as f64) / 2.0;
+        let y = origin.y + size.height * LAUNCHER_TOP_FRACTION;
+        winit_window.set_outer_position(LogicalPosition::new(x, y));
+    });
+}
+
 fn configure_launcher_visuals(ui: &LauncherWindow) {
     let visual_config = launcher_visual_config();
     ui.set_launcher_font_family(visual_config.font_family.into());
-    ui.window().set_size(slint::LogicalSize::new(
-        visual_config.logical_width as f32,
-        visual_config.logical_height as f32,
-    ));
+    // The window follows the system appearance; AH_TIER1_THEME=dark|light
+    // pins it.
+    if let Ok(theme) = env::var("AH_TIER1_THEME") {
+        ui.global::<Theme>().set_override(theme.into());
+    }
 }
 
 fn sync_view_model_to_ui(ui: &LauncherWindow, view_model: &LauncherViewModel) {
     ui.set_launcher_mode(view_model.launcher_mode().as_str().into());
-    ui.set_agent_filter(view_model.agent_filter().into());
-    ui.set_agent_rows(to_model(
-        view_model.agent_options().into_iter().map(to_agent_row).collect(),
-    ));
-    ui.set_selected_agent_badges(to_model(
-        view_model
-            .selected_agent_badges()
-            .into_iter()
-            .map(to_selected_agent_badge)
-            .collect(),
-    ));
-    ui.set_selected_agent_summary(view_model.selected_agent_summary().into());
-    ui.set_repo_options(to_model(
-        view_model.repo_options().into_iter().map(to_selector_option).collect(),
-    ));
-    ui.set_branch_options(to_model(
-        view_model.branch_options().into_iter().map(to_selector_option).collect(),
-    ));
     ui.set_autocomplete_visible(view_model.autocomplete_visible());
     ui.set_autocomplete_rows(to_model(
         view_model.autocomplete_options().into_iter().map(to_autocomplete_row).collect(),
     ));
-    ui.set_autocomplete_ghost_text(
-        view_model.autocomplete_ghost_text(ui.get_prompt_text().as_str()).into(),
-    );
-    let advanced = view_model.advanced_options();
-    ui.set_advanced_visible(view_model.advanced_options_visible());
-    ui.set_advanced_split_label(advanced.split_mode.label().into());
-    ui.set_advanced_workspace_label(advanced.workspace_mode.label().into());
-    ui.set_advanced_timeout_minutes(advanced.timeout_minutes);
-    ui.set_advanced_record_mode(advanced.record_mode);
-    ui.set_advanced_delivery_label(advanced.delivery.label().into());
-    ui.set_advanced_allow_web_search(advanced.allow_web_search);
-    ui.set_advanced_allow_network(advanced.allow_network);
-    ui.set_advanced_allow_containers(advanced.allow_containers);
-    ui.set_advanced_context_summary(advanced.context_summary.clone().into());
-    ui.set_advanced_attachments(advanced.attachments.clone().into());
-    ui.set_chat_service_rows(to_model(
-        view_model.chat_service_options().into_iter().map(to_chat_service_row).collect(),
+    ui.set_mention_chips(to_model(
+        view_model.mention_chips().into_iter().map(to_mention_chip).collect(),
     ));
-    ui.set_chat_profile_options(to_model(
-        view_model
-            .browser_profile_options()
-            .into_iter()
-            .map(to_selector_option)
-            .collect(),
+    ui.set_workspace_label(view_model.workspace_label().into());
+    ui.set_manager_label(view_model.manager_model_label().into());
+    let (service_summary, services_from_prompt) = view_model.service_summary();
+    ui.set_service_summary(service_summary.into());
+    ui.set_service_summary_from_prompt(services_from_prompt);
+    ui.set_profile_label(view_model.profile_label().into());
+    ui.set_panel_kind(view_model.panel().map(LauncherPanel::as_str).unwrap_or_default().into());
+    ui.set_panel_title(view_model.panel_title().into());
+    ui.set_panel_can_back(view_model.panel_can_go_back());
+    ui.set_panel_footer(view_model.panel_footer().into());
+    ui.set_panel_rows(to_model(
+        view_model.panel_rows().into_iter().map(to_panel_row).collect(),
     ));
-    let chat = view_model.chat_options();
-    let research_supported = view_model.chat_deep_research_supported();
-    let think_supported = view_model.chat_deep_think_supported();
-    let streaming_supported = view_model.chat_streaming_supported();
-    ui.set_chat_deep_research(chat.deep_research && research_supported);
-    ui.set_chat_deep_research_supported(research_supported);
-    ui.set_chat_deep_think(chat.deep_think && think_supported);
-    ui.set_chat_deep_think_supported(think_supported);
-    ui.set_chat_streaming(chat.streaming && streaming_supported);
-    ui.set_chat_streaming_supported(streaming_supported);
-    ui.set_chat_launch_wired(view_model.chat_launch_wired());
-    ui.set_chat_service_focus_visible(false);
-    ui.set_chat_timeout_minutes(chat.timeout_minutes);
-    ui.set_chat_result_handling_label(chat.result_handling.label().into());
-    ui.set_chat_capability_summary(view_model.chat_capability_summary().into());
-    ui.set_chat_fanout_summary(view_model.chat_fanout_summary().into());
     ui.set_desktop_audio_mode_label(view_model.desktop_audio_mode().label().into());
     ui.set_desktop_audio_state_label(view_model.desktop_audio_state().label().into());
     ui.set_desktop_audio_state_tone(view_model.desktop_audio_state().tone().into());
@@ -1768,9 +1474,25 @@ fn sync_view_model_to_ui(ui: &LauncherWindow, view_model: &LauncherViewModel) {
             .collect(),
     ));
     ui.set_submission_error(view_model.launch_error().unwrap_or_default().into());
+    ui.set_submission_retryable(view_model.launch_error_retryable());
     ui.set_submission_notice(view_model.launch_notice().unwrap_or_default().into());
     ui.set_submission_notice_tone(view_model.launch_notice_tone().into());
     ui.set_submitting(view_model.submitting());
+}
+
+/// Apply a view-model change from a UI callback and push the result back to
+/// the window.
+fn sync_after<R>(
+    weak: &slint::Weak<LauncherWindow>,
+    view_model: &Arc<Mutex<LauncherViewModel>>,
+    update: impl FnOnce(&mut LauncherViewModel) -> R,
+) -> R {
+    let mut view_model = lock_view_model(view_model);
+    let result = update(&mut view_model);
+    if let Some(ui) = weak.upgrade() {
+        sync_view_model_to_ui(&ui, &view_model);
+    }
+    result
 }
 
 fn lock_view_model(
@@ -1806,8 +1528,12 @@ fn complete_submission(
         {
             let mut view_model = lock_view_model(&view_model);
             match &result {
-                Ok(()) => view_model.mark_submission_succeeded(),
-                Err(err) => view_model.mark_submission_failed(err.clone()),
+                Ok(()) => {
+                    view_model.mark_submission_succeeded();
+                    view_model.update_prompt_autocomplete("");
+                    ui.set_prompt_text(SharedString::new());
+                }
+                Err(err) => view_model.mark_launch_failed(err.clone()),
             }
             sync_view_model_to_ui(&ui, &view_model);
         }
@@ -1948,59 +1674,35 @@ fn collect_model<T: Clone + 'static>(model: ModelRc<T>) -> Vec<T> {
     (0..model.row_count()).filter_map(|index| model.row_data(index)).collect()
 }
 
-fn to_agent_row(agent: AgentOptionView) -> AgentRow {
-    AgentRow {
-        id: shared(agent.id),
-        name: shared(agent.name),
-        detail: shared(agent.detail),
-        selected_count: agent.selected_count,
-        highlighted: agent.highlighted,
-    }
-}
-
-fn to_selected_agent_badge(agent: SelectedAgentView) -> SelectedAgentBadge {
-    SelectedAgentBadge {
-        id: shared(agent.id),
-        label: shared(agent.label),
-        count: agent.count,
-    }
-}
-
-fn to_selector_option(option: SelectorOptionView) -> SelectorOption {
-    SelectorOption {
-        id: shared(option.id),
-        label: shared(option.label),
-        detail: shared(option.detail),
-        selected: option.selected,
-        validation_state: shared(option.validation_state.as_str().to_owned()),
-    }
-}
-
 fn to_autocomplete_row(option: AutocompleteOptionView) -> AutocompleteRow {
     AutocompleteRow {
         label: shared(option.label),
         detail: shared(option.detail),
         replacement: shared(option.replacement),
-        kind: shared(option.kind.as_str().to_owned()),
+        kind: option.kind.as_str().into(),
+        kind_label: option.kind.label().into(),
         highlighted: option.highlighted,
     }
 }
 
-fn to_chat_service_row(option: ChatServiceOptionView) -> ChatServiceRow {
-    ChatServiceRow {
-        id: shared(option.id),
-        name: shared(option.name),
-        detail: shared(option.detail),
-        selected: option.selected,
-        availability_state: shared(option.availability.as_str().to_owned()),
-        capability_detail: shared(option.capability_detail),
-        supports_research: option.supports_deep_research,
-        supports_think: option.supports_deep_think,
-        supports_streaming: option.supports_streaming,
-        launch_wired: option.launch_wired,
-        status_label: shared(option.status_label),
-        status_tone: shared(option.status_tone),
-        highlighted: option.highlighted,
+fn to_mention_chip(chip: MentionChipView) -> MentionChip {
+    MentionChip {
+        label: shared(chip.label),
+        kind: chip.kind.as_str().into(),
+    }
+}
+
+fn to_panel_row(row: PanelRowView) -> PanelRow {
+    PanelRow {
+        id: shared(row.id),
+        label: shared(row.label),
+        value: shared(row.value),
+        detail: shared(row.detail),
+        kind: row.kind.as_str().into(),
+        checked: row.checked,
+        enabled: row.enabled,
+        tone: row.tone.into(),
+        highlighted: row.highlighted,
     }
 }
 
@@ -2125,6 +1827,9 @@ fn apply_launcher_animation_effect(
             }
             configure_launcher_visuals(ui);
             if configure_native_window {
+                place_launcher_window(ui.window());
+            }
+            if configure_native_window {
                 if let Err(err) = native_window::configure_launcher_window(ui.window()) {
                     recover_hidden_after_animation_error(ui, visible, animation);
                     return Err(err);
@@ -2237,6 +1942,7 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::MeasureAudioFootprint { duration } => measure_audio_footprint(config, duration),
         Tier1Mode::MeasureTtfp { cycles, timeout } => measure_ttfp(config, cycles, timeout),
         Tier1Mode::CaptureVisuals { output_dir } => capture_visuals(output_dir),
+        Tier1Mode::Preview { scenario } => preview_scenario(&scenario),
         Tier1Mode::Install { binary_path } => install_autostart(binary_path),
         Tier1Mode::Uninstall => uninstall_autostart(),
     }
@@ -2304,49 +2010,84 @@ struct VisualCaptureScenario {
 enum VisualCaptureScenarioKind {
     CodingEmpty,
     CodingFilled,
-    CodingError,
+    CodingAgentAutocomplete,
+    CodingFileAutocomplete,
+    CodingAgentsPanel,
+    CodingManagerPicker,
+    CodingOptions,
+    CodingRepositoryPicker,
     CodingLoading,
-    CodingSuccess,
     CodingDaemonFailure,
     CodingLongPrompt,
-    CodingAgentFocus,
-    CodingAdvanced,
+    CodingHoldToTalk,
     ChatEmpty,
     ChatFilled,
-    ChatLaunchReady,
+    ChatServiceAutocomplete,
+    ChatCapabilityAutocomplete,
+    ChatServicesPanel,
+    ChatOptions,
     ChatValidation,
-    ChatLoading,
-    ChatDraftReady,
-    ChatPartialFanout,
-    ChatServiceFocus,
-    ChatModeSwitchDraft,
     ChatUnsupportedCapability,
-    ChatUnavailable,
+    ChatPartialFanout,
 }
+
+/// Slugs written by `--capture-visuals`, one dark and one light PNG each.
+pub const VISUAL_CAPTURE_SLUGS: &[&str] = &[
+    "coding-empty",
+    "coding-filled",
+    "coding-agent-autocomplete",
+    "coding-file-autocomplete",
+    "coding-agents-panel",
+    "coding-manager-picker",
+    "coding-options",
+    "coding-repository-picker",
+    "coding-loading",
+    "coding-daemon-failure",
+    "coding-long-prompt",
+    "coding-hold-to-talk",
+    "chat-empty",
+    "chat-filled",
+    "chat-service-autocomplete",
+    "chat-capability-autocomplete",
+    "chat-services-panel",
+    "chat-options",
+    "chat-validation",
+    "chat-unsupported-capability",
+    "chat-partial-fanout",
+];
+
+const VISUAL_CAPTURE_THEMES: &[&str] = &["dark", "light"];
 
 fn capture_visuals(output_dir: PathBuf) -> anyhow::Result<()> {
     std::fs::create_dir_all(&output_dir)
         .with_context(|| format!("creating visual capture directory {}", output_dir.display()))?;
-
-    let scenarios = visual_capture_scenarios();
 
     let controller = LauncherController::new_for_test()?;
     controller.show()?;
     controller.ui.set_animation_duration(0);
     controller.ui.set_animation_opacity(1.0);
     controller.ui.set_animation_scale(1.0);
-    controller.ui.window().request_redraw();
 
     let backend = visual_capture_backend_label();
     let mut captured_paths = Vec::new();
-    for scenario in scenarios {
-        apply_visual_capture_scenario(&controller, scenario.kind)
-            .with_context(|| format!("applying visual capture scenario {}", scenario.slug))?;
-        controller.ui.window().request_redraw();
+    for theme in VISUAL_CAPTURE_THEMES {
+        controller.ui.global::<Theme>().set_override((*theme).into());
+        for scenario in visual_capture_scenarios() {
+            apply_visual_capture_scenario(&controller, scenario.kind)
+                .with_context(|| format!("applying visual capture scenario {}", scenario.slug))?;
+            settle_window_size(&controller)?;
+            controller.ui.window().request_redraw();
 
-        let path = output_dir.join(visual_capture_file_name(scenario.slug, backend));
-        write_window_snapshot(controller.ui.window(), &path)?;
-        captured_paths.push(path);
+            let height = controller.ui.get_preferred_window_height().round() as u32;
+            let path = output_dir.join(visual_capture_file_name(
+                scenario.slug,
+                height,
+                backend,
+                theme,
+            ));
+            write_window_snapshot(controller.ui.window(), &path)?;
+            captured_paths.push(path);
+        }
     }
 
     write_diagnostic(format_args!(
@@ -2359,131 +2100,117 @@ fn capture_visuals(output_dir: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn visual_capture_scenarios() -> VecDeque<VisualCaptureScenario> {
-    VecDeque::from([
-        VisualCaptureScenario {
-            slug: "coding-empty",
-            kind: VisualCaptureScenarioKind::CodingEmpty,
-        },
-        VisualCaptureScenario {
-            slug: "coding-filled",
-            kind: VisualCaptureScenarioKind::CodingFilled,
-        },
-        VisualCaptureScenario {
-            slug: "coding-error",
-            kind: VisualCaptureScenarioKind::CodingError,
-        },
-        VisualCaptureScenario {
-            slug: "coding-loading",
-            kind: VisualCaptureScenarioKind::CodingLoading,
-        },
-        VisualCaptureScenario {
-            slug: "coding-success",
-            kind: VisualCaptureScenarioKind::CodingSuccess,
-        },
-        VisualCaptureScenario {
-            slug: "coding-daemon-failure",
-            kind: VisualCaptureScenarioKind::CodingDaemonFailure,
-        },
-        VisualCaptureScenario {
-            slug: "coding-long-prompt",
-            kind: VisualCaptureScenarioKind::CodingLongPrompt,
-        },
-        VisualCaptureScenario {
-            slug: "coding-agent-focus",
-            kind: VisualCaptureScenarioKind::CodingAgentFocus,
-        },
-        VisualCaptureScenario {
-            slug: "coding-advanced",
-            kind: VisualCaptureScenarioKind::CodingAdvanced,
-        },
-        VisualCaptureScenario {
-            slug: "chat-empty",
-            kind: VisualCaptureScenarioKind::ChatEmpty,
-        },
-        VisualCaptureScenario {
-            slug: "chat-filled",
-            kind: VisualCaptureScenarioKind::ChatFilled,
-        },
-        VisualCaptureScenario {
-            slug: "chat-launch-ready",
-            kind: VisualCaptureScenarioKind::ChatLaunchReady,
-        },
-        VisualCaptureScenario {
-            slug: "chat-validation",
-            kind: VisualCaptureScenarioKind::ChatValidation,
-        },
-        VisualCaptureScenario {
-            slug: "chat-loading",
-            kind: VisualCaptureScenarioKind::ChatLoading,
-        },
-        VisualCaptureScenario {
-            slug: "chat-draft-ready",
-            kind: VisualCaptureScenarioKind::ChatDraftReady,
-        },
-        VisualCaptureScenario {
-            slug: "chat-partial-fanout",
-            kind: VisualCaptureScenarioKind::ChatPartialFanout,
-        },
-        VisualCaptureScenario {
-            slug: "chat-service-focus",
-            kind: VisualCaptureScenarioKind::ChatServiceFocus,
-        },
-        VisualCaptureScenario {
-            slug: "chat-mode-switch-draft",
-            kind: VisualCaptureScenarioKind::ChatModeSwitchDraft,
-        },
-        VisualCaptureScenario {
-            slug: "chat-unsupported-capability",
-            kind: VisualCaptureScenarioKind::ChatUnsupportedCapability,
-        },
-        VisualCaptureScenario {
-            slug: "chat-unavailable",
-            kind: VisualCaptureScenarioKind::ChatUnavailable,
-        },
-    ])
+fn preview_scenario(slug: &str) -> anyhow::Result<()> {
+    let scenario = visual_capture_scenarios()
+        .into_iter()
+        .find(|scenario| scenario.slug == slug)
+        .ok_or_else(|| {
+            anyhow!("unknown preview scenario {slug}; expected one of {VISUAL_CAPTURE_SLUGS:?}")
+        })?;
+    let controller = LauncherController::with_view_model_and_client(
+        LauncherViewModel::fixture(),
+        Arc::new(TestNoopLaunchClient),
+        false,
+        true,
+    )?;
+    // Keep the window up while it is inspected or screenshotted from another
+    // app; quit the process to close it.
+    controller.ui.on_request_hide(|| {});
+    // The native window handle exists only once the event loop runs.
+    let controller = std::rc::Rc::new(controller);
+    let shown = std::rc::Rc::clone(&controller);
+    let slug = slug.to_owned();
+    slint::Timer::single_shot(Duration::from_millis(300), move || {
+        let result =
+            shown.show().and_then(|()| apply_visual_capture_scenario(&shown, scenario.kind));
+        match result {
+            Ok(()) => write_diagnostic(format_args!("ah-tier1 preview: showing {slug}")),
+            Err(err) => {
+                write_diagnostic(format_args!("ah-tier1 preview failed: {err:#}"));
+                let _ = slint::quit_event_loop();
+            }
+        }
+    });
+    slint::run_event_loop_until_quit().context("Slint event loop failed")?;
+    drop(controller);
+    Ok(())
 }
 
-fn visual_capture_file_name(slug: &str, backend: &str) -> String {
-    format!(
-        "slint-{}-{}x{}-{}-dark.png",
-        slug, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT, backend
-    )
+/// The platform window follows the composer's height constraints on the next
+/// event-loop turn; capture runs without one, so apply the size directly.
+fn settle_window_size(controller: &LauncherController) -> anyhow::Result<()> {
+    controller.ui.window().set_size(slint::LogicalSize::new(
+        DEFAULT_WINDOW_WIDTH as f32,
+        controller.ui.get_preferred_window_height(),
+    ));
+    Ok(())
+}
+
+fn visual_capture_scenarios() -> Vec<VisualCaptureScenario> {
+    use VisualCaptureScenarioKind as Kind;
+    let kinds = [
+        Kind::CodingEmpty,
+        Kind::CodingFilled,
+        Kind::CodingAgentAutocomplete,
+        Kind::CodingFileAutocomplete,
+        Kind::CodingAgentsPanel,
+        Kind::CodingManagerPicker,
+        Kind::CodingOptions,
+        Kind::CodingRepositoryPicker,
+        Kind::CodingLoading,
+        Kind::CodingDaemonFailure,
+        Kind::CodingLongPrompt,
+        Kind::CodingHoldToTalk,
+        Kind::ChatEmpty,
+        Kind::ChatFilled,
+        Kind::ChatServiceAutocomplete,
+        Kind::ChatCapabilityAutocomplete,
+        Kind::ChatServicesPanel,
+        Kind::ChatOptions,
+        Kind::ChatValidation,
+        Kind::ChatUnsupportedCapability,
+        Kind::ChatPartialFanout,
+    ];
+    VISUAL_CAPTURE_SLUGS
+        .iter()
+        .zip(kinds)
+        .map(|(slug, kind)| VisualCaptureScenario { slug, kind })
+        .collect()
+}
+
+fn visual_capture_file_name(slug: &str, height: u32, backend: &str, theme: &str) -> String {
+    format!("slint-{slug}-{DEFAULT_WINDOW_WIDTH}x{height}-{backend}-{theme}.png")
 }
 
 fn apply_visual_capture_scenario(
     controller: &LauncherController,
     kind: VisualCaptureScenarioKind,
 ) -> anyhow::Result<()> {
+    use VisualCaptureScenarioKind as Kind;
+    let filled_task = "Refactor the Tier-1 launcher capture path in @agent-harbor with @codex*3. Start from @crates/ah-tier1/src/lib.rs, then /test-rust";
+    let filled_chat = "@claude @chatgpt /research Which Rust GUI automation approach is safest for reviewing native Slint windows?";
     let prompt = match kind {
-        VisualCaptureScenarioKind::CodingEmpty
-        | VisualCaptureScenarioKind::CodingError
-        | VisualCaptureScenarioKind::ChatValidation
-        | VisualCaptureScenarioKind::ChatEmpty => "",
-        VisualCaptureScenarioKind::CodingFilled
-        | VisualCaptureScenarioKind::CodingLoading
-        | VisualCaptureScenarioKind::CodingSuccess
-        | VisualCaptureScenarioKind::CodingDaemonFailure
-        | VisualCaptureScenarioKind::CodingAgentFocus
-        | VisualCaptureScenarioKind::CodingAdvanced => {
-            "Refactor the Tier-1 launcher visual capture path, then run /test-rust and update @crates/ah-tier1/src/lib.rs"
+        Kind::CodingEmpty | Kind::ChatEmpty | Kind::CodingHoldToTalk => "",
+        Kind::CodingFilled
+        | Kind::CodingAgentsPanel
+        | Kind::CodingManagerPicker
+        | Kind::CodingOptions
+        | Kind::CodingRepositoryPicker
+        | Kind::CodingLoading
+        | Kind::CodingDaemonFailure => filled_task,
+        Kind::CodingAgentAutocomplete => "Refactor the launcher capture path with @c",
+        Kind::CodingFileAutocomplete => "Refactor the launcher capture path, start from @lib",
+        Kind::CodingLongPrompt => {
+            "Refactor the Tier-1 launcher visual capture path with deterministic headless screenshots, capture both shortcuts in dark and light themes, preserve keyboard-first behavior everywhere, document the review loop in the visual design guide, make sure the composer grows with the prompt but scrolls after a comfortable height, and keep all Rust tests passing before handoff. Use @claude*2 and start from @crates/ah-tier1/ui/launcher.slint"
         }
-        VisualCaptureScenarioKind::CodingLongPrompt => {
-            "Refactor the Tier-1 launcher visual capture path with deterministic headless screenshots, capture both shortcuts, preserve keyboard-first behavior, document the review loop, and keep all Rust tests passing before handoff."
-        }
-        VisualCaptureScenarioKind::ChatFilled
-        | VisualCaptureScenarioKind::ChatLaunchReady
-        | VisualCaptureScenarioKind::ChatLoading
-        | VisualCaptureScenarioKind::ChatDraftReady
-        | VisualCaptureScenarioKind::ChatPartialFanout
-        | VisualCaptureScenarioKind::ChatServiceFocus
-        | VisualCaptureScenarioKind::ChatUnsupportedCapability
-        | VisualCaptureScenarioKind::ChatUnavailable => {
-            "Compare the current Rust GUI automation options and identify which approach is safest for native Slint visual review."
-        }
-        VisualCaptureScenarioKind::ChatModeSwitchDraft => {
-            "Preserved chat draft after switching between the coding and web chat shortcuts."
-        }
+        Kind::ChatFilled
+        | Kind::ChatServicesPanel
+        | Kind::ChatOptions
+        | Kind::ChatPartialFanout => filled_chat,
+        Kind::ChatServiceAutocomplete => "Compare GUI automation options @",
+        Kind::ChatCapabilityAutocomplete => "@claude Compare GUI automation options /re",
+        Kind::ChatValidation => "Compare GUI automation options for native Slint review",
+        Kind::ChatUnsupportedCapability => "@grok /research Compare GUI automation options",
     };
 
     controller.ui.set_prompt_text(prompt.into());
@@ -2491,102 +2218,55 @@ fn apply_visual_capture_scenario(
     {
         let mut view_model = lock_view_model(&controller.view_model);
         view_model.reset_visual_capture_state();
+        if matches!(
+            kind,
+            Kind::ChatEmpty
+                | Kind::ChatFilled
+                | Kind::ChatServiceAutocomplete
+                | Kind::ChatCapabilityAutocomplete
+                | Kind::ChatServicesPanel
+                | Kind::ChatOptions
+                | Kind::ChatValidation
+                | Kind::ChatUnsupportedCapability
+                | Kind::ChatPartialFanout
+        ) {
+            view_model.set_launcher_mode(LauncherMode::WebChat);
+        }
+        view_model.update_prompt_autocomplete(prompt);
         match kind {
-            VisualCaptureScenarioKind::CodingEmpty => {}
-            VisualCaptureScenarioKind::CodingFilled => {
-                view_model.set_agent_count_for_visual_capture("codex", 1);
-                view_model.set_agent_count_for_visual_capture("claude-code", 1);
-                view_model.update_prompt_autocomplete(prompt);
+            Kind::CodingAgentsPanel => {
+                view_model.toggle_panel(LauncherPanel::TaskOptions);
+                view_model.activate_panel_row("agents");
             }
-            VisualCaptureScenarioKind::CodingError => {
-                view_model.mark_submission_failed("Prompt cannot be empty");
+            Kind::CodingManagerPicker => view_model.toggle_panel(LauncherPanel::Manager),
+            Kind::CodingOptions => view_model.toggle_panel(LauncherPanel::TaskOptions),
+            Kind::CodingRepositoryPicker => {
+                view_model.toggle_panel(LauncherPanel::TaskOptions);
+                view_model.activate_panel_row("repository");
             }
-            VisualCaptureScenarioKind::CodingLoading => {
-                view_model.set_agent_count_for_visual_capture("codex", 1);
-                view_model.set_agent_count_for_visual_capture("claude-code", 1);
-                view_model.mark_submission_started();
+            Kind::CodingLoading => view_model.mark_submission_started(),
+            Kind::CodingDaemonFailure => view_model
+                .mark_launch_failed("Couldn't reach the Agent Harbor daemon. Your prompt is kept."),
+            Kind::CodingHoldToTalk => {
+                view_model
+                    .apply_audio_entry_event(&AudioEntryEvent::State(TrayAudioState::Capturing));
             }
-            VisualCaptureScenarioKind::CodingSuccess => {
-                view_model.set_agent_count_for_visual_capture("codex", 1);
-                view_model.set_agent_count_for_visual_capture("claude-code", 1);
-                view_model.set_submission_notice_for_visual_capture(
-                    "Task handed to daemon; opening session in the multiplexer",
-                );
-            }
-            VisualCaptureScenarioKind::CodingDaemonFailure => {
-                view_model.set_agent_count_for_visual_capture("codex", 1);
-                view_model.set_agent_count_for_visual_capture("claude-code", 1);
-                view_model.mark_submission_failed(
-                    "Daemon socket unavailable; start the background service and retry",
-                );
-            }
-            VisualCaptureScenarioKind::CodingLongPrompt => {
-                view_model.set_agent_count_for_visual_capture("codex", 1);
-                view_model.set_agent_count_for_visual_capture("claude-code", 1);
-            }
-            VisualCaptureScenarioKind::CodingAgentFocus => {
-                view_model.set_agent_count_for_visual_capture("codex", 1);
-                view_model.set_agent_count_for_visual_capture("claude-code", 1);
-                view_model.set_agent_filter("codex");
-            }
-            VisualCaptureScenarioKind::CodingAdvanced => {
-                view_model.set_agent_count_for_visual_capture("codex", 1);
-                view_model.set_agent_count_for_visual_capture("claude-code", 1);
-                view_model.show_advanced_options();
-                view_model.cycle_split_mode();
-                view_model.set_allow_web_search(true);
-                view_model.set_allow_containers(true);
-                view_model.set_context_summary("Keep public API stable; prefer narrow patches.");
-                view_model.set_attachments("specs/Slint-Tier1-Launcher-PRD.md");
-                view_model.update_prompt_autocomplete(prompt);
-            }
-            VisualCaptureScenarioKind::ChatEmpty => {
-                view_model.set_launcher_mode(LauncherMode::WebChat);
-            }
-            VisualCaptureScenarioKind::ChatFilled => {
-                view_model.set_launcher_mode(LauncherMode::WebChat);
-                view_model.set_chat_deep_research(true);
-                view_model.set_chat_deep_think(true);
-                view_model.select_browser_profile("research");
-            }
-            VisualCaptureScenarioKind::ChatLaunchReady => {
-                view_model.set_launcher_mode(LauncherMode::WebChat);
-                view_model.set_chat_launch_wired_for_visual_capture(true);
-                view_model.set_chat_deep_research(true);
-                view_model.set_chat_deep_think(true);
-                view_model.set_chat_streaming(true);
-                view_model.select_browser_profile("research");
-                view_model.set_submission_notice_for_visual_capture(
-                    "Web chat fanout ready for ChatGPT and Claude",
-                );
-            }
-            VisualCaptureScenarioKind::ChatValidation => {
-                view_model.set_launcher_mode(LauncherMode::WebChat);
+            Kind::ChatServicesPanel => view_model.toggle_panel(LauncherPanel::Services),
+            Kind::ChatOptions => view_model.toggle_panel(LauncherPanel::ChatOptions),
+            Kind::ChatValidation => {
                 view_model.toggle_chat_service("chatgpt");
                 view_model.toggle_chat_service("claude");
-                view_model.mark_submission_failed("Select at least one available web chat service");
+                if let Err(err) = view_model.validate_web_chat_submit(prompt) {
+                    view_model.mark_submission_failed(err);
+                }
             }
-            VisualCaptureScenarioKind::ChatLoading => {
-                view_model.set_launcher_mode(LauncherMode::WebChat);
-                view_model.set_chat_deep_research(true);
-                view_model.set_chat_deep_think(true);
-                view_model.mark_submission_started();
+            Kind::ChatUnsupportedCapability => {
+                if let Err(err) = view_model.validate_web_chat_submit(prompt) {
+                    view_model.mark_submission_failed(err);
+                }
             }
-            VisualCaptureScenarioKind::ChatDraftReady => {
-                view_model.set_launcher_mode(LauncherMode::WebChat);
-                view_model.set_chat_deep_research(true);
-                view_model.set_chat_deep_think(true);
-                view_model.set_submission_notice_for_visual_capture(
-                    "Draft validated; web chat adapter fanout is still not wired",
-                );
-            }
-            VisualCaptureScenarioKind::ChatPartialFanout => {
-                view_model.set_launcher_mode(LauncherMode::WebChat);
+            Kind::ChatPartialFanout => {
                 view_model.set_chat_launch_wired_for_visual_capture(true);
-                view_model.set_chat_service_availability_for_visual_capture(
-                    "claude",
-                    ChatServiceAvailability::AuthNeeded,
-                );
                 view_model.set_chat_service_run_status_for_visual_capture(
                     "chatgpt",
                     ChatServiceRunStatus::Completed,
@@ -2595,80 +2275,30 @@ fn apply_visual_capture_scenario(
                     "claude",
                     ChatServiceRunStatus::Failed,
                 );
-                view_model.set_chat_deep_research(true);
-                view_model.set_chat_deep_think(true);
-                view_model.set_chat_streaming(true);
+                view_model.toggle_panel(LauncherPanel::Services);
                 view_model.set_submission_notice_for_visual_capture_with_tone(
-                    "Partial fanout result: ChatGPT completed; Claude sign-in failed",
+                    "ChatGPT answered; Claude failed. Results stay open until you dismiss them.",
                     "warning",
                 );
             }
-            VisualCaptureScenarioKind::ChatServiceFocus => {
-                view_model.set_launcher_mode(LauncherMode::WebChat);
-                view_model.set_chat_deep_research(true);
-                view_model.set_chat_deep_think(true);
-            }
-            VisualCaptureScenarioKind::ChatModeSwitchDraft => {
-                view_model.set_launcher_mode(LauncherMode::CodingTask);
-                view_model.set_launcher_mode(LauncherMode::WebChat);
-                view_model.select_browser_profile("research");
-                view_model.set_chat_deep_research(true);
-                view_model.set_submission_notice_for_visual_capture(
-                    "Draft preserved after switching shortcuts",
-                );
-            }
-            VisualCaptureScenarioKind::ChatUnsupportedCapability => {
-                view_model.set_launcher_mode(LauncherMode::WebChat);
-                view_model.toggle_chat_service("chatgpt");
-                view_model.toggle_chat_service("claude");
-                view_model.set_chat_service_availability_for_visual_capture(
-                    "gemini",
-                    ChatServiceAvailability::Available,
-                );
-                view_model.toggle_chat_service("gemini");
-                view_model.set_chat_deep_research(true);
-                view_model.set_chat_deep_think(true);
-                view_model.set_chat_streaming(true);
-            }
-            VisualCaptureScenarioKind::ChatUnavailable => {
-                view_model.set_launcher_mode(LauncherMode::WebChat);
-                view_model.set_chat_service_availability_for_visual_capture(
-                    "chatgpt",
-                    ChatServiceAvailability::AuthNeeded,
-                );
-                view_model.set_chat_service_availability_for_visual_capture(
-                    "claude",
-                    ChatServiceAvailability::AuthNeeded,
-                );
-                view_model.set_chat_service_availability_for_visual_capture(
-                    "gemini",
-                    ChatServiceAvailability::Unavailable,
-                );
-                view_model.set_chat_service_availability_for_visual_capture(
-                    "grok",
-                    ChatServiceAvailability::Unavailable,
-                );
-                view_model.set_chat_deep_research(true);
-                view_model.mark_submission_failed("No ready web chat services for this profile");
-            }
+            _ => {}
         }
         sync_view_model_to_ui(&controller.ui, &view_model);
     }
 
-    match kind {
-        VisualCaptureScenarioKind::CodingAgentFocus => {
-            controller.ui.invoke_focus_agent_filter_for_test();
-        }
-        VisualCaptureScenarioKind::CodingAdvanced => {
-            controller.ui.invoke_focus_advanced_context_for_test();
-        }
-        VisualCaptureScenarioKind::ChatServiceFocus => {
-            controller.ui.set_chat_service_focus_visible(true);
-            controller.ui.invoke_focus_chat_service_selector_for_test();
-        }
-        _ => {
-            controller.ui.invoke_focus_prompt_for_test();
-        }
+    if matches!(
+        kind,
+        Kind::CodingAgentsPanel
+            | Kind::CodingManagerPicker
+            | Kind::CodingOptions
+            | Kind::CodingRepositoryPicker
+            | Kind::ChatServicesPanel
+            | Kind::ChatOptions
+            | Kind::ChatPartialFanout
+    ) {
+        controller.ui.invoke_focus_panel_for_test();
+    } else {
+        controller.ui.invoke_focus_prompt_for_test();
     }
 
     controller.ui.set_animation_duration(0);
@@ -2679,11 +2309,12 @@ fn apply_visual_capture_scenario(
 
 fn write_window_snapshot(window: &slint::Window, path: &PathBuf) -> anyhow::Result<()> {
     let buffer = window.take_snapshot().context("taking Slint window snapshot")?;
+    let scale = window.scale_factor();
+    let logical_width = (buffer.width() as f32 / scale).round().max(1.0) as u32;
+    let logical_height = (buffer.height() as f32 / scale).round().max(1.0) as u32;
     let resized_bytes;
-    let (snapshot_bytes, width, height) = if buffer.width() == DEFAULT_WINDOW_WIDTH
-        && buffer.height() == DEFAULT_WINDOW_HEIGHT
-    {
-        (buffer.as_bytes(), buffer.width(), buffer.height())
+    let snapshot_bytes = if logical_width == buffer.width() && logical_height == buffer.height() {
+        buffer.as_bytes()
     } else {
         let image =
             image::RgbaImage::from_raw(buffer.width(), buffer.height(), buffer.as_bytes().to_vec())
@@ -2692,22 +2323,18 @@ fn write_window_snapshot(window: &slint::Window, path: &PathBuf) -> anyhow::Resu
                 })?;
         let resized = image::imageops::resize(
             &image,
-            DEFAULT_WINDOW_WIDTH,
-            DEFAULT_WINDOW_HEIGHT,
+            logical_width,
+            logical_height,
             image::imageops::FilterType::Lanczos3,
         );
         resized_bytes = resized.into_raw();
-        (
-            resized_bytes.as_slice(),
-            DEFAULT_WINDOW_WIDTH,
-            DEFAULT_WINDOW_HEIGHT,
-        )
+        resized_bytes.as_slice()
     };
     image::save_buffer_with_format(
         path,
         snapshot_bytes,
-        width,
-        height,
+        logical_width,
+        logical_height,
         image::ExtendedColorType::Rgba8,
         image::ImageFormat::Png,
     )
@@ -2855,8 +2482,8 @@ fn verify_hotkey_x11(config: Tier1Config, timeout: Duration) -> anyhow::Result<(
     )?;
 
     write_diagnostic(format_args!(
-        "ah-tier1 verify-hotkey-x11: registered hotkey={} hidden=true size={}x{}",
-        hotkey, DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT
+        "ah-tier1 verify-hotkey-x11: registered hotkey={} hidden=true width={}",
+        hotkey, DEFAULT_WINDOW_WIDTH
     ));
 
     let (trigger_result_tx, trigger_result_rx) = mpsc::channel();
@@ -3543,14 +3170,11 @@ fn ensure_hidden_default_size(controller: &LauncherController) -> anyhow::Result
         return Err(anyhow!("launcher window must start hidden"));
     }
 
-    let size = controller.window().size();
-    if size.width != DEFAULT_WINDOW_WIDTH || size.height != DEFAULT_WINDOW_HEIGHT {
+    let logical_width =
+        controller.window().size().width as f32 / controller.window().scale_factor();
+    if (logical_width - DEFAULT_WINDOW_WIDTH as f32).abs() > 0.5 {
         return Err(anyhow!(
-            "launcher window size is {}x{}, expected {}x{}",
-            size.width,
-            size.height,
-            DEFAULT_WINDOW_WIDTH,
-            DEFAULT_WINDOW_HEIGHT
+            "launcher window width is {logical_width}, expected {DEFAULT_WINDOW_WIDTH}"
         ));
     }
 
@@ -4545,7 +4169,7 @@ mod native_window {
     use anyhow::{Context, anyhow};
     use objc::{
         msg_send,
-        runtime::{NO, Object},
+        runtime::{NO, Object, YES},
         sel, sel_impl,
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -4610,6 +4234,11 @@ mod native_window {
 
         let _: () = msg_send![ns_window, setLevel: NS_FLOATING_WINDOW_LEVEL];
         let _: () = msg_send![ns_window, setCanHide: NO];
+        // The composer has no title bar and a transparent backing, so the
+        // system shadow (which follows the drawn rounded card) is what lifts
+        // it off the windows underneath.
+        let _: () = msg_send![ns_window, setHasShadow: YES];
+        let _: () = msg_send![ns_window, invalidateShadow];
     }
 }
 

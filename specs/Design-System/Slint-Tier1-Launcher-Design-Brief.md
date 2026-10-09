@@ -13,12 +13,13 @@ native companion to the WebUI, not a separate app or a marketing surface.
 
 ## Required Screens
 
-- **Coding task launcher**: shared prompt input plus repo/branch selectors,
-  agent multi-select, workflow/context affordances, and advanced options entry
-  point as implementation milestones expose them.
-- **Web chat launcher**: shared prompt input plus service multi-select, browser
-  profile/account selector, deep research, deep think/pro, capability status,
-  streaming/timeout, and result handling controls where supported.
+- **Coding task launcher**: the composer with the agents chip, `@`/`/`
+  autocomplete, mention chips, the agents picker, and the options panel with
+  its repository and branch pickers.
+- **Web chat launcher**: the composer with services and profile chips,
+  `@service`/`/capability` autocomplete, the services panel (services plus
+  capability switches), and the chat options panel.
+- **Both themes**: every screen in dark and light.
 - **Audio tray entry**: tray icon states for hold-to-talk capture and
   leader-keyword-triggered capture, using an additive audio overlay rather than
   replacing the existing AH constellation/stat graphic.
@@ -28,14 +29,17 @@ with shared prompt behavior and clearly different selector surfaces.
 
 ## Design Principles
 
-1. **WebUI continuity**: Same dark, terminal-inspired, content-first language as
-   the WebUI. The launcher is smaller and native, but not visually separate.
-2. **Prompt first**: The prompt is the dominant element. Selectors support the
-   prompt and must stay close enough for fast scanning.
+1. **Minimal composer**: One prompt box, one slim toolbar, and panels only on
+   demand, in line with current LLM chat and agent composers. Nothing that is
+   not needed for the next keystroke is permanently visible.
+2. **Prompt first**: The prompt is the dominant element. Effective selections
+   show as toolbar chips; mentions the launcher understood show as chips under
+   the prompt.
 3. **Fanout clarity**: In web chat mode, selected services and their
    availability/capabilities must be obvious before submission.
-4. **Stable compactness**: Chips, validation states, loading states, hover
-   states, and errors must not resize the window or shift primary controls.
+4. **Stable compactness**: The window keeps its width and grows downward with
+   content; the prompt and toolbar never jump. Hover and focus states do not
+   change sizes.
 5. **Honest capability states**: Unsupported, unavailable, unauthenticated, and
    loading states must look distinct without becoming loud.
 
@@ -43,36 +47,34 @@ with shared prompt behavior and clearly different selector surfaces.
 
 1. **Mode clarity** - Coding task and web chat modes are immediately
    distinguishable, and direct-entry screenshots show the correct mode focused.
-2. **WebUI alignment** - Typography, surfaces, borders, and semantic colors feel
-   aligned with the WebUI design brief.
+2. **WebUI alignment** - Typography, surfaces and borders feel aligned with the
+   WebUI design brief; color stays neutral with one accent.
 3. **Input ergonomics** - Prompt text, placeholder, cursor/focus state, long
    prompt handling, and validation messages look intentional.
-4. **Selector density** - Repo/branch/agent and service/profile/capability
-   selectors are compact, legible, and keyboard-oriented.
+4. **Selector density** - Toolbar chips, autocomplete rows and panel rows are
+   compact, legible, and keyboard-oriented.
 5. **Fanout readability** - Multi-service selection shows exactly which services
    will be queried and which capabilities are active or unavailable.
 6. **State polish** - Empty, filled, disabled, loading, error, unavailable, and
    partial-success states are all professional and readable.
 7. **Native polish** - The Slint window looks crisp on high-DPI displays, has
-   stable dimensions, and does not show placeholder-only controls.
+   a stable width, and does not show placeholder-only controls.
 8. **Audio state continuity** - Hold-to-talk and leader-keyword audio states
    transition softly from the standard tray/stat visual into the active audio
    overlay and back, without losing the underlying Agent Harbor identity.
 
 ## Color Semantics
 
-Use the design system's semantic tokens adapted to Slint:
+Neutral surfaces with one accent, in dark and light themes that follow the
+system appearance:
 
-- Emerald: ready/running/success.
-- Amber: blocked, unavailable, needs attention.
-- Cyan: feedback and active user input affordances.
+- Accent: focus, the highlighted row, understood mentions, enabled switches,
+  toolbar chips whose value comes from prompt mentions.
 - Red: validation and launch failures.
-- Blue: progress/submission.
-- Violet: research/deep research.
-- Green: file/context references.
-- Purple: thinking/pro modes.
+- Amber: warnings and sign-in needed.
 
-Avoid hardcoded one-off colors and one-note monochrome palettes.
+No other status colors. Text hierarchy uses three neutral levels (primary,
+muted, faint).
 
 ## What to Avoid
 

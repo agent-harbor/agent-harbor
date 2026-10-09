@@ -13,10 +13,10 @@ use std::{
 use ah_core::task_manager::TaskLaunchParams;
 use ah_domain_types::AgentSoftware;
 use ah_tier1::{
-    AudioEntryCommand, AudioEntryController, AudioEntryEvent, DEFAULT_WINDOW_HEIGHT,
-    DEFAULT_WINDOW_WIDTH, DesktopScreenContextMode, HIDE_ANIMATION_DURATION,
-    LauncherAnimationPhase, LauncherController, LauncherMode, SHOW_ANIMATION_DURATION,
-    Tier1LaunchClient, TrayAudioState, default_launcher_font_family, launcher_visual_config,
+    AudioEntryCommand, AudioEntryController, AudioEntryEvent, DEFAULT_WINDOW_WIDTH,
+    DesktopScreenContextMode, HIDE_ANIMATION_DURATION, LauncherAnimationPhase, LauncherController,
+    LauncherMode, MAX_WINDOW_HEIGHT, MIN_WINDOW_HEIGHT, SHOW_ANIMATION_DURATION, Tier1LaunchClient,
+    TrayAudioState, default_launcher_font_family, launcher_visual_config,
 };
 use slint::platform::{Key, WindowEvent};
 
@@ -94,8 +94,13 @@ fn synthetic_hotkey_shows_window_and_dismisses_it() {
     assert!(controller.is_visible());
 
     let size = controller_window_size(&controller);
-    assert_eq!(size.width, DEFAULT_WINDOW_WIDTH);
-    assert_eq!(size.height, DEFAULT_WINDOW_HEIGHT);
+    let scale = controller.window().scale_factor();
+    assert_eq!(
+        (size.width as f32 / scale).round() as u32,
+        DEFAULT_WINDOW_WIDTH
+    );
+    let height = controller.window_logical_height_for_test();
+    assert!((MIN_WINDOW_HEIGHT as f32..=MAX_WINDOW_HEIGHT as f32).contains(&height));
 
     controller
         .handle_hotkey_activated()
@@ -246,10 +251,9 @@ fn visual_config_uses_logical_size_and_system_font_family() {
 
     let visual = launcher_visual_config();
     assert_eq!(visual.logical_width, DEFAULT_WINDOW_WIDTH);
-    assert_eq!(visual.logical_height, DEFAULT_WINDOW_HEIGHT);
-    assert_eq!(visual.physical_size_for_scale_factor(1.0), (800, 600));
-    assert_eq!(visual.physical_size_for_scale_factor(2.0), (1600, 1200));
-    assert_eq!(visual.physical_size_for_scale_factor(0.0), (800, 600));
+    assert_eq!(visual.physical_width_for_scale_factor(1.0), 640);
+    assert_eq!(visual.physical_width_for_scale_factor(2.0), 1280);
+    assert_eq!(visual.physical_width_for_scale_factor(0.0), 640);
     assert_eq!(visual.font_family, default_launcher_font_family());
 
     let controller = LauncherController::new_for_test().expect("create launcher");
@@ -283,7 +287,7 @@ fn desktop_disclosure_ui_syncs_audio_events_and_stop_command_callback() {
     let disclosure = controller.desktop_disclosure_for_test();
     log.record(format!("after_audio_events={disclosure:?}"));
     assert_eq!(disclosure.0, "Hold-to-talk", "{}", log.hint());
-    assert_eq!(disclosure.1, "sent", "{}", log.hint());
+    assert_eq!(disclosure.1, "Sent", "{}", log.hint());
     assert!(
         disclosure.4.iter().any(|(label, _)| label == "Artifact retained"),
         "{}",
@@ -313,7 +317,7 @@ fn desktop_disclosure_ui_syncs_audio_events_and_stop_command_callback() {
     let stopped = controller.desktop_disclosure_for_test();
     log.record(format!("after_stop={stopped:?}"));
     assert_eq!(stopped.0, "Audio off", "{}", log.hint());
-    assert_eq!(stopped.1, "idle", "{}", log.hint());
+    assert_eq!(stopped.1, "Idle", "{}", log.hint());
 }
 
 #[test]
@@ -374,6 +378,7 @@ fn prompt_enter_requests_submit_while_shift_enter_inserts_newline() {
         controller.last_submitted_prompt_for_test().as_deref(),
         Some("fix tests")
     );
+    // The test client rejects launches, so the draft stays.
     assert_eq!(controller.prompt_text_for_test(), "fix tests");
 
     controller.window().dispatch_event(WindowEvent::KeyPressed {
@@ -414,7 +419,8 @@ fn prompt_enter_accepts_autocomplete_before_submit() {
     });
 
     assert_eq!(controller.submit_count_for_test(), 0);
-    assert_eq!(controller.prompt_text_for_test(), "run /test-rust");
+    assert_eq!(controller.prompt_text_for_test(), "run /test-rust ");
+    assert!(!controller.autocomplete_visible_for_test());
 
     controller.window().dispatch_event(WindowEvent::KeyPressed {
         text: Key::Return.into(),
@@ -423,8 +429,47 @@ fn prompt_enter_accepts_autocomplete_before_submit() {
     assert_eq!(controller.submit_count_for_test(), 1);
     assert_eq!(
         controller.last_submitted_prompt_for_test().as_deref(),
-        Some("run /test-rust")
+        Some("run /test-rust ")
     );
+}
+
+#[test]
+fn tab_accepts_autocomplete_and_arrows_set_agent_count() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    controller.show().expect("show launcher");
+
+    controller.set_prompt_text_for_test("ask @clau");
+    assert_eq!(
+        controller.autocomplete_rows_for_test()[0],
+        ("Claude Code".to_owned(), "agent".to_owned(), true)
+    );
+    controller.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::RightArrow.into(),
+    });
+    assert_eq!(
+        controller.autocomplete_rows_for_test()[0].0,
+        "Claude Code ×2"
+    );
+    controller.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Tab.into(),
+    });
+
+    assert_eq!(controller.prompt_text_for_test(), "ask @claude*2 ");
+    assert_eq!(
+        controller.mention_chips_for_test(),
+        vec![("agent".to_owned(), "Claude Code ×2".to_owned())]
+    );
+    assert_eq!(
+        controller.toolbar_summary_for_test().0,
+        "Claude Code ×2".to_owned()
+    );
+    assert!(controller.toolbar_summary_for_test().1);
+
+    assert_eq!(controller.invoke_mention_remove_for_test(0), "ask ");
+    assert!(controller.mention_chips_for_test().is_empty());
+    assert_eq!(controller.toolbar_summary_for_test().0, "Codex CLI");
 }
 
 #[test]
@@ -446,74 +491,43 @@ fn autocomplete_callback_wires_file_rows_and_ghost_text() {
     );
 
     let accepted = controller.invoke_autocomplete_accept_for_test("open @view");
-    assert_eq!(accepted, "open @crates/ah-tier1/src/view_model.rs");
+    assert_eq!(accepted, "open @crates/ah-tier1/src/view_model.rs ");
 }
 
 #[test]
-fn selector_callbacks_refresh_slint_models() {
+fn panel_callbacks_select_agents_repository_and_branch() {
     i_slint_backend_testing::init_no_event_loop();
 
     let controller = LauncherController::new_for_test().expect("create launcher");
 
-    controller.invoke_agent_filter_changed_for_test("cld");
-    assert_eq!(controller.agent_row_ids_for_test(), vec!["claude-code"]);
+    controller.invoke_panel_toggle_for_test("agents");
+    assert_eq!(controller.panel_kind_for_test(), "agents");
+    controller.invoke_panel_activate_for_test("agent:claude-code");
+    controller.invoke_panel_adjust_for_test("agent:claude-code", 1);
+    controller.invoke_panel_activate_for_test("agent:codex");
+    assert_eq!(controller.toolbar_summary_for_test().0, "Claude Code ×2");
 
-    controller.invoke_agent_add_highlighted_for_test();
-    controller.invoke_agent_adjust_highlighted_count_for_test(1);
-    assert_eq!(
-        controller.selected_agent_badges_for_test(),
-        vec![("claude-code".to_owned(), 2)]
-    );
-    controller.invoke_agent_adjust_highlighted_count_for_test(-1);
-    assert_eq!(
-        controller.selected_agent_badges_for_test(),
-        vec![("claude-code".to_owned(), 1)]
-    );
+    controller.invoke_panel_toggle_for_test("task-options");
+    controller.invoke_panel_activate_for_test("repository");
+    assert_eq!(controller.panel_kind_for_test(), "repository");
+    controller.invoke_panel_activate_for_test("repo:dotfiles");
+    assert_eq!(controller.selected_repo_for_test(), "dotfiles");
+    assert_eq!(controller.selected_branch_for_test(), "current");
+    assert_eq!(controller.panel_kind_for_test(), "task-options");
 
-    controller.invoke_repo_selected_for_test("dotfiles");
-    assert_eq!(
-        controller.selected_repo_for_test().as_deref(),
-        Some("dotfiles")
-    );
-    assert_eq!(
-        controller.selected_repo_validation_for_test().as_deref(),
-        Some("checking")
-    );
-    assert_eq!(
-        controller.selected_branch_for_test().as_deref(),
-        Some("current")
-    );
-    assert_eq!(
-        controller.selected_branch_validation_for_test().as_deref(),
-        Some("checking")
-    );
+    controller.invoke_panel_activate_for_test("branch");
+    controller.invoke_panel_activate_for_test("branch:nix");
+    assert_eq!(controller.selected_branch_for_test(), "nix");
 
-    controller.invoke_branch_selected_for_test("nix");
-    assert_eq!(
-        controller.selected_branch_for_test().as_deref(),
-        Some("nix")
-    );
-
-    controller.invoke_branch_selected_for_test("main");
-    assert_eq!(
-        controller.selected_branch_for_test().as_deref(),
-        Some("nix")
-    );
-
-    controller.invoke_repo_navigate_for_test(-1);
-    assert_eq!(
-        controller.selected_repo_for_test().as_deref(),
-        Some("agent-harbor")
-    );
-    controller.invoke_branch_navigate_for_test(1);
-    assert_eq!(
-        controller.selected_branch_for_test().as_deref(),
-        Some("main")
-    );
+    controller.invoke_panel_activate_for_test("branch");
+    controller.invoke_panel_back_for_test();
+    assert_eq!(controller.panel_kind_for_test(), "task-options");
+    controller.invoke_panel_close_for_test();
+    assert_eq!(controller.panel_kind_for_test(), "");
 }
 
 #[test]
-fn web_chat_selector_keyboard_callbacks_refresh_models() {
+fn web_chat_services_panel_is_keyboard_driven() {
     i_slint_backend_testing::init_no_event_loop();
 
     let controller = LauncherController::new_for_test().expect("create launcher");
@@ -523,67 +537,76 @@ fn web_chat_selector_keyboard_callbacks_refresh_models() {
 
     assert_eq!(controller.launcher_mode_for_test(), LauncherMode::WebChat);
     assert_eq!(
-        controller.selected_chat_services_for_test(),
-        vec!["chatgpt".to_owned(), "claude".to_owned()]
-    );
-    assert_eq!(
-        controller.highlighted_chat_service_for_test().as_deref(),
-        Some("chatgpt")
+        controller.toolbar_summary_for_test().2,
+        "ChatGPT, Claude".to_owned()
     );
 
-    controller.focus_chat_service_selector_for_test();
+    controller.invoke_panel_toggle_for_test("services");
+    controller.focus_panel_for_test();
+    let highlighted = |controller: &LauncherController| {
+        controller.panel_rows_for_test().into_iter().find(|row| row.4).map(|row| row.0)
+    };
+    assert_eq!(highlighted(&controller).as_deref(), Some("service:chatgpt"));
+
     controller.window().dispatch_event(WindowEvent::KeyPressed {
         text: Key::DownArrow.into(),
     });
-    assert_eq!(
-        controller.highlighted_chat_service_for_test().as_deref(),
-        Some("claude")
-    );
+    assert_eq!(highlighted(&controller).as_deref(), Some("service:claude"));
     controller.window().dispatch_event(WindowEvent::KeyPressed {
         text: Key::Return.into(),
     });
     assert_eq!(
-        controller.selected_chat_services_for_test(),
-        vec!["chatgpt".to_owned()]
+        controller.toolbar_summary_for_test().2,
+        "ChatGPT".to_owned()
     );
 
-    assert_eq!(
-        controller.selected_chat_profile_for_test().as_deref(),
-        Some("default")
-    );
-    controller.invoke_chat_profile_navigate_for_test(1);
-    assert_eq!(
-        controller.selected_chat_profile_for_test().as_deref(),
-        Some("research")
-    );
+    controller.window().dispatch_event(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    assert_eq!(controller.panel_kind_for_test(), "");
+    assert!(controller.is_visible());
+
+    controller.invoke_panel_toggle_for_test("profile");
+    controller.invoke_panel_activate_for_test("profile:research");
+    assert_eq!(controller.toolbar_summary_for_test().4, "Research profile");
+    assert_eq!(controller.panel_kind_for_test(), "");
 }
 
 #[test]
-fn advanced_option_callbacks_refresh_slint_models() {
+fn options_panel_callbacks_refresh_advanced_options() {
     i_slint_backend_testing::init_no_event_loop();
 
     let controller = LauncherController::new_for_test().expect("create launcher");
 
-    controller.invoke_advanced_open_for_test();
-    controller.invoke_advanced_cycle_split_for_test();
-    controller.invoke_advanced_cycle_workspace_for_test();
-    controller.invoke_advanced_timeout_adjust_for_test(30);
-    controller.invoke_advanced_record_mode_changed_for_test(false);
-    controller.invoke_advanced_cycle_delivery_for_test();
-    controller.invoke_advanced_web_search_changed_for_test(true);
-    controller.invoke_advanced_network_changed_for_test(false);
-    controller.invoke_advanced_containers_changed_for_test(true);
+    controller.invoke_panel_toggle_for_test("task-options");
+    controller.invoke_panel_activate_for_test("split");
+    controller.invoke_panel_activate_for_test("working-copy");
+    controller.invoke_panel_adjust_for_test("timeout", 1);
+    controller.invoke_panel_adjust_for_test("timeout", 1);
+    controller.invoke_panel_activate_for_test("record");
+    controller.invoke_panel_activate_for_test("delivery");
+    controller.invoke_panel_activate_for_test("web-search");
+    controller.invoke_panel_activate_for_test("network");
+    controller.invoke_panel_activate_for_test("containers");
 
-    let summary = controller.advanced_summary_for_test();
-    assert!(summary.0);
-    assert_eq!(summary.1, "Horizontal split");
-    assert_eq!(summary.2, "CoW overlay");
-    assert_eq!(summary.3, 90);
-    assert!(!summary.4);
-    assert_eq!(summary.5, "Metadata commits");
-    assert!(summary.6);
-    assert!(!summary.7);
-    assert!(summary.8);
+    let options = controller.advanced_options_for_test();
+    assert_eq!(options.split_mode, ah_tier1::AdvancedSplitMode::Horizontal);
+    assert_eq!(
+        options.workspace_mode,
+        ah_tier1::AdvancedWorkspaceMode::CowOverlay
+    );
+    assert_eq!(options.timeout_minutes, 90);
+    assert!(!options.record_mode);
+    assert_eq!(options.delivery, ah_tier1::AdvancedDelivery::NotifyOnly);
+    assert!(options.allow_web_search);
+    assert!(!options.allow_network);
+    assert!(options.allow_containers);
+    assert!(
+        controller
+            .panel_rows_for_test()
+            .iter()
+            .any(|row| row.0 == "timeout" && row.1 == "90 min")
+    );
 }
 
 #[test]
@@ -593,16 +616,17 @@ fn submit_success_hides_launcher_and_sends_expected_params() {
     let (client, captured) = MockLaunchClient::success();
     let controller = LauncherController::new_for_test_with_client(client).expect("create launcher");
     controller.show().expect("show launcher");
-    controller.invoke_agent_add_highlighted_for_test();
-    controller.invoke_branch_selected_for_test("main");
-    controller.invoke_advanced_cycle_split_for_test();
-    controller.invoke_advanced_cycle_workspace_for_test();
-    controller.invoke_advanced_timeout_adjust_for_test(15);
-    controller.invoke_advanced_web_search_changed_for_test(true);
-    controller.set_advanced_context_summary_for_test("tier1 context");
-    controller.set_advanced_attachments_for_test("@crates/ah-tier1/src/lib.rs");
+    controller.invoke_panel_toggle_for_test("task-options");
+    controller.invoke_panel_activate_for_test("branch");
+    controller.invoke_panel_activate_for_test("branch:main");
+    controller.invoke_panel_activate_for_test("split");
+    controller.invoke_panel_activate_for_test("working-copy");
+    controller.invoke_panel_adjust_for_test("timeout", 1);
+    controller.invoke_panel_activate_for_test("web-search");
 
-    controller.invoke_request_submit_for_test("wire the launcher submit path");
+    let prompt = "@claude*2 wire the launcher submit path";
+    controller.set_prompt_text_for_test(prompt);
+    controller.invoke_request_submit_for_test(prompt);
 
     assert_eq!(
         controller.animation_phase_for_test(),
@@ -612,13 +636,16 @@ fn submit_success_hides_launcher_and_sends_expected_params() {
     assert!(!controller.is_visible());
     assert_eq!(controller.submission_error_for_test(), "");
     assert_eq!(controller.submit_count_for_test(), 1);
+    assert_eq!(controller.prompt_text_for_test(), "");
 
     let params = captured.lock().expect("params mutex");
     assert_eq!(params.len(), 1);
     let params = &params[0];
     assert_eq!(params.description(), "wire the launcher submit path");
     assert_eq!(params.branch(), "main");
-    assert_eq!(params.models()[0].agent.software, AgentSoftware::Codex);
+    assert_eq!(params.models().len(), 1);
+    assert_eq!(params.models()[0].agent.software, AgentSoftware::Claude);
+    assert_eq!(params.models()[0].count, 2);
     assert_eq!(params.split_mode(), &ah_core::SplitMode::Horizontal);
     assert_eq!(
         params.working_copy_mode(),
@@ -626,16 +653,6 @@ fn submit_success_hides_launcher_and_sends_expected_params() {
     );
     assert_eq!(params.timeout(), Some("75m"));
     assert_eq!(params.allow_web_search(), Some(true));
-    assert!(
-        params
-            .labels()
-            .expect("labels")
-            .contains(&("context_summary".to_owned(), "tier1 context".to_owned()))
-    );
-    assert!(params.labels().expect("labels").contains(&(
-        "attachments".to_owned(),
-        "@crates/ah-tier1/src/lib.rs".to_owned()
-    )));
 }
 
 #[test]
@@ -646,25 +663,120 @@ fn submit_failure_shows_error_and_preserves_prompt_and_selections() {
     let controller = LauncherController::new_for_test_with_client(client).expect("create launcher");
     controller.show().expect("show launcher");
     controller.set_prompt_text_for_test("keep this prompt");
-    controller.invoke_agent_add_highlighted_for_test();
-    controller.invoke_agent_adjust_highlighted_count_for_test(1);
-    controller.invoke_branch_selected_for_test("main");
+    controller.invoke_panel_toggle_for_test("agents");
+    controller.invoke_panel_adjust_for_test("agent:codex", 1);
+    controller.invoke_panel_close_for_test();
 
     controller.invoke_request_submit_for_test("keep this prompt");
 
     assert!(controller.is_visible());
     assert_eq!(controller.prompt_text_for_test(), "keep this prompt");
-    assert_eq!(
-        controller.selected_agent_badges_for_test(),
-        vec![("codex".to_owned(), 2)]
-    );
+    assert_eq!(controller.toolbar_summary_for_test().0, "Codex CLI ×2");
     assert_eq!(
         controller.submission_error_for_test(),
         "launch_task moved to multiplexer"
     );
+    assert!(controller.submission_retryable_for_test());
     assert_eq!(captured.lock().expect("params mutex").len(), 1);
+}
+
+#[test]
+fn validation_failure_is_not_offered_as_retry() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let (client, captured) = MockLaunchClient::success();
+    let controller = LauncherController::new_for_test_with_client(client).expect("create launcher");
+    controller.show().expect("show launcher");
+
+    controller.invoke_request_submit_for_test("@codex");
+
+    assert_eq!(
+        controller.submission_error_for_test(),
+        "Prompt cannot be empty"
+    );
+    assert!(!controller.submission_retryable_for_test());
+    assert!(captured.lock().expect("params mutex").is_empty());
+}
+
+#[test]
+fn window_height_follows_composer_content() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    controller.show().expect("show launcher");
+
+    let empty = controller.window_logical_height_for_test();
+    assert!(
+        (MIN_WINDOW_HEIGHT as f32..=MAX_WINDOW_HEIGHT as f32).contains(&empty),
+        "empty composer height {empty}"
+    );
+
+    controller.invoke_panel_toggle_for_test("task-options");
+    let with_panel = controller.window_logical_height_for_test();
+    assert!(
+        with_panel > empty + 200.0,
+        "panel height {with_panel} vs {empty}"
+    );
+    assert!(
+        with_panel <= MAX_WINDOW_HEIGHT as f32,
+        "panel height {with_panel}"
+    );
+
+    controller.invoke_panel_close_for_test();
+    assert_eq!(controller.window_logical_height_for_test(), empty);
 }
 
 fn controller_window_size(controller: &LauncherController) -> slint::PhysicalSize {
     controller.window().size()
+}
+
+#[test]
+fn task_toolbar_shows_workspace_and_manager_model() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    assert_eq!(
+        controller.task_toolbar_for_test(),
+        ("~/ah/dev".to_owned(), "Claude Opus".to_owned())
+    );
+
+    controller.invoke_panel_toggle_for_test("manager");
+    assert_eq!(controller.panel_kind_for_test(), "manager");
+    controller.invoke_panel_activate_for_test("manager:gpt-codex");
+    assert_eq!(controller.task_toolbar_for_test().1, "GPT Codex");
+    assert_eq!(controller.panel_kind_for_test(), "");
+
+    controller.invoke_panel_toggle_for_test("workspace");
+    assert_eq!(
+        controller
+            .panel_rows_for_test()
+            .into_iter()
+            .map(|row| (row.0, row.2))
+            .collect::<Vec<_>>(),
+        vec![("workspace:~/ah/dev".to_owned(), true)]
+    );
+}
+
+#[test]
+fn mic_button_drives_hold_to_talk_commands() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    let (command_tx, command_rx) = mpsc::channel();
+    controller
+        .set_audio_controller_for_test(AudioEntryController::from_sender_for_test(command_tx));
+
+    controller.invoke_hold_to_talk_for_test(true);
+    controller.invoke_hold_to_talk_for_test(false);
+
+    let commands = (0..2)
+        .map(|_| command_rx.recv_timeout(Duration::from_secs(1)).expect("audio command"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        commands,
+        vec![
+            AudioEntryCommand::HoldToTalkPressed,
+            AudioEntryCommand::HoldToTalkReleased
+        ]
+    );
 }
