@@ -3753,6 +3753,21 @@ mod tests {
         }
     }
 
+    /// Whether a ZFS snapshot name is one Agent Harbor created, and therefore
+    /// one some Agent Harbor session owns and will reclaim.
+    ///
+    /// Keyed on the published R3.1 markers rather than a literal, so a change
+    /// to the naming scheme cannot silently reclassify half the inventory.
+    fn is_agent_harbor_zfs_snapshot(id: &str) -> bool {
+        use ah_fs_snapshots::resource_provider::zfs_identity::{
+            ZFS_SESSION_MARKER, ZFS_SNAPSHOT_MARKER,
+        };
+
+        id.split_once('@').is_some_and(|(_, snapshot)| {
+            snapshot.starts_with(ZFS_SNAPSHOT_MARKER) || snapshot.starts_with(ZFS_SESSION_MARKER)
+        })
+    }
+
     trait ZfsSnapshotCleanupBackend {
         fn list_snapshot_ids(&mut self, workspace: &Path) -> Result<HashSet<String>>;
 
@@ -3778,6 +3793,9 @@ mod tests {
     struct ZfsSnapshotCleanup<B: ZfsSnapshotCleanupBackend = LiveZfsSnapshotCleanupBackend> {
         workspace: PathBuf,
         baseline_snapshot_ids: HashSet<String>,
+        /// The subset of the baseline whose continued existence this cleanup
+        /// may be held responsible for. See [`Self::arm_with_backend`].
+        protected_baseline_snapshot_ids: HashSet<String>,
         owned_snapshot_manifest: PathBuf,
         backend: B,
         reclaimed_snapshot_ids: HashSet<String>,
@@ -3806,9 +3824,41 @@ mod tests {
                     owned_snapshot_manifest.display()
                 )
             })?;
+            let baseline_snapshot_ids = backend.list_snapshot_ids(workspace)?;
+            // The whole inventory is kept for one purpose only: the owned
+            // manifest must never claim a snapshot that already existed, which
+            // is a bug no matter who created it.
+            //
+            // The post-condition "everything else is still there" is narrowed
+            // to snapshots that no Agent Harbor session would ever delete. The
+            // ZFS test dataset is deliberately shared — the privileged daemon's
+            // allowlist is that one dataset and `just create-test-filesystems`
+            // creates exactly one — so every ZFS test in the suite takes and
+            // reclaims `ah_snapshot_*` / `ah_session_*` snapshots on it while
+            // this one runs. A peer reclaiming its own snapshot is that peer
+            // doing its job; blaming this cleanup for it reported a product
+            // failure for correct behavior, which is how this test failed in
+            // the full suite while passing alone. (The same test already
+            // tolerates peers CREATING snapshots here; deletion is the other
+            // half of the same fact.)
+            //
+            // What is left still catches the defect the check exists for. A
+            // delete that widened past its exact target — a recursive or
+            // wildcard destroy of the dataset — is indiscriminate, so it takes
+            // the foreign snapshots with it: a developer's `zfs-auto-snap_*`
+            // entries, another tool's, the operator's own. On a freshly created
+            // test dataset that set is empty and the check is vacuous, which is
+            // exactly the point: a shared dataset's non-AH inventory is the
+            // only part of it this test can make a claim about.
+            let protected_baseline_snapshot_ids = baseline_snapshot_ids
+                .iter()
+                .filter(|id| !is_agent_harbor_zfs_snapshot(id))
+                .cloned()
+                .collect();
             Ok(Self {
                 workspace: workspace.to_path_buf(),
-                baseline_snapshot_ids: backend.list_snapshot_ids(workspace)?,
+                baseline_snapshot_ids,
+                protected_baseline_snapshot_ids,
                 owned_snapshot_manifest,
                 backend,
                 reclaimed_snapshot_ids: HashSet::new(),
@@ -3892,13 +3942,13 @@ mod tests {
                         ));
                     }
                     let missing_baseline: Vec<_> = self
-                        .baseline_snapshot_ids
+                        .protected_baseline_snapshot_ids
                         .difference(&final_snapshot_ids)
                         .cloned()
                         .collect();
                     if !missing_baseline.is_empty() {
                         failures.push(format!(
-                            "pre-existing ZFS snapshots disappeared during cleanup: {missing_baseline:?}"
+                            "pre-existing non-Agent-Harbor ZFS snapshots disappeared during                              cleanup: {missing_baseline:?}"
                         ));
                     }
                 }
@@ -4140,6 +4190,103 @@ fi
                 "pool/data@foreign-concurrent".to_string(),
             ]),
             "cleanup must preserve baseline and foreign concurrent snapshots; log={}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
+    /// A peer session reclaiming its OWN snapshot is not this cleanup's doing.
+    ///
+    /// The ZFS test dataset is shared by every ZFS test in the suite, so an
+    /// `ah_snapshot_*` snapshot that is in the baseline and gone by cleanup is
+    /// the ordinary behavior of whichever concurrent session created it. This
+    /// is the shape that failed
+    /// `integration_test_agent_start_fs_snapshots` in the full suite while it
+    /// passed in isolation.
+    #[test]
+    fn zfs_snapshot_cleanup_tolerates_a_peer_reclaiming_its_own_snapshot() -> Result<()> {
+        let log_dir = unique_task_test_log_dir(
+            "zfs_snapshot_cleanup_tolerates_a_peer_reclaiming_its_own_snapshot",
+        );
+        let log_path = log_dir.join("full-output.log");
+        let manifest = log_dir.join("owned-snapshots.txt");
+        let backend = FakeZfsSnapshotCleanupBackend::new([
+            "pool/data@ah_snapshot_branch-peer",
+            "pool/data@ah_session_peer-session",
+        ]);
+        let state = backend.state.clone();
+        let mut cleanup = ZfsSnapshotCleanup::arm_with_backend(
+            Path::new("/test/workspace"),
+            manifest.clone(),
+            backend,
+        )?;
+        state.borrow_mut().inventory.insert("pool/data@owned".to_string());
+        append_owned_zfs_snapshot(&manifest, "pool/data@owned")?;
+        // Both peers reclaim their own snapshots while this test runs.
+        {
+            let mut state = state.borrow_mut();
+            state.inventory.remove("pool/data@ah_snapshot_branch-peer");
+            state.inventory.remove("pool/data@ah_session_peer-session");
+        }
+
+        let outcome = cleanup.cleanup();
+        let state = state.borrow();
+        fs::write(
+            &log_path,
+            format!("outcome={outcome:?}\nstate={state:#?}\n"),
+        )?;
+        outcome.unwrap_or_else(|error| {
+            panic!(
+                "a peer reclaiming its own Agent Harbor snapshot must not fail this cleanup: \
+                 {error:#}; log={}",
+                log_path.display()
+            )
+        });
+        assert_eq!(
+            state.attempted_deletes,
+            ["pool/data@owned"],
+            "cleanup must still delete only the manifest-owned snapshot; log={}",
+            log_path.display()
+        );
+        Ok(())
+    }
+
+    /// A snapshot no Agent Harbor session would delete must still be there.
+    ///
+    /// This is what the baseline check is for: a deletion that widened past its
+    /// exact target takes foreign snapshots with it, and nothing else on a
+    /// shared dataset can remove them.
+    #[test]
+    fn zfs_snapshot_cleanup_reports_a_lost_foreign_baseline_snapshot() -> Result<()> {
+        let log_dir = unique_task_test_log_dir(
+            "zfs_snapshot_cleanup_reports_a_lost_foreign_baseline_snapshot",
+        );
+        let log_path = log_dir.join("full-output.log");
+        let manifest = log_dir.join("owned-snapshots.txt");
+        let backend =
+            FakeZfsSnapshotCleanupBackend::new(["pool/data@zfs-auto-snap_daily-2026-01-01-00h00"]);
+        let state = backend.state.clone();
+        let mut cleanup = ZfsSnapshotCleanup::arm_with_backend(
+            Path::new("/test/workspace"),
+            manifest.clone(),
+            backend,
+        )?;
+        // Stand in for a delete that widened past its exact target.
+        state
+            .borrow_mut()
+            .inventory
+            .remove("pool/data@zfs-auto-snap_daily-2026-01-01-00h00");
+
+        let error = cleanup
+            .cleanup()
+            .expect_err("a lost foreign baseline snapshot must fail cleanup");
+        let error_text = format!("{error:#}");
+        drop(cleanup);
+        fs::write(&log_path, format!("error={error_text}\n"))?;
+        assert!(
+            error_text.contains("pre-existing non-Agent-Harbor ZFS snapshots disappeared")
+                && error_text.contains("pool/data@zfs-auto-snap_daily-2026-01-01-00h00"),
+            "the failure must name the lost foreign snapshot: {error_text}; log={}",
             log_path.display()
         );
         Ok(())

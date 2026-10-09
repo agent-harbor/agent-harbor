@@ -229,6 +229,27 @@ impl GitHubPauseState {
             .collect()
     }
 
+    /// End an install's pause window immediately, without touching its
+    /// queue.
+    ///
+    /// Tests that have to observe the resume direction otherwise have to sleep
+    /// until a wall-clock deadline passes, and a pause deadline is whole-second
+    /// Unix time: how far away it is depends on where in the current second the
+    /// 403 landed, so every fixed sleep is either too short or too long. Moving
+    /// the deadline into the past makes the window elapse on demand, and the
+    /// sweeper still decides what to do about it through its own
+    /// [`Self::expired`] check — nothing here bypasses the resume path, it only
+    /// removes the wall clock from it.
+    ///
+    /// Deliberately distinct from [`Self::drain`], which also empties the queue
+    /// and so cannot be used to let a sweeper find the queued deliveries.
+    pub fn expire_pause_now(&self, installation_id: u64) {
+        let mut guard = self.paused_until.lock().expect("pause state lock");
+        if let Some(entry) = guard.get_mut(&installation_id) {
+            *entry = i64::MIN;
+        }
+    }
+
     /// Snapshot of the queue depth for `installation_id` (test-only).
     pub fn queue_len(&self, installation_id: u64) -> usize {
         let guard = self.queues.lock().expect("pause state lock");

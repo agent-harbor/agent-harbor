@@ -3095,33 +3095,31 @@ async fn e2e_native_tui_consent_real_agent_cursor() -> Result<()> {
         "RA-Cursor native-TUI consent scenario not found"
     );
 
-    // Working dir MUST be under an Agent-Harbor isolation-pattern path
-    // (`/tmp/ah-zfs-clones/…`) so `ah agent start`'s `is_already_isolated_workspace`
-    // returns true and it SKIPS `ah branch create` workspace prep — otherwise it
-    // materializes a FRESH temp workspace and runs cursor THERE (not in our dir),
-    // so cursor's self-exec'd marker would land somewhere we don't assert on, and
-    // the pre-seeded workspace-trust marker would target the wrong directory.
-    // Verified first-hand by decoding an earlier run's .ahr (cursor ran in a
-    // different `/tmp/.tmpXXXX` and rendered a Workspace-Trust prompt for it).
-    let work_root = std::path::PathBuf::from("/tmp/ah-zfs-clones")
-        .join(format!("ra-cursor-{}", uuid::Uuid::new_v4().as_simple()));
-    // Name the path on failure: this root is shared with the ZFS-clone mount
-    // namespace, so a stale root-owned mount parent surfaces here as EPERM.
-    // (Seen 2026-09-28: a leaked branch-clone mount left /tmp/ah-zfs-clones
-    // root-owned and every RA-Cursor run died with a bare os error 13.)
-    std::fs::create_dir_all(&work_root).with_context(|| {
-        format!(
-            "create RA-Cursor work root {} (check for a stale root-owned /tmp/ah-zfs-clones mount parent)",
-            work_root.display()
-        )
-    })?;
-    struct DirGuard(std::path::PathBuf);
-    impl Drop for DirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _work_guard = DirGuard(work_root.clone());
+    // Working dir MUST be under an Agent-Harbor isolation-pattern path so `ah
+    // agent start`'s `is_already_isolated_workspace` returns true and it SKIPS
+    // `ah branch create` workspace prep — otherwise it materializes a FRESH temp
+    // workspace and runs cursor THERE (not in our dir), so cursor's self-exec'd
+    // marker would land somewhere we don't assert on, and the pre-seeded
+    // workspace-trust marker would target the wrong directory. Verified
+    // first-hand by decoding an earlier run's .ahr (cursor ran in a different
+    // `/tmp/.tmpXXXX` and rendered a Workspace-Trust prompt for it).
+    //
+    // `is_already_isolated_workspace` matches the pattern as a SUBSTRING, so the
+    // root is built inside this test's own temp directory. It used to be
+    // `/tmp/ah-zfs-clones/<id>`, which is the PRIVILEGED fs-snapshots daemon's
+    // clone mount root: the daemon creates that directory as root (0755) the
+    // first time it mounts a clone, after which no unprivileged process can
+    // create anything under it, and this test died at `create_dir_all` with a
+    // bare EPERM for every run on that host — 2026-09-28 and again in the
+    // 2026-10-02 full run, where the parent was still root-owned four days
+    // later. An unprivileged test has no business writing into root's mount
+    // namespace; `/.cache/ah/zfs/` is the user-owned isolation pattern and needs
+    // no shared parent at all. Keep the leaf short: the recorder puts sockets
+    // near the working dir and `sun_path` is 108 bytes.
+    let work_tmp = tempfile::tempdir().context("create RA-Cursor temp root")?;
+    let work_root = work_tmp.path().join(".cache/ah/zfs/w");
+    std::fs::create_dir_all(&work_root)
+        .with_context(|| format!("create RA-Cursor work root {}", work_root.display()))?;
     let ahr_path = work_root.join("cursor_consent.ahr");
     // cursor self-execs the gated command LOCALLY in the recorder working dir
     // (workspace prep skipped), so the marker lands directly here.

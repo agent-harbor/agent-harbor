@@ -44,7 +44,9 @@ use acp_client_runs_scenario::orchestrator::{ProxySpawnDiagnostics, TestOrchestr
 use acp_client_runs_scenario::test_daemon::ScopedTestDaemonEnvironment;
 use acp_client_runs_scenario::version_matrix::{ResolvedAgentLaunch, agent_archive_dir_for};
 use ah_agents::session_watchers::codex::CodexSessionEventParser;
-use ah_agents::session_watchers::{GrokSessionWatcher, SessionEntryType, SessionFileEvent};
+use ah_agents::session_watchers::{
+    GooseSessionWatcher, GrokSessionWatcher, SessionEntryType, SessionFileEvent,
+};
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AgentChoice, CreateTaskRequest, LlmApiStyle, LlmProviderConfig, OutputConfig,
@@ -61,7 +63,7 @@ use anyhow::{Context, Result};
 use futures::{FutureExt, StreamExt};
 use llm_api_proxy::scenario::tool_profiles::{DeclaredTools, ToolProfiles};
 use rusqlite::{Connection, OpenFlags};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1519,6 +1521,14 @@ fn goose_content_block_entry(block: &serde_json::Value, role: &str) -> Option<Se
         "text" => {
             let text = block.get("text").and_then(|t| t.as_str()).unwrap_or_default().to_string();
             if role == "user" {
+                // goose 1.50.1 persists its own `<turn-context>` orientation
+                // block as a separate `user` row, which the AHR projection
+                // drops because the human never typed it. Both sides of this
+                // comparison have to agree about that, so ask the projection's
+                // own predicate rather than restating the rule here.
+                if GooseSessionWatcher::is_turn_context_envelope(&text) {
+                    return None;
+                }
                 Some(SessionEntryType::UserMessage { content: text })
             } else {
                 Some(SessionEntryType::AgentMessage {
@@ -1823,7 +1833,24 @@ fn is_subsequence(needle: &[String], haystack: &[String]) -> bool {
 }
 
 fn normalize_tool_name(tool_name: &str) -> String {
-    // Canonicalize capability aliases first so the same logical tool compares
+    // Drop an `<extension>__` namespace qualifier before anything else. It
+    // names where a tool came from, not which tool it is, and the two sides of
+    // this comparison do not have to agree on carrying it: goose 1.50.1
+    // declares the builtin developer tools BARE (`shell`, `write`, `edit`,
+    // `tree` — read straight off the pinned build's own request), still accepts
+    // the qualified spelling the static profile emits for the 1.23.x builds
+    // that required it, and records the resolved bare name in sessions.db
+    // either way. Comparing `developer__tree` against the recorded `tree`
+    // would make the qualifier part of the tool's identity, which it is not.
+    // Note the punctuation strip below cannot do this: it would reduce
+    // `developer__tree` to `developertree`, never to `tree`.
+    let tool_name = match tool_name.split_once("__") {
+        Some((extension, unqualified)) if !extension.is_empty() && !unqualified.is_empty() => {
+            unqualified
+        }
+        _ => tool_name,
+    };
+    // Canonicalize capability aliases next so the same logical tool compares
     // equal across agents and platforms — claude-code-acp advertises `Bash` on
     // POSIX but `PowerShell` on Windows, and Codex's shell tool is
     // `exec_command` or `shell_command` depending on its version. The profile
@@ -4856,6 +4883,50 @@ fn opencode_all_events_expected_tool_sequence_has_nine_native_tools() {
         vec![
             "glob", "read", "grep", "read", "write", "edit", "edit", "bash", "bash",
         ]
+    );
+}
+
+#[test]
+fn tool_name_normalization_ignores_only_the_extension_qualifier() {
+    // The qualifier is not part of the tool's identity: goose accepts
+    // `developer__shell` and records `shell`, so the two spellings must compare
+    // equal — and so must the shell capability's cross-agent aliases.
+    for (qualified, bare) in [
+        ("developer__tree", "tree"),
+        ("developer__shell", "shell"),
+        ("developer__write", "write"),
+        ("developer__edit", "edit"),
+    ] {
+        assert_eq!(
+            normalize_tool_name(qualified),
+            normalize_tool_name(bare),
+            "{qualified} vs {bare}"
+        );
+    }
+    assert_eq!(
+        normalize_tool_name("developer__shell"),
+        normalize_tool_name("exec_command"),
+    );
+
+    // It must not collapse DIFFERENT tools, and must strip only ONE level of
+    // namespace: an MCP tool is `mcp__<server>__<tool>`, so dropping `mcp__`
+    // keeps the server in the identity instead of equating every server's
+    // `read` with the file-read capability.
+    let distinct = [
+        "developer__tree",
+        "developer__write",
+        "mcp__github__read",
+        "read",
+    ];
+    let normalized = distinct.iter().map(|tool| normalize_tool_name(tool)).collect::<BTreeSet<_>>();
+    let _log = write_test_log(
+        "tool_name_normalization_ignores_only_the_extension_qualifier",
+        &format!("distinct={distinct:?}\nnormalized={normalized:?}"),
+    );
+    assert_eq!(
+        normalized.len(),
+        distinct.len(),
+        "distinct tools must stay distinct: {normalized:?}"
     );
 }
 

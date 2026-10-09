@@ -167,12 +167,28 @@ Used to stop stale SSE clients once the sweep settles.")
             #'agent-harbor-sidebar--failure-status-p
             session-statuses)))
      ((agent-harbor-sidebar--terminal-status-p task-status) task-status)
-     (event-status event-status)
+     ;; A session's own status event may report progress, but it may not finish
+     ;; a task the daemon still calls unfinished. `--latest-event-status-for-task'
+     ;; folds the status events of EVERY session bound to the task, so in the
+     ;; window between two loop-driver phases the newest one is the phase that
+     ;; just ended — and returning it here reported the whole task completed
+     ;; while its supervisor was still blocked on an unanswered feedback
+     ;; request. Failure statuses are already handled above and still win.
+     ((and event-status (not (equal event-status "completed"))) event-status)
      ((cl-some (lambda (status) (member status '("running" "provisioning")))
                session-statuses)
       "running")
-     ((and sessions (cl-every (lambda (status) (equal status "completed")) session-statuses))
-      "completed")
+     ;; A task is NOT promoted to "completed" just because every session this
+     ;; sidebar currently knows about is completed. The daemon owns a task's
+     ;; lifecycle, and for a loop-driver task that aggregate is wrong in an
+     ;; ordinary, recurring window: the driver runs one phase session at a time,
+     ;; so between two phases every session it has started is completed and the
+     ;; next one does not exist yet. Reading that as completion reported a
+     ;; finished task while its supervisor was still blocked on an unanswered
+     ;; feedback request, overriding a daemon that correctly said "running".
+     ;; Trust the daemon's status; it already derives completion from sessions
+     ;; where that is sound. See
+     ;; `issues/2026-10-07-a-live-loop-driver-task-is-reported-completed-between-phases.md'.
      ((and (equal task-status "pending")
            (member "completed" session-statuses))
       "completed")

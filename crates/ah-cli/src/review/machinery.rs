@@ -1365,13 +1365,18 @@ pub(crate) async fn restart_review_recording_daemon_from_pid_file(
                 pid_file_path.display()
             );
         }
-        if ah_server::pidfile::daemon_is_running(pid_file_path, pid_file.pid) {
+        if ah_server::pidfile::daemon_is_running(pid_file_path, pid_file.pid)
+            && !review_recording_daemon_has_exited(pid_file.pid)
+        {
             terminate_review_recording_daemon_process(pid_file.pid)
                 .with_context(|| format!("sending SIGTERM to local daemon pid {}", pid_file.pid))?;
             wait_for_review_recording_daemon_to_exit(pid_file.pid).await;
             // Deleting a still-running daemon's coordinates leaves it running,
-            // unreachable, beside its replacement.
-            if ah_server::pidfile::daemon_is_running(pid_file_path, pid_file.pid) {
+            // unreachable, beside its replacement. An exited daemon that is
+            // still our unreaped child (a zombie) is not running.
+            if ah_server::pidfile::daemon_is_running(pid_file_path, pid_file.pid)
+                && !review_recording_daemon_has_exited(pid_file.pid)
+            {
                 anyhow::bail!(
                     "local daemon pid {} did not exit after SIGTERM; not starting a second daemon beside it",
                     pid_file.pid
@@ -1463,7 +1468,7 @@ pub(crate) fn terminate_review_recording_daemon_process_for_cleanup(
     wait_for_review_recording_daemon_to_exit_blocking(pid, REVIEW_RECORDING_DAEMON_TERM_GRACE);
 
     #[cfg(unix)]
-    if crate::daemon::is_pid_alive(pid) {
+    if !review_recording_daemon_has_exited(pid) {
         let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
         if rc != 0 {
             let error = std::io::Error::last_os_error();
@@ -1477,10 +1482,48 @@ pub(crate) fn terminate_review_recording_daemon_process_for_cleanup(
     Ok(())
 }
 
+/// Has the private review recording daemon with this pid exited?
+///
+/// Not the same question as `is_pid_alive`, which is `kill(pid, 0)` and
+/// **succeeds for a zombie**: a child that has already exited but has not been
+/// waited for still holds a process-table slot. The recording daemon is this
+/// process's own child — `ah_server::spawn::spawn_detached` calls `setsid()`,
+/// which changes the session, not the parent — and nothing ever waits for it,
+/// because the launcher deliberately drops the `Child` handle so that dropping
+/// it neither kills nor blocks. From the moment the daemon exits until `ah
+/// review` exits itself (at which point init adopts and reaps it),
+/// `kill(pid, 0)` therefore reports it alive, and both grace loops below spent
+/// their entire budget — ten seconds on every single review — waiting for an
+/// event that had already happened.
+///
+/// The zombie is read, not reaped: `waitpid` would answer this faster but it
+/// also consumes the exit status, which belongs to whoever holds the child
+/// handle. A targeted `sysinfo` refresh yields status without the CPU, memory
+/// and executable lookups of a full scan, and answers for a pid that is not our
+/// child (a stale pid file from another process's run) just as well.
+fn review_recording_daemon_has_exited(pid: u32) -> bool {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+
+    if !crate::daemon::is_pid_alive(pid) {
+        return true;
+    }
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::new(),
+    );
+    match system.process(pid) {
+        Some(process) => process.status() == ProcessStatus::Zombie,
+        None => true,
+    }
+}
+
 pub(crate) fn wait_for_review_recording_daemon_to_exit_blocking(pid: u32, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if !crate::daemon::is_pid_alive(pid) {
+        if review_recording_daemon_has_exited(pid) {
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1490,7 +1533,7 @@ pub(crate) fn wait_for_review_recording_daemon_to_exit_blocking(pid: u32, timeou
 pub(crate) async fn wait_for_review_recording_daemon_to_exit(pid: u32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if !crate::daemon::is_pid_alive(pid) {
+        if review_recording_daemon_has_exited(pid) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
