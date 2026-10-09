@@ -60,6 +60,13 @@ impl Session {
     /// [`Self::new`] with every directory under `base` when given (a volume
     /// that generates 8.3 names, for the short-name tests).
     fn new_in(base: Option<&Path>) -> Self {
+        Self::new_prepared(base, |_| {})
+    }
+
+    /// [`Self::new_in`], with `prepare` given the host workspace once it is
+    /// seeded and before the session starts — to give it what the session
+    /// must find there when it does.
+    pub(super) fn new_prepared(base: Option<&Path>, prepare: impl FnOnce(&Path)) -> Self {
         let tempdir = |what: &str| match base {
             Some(base) => tempfile::tempdir_in(base).expect(what),
             None => tempfile::tempdir().expect(what),
@@ -73,6 +80,7 @@ impl Session {
         std::fs::write(ws.path().join("tfile.txt"), "TFILE").unwrap();
         std::fs::write(out.path().join("outside.txt"), "OUTSIDE").unwrap();
         std::fs::write(secret.path().join("key"), "SECRET").unwrap();
+        prepare(ws.path());
         let core = FsCore::new(FsConfig {
             interpose: InterposeConfig {
                 enabled: true,

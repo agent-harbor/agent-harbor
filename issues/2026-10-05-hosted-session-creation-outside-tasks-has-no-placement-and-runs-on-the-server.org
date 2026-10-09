@@ -2,9 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (owner decision needed: place or refuse each path; see * Suggested direction)
   :recorded: 2026-10-05
-  :observed_in: agent-harbor @ 72f9e357d with Batch R1 applied
+  :observed_in: agent-harbor @ 72f9e357d with Batch R1 applied; sub-session path measured at 038405d69
   :area: ah-rest-server session creation, hosted multi-tenant mode
   :END:
 
@@ -20,8 +20,8 @@
   Two other handlers create `queued` sessions with no such placement:
 
   - `create_session` (`POST /api/v1/sessions`,
-    `crates/ah-rest-server/src/handlers/sessions.rs`). In multi-tenant mode it
-    rejects only a tenant-supplied ACP launch command
+    `crates/ah-rest-server/src/handlers/sessions.rs`). Its only
+    multi-tenant-specific check rejects a tenant-supplied ACP launch command
     (`validate_create_session_acp_launch_command`).
   - `create_sub_session` (`crates/ah-rest-server/src/handlers/sdk.rs`).
 
@@ -45,20 +45,108 @@
   fixed for BYO sessions, but with no placement at all, so the R1 fix (which
   skips sessions placed on a hosted executor) does not cover it.
 
-  The SDK sub-session path (`create_sub_session`) was not measured. It is
-  inferred from the code to behave the same way.
+  The SDK sub-session path behaves the same way, now measured rather than
+  inferred (Batch R2, agent-harbor @ 038405d69). The parent is a hosted BYO task
+  created through `POST /api/v1/tasks` and placed on a live BYO executor; the
+  sub-session is spawned with a tenant-scoped manager SDK token
+  (`POST /api/v1/tasks/{id}/sub-sessions`, role `implementation`). It gets no
+  `hosted_executor_assignments` row, and the hosted server's own executor runs
+  it:
+
+  ```text
+  create sub-session status=201 Created body={"id":"fc41aae6-…","task_id":"829ba163-…","agent":"codex","role":"implementation","status":"queued",…}
+  sub-session fc41aae6-… statuses=["queued", "running", "failed"] assignments=0
+  {"type":"status","status":"provisioning",…}
+  {"type":"log","level":"error","message":"Agent process output:
+  stderr tail (last 8192 bytes):
+  Error: prepare isolated native session-file watcher
+
+  Caused by:
+      canonicalize native-session workspace /workspace/r2-sub: The system cannot find the path specified. (os error 3)",…}
+  ```
+
+  The 50 ms poll missed the short `provisioning` state; the session's own status
+  events record it. The sub-session inherited the parent task's
+  `workspace_path`, and again failed only because that path does not exist on
+  the test host.
+
+** Every hosted path that creates a claimable session
+
+  Read from the code at 038405d69 (Batch R2) and re-read at b05f724c6, not
+  measured except where the table says so.
+
+  `DatabaseSessionStore::is_placed_on_hosted_executor`
+  (`crates/ah-rest-server/src/models.rs`) is true only for a session in the
+  in-process `remotely_placed_session_ids` set (which only
+  `cache_remotely_placed_session_for_team` fills) or with a
+  `hosted_executor_assignments` row. Labels, `PlacementRecord`s and
+  `fleet_assignment` do not count. Every `/api/v1` session route is mounted
+  unconditionally in the `api_routes` router in `server.rs`, so none is
+  single-user-only (the `/s/:session_id` permalink and the ACP gateway are
+  mounted separately). These
+  paths are reachable in multi-tenant mode with the BYO gate on, and write a
+  `queued` session the local executor will claim:
+
+  | Path                                                                                                      | Route / trigger                                                                  | Placement recorded                                                                                                    |
+  | --------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+  | `create_session` (`handlers/sessions.rs`)                                                                 | `POST /api/v1/sessions`                                                          | none (measured: runs locally)                                                                                         |
+  | `create_sub_session` (`handlers/sdk.rs`)                                                                  | `POST /api/v1/tasks/{id}/sub-sessions` (SDK token)                               | `PlacementRecord` only, which is informational (measured: runs locally)                                               |
+  | `advance_graph` → `create_sub_session` (`handlers/sdk.rs`)                                                | `PUT` / `GET /api/v1/tasks/{id}/graph` (task-graph node admission)               | same as above                                                                                                         |
+  | `create_session_branch_from_request` (`handlers/sessions.rs`)                                             | `POST /api/v1/sessions/{id}/branch`, `POST /api/v1/sessions/{id}/session-branch` | none; a branch of a BYO-placed session does not inherit its assignment                                                |
+  | `handle_session_new` / `handle_session_new_stdio` (`acp/transport.rs`) → `SessionService::create_session` | ACP gateway `session/new` (gated by `acp.enabled` and ACP authentication only)   | none; its org also comes from client-supplied `params.tenantId` before JWT claims, a separate tenant-binding concern |
+
+  Related, but not a claimable-session path: `create_task` with the
+  `agent-harbor` / `manager-harness` engines in hosted mode is not behind the BYO
+  gate at all (`hosted_byo_native` requires the native engine), so its loop
+  driver or manager harness runs on the hosted server and creates its work
+  through the paths above. In the guarded BYO path itself, the session is marked
+  remotely placed only in the creating replica's memory, and its `queued` row is
+  committed before its `hosted_executor_assignments` row, in a separate
+  transaction. Another replica's executor (or this one after a restart) can
+  claim it in that window, and a failed `assign` returns without rolling back,
+  leaving the task and an unplaced `queued` row behind.
 
 * Expected
 
-  Not specified. Proposed: in a hosted deployment no session-creating path
-  falls back to local execution. Each path either places the session on a
-  hosted executor (as `create_task` does) or refuses, and the local executor
-  claims nothing there.
+  Partly specified. That a hosted server must not run a tenant's session itself
+  follows from the specs: hosted executor isolation is mandatory — "a fresh
+  VM/microVM (or equivalently strong sandbox) per session", with per-session
+  credentials "delivered **after** placement"
+  (`platform/specs/Platform-Commercial.md`, /Hosted executor isolation is
+  mandatory (no opt-out)/); and the server role "Does NOT mutate user
+  filesystems" while the executor role spawns agent processes
+  (`specs/REST-Service/API.md`, /Single-topology architecture: persistent
+  executor + server/). `create_task`'s "no local/managed-capacity fallback" rule
+  itself lives only in code and in the O18 milestones.
+
+  Whether each path must *place* the session or *refuse* it is not decided:
+
+  - *SDK sub-sessions and task-graph nodes lean to "place".* A sub-session uses
+    "infrastructure choices inherited from the task" (`specs/REST-Service/API.md`,
+    /TaskOrchestrationSDK/); the server "runs the existing placement match
+    against the fleet the user provisioned for this task" and refuses with
+    `NoMatchingExecutor { unmet }` rather than "silently landing on the wrong
+    host" (`specs/Task-Orchestration-SDK.md`, /Requirements, not resources/;
+    `409 no_matching_executor` in API.md /Create Task / Session/). Nothing says
+    how that maps onto a hosted BYO task.
+  - *`POST /api/v1/sessions` is not specified at all for hosted mode.* API.md
+    documents no create contract for it; its /Chat Sessions/ table lists it only
+    as an alternative to `POST /api/v1/tasks` ("`POST /api/v1/tasks` (or
+    `POST /api/v1/sessions`)"). `Auto-Daemonization.md` describes it against
+    the local daemon, as a capability the daemon does not have yet, and
+    `RunningAgent.md` against the hybrid ACP server in `ah-rest-server`.
+  - *Branches and ACP `session/new`*: not specified for hosted mode.
+
+  For the undecided part — not specified. Proposed: in a hosted deployment no
+  session-creating path falls back to local execution. Each path either places the session on a hosted
+  executor (as `create_task` does) or refuses, and the local executor claims
+  nothing there.
 
 * Evidence
 
-  Measured during the Batch R1 review with a scratch test (not committed). It
-  mirrors `real_hosted_byo_task_command_roundtrip_uses_restricted_roles`
+  `POST /api/v1/sessions` was measured during the Batch R1 review with a
+  scratch test (not committed). It mirrors
+  `real_hosted_byo_task_command_roundtrip_uses_restricted_roles`
   (`crates/ah-rest-server/tests/hosted_boot_pg.rs`):
 
   1. Use the same real-hosted `ServerConfig`: restricted request, worker and
@@ -72,6 +160,48 @@
   Run it on `scripts/with-ephemeral-postgres.sh` (PostgreSQL 16.14) with
   `cargo nextest run -p ah-rest-server --profile single --test hosted_boot_pg`.
   The status left `queued` on the first run.
+
+  The SDK sub-session measurement (Batch R2, also an uncommitted scratch test in
+  the same file) uses the same configuration but builds the server through
+  `DefaultServerDependencies::new` + `Server::with_state` so it can mint a token
+  from the server's own `state.sdk_tokens`
+  (`mint_manager_token_for_tenant(task_id, Some(org_id))`). It seeds a live BYO
+  gateway with `seed_live_byo_gateway`, creates a native task pinned to that
+  executor (`agentHarbor.executorId`), posts
+  `{"role": "implementation", "prompt": "..."}` to
+  `/api/v1/tasks/{id}/sub-sessions` with `Authorization: AhSdkToken <token>`, and
+  polls the sub-session's status every 50 ms for 8 seconds.
+
+  The path inventory under * Observed is read from the code, not measured,
+  except for the two measured rows.
+
+* Suggested direction
+
+  Batch R2 stopped here rather than pick one, because the choice is the owner's.
+  The options, with what each costs:
+
+  1. *Refuse every non-`/tasks` hosted creation path* (`POST /api/v1/sessions`,
+     sub-sessions, graph nodes, branches, ACP `session/new`) when the BYO gate is
+     on, with a clear error naming `POST /api/v1/tasks` as the hosted entry point
+     (and the same refusal for the manager engines). Small, uniform, and closes
+     the leak at once; but it makes the SDK's task-graph and sub-session features
+     unavailable in hosted mode, which contradicts the SDK spec's "place against
+     the task's fleet" reading.
+  2. *Place every path the way `create_task` does.* Faithful to the SDK spec, but
+     the hosted BYO machinery is task-shaped today: `execute_hosted_byo_jobs`
+     finalizes the /task's/ status when its jobs finish, and
+     `recover_hosted_byo_jobs` skips any session without a task. Task-less
+     sessions (`POST /api/v1/sessions`, ACP) need a session-scoped job
+     lifecycle, and a sub-session's outcome must not complete its parent task.
+  3. *Hybrid, likely the spec-faithful end state:* place sub-sessions and graph
+     nodes on the parent task's BYO executor set (refusing with
+     `no_matching_executor` when none qualifies), have branches inherit the
+     parent's assignment, and refuse `POST /api/v1/sessions` and ACP
+     `session/new` in hosted mode until they have a hosted contract.
+
+  Whichever is chosen, the local executor should also stop claiming /any/
+  session in a BYO-gated deployment (defence in depth), which would also close
+  the multi-replica and failed-`assign` windows above.
 
 * Related
 

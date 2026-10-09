@@ -631,6 +631,45 @@ pub struct FsCore {
     /// during the session is seen as a directory until the session ends.
     /// Bounded by [`LOWER_DIR_CACHE_LIMIT`].
     lower_plain_dirs: Mutex<std::collections::HashSet<String>>,
+    /// The workspace root's copy in the backstore given the lower root's
+    /// attributes and times ([`Self::copy_up_root`]). The root's copy is
+    /// the backstore root itself, which the session makes before anything
+    /// else, so no copy-up gives it the host root's record as one gives
+    /// every other directory's copy; this does, once, when the session's
+    /// first process registers.
+    root_copy_up: std::sync::Once,
+}
+
+/// [`std::fs::create_dir_all`] that never asks the file system to create a
+/// directory that is already there.
+///
+/// `create_dir_all` tries to create `path` first and only then asks whether
+/// it was already a directory, and an attempt to create a name a directory
+/// already holds is an access to that directory: NTFS, with last-access
+/// updates on (`fsutil behavior query disablelastaccess` 0 or 2, the default
+/// on a system volume), moves its last-access time even though the create
+/// fails (measured on Windows 11 26200: `os.mkdir` of an existing `a\b`
+/// moved `a`'s, a create of `a\b\f.txt` and a query of it did not;
+/// <https://learn.microsoft.com/windows/win32/sysinfo/file-times>). Every
+/// open of a workspace directory makes sure its backstore copy and the
+/// directories above it are there, so with `create_dir_all` an open or a
+/// create in `a\b` moved the time of `a`'s copy, which a query of `a` then
+/// reported (`Local-Sandboxing-on-Windows.md` § 5.8 "File size and times").
+/// This asks whether each directory is there first and creates only the
+/// ones that are not, outermost first; a directory another thread makes in
+/// between is taken as made.
+fn make_dir_all(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() || path.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        make_dir_all(parent)?;
+    }
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
 }
 
 impl FsCore {
@@ -695,6 +734,7 @@ impl FsCore {
             next_handle_id: std::sync::atomic::AtomicU64::new(1),
             link_nodes_exist: std::sync::atomic::AtomicBool::new(false),
             lower_plain_dirs: Mutex::new(std::collections::HashSet::new()),
+            root_copy_up: std::sync::Once::new(),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
             process_branches: Mutex::new(HashMap::new()), // No processes initially bound
@@ -787,6 +827,7 @@ impl FsCore {
             next_handle_id: std::sync::atomic::AtomicU64::new(1),
             link_nodes_exist: std::sync::atomic::AtomicBool::new(false),
             lower_plain_dirs: Mutex::new(std::collections::HashSet::new()),
+            root_copy_up: std::sync::Once::new(),
             #[cfg(feature = "events")]
             next_subscription_id: Mutex::new(1),
             process_branches: Mutex::new(HashMap::new()),
@@ -1283,17 +1324,20 @@ impl FsCore {
         }
         let vfs_path = self.effective_vfs_path(path)?;
         let upper_path = self.backstore_path_for_vfs_path(&vfs_path).ok_or(FsError::Unsupported)?;
+        // Copied up as an open copies it up (`copy_up_directory_chain`,
+        // `keeping_parent_times`): the copy-up is not the rename, and moves
+        // no directory's times.
         if attrs.is_dir {
-            std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+            self.copy_up_directory_chain(branch, &vfs_path)?;
         } else {
             let lower_root =
                 self.config.overlay.lower_root.as_ref().ok_or(FsError::InvalidArgument)?;
             let lower_path = lower_root.join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
-            if let Some(parent) = upper_path.parent() {
-                std::fs::create_dir_all(parent).map_err(FsError::Io)?;
-            }
+            self.copy_up_directory_chain(branch, vfs_path.parent().unwrap_or(Path::new("/")))?;
             // A rename cannot decline: the bytes move with the name.
-            self.fd_open_copy_up(&lower_path, &upper_path, attrs.len, false)?;
+            self.keeping_parent_times(&upper_path, || {
+                self.fd_open_copy_up(&lower_path, &upper_path, attrs.len, false)
+            })?;
         }
         self.register_lower_copyup_node(pid, path, &vfs_path, &attrs)
     }
@@ -1936,6 +1980,80 @@ impl FsCore {
         }
     }
 
+    /// Give the workspace root's copy — the backstore root — the lower
+    /// root's attributes and times, once ([`Self::root_copy_up`]).
+    ///
+    /// Every other workspace directory is copied up by the session's first
+    /// open of it, or of something in it, and the copy-up gives the copy the
+    /// host directory's record ([`Self::copy_lower_attributes_to_upper`]), so
+    /// an open reports the times a query by name and a listing reported
+    /// before it. The root's copy is the backstore root, made with the
+    /// session before anything was asked of it, with the times of that
+    /// moment: until 2026-10-09 an open of the workspace root reported them
+    /// while a query of it by name reported the host root's, and a file the
+    /// session made in the root moved the times its handle reported and not
+    /// those its query by name did (`Local-Sandboxing-on-Windows.md` § 5.8
+    /// "File size and times"). Called when a process registers
+    /// ([`Self::register_process_with_groups`]): the session's first
+    /// process registers before it can name anything, and after whatever the
+    /// host made in the workspace to start the session. From then on the
+    /// root's record is its copy's ([`Self::root_record_is_its_copy`]), as
+    /// for every directory the session has copied up. A no-op off Windows
+    /// and outside interpose mode, as the copy-up's attributes and times
+    /// are.
+    fn copy_up_root(&self) {
+        self.root_copy_up
+            .call_once(|| self.copy_lower_attributes_to_upper(Path::new("/")));
+    }
+
+    /// Is the workspace root's record its copy's, the backstore root
+    /// ([`Self::copy_up_root`])? Only in interpose mode on Windows, where a
+    /// copy is a host directory of its own, and once the root is copied up.
+    fn root_record_is_its_copy(&self) -> bool {
+        cfg!(windows) && self.config.interpose.enabled && self.root_copy_up.is_completed()
+    }
+
+    /// Make the backstore copy of the branch directory `vfs_dir` and of each
+    /// directory above it that has none, as a copy-up makes a directory's
+    /// copy: the nearest directory above that already has one keeps its
+    /// times ([`Self::keeping_parent_times`]), and each copy made of a
+    /// directory the lower layer has in `branch` gets that directory's
+    /// attributes and times ([`Self::copy_lower_attributes_to_upper`]).
+    ///
+    /// For every route that makes an object's copy in a directory that may
+    /// have none yet: the open of a directory, the copy-up of a file, and a
+    /// create, which makes its new object in the directory's copy only once
+    /// the copy holds the host directory's record — so the create moves the
+    /// directory's times from the host's, as a create in it does on the
+    /// host. Until 2026-10-09 a create in a directory the session had not
+    /// opened made the copy anew and gave it the host directory's times only
+    /// after the new object was in it, when the node was registered, so the
+    /// directory reported the host's times as if nothing had been made in it
+    /// (§ 5.8 "File size and times"). A directory that already has its copy
+    /// is left as it is, its time of last access too ([`make_dir_all`]).
+    fn copy_up_directory_chain(&self, branch: BranchId, vfs_dir: &Path) -> FsResult<()> {
+        let Some(upper) = self.backstore_path_for_vfs_path(vfs_dir) else {
+            return Ok(());
+        };
+        if upper.is_dir() {
+            return Ok(());
+        }
+        let missing: Vec<&Path> = vfs_dir
+            .ancestors()
+            .take_while(|dir| {
+                self.backstore_path_for_vfs_path(dir).is_some_and(|copy| !copy.is_dir())
+            })
+            .collect();
+        self.keeping_parent_times(&upper, || make_dir_all(&upper))
+            .map_err(FsError::Io)?;
+        for dir in missing {
+            if self.lower_visible_in_branch(branch, dir) {
+                self.copy_lower_attributes_to_upper(dir);
+            }
+        }
+        Ok(())
+    }
+
     /// Give the backstore object an interposed open has just created at
     /// `upper` the attributes the open named (`attributes`, `NtCreateFile`'s
     /// `FileAttributes`; 0 names none), as the host's file system gives them
@@ -1994,16 +2112,15 @@ impl FsCore {
             .map(|id| id.file_index)
     }
 
-    /// The body of [`Self::register_fd_copyup_node`] and
-    /// [`Self::register_lower_copyup_node`]: a new node keeps `host_identity`.
-    fn register_fd_node(
-        &self,
-        pid: &PID,
-        host_path: &Path,
-        vfs_path: &Path,
-        attrs: &Attributes,
-        host_identity: Option<u64>,
-    ) -> FsResult<()> {
+    /// Give the directory `host_path` is in (`vfs_path` in the branch) its
+    /// node, if it has none and is a directory the branch has — one the
+    /// lower layer has, registered as its copy-up registers it
+    /// ([`Self::register_lower_copyup_node`]), or one only the backstore
+    /// has. Done by [`Self::register_fd_node`] for every node it registers,
+    /// and by a create before it makes its object in the directory's copy:
+    /// registering the copy-up of a lower directory gives the copy the host
+    /// directory's times, which must not undo the times the create gives it.
+    fn register_parent_node(&self, pid: &PID, host_path: &Path, vfs_path: &Path) -> FsResult<()> {
         // Ensure parent directories exist in VFS
         if let Some(host_parent) = host_path.parent() {
             if let Some(vfs_parent) = vfs_path.parent() {
@@ -2044,6 +2161,20 @@ impl FsCore {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The body of [`Self::register_fd_copyup_node`] and
+    /// [`Self::register_lower_copyup_node`]: a new node keeps `host_identity`.
+    fn register_fd_node(
+        &self,
+        pid: &PID,
+        host_path: &Path,
+        vfs_path: &Path,
+        attrs: &Attributes,
+        host_identity: Option<u64>,
+    ) -> FsResult<()> {
+        self.register_parent_node(pid, host_path, vfs_path)?;
 
         // Resolve parent to get the parent node ID (use host path for interpose compat)
         let host_parent = host_path.parent().unwrap_or(host_path);
@@ -2682,6 +2813,9 @@ impl FsCore {
         gid: u32,
         groups: &[u32],
     ) -> PID {
+        // The workspace root is copied up before the session's first
+        // process can name anything (`copy_up_root`).
+        self.copy_up_root();
         // Step 1 – identity (shared with register_process_identity)
         let already_known = self.upsert_process_identity(pid, uid, gid, groups);
         if already_known {
@@ -4775,7 +4909,11 @@ impl FsCore {
         let user_opt = self.user_for_process(pid);
         let is_root = path.components().all(|c| matches!(c, std::path::Component::RootDir));
         match self.resolve_path_impl(branch, path, user_opt) {
-            Ok(_) if is_root => self.lower_fs.as_ref()?.metadata(path).ok().flatten(),
+            // The branch root is the lower root until it is copied up
+            // (`copy_up_root`), its copy afterwards, as every directory.
+            Ok(_) if is_root && !self.root_record_is_its_copy() => {
+                self.lower_fs.as_ref()?.metadata(path).ok().flatten()
+            }
             Ok((node_id, _)) => match self.link_node_metadata(node_id) {
                 Some(link) => Some(ObjectMetadata {
                     attributes: self.upper_metadata(path).map_or(0, |m| m.attributes),
@@ -5071,8 +5209,16 @@ impl FsCore {
                 let user = self.user_for_process(pid);
                 match self.resolve_path_impl(branch, &vfs_path, user) {
                     // The branch root is the workspace directory the program
-                    // reaches it as (as for its identity and attributes).
-                    Ok(_) if is_root && self.is_overlay_enabled() => lower_object(),
+                    // reaches it as (as for its identity and attributes),
+                    // until it is copied up (`copy_up_root`); its copy, the
+                    // backstore root, afterwards, as for every directory.
+                    Ok(_)
+                        if is_root
+                            && self.is_overlay_enabled()
+                            && !self.root_record_is_its_copy() =>
+                    {
+                        lower_object()
+                    }
                     // A node of the branch: its copy in the backstore, when
                     // it has one (a link node has none until an open of the
                     // link itself makes its placeholder). A directory made in
@@ -5090,7 +5236,7 @@ impl FsCore {
                         match copy {
                             Some(copy) if copy.symlink_metadata().is_ok() => Some(copy),
                             Some(copy) if is_dir => {
-                                std::fs::create_dir_all(&copy).ok().map(|()| copy)
+                                self.copy_up_directory_chain(branch, &vfs_path).ok().map(|()| copy)
                             }
                             _ => None,
                         }
@@ -10054,14 +10200,12 @@ impl FsCore {
         //    the workspace root as a phantom entry).  The materialization
         //    below is a closure to avoid duplicating the same three lines
         //    at every actual-create site.
-        let ensure_parent = |target: &Path| -> Result<(), FsError> {
-            if let Some(parent) = target.parent() {
-                if let Err(e) = std::fs::create_dir_all(parent) {
-                    return Err(FsError::Io(e));
-                }
-            }
-            Ok(())
-        };
+        //    The directories are made as copy-ups make them
+        //    (`copy_up_directory_chain`): the lower directories' times, and
+        //    none of a directory that is already there moved.
+        let vfs_parent = vfs_path.parent().unwrap_or(Path::new("/")).to_path_buf();
+        let ensure_parent =
+            || -> Result<(), FsError> { self.copy_up_directory_chain(branch_id, &vfs_parent) };
 
         let pid_struct = PID(pid);
 
@@ -10090,10 +10234,10 @@ impl FsCore {
                     // point, so the kernel has nothing to follow — and the
                     // caller reports it as the link (`reparse_tag`).
                     if std::fs::symlink_metadata(&upper_path).is_err() {
+                        ensure_parent()?;
                         self.keeping_parent_times(&upper_path, || {
-                            ensure_parent(&upper_path)?;
                             if kind.is_directory() {
-                                std::fs::create_dir_all(&upper_path).map_err(FsError::Io)
+                                std::fs::create_dir(&upper_path).map_err(FsError::Io)
                             } else {
                                 std::fs::File::create(&upper_path).map(drop).map_err(FsError::Io)
                             }
@@ -10109,8 +10253,9 @@ impl FsCore {
                     return Ok((upper_path, Some(false)));
                 }
                 if is_dir {
-                    ensure_parent(&upper_path)?;
-                    std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+                    // The directory's copy, made as a copy-up makes it when
+                    // it has none yet; one that is there is left as it is.
+                    self.copy_up_directory_chain(branch_id, &vfs_path)?;
                 } else if write
                     || (flags & platform::O_APPEND) != 0
                     || (flags & platform::O_TRUNC) != 0
@@ -10206,10 +10351,7 @@ impl FsCore {
                         // initially empty; readdir merges upper +
                         // lower minus whiteouts at enumeration time.
                         if attrs.is_dir {
-                            self.keeping_parent_times(&upper_path, || {
-                                ensure_parent(&upper_path)?;
-                                std::fs::create_dir_all(&upper_path).map_err(FsError::Io)
-                            })?;
+                            self.copy_up_directory_chain(branch_id, vfs_rel)?;
                             let _ =
                                 self.register_lower_copyup_node(&pid_struct, path, vfs_rel, &attrs);
                             return Ok((upper_path, Some(false)));
@@ -10226,8 +10368,8 @@ impl FsCore {
                         // bounded copy, then decline.  Replaces a bare
                         // size gate that returned `Unsupported` (→ EIO)
                         // and never consulted reflink at all.
+                        ensure_parent()?;
                         self.keeping_parent_times(&upper_path, || {
-                            ensure_parent(&upper_path)?;
                             self.fd_open_copy_up(&lower_path, &upper_path, attrs.len, true)
                         })?;
                         // Register the new upper node so subsequent
@@ -10254,9 +10396,16 @@ impl FsCore {
                         // making the missing directories in the backstore.
                         self.require_parent_directory(&pid_struct, path)?;
                         let want_dir = (flags & platform::O_DIRECTORY) != 0;
-                        ensure_parent(&upper_path)?;
+                        // The directory the name is made in gets its copy,
+                        // and its node, as a copy-up gives them — the host
+                        // directory's record — before the new object is
+                        // made in it, so making it moves the directory's
+                        // times from the host's, as on the host
+                        // (`copy_up_directory_chain`).
+                        ensure_parent()?;
+                        self.register_parent_node(&pid_struct, path, &vfs_path)?;
                         if want_dir {
-                            std::fs::create_dir_all(&upper_path).map_err(FsError::Io)?;
+                            make_dir_all(&upper_path).map_err(FsError::Io)?;
                         } else {
                             std::fs::File::create(&upper_path).map_err(FsError::Io)?;
                         }
@@ -15513,9 +15662,20 @@ impl FsCore {
             ) {
                 // Only rename if the old path exists in the backstore
                 if old_upper.exists() {
-                    // Ensure parent directory exists
+                    // The directory the copy is renamed into gets its copy
+                    // as a copy-up gives it — the host directory's times —
+                    // before the rename moves them, as on the host
+                    // (`copy_up_directory_chain`).
+                    if let Some(new_parent) = self
+                        .effective_vfs_path(new)
+                        .ok()
+                        .and_then(|v| v.parent().map(Path::to_path_buf))
+                    {
+                        let _ =
+                            self.copy_up_directory_chain(self.branch_for_process(pid), &new_parent);
+                    }
                     if let Some(parent) = new_upper.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                        let _ = make_dir_all(parent);
                     }
                     // On Windows the copy is renamed as the session's rename
                     // was judged: in one call that replaces what is at the
@@ -15743,10 +15903,10 @@ impl FsCore {
                     let vfs_path = self.effective_vfs_path(&path)?;
                     let upper = root.join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
                     if let Some(parent) = upper.parent() {
-                        std::fs::create_dir_all(parent).map_err(FsError::Io)?;
+                        make_dir_all(parent).map_err(FsError::Io)?;
                     }
                     if kind.is_directory() {
-                        std::fs::create_dir_all(&upper).map_err(FsError::Io)?;
+                        make_dir_all(&upper).map_err(FsError::Io)?;
                     } else if std::fs::symlink_metadata(&upper).is_err() {
                         std::fs::File::create(&upper).map_err(FsError::Io)?;
                     }
@@ -15997,7 +16157,7 @@ impl FsCore {
             let new_bs = to_backstore(new_path);
             if old_bs.exists() {
                 if let Some(parent) = new_bs.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                    let _ = make_dir_all(parent);
                 }
                 let _ = std::fs::hard_link(&old_bs, &new_bs);
             }

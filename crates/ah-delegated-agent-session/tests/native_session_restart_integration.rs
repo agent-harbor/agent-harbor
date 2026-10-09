@@ -25,11 +25,12 @@
 
 #![cfg(target_os = "linux")]
 
+#[macro_use]
+mod support;
+
 use std::collections::BTreeMap;
-use std::io::Write as _;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use ah_delegated_agent_session::{
     DEFAULT_TIGHT_PROFILE, LinuxSandboxProvisioner, MASTODON_EGRESS_PROFILE,
@@ -49,67 +50,10 @@ use ah_local_db::{
     AuditLogFilter, Database, DelegatedAgentsStore, NewDelegatedAgent, NewWorkspaceTemplate,
     PoolConfig,
 };
+use support::{TestLog, unique_token};
 use tempfile::TempDir;
 
 const TENANT: &str = "00000000-0000-0000-0000-00000000000a";
-
-/// A per-test log file; assertion failures name it.
-struct TestLog {
-    file: std::fs::File,
-    path: PathBuf,
-}
-
-impl TestLog {
-    fn new(test_name: &str) -> Self {
-        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test-logs/ah-delegated-agent-session");
-        std::fs::create_dir_all(&directory).expect("create test log directory");
-        let path = directory.join(format!("{test_name}-{}.log", unique_token()));
-        let file = std::fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .expect("create unique test log");
-        Self { file, path }
-    }
-
-    fn note(&mut self, text: impl AsRef<str>) {
-        writeln!(self.file, "{}", text.as_ref()).expect("write test log");
-        self.file.flush().expect("flush test log");
-    }
-
-    fn record(&mut self, label: &str, output: &SandboxOutput) {
-        self.note(format!(
-            "== {label}\nstatus={:?} timed_out={}\n-- stdout\n{}\n-- stderr\n{}",
-            output.status,
-            output.timed_out,
-            output.stdout_lossy(),
-            output.stderr_lossy()
-        ));
-    }
-
-    fn hint(&self) -> String {
-        let size = std::fs::metadata(&self.path).map_or(0, |m| m.len());
-        format!("full output in {} ({size} bytes)", self.path.display())
-    }
-}
-
-/// Assert, pointing at the test log on failure.
-macro_rules! check {
-    ($log:expr, $cond:expr, $($fmt:tt)+) => {
-        if !$cond {
-            panic!("{}; {}", format!($($fmt)+), $log.hint());
-        }
-    };
-}
-
-fn unique_token() -> String {
-    format!(
-        "{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos())
-    )
-}
 
 /// What survives a restart: the database and the workspace root.
 struct Persistent {

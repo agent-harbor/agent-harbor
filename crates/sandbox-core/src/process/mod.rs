@@ -10,13 +10,26 @@
 //! CLONE_NEWPID cannot be specified with CLONE_NEWUSER in the same unshare() call.
 //!
 //! To work around this, we:
-//! 1. Fork first to get a single-threaded child process
-//! 2. In the child, call unshare() with all namespace flags
+//! 1. Fork first to get a single-threaded child process, which immediately
+//!    executes the setup helper (a fresh image of the running program; see
+//!    below)
+//! 2. In the helper, call unshare() with all namespace flags
 //! 3. Set up UID/GID mappings (the child becomes root inside the namespace)
 //! 4. Do mount operations (bind mounts, /proc, overlays, etc.)
 //! 5. Execute the target command
 //!
 //! See: <https://man7.org/linux/man-pages/man2/unshare.2.html>
+//!
+//! # Fork safety
+//!
+//! The caller is usually multithreaded, so between `fork` and `exec` its
+//! child may only make async-signal-safe calls: a lock another thread held
+//! at the fork (a `tracing` subscriber's, std's, an allocator's) stays held
+//! in the child forever. The forked child therefore only redirects its
+//! standard streams and executes the setup helper, with everything prepared
+//! before the fork; the setup itself (steps 2-5) runs in that freshly
+//! executed, single-threaded process, as it did in `bwrap`. See
+//! [`setup_helper`] for the details.
 
 use nix::fcntl::OFlag;
 use nix::mount::{MsFlags, mount};
@@ -29,6 +42,7 @@ use nix::unistd::{
 use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::process::CommandExt;
 use std::process::{Command as StdCommand, Stdio};
 use tokio::process::Command as TokioCommand;
@@ -45,21 +59,32 @@ mod fs_policy;
 /// Hosts-only name resolution for offline sandboxes: a synthesized
 /// `/etc/hosts` is the only name source the guest has.
 pub mod hosts_only;
+/// The sandbox setup in a freshly executed, single-threaded helper process
+/// (the fork-safety boundary of [`ProcessManager`]).
+mod setup_helper;
+/// Delivery of the setup helper's `tracing` events to the supervisor.
+mod setup_log;
 /// Captured, asynchronously supervised execution: [`SandboxedChild`].
 mod supervised;
+
+/// How long [`ProcessManager::reap`] waits for the setup's last diagnostics
+/// once the sandbox has exited. Draining takes microseconds; the bound only
+/// keeps a setup process that unexpectedly still holds the log pipe from
+/// delaying the reported outcome.
+const SETUP_LOG_DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub use supervised::{SandboxOutput, SandboxedChild};
 
 /// The caller's host identity, captured in the parent *before* forking.
 ///
-/// The forked children need the caller's real UID/GID/user name after they
-/// have entered the user namespace (where `getuid()` reports the inside-ns
-/// id). They used to receive them through process environment variables set
-/// by the parent with `std::env::set_var`, which mutates global state of a
-/// possibly multi-threaded supervisor (concurrent sandbox launches, `getenv`
-/// on other threads) and is not sound there. A plain value captured before
-/// `fork()` reaches the children through their copy of the address space.
-#[derive(Debug, Clone)]
+/// The sandbox's children need the caller's real UID/GID/user name after
+/// they have entered the user namespace (where `getuid()` reports the
+/// inside-ns id). They used to receive them through process environment
+/// variables set by the parent with `std::env::set_var`, which mutates global
+/// state of a possibly multi-threaded supervisor (concurrent sandbox
+/// launches, `getenv` on other threads) and is not sound there. A plain value
+/// captured before `fork()` reaches the setup helper in its payload.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct HostIdentity {
     uid: u32,
     gid: u32,
@@ -93,7 +118,7 @@ pub(crate) struct ChildStdio {
 
 /// Launch options that are not part of the public [`ProcessConfig`] literal
 /// (adding fields there would break every existing struct literal).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct LaunchOptions {
     /// Resolve names only through a synthesized `/etc/hosts` listing these
     /// names (see [`hosts_only`]). `None` leaves name resolution alone.
@@ -134,12 +159,43 @@ struct LaunchOptions {
 /// Everything computed in the parent before forking that the children need.
 /// Computing it up front makes invalid input fail the launch in the caller,
 /// with a proper error, instead of as an opaque child exit status.
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct PreparedLaunch {
     /// Rendered `/etc/hosts` for hosts-only resolution.
     hosts_file: Option<String>,
     /// Compiled cBPF instructions of the syscall filter to install.
+    #[serde(with = "sock_filter_serde")]
     syscall_filter: Option<Vec<nix::libc::sock_filter>>,
+}
+
+/// (De)serialize cBPF instructions as `(code, jt, jf, k)` tuples, for the
+/// setup helper's payload (`libc::sock_filter` implements no serde traits).
+mod sock_filter_serde {
+    use nix::libc::sock_filter;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        program: &Option<Vec<sock_filter>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        program
+            .as_ref()
+            .map(|p| p.iter().map(|i| (i.code, i.jt, i.jf, i.k)).collect::<Vec<_>>())
+            .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<sock_filter>>, D::Error> {
+        Ok(
+            Option::<Vec<(u16, u8, u8, u32)>>::deserialize(deserializer)?.map(|program| {
+                program
+                    .into_iter()
+                    .map(|(code, jt, jf, k)| sock_filter { code, jt, jf, k })
+                    .collect()
+            }),
+        )
+    }
 }
 
 /// A sandbox whose first child is running and has not been reaped yet.
@@ -148,6 +204,8 @@ pub(crate) struct LaunchedSandbox {
     pub(crate) child: Pid,
     /// slirp4netns helper, when internet access was requested.
     slirp: Option<std::process::Child>,
+    /// The forwarder of the setup helper's `tracing` events, if it started.
+    setup_log: Option<setup_log::SetupLogForwarder>,
 }
 
 /// Parsed subordinate UID/GID range from /etc/subuid or /etc/subgid.
@@ -236,6 +294,118 @@ pub fn exit_code_for_exec_failure(error: nix::errno::Errno) -> i32 {
     }
 }
 
+/// Abort a sandbox launch from inside the setup helper (the sandbox's first
+/// child or one of its descendants, which never return to the caller) without running the command: exit with status 1 after
+/// reporting `message`.
+///
+/// The failure is written to the child's standard error as one
+/// `agent-harbor sandbox: <message>` line, the way bubblewrap reports its own
+/// setup failures (`bwrap: ...`), and then logged through `tracing` for the
+/// supervisor's logs. Once [`apply_child_stdio`] has run, fd 2 is the
+/// caller's capture, so a caller sees why the sandbox did not start even
+/// when no `tracing` subscriber is installed (a library consumer), or one
+/// writes elsewhere; otherwise a setup failure would be indistinguishable
+/// from a command that exited 1 without output. The line is a diagnostic
+/// for people: the exit status is what reports the failure, and nothing
+/// parses the line (a workload could print the same text).
+///
+/// This runs in the setup helper (see [`setup_helper`]), a freshly executed
+/// single-threaded process in which no lock can have been inherited held.
+/// The stderr report is still formatted into a stack buffer (no allocation)
+/// and written with a raw `write(2)` before the `tracing` event, because
+/// [`SetupFailureLine`] is shared with the forked child's
+/// async-signal-safe failure path, which runs before that exec.
+fn abort_sandbox_setup(message: std::fmt::Arguments<'_>) -> ! {
+    let mut line = SetupFailureLine::new();
+    // `SetupFailureLine` never fails a write (it truncates instead).
+    let _ = std::fmt::Write::write_fmt(&mut line, message);
+    line.write_to_stderr();
+    error!("{}", message);
+    std::process::exit(1);
+}
+
+/// A fixed-capacity, allocation-free buffer holding one
+/// `agent-harbor sandbox: <message>\n` line for [`abort_sandbox_setup`].
+///
+/// Control characters in the message (a newline in a path, say) are
+/// replaced by `?`, so one setup failure is exactly one line; a message too
+/// long for the buffer is cut at a character boundary and marked with `...`.
+struct SetupFailureLine {
+    buf: [u8; Self::CAPACITY],
+    len: usize,
+    truncated: bool,
+}
+
+impl SetupFailureLine {
+    const PREFIX: &'static [u8] = b"agent-harbor sandbox: ";
+    const ELLIPSIS: &'static [u8] = b"...";
+    /// Room for the prefix, the message, a possible ellipsis and `\n`.
+    const CAPACITY: usize = 1024;
+    /// Where the message must stop so the ellipsis and `\n` still fit.
+    const MESSAGE_END: usize = Self::CAPACITY - Self::ELLIPSIS.len() - 1;
+
+    fn new() -> Self {
+        let mut buf = [0u8; Self::CAPACITY];
+        buf[..Self::PREFIX.len()].copy_from_slice(Self::PREFIX);
+        Self {
+            buf,
+            len: Self::PREFIX.len(),
+            truncated: false,
+        }
+    }
+
+    /// The finished line: the text so far, the ellipsis if cut, and `\n`.
+    fn finish(&mut self) -> &[u8] {
+        if self.truncated {
+            self.buf[self.len..self.len + Self::ELLIPSIS.len()].copy_from_slice(Self::ELLIPSIS);
+            self.len += Self::ELLIPSIS.len();
+            self.truncated = false;
+        }
+        self.buf[self.len] = b'\n';
+        &self.buf[..=self.len]
+    }
+
+    /// Write the finished line to fd 2 with raw `write(2)` calls, retrying
+    /// short writes and `EINTR`. Best effort: the exit status still reports
+    /// the failure if fd 2 is closed or broken.
+    fn write_to_stderr(&mut self) {
+        let mut rest = self.finish();
+        while !rest.is_empty() {
+            // SAFETY: `rest` is a live, initialized buffer of `rest.len()`
+            // bytes.
+            let written = unsafe {
+                nix::libc::write(nix::libc::STDERR_FILENO, rest.as_ptr().cast(), rest.len())
+            };
+            match usize::try_from(written) {
+                Ok(0) => break,
+                Ok(n) => rest = &rest[n..],
+                Err(_) if nix::errno::Errno::last() == nix::errno::Errno::EINTR => {}
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl std::fmt::Write for SetupFailureLine {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        for ch in text.chars() {
+            if self.truncated {
+                break;
+            }
+            let ch = if ch.is_control() { '?' } else { ch };
+            let mut encoded = [0u8; 4];
+            let bytes = ch.encode_utf8(&mut encoded).as_bytes();
+            if self.len + bytes.len() > Self::MESSAGE_END {
+                self.truncated = true;
+                break;
+            }
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        }
+        Ok(())
+    }
+}
+
 /// A one-line human description of how a child ended, for the error that
 /// [`ProcessManager::exec_as_pid1`] returns when the command did not succeed.
 pub fn describe_child_exit(status: std::process::ExitStatus) -> String {
@@ -285,7 +455,7 @@ pub fn preflight_network_helpers(
 }
 
 /// Configuration for process execution
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProcessConfig {
     /// Command to execute
     pub command: Vec<String>,
@@ -391,7 +561,7 @@ pub const DEFAULT_DNS_MIN_TTL_SECS: u32 = 30;
 /// environment through [`ProcessConfig::env`]. Keeping inheritance as the
 /// default preserves compatibility for lower-level callers that have not yet
 /// opted into a complete environment contract.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProcessEnvironmentPolicy {
     /// Preserve the supervisor environment and apply `ProcessConfig::env` as
     /// overrides.
@@ -454,6 +624,47 @@ fn build_egress_nft_ruleset(allow_ips: &[std::net::IpAddr]) -> String {
     rules
 }
 
+/// `capget(2)`/`capset(2)` header, version 3 (64-bit capability sets in two
+/// 32-bit words). See <https://man7.org/linux/man-pages/man2/capget.2.html>.
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: nix::libc::c_int,
+}
+
+/// One 32-bit word of each capability set, as `capget(2)` reports them.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+/// The calling thread's capability sets (`capget(2)`), with the header to
+/// pass back to `capset(2)`.
+fn capget_self() -> std::io::Result<(CapHeader, [CapData; 2])> {
+    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+    let mut header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0, // 0 == the calling thread
+    };
+    let mut data = [CapData::default(); 2];
+    // SAFETY: capget writes one header and two data words, which is what
+    // both pointers point at.
+    let rc = unsafe {
+        nix::libc::syscall(
+            nix::libc::SYS_capget,
+            &mut header as *mut CapHeader,
+            data.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((header, data))
+}
+
 /// Raise `CAP_NET_ADMIN` into the **ambient** capability set of the calling
 /// (post-`fork`, pre-`exec`) process so it survives `execve` into an external
 /// helper binary (`ip`, `nft`) even under the production non-root `uid_map`.
@@ -498,44 +709,10 @@ pub(crate) fn raise_net_admin_ambient() -> std::io::Result<()> {
     const CAP_NET_ADMIN: u32 = 12;
     const CAP_WORD: usize = (CAP_NET_ADMIN / 32) as usize;
     const CAP_BIT: u32 = 1 << (CAP_NET_ADMIN % 32);
-    // Version 3 (64-bit) capability ABI: header + two 32-bit data words.
-    const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
-
-    #[repr(C)]
-    struct CapHeader {
-        version: u32,
-        pid: libc::c_int,
-    }
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CapData {
-        effective: u32,
-        permitted: u32,
-        inheritable: u32,
-    }
-
-    let mut header = CapHeader {
-        version: LINUX_CAPABILITY_VERSION_3,
-        pid: 0, // 0 == the calling thread
-    };
-    let mut data = [CapData {
-        effective: 0,
-        permitted: 0,
-        inheritable: 0,
-    }; 2];
 
     // Read the inherited sets. The forked child copies the grandchild's full
     // permitted set (it owns the user namespace), so CAP_NET_ADMIN is present.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_capget,
-            &mut header as *mut CapHeader,
-            data.as_mut_ptr(),
-        )
-    };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    let (mut header, mut data) = capget_self()?;
 
     // A capability must be in the permitted set to be promotable to
     // inheritable/ambient. If it is not, fail closed rather than exec `nft`/`ip`
@@ -579,24 +756,23 @@ pub(crate) fn raise_net_admin_ambient() -> std::io::Result<()> {
 }
 
 /// The environment a sandboxed workload is exec'd with, assembled in the
-/// forked child as a plain value.
+/// setup helper as a plain value and passed to `execve`.
 ///
-/// The child must not modify the *process* environment (`std::env::set_var`
-/// and friends): they take the standard library's environment lock, and a
-/// `fork()` from a multi-threaded supervisor copies that lock in whatever
-/// state another thread left it. If any thread was reading the environment
-/// at that instant (an ordinary `std::env::var` on a sibling session's
-/// thread), the child's first write blocks forever. Building the environment
-/// locally and passing it to `execve` needs no lock beyond one read of the
-/// inherited variables.
+/// The parent captures it before forking and hands it to the setup helper
+/// as that process's environment (the supervisor's environment must not be
+/// modified with `std::env::set_var` and friends: that is unsound in a
+/// multithreaded process). The helper starts from its own copy and builds
+/// the workload's environment locally, without touching the process
+/// environment its `ip`/`nft` helpers run with.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ChildEnv {
     vars: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 impl ChildEnv {
-    /// Start from the inherited process environment. Called in the parent,
-    /// before forking.
+    /// Start from the inherited process environment. Called in the parent
+    /// before forking (the helper's environment), and in the setup helper
+    /// (the workload's starting point).
     fn inherited() -> Self {
         Self {
             vars: std::env::vars_os().collect(),
@@ -888,7 +1064,7 @@ fn install_syscall_filter(program: &[nix::libc::sock_filter]) -> std::io::Result
 ///
 /// Originally designed for AgentHarborFS (F18 of FUSE.status.md), this approach is now
 /// used universally for all snapshot providers.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AgentHarborFsOverlayConfig {
     /// Path to the snapshot/overlay mount (e.g., "/tmp/agentharborfs" or "/tmp/ah_zfs_mount_*")
     pub fuse_mount_path: String,
@@ -942,7 +1118,7 @@ impl Default for ProcessConfig {
 ///   the unstacked uses the same spec documents — `git push` from the branch, a
 ///   container build, an agent reading its credentials — while protecting
 ///   nothing, since the user chose to run their own command in their own branch.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MountNamespaceScope {
     /// The full process-isolation mount tree (the default, unchanged behavior).
     #[default]
@@ -953,6 +1129,10 @@ pub enum MountNamespaceScope {
 }
 
 /// Process manager for executing commands in sandboxed environment
+///
+/// Serializable because the sandbox is set up by a freshly executed helper
+/// process that receives the whole manager (see `setup_helper`).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProcessManager {
     config: ProcessConfig,
     environment_policy: ProcessEnvironmentPolicy,
@@ -1093,7 +1273,9 @@ impl ProcessManager {
     ///
     /// # Process Flow
     ///
-    /// 1. First fork: Create single-threaded child (escape tokio's multi-threaded runtime)
+    /// 1. First fork: Create single-threaded child (escape tokio's multi-threaded runtime),
+    ///    which only executes the setup helper (see [`setup_helper`]); steps 2-8
+    ///    run in that freshly executed process
     /// 2. Child: calls `unshare(CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | ...)`
     /// 3. Child: signals parent via pipe
     /// 4. Parent: writes uid_map/gid_map to `/proc/<child>/...`
@@ -1134,6 +1316,13 @@ impl ProcessManager {
     pub(crate) fn reap(&self, launched: LaunchedSandbox) -> Result<std::process::ExitStatus> {
         info!("Parent process waiting for child PID {}", launched.child);
         let result = self.wait_for_child_status(launched.child);
+
+        // Every setup process has executed the workload or exited by now,
+        // so the setup's diagnostics are all in the pipe: let them reach
+        // the log before the outcome is reported.
+        if let Some(setup_log) = launched.setup_log {
+            setup_log.finish(SETUP_LOG_DRAIN_BOUND);
+        }
 
         // Clean up slirp4netns if it was started
         if let Some(mut slirp) = launched.slirp {
@@ -1243,17 +1432,13 @@ impl ProcessManager {
             return Err(Error::Execution("No command specified".to_string()));
         }
 
-        let program = &self.config.command[0];
-        let args: Vec<CString> = self
-            .config
-            .command
-            .iter()
-            .map(|s| {
-                CString::new(s.as_str()).map_err(|_| {
-                    Error::Execution(format!("command argument contains a NUL byte: {s:?}"))
-                })
-            })
-            .collect::<Result<_>>()?;
+        // `execve` takes NUL-terminated strings; refuse an argument that
+        // cannot be one here, with a real error, rather than in the helper.
+        if let Some(bad) = self.config.command.iter().find(|s| s.contains('\0')) {
+            return Err(Error::Execution(format!(
+                "command argument contains a NUL byte: {bad:?}"
+            )));
+        }
 
         let prepared = self.prepare_launch()?;
 
@@ -1286,26 +1471,89 @@ impl ProcessManager {
         // getuid() reports the inside-ns id, for the children).
         let host = HostIdentity::current();
         let (uid, gid) = (host.uid, host.gid);
-        // The inherited environment, captured here rather than in the child:
-        // reading it after `fork()` takes std's environment lock, which a
-        // sibling thread may have held at the instant of the fork (see
-        // [`ChildEnv`]). The child only ever works on this copy.
-        let inherited_env = ChildEnv::inherited();
         // Our own PID, for the parent-death race check in the first child.
         let supervisor_pid = nix::unistd::getpid();
         // The supervisor's working directory, by path, for a launch that
         // gives no working directory (see `enter_working_directory`).
-        // Captured here for the same reason as the environment.
         let supervisor_cwd = std::env::current_dir().ok();
 
-        // First fork: escape tokio's multi-threaded runtime
-        // This is necessary because CLONE_NEWPID + CLONE_NEWUSER cannot be combined
-        // in multi-threaded processes.
+        // Everything the child needs is prepared here, before forking: the
+        // child of this possibly multithreaded process may only make
+        // async-signal-safe calls, so all it does is execute the setup
+        // helper (see [`setup_helper`]). The helper runs with the inherited
+        // environment captured here (a forked child used to run with a copy
+        // of it).
+        setup_helper::ensure_setup_helper_linked();
+        let close_sync_pipes = || {
+            for fd in [
+                child_to_parent_read,
+                child_to_parent_write,
+                parent_to_child_read,
+                parent_to_child_write,
+            ] {
+                let _ = close(fd);
+            }
+        };
+        // The helper's `tracing` events come back through this pipe (see
+        // [`setup_log`]).
+        let (log_read, log_write) = match setup_log::log_pipe() {
+            Ok(pipe) => pipe,
+            Err(e) => {
+                close_sync_pipes();
+                return Err(Error::Execution(format!(
+                    "Failed to create the sandbox setup log pipe: {e}"
+                )));
+            }
+        };
+        let fds = setup_helper::SetupFds {
+            child_to_parent_write,
+            parent_to_child_read,
+            log: log_write.as_raw_fd(),
+        };
+        let mut keep_fds = vec![child_to_parent_write, parent_to_child_read, fds.log];
+        keep_fds.extend(self.config.resolver_control_fd);
+        let setup_exec = match setup_helper::SetupExec::prepare(
+            &setup_helper::SetupPayload::new(
+                self,
+                prepared,
+                host.clone(),
+                supervisor_pid,
+                supervisor_cwd,
+                &fds,
+            ),
+            &ChildEnv::inherited(),
+            &keep_fds,
+        ) {
+            Ok(setup_exec) => setup_exec,
+            Err(e) => {
+                close_sync_pipes();
+                return Err(e);
+            }
+        };
+
+        // Fork the sandbox's first child. Namespaces are created in it (a
+        // single-threaded process: CLONE_NEWPID | CLONE_NEWUSER cannot be
+        // unshared by a multithreaded one), after it executed the helper.
         match unsafe { nix::unistd::fork() } {
             Ok(nix::unistd::ForkResult::Parent { child }) => {
                 // Parent process: close unused pipe ends
                 let _ = close(child_to_parent_write);
                 let _ = close(parent_to_child_read);
+                drop(log_write);
+                // The payload memfd: the child has its own copy.
+                drop(setup_exec);
+                // Without the forwarder the setup still runs; only its
+                // diagnostics are lost, which is reported here.
+                let setup_log = match setup_log::SetupLogForwarder::start(log_read, child.as_raw())
+                {
+                    Ok(forwarder) => Some(forwarder),
+                    Err(e) => {
+                        warn!(
+                            "Failed to start forwarding the sandbox setup's log ({e});                              its diagnostics will not reach this log"
+                        );
+                        None
+                    }
+                };
 
                 // Pre-open the child's network and user namespace fds BEFORE writing uid_map.
                 //
@@ -1547,579 +1795,21 @@ impl ProcessManager {
                 Ok(LaunchedSandbox {
                     child,
                     slirp: slirp_child,
+                    setup_log,
                 })
             }
             Ok(nix::unistd::ForkResult::Child) => {
-                // First child process: close unused pipe ends
-                let _ = close(child_to_parent_read);
-                let _ = close(parent_to_child_write);
-
-                // Redirect the standard streams first, so every diagnostic
-                // of the setup below reaches the caller's capture.
-                if let Err(e) = apply_child_stdio(stdio) {
-                    error!("Failed to redirect the sandbox's standard streams: {}", e);
-                    std::process::exit(1);
-                }
-
-                // The workload's environment, built up locally and handed to
-                // execve; see [`ChildEnv`] for why the process environment
-                // must not be modified here.
-                let mut child_env = inherited_env;
-
-                // A session of our own: no controlling terminal (so the
-                // workload cannot inject input into the caller's terminal
-                // with TIOCSTI), and a process group whose id is this PID,
-                // which the supervisor signals to tear the sandbox down.
-                if self.launch_options.new_session {
-                    if let Err(e) = nix::unistd::setsid() {
-                        error!("Failed to start a new session for the sandbox: {}", e);
-                        std::process::exit(1);
-                    }
-                }
-
-                // Check if we need to set up namespaces
-                let has_pid_ns = self.namespace_config.as_ref().map(|c| c.pid_ns).unwrap_or(false);
-                let has_mount_ns =
-                    self.namespace_config.as_ref().map(|c| c.mount_ns).unwrap_or(false);
-
-                // Create namespaces in this child process
-                // Returns true if 2 UIDs are mapped (privilege dropping to UID 1 is possible)
-                let can_drop_to_uid_1 = if let Some(ref ns_config) = self.namespace_config {
-                    match self.setup_namespaces_in_child_with_sync(
-                        ns_config,
-                        child_to_parent_write,
-                        parent_to_child_read,
-                    ) {
-                        Ok(can_drop) => can_drop,
-                        Err(e) => {
-                            error!("Failed to set up namespaces in child: {}", e);
-                            std::process::exit(1);
-                        }
-                    }
-                } else {
-                    false
-                };
-
-                // Close sync pipes (no longer needed)
-                let _ = close(child_to_parent_write);
-                let _ = close(parent_to_child_read);
-
-                // Die with the supervisor. Armed only now because the
-                // credential change made while anchoring the inside-ns
-                // identity above clears the parent-death signal. If the
-                // supervisor already died meanwhile, we were reparented and
-                // the signal will never come: leave on our own.
-                if self.launch_options.die_with_parent {
-                    if let Err(e) = arm_parent_death_signal() {
-                        error!("Failed to arm the sandbox's parent-death signal: {}", e);
-                        std::process::exit(1);
-                    }
-                    if nix::unistd::getppid() != supervisor_pid {
-                        error!("The sandbox supervisor exited during setup; aborting");
-                        std::process::exit(1);
-                    }
-                }
-
-                // If PID namespace is enabled, we need a second fork.
-                // After unshare(CLONE_NEWPID), THIS process is still in the parent PID namespace.
-                // Only children forked AFTER unshare will be in the new PID namespace.
-                if has_pid_ns {
-                    debug!("Second fork to enter PID namespace as PID 1");
-                    match unsafe { nix::unistd::fork() } {
-                        Ok(nix::unistd::ForkResult::Parent { child: grandchild }) => {
-                            // First child: wait for grandchild and propagate exit status
-                            debug!(
-                                "First child waiting for grandchild PID {} (will be PID 1 in new namespace)",
-                                grandchild
-                            );
-                            match wait::waitpid(grandchild, None) {
-                                Ok(wait::WaitStatus::Exited(_, code)) => {
-                                    debug!("Grandchild exited with code {}", code);
-                                    std::process::exit(code);
-                                }
-                                Ok(wait::WaitStatus::Signaled(_, signal, _)) => {
-                                    debug!("Grandchild terminated by signal {:?}", signal);
-                                    // Convert signal to exit code (128 + signal number)
-                                    std::process::exit(128 + signal as i32);
-                                }
-                                Ok(other) => {
-                                    warn!("Unexpected grandchild exit status: {:?}", other);
-                                    std::process::exit(1);
-                                }
-                                Err(e) => {
-                                    error!("Failed to wait for grandchild: {}", e);
-                                    std::process::exit(1);
-                                }
-                            }
-                        }
-                        Ok(nix::unistd::ForkResult::Child) => {
-                            // Grandchild: now PID 1 in the new PID namespace!
-                            info!("Grandchild is now PID 1 in new PID namespace");
-
-                            // Die with the first child: when the supervisor
-                            // kills it, this init (and with it the whole PID
-                            // namespace) must not survive, reparented. As the
-                            // namespace init, getppid() is 0 here, so there is
-                            // no reparenting check; the supervisor's
-                            // process-group kill covers the fork-to-prctl gap.
-                            if self.launch_options.die_with_parent {
-                                if let Err(e) = arm_parent_death_signal() {
-                                    error!(
-                                        "Failed to arm the sandbox init's parent-death signal: {}",
-                                        e
-                                    );
-                                    std::process::exit(1);
-                                }
-                            }
-
-                            // Mount /proc for the new PID namespace
-                            // This will now work because we're actually IN the new PID namespace
-                            // NOTE: mount_proc() now handles bind mount setup internally, BEFORE
-                            // mounting tmpfs on /tmp, to prevent shadowing of mounts under /tmp
-                            if let Err(e) = self.mount_proc(&host, &prepared, &mut child_env) {
-                                error!(
-                                    "Failed to establish the sandbox's private mount tree: {}",
-                                    e
-                                );
-                                std::process::exit(1);
-                            }
-
-                            // Set up network isolation if network namespace is enabled
-                            // We're now inside the new network namespace, so bring up loopback
-                            let has_net_ns =
-                                self.namespace_config.as_ref().map(|c| c.net_ns).unwrap_or(false);
-                            if has_net_ns {
-                                if let Err(e) = self.setup_network_isolation() {
-                                    // FAIL CLOSED (agent-harbor#647): a sandbox
-                                    // whose network namespace is not set up
-                                    // must not run the command.
-                                    error!(
-                                        "sandbox network setup failed: {}; refusing to run the command",
-                                        e
-                                    );
-                                    std::process::exit(1);
-                                }
-
-                                // EX8 / EX8b: install the per-host egress
-                                // allowlist firewall inside this netns when
-                                // internet is enabled and an allowlist was
-                                // requested. This is deny-by-default and MUST
-                                // fail closed: if the ruleset (or, for EX8b, the
-                                // filtering resolver) cannot be installed we
-                                // abort the session rather than expose
-                                // unrestricted network to a third-party Extra.
-                                //
-                                // EX8b (DNS-informed dynamic allowlist) is
-                                // preferred whenever a HOST allowlist is present;
-                                // the EX8 static-IP path remains as the fallback
-                                // for a launch that passed only pre-resolved IPs.
-                                if self.config.allow_internet {
-                                    // EG1: an armed egress broker wires a resolver
-                                    // control channel (`resolver_control_fd`). Its
-                                    // presence forces the deny-by-default dynamic
-                                    // path — even with an initially-empty host
-                                    // allowlist — so the in-netns filtering
-                                    // resolver runs and an approved `AddHost` grant
-                                    // can widen it live.
-                                    let dynamic = !self.config.egress_allowlist_hosts.is_empty()
-                                        || self.config.resolver_control_fd.is_some();
-                                    let static_ip =
-                                        !dynamic && !self.config.egress_allowlist_ips.is_empty();
-                                    let outcome = if dynamic {
-                                        self.setup_dynamic_egress_firewall()
-                                    } else if static_ip {
-                                        self.setup_egress_firewall()
-                                    } else {
-                                        Ok(())
-                                    };
-                                    if let Err(e) = outcome {
-                                        error!(
-                                            "Failed to install per-host egress allowlist \
-                                             firewall: {} — aborting session rather than \
-                                             running with unrestricted network",
-                                            e
-                                        );
-                                        std::process::exit(1);
-                                    }
-                                }
-                            }
-
-                            // Continue to exec below
-                        }
-                        Err(e) => {
-                            error!("Second fork failed: {}", e);
-                            std::process::exit(1);
-                        }
-                    }
-                } else {
-                    // A requested mount namespace carries the same fail-closed
-                    // contract even when PID isolation is disabled. Without a
-                    // mount namespace there is nothing private to initialize.
-                    if has_mount_ns {
-                        if let Err(e) = self.mount_proc(&host, &prepared, &mut child_env) {
-                            error!(
-                                "Failed to establish the sandbox's private mount tree: {}",
-                                e
-                            );
-                            std::process::exit(1);
-                        }
-                    }
-                }
-
-                // Enter the working directory through the sandbox's own view
-                // (every mount is in place by now).
-                match self.enter_working_directory(has_mount_ns, supervisor_cwd.as_deref()) {
-                    Ok(Some(dir)) => sync_pwd_with_working_directory(&mut child_env, &dir),
-                    Ok(None) => {}
-                    Err(e) => {
-                        error!("{}", e);
-                        std::process::exit(1);
-                    }
-                }
-
-                // Set environment variables that help tools understand we're in a sandbox.
-                // The "container" variable is a common convention used by systemd, podman,
-                // and other container runtimes to signal a containerized environment.
-                // A path-preserving view is NOT a container — the command runs with the
-                // caller's own filesystem, devices and network — so claiming otherwise
-                // would make tools take container code paths they should not.
-                if self.mount_namespace_scope == MountNamespaceScope::Sandbox {
-                    child_env.set("container", "agent-harbor-sandbox");
-                }
-
-                // Set standard user identity environment variables.
-                // With devcontainer-like UID mapping, the process will run as the real UID
-                // after privilege dropping, so these should match the real user identity.
-                // `host` was captured by the parent before forking.
-                if let Some(host_user) = &host.user {
-                    // USER and LOGNAME should be set to the real username
-                    child_env.set("USER", host_user);
-                    child_env.set("LOGNAME", host_user);
-                }
-                // HOME is typically inherited from the parent, but ensure it's set
-                // (it should already be set from the host environment)
-
-                // Set user-provided environment variables
-                for (key, value) in &self.config.env {
-                    child_env.set(key, value);
-                }
-
-                // === Capability hardening (while still namespace root) ===
-                //
-                // These operations require CAP_SETPCAP (available while UID 0 in the
-                // user namespace), so they MUST happen BEFORE the privilege drop below.
-                // After setresuid() to a non-root UID, the effective capability set is
-                // cleared and these prctl calls would fail with EPERM.
-                //
-                // The hardening order is:
-                // 1. Clear ambient capabilities (prevent leaking through execve)
-                // 2. Drop bounding set (prevent acquiring new capabilities)
-                // 3. Set securebits (lock down capability behavior permanently)
-                // 4. Then: privilege drop, env cleanup, NO_NEW_PRIVS, execvp
-
-                // Clear ambient capabilities to prevent any inherited ambient caps
-                // from being passed to the executed program. Ambient capabilities are
-                // automatically added to the permitted and effective sets on execve(),
-                // so clearing them is essential for a minimal-privilege sandbox.
-                // See: https://man7.org/linux/man-pages/man7/capabilities.7.html
-                let amb_result = unsafe {
-                    nix::libc::prctl(
-                        nix::libc::PR_CAP_AMBIENT,
-                        nix::libc::PR_CAP_AMBIENT_CLEAR_ALL,
-                        0,
-                        0,
-                        0,
-                    )
-                };
-                if amb_result != 0 {
-                    warn!(
-                        "prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL) returned {} (errno: {}). \
-                         Continuing without ambient capability clearing.",
-                        amb_result,
-                        std::io::Error::last_os_error()
-                    );
-                } else {
-                    debug!("Ambient capabilities cleared successfully");
-                }
-
-                // Drop every capability from the bounding set.
-                // The bounding set limits which capabilities a process can ever acquire
-                // (via execve of a file with capability bits, or via PR_CAP_AMBIENT_RAISE).
-                // By dropping all capabilities from the bounding set, we ensure the
-                // sandboxed process and its descendants can never gain any capabilities,
-                // even if they exec a setcap binary.
-                // CAP_LAST_CAP is currently 40 on Linux 6.x.
-                // See: https://man7.org/linux/man-pages/man7/capabilities.7.html
-                const CAP_LAST_CAP: i32 = 40;
-                let mut capbnd_drop_failures = 0;
-                for cap in 0..=CAP_LAST_CAP {
-                    let drop_result =
-                        unsafe { nix::libc::prctl(nix::libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
-                    if drop_result != 0 {
-                        capbnd_drop_failures += 1;
-                        // Log at debug level per-cap to avoid log spam; summarize below.
-                        debug!(
-                            "prctl(PR_CAPBSET_DROP, {}) returned {} (errno: {})",
-                            cap,
-                            drop_result,
-                            std::io::Error::last_os_error()
-                        );
-                    }
-                }
-                if capbnd_drop_failures > 0 {
-                    warn!(
-                        "Failed to drop {}/{} capabilities from bounding set. \
-                         Continuing with partially restricted bounding set.",
-                        capbnd_drop_failures,
-                        CAP_LAST_CAP + 1
-                    );
-                } else {
-                    debug!(
-                        "All {} capabilities dropped from bounding set",
-                        CAP_LAST_CAP + 1
-                    );
-                }
-
-                // Set securebits to lock down capability behavior permanently.
-                // These flags prevent the kernel from granting capabilities based on
-                // UID transitions (setuid) or the "root is special" logic:
-                //
-                // - SECBIT_NOROOT: Disable the rule that UID 0 (root) automatically
-                //   gets all capabilities on execve(). Without this, namespace-root
-                //   could regain capabilities by exec'ing any binary.
-                // - SECBIT_NOROOT_LOCKED: Prevent clearing SECBIT_NOROOT.
-                // - SECBIT_NO_SETUID_FIXUP: Disable automatic capability adjustments
-                //   when switching between UID 0 and non-zero UIDs.
-                // - SECBIT_NO_SETUID_FIXUP_LOCKED: Prevent clearing NO_SETUID_FIXUP.
-                // - SECBIT_KEEP_CAPS_LOCKED: Prevent setting SECBIT_KEEP_CAPS (which
-                //   would allow retaining capabilities across setuid transitions).
-                //
-                // Values from <linux/securebits.h>:
-                // Each SECURE_*_LOCKED bit is one above its corresponding flag bit,
-                // i.e. issecure_mask(X) = 1 << X where the enum values are:
-                //   SECURE_NOROOT=0, SECURE_NOROOT_LOCKED=1,
-                //   SECURE_NO_SETUID_FIXUP=2, SECURE_NO_SETUID_FIXUP_LOCKED=3,
-                //   SECURE_KEEP_CAPS=4, SECURE_KEEP_CAPS_LOCKED=5,
-                //   SECURE_NO_CAP_AMBIENT_RAISE=6, SECURE_NO_CAP_AMBIENT_RAISE_LOCKED=7
-                // See: https://man7.org/linux/man-pages/man7/capabilities.7.html#Securebits
-                // See: https://github.com/torvalds/linux/blob/master/include/uapi/linux/securebits.h
-                const SECBIT_NOROOT: u64 = 1; // bit 0
-                const SECBIT_NOROOT_LOCKED: u64 = 2; // bit 1
-                const SECBIT_NO_SETUID_FIXUP: u64 = 4; // bit 2
-                const SECBIT_NO_SETUID_FIXUP_LOCKED: u64 = 8; // bit 3
-                // Note: SECBIT_KEEP_CAPS (bit 4 = 16) is intentionally NOT set —
-                // it would allow retaining capabilities across UID transitions.
-                // We only set the LOCKED variant to prevent it from being enabled.
-                const SECBIT_KEEP_CAPS_LOCKED: u64 = 32; // bit 5
-                const SECBIT_NO_CAP_AMBIENT_RAISE: u64 = 64; // bit 6
-                const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: u64 = 128; // bit 7
-
-                let securebits_value = SECBIT_KEEP_CAPS_LOCKED
-                    | SECBIT_NO_SETUID_FIXUP
-                    | SECBIT_NO_SETUID_FIXUP_LOCKED
-                    | SECBIT_NOROOT
-                    | SECBIT_NOROOT_LOCKED
-                    | SECBIT_NO_CAP_AMBIENT_RAISE
-                    | SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED;
-
-                let secbits_result = unsafe {
-                    nix::libc::prctl(nix::libc::PR_SET_SECUREBITS, securebits_value, 0, 0, 0)
-                };
-                if secbits_result != 0 {
-                    // PR_SET_SECUREBITS may fail if capabilities have already been
-                    // fully dropped (CAP_SETPCAP is needed). This is expected in some
-                    // configurations — the bounding set drop above already provides
-                    // strong protection. Log and continue.
-                    warn!(
-                        "prctl(PR_SET_SECUREBITS, 0x{:x}) returned {} (errno: {}). \
-                         Continuing without securebit hardening — bounding set \
-                         restrictions are still in effect.",
-                        securebits_value,
-                        secbits_result,
-                        std::io::Error::last_os_error()
-                    );
-                } else {
-                    debug!(
-                        "Securebits set successfully (value=0x{:x}): NOROOT, \
-                         NO_SETUID_FIXUP, KEEP_CAPS_LOCKED — all locked",
-                        securebits_value
-                    );
-                }
-
-                // Drop privileges from UID 0 (root) to the real user's UID inside the namespace.
-                // This implements devcontainer-like behavior where the user sees their actual
-                // UID/GID (e.g., 1000:1000), not root or some arbitrary UID.
-                //
-                // This must happen AFTER all mount operations complete (which require UID 0),
-                // but BEFORE executing the user's command. The real UID is the one the
-                // parent captured in `host` before forking.
-                //
-                // Only attempt this if the parent successfully mapped 2 UIDs.
-                // With single-UID mapping, privilege dropping is not possible.
-                //
-                // IMPORTANT: The order of operations for privilege dropping is critical:
-                // 1. First setgroups() - drop supplementary groups
-                // 2. Then setresgid() - set primary GID
-                // 3. Finally setresuid() - drop UID (point of no return)
-                // Once setresuid drops from UID 0, we lose CAP_SETGID and can't change GID.
-                // See: https://man7.org/linux/man-pages/man2/setuid.2.html
-                if can_drop_to_uid_1 {
-                    if let Some(ref ns_config) = self.namespace_config {
-                        if ns_config.user_ns {
-                            use nix::unistd::{Gid, Uid, setgroups, setresgid, setresuid};
-
-                            let (real_uid, real_gid) = (host.uid, host.gid);
-
-                            debug!(
-                                "Dropping privileges from UID 0 to real UID {}, GID {} inside namespace",
-                                real_uid, real_gid
-                            );
-
-                            // Step 1: Drop supplementary groups (set to just our primary GID)
-                            // This must be done before dropping UID, while we still have CAP_SETGID.
-                            // In a user namespace, only groups that are mapped in gid_map can be used.
-                            if let Err(e) = setgroups(&[Gid::from_raw(real_gid)]) {
-                                // If setgroups fails, try with empty groups list
-                                debug!(
-                                    "setgroups([{}]) failed: {}, trying empty groups",
-                                    real_gid, e
-                                );
-                                if let Err(e2) = setgroups(&[]) {
-                                    warn!("Failed to setgroups (continuing): {}", e2);
-                                }
-                            }
-
-                            // Step 2: Set primary GID (must be done before dropping UID)
-                            if let Err(e) = setresgid(
-                                Gid::from_raw(real_gid),
-                                Gid::from_raw(real_gid),
-                                Gid::from_raw(real_gid),
-                            ) {
-                                warn!(
-                                    "Failed to setresgid to GID {} (continuing with GID 0): {}",
-                                    real_gid, e
-                                );
-                            }
-
-                            // Step 3: Drop UID (point of no return - lose CAP_SETGID after this)
-                            match setresuid(
-                                Uid::from_raw(real_uid),
-                                Uid::from_raw(real_uid),
-                                Uid::from_raw(real_uid),
-                            ) {
-                                Ok(_) => {
-                                    debug!(
-                                        "Successfully dropped to UID {}, GID {} in namespace",
-                                        real_uid, real_gid
-                                    );
-                                }
-                                Err(e) => {
-                                    // This shouldn't happen if mapping succeeded, but handle gracefully
-                                    warn!(
-                                        "Failed to setresuid to UID {} (continuing as UID 0): {}",
-                                        real_uid, e
-                                    );
-                                }
-                            }
-                        }
-                    }
-                } else if let Some(ref ns_config) = self.namespace_config {
-                    if ns_config.user_ns {
-                        debug!(
-                            "Skipping privilege drop: only single UID is mapped in namespace. \
-                             Process keeps the inside-ns UID set by setup_user_mappings \
-                             (the caller's real UID for identity mappings, UID 0 for \
-                             devcontainer-style 0-to-real_uid mappings)."
-                        );
-                    }
-                }
-
-                // Set NO_NEW_PRIVS to prevent setuid/setgid binaries (e.g., sudo) from
-                // gaining elevated privileges inside the user namespace. Without this flag,
-                // a setuid binary could regain UID 0 within the namespace and re-mount
-                // over the protective tmpfs overlays that hide sensitive paths like ~/.ssh.
-                // This is applied AFTER privilege dropping and env cleanup, but BEFORE
-                // execvp, so the executed program and all its descendants inherit the bit.
-                // See: https://www.kernel.org/doc/html/latest/userspace-api/no_new_privs.html
-                let nnp_result =
-                    unsafe { nix::libc::prctl(nix::libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
-                if nnp_result != 0 {
-                    // This should never fail in practice (prctl with PR_SET_NO_NEW_PRIVS
-                    // is always permitted), but log a warning for defense-in-depth.
-                    warn!(
-                        "prctl(PR_SET_NO_NEW_PRIVS) returned {} (errno: {}). \
-                         Continuing without NO_NEW_PRIVS protection.",
-                        nnp_result,
-                        std::io::Error::last_os_error()
-                    );
-                } else {
-                    debug!("NO_NEW_PRIVS set successfully — setuid escalation blocked");
-                }
-
-                // The namespace setup needs a few host values while constructing
-                // UID/GID maps, so defer environment clearing until immediately
-                // before exec. At this point the caller-provided environment is
-                // the complete contract for the untrusted process.
-                if self.environment_policy == ProcessEnvironmentPolicy::Clear {
-                    child_env.clear();
-                    for (key, value) in &self.config.env {
-                        child_env.set(key, value);
-                    }
-                    child_env.set("container", "agent-harbor-sandbox");
-                }
-
-                // Re-arm the parent-death signal: the privilege drop above
-                // (a credential change) clears it. It survives the execve
-                // below because NO_NEW_PRIVS rules out setuid transitions.
-                if self.launch_options.die_with_parent {
-                    if let Err(e) = arm_parent_death_signal() {
-                        error!("Failed to re-arm the sandbox's parent-death signal: {}", e);
-                        std::process::exit(1);
-                    }
-                }
-
-                // Nothing but the standard streams may cross into the
-                // workload. Done before the filter is installed, so what
-                // the filter denies cannot interfere.
-                if self.launch_options.close_inherited_fds {
-                    if let Err(e) = mark_inherited_fds_cloexec() {
-                        error!(
-                            "Failed to keep inherited descriptors out of the sandbox: {}; \
-                             refusing to run the command",
-                            e
-                        );
-                        std::process::exit(1);
-                    }
-                }
-
-                // The syscall filter goes in last: it denies the mount and
-                // namespace APIs every step above needed. NO_NEW_PRIVS (set
-                // above) is what lets an unprivileged process install it.
-                // Fail closed: never exec the workload unfiltered once a
-                // filter was requested.
-                if let Some(filter) = &prepared.syscall_filter {
-                    if let Err(e) = install_syscall_filter(filter) {
-                        error!(
-                            "Failed to install the sandbox's seccomp filter: {}; \
-                             refusing to run the command unfiltered",
-                            e
-                        );
-                        std::process::exit(1);
-                    }
-                }
-
-                // Execute the command
-                // In the PID namespace case, this is the grandchild (PID 1)
-                // Without PID namespace, this is the first child
-                // Note: this only returns on error (exec replaces the process on success)
-                let e = exec_with_env(&args, &child_env);
-                error!("Failed to exec {}: {}", program, e);
-                // POSIX shell convention, so a caller propagating this
-                // status distinguishes "no such command" from "found but
-                // could not be executed" — the same two codes `sh` uses.
-                std::process::exit(exit_code_for_exec_failure(e));
+                // Between fork and exec in a child of a possibly
+                // multithreaded supervisor: only async-signal-safe calls
+                // (`dup2`, `fcntl`, `execve`, `write`, `_exit`) on values
+                // prepared above. The sandbox is set up by the freshly
+                // executed, single-threaded helper; see [`setup_helper`].
+                setup_exec.exec_in_child(stdio)
             }
-            Err(e) => Err(Error::Execution(format!("Failed to fork: {}", e))),
+            Err(e) => {
+                close_sync_pipes();
+                Err(Error::Execution(format!("Failed to fork: {}", e)))
+            }
         }
     }
 
@@ -2887,9 +2577,8 @@ impl ProcessManager {
     /// directory appear empty from inside the sandbox while preserving the original
     /// contents on the host.
     ///
-    /// `home` is the caller's `HOME`, taken from the environment captured
-    /// before forking (this runs in the forked child, which must not read
-    /// the process environment; see [`ChildEnv`]).
+    /// `home` is the caller's `HOME`, taken from the workload's starting
+    /// environment (see [`ChildEnv`]).
     fn hide_sensitive_paths(&self, home: Option<std::ffi::OsString>) -> Result<()> {
         use std::path::Path;
 
@@ -3963,25 +3652,6 @@ impl ProcessManager {
         let _ = self.wait_for_child_status(child);
     }
 
-    /// Fork and execute command in child process (for testing)
-    pub fn fork_and_exec(&self) -> Result<Pid> {
-        match unsafe { fork() } {
-            Ok(ForkResult::Parent { child }) => {
-                debug!("Forked child process with PID: {}", child);
-                Ok(child)
-            }
-            Ok(ForkResult::Child) => {
-                // In child process, execute the command
-                if let Err(_e) = self.exec_as_pid1() {
-                    // If execution fails, exit with error
-                    std::process::exit(1);
-                }
-                unreachable!();
-            }
-            Err(e) => Err(Error::Execution(format!("Failed to fork: {}", e))),
-        }
-    }
-
     /// Execute command using std::process::Command (for testing without namespace isolation)
     pub async fn exec_command(&self) -> Result<std::process::Stdio> {
         if self.config.command.is_empty() {
@@ -4251,6 +3921,54 @@ mod tests {
         assert_eq!(rendered, vec!["A=3", "B=2"]);
         env.clear();
         assert!(env.to_envp().is_empty());
+    }
+}
+
+/// The allocation-free setup-failure line of `abort_sandbox_setup`: one line
+/// per failure, whatever the message holds, and bounded. Pure formatting,
+/// so these need no sandbox.
+#[cfg(test)]
+mod setup_failure_line_tests {
+    use super::SetupFailureLine;
+    use std::fmt::Write as _;
+
+    fn line_for(message: &str) -> String {
+        let mut line = SetupFailureLine::new();
+        write!(line, "{message}").expect("never fails");
+        String::from_utf8(line.finish().to_vec()).expect("the line stays UTF-8")
+    }
+
+    #[test]
+    fn a_message_becomes_one_prefixed_line() {
+        assert_eq!(
+            line_for("Failed to mount /work: No such file"),
+            "agent-harbor sandbox: Failed to mount /work: No such file\n"
+        );
+    }
+
+    #[test]
+    fn control_characters_cannot_split_the_line() {
+        let line = line_for("bad path /a\nagent-harbor sandbox: forged\r\x1b[2J");
+        assert_eq!(line.matches('\n').count(), 1, "{line:?}");
+        assert!(line.ends_with('\n'));
+        assert!(!line.contains('\r') && !line.contains('\x1b'), "{line:?}");
+        assert!(line.starts_with("agent-harbor sandbox: bad path /a?agent-harbor"));
+    }
+
+    #[test]
+    fn a_long_message_is_cut_at_a_character_boundary() {
+        // Multi-byte characters straddle the cut for some offset.
+        let message = "\u{00e9}".repeat(SetupFailureLine::CAPACITY);
+        let line = line_for(&message);
+        assert!(line.len() <= SetupFailureLine::CAPACITY, "{}", line.len());
+        assert!(line.ends_with("...\n"), "{line:?}");
+        assert_eq!(line.matches('\n').count(), 1);
+        // Exactly full: no truncation marker.
+        let fits = "x".repeat(SetupFailureLine::MESSAGE_END - SetupFailureLine::PREFIX.len());
+        let line = line_for(&fits);
+        assert!(line.ends_with("x\n") && !line.contains("..."), "{line:?}");
+        let over = format!("{fits}y");
+        assert!(line_for(&over).ends_with("x...\n"));
     }
 }
 

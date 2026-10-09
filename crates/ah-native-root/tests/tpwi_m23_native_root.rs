@@ -843,6 +843,10 @@ fn the_fixture_waiver_cannot_reach_a_real_device_secret() {
 ///
 /// This is the deliverable-3 claim at the surface a caller actually uses, rather
 /// than at the predicate.
+// Unix only: it asserts uid ownership, `/proc` or `/nix/store` facts, and
+// the crate implements only the Linux Nix-store measurement (no Windows
+// Authenticode/WDAC arm; see the crate docs), so on Windows it has no subject.
+#[cfg(unix)]
 #[test]
 fn the_launch_path_refuses_a_deployment_writable_policy() {
     use ah_native_root::launch::{NativeRootConfig, load_pinned_verifier};

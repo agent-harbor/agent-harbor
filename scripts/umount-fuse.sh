@@ -20,10 +20,43 @@ fi
 
 echo "🔌 Unmounting FUSE filesystem from $mountpoint..."
 
+# Print the PIDs of the agentharborfs-fuse-host processes serving exactly
+# $mountpoint.
+#
+# The host takes its mount point as its LAST argument (scripts/mount-fuse.sh),
+# so that, not the image name, identifies the host this unmount is about. A
+# by-name `pkill -f agentharborfs-fuse-host` here used to kill every FUSE host
+# on the machine — other test runs', other checkouts', other agents' — every
+# time one test unmounted its own mount. Linux only, like the fusermount path
+# that calls it: /proc/<pid>/cmdline is the NUL-separated argv and
+# /proc/<pid>/cwd resolves a relative mount point the way the host saw it
+# (https://man7.org/linux/man-pages/man5/proc_pid_cmdline.5.html).
+fuse_host_pids_for_mountpoint() {
+  local want pid_dir argv0 last host_cwd
+  local -a argv
+  want="$(realpath -m -- "$mountpoint")"
+  for pid_dir in /proc/[0-9]*; do
+    argv=()
+    mapfile -d '' -t argv <"$pid_dir/cmdline" 2>/dev/null || continue
+    [ "${#argv[@]}" -ge 2 ] || continue
+    argv0="${argv[0]}"
+    [ "${argv0##*/}" = "agentharborfs-fuse-host" ] || continue
+    last="${argv[${#argv[@]} - 1]}"
+    if [ "${last#/}" = "$last" ]; then
+      host_cwd="$(readlink -- "$pid_dir/cwd" 2>/dev/null)" || continue
+      last="$host_cwd/$last"
+    fi
+    [ "$(realpath -m -- "$last")" = "$want" ] || continue
+    echo "${pid_dir##*/}"
+  done
+}
+
 kill_fuse_host() {
-  if pgrep -f agentharborfs-fuse-host >/dev/null 2>&1; then
-    echo "⚠️  Killing lingering agentharborfs-fuse-host processes"
-    pkill -f agentharborfs-fuse-host >/dev/null 2>&1 || true
+  local -a pids
+  mapfile -t pids < <(fuse_host_pids_for_mountpoint)
+  if [ "${#pids[@]}" -gt 0 ]; then
+    echo "⚠️  Killing the lingering agentharborfs-fuse-host for $mountpoint (PID ${pids[*]})"
+    kill "${pids[@]}" >/dev/null 2>&1 || true
     sleep 1
   fi
 }

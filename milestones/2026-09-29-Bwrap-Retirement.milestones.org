@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M3: migrate sandbox_boundary_integration.rs to LinuxSandboxProvisioner (provision a Wave F profile, run probes through LinuxSandboxProvisioner::run) and drop its #![allow(deprecated)]
+  :next_steps: Implement M4: remove LinuxBwrapSandboxProvisioner and crates/ah-sandbox-linux (relocating the TPWI M19 landlock / third-party profile / conformance / red-team code and tests, not deleting them), then drop pkgs.bubblewrap from the dev shell only after moving the ah-vm-recipe bootstrap tests that run bwrap directly to another harness; keep the nfpm bubblewrap dependency, which packaged Codex needs (see the M3 findings for M4)
   :last_updated: 2026-10-09
-  :current_milestone: M3
+  :current_milestone: M4
   :executive_summary: Complete retirement of Bubblewrap (bwrap) wrapper and consolidation of all Linux sandboxing onto native sandbox-core architecture.
   :status: active
   :END:
@@ -80,6 +80,36 @@
     - test_name: session_kill_tears_down_the_whole_sandbox
       file: crates/sandbox-core/tests/session_sandbox_e2e.rs
       description: SandboxedChild::kill stops every sandbox process, including background ones, as observed from the host /proc; timeout, drop, a cancelled wait, exit-status and output capture have sibling tests in the same file.
+      status: passing
+
+    - test_name: launch_survives_a_subscriber_lock_held_at_fork_time
+      file: crates/sandbox-core/tests/fork_safety_e2e.rs
+      description: A session launched from a multithreaded runtime starts and runs while another thread holds the tracing subscriber's lock; the subscriber takes the lock only in a forked copy of the test process, so a launcher that logs between fork and exec hangs deterministically. Fails (launch bound of 20 s, stuck child in futex_wait_queue) on the launcher before the fork-safety fix (2026-10-09).
+      status: passing
+
+    - test_name: concurrent_sessions_survive_threads_hammering_a_slow_subscriber
+      file: crates/sandbox-core/tests/fork_safety_e2e.rs
+      description: Twelve concurrent sessions all start and run while four threads log through a slow, mutex-guarded subscriber and allocate without pause. Nothing is special-cased. Fails on the launcher before the fork-safety fix (2 of 12 children stuck on the copied lock in the proof run).
+      status: passing
+
+    - test_name: the_setup_runs_in_a_freshly_executed_helper
+      file: crates/sandbox-core/tests/fork_safety_e2e.rs
+      description: The sandbox's first child is a fresh image of the supervisor's own binary (argv[0] agent-harbor-sandbox-setup, same /proc/<pid>/exe), and the setup request (AH_SANDBOX_CORE_SETUP_FD) does not reach an inheriting workload, which still gets the supervisor's PATH.
+      status: passing
+
+    - test_name: a_setup_warning_reaches_the_supervisors_subscriber
+      file: crates/sandbox-core/tests/fork_safety_e2e.rs
+      description: A real setup warning raised in the helper process (a static-mode overlay nested in another, skipped) reaches the supervisor's subscriber as a WARN event under sandbox_core::setup, with the sandbox PID and the skipped path, by the time the outcome is reported. Fails with the helper's log forwarding disabled.
+      status: passing
+
+    - test_name: no_setup_descriptor_reaches_the_workload
+      file: crates/sandbox-core/tests/fork_safety_e2e.rs
+      description: A workload launched through exec_as_pid1_status (no close_inherited_fds) lists its /proc/self/fd and holds none of the descriptors handed to the helper across its execve (payload memfd, sync pipes, log pipe, resolver control channel). Fails (resolver socket and log pipe inherited) without the helper re-marking them close-on-exec.
+      status: passing
+
+    - test_name: a_stray_setup_request_is_refused_before_main
+      file: crates/sandbox-core/tests/fork_safety_e2e.rs
+      description: The test binary started with AH_SANDBOX_CORE_SETUP_FD set to a non-number or to a descriptor that is not a sealed memfd exits 1 with one "agent-harbor sandbox:" refusal line on stderr before its main runs (--list prints nothing).
       status: passing
 
 *** Implementation Details
@@ -209,6 +239,117 @@
     agents. The host has unprivileged user namespaces (verified); the e2e tests probe that kernel
     capability independently of sandbox-core and record a tracked CI skip only where it is absent.
 
+    Fork safety (2026-10-09). Bubblewrap is a freshly executed, single-threaded process; the
+    native launcher forked its multithreaded caller (the session manager behind the REST
+    server, `ah`, `sbx-helper`; all Tokio) and ran the whole sandbox setup in the child. POSIX
+    allows only async-signal-safe calls there: a lock another thread held at the fork is
+    copied held, and the child blocks on it forever. The std environment lock above was one
+    instance. An audit of the child path (`ProcessManager::launch`, the PID-namespace
+    grandchild fork, and the filtering-resolver fork in `spawn_filtering_resolver`) found
+    many more:
+    - `tracing` events at every step (`info!`/`debug!`/`warn!`/`error!`, the error event in
+      `abort_sandbox_setup`). Subscribers take their own locks (writers, registries).
+    - Allocation and formatting everywhere: `format!`, `String`/`Vec`/`PathBuf` building in
+      `mount_proc`, `write_plan`, the private `/tmp` and `/dev`, `hide_*`, init files, hosts-only
+      staging, `ChildEnv::to_envp`, `exec_with_env` (the `PATH` search and the `ENOEXEC`
+      fallback), and `nix::unistd::execve`, which allocates its pointer arrays.
+    - std filesystem calls that allocate path strings: `std::fs::{read_to_string, write,
+      read_dir, create_dir_all, canonicalize, metadata}`, `read_inside_id_from_proc`,
+      `std::env::set_current_dir` and `current_dir`.
+    - `std::process::Command::spawn`/`output` for `ip` and `nft`, with a `pre_exec` closure.
+    - Second and third `fork`s (the PID-namespace init, the filtering resolver, which then
+      runs a whole resolver with a control thread), and `std::process::exit` (atexit handlers,
+      stdio flush).
+    - Only allocation-free code was safe: `SetupFailureLine`'s stderr line and the raw
+      `prctl`/`setres[ug]id`/`dup2` calls.
+    Allocator: no workspace binary sets a `#[global_allocator]`. glibc's malloc and musl
+    1.2.2+'s (the static `ah` and daemons) take their locks around `fork`, so in practice
+    allocation was not what hung. A library consumer's jemalloc or mimalloc would be, and the
+    other locks remain either way.
+    Making the setup async-signal-safe (the ~560-line child body and the mount, `sandbox-fs`,
+    network and `dns_filter` code it calls) was rejected: it would mean precomputing every mount, path and helper invocation, replacing
+    `Command` and the resolver fork, and it would stay one `debug!` away from regressing.
+    `sbx-helper` is no help either: it is itself a Tokio program calling the same launcher
+    in-process. The fix does what bwrap did. `launch` serializes the manager, the prepared
+    launch (hosts file, compiled seccomp program), the host identity and the sync-pipe and
+    log-pipe numbers into a sealed memfd, and builds the `execve` pointer arrays, all before
+    forking. The child only `dup2`s its standard streams, clears `FD_CLOEXEC` on the memfd,
+    the sync pipes, the log pipe and the resolver control descriptor, and executes
+    `/proc/self/exe` with
+    `AH_SANDBOX_CORE_SETUP_FD=<fd>` (`process/setup_helper.rs`, `SetupExec::exec_in_child`).
+    It allocates nothing and reports failures with a raw `write` and `_exit`. An `.init_array`
+    constructor in sandbox-core (`setup_helper_entry`) recognises the variable before `main`,
+    removes it from the environment, reads the payload and runs the unchanged setup
+    (`run_sandbox_setup`) in that fresh, single-threaded process. Every binary linking
+    sandbox-core is therefore its own helper: the CLI, the servers, `sbx-helper` and the test
+    binaries need no change in `main` and no packaged helper binary. Parent and helper are
+    always the same build. The PID is kept across `exec`, so the uid-map handshake, reaping
+    and kills are unchanged. The unused, equally fork-unsafe `ProcessManager::fork_and_exec`
+    is removed. `acceptance_e2e::test_concurrent_sandboxes`, which forked the test process
+    itself and ran the launcher in that fork, now uses `spawn_captured` with a deadline.
+    `ProcessConfig`, `NamespaceConfig`, `AgentHarborFsOverlayConfig`, `MountNamespaceScope`,
+    `ProcessEnvironmentPolicy` and `sandbox_fs::FilesystemConfig` now derive serde traits.
+
+    Review of the helper boundary (2026-10-09):
+    - Descriptor leak, fixed. The forked child clears `FD_CLOEXEC` on what the helper needs,
+      and nothing set it again, so a workload launched without `close_inherited_fds` (the
+      interactive `exec_as_pid1`/`Sandbox::exec_process` path, which `ah agent start` uses
+      with an egress broker) inherited the resolver control channel: a capability that lets
+      the guest grant itself egress (`ProcessConfig::resolver_control_fd`). The helper now
+      re-marks every inherited descriptor close-on-exec first thing; the resolver still gets
+      its fd through `fork`. `no_setup_descriptor_reaches_the_workload` covers it.
+    - Observability, restored. Each launch has a close-on-exec log pipe. The helper installs
+      a subscriber that writes one line per event (at most `PIPE_BUF`, so the first child, the
+      PID-namespace init and the resolver never interleave), filtered by the supervisor's
+      `LevelFilter::current()`. A forwarder thread re-emits each event under the target
+      `sandbox_core::setup` through the dispatcher current at the launch, with `origin` and
+      `sandbox_pid` fields; `reap` waits (bounded, 2 s) for it to drain, so the diagnostics
+      precede the reported outcome (`process/setup_log.rs`). The first child detaches from the
+      pipe once it only waits for the init.
+    - Security-relevant failures are now fatal instead of warnings: clearing the ambient set
+      (EINVAL, a pre-4.3 kernel without ambient capabilities, excepted), emptying the bounding
+      set and locking the securebits when the helper holds `CAP_SETPCAP` (always, as
+      namespace root; without it, an unprivileged launch with no user namespace, there is
+      nothing to drop and `NO_NEW_PRIVS` stops file capabilities, so it stays a forwarded
+      warning), `setgroups` (unless the namespace's `setgroups` is `deny`, as it is for
+      maps the parent writes directly), `setresgid`, `setresuid` and `NO_NEW_PRIVS`. The
+      bounding-set walk ends at the kernel's last capability (`PR_CAPBSET_READ` EINVAL)
+      instead of a hard-coded 40. Sealing a configured read-only path (dynamic mode) is
+      fatal too: a path the caller asked to protect no longer stays writable after a warning.
+    - Constructor hook. It runs in every program linking sandbox-core, but only acts when
+      `AH_SANDBOX_CORE_SETUP_FD` is set, and unsets it before anything else, so the
+      workload, `ip`/`nft` and a failing setup never pass it on. A payload grants nothing an
+      unprivileged caller could not do itself, except in an image with more privileges than
+      its executor; the helper refuses in an `AT_SECURE` image (set-user-ID, set-group-ID,
+      file capabilities). No binary of this repository is installed that way today (the
+      privileged daemons get their capabilities from systemd, which sets no `AT_SECURE`).
+      The payload memfd is sealed (`F_SEAL_WRITE|SHRINK|GROW|SEAL`) and closed after reading,
+      and the helper refuses a descriptor that is not such a memfd, or a parent that is not
+      the supervisor named in the payload. These are consistency checks, not
+      authentication, since whoever writes the payload controls both. A malformed request
+      fails closed with one stderr line and status 1, before `main`
+      (`a_stray_setup_request_is_refused_before_main`); the setup ends in `execve`,
+      `exit` or `abort_sandbox_setup` and never returns into the host program's `main`.
+    - `/proc/self/exe` names the running inode, so a supervisor whose binary was replaced or
+      deleted (an upgrade, a Nix GC) still re-executes itself (verified with a deleted copy
+      re-executing through it). The supervisor forks before any namespace exists, so the
+      link is resolved in its own mount namespace; a supervisor without `/proc` cannot launch
+      (it fails with a clear error, as the uid-map handshake already needed `/proc`).
+    - Payload completeness: `ProcessManager` (with every option), `PreparedLaunch` (hosts
+      file, compiled seccomp program), `HostIdentity`, supervisor PID and working directory
+      (raw bytes), the sync-pipe and log descriptors. No field holds closures, `Arc`s or
+      parent-only resources other than descriptors that are passed by number.
+
+    Tests: the six `fork_safety_e2e` tests above. The three hazard and mechanism tests were
+    re-proven against the launcher before the fix (that launcher, these tests: all three
+    fail, the two hazard tests at the 20 s bound with 9 of 12 stress children stuck); the
+    observability and descriptor tests fail with forwarding or the close-on-exec re-marking
+    disabled. Unit tests: the payload round trip (seccomp program, a non-UTF-8 working
+    directory, descriptors, level), sealed-payload acceptance and every refusal (unsealed
+    memfd, regular file, closed descriptor, garbage, wrong magic) in `setup_helper.rs`, and
+    the line encoding in `setup_log.rs`. Five consecutive green runs of `fork_safety_e2e` +
+    `session_sandbox_e2e` (33 tests each).
+
 *** Key Source Files
     - crates/sandbox-core/src/lib.rs
     - crates/sandbox-core/src/process/mod.rs
@@ -217,6 +358,9 @@
     - crates/sandbox-core/src/process/fs_policy.rs
     - crates/sandbox-core/src/session.rs
     - crates/sandbox-core/tests/session_sandbox_e2e.rs
+    - crates/sandbox-core/src/process/setup_helper.rs
+    - crates/sandbox-core/src/process/setup_log.rs
+    - crates/sandbox-core/tests/fork_safety_e2e.rs
     - crates/sandbox-seccomp/src/bwrap_filter.rs
     - crates/sandbox-fs/src/lib.rs
     - crates/sandbox-net/src/lib.rs
@@ -471,24 +615,199 @@
 
 ** M3: Delegated Agent Session Test Suite Migration
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Migrate `crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs` to use `LinuxSandboxProvisioner`.
-    - [ ] Verify that `sandbox_filesystem_isolation_enforced` (attempted write to `/nix/escape-marker` fails) passes under `sandbox-core`.
-    - [ ] Verify that `sandbox_network_egress_allowlist_enforced` (`mastodon.social` succeeds, `example.com` blocked) passes under `sandbox-core`.
+    - [x] Migrate `crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs` to use `LinuxSandboxProvisioner`.
+    - [x] Verify that `sandbox_filesystem_isolation_enforced` (attempted write to `/nix/escape-marker` fails) passes under `sandbox-core`.
+    - [x] Verify that `sandbox_network_egress_allowlist_enforced` (`mastodon.social` succeeds, `example.com` blocked) passes under `sandbox-core`.
 
 *** Verification
     - test_name: cargo nextest run -p ah-delegated-agent-session --test sandbox_boundary_integration
-      description: Validates filesystem and network egress boundaries end-to-end using native sandbox-core.
-      status: pending
+      description: Validates filesystem and network egress boundaries end-to-end using native sandbox-core. (`cargo test` is disabled in the dev shell; nextest through `scripts/run-test-suite.sh` is its sanctioned equivalent.)
+      status: passing (5 passed; 25 consecutive runs of this binary together with native_session_restart_integration all passed, 0 flaky; after the strict review, 10 further consecutive runs of this binary all passed; whole crate 176 passed, sandbox-core 130 passed + 1 pre-existing #[ignore], sandbox-seccomp + ah-sandbox-linux + sbx-helper 108 passed, ah-cli sandbox_isolation_linux + sandbox_workspace_agentharborfs_linux + sandbox_path_classes + show_sandbox_execution 29 passed; 2026-10-09)
+
+    - test_name: sandbox_network_egress_allowlist_enforced
+      file: crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
+      description: A mastodon-egress handle from the native provisioner (kind linux-native:mastodon-egress, canonical workspace, exactly the profile's configuration) runs `getent hosts mastodon.social` successfully with 127.0.0.1 in the answer, while `getent hosts example.com` fails. (F.13 point 38.)
+      status: passing
+
+    - test_name: sandbox_filesystem_isolation_enforced
+      file: crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
+      description: In a default-tight sandbox, `echo evil > /nix/escape-marker` fails with a diagnostic on stderr and the shell aborts there; the host /nix has no marker. A write below /etc fails too (bwrap's synthesized /etc was writable). The workspace write succeeds, the command started in the canonical workspace, and the host reads the file. (F.13 point 39.)
+      status: passing
+
+    - test_name: sandbox_provisioner_teardown_is_idempotent
+      file: crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
+      description: A live handle runs a command; after teardown it is not live and its runs are refused; a second teardown and the teardown of a never-provisioned handle are Ok.
+      status: passing
+
+    - test_name: sandbox_provisioner_rejects_unknown_profile
+      file: crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
+      description: Provisioning an unknown profile fails with an error naming the profile as an unknown sandbox profile.
+      status: passing
+
+    - test_name: sandbox_launch_failure_surfaces_clear_error
+      file: crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
+      description: The native counterpart of "bwrap binary missing". An empty command is refused with an actionable error. With the workspace removed after provisioning, the launch succeeds but the command does not run, the run fails (not a launch error, not a timeout), and stderr carries an `agent-harbor sandbox:` line naming the missing workspace. Without the sandbox-core fix below, stderr was empty.
+      status: passing
+
+    - test_name: session_setup_failure_is_reported_on_stderr
+      file: crates/sandbox-core/tests/session_sandbox_e2e.rs
+      description: A session sandbox whose workspace disappeared after validation does not run the command, and reports `agent-harbor sandbox: ...` naming the workspace on the captured stderr with no tracing subscriber installed. Sabotage-checked: without the stderr write it fails.
+      status: passing
+
+    - test_name: control_characters_cannot_split_the_line
+      file: crates/sandbox-core/src/process/mod.rs
+      description: With its siblings `a_message_becomes_one_prefixed_line` and `a_long_message_is_cut_at_a_character_boundary` (module `setup_failure_line_tests`): the allocation-free setup-failure line is `agent-harbor sandbox: <message>` and a newline; control characters in the message (newline, carriage return, escape) become `?` so a message cannot split or forge lines; a message past the 1 KiB buffer is cut at a character boundary and marked `...`, and one that exactly fits is not.
+      status: passing
+
+*** Implementation Details
+    `tests/sandbox_boundary_integration.rs` now drives `LinuxSandboxProvisioner` through the
+    path session commands take (`provision`, then `run(handle, SessionCommand, timeout)`,
+    then `teardown`). Each probe is `/bin/sh -c` started in the workspace with the sandbox's
+    default environment, the shape of the bwrap suite. The crate-level `#![allow(deprecated)]`
+    and the `ah_sandbox_linux` import are gone. Unprivileged user namespaces are a hard
+    requirement, as `bwrap` was: a sandbox that does not start fails the test with that
+    diagnosis. Every assertion of the bwrap suite is kept, and none is weakened:
+    - the handle's `workspace_path` is checked against the canonical workspace;
+    - the egress test also checks that the handle runs exactly `config_for_profile`'s
+      configuration;
+    - the filesystem test adds a write below `/etc`, which must fail, and checks that the
+      command starts in the workspace;
+    - the teardown test also checks that a torn-down handle is not live and does not run.
+    Each test writes a unique log under `target/test-logs/ah-delegated-agent-session/`.
+    The log plumbing (`TestLog`, `check!`, `unique_token`) moved from
+    `native_session_restart_integration.rs` into the shared `tests/support/mod.rs`.
+
+    The bwrap suite's "bwrap binary missing" test has no direct native counterpart, because
+    there is no external binary to lose. Its native counterpart is a sandbox that cannot be
+    set up at launch. Porting it found a defect, now fixed. A setup failure inside the forked
+    sandbox child (mount tree, namespaces, working directory, network, seccomp, ...) was
+    reported only through `tracing::error!` before `exit(1)`. A caller with no subscriber, or
+    with one that writes elsewhere, saw status 1 and empty output. That run could not be told
+    apart from a command that failed silently. Bubblewrap always printed `bwrap: ...` on
+    stderr. The fix is `sandbox_core::process::abort_sandbox_setup`. It is used at every
+    setup-failure exit of `ProcessManager::launch`. It writes one
+    `agent-harbor sandbox: <message>` line to the child's stderr, which is the caller's
+    capture once the streams are redirected, and then emits the existing `tracing` event.
+    The code runs between `fork` and `exec` in a child of a multithreaded supervisor, so the
+    line is formatted into a fixed stack buffer (no allocation; cut with `...` past 1 KiB),
+    and written with a raw `write(2)`, because std's `Stderr` lock may have been held by
+    another supervisor thread at fork time. The write comes before the `tracing` event, whose
+    subscriber may take locks of its own. Control characters in the message become `?`, so
+    one failure is exactly one line. The line is a diagnostic only: the exit status reports
+    the failure and nothing parses the line, which a workload could also print. Exec failures
+    keep their shell-convention codes (127/126) and are unchanged. Two regression tests cover
+    the fix, one per layer: `sandbox_launch_failure_surfaces_clear_error` and
+    `session_setup_failure_is_reported_on_stderr`. Each fails without the fix. The unit tests
+    `setup_failure_line_tests` in `src/process/mod.rs` cover the line's formatting
+    (one line per failure, control characters, truncation at a character boundary).
+
+    The Key Source Files entry `tests/session_e2e.rs` named a file that never existed in
+    this crate (`git log --all` has no such path under `ah-delegated-agent-session`). The
+    end-to-end session coverage it presumably meant is sandbox-core's
+    `tests/session_sandbox_e2e.rs` (M1). At the manager level it is M2's
+    `tests/native_session_restart_integration.rs`. The entry now lists those files. The
+    other test files in the crate don't construct the bwrap provisioner or
+    `BwrapSandboxProvider`: `lifecycle_integration.rs`, `session_expiry_integration.rs`,
+    `quota_gate_integration.rs` and `self_reflection_integration.rs` use
+    `StubSandboxProvisioner` or no provisioner, and the `src/sandbox.rs` unit tests cover only
+    the native provisioner. The only bwrap reference left among them is
+    `native_adopt_refuses_tampered_handles`, which feeds a `linux-bwrap:` kind to the native
+    provisioner and expects a refusal. That test stays valid after M4. A workspace-wide grep
+    (`Bwrap`, `bwrap`, `BwrapSandboxProvider`, `LinuxBwrapSandboxProvisioner`,
+    `ah_sandbox_linux`) finds no other test of the bwrap provider. The F.13 notes in
+    `Delegated-Agent-Layer.milestones.org` for points 38 and 39 now say that the test drives
+    the native provisioner.
+
+    Bwrap provider tests and where their coverage now lives:
+    - `tests/sandbox_boundary_integration.rs` (bwrap version):
+      - `sandbox_network_egress_allowlist_enforced`, `sandbox_filesystem_isolation_enforced`,
+        `sandbox_provisioner_teardown_is_idempotent` and
+        `sandbox_provisioner_rejects_unknown_profile` keep their names in the same file and
+        now run on the native provisioner. The M2 unit tests `native_*` in `src/sandbox.rs`
+        cover the same ground.
+      - `sandbox_bwrap_not_available_surfaces_clear_error` became
+        `sandbox_launch_failure_surfaces_clear_error` (same file), with
+        `session_setup_failure_is_reported_on_stderr` in sandbox-core.
+    - `crates/ah-sandbox-linux/src/lib.rs` unit tests:
+      - `which_bwrap_finds_or_returns_none`, `is_executable_handles_missing_path` and
+        `bwrap_provider_with_explicit_path_constructs` test locating the `bwrap` binary. The
+        native path runs no external binary, so they have no counterpart and go with the
+        provider.
+      - `bwrap_provider_surfaces_clear_error_when_binary_missing`: the native failure mode is
+        a sandbox that cannot be set up. Covered by `sandbox_launch_failure_surfaces_clear_error`
+        and `session_setup_failure_is_reported_on_stderr`.
+      - `bwrap_provider_rejects_empty_command`: sandbox-core
+        `process_manager_encodes_the_session_contract` (`src/session.rs`;
+        `SessionCommand::default()` is a configuration error). At the provisioner level, by
+        `sandbox_launch_failure_surfaces_clear_error`.
+      - `linux_sandbox_provider_execute_returns_error_not_child`: the legacy, always-failing
+        `LinuxSandboxProvider` stub. It has no users outside its crate and is deleted with it.
+        `ah_sandbox::default_provider` keeps returning `NoAvailableProvider`.
+      - `seccomp_arg_is_wired_into_bwrap_command_and_fails_closed`:
+        `session_runs_unprivileged_without_setuid_helpers` reads `Seccomp: 2` from a real
+        session's `/proc/self/status`. sandbox-seccomp `tests/bwrap_filter_enforcement.rs`
+        covers compiling and enforcing the program. Without the filter, the launch fails
+        closed (`ProcessManager::compile_syscall_filter`). The bwrap test accepted either
+        outcome.
+      - `bwrap_provider_rejects_malformed_allowlist_entries`: sandbox-core
+        `invalid_hosts_and_hidden_paths_are_rejected` (`src/session.rs`, including
+        `"bad host"`), `invalid_hostnames_are_rejected` and
+        `hosts_file_rejects_the_allowlist_on_a_bad_name` (`src/process/hosts_only.rs`), and
+        `native_profile_host_names_are_strict_rfc1123`. The native rules are stricter
+        (RFC 1123).
+      - `bwrap_workspace_below_dev_remains_visible_after_base_mounts`: sandbox-core
+        `session_workspace_below_dev_shm_stays_writable`, which also checks that the rest of
+        `/dev/shm` stays private.
+      - `bwrap_seccomp_denies_terminal_injection_and_vsock`: sandbox-core
+        `session_seccomp_denies_terminal_injection_and_vsock` and
+        `session_seccomp_denies_nested_namespaces_and_keeps_process_creation`. They run the
+        same `seccomp_argument_probe.py` and expect every line the bwrap test expected, plus
+        `git=ok`. `session_seccomp_keeps_node_working` covers Node.js on top.
+    - Out of scope and not lost: `landlock.rs`, `third_party_profile.rs`, the
+      `ah-sandbox-linux-conformance-probe` binary, `tests/t_host_exfil_redteam.rs` and
+      `tests/t_third_party_native_profile_conformance_linux.rs` belong to TPWI M19. None of
+      them uses the bwrap provider (grep). M4 relocates them rather than deleting them.
+
+    Strict review (2026-10-09): `abort_sandbox_setup` formatted the line with `format!`
+    (an allocation between `fork` and `exec`) and wrote it after the `tracing` event, so a
+    subscriber lock held at fork time would also have lost the stderr report. It now formats
+    into a stack buffer, writes before logging, and keeps one failure on one line (see the
+    `setup_failure_line_tests` module). `sandbox_launch_failure_surfaces_clear_error` accepted a
+    launch error as an alternative outcome and then returned without checking stderr, so the
+    regression it exists for could pass untested; it now requires the failed run and its
+    stderr line. `sandbox_provisioner_rejects_unknown_profile` now writes a test log like the
+    others. Re-verified by removing the stderr write: both regression tests fail. The
+    bwrap-test mapping above was checked test by test against `crates/ah-sandbox-linux`; every
+    cited native test exists and covers the same property, so nothing needed porting.
+
+    Findings for M4. M3 does not change them:
+    - `crates/ah-vm-recipe/tests/agent_harbor_recipe.rs` calls the `bwrap` binary directly,
+      found on `PATH`, as a mount-namespace harness. Six `run_bootstrap_*`/`run_stage_state_*`
+      helpers do this, and so does `linux_vm_bootstrap_installs_a_missing_agentharborfs_service_idempotently`.
+      None of these goes through the provider. They fail hard without `bwrap`, so dropping
+      `pkgs.bubblewrap` from `nix/devshell.nix` breaks them. M4 must either move them to
+      another harness (`unshare`, or sandbox-core) or keep a test-only `bubblewrap` input.
+    - `packaging/nfpm/agent-harbor-ai-tools.yaml` depends on `bubblewrap` because the
+      packaged *Codex* CLI sandboxes itself with it (see the comment there). Agent Harbor's
+      own provider is not the reason. Removing that dependency would break packaged Codex.
+      `nix/ai-coding-agents-musl.nix` builds Codex's vendored bubblewrap, which is also
+      unrelated to `ah-sandbox-linux`.
+    - In the crate, M4 removes the `LinuxBwrapSandboxProvisioner` type and its root
+      re-export, the `linux-bwrap:` adopt branch with its retired-id set, the
+      `ah-sandbox-linux` dependency in `Cargo.toml`, and the crate-doc mention in `src/lib.rs`.
 
 *** Key Source Files
     - crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs
-    - crates/ah-delegated-agent-session/tests/session_e2e.rs
+    - crates/ah-delegated-agent-session/tests/support/mod.rs
+    - crates/ah-delegated-agent-session/tests/native_session_restart_integration.rs
+    - crates/sandbox-core/src/process/mod.rs
+    - crates/sandbox-core/tests/session_sandbox_e2e.rs
 
 ** M4: Deprecation and Removal of crates/ah-sandbox-linux and Nix bwrap Dependency
    :PROPERTIES:

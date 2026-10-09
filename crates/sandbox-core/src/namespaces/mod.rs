@@ -15,7 +15,7 @@ use crate::error::Error;
 /// Note: Enabling user_ns allows unprivileged users to create other namespaces
 /// within the same unshare() call, since they become "root" within the new user namespace.
 /// This is crucial for sandboxing to work without requiring CAP_SYS_ADMIN in the parent namespace.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct NamespaceConfig {
     /// Enable user namespace isolation
     ///

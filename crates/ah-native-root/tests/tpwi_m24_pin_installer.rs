@@ -55,7 +55,11 @@ use ah_native_root::installer::{
     DirectoryPinChannel, NixStorePinChannel, OutOfBandPinChannel, PinInstaller,
 };
 use ah_native_root::log::{LogCheckpoint, MerkleTree, ReleaseLogEntry, UnverifiedReleaseRecord};
-use ah_native_root::measurement::{SelfReportedHash, StoreRoot, measure_store_path};
+use ah_native_root::measurement::{SelfReportedHash, measure_store_path};
+// Only the Unix-gated `the_channel_destination_rule_is_the_measurements_rule`
+// names `StoreRoot`.
+#[cfg(unix)]
+use ah_native_root::measurement::StoreRoot;
 use ah_native_root::policy::{
     ConsentAuthority, ExternalFilePinStore, FixturePinStore, PinPolicyStore, PinnedPolicy,
     PolicyRefusal, StoreProvenance,
@@ -650,6 +654,10 @@ fn a_published_pin_is_unwritable_afterwards_and_the_production_store_reads_it() 
 /// a guess. `NixStorePinChannel::destination_is_external` delegates to
 /// `StoreRoot::require_external`, so a fixture root must be refused by it and the
 /// real root accepted, one variable changed.
+// Unix only: it asserts uid ownership, `/proc` or `/nix/store` facts, and
+// the crate implements only the Linux Nix-store measurement (no Windows
+// Authenticode/WDAC arm; see the crate docs), so on Windows it has no subject.
+#[cfg(unix)]
 #[test]
 fn the_channel_destination_rule_is_the_measurements_rule() {
     // A REAL store root at a path this process owns. `StoreRoot::at` is the

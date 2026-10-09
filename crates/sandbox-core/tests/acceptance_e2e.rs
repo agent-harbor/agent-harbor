@@ -1229,9 +1229,6 @@ fn test_full_sandbox_workflow() {
 #[test]
 fn test_concurrent_sandboxes() {
     skip_in_ci!("user namespaces not available in CI runners");
-    use nix::libc;
-    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-    use nix::unistd::{ForkResult, fork};
     use std::fmt::Write as _;
     use std::io::Write;
     use std::thread;
@@ -1241,8 +1238,6 @@ fn test_concurrent_sandboxes() {
     /// Per-sandbox timeout. Generous enough for slow systems, but short enough
     /// to prevent the test from consuming the full 10-min global nextest timeout.
     const SANDBOX_TIMEOUT: Duration = Duration::from_secs(30);
-    /// Polling interval for the WNOHANG waitpid loop.
-    const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
     // --- log file setup ---
     // Place logs under the workspace target directory which is gitignored and
@@ -1340,10 +1335,9 @@ fn test_concurrent_sandboxes() {
     let test_start = Instant::now();
 
     // --- spawn sandbox threads ---
-    // Each thread uses `fork_and_exec` (returns the child PID) followed by a
-    // polling `waitpid(WNOHANG)` loop with a deadline. This prevents the test
-    // from hanging indefinitely when a sandbox gets stuck under resource
-    // pressure (the root cause of the intermittent failure in `just test-rust`).
+    // Each thread launches its sandbox with `spawn_captured` and waits with a
+    // deadline. This prevents the test from hanging indefinitely when a
+    // sandbox gets stuck under resource pressure.
     let handles: Vec<_> = (0..NUM_SANDBOXES)
         .map(|i| {
             thread::spawn(move || {
@@ -1390,82 +1384,52 @@ fn test_concurrent_sandboxes() {
                 let manager = ProcessManager::with_config(config)
                     .with_namespace_config(minimal_namespace_config());
 
-                // Fork manually so we can implement a timed waitpid instead of
-                // blocking forever in exec_as_pid1. The child runs exec_as_pid1
-                // (which forks internally for namespace entry) and exits with
-                // the appropriate code. We avoid ProcessManager::fork_and_exec
-                // because its `unreachable!()` on the success path panics and
-                // produces noisy stderr output.
-                let child_pid = match unsafe { fork() } {
-                    Ok(ForkResult::Parent { child }) => child,
-                    Ok(ForkResult::Child) => {
-                        let code = match manager.exec_as_pid1() {
-                            Ok(()) => 0,
-                            Err(_) => 1,
-                        };
-                        std::process::exit(code);
-                    }
+                // Launch through the captured API on a runtime of this
+                // thread, bounded by SANDBOX_TIMEOUT so a stuck sandbox fails
+                // the test instead of hanging it. (The test used to fork
+                // itself and run the launcher in that fork, a child of this
+                // multithreaded test process, where the launcher's
+                // allocation, logging and locking are not async-signal-safe:
+                // the hazard `fork_safety_e2e.rs` covers.)
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
                     Err(e) => {
-                        let elapsed = wall_start.elapsed();
-                        return (i, Err(format!("fork failed: {}", e)), elapsed);
+                        return (i, Err(format!("runtime: {e}")), wall_start.elapsed());
                     }
                 };
-
-                // Timed waitpid loop with WNOHANG.
-                let deadline = Instant::now() + SANDBOX_TIMEOUT;
-                let result: Result<(), String> = loop {
-                    match waitpid(child_pid, Some(WaitPidFlag::WNOHANG)) {
-                        Ok(WaitStatus::StillAlive) => {
-                            if Instant::now() >= deadline {
-                                // Collect child /proc state before killing.
-                                let child_status = std::fs::read_to_string(format!(
-                                    "/proc/{}/status",
-                                    child_pid.as_raw()
-                                ))
-                                .unwrap_or_else(|_| "<not available>".into());
-                                let child_wchan = std::fs::read_to_string(format!(
-                                    "/proc/{}/wchan",
-                                    child_pid.as_raw()
-                                ))
-                                .unwrap_or_else(|_| "<not available>".into());
-
-                                // SIGKILL the child tree. Using libc directly to
-                                // avoid requiring the nix "signal" feature.
-                                unsafe {
-                                    libc::kill(child_pid.as_raw(), libc::SIGKILL);
-                                }
-                                // Reap the zombie.
-                                let _ = waitpid(child_pid, None);
-
-                                break Err(format!(
-                                    "TIMEOUT after {:.1}s (sandbox process {} stuck)\n\
-                                     --- /proc/{}/status ---\n{}\
-                                     --- /proc/{}/wchan ---\n{}",
-                                    SANDBOX_TIMEOUT.as_secs_f64(),
-                                    child_pid,
-                                    child_pid,
-                                    child_status,
-                                    child_pid,
-                                    child_wchan.trim(),
-                                ));
-                            }
-                            thread::sleep(POLL_INTERVAL);
-                        }
-                        Ok(WaitStatus::Exited(_pid, 0)) => break Ok(()),
-                        Ok(WaitStatus::Exited(_pid, code)) => {
-                            break Err(format!("exited with code {}", code));
-                        }
-                        Ok(WaitStatus::Signaled(_pid, signal, _)) => {
-                            break Err(format!("killed by signal {:?}", signal));
-                        }
-                        Ok(other) => {
-                            break Err(format!("unexpected wait status: {:?}", other));
-                        }
-                        Err(e) => {
-                            break Err(format!("waitpid error: {}", e));
-                        }
+                let result: Result<(), String> = runtime.block_on(async {
+                    let child = tokio::time::timeout(SANDBOX_TIMEOUT, manager.spawn_captured())
+                        .await
+                        .map_err(|_| {
+                            format!(
+                                "TIMEOUT after {:.1}s (sandbox launch stuck)",
+                                SANDBOX_TIMEOUT.as_secs_f64()
+                            )
+                        })?
+                        .map_err(|e| format!("launch failed: {e}"))?;
+                    let output = child
+                        .wait_with_output_timeout(SANDBOX_TIMEOUT)
+                        .await
+                        .map_err(|e| format!("wait failed: {e}"))?;
+                    if output.timed_out {
+                        Err(format!(
+                            "TIMEOUT after {:.1}s (sandbox stuck)\n--- stderr ---\n{}",
+                            SANDBOX_TIMEOUT.as_secs_f64(),
+                            output.stderr_lossy()
+                        ))
+                    } else if output.success() {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "ended with {:?}\n--- stderr ---\n{}",
+                            output.status,
+                            output.stderr_lossy()
+                        ))
                     }
-                };
+                });
 
                 let elapsed = wall_start.elapsed();
                 (i, result, elapsed)

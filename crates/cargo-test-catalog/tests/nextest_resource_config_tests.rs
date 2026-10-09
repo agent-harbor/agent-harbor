@@ -1931,6 +1931,12 @@ fn e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group(
     let root = workspace_root();
     let config = read_nextest_config(&root);
     let platform_config = read_toml_config(&root.join(".config/nextest-platform.toml"));
+    // The platform submodule's own config, used when the platform workspace is
+    // run from inside `platform/` (its CI and `cargo nextest` there). It carries
+    // a copy of the same authority selector, and the copy drifted once: TPWI M22
+    // added its probe driver to both copies of the selector while meaning to add
+    // it to the `terminate-after` exclusion list only.
+    let platform_own_config = read_toml_config(&root.join("platform/.config/nextest.toml"));
     let expected_root_sources = ROOT_PGCRYPTO_MUTATION_TARGETS
         .iter()
         .map(|target| target.source.to_string())
@@ -2060,6 +2066,49 @@ fn e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group(
             "profile.{profile} must keep its platform API selector synchronized with the root authority selector; {context}"
         );
     }
+
+    // The platform submodule's standalone config must serialize exactly the
+    // same reviewed set: a binary missing from it races the shared crypto
+    // executor when the platform workspace is run on its own, and a binary
+    // added to it (that the source discovery above does not find) is a test
+    // misclassified as a PostgreSQL authority user.
+    assert_eq!(
+        platform_own_config
+            .get("test-groups")
+            .and_then(toml::Value::as_table)
+            .and_then(|groups| groups.get(SHARED_PGCRYPTO_AUTHORITY_GROUP))
+            .and_then(toml::Value::as_table)
+            .and_then(|group| group.get("max-threads"))
+            .and_then(toml::Value::as_integer),
+        Some(1),
+        "platform/.config/nextest.toml must use the same singleton authority; {context}"
+    );
+    let platform_own_authority_filters = profile_overrides(&platform_own_config, "default")
+        .into_iter()
+        .filter(|override_table| {
+            override_table.get("test-group").and_then(toml::Value::as_str)
+                == Some(SHARED_PGCRYPTO_AUTHORITY_GROUP)
+        })
+        .map(|override_table| {
+            override_table
+                .get("filter")
+                .and_then(toml::Value::as_str)
+                .expect("platform authority override must have a filter")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        platform_own_authority_filters.len(),
+        1,
+        "platform/.config/nextest.toml must define one shared authority override; {context}"
+    );
+    assert!(
+        platform_own_authority_filters[0]
+            .lines()
+            .map(str::trim)
+            .any(|line| line == SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS[0]),
+        "platform/.config/nextest.toml must keep its platform API authority selector synchronized \
+         with the root authority selector; {context}"
+    );
 
     for profile in ["default", "single"] {
         let profile_overrides = profile_overrides(&config, profile);

@@ -402,6 +402,8 @@ fn t_native_measured_launch_declares_the_root_end_to_end() {
     let outside_dir = tempfile::tempdir().expect("tempdir");
     let outside = outside_dir.path().join(app_path.file_name().expect("a basename"));
     std::fs::copy(&app_path, &outside).expect("copy the binary out of the store");
+    // `mut` is used only by the Unix `set_mode` below.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut permissions = std::fs::metadata(&outside).expect("metadata").permissions();
     #[cfg(unix)]
     {

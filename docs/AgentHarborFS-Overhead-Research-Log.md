@@ -5114,3 +5114,50 @@ streams, which fail, and a workspace handle advertised everything ReFS has.
   `bench/escape_census.py --counters` over files from a host that was killed
   between publications — needs both sides from one cut. Hazard 11 is the same
   race at the baseline.
+
+### 2026-10-09 — An unchanged directory reports the host directory's times
+
+- **Measured.** `drive_alias_probe listing-access` now prints the four times
+  of every step (and `times` reads them by name, opening nothing). On `agents`
+  cdbe7e8e2, both transports, temp root on `C:` (NTFS, last-access updates on)
+  and on the `D:` Dev Drive (ReFS), against the same steps on the host: a
+  workspace directory below the root reported the host directory's times by
+  name and by handle until the session changed it (the copy-up already kept
+  them). Three things did not: the workspace root, whose copy is the
+  backstore root made with the session (by handle the session start's times,
+  by name the host root's; a create in it moved only the former); `deep`
+  above a `deep\inner` the session opened and created in, whose copy's
+  last-access time moved on NTFS — every open and create called
+  `std::fs::create_dir_all` on the copies above it, and an attempt to create
+  a name a directory already holds moves that directory's last-access time on
+  NTFS (measured on the host with `os.mkdir`); and a create in a directory the
+  session had not opened, which left it reporting the host's times (its copy
+  was given them only when its node was registered, after the create).
+  `e2e_windows_sandbox_a_directory_is_listed_when_read_not_when_opened`,
+  extended to these directories: 10 violations on `C:`, 8 on `D:`.
+- **Does an unchanged directory need a copy at an open?** On the interpose
+  transport, yes: the daemon forwards a handle, and it must be on an object
+  the session owns — one on the host directory would let a relative
+  `NtCreateFile` the shim does not see create in the host workspace, and
+  would go on reporting the host directory after the session changed it. The
+  copy costs little next to the open (`FsCore` alone, 300 directories): a
+  first open, which makes the copy and gives it the host's attributes and
+  times, 0.66–0.97 ms per directory on `C:` and 0.25 ms on `D:`; a later
+  open 0.10 / 0.05 ms; a query by name 0.12–0.13 / 0.07 ms. So the copy stays,
+  made as a copy-up makes one (`FsCore::copy_up_directory_chain`): the host
+  directory's record, the nearest directory above keeping its times, and,
+  for a create, before the new object is made in it. The root's copy is given
+  the host root's record when the session's first process registers
+  (`FsCore::copy_up_root`), and is the root's record from then on.
+- **`make_dir_all`.** Asks whether a directory is there before creating it;
+  for a directory that is there it is also cheaper than `create_dir_all`,
+  which tries the create first: 13–16 µs against 65–80 µs per directory on
+  `C:`, 5.3 µs against 8.3 µs on `D:`.
+- **Proof.** The extended e2e test passes on both volumes and transports;
+  unit tests `FsCore` `tests/windows_directory_times.rs` (3) fail without
+  the change — all three with the temp root on NTFS, two on ReFS, where the
+  last-access time a failed create would move is not recorded. With the temp
+  root on `C:` it also clears the 24 last-access violations
+  `e2e_windows_sandbox_listings_report_what_an_open_reports` had there (40 →
+  16; the 16 left are a directory's listed allocation size, which on NTFS the
+  host lists as 0 and reports as 8 on an open, pre-existing).
