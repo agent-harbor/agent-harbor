@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 is complete. Start M2: record the originating channel on every feedback request, add annotation to ChannelCapabilities (an annotated request is now a real, structured thing whose deliverability M2 must model -- see specs/Agent-Feedback.md § "Annotations"), and model the launcher and tray as channels. M3 and M4 remain independent of each other; M5 stays last.
+  :next_steps: M1 and M2 are complete. Start M3: a desktop-automation capture pass that records the navigation route to each screen and writes captures into the feedback content directory layout, with blank-frame rejection. M3 and M4 remain independent of each other (M4 may go first); M5 stays last. Feedback requests now carry their origin channel and a recorded delivery (specs/Communication-Channels.md § "Channel Symmetry"), which M4's disclaimer must also reach on the tray's announcement path.
   :last_updated: 2026-10-09
-  :current_milestone: M2
-  :executive_summary: M1 done -- structured annotations and anchored comments over images and rendered HTML, attributed per candidate; M2 next.
+  :current_milestone: M3
+  :executive_summary: M1 done -- structured annotations and anchored comments over images and rendered HTML, attributed per candidate. M2 done -- every feedback request records the channel its task arrived on and is delivered there, served in full or announced with a link according to modelled channel capabilities (annotation included), from local and remote sessions alike, and retracted on withdrawal. M3 next.
   :END:
 
 * Introduction
@@ -68,13 +68,19 @@
   Each is a missing helper or an absent implementation, not a flaw in the design,
   but an implementing agent should meet them knowingly.
 
-  - *M2's launcher half has nothing to test against yet.*
+  - *M2's launcher half had no launcher crate to test against.*
     =specs/Slint-Tier1-Launcher-PRD.md= has no implementing crate, and the tray is
-    TypeScript (=electron-app/src/main/tray.ts=). The Rust =ChannelCapabilities=
-    work will therefore model a surface that does not exist, and
-    =test_a_launcher_request_gets_the_richest_surface= cannot run end-to-end until
-    it does. Model the capability now; gate the end-to-end assertion on the
-    launcher landing.
+    TypeScript (=electron-app/src/main/tray.ts=). Resolved without gating: the
+    launcher is a concrete channel in the Rust model (=LauncherChannel=,
+    =builtin_channel::LAUNCHER=), tasks declare =origin: launcher= when the
+    launcher submits them, and the server serves a launcher-originated request
+    on the launcher's feed (=GET /api/v1/feedback-deliveries?channel=launcher=).
+    The Agent Harbor app polls that feed and opens each new request in its
+    window, where the WebUI's feedback renderer serves it in full.
+    =test_a_launcher_request_gets_the_richest_surface= asserts the server half
+    end to end over HTTP and records the feed it served; the app's consumer
+    is tested against that recording. The Slint process itself only has to
+    send =origin= when it lands.
   - *M3's headless-capture guarantee is Linux-only in automation.*
     =crates/ah-cli/tests/desktop_session.rs= is =#![cfg(target_os = "linux")]=, and
     the macOS arm is reachable only through =tests/computer-use/e2e_macos_*.sh=,
@@ -253,7 +259,7 @@
 
 ** M2: A request returns on the channel the task arrived on
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: medium
    :END:
 
@@ -278,23 +284,23 @@
     start work, is absent from the model that decides how to answer it.
 
 *** Deliverables
-    - [ ] A feedback request is routed back to the originating channel by default,
+    - [x] A feedback request is routed back to the originating channel by default,
       recorded on the request rather than inferred later
-    - [ ] =ChannelCapabilities= gains annotation, so an annotated request's
+    - [x] =ChannelCapabilities= gains annotation, so an annotated request's
       deliverability is a modelled fact rather than a guess
-    - [ ] The launcher and the tray are modelled as channels alongside CLI, WebUI
+    - [x] The launcher and the tray are modelled as channels alongside CLI, WebUI
       and REST API, with the capabilities they actually have
-    - [ ] A request originating at the launcher is answered with the richest surface
+    - [x] A request originating at the launcher is answered with the richest surface
       — tray popup or the Agent Harbor app, interactive HTML, annotation, variant
       comparison. The expected common case is also the most capable one and the
       design exploits that rather than averaging it away
-    - [ ] A request whose needs exceed the channel is *not silently degraded*: it is
+    - [x] A request whose needs exceed the channel is *not silently degraded*: it is
       announced there with a link to a surface that can serve it
-    - [ ] Delivery is independent of where the session runs. Agent-Feedback
+    - [x] Delivery is independent of where the session runs. Agent-Feedback
       § "Upload content files (optional, remote agents)" already anticipates the
       remote case for content; the announcement and interaction surface get the same
       treatment
-    - [ ] Withdrawal retracts the announcement on whichever channel carried it,
+    - [x] Withdrawal retracts the announcement on whichever channel carried it,
       since § "Feedback lifecycle" lets an agent withdraw a pending request and a
       stale announcement sends the user to a dead one
 
@@ -309,48 +315,163 @@
 
     - test_name: test_channel_capabilities_express_annotation
       description: ChannelCapabilities carries annotation alongside rich content and attachments, and a channel that lacks it reports so rather than defaulting to true. Fails if deliverability is guessed from supports_rich_content, which is true of channels that cannot let a user draw
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-core/src/communication.rs
 
     - test_name: test_the_launcher_and_the_tray_are_capability_modelled_channels
       description: The launcher and the tray appear in the channel set with the capabilities they actually have, asserted over the set rather than for one of them. Fails if the expected dominant entry point is absent from the model that decides how to answer it
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-core/src/communication.rs
 
     - test_name: test_the_originating_channel_is_recorded_on_the_request_rather_than_inferred
       description: Creating a feedback request stores the channel the task arrived on, and a request created with no origin is refused rather than defaulted. Fails if the origin is reconstructed at delivery time, where the information has already been lost
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-server/src/handlers/feedback.rs
 
     - test_name: test_a_request_returns_on_the_channel_the_task_arrived_on
       description: Tasks started from the launcher, the WebUI and a chat channel each receive their feedback request on that same channel. Fails if routing picks the richest surface instead of the originating one, which delivers the question where the user is not looking
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
 
     - test_name: test_annotation_is_a_modelled_channel_capability
       description: A channel that cannot support annotation reports so, and an annotated request routed there is announced with a link rather than silently flattened. Fails if deliverability is guessed, or if degradation is silent
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
 
     - test_name: test_a_launcher_request_gets_the_richest_surface
       description: A request originating at the keyboard-shortcut prompt box is served with interactive HTML, annotation and variant comparison. Fails if the dominant entry point is treated as a lowest-common-denominator channel
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
 
     - test_name: test_a_request_from_a_remote_executor_reaches_the_local_user
       description: A session on another executor raises a request and it arrives on the originating channel with its content reachable. Fails if delivery works only for a local session, which is the case the client-server-executor plumbing exists to handle
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
 
     - test_name: test_withdrawal_retracts_the_announcement_that_carried_it
       description: Withdrawing a pending request removes its announcement from whichever channel delivered it. Fails if a user can act on an announcement for a request that no longer exists
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
 
     - test_name: test_the_tray_announces_an_annotated_request_instead_of_flattening_it
       description: An annotated request delivered to the tray is announced with a link to a surface that can serve it, and the tray's feed shows both the announcement and its retraction. Fails if the lightweight surface degrades the request silently, which is the failure the symmetry rule exists to prevent
-      status: pending
+      status: passing 2026-10-09
       file: electron-app/src/main/__tests__/tray-activity.test.ts
+
+*** Implementation Details
+    The origin is a typed field, not a label: =CreateTaskRequest.origin= is a
+    =ChannelOrigin= (=channel= plus =conversationId= / =threadId= for a chat),
+    validated before any side effect and recorded on the task (=tasks.origin=);
+    a task created over REST without one arrived on the REST API channel and is
+    recorded as =rest_api=. =POST .../feedback= copies the task's origin onto
+    the request (=feedback_requests.origin=, plus =origin_channel= for the
+    indexed feed lookup) at creation; a request whose task has no recorded
+    origin and which names none (=CreateFeedbackRequest.origin=) is =400=,
+    never defaulted; a request for a task the tenant does not have is =404=.
+    The WebUI, the CLI (=ah task=, =ah exec=, =ah agent start=, the TUI's REST
+    task manager) declare their channels; ACP-bridge tasks keep the REST
+    default. Task rows the CLI writes straight into the local database (a
+    local =ah task= launch, the run row of =ah review= / =ah claude= and the
+    other launchers that register through =ReviewRunSessions=) record the CLI
+    origin themselves (=record_cli_task_origin=), since they never pass through
+    the REST handler.
+
+    Capabilities: =ChannelCapabilities= gained =annotation=,
+    =interactive_html=, =variant_comparison= and =inline_reply=, every field
+    defaulting to =false= (legacy payloads deserialize without them). Agent
+    Harbor's own surfaces are declared once in =builtin_channel_capabilities=
+    and reported by =CliChannel=, =WebUiChannel=, =RestApiChannel=,
+    =LauncherChannel= and =TrayChannel=; Slack, Telegram, email and voice
+    declare theirs explicitly (no drawing surface, no hosted HTML, and no
+    inline reply, because none of them binds a reply to the feedback request:
+    voice's =send= is still a TTS stub). The
+    request side is =feedback_surface_needs= (contract crate): inline reply
+    always; attachments; annotation for any image or =url= attachment;
+    interactive HTML for =custom_form=, a content directory or a =url=
+    attachment; variant comparison for an =options= request with two or more
+    candidates carrying attachments. =ChannelCapabilities::unmet= decides
+    =mode: request= (served in full) or =mode: announcement= (question, the
+    unmet capabilities in plain words, and a link to
+    =<public origin>/tasks/<task>?feedback=<id>=). The delivery is recorded on
+    the request (=feedback_requests.channel_delivery=, a
+    =FeedbackChannelDelivery=) and returned with it; an unavailable channel
+    records =failed= with the reason and leaves the request reachable.
+
+    Delivery: Agent Harbor's surfaces read
+    =GET /api/v1/feedback-deliveries?channel== (live deliveries on pending
+    requests plus retracted ones); third-party channels are sent to through
+    =ChannelRouter::deliver_to_channel= on a router built for the request from
+    the tenant's connected channels (=build_tenant_channel_router_from_store=,
+    as =send_notification= does) — never the server-wide startup router, which
+    spans tenants — run on a blocking thread because channel transports block
+    on their HTTP call. =CommunicationChannel=
+    gained =send_tracked= (receipt with the platform message id) and
+    =retract= (default =Unsupported=); Telegram implements both
+    (=deleteMessage= was added to =TelegramApiClient=, real and mock). On
+    =DELETE .../feedback/{fid}= the delivery is retracted where it was made:
+    deleted on a platform that can delete, a withdrawal notice in the same
+    thread where it cannot, =retracted= on a surface feed; a failed
+    retraction stays =delivered= with the error rather than claiming success.
+
+    Remote sessions: delivery reads only the task's origin, so it is the same
+    for a session on another executor. Content was the local-only part:
+    =feedback_content_root= required a workspace path on the server. Now, when
+    the request's session is routed to another executor (checked against the
+    tenant first) or the task has no workspace path, uploads go to a
+    server-held store beside the database (=<db dir>/feedback-content/<org>/<task>/<fid>=),
+    and a file missing there is read through the executor
+    (=ReadSessionFile= on =.ah/feedback/<task>/<fid>/<path>=) with the
+    server's own content type and CSP.
+
+    The tray had no feed of entries (only the token-rate SSE). It now polls
+    the tray feed (=tray-feedback-feed.ts=), shows announcements as menu rows
+    that open the app at the request, raises an OS notification for new ones
+    (clicking it opens the request) and drops retracted ones. The same poller
+    reads the launcher's feed, and the app raises a notification that opens
+    each new launcher request in its window. Parsing and rendering are pure
+    (=tray-activity.ts=): a delivery without an http(s) link is refused, and
+    even a delivery recorded as =request= is an announcement on the tray. The
+    Electron tests run the real poller, Node's real =fetch= and the real menu
+    rendering against a local HTTP server that replays
+    =tests/fixtures/feedback-channels/tray-feed.json= and =launcher-feed.json=,
+    the feeds the real server served (the tray's before and after
+    withdrawal); the Rust withdrawal and launcher tests fail if the server's
+    output drifts from them (=AH_UPDATE_FIXTURES=1= regenerates them).
+
+    Third-party channels in the tests are Telegram's Bot API on =wiremock=,
+    connected through =POST /api/v1/manager/channels= after the server started
+    and driven through the production =TelegramChannel= and HTTP client; the
+    remote case uses an in-process =ExecutorPullClient= registered in the
+    server's =StaticExecutorRouter= (the established in-test executor).
+
+    Schema: migration =20261009000001_feedback_channel_symmetry= (SQLite and
+    PostgreSQL) adds =tasks.origin=, =feedback_requests.origin=,
+    =origin_channel=, =channel_delivery= and an index; pinned in
+    =migration_checksums.sha384=. =public-repo/api/openapi.json= was
+    regenerated (new channel schemas and the =origin= / =delivery= fields).
+
+*** Key Source Files
+    - crates/ah-core/src/communication.rs - capability fields, =unmet=/=serves=, built-in channel set, =LauncherChannel=/=TrayChannel=/=RestApiChannel=, =send_tracked=/=retract=, router delivery and retraction, the two model tests
+    - crates/ah-core/src/telegram_channel.rs - tracked sends and =deleteMessage= retraction
+    - crates/ah-bot-manager/src/telegram_api.rs - =TelegramApiClient::delete_message= (real and mock)
+    - crates/ah-rest-api-contract/src/channels.rs - =ChannelOrigin=, =ChannelCapability=, =feedback_surface_needs=, =FeedbackChannelDelivery=, feed types
+    - crates/ah-rest-api-contract/src/types.rs - =origin= on task and feedback requests, =origin= / =delivery= on feedback responses
+    - crates/ah-rest-server/src/feedback_channels.rs - origin recording and resolution, delivery, retraction, links
+    - crates/ah-rest-server/src/handlers/feedback.rs - origin at creation, delivery, retraction on withdrawal, the surface feed endpoint, executor-aware content, the origin-recording test
+    - crates/ah-rest-server/src/handlers/tasks.rs - records the task origin
+    - crates/ah-cli/src/task.rs, crates/ah-cli/src/review_session.rs - CLI-written task rows record the CLI origin (=record_cli_task_origin=)
+    - crates/ah-rest-server/tests/feedback_channel_symmetry.rs - symmetry, annotation, launcher, remote executor and withdrawal tests
+    - crates/ah-local-db/src/models.rs - =TaskStore::set_origin=/=origin=, origin and delivery columns on feedback requests
+    - crates/ah-local-db/migrations/20261009000001_feedback_channel_symmetry.*.sql - schema (SQLite and PostgreSQL)
+    - electron-app/src/main/tray-activity.ts - tray feed parsing, entries, change detection, menu section
+    - electron-app/src/main/tray-feedback-feed.ts - feed poller for the tray and the launcher
+    - electron-app/src/main/tray.ts, electron-app/src/main/index.ts, electron-app/src/main/notifications.ts - menu rows, notifications that open the request, the launcher feed consumer
+    - tests/fixtures/feedback-channels/tray-feed.json, launcher-feed.json - the feeds shared by the Rust and Electron tests
+    - js-libs/rest-client/src/types.ts - TypeScript channel types and fields
+    - webui/app/src/state/live-store.ts, webui/app/src/routes/(app)/plan.tsx - WebUI declares its origin
+    - specs/Communication-Channels.md - § "Channel Symmetry", capability model, launcher and tray channels
+    - specs/Agent-Feedback.md - origin and delivery in the lifecycle, remote content, retraction
+    - specs/REST-Service/API.md - =origin=, =delivery=, retraction, =GET /api/v1/feedback-deliveries=
 
 ** M3: Screenshots of an existing product become mockup source material
    :PROPERTIES:
