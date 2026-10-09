@@ -262,19 +262,20 @@ The workspace contains **157 crates** under `crates/`, plus the dedicated `bins/
 
 Generic primitives (Linux-centric):
 
-- `sandbox-core` — Namespaces / lifecycle / process supervision.
+- `sandbox-core` — The native Linux sandbox engine: namespaces, lifecycle, process supervision, the fork-safe launcher (re-executed setup helper), hosts-only name resolution, and the `SessionSandbox` API delegated agent sessions run on.
 - `sandbox-fs` — Mount planning, RO sealing, overlays.
-- `sandbox-seccomp` — Seccomp filtering + dynamic read allow-listing (seccomp notify).
+- `sandbox-seccomp` — Seccomp filtering + dynamic read allow-listing (seccomp notify), and the standalone deny-risky program (`deny_risky_filter`) installed in supervisor-less sandboxes.
 - `sandbox-cgroups` — cgroup v2 limits + metrics.
 - `sandbox-net` — Loopback / slirp / veth; nftables glue.
 - `sandbox-devices` — Device management and access control.
 - `sandbox-proto` — Helper↔supervisor IPC types (incl. policy + service infrastructure).
-- `sbx-helper` — **Bin** PID-1 inside the sandbox; composes the `sandbox-*` crates.
+- `sandbox-landlock` — Landlock rulesets over the raw Linux syscalls, with the ABI negotiated from the running kernel.
+- `sandbox-third-party-profile` — Linux realization of the `third_party_native_minimal_v1` confinement profile (user + network namespaces, seccomp, Landlock), with its **Bin** conformance probe `third-party-profile-conformance-probe`.
+- `sbx-helper` — **Bin** standalone sandbox launcher; composes the `sandbox-*` crates through sandbox-core.
 
-Per-OS sandbox providers:
+Per-OS sandbox providers (Linux has no separate `ah-sandbox-*` provider crate; `sandbox-core` is its engine):
 
 - `ah-sandbox` — Top-level abstraction across all sandbox technologies.
-- `ah-sandbox-linux` — Linux-specific sandbox implementation (multiple surfaces).
 - `ah-sandbox-macos` — macOS Seatbelt (SBPL) builder + libsandbox FFI.
 - `ah-sandbox-windows` — Windows sandbox provider (Job Objects, drive substitution, Detours DLL injection).
 - `ah-sandbox-interpose-shim` — Windows sandbox interpose DLL (cdylib injected via `DetourCreateProcessWithDllsW`).

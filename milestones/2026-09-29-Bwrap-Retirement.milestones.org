@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M5: reconcile specs/Sandboxing/*.md, specs/Repository-Layout.md and docs/Component-Architecture.md with the retired bubblewrap provider and the new sandbox-landlock / sandbox-third-party-profile crates (prose still naming crates/ah-sandbox-linux), then run the documentation and milestone linters
+  :next_steps: None. The campaign is complete: M1-M5 are completed, no Agent Harbor code path runs bubblewrap, and the specs and docs describe the native sandbox-core implementation. The only bubblewrap left is third-party (Codex's own sandbox through the nfpm dependency and Nix wrappers, Grok's Nix wrapper). Outside this campaign's scope: the REST server does not yet construct a delegated-agent session runtime (F-track wiring), so LinuxSandboxProvisioner runs in tests and library consumers only.
   :last_updated: 2026-10-09
   :current_milestone: M5
-  :executive_summary: Complete retirement of Bubblewrap (bwrap) wrapper and consolidation of all Linux sandboxing onto native sandbox-core architecture.
-  :status: active
+  :executive_summary: Complete. Bubblewrap and crates/ah-sandbox-linux are retired: delegated agent sessions run on sandbox-core's native SessionSandbox (read-only root with the bwrap-equivalent read view, minimal /dev, hosts-only DNS allowlist, deny-risky seccomp incl. TIOCSTI/socket-family/clone3 rules, fork-safe re-executed setup helper with log forwarding) through LinuxSandboxProvisioner with restart adoption; the bwrap test suite was migrated and pkgs.bubblewrap dropped from the dev shell. Deviations: the nfpm bubblewrap dependency is kept for Codex's own sandbox, and TPWI M19's Landlock code was relocated to sandbox-landlock / sandbox-third-party-profile rather than deleted.
+  :status: completed
   :END:
 
 * Introduction
@@ -201,7 +201,8 @@
       them. Tests: `crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs` (filter in a forked
       child; every denied case must get a different answer without the filter),
       `session_seccomp_denies_terminal_injection_and_vsock` and
-      `ah-sandbox-linux` `bwrap_seccomp_denies_terminal_injection_and_vsock` (real sandboxes).
+      `ah-sandbox-linux` `bwrap_seccomp_denies_terminal_injection_and_vsock` (real sandboxes;
+      the bwrap test was removed with its crate in M4, see the M3 coverage map).
 
     - Found during this review (pre-existing) and fixed since: the deny-risky program denied
       only `unshare` and `setns`, although its module documentation said namespace creation
@@ -222,7 +223,7 @@
       `deny_risky_filter_keeps_{process_and_thread_creation,node,a_tokio_runtime}_working` in
       `deny_risky_filter_enforcement.rs`, `session_seccomp_denies_nested_namespaces_and_keeps_process_creation`
       and `session_seccomp_keeps_node_working`, and the `clone` lines of `ah-sandbox-linux`
-      `bwrap_seccomp_denies_terminal_injection_and_vsock`; each namespace case succeeds without
+      `bwrap_seccomp_denies_terminal_injection_and_vsock` (removed in M4); each namespace case succeeds without
       the filter on this host (nested user namespaces included, inside both sandboxes), and the
       Python, Node.js and tokio workloads fail when `clone3` answers `EPERM`.
 
@@ -958,11 +959,12 @@
       configuration or Nix expression sets that variable, before or after M4; without it
       a host below ABI 4 records a tracked skip, as before. The `deny_risky_filter` rename
       changes no rule; the only behavioural change is the close-on-exec memfd.
-    - Follow-up outside this repository: TPWI M19 in
+    - Follow-up outside this repository, resolved: TPWI M19 in
       `platform/specs/Third-Party-Web-Integration.milestones.org` (the `platform`
-      submodule) still names the `crates/ah-sandbox-linux/...` paths in its verification
-      `location:` lines and evidence tables; they move to `crates/sandbox-landlock` and
-      `crates/sandbox-third-party-profile` with a commit in that repository.
+      submodule) named the `crates/ah-sandbox-linux/...` paths in its verification
+      `location:` lines. Platform commit `e360c0f` (pushed to the platform `agents`
+      branch) moved them to `crates/sandbox-third-party-profile`; its measurement and
+      gate tables keep the old crate name on purpose, as the record of what was run.
 
     The other `ah-vm-recipe` results, resolved in the strict review:
     - `dependency_context_carries_the_vendored_yarn_release` and
@@ -1021,23 +1023,114 @@
 
 ** M5: Specification and Documentation Reconciliation
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M4
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Update `specs/Sandboxing/Local-Sandboxing-on-Linux.md` to remove interim Bubblewrap references and confirm native unshare sandbox.
-    - [ ] Update `specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md`, `specs/Repository-Layout.md`, and `docs/Component-Architecture.md`.
-    - [ ] Run documentation and milestone linters.
+    - [x] Update `specs/Sandboxing/Local-Sandboxing-on-Linux.md` to remove interim Bubblewrap references and confirm native unshare sandbox.
+    - [x] Update `specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md`, `specs/Repository-Layout.md`, and `docs/Component-Architecture.md`.
+    - [x] Run documentation and milestone linters.
 
 *** Verification
-    - test_name: prek_and_milestone_lint
-      description: Verifies all git hooks, markdown links, and milestone schema linters pass with 0 errors.
-      status: pending
+    - test_name: prek run --files .cspell.json .vale/config/dictionaries/en_custom.dic docs/Component-Architecture.md milestones/2026-09-29-Bwrap-Retirement.milestones.org specs/Delegated-Agent-Layer.md specs/Repository-Layout.md specs/Sandbox-Profiles.md specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md specs/Sandboxing/Local-Sandboxing-on-Linux.md
+      description: Every git hook that applies to the touched files (large files, merge markers, CRLF, cspell, markdownlint, markdownlint fix, prettier, milestone lint) passes. Run inside the dev shell (`scripts/nix-env.sh -c`).
+      status: passing (2026-10-09; 0 errors. The first run failed cspell on five syscall and constant names, and the strict review on `quotactl`; all six are now in `.cspell.json` and the Vale dictionary)
+
+    - test_name: bash -c "lychee --config .lychee.toml --offline --include-fragments --no-progress docs/Component-Architecture.md specs/Delegated-Agent-Layer.md specs/Repository-Layout.md specs/Sandbox-Profiles.md specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md specs/Sandboxing/Local-Sandboxing-on-Linux.md"
+      description: Every local link and anchor in the touched Markdown files resolves (lychee with fragment checking; `just md-links` checks external URLs over the network).
+      status: passing (2026-10-09, after the strict review; 146 links, 138 OK, 0 errors, 8 excluded by `.lychee.toml`)
+
+    - test_name: cargo run -q -p ah-cli --bin ah -- lint --check-tests --check-paths milestones/2026-09-29-Bwrap-Retirement.milestones.org
+      description: The milestone file passes the schema linter with test-existence and path checks, using the workspace build of `ah`.
+      status: passing (2026-10-09; no issues)
+
+*** Implementation Details
+    Reconciled with what ships after M4:
+    - `specs/Sandboxing/Local-Sandboxing-on-Linux.md`: the status header lists the native
+      engine, the session API, the hosts-only allowlist, the read view and minimal `/dev`,
+      `LinuxSandboxProvisioner`, the deny-risky filter and the setup helper, each with its
+      implementing files and tests, and states that no external sandbox runtime is needed.
+      Section 1 drops the interim-wrapper sentence. Section 10 describes
+      `sandbox_seccomp::deny_risky_filter` (its `clone`/`clone3`, `TIOCSTI`/`TIOCLINUX` and
+      socket-family rules) and the session `/dev`. New section 29 specifies session sandboxes
+      (`SessionSandbox`, `DEFAULT_SESSION_READABLE_PATHS`, hosts-only resolution, identity,
+      lifecycle, the Wave F mapping) and section 30 the launch mechanics (fresh-exec setup
+      helper, setup-failure line, setup-log forwarding, fatal security-relevant setup).
+      Implementation and test lists gained the new files.
+    - `specs/Delegated-Agent-Layer.md`: new "Local Linux sandbox realization" section naming
+      `SandboxProvisioner`, `LinuxSandboxProvisioner`, `adopt` and the native boundary, with
+      the resolution-only allowlist marked ⚠.
+    - `specs/Repository-Layout.md`: `ah-sandbox-linux` removed; `sandbox-landlock` and
+      `sandbox-third-party-profile` added; `sandbox-core`, `sandbox-seccomp` and `sbx-helper`
+      entries describe what they hold now.
+    - `docs/Component-Architecture.md` §4.17: the `LinuxSandboxProvider` entry is replaced by
+      the fact that Linux has no `SandboxProvider` impl (`ah sandbox` and `sbx-helper` drive
+      sandbox-core directly), and the `SandboxProvisioner` seam is documented beside it.
+    - `specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md` and `specs/Sandbox-Profiles.md`:
+      the broken `Configuration.md#sandbox-section` anchor now points at
+      `#sandbox-configuration` (and the Strategies prose mention became a link); links and
+      status lines were already correct after M4.
+    - Three further pre-existing broken links in `docs/Component-Architecture.md`, found by
+      the link check, now resolve (`Auto-Daemonization.md#pid-file`, the
+      `Accumulated-Followups.md` §1.2 anchor, `milestones/Cloud-Providers/`).
+
+    Remaining `bwrap`/Bubblewrap mentions in `specs/` and `docs/`, all deliberate:
+    - `specs/Sandboxing/Local-Sandboxing-on-Linux.md` status header: "no `bwrap`,
+      `newuidmap` or other setuid helper is needed", the property being asserted, with a
+      link to this file.
+    - `specs/Sandboxing/Local-Sandboxing-on-Linux.md` §30: design rationale (the setup runs
+      in a freshly executed process, the property Bubblewrap has as a separate program).
+    - `specs/3rd-Party-Agents/Grok-Recording-Notes.md`: Grok's own Nix wrapper launches it
+      through `bwrap`; third-party behaviour.
+    - `docs/Sandboxing-Competitive-Analysis-and-Talking-Points.md`: compares Agent Harbor
+      with generic sandboxes, Bubblewrap among them; competitive analysis of other products.
+
+    Not changed: historical narrative in other completed milestone files (their links to the
+    removed crate were already plain text after M4). Vale (warn-only in `just lint-specs`)
+    spell-checks against the Hunspell dictionary `.vale/config/dictionaries/en_custom.dic`,
+    which mirrors the project words of `.cspell.json` (`just allow-words` writes both), so it
+    flags common technical words cspell knows from its built-in dictionaries (`namespaces`,
+    `systemd`, `devcontainer`, ...) throughout these files, before and after this change. The
+    six words added to `.cspell.json` were added to that dictionary too, by hand:
+    `scripts/allow_words.py` would also re-sort the whole file, whose order has drifted.
+
+    Strict review (2026-10-09), each claim re-checked against the code:
+    - `LinuxSandboxProvisioner` is no longer called the *production* provisioner in
+      `specs/Delegated-Agent-Layer.md` and `docs/Component-Architecture.md`: the REST server
+      still boots with `delegated_agent_session_runtime: None` (the endpoints that need it
+      answer 503), which the spec now marks ⚠. The same section marks ⚠ that the read-only
+      system view is visible besides the workspace, short of the spec's "workspace root only"
+      (Sandbox profile item 3).
+    - §29: the default `PATH` is added only when the caller sets none (`DEFAULT_SESSION_PATH`),
+      and real allowlisted egress is §20's slirp4netns path with `process/dns_filter.rs`
+      (§20 does not name a "filtering resolver"). §10 lists every syscall of
+      `DENIED_SYSCALLS` by family (it omitted `perf_event_open`, `personality`, swap, `acct`,
+      `quotactl`, `name_to_handle_at`, `pivot_root`, `chroot`). §30 no longer names the REST
+      server as a running supervisor. The x32 claim was checked on the exported program
+      (libseccomp 2.6: `syscall >= 0x40000000` and not `-1` jumps to the kill action).
+    - `docs/Component-Architecture.md` §4.17 listed `ah-sandbox-macos` as a `SandboxProvider`
+      impl; it has none (only `WindowsSandboxProvider` implements the trait, and
+      `ah_sandbox::default_provider` returns `NoAvailableProvider`), which it now says.
+    - M4's TPWI note overstated platform `e360c0f`: it moved the two `location:` lines; the
+      measurement tables keep the old crate name on purpose. M1's references to the removed
+      `bwrap_seccomp_denies_terminal_injection_and_vsock` now say it was removed in M4.
+    - Confirmed: the 🚧 for the interactive dynamic read allow-list is right
+      (`milestones/Sandboxing/Local-Sandboxing-on-Linux.status.md` M5/M9: ADDFD injection and
+      interactive approval prompts are not implemented).
+    - Final state of the campaign's tree: `cargo check --workspace --all-targets` is clean,
+      and nextest with `AH_REQUIRE_LANDLOCK_FIXTURE=1` over sandbox-core, sandbox-seccomp,
+      sandbox-landlock, sandbox-third-party-profile and ah-delegated-agent-session ran 421
+      tests, all passed, plus the pre-existing `#[ignore]`d
+      `test_sandbox_blocks_ptrace_by_default`.
 
 *** Key Source Files
     - specs/Sandboxing/Local-Sandboxing-on-Linux.md
     - specs/Sandboxing/Agent-Harbor-Sandboxing-Strategies.md
     - specs/Repository-Layout.md
+    - specs/Delegated-Agent-Layer.md
+    - specs/Sandbox-Profiles.md
     - docs/Component-Architecture.md
+    - .cspell.json
+    - .vale/config/dictionaries/en_custom.dic

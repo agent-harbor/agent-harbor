@@ -177,7 +177,7 @@ the negative-test coverage (per `test_suite_digest`) as acceptable.
 
 Configuration:
 
-- See [Configuration](Configuration.md) for `[[sandbox-profile]]` entries (name, type, and options) and selecting a profile via `--sandbox`/fleet or by name in config. For single-session local sandbox execution parameters, see [`[sandbox]` in Configuration](Configuration.md#sandbox-section).
+- See [Configuration](Configuration.md) for `[[sandbox-profile]]` entries (name, type, and options) and selecting a profile via `--sandbox`/fleet or by name in config. For single-session local sandbox execution parameters, see [`[sandbox]` in Configuration](Configuration.md#sandbox-configuration).
 
 Notes:
 

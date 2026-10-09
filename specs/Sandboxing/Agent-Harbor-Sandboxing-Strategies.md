@@ -4,7 +4,7 @@
 
 - Status: Implemented (`✓`)
 - Cross-platform sandbox provider abstraction: `✓` ([`crates/ah-sandbox`](../../crates/ah-sandbox))
-- Platform implementations (Linux, macOS, Windows): `✓` ([`crates/sandbox-core`](../../crates/sandbox-core), [`crates/ah-sandbox-macos`](../../crates/ah-sandbox-macos), [`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows))
+- Platform implementations (Linux, macOS, Windows): `✓` ([`crates/sandbox-core`](../../crates/sandbox-core) — the native Linux engine, no external sandbox binary, see [Local Sandboxing on Linux](Local-Sandboxing-on-Linux.md); [`crates/ah-sandbox-macos`](../../crates/ah-sandbox-macos), [`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows))
 - CLI Interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
 
 ---
@@ -80,14 +80,14 @@
 - Debugging of in‑session processes works; host processes remain invisible/inaccessible.
 - Enabling internet egress or container/VM support is a **conscious, explicit action** documented by the tooling.
 - Clear test matrix validating isolation (process, filesystem, network) and resource limits.
-- All sandbox behaviors are configurable via user/project/org configuration files, with CLI flags providing per-session overrides (see Configuration.md for details).
+- All sandbox behaviors are configurable via user/project/org configuration files, with CLI flags providing per-session overrides (see [Configuration](../Configuration.md#sandbox-configuration) for details).
 
 ---
 
 ## Implementation
 
 - [`crates/ah-sandbox`](../../crates/ah-sandbox): Cross-platform path classification, policy builder, and provider traits.
-- [`crates/sandbox-core`](../../crates/sandbox-core): Linux sandboxing implementation (native namespaces, mounts, cgroups, seccomp).
+- [`crates/sandbox-core`](../../crates/sandbox-core): Linux sandboxing implementation (native namespaces, mounts, cgroups, seccomp), including the session sandboxes delegated agent sessions run in.
 - [`crates/ah-sandbox-macos`](../../crates/ah-sandbox-macos): macOS Seatbelt sandboxing implementation.
 - [`crates/ah-sandbox-windows`](../../crates/ah-sandbox-windows): Windows AppContainer, Job Object, and token sandboxing implementation.
 - [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs): `ah sandbox` command implementation.

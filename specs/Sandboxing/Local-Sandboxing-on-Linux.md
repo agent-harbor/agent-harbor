@@ -3,9 +3,15 @@
 ## Implementation Status
 
 - Overall Status: In Progress (`🚧`)
-- Custom in-house namespaces (`unshare`), cgroups v2, and seccomp supervisor: `🚧` ([`crates/sandbox-core`](../../crates/sandbox-core), [`crates/sandbox-seccomp`](../../crates/sandbox-seccomp), [`crates/sandbox-cgroups`](../../crates/sandbox-cgroups))
+- Native sandbox engine — namespaces, mount sealing, cgroups v2, seccomp: `✓` for static mode and session sandboxes; `🚧` for the interactive dynamic read allow‑list supervisor ([`crates/sandbox-core`](../../crates/sandbox-core), [`crates/sandbox-fs`](../../crates/sandbox-fs), [`crates/sandbox-seccomp`](../../crates/sandbox-seccomp), [`crates/sandbox-cgroups`](../../crates/sandbox-cgroups), [`crates/sandbox-net`](../../crates/sandbox-net))
+- Session sandbox API for delegated agent sessions (`SessionSandbox`, §29): `✓` ([`crates/sandbox-core/src/session.rs`](../../crates/sandbox-core/src/session.rs), [`crates/sandbox-core/tests/session_sandbox_e2e.rs`](../../crates/sandbox-core/tests/session_sandbox_e2e.rs))
+  - Hosts‑only DNS allowlist in an isolated network namespace: `✓` ([`crates/sandbox-core/src/process/hosts_only.rs`](../../crates/sandbox-core/src/process/hosts_only.rs))
+  - Read‑only root with the `DEFAULT_SESSION_READABLE_PATHS` read view and a minimal `/dev`: `✓` ([`crates/sandbox-core/src/session.rs`](../../crates/sandbox-core/src/session.rs), [`crates/sandbox-core/src/process/fs_policy.rs`](../../crates/sandbox-core/src/process/fs_policy.rs))
+  - Delegated‑agent provisioner (`LinuxSandboxProvisioner`): `✓` ([`crates/ah-delegated-agent-session/src/sandbox.rs`](../../crates/ah-delegated-agent-session/src/sandbox.rs), [`crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs`](../../crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs))
+- Deny‑risky seccomp filter (`sandbox_seccomp::deny_risky_filter`, §10): `✓` ([`crates/sandbox-seccomp/src/deny_risky_filter.rs`](../../crates/sandbox-seccomp/src/deny_risky_filter.rs), [`crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs`](../../crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs))
+- Fork‑safe launch through a freshly executed setup helper, setup‑log forwarding and fail‑closed privilege setup (§30): `✓` ([`crates/sandbox-core/src/process/setup_helper.rs`](../../crates/sandbox-core/src/process/setup_helper.rs), [`crates/sandbox-core/src/process/setup_log.rs`](../../crates/sandbox-core/src/process/setup_log.rs), [`crates/sandbox-core/tests/fork_safety_e2e.rs`](../../crates/sandbox-core/tests/fork_safety_e2e.rs))
+- No external sandbox runtime: `✓` — every Linux sandbox runs on sandbox-core; no `bwrap`, `newuidmap` or other setuid helper is needed ([Bwrap-Retirement](../../milestones/2026-09-29-Bwrap-Retirement.milestones.org))
 - Path policy compiler and classifier: `✓` ([`crates/ah-sandbox/src/path_policy_builder.rs`](../../crates/ah-sandbox/src/path_policy_builder.rs), [`crates/ah-sandbox/src/path_classifier.rs`](../../crates/ah-sandbox/src/path_classifier.rs))
-- Interim Bubblewrap fallback provider: retired ([Bwrap-Retirement M4](../../milestones/2026-09-29-Bwrap-Retirement.milestones.org); delegated agent sessions run on [`crates/sandbox-core`](../../crates/sandbox-core))
 - CLI interface (`ah sandbox`): `✓` ([`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs), [`specs/CLI/sandbox.md`](../CLI/sandbox.md))
 
 ---
@@ -16,7 +22,7 @@
 
 - Maintain a **hardened posture** with **no publicly known escape paths** (defense‑in‑depth across namespaces, mount policy, seccomp, cgroups). Kernel 0‑days are out of scope but we require a current, patched LTS.
 
-- **Primary Architectural Standard**: Agent Harbor implements an in-house custom sandbox based on Linux namespaces (`clone3`/`unshare`), mount trees, cgroups v2 resource ceilings, and seccomp system call filtering. An interim Bubblewrap (`bwrap`) wrapper lives in `crates/ah-sandbox-linux` to satisfy early test points; it is marked for complete retirement once the in-house sandbox satisfies all requirements.
+- **Primary Architectural Standard**: Agent Harbor implements an in-house sandbox based on Linux namespaces (`clone3`/`unshare`), mount trees, cgroups v2 resource ceilings, and seccomp system call filtering ([`crates/sandbox-core`](../../crates/sandbox-core) and the `sandbox-*` crates it composes). It is the only Linux sandbox engine: `ah sandbox`, the agent launchers and delegated agent sessions (§29) all run on it, and it needs no external sandbox binary.
 
 - **Dynamic read allow‑list** by default (block‑until‑approved); **static RO/overlay** mode as an opt‑in simplification.
 
@@ -199,6 +205,13 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 - **Seccomp policy (allow‑list):**
   - Permit common dev syscalls; **deny/notify** risky ones (e.g., module load, kexec, `bpf`, raw mount APIs, `open_by_handle_at`, namespace creation beyond initial setup, `process_vm_*` except in debug mode).
 
+  - **Supervisor‑less sandboxes** (session sandboxes, §29) install the standalone **deny‑risky** program of [`sandbox_seccomp::deny_risky_filter`](../../crates/sandbox-seccomp/src/deny_risky_filter.rs): default‑allow, compiled with libseccomp into classic BPF before the launch and installed right before the workload's `execve`, after privileges are dropped (`ProcessManager::with_risky_syscalls_denied`). It denies with `EPERM` the kernel keyring calls, `bpf`, `userfaultfd`, `io_uring_*`, `ptrace` and `process_vm_*`, `open_by_handle_at`/`name_to_handle_at`, the module, kexec and mount families (including `pivot_root` and `chroot`), `perf_event_open`, `personality`, swap, `acct` and `quotactl`, and `unshare`/`setns` outright (`DENIED_SYSCALLS`). Three syscalls are denied by argument, following Flatpak's filter:
+    - `clone` with any `CLONE_NEW*` flag fails with `EPERM`, and every `clone3` with `ENOSYS`, since its flags sit in user memory the filter cannot read; glibc falls back to `clone` on `ENOSYS`, so threads, `fork` and `posix_spawn` keep working (CVE‑2021‑41133).
+    - `ioctl(TIOCSTI)` and `ioctl(TIOCLINUX)` fail with `EPERM`, comparing the low 32 bits of the request only (CVE‑2019‑10063): no terminal input injection.
+    - `socket` is limited to `AF_UNSPEC`, `AF_UNIX`, `AF_INET`, `AF_INET6` and `AF_NETLINK` (`EAFNOSUPPORT` otherwise): `AF_VSOCK` would bypass the network namespace, and the other families are kernel attack surface.
+
+    The rules are native‑architecture only; the x32 and i386 entry points are killed, so `socketcall` and the x32 syscall numbers cannot bypass them. A session whose sandbox-core was built without the `seccomp` feature fails to launch rather than running unfiltered.
+
 - **Capabilities:** drop to minimal or empty set for workloads after setup; clear ambient.
 
 - **Devcontainer‑style user identity**: Prefer `newuidmap/newgidmap` with `/etc/subuid` + `/etc/subgid` to map namespace UID 0 → subordinate UID while mapping the **real UID/GID → themselves**. After mount setup, drop from UID 0 to the real UID/GID so `id -u`, `getpwuid(getuid())`, and tools that validate identity all see the host user. If subordinate ranges are unavailable or helper binaries are missing, fall back to single‑UID mapping (process may appear as UID 0 inside but maps to the unprivileged host user).
@@ -207,7 +220,7 @@ Dynamic mode keeps the host view writable where DAC allows (interactive agent se
 
 - **/sys** and `/proc/sys`: not mounted or mounted RO; kernel tunables not writable from inside.
 
-- **/dev**: minimal nodes only; mount flags `nodev,nosuid,noexec` widely.
+- **/dev**: minimal nodes only; mount flags `nodev,nosuid,noexec` widely. Session sandboxes (§29) get a fresh tmpfs `/dev` holding `null`, `zero`, `full`, `random`, `urandom`, `tty`, the standard descriptor links, a private `devpts` instance (`pts`, `ptmx`) and a private `shm`; no host terminal and no host device such as `/dev/kvm` is reachable.
 
 ---
 
@@ -538,6 +551,37 @@ ah sandbox [OPTIONS] [--] <COMMAND> [ARGS...]
 
 - **Nix/containers/VMs**: end‑to‑end scenarios respecting toggles and restrictions.
 
+---
+
+## 29) Session sandboxes (delegated agent sessions)
+
+`✓` Delegated agent sessions ([Delegated Agent Layer](../Delegated-Agent-Layer.md#local-linux-sandbox-realization)) run each command in a fresh, non‑interactive sandbox built by [`sandbox_core::SessionSandbox`](../../crates/sandbox-core/src/session.rs) from a `SessionSandboxConfig`. There is no supervisor and no dynamic gating: the boundary is fixed when the session is provisioned.
+
+- **Filesystem.** The host tree is sealed read‑only (static mode, §5.4.1); a write anywhere but `writable_paths` fails with `EROFS`. Each writable path (for a delegated agent, only the session workspace) is bind‑mounted onto itself read‑write, so it is shared with the host.
+- **Read view.** Only `readable_paths` of the read‑only tree are visible. The default, `DEFAULT_SESSION_READABLE_PATHS`, is `/nix`, `/run/current-system`, `/run/wrappers`, `/usr`, `/lib`, `/lib64`, `/bin`, `/sbin` and `/etc`, so `/home`, `/root`, `/var`, `/srv`, `/sys` and the rest of `/run` are hidden. Read visibility is part of the boundary: a read‑only mount does not stop `connect(2)` to a Unix socket, and a visible `/run` would expose host daemons such as rootful Podman or libvirt. `readable_paths = ["/"]` is an explicit opt‑in to the whole tree and is never used for delegated agents. `/tmp` and `/dev/shm` are private tmpfs mounts, `/dev` is minimal (§10), credential directories and host session IPC directories (§5.4.1) are hidden.
+- **Network.** `SessionNetwork::Isolated` gives the sandbox a private network namespace with only loopback. Name resolution is restricted to a **hosts‑only allowlist** ([`process/hosts_only.rs`](../../crates/sandbox-core/src/process/hosts_only.rs)): `/etc/hosts` maps each allowlisted name to `127.0.0.1`, `/etc/resolv.conf` is empty, the `hosts:` line of `/etc/nsswitch.conf` is `files`, all three as read‑only binds, and the host `nscd` socket is hidden. Names are validated as RFC 1123 host names (no wildcards). The mode is refused unless the sandbox has a private network namespace without internet access, so neither `sandbox-net` nor slirp4netns is involved. Real allowlisted egress is the slirp4netns path of §20 with sandbox-core's filtering resolver ([`process/dns_filter.rs`](../../crates/sandbox-core/src/process/dns_filter.rs)), not this mode.
+- **Identity and privileges.** An unprivileged user namespace maps the caller's UID and GID to themselves, written directly to `/proc/<pid>/{uid,gid}_map` (no `newuidmap`). The workload has empty capability sets, `NO_NEW_PRIVS`, and the deny‑risky seccomp filter (§10). It cannot create namespaces.
+- **Process.** PID, UTS and IPC namespaces; a new session with no controlling terminal; the sandbox dies with its supervisor. The workload holds only its standard streams (inherited descriptors are marked close‑on‑exec before `execve`). A command without a working directory starts in the workspace, never in the supervisor's directory. The environment is cleared to the caller's explicit variables, plus `container=agent-harbor-sandbox` and, when the caller sets no `PATH`, a default one (`DEFAULT_SESSION_PATH`).
+- **Lifecycle.** `SessionSandbox::spawn` returns a `SandboxedChild` with captured output, timeouts and kill‑on‑drop; a kill reaches every process of the sandbox. No user namespace means no sandbox: the launch fails closed.
+
+The delegated‑agent provisioner [`LinuxSandboxProvisioner`](../../crates/ah-delegated-agent-session/src/sandbox.rs) maps each Wave F profile to `SessionSandboxConfig::isolated(workspace, hosts)`: `default-tight` resolves no name, `mastodon-egress` resolves only `mastodon.social`. Both are resolution‑only allowlists inside an isolated network namespace, not real egress.
+
+Tests: [`crates/sandbox-core/tests/session_sandbox_e2e.rs`](../../crates/sandbox-core/tests/session_sandbox_e2e.rs) (read‑only root, hidden host files and daemon sockets, minimal `/dev`, hosts‑only resolution, unprivileged identity, seccomp denials, teardown), [`crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs`](../../crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs) (the Delegated Agent Layer filesystem and egress verification points).
+
+---
+
+## 30) Launch mechanics: the setup helper
+
+`✓` The sandbox is set up in a **freshly executed, single‑threaded process**, never in a forked copy of the supervisor. Bubblewrap has this property by being a separately executed program, and sandbox-core keeps it without one. Supervisors (`ah`, a delegated-agent session manager, `sbx-helper`) are multithreaded; a lock another thread holds at `fork` time stays held in the child forever, and the setup (mounts, network helpers, logging, allocation) is far from async‑signal‑safe.
+
+- **Fresh exec.** Before forking, `ProcessManager::launch` serializes the whole launch (configuration, prepared hosts file, compiled seccomp program, host identity, pipe numbers) into a sealed memfd and builds the `execve` arguments. The forked child only rearranges descriptors and executes `/proc/self/exe` as `agent-harbor-sandbox-setup` with `AH_SANDBOX_CORE_SETUP_FD=<fd>` ([`process/setup_helper.rs`](../../crates/sandbox-core/src/process/setup_helper.rs)). It allocates nothing and reports its own failures with a raw `write` and `_exit`.
+- **Every binary is its own helper.** An `.init_array` constructor in sandbox-core recognises the variable before `main`, removes it from the environment, and runs the setup; parent and helper are always the same build, and no separate helper binary is packaged. The helper re‑marks every inherited descriptor close‑on‑exec, refuses a descriptor that is not a sealed memfd, a parent that is not the named supervisor, and an `AT_SECURE` image (set‑ID or file capabilities). A malformed request exits with status 1 and one stderr line before `main`.
+- **Setup‑failure reporting.** Every setup failure writes one `agent-harbor sandbox: <message>` line to the sandbox's stderr (formatted into a fixed buffer, control characters replaced), then exits with status 1. A caller without a tracing subscriber still sees why the command did not run.
+- **Setup‑log forwarding.** The helper's tracing events travel over a close‑on‑exec log pipe, one line per event, and a forwarder thread in the supervisor re‑emits them under the target `sandbox_core::setup` with `origin` and `sandbox_pid` fields ([`process/setup_log.rs`](../../crates/sandbox-core/src/process/setup_log.rs)). The supervisor waits (bounded) for the pipe to drain, so the diagnostics precede the reported outcome.
+- **Security‑relevant setup is fatal.** Clearing the ambient capability set, emptying the bounding set and locking the securebits (when the helper holds `CAP_SETPCAP`), `setgroups` (unless the namespace denies it), `setresgid`, `setresuid`, `NO_NEW_PRIVS` and sealing a configured read‑only path all abort the launch on failure instead of logging a warning.
+
+Tests: [`crates/sandbox-core/tests/fork_safety_e2e.rs`](../../crates/sandbox-core/tests/fork_safety_e2e.rs) (launches while another thread holds the tracing subscriber's lock, concurrent launches under a slow subscriber, the fresh‑exec helper, log forwarding, no setup descriptor reaching the workload, stray setup requests refused before `main`).
+
 ## Rationale
 
 ### Why binding the host Docker socket is dangerous
@@ -561,15 +605,21 @@ Binding `\/var\/run\/docker.sock` into the sandbox hands the sandboxed process *
 ## Implementation
 
 - [`crates/ah-sandbox`](../../crates/ah-sandbox): Cross-platform path classification, policy builder, and provider traits.
-- [`crates/sandbox-core`](../../crates/sandbox-core): Core Linux user namespace and mount supervisor primitives.
-- [`crates/sandbox-seccomp`](../../crates/sandbox-seccomp): Seccomp BPF filter compiler and user-notification supervisor.
+- [`crates/sandbox-core`](../../crates/sandbox-core): The native Linux sandbox: namespaces, the launcher and its setup helper ([`src/process/setup_helper.rs`](../../crates/sandbox-core/src/process/setup_helper.rs), [`src/process/setup_log.rs`](../../crates/sandbox-core/src/process/setup_log.rs)), the hosts-only resolver ([`src/process/hosts_only.rs`](../../crates/sandbox-core/src/process/hosts_only.rs)) and the session API ([`src/session.rs`](../../crates/sandbox-core/src/session.rs)).
+- [`crates/sandbox-fs`](../../crates/sandbox-fs): Mount planning, read-only sealing and overlays.
+- [`crates/sandbox-seccomp`](../../crates/sandbox-seccomp): Seccomp BPF filter compiler, user-notification supervisor and the deny-risky program ([`src/deny_risky_filter.rs`](../../crates/sandbox-seccomp/src/deny_risky_filter.rs)).
 - [`crates/sandbox-cgroups`](../../crates/sandbox-cgroups): Cgroups v2 subtree resource limits management.
 - [`crates/sandbox-net`](../../crates/sandbox-net): Network namespace and unprivileged slirp4netns integration.
 - [`crates/ah-cli/src/sandbox.rs`](../../crates/ah-cli/src/sandbox.rs): CLI entry point for `ah sandbox`.
+- [`crates/ah-delegated-agent-session/src/sandbox.rs`](../../crates/ah-delegated-agent-session/src/sandbox.rs): `LinuxSandboxProvisioner`, the delegated-agent session provisioner over `SessionSandbox`.
 
 ## Key Integration Tests
 
 - [`crates/ah-cli/tests/sandbox_path_classes.rs`](../../crates/ah-cli/tests/sandbox_path_classes.rs): Asserts §5.2 path classification invariants end-to-end (workspace CoW, overlay caches, read-only passthrough, blacklisted paths, drive-wide default-deny).
 - [`crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs`](../../crates/ah-cli/tests/sandbox_workspace_agentharborfs.rs): Tests `ah sandbox` with AgentHarborFS copy-on-write workspace isolation and disable fallback.
 - [`tests/cgroup-enforcement/src/test_orchestrator_unix.rs`](../../tests/cgroup-enforcement/src/test_orchestrator_unix.rs): Tests cgroups v2 resource ceilings (`pids.max`, `memory.max`, `cpu.max`) under memory and fork pressure.
+- [`crates/sandbox-core/tests/session_sandbox_e2e.rs`](../../crates/sandbox-core/tests/session_sandbox_e2e.rs): Session sandbox boundary (§29): read-only root, hidden host files and daemon sockets, minimal `/dev`, hosts-only resolution, unprivileged identity, seccomp denials, teardown.
+- [`crates/sandbox-core/tests/fork_safety_e2e.rs`](../../crates/sandbox-core/tests/fork_safety_e2e.rs): Fork safety, setup helper and setup-log forwarding (§30).
+- [`crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs`](../../crates/sandbox-seccomp/tests/deny_risky_filter_enforcement.rs): Each deny-risky rule enforced in a real process, with process, thread, Node.js and Tokio creation still working (§10).
+- [`crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs`](../../crates/ah-delegated-agent-session/tests/sandbox_boundary_integration.rs): Delegated-agent filesystem isolation and egress allowlist through `LinuxSandboxProvisioner`.
 - [`tests/fs-snapshots-test-harness/tests/smoke.rs`](../../tests/fs-snapshots-test-harness/tests/smoke.rs): Validates `ah sandbox` snapshot workspace isolation and mounting under load.
