@@ -63,6 +63,13 @@
   and keep the runner alive long enough to look at Yarn's cache and network
   state afterwards.
 
+* Related
+
+  - `.github/workflows/release.yml` — the publish job's `if:`, which treats the
+    arm64 builds as best-effort
+  - `.github/workflows/publish-release.yml` — `allow_missing_arm64`, the manual
+    publish's explicit, reported way to leave them out
+
 * Consequence
 
   Until this is fixed the arm64 artifacts are best-effort: the publish job no
