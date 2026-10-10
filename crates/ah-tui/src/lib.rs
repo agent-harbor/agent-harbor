@@ -15,6 +15,7 @@ pub mod dashboard_loop;
 pub mod error;
 pub mod event;
 pub mod golden;
+pub mod inline_prompt;
 pub mod msg;
 pub mod native_tui_question_pipe;
 pub mod record;

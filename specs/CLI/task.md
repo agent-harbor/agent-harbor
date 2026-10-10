@@ -383,6 +383,8 @@ DESCRIPTION
 OPTIONS
   --prompt <TEXT>                    Use TEXT as the task prompt
   --prompt-file <FILE>               Read task prompt from FILE
+  --prompt-editor <inline|external>  Interactive editor to use when no prompt flag is
+                                     given (default: external)
   --repo <PATH|URL>                  Target repository path or URL
   --branch <NAME>                    Branch name for the task
   --agent <TYPE>[@VERSION]           Agent type and optional version (repeatable)
@@ -556,7 +558,14 @@ The `ah task` command preserves and extends the core functionality of the existi
 **Editor and Input Handling:**
 
 - **Editor Discovery**: Uses `$EDITOR` environment variable with intelligent fallback chain (nano, pico, micro, vim, helix, vi)
-- **Prompt Sources**: Supports `--prompt` for direct text, `--prompt-file` for file input, or interactive editor session
+- **Prompt Sources**: Supports `--prompt` for direct text, `--prompt-file` for file input, or an interactive editor session
+- **Editor Selection**: `--prompt-editor` chooses which interactive editor collects the prompt:
+  - `external` (default): launches `$EDITOR` on a temporary file, as described below.
+  - `inline`: renders the prompt editor directly in the terminal, below the shell prompt,
+    without switching to the alternate screen — so scrollback stays intact, the way
+    `git commit` behaves. This path reuses the same text editor and completion engine as
+    the TUI dashboard's task-entry card, so the `@`, `/`, `~` and `` ` `` completion
+    triggers behave identically.
 - **Editor Hints**: Provides helpful template text when launching editor for task input. The hint generator follows these steps, similar to how [`git commit` templates](https://git-scm.com/docs/git-commit#Documentation/git-commit.txt---templatelttemplategt) use comment-prefixed guidance:
   1. Resolve the user’s preferred comment prefix. By default we use `#` followed by a space. When `task-editor.use-vcs-comment-string` (config option, default `true`) is enabled and we are inside a Git repository, pull the value from `git config core.commentString` so the hint matches local tooling.
 
@@ -721,7 +730,10 @@ Behavior:
 
 - `--prompt <TEXT>`: The CLI MUST use `<TEXT>` verbatim as the task content.
 - `--prompt-file <FILE>`: The CLI MUST read the entire file contents as task content. If the file cannot be read, the command MUST abort with an error that includes the underlying reason.
-- Interactive editor (no input flags):
+- `--prompt-editor <inline|external>`: Selects the interactive editor used when no prompt-providing
+  flag is given. It MUST default to `external`, and MUST have no effect when `--prompt`,
+  `--prompt-file`, `--voice-input` or `--voice-prompt-file` is supplied.
+- Interactive editor, `external` (the default, and the behavior when no input flags are given):
   - Editor resolution order MUST be: `$EDITOR` env var if set; otherwise the first available in PATH among: `nano`, `pico`, `micro`, `vim`, `helix`, `vi`. If none are present, default to `nano`.
   - The CLI MUST create a temporary file containing a single leading blank line followed by the exact template below, then launch the editor on that file:
 
@@ -733,6 +745,28 @@ Behavior:
 
 - Upon editor exit, the CLI MUST strip both the template block and any single leading blank line from the file, normalize `CRLF` to `LF`, and use the remaining content as the task.
 - Empty content: If, after processing, the task content is empty or consists only of whitespace, the CLI MUST abort gracefully with a clear message (no error), making no changes.
+
+- Interactive editor, `inline`:
+  - The CLI MUST render the prompt editor inside the terminal's normal screen buffer. It MUST NOT
+    switch to the alternate screen, and on exit the terminal's scrollback MUST be left intact.
+  - The editor MUST occupy a fixed-height region drawn below the point at which the command was
+    invoked, and MUST NOT overwrite output printed before it started.
+  - The editor MUST reuse the same text-editing component and the same completion engine as the TUI
+    dashboard's task-entry description field, so that the `/`, `~`, `@` and `` ` `` triggers offer
+    the same candidates and the same accept/dismiss keys. It MUST NOT reimplement completion.
+  - Key bindings MUST be: `Ctrl+D` or `Alt+Enter` submits; `Ctrl+C` aborts; `Enter` inserts a
+    newline; `Tab` accepts the highlighted completion or the inline ghost suggestion; `Esc`
+    dismisses an open completion dropdown without discarding the buffer; `Up`/`Down`/`PageUp`/
+    `PageDown` navigate an open dropdown.
+  - Guidance text MUST be presented outside the edited buffer (printed above the editor region)
+    rather than injected as comment lines. A configured `task-template` MUST still be seeded as
+    editable initial content, and comment lines originating from that template MUST still be
+    stripped by the normal post-processing pass.
+  - Aborting MUST be equivalent to submitting an empty prompt: the CLI aborts gracefully, making no
+    changes.
+  - Terminal capability fallback: an inline region requires the terminal to report its cursor
+    position. If the terminal does not support this, or stdin/stdout is not a terminal, the CLI
+    MUST emit a warning and fall back to the `external` editor rather than failing the command.
 
 **Development Environment Integration:**
 
@@ -788,7 +822,7 @@ Push to default remote? [Y/n]:
 - When `--non-interactive` is set:
   - Any operation that would require interactive selection (e.g., selecting repo/workspace/branch while outside a repo without `--repo`/`--workspace`) MUST abort with exit code 10.
   - Any interactive confirmation (e.g., push prompt) MUST abort with exit code 10 unless the corresponding flag (`--push-to-remote` or `--yes`) is provided.
-  - Editor launch is disallowed; the user MUST provide `--prompt` or `--prompt-file`. Otherwise, exit code 10.
+  - Editor launch is disallowed for every `--prompt-editor` value, including `inline`; the user MUST provide `--prompt` or `--prompt-file`. Otherwise, exit code 10.
 
 #### Exit Codes
 
