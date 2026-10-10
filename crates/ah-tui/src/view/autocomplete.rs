@@ -75,16 +75,24 @@ pub fn render_autocomplete(
     let border_height = if menu_state.show_border { 2 } else { 0 };
     let menu_height = visible_results.len().max(1) as u16 + border_height;
 
-    let popup_y = if caret.popup_y + menu_height <= screen.height {
+    // `screen` is `frame.area()`, which for an inline viewport (`Viewport::Inline`) is
+    // offset: its `y` is the viewport's first row on the real terminal, not 0. Comparing an
+    // absolute row against a bare height therefore only works for a fullscreen viewport. Use
+    // the area's own bottom/right edges so the same code places the popup correctly both
+    // fullscreen (where `y`/`x` are 0, preserving the previous behavior exactly) and inline.
+    let screen_bottom = screen.y.saturating_add(screen.height);
+    let screen_right = screen.x.saturating_add(screen.width);
+
+    let popup_y = if caret.popup_y.saturating_add(menu_height) <= screen_bottom {
         caret.popup_y
-    } else if caret.caret_y >= menu_height {
+    } else if caret.caret_y.saturating_sub(menu_height) >= screen.y {
         caret.caret_y.saturating_sub(menu_height)
     } else {
-        0
+        screen.y
     };
 
     let popup = clip_popup(screen, caret.popup_x, popup_y, menu_width, menu_height);
-    if popup.y + popup.height > screen.height || popup.x + popup.width > screen.width {
+    if popup.y + popup.height > screen_bottom || popup.x + popup.width > screen_right {
         return;
     }
 
