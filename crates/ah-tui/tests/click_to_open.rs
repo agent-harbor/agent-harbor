@@ -952,7 +952,7 @@ fn test_click_to_open_ambiguous_opens_disambiguation_popup() {
 fn test_click_to_open_drop_terminates_editor_and_detached_descendant() {
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
-    use sysinfo::{Pid as SysPid, ProcessStatus, System};
+    use sysinfo::{Pid as SysPid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
 
     #[derive(Clone, Copy)]
     struct Identity {
@@ -960,20 +960,42 @@ fn test_click_to_open_drop_terminates_editor_and_detached_descendant() {
         start_time: u64,
     }
 
+    /// Read one process's base record, refreshing only that pid.
+    ///
+    /// Deliberately not `System::new_all()`, which reads /proc for EVERY
+    /// process on the machine — executable path, command line, environment,
+    /// cwd, cpu and memory — and then throws all of it away: the probes below
+    /// consult nothing but start time and status. This test performs six of
+    /// them, so a full scan each time makes its cost a function of how busy the
+    /// machine is rather than of what it is testing. On an idle box that is
+    /// about two seconds; inside the full suite, where thousands of processes
+    /// exist and the disk is contended, it is what pushed the test past its 60s
+    /// budget while doing a fraction of a second of real work. PID, start time
+    /// and status are part of the base record, so a targeted
+    /// `ProcessRefreshKind::new()` yields everything these probes read.
+    fn probe_identity<T>(pid: i32, read: impl FnOnce(&sysinfo::Process) -> T) -> Option<T> {
+        let pid = SysPid::from_u32(pid.try_into().ok()?);
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[pid]),
+            true,
+            ProcessRefreshKind::new(),
+        );
+        system.process(pid).map(read)
+    }
+
     fn capture_identity(pid: i32) -> Option<Identity> {
-        let system = System::new_all();
-        let process = system.process(SysPid::from_u32(pid.try_into().ok()?))?;
-        Some(Identity {
+        probe_identity(pid, |process| Identity {
             pid,
             start_time: process.start_time(),
         })
     }
 
     fn identity_alive(identity: Identity) -> bool {
-        let system = System::new_all();
-        system.process(SysPid::from_u32(identity.pid as u32)).is_some_and(|process| {
+        probe_identity(identity.pid, |process| {
             process.start_time() == identity.start_time && process.status() != ProcessStatus::Zombie
         })
+        .unwrap_or(false)
     }
 
     fn kill_identity(identity: Identity) {

@@ -141,6 +141,15 @@ CARGO_BUILD_PARITY_BINARIES := "-p ah-followerd -p ah-fleetctl -p ah-access-poin
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS := "-p cgroup-enforcement-tests"
 CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM := if os() == "linux" { CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS } else { "" }
 CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
+# `network_test_orchestrator` and its peers. `test_network_enforcement_e2e`
+# in tests/sandbox-integration is `cfg(target_os = "linux")` and execs the
+# orchestrator by path, so the workspace run has to build it; without this it
+# fails with "network_test_orchestrator not found ... build it with `just
+# build-sandbox-isolation-tests`", which is a build-wiring gap, not a defect
+# in the test. Network namespaces are Linux-only, so gate it like
+# CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS.
+CARGO_BUILD_NETWORK_ENFORCEMENT_TESTS := "-p network-enforcement-tests"
+CARGO_BUILD_NETWORK_ENFORCEMENT_TESTS_PLATFORM := if os() == "linux" { CARGO_BUILD_NETWORK_ENFORCEMENT_TESTS } else { "" }
 CARGO_BUILD_MOCK_TUI_DASHBOARD := "-p mock-tui-dashboard"
 CARGO_BUILD_MOCK_SESSION_VIEWER := "-p mock-session-viewer"
 CARGO_BUILD_LLM_API_PROXY := "-p llm-api-proxy"
@@ -194,6 +203,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_AH_CLI + " " + \
   CARGO_BUILD_CGROUP_ENFORCEMENT_TESTS_PLATFORM + " " + \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
+  CARGO_BUILD_NETWORK_ENFORCEMENT_TESTS_PLATFORM + " " + \
   CARGO_BUILD_MOCK_TUI_DASHBOARD + " " + \
   CARGO_BUILD_MOCK_SESSION_VIEWER + " " + \
   CARGO_BUILD_MOCK_AGENT + " " + \
@@ -7275,6 +7285,14 @@ computer-use-smoke:
 # Smoke test: verify computer-use fixture apps exist and golden contracts are well-formed
 computer-use-fixtures-smoke:
     tests/computer-use/smoke_all_fixture_apps_build_and_match_golden_contracts.sh
+
+# Build the WPF computer-use fixture (Windows only).
+#
+# `dotnet` comes from the Reprobuild dev environment that `windows-shell`
+# activates, which is why this recipe is one line: the toolchain is declared in
+# `repro.nim` (`dotnet-sdk >=10`), not installed by this recipe.
+computer-use-wpf-fixture-build:
+    scripts/build-computer-use-wpf-fixture.sh
 
 # Smoke test: verify the Appium Mac2 driver is Nix-pinned and loads without network access
 computer-use-macos-appium-mac2:

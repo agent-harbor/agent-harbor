@@ -240,6 +240,18 @@ activation-store-e2e = { max-threads = 1 }
 # metadata work. Run them one at a time so a saturated workspace does not turn
 # a deterministic cache-identity contract into a scheduler timeout.
 vm-starting-point-contract = { max-threads = 1 }
+# Every `agent_harbor_recipe` test that asks a question of the PRODUCTION Nix
+# flake: the NixOS base configurations and the SC28 Layer-2 devcontainer image.
+# Each one spawns its own single-threaded `nix` process that imports nixpkgs,
+# ingests the flake source and evaluates the whole module system before the
+# first assertion runs, so the family's members are not independent work — they
+# are N copies of the same multi-gigabyte evaluation competing for the same
+# cores, page cache and Nix store. Admitting them one at a time makes each
+# member's wall time a property of the member instead of a property of how many
+# siblings the scheduler happened to start beside it, which is what the four
+# simultaneous 60s timeouts on `f725a32f8` actually measured. Queueing happens
+# before process start, so the wait does not count against the per-test budget.
+production-nix-evaluation = { max-threads = 1 }
 # Live devcontainer image-launch tests build images and run nested Agent Harbor
 # servers through one host Docker/Podman daemon. Serializing the binary avoids
 # concurrent image builds and container lifecycle calls overwhelming the shared
@@ -299,11 +311,141 @@ test-group = 'shared-pgcrypto-authority'
 [[profile.default.overrides]]
 # Building the shipped NixOS Layer-2 archive cold compiles the complete AH
 # closure before streaming a multi-gigabyte gzip/tar image for structural
-# inspection. Reserve the runner so unrelated tests cannot starve that build,
-# and retain a bounded 30-minute deadline for a genuinely stalled Nix build.
+# inspection. Reserve the runner so unrelated tests cannot starve that build.
+#
+# The 30-minute deadline this entry used to carry was sized for a Nix store
+# HIT, not for the build the comment above describes. Measured end to end on
+# 2026-10-08, 24-core Linux host, 1-minute load average 70-150 (shared with CI
+# runners), cold for the working tree's source:
+#
+#   * `nix build --accept-flake-config --no-link
+#     .#packages.x86_64-linux.ah-devcontainer-nixos-base` — 6463s (107.7
+#     minutes), almost all of it inside `agent-harbor-cli-0.1.0.drv`, i.e. a
+#     from-scratch release build of the Agent Harbor Rust closure. Output:
+#     19632350555 bytes (19.6 GB).
+#   * Indexing that archive the way the test does (one gzip+tar pass over
+#     19.6 GB, quiet host at load 22) — 265s.
+#   => 6728s of real work against an 1800s budget. The run on `f725a32f8` did
+#      not stall and was not starved: it holds every nextest worker already.
+#      It spent its 30 minutes compiling, was killed mid-build, and threw the
+#      result away. A budget below the work does not save that time; it only
+#      stops it from producing a verdict.
+#   * The whole test, end to end, same day, same host but starting at load ~70
+#     and finishing at load ~5, cold for the same source:
+#     `just test-rust-package-focused ah-vm-recipe --test agent_harbor_recipe
+#     nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget` — 1 passed,
+#     2573.507s. So the test is healthy; it only ever needed a budget it fits.
+#     The 2573s-to-6728s spread across one day on one machine is contention, and
+#     it is why the budget is derived with a margin rather than snugged to the
+#     cheapest run anyone happens to observe.
+#
+# 300s x 30 = 9000s clears the 6728s measurement by 34% — the same 5/4 margin
+# the Layer-4 entry below derives, applied to a measurement with the same cold/
+# warm spread — and still kills a genuinely wedged Nix build in 2.5 hours
+# rather than never. Re-measure as the closure grows; this figure is only as
+# good as the host conditions recorded with it.
+#
+# THE REAL FIX IS NOT THIS, and it is not in this file. 6463s of that 6728s is
+# a release build that did not need to happen: `rustWorkspaceSource` in
+# `nix/packages.nix` maps every entry of `workspace.members` into the
+# derivation's `src` in full, so editing a test-only file of a crate the `ah`
+# binary does not depend on — `crates/cargo-test-catalog/tests/*.rs`, say —
+# changes `agent-harbor-cli-0.1.0.drv` and forces the whole compile. With a
+# store hit the test needs only the 265s index pass and fits the old budget six
+# times over, so narrowing that fileset is what would make this test cheap on a
+# normal development run. That is a change to production packaging whose every
+# verification cycle costs another ~108 minutes, so it is recorded here rather
+# than smuggled in beside a timeout.
 filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)'
 threads-required = "num-test-threads"
-slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
+slow-timeout = { period = "300s", terminate-after = 30, grace-period = "30s" }
+
+[[profile.default.overrides]]
+# The production-flake Nix evaluation family in `agent_harbor_recipe`.
+#
+# Seven tests, every one of them a `nix eval`/`nix build` against the real
+# production flake: the two `ah-linux-nixos-base-*` NixOS configurations and the
+# SC28 Layer-2 devcontainer image. They read as cheap JSON assertions, but the
+# assertion is the last 1% — before it, each test's `nix` child imports nixpkgs,
+# ingests this repository as a flake source and evaluates a complete NixOS
+# module system or `dockerTools` image. They inherited the 30s x 2 = 60s default,
+# which was sized for ordinary unit tests and had never been measured against
+# this work.
+#
+# On `f725a32f8` FOUR of them timed out at 60.0s in the same full run:
+# `nixos_aarch64_base_embeds_aarch64_remote_session_daemon`,
+# `nixos_layer2_devcontainer_exposes_python3_before_devshell_bootstrap`,
+# `nixos_layer2_devcontainer_provisions_restricted_privileged_home` and
+# `nixos_layer2_qemu_exposes_python3_before_devshell_bootstrap`. All four were
+# marked SLOW within the same second and killed within 60ms of each other, which
+# is the signature of four copies of the same evaluation started together rather
+# than of four independently slow tests.
+#
+# Measured, 24-core Linux host, 1-minute load average 100-120 (this box is shared
+# with CI runners), warm Nix store and eval cache, 2026-10-08:
+#
+#   * `just test-rust-package-focused ah-vm-recipe --test agent_harbor_recipe`
+#     restricted to the four, i.e. `--profile single` at one test thread:
+#       nixos_layer2_devcontainer_provisions_restricted_privileged_home  48.53s
+#       nixos_layer2_devcontainer_exposes_python3_before_devshell_bootstrap 42.59s
+#       nixos_aarch64_base_embeds_aarch64_remote_session_daemon          37.83s
+#       nixos_layer2_qemu_exposes_python3_before_devshell_bootstrap       34.78s
+#     => 4 passed in 163.77s. SERIALIZED AND WARM, the slowest member already
+#        uses 81% of the 60s budget. There is no quiet moment at which that fits.
+#
+#   * The one-time cost, measured on the raw `nix` command outside the harness:
+#     the first whole-flake evaluation in a run (`nix eval` of the aarch64 NixOS
+#     toplevel drvPath) took 60s at load 92; the identical command immediately
+#     afterwards took 26s. So whichever member runs first pays ~34s of flake
+#     ingestion that its siblings then reuse — a cost that belongs to the run,
+#     not to the test that happens to be scheduled first.
+#
+# Hence both halves of this entry. `production-nix-evaluation` bounds the WORK:
+# at most one production-flake evaluation at a time, so a member's cost stops
+# scaling with the number of siblings beside it and the measurement above is the
+# figure the budget has to clear. 60s x 5 = 300s then clears it: ~3.6x the 83s
+# worst case (48.53s warm + the ~34s first-evaluation ingestion) and ~6x the
+# slowest warm measurement, while still terminating a wedged `nix` process in
+# five minutes — one sixth of the 1800s the archive build above it already gets,
+# which is the correct relationship given that build is the heavier work.
+#
+# The selector is a name pattern, not a hand-kept list of the four that failed.
+# Every protected override in this area is an exact test name, which is exactly
+# why this family had to be rediscovered one timeout at a time; the lib-test
+# override further down already states the cure. It therefore also picks up the
+# three members that happen to fit today
+# (`nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget`, which keeps
+# its own larger budget and all-worker reservation from the entry above because
+# nextest resolves each setting from the first matching override, plus
+# `nixos_qemu_base_evaluates_enrollment_daemon_runtime_path` and
+# `nixos_qemu_base_handles_acpi_powerdown`, which finish in seconds off the
+# flake eval cache and lose nothing but a later hang report).
+#
+# Placed after the two protected reservations and before the Layer-4 entry so
+# the asserted first-match order in `nextest_resource_config_tests` holds. The
+# archive build therefore still resolves its own 1800s budget and all-worker
+# reservation from the entry above and takes only `test-group` from here, which
+# is what nextest's per-setting first-match resolution gives: putting this entry
+# FIRST would silently cut that cold build to 300s.
+#
+# Verified by mutation on 2026-10-08: with `period` set to 3s here,
+# `just test-rust-package-focused ah-vm-recipe --test agent_harbor_recipe
+# nixos_layer2_qemu_exposes_python3_before_devshell_bootstrap` reported
+# `TIMEOUT [15.008s]`, i.e. 3s x 5 — so this entry really is what governs the
+# family, including under `--profile single`.
+#
+# `[profile.single]` gets no mirror, for the same reason the Layer-4 entry below
+# gives: nextest resolves the selected profile's overrides first and then falls
+# through to the default profile's, so this entry already governs the family
+# under `--profile single` (which is what every `just test-rust-*` recipe
+# passes). It runs at one test thread anyway, which makes the group redundant
+# there, and 300s replacing that profile's 600s default is a tightening the
+# measurements above clear six times over. The archive build keeps its own 1800s
+# because `[[profile.single.overrides]]` declares it explicitly, and a
+# selected-profile override resolves before this one.
+filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(/^nixos_/)'
+test-group = 'production-nix-evaluation'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # The `ah-vm-recipe` LIB tests that capture an isolated Git snapshot.
@@ -375,6 +517,52 @@ slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
 # hang report. 16 tests match today; verify with
 # `cargo nextest list -p ah-vm-recipe --lib -E '<this filter>'`.
 filter = 'package(=ah-vm-recipe) & kind(lib) & test(/(layer3|carrier|frozen_source_plan|checkout_materialization)/)'
+slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# The `agent_harbor_recipe` INTEGRATION tests that capture a dependency context
+# over the REAL repository.
+#
+# Same work as the `kind(lib)` family above — `capture_layer3_source_plan` and
+# its ~47 serial `git` spawns per capture — but against this checkout instead of
+# an 18-file fixture, so each capture moves the whole tracked tree rather than a
+# handful of files. The entry above cannot reach them: it is scoped
+# `kind(lib)`, and these are `kind(test)`.
+#
+# That scoping is why they were rediscovered the hard way, which is exactly what
+# the comment above hoped to avoid. Both had been reported green during
+# stabilisation, verified through `just test-rust-package-focused` — which
+# passes `--profile single`, i.e. a 600s slow-timeout. The default profile gives
+# 60s, so a focused pass proved the logic and said nothing about the budget.
+# They then timed out in the full run and, when re-measured, timed out at 60s
+# ALONE on an otherwise idle host (`1 test run, 25373 skipped`), which rules out
+# contention: the work simply does not fit.
+#
+# Measured, both tests together under `--profile single`, host 1-minute load
+# 17-53:
+#
+#   dependency_context_carries_the_vendored_yarn_release        > 60s, passed
+#   production_recipe_dependency_inputs_match_tracked_files     > 60s, passed
+#   => 384.1s wall for the pair, i.e. ~150-230s each.
+#
+# 720s = 12 x 60s matches the sibling family's budget and leaves ~3-4.8x over
+# the observed cost, which covers the 3.5-7x contention factor that family
+# measured for the same capture path. The period stays 60s so a genuinely
+# wedged `git` child is still reported SLOW every minute long before it is
+# killed.
+#
+# `[profile.single]` needs no mirror: its 600s default is what the 384s
+# measurement above ran under.
+#
+# Selector is a pattern, not the two names, so a further dependency-context
+# integration test inherits the budget. Verify the match with
+# `cargo nextest list -p ah-vm-recipe --test agent_harbor_recipe -E '<filter>'`.
+#
+# THE REAL FIX IS NOT THIS, and it is the same one the sibling records: stop
+# paying ~47 `git` process spawns per capture. Over this repository that cost is
+# multiplied by the tracked-file count, which is why these two are the slowest
+# members of the family.
+filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(/dependency_(context|inputs)/)'
 slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
 
 [[profile.default.overrides]]
@@ -1179,9 +1367,12 @@ test-group = 'shared-pgcrypto-authority'
 
 [[profile.single.overrides]]
 # Keep focused cold-build verification bounded without inheriting the generic
-# ten-minute single-test ceiling.
+# ten-minute single-test ceiling. Kept in lockstep with the default-profile
+# entry's measured budget: a focused run is the one most likely to be cold, so
+# the profile that exists for cold-build verification must not be the stricter
+# of the two.
 filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(=nixos_layer2_shipped_archive_obeys_declared_oci_layer_budget)'
-slow-timeout = { period = "300s", terminate-after = 6, grace-period = "30s" }
+slow-timeout = { period = "300s", terminate-after = 30, grace-period = "30s" }
 
 [[profile.single.overrides]]
 filter = 'package(agentharborfs) & test(/case_[2345]_/)'
@@ -1538,6 +1729,26 @@ slow-timeout = { period = "120s", terminate-after = 5, grace-period = "30s" }
 filter = 'package(acp-client-runs-scenario) & (binary(manager_reply_multi_session_e2e) | binary(agent_question_matrix_confirm) | binary(manager_golden_snapshot_e2e) | binary(request_user_input_genuine_question_e2e))'
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "300s", terminate-after = 4, grace-period = "30s" }
+
+# The review recording-cleanup regressions have the acp-spawn-heavy SHAPE — an
+# LLM proxy plus real agent subprocesses, and no host PTY — even though they
+# live in another package. Each runs one `ah review codebase` with a review
+# recording daemon and the real `claude` binary against the mocked provider, and
+# the reviewer-failure case relaunches that agent four times to exhaust the
+# schema-gate nudge budget (REVIEWER_NUDGE_BUDGET, `crates/ah-cli/src/review.rs`).
+# Measured alone they take 26s and 39s, so they fit the 60s default ceiling with
+# room; what killed them both at exactly 60s in the full run was being scheduled
+# shoulder-to-shoulder with each other and with the rest of the real-agent
+# families (`launcher-commands-e2e` and six `loop-modes-e2e` cases were over 60s
+# at that same moment).
+#
+# So this is admission control, deliberately with NO slow-timeout of its own:
+# queueing before process start costs a test nothing, while a wider ceiling would
+# buy the same green at the price of no longer noticing when a reviewer launch
+# becomes genuinely slow.
+[[profile.default.overrides]]
+filter = 'package(review-harness) & binary(review_recording_cleanup)'
+test-group = 'acp-spawn-heavy'
 
 # The reference-devcontainer test does a `docker run` whose first invocation
 # must pull a large base image (mcr.microsoft.com/devcontainers/base:ubuntu)

@@ -60,7 +60,7 @@
 //!
 //! # This test
 //!
-//! Spawns `ah agent sandbox --fs-snapshots agentharborfs-fuse -- bash -c <cmd>`
+//! Spawns `ah sandbox --fs-snapshots agentharborfs-fuse -- bash -c <cmd>`
 //! with a fork-heavy `cmd` (three rounds: 16 single subshells, 16
 //! 3-stage pipelines, 64 sequential subshells in one bash).  Asserts
 //! exit code 0 AND that stderr does not contain the canonical Cygwin
@@ -300,7 +300,7 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
         return;
     }
 
-    // Workspace = a tempdir on the host.  ah agent sandbox sets cwd to
+    // Workspace = a tempdir on the host.  ah sandbox sets cwd to
     // the per-branch path under the WinFsp mount (post-fix in
     // `crates/ah-cli/src/sandbox.rs`), so bash inside the sandbox
     // sees its cwd on the WinFsp overlay — the exact condition that
@@ -364,7 +364,7 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
     // test inherits that hang; with one we get a deterministic
     // FAIL-LOUD.  120 s is comfortably more than the 5-10 s the
     // 4-round repro takes when the bug is FIXED.
-    // Pass the resolved bash's *absolute path* to `ah agent sandbox`.
+    // Pass the resolved bash's *absolute path* to `ah sandbox`.
     // The sandbox's Windows launcher hands the argv straight to
     // CreateProcess, which does PATH lookup on a bare `bash` — and on
     // this dev box the first hit is the WSL App Execution Alias.  That
@@ -390,7 +390,7 @@ fn cygwin_bash_fork_chain_survives_on_winfsp_overlay() {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
-        .expect("spawn ah agent sandbox");
+        .expect("spawn ah sandbox");
 
     let deadline = Instant::now() + Duration::from_secs(120);
     let (output, timed_out) = loop {

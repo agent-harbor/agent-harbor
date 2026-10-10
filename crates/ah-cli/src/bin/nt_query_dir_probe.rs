@@ -14,7 +14,7 @@
 #![allow(clippy::upper_case_acronyms)]
 
 //! `nt_query_dir_probe` — a tiny Win32/NT-API helper that exists ONLY to
-//! be launched from inside an `ah agent sandbox --fs-snapshots
+//! be launched from inside an `ah sandbox --fs-snapshots
 //! agentharborfs-interpose` test process so the integration test
 //! `e2e_windows_sandbox_interpose_nt_query_directory_respects_whiteouts`
 //! in `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs` can pin
@@ -46,7 +46,7 @@
 //! Why a separate binary?
 //! ----------------------
 //! The integration test process itself is NOT under the shim — the
-//! shim is only injected into the sandboxed child by `ah agent sandbox`.
+//! shim is only injected into the sandboxed child by `ah sandbox`.
 //! To exercise the daemon-forward NtQueryDirectoryFile path end-to-end
 //! we need a process that the sandbox CAN inject into and that
 //! deterministically issues `NtCreateFile(FILE_DIRECTORY_FILE)` +

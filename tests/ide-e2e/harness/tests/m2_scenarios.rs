@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ah_scenario_format::{Scenario, ScenarioLoader, ScenarioSource};
+use ah_scenario_format::{Scenario, ScenarioLoader, ScenarioSource, TimelineEvent};
 use anyhow::{Context, Result, bail, ensure};
 use ide_e2e_harness::LlmMockServer;
 use serde::Deserialize;
@@ -362,6 +362,296 @@ async fn test_scenario_declares_editor_e2e_assertions() -> Result<()> {
         return Err(error).context(log.failure_context());
     }
     Ok(())
+}
+
+/// The loop driver's agent-output files are the ONLY authoritative record of
+/// what each scripted phase decided, so every fixture has to write them.
+///
+/// `b4cd74cf2` removed the "a synthesized status file means DEVELOPMENT_COMPLETE"
+/// default: `parseSupervisorOutput` now turns a missing or schema-invalid
+/// decision file into `CONTINUE_DEVELOPMENT`. A fixture that forgets the file
+/// therefore does not fail where the mistake is — it loops to `maxIterations`
+/// and reports "Max iterations reached" a minute later, in a different test.
+/// This lint moves that failure back to the fixture, in milliseconds.
+///
+/// The three schemas mirrored here live in
+/// `packages/loop-driver/src/strategies/planning.ts`:
+///
+/// - `:2305-2338` `parseCoordinatorOutput` — `selectedReviewers: string[]`,
+///   optional boolean `abandoned`.
+/// - `:1759-1797` `parseReviewerOutput` — `reviewerType` must equal the
+///   requested type, and `fixesApplied` / `blockingIssues` / `warnings` must
+///   all be `string[]`.
+/// - `:231-241` `SupervisorOutputSchema` — a strict object over
+///   `{decision, reasoning, statusUpdates}` whose `decision` is one of six
+///   values and whose `reasoning` is non-empty after trimming.
+///
+/// The TypeScript side of the same contract is pinned by
+/// `packages/loop-driver/tests/planning-supervisor-authority.test.ts`.
+#[test]
+fn test_scenario_honors_loop_driver_output_contract() -> Result<()> {
+    let mut log = TestLog::new("test_scenario_honors_loop_driver_output_contract")?;
+    match check_loop_driver_output_contract(&mut log) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            log.line(format!("failure={error:?}"))?;
+            Err(error).context(log.failure_context())
+        }
+    }
+}
+
+/// Directory the PLANNING strategy resolves every agent-output path against
+/// (`planning.ts:170-176`).
+const AGENT_OUTPUTS_DIR: &str = ".ah/loop-state/agent-outputs";
+/// Milestone id of the single milestone every ide-e2e loop synthesizes
+/// (`planning.ts:535`); it prefixes every agent-output file name.
+const LOOP_MILESTONE: &str = "m1";
+/// `SupervisorDecision` (`packages/loop-driver/src/types.ts:156-169`).
+const SUPERVISOR_DECISIONS: &[&str] = &[
+    "CONTINUE_DEVELOPMENT",
+    "NEW_REVIEW_ROUND",
+    "MILESTONE_COMPLETE",
+    "DEVELOPMENT_COMPLETE",
+    "BLOCKED",
+    "ABANDONED",
+];
+/// Keys `SupervisorOutputSchema` accepts; it is a `z.strictObject`, so any
+/// other key makes the whole decision invalid.
+const SUPERVISOR_KEYS: &[&str] = &["decision", "reasoning", "statusUpdates"];
+
+fn check_loop_driver_output_contract(log: &mut TestLog) -> Result<()> {
+    for path in scenario_paths()? {
+        log.line(format!("checking_loop_outputs={}", path.display()))?;
+        let scenario = Scenario::from_file(&path)
+            .with_context(|| format!("loading {} for the loop-output lint", path.display()))?;
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+
+        let reviewers = check_coordinator_output(&scenario, name)?;
+        log.line(format!("{name} selected_reviewers={reviewers:?}"))?;
+        for reviewer_type in &reviewers {
+            check_reviewer_output(&scenario, name, reviewer_type)?;
+        }
+        let decision = check_supervisor_decision(&scenario, name)?;
+        log.line(format!("{name} decision={decision}"))?;
+    }
+    Ok(())
+}
+
+/// Validate the coordinator output and return the reviewer types it selects.
+fn check_coordinator_output(scenario: &Scenario, name: &str) -> Result<Vec<String>> {
+    let file = format!("{LOOP_MILESTONE}_coordinator_output.json");
+    let output = sole_agent_output(scenario, &loop_role("coordinator"), &file, name)?;
+    let object = output
+        .as_object()
+        .with_context(|| format!("{name} {file} must be a JSON object"))?;
+
+    let selected = object
+        .get("selectedReviewers")
+        .and_then(Value::as_array)
+        .with_context(|| format!("{name} {file} must declare selectedReviewers as an array"))?;
+    let mut reviewers = Vec::new();
+    for entry in selected {
+        let reviewer = entry
+            .as_str()
+            .with_context(|| format!("{name} {file} selectedReviewers must hold strings"))?;
+        ensure!(
+            !reviewer.trim().is_empty(),
+            "{name} {file} selectedReviewers must not hold blank entries"
+        );
+        reviewers.push(reviewer.trim().to_owned());
+    }
+    ensure!(
+        !reviewers.is_empty(),
+        "{name} {file} must select at least one reviewer; an empty selection skips the \
+         review phase the fixture exists to exercise"
+    );
+    if let Some(abandoned) = object.get("abandoned") {
+        ensure!(
+            abandoned.as_bool() == Some(false),
+            "{name} {file} abandoned must be the boolean false; an abandoned milestone never \
+             reaches the supervisor"
+        );
+    }
+    Ok(reviewers)
+}
+
+fn check_reviewer_output(scenario: &Scenario, name: &str, reviewer_type: &str) -> Result<()> {
+    let normalized = normalize_role_part(reviewer_type);
+    let file = format!("{LOOP_MILESTONE}_reviewer_{normalized}_output.json");
+    let role = loop_role(&format!("reviewer_{normalized}"));
+    let output = sole_agent_output(scenario, &role, &file, name)?;
+    let object = output
+        .as_object()
+        .with_context(|| format!("{name} {file} must be a JSON object"))?;
+
+    ensure!(
+        object.get("reviewerType").and_then(Value::as_str) == Some(reviewer_type),
+        "{name} {file} must declare reviewerType {reviewer_type:?} exactly, got {:?}",
+        object.get("reviewerType")
+    );
+    for field in ["fixesApplied", "blockingIssues", "warnings"] {
+        let entries = object
+            .get(field)
+            .and_then(Value::as_array)
+            .with_context(|| format!("{name} {file} must declare {field} as an array"))?;
+        ensure!(
+            entries.iter().all(Value::is_string),
+            "{name} {file} {field} must hold only strings, got {entries:?}"
+        );
+    }
+    let blocking = object
+        .get("blockingIssues")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or_default();
+    ensure!(
+        blocking == 0,
+        "{name} {file} must report no blocking issues: the supervisor prompt tells the agent \
+         to choose CONTINUE_DEVELOPMENT while any remain, so a blocking issue contradicts the \
+         DEVELOPMENT_COMPLETE decision the fixture then writes"
+    );
+    Ok(())
+}
+
+fn check_supervisor_decision(scenario: &Scenario, name: &str) -> Result<String> {
+    let file = format!("{LOOP_MILESTONE}_supervisor_decision.json");
+    let output = sole_agent_output(scenario, &loop_role("supervisor"), &file, name)?;
+    let object = output
+        .as_object()
+        .with_context(|| format!("{name} {file} must be a JSON object"))?;
+
+    for key in object.keys() {
+        ensure!(
+            SUPERVISOR_KEYS.contains(&key.as_str()),
+            "{name} {file} carries unknown key {key:?}; SupervisorOutputSchema is a strict \
+             object over {SUPERVISOR_KEYS:?} and rejects the whole decision otherwise"
+        );
+    }
+    let decision = object
+        .get("decision")
+        .and_then(Value::as_str)
+        .with_context(|| format!("{name} {file} must declare a string decision"))?;
+    ensure!(
+        SUPERVISOR_DECISIONS.contains(&decision),
+        "{name} {file} decision {decision:?} is not one of {SUPERVISOR_DECISIONS:?}"
+    );
+    ensure!(
+        decision == "DEVELOPMENT_COMPLETE",
+        "{name} {file} must decide DEVELOPMENT_COMPLETE: every ide-e2e loop runs the one \
+         synthesized milestone M1, and any other decision keeps the loop running"
+    );
+    let reasoning = object
+        .get("reasoning")
+        .and_then(Value::as_str)
+        .with_context(|| format!("{name} {file} must declare a string reasoning"))?;
+    ensure!(
+        !reasoning.trim().is_empty(),
+        "{name} {file} reasoning must be non-empty after trimming"
+    );
+    Ok(decision.to_owned())
+}
+
+/// The scenario role the loop driver launches for PHASE on the first iteration
+/// of the synthesized milestone (`planning.ts:100-141`).
+fn loop_role(phase: &str) -> String {
+    format!("{phase}_{LOOP_MILESTONE}_iter0")
+}
+
+/// Mirror of `normalizeScenarioRolePart` (`planning.ts:92-98`), which decides
+/// both the reviewer role name and the reviewer output file name.
+fn normalize_role_part(value: &str) -> String {
+    let mut normalized = String::with_capacity(value.len());
+    let mut separator_pending = false;
+    for ch in value.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            if separator_pending && !normalized.is_empty() {
+                normalized.push('_');
+            }
+            separator_pending = false;
+            normalized.push(ch);
+        } else {
+            separator_pending = true;
+        }
+    }
+    normalized
+}
+
+/// Parse the one document a mock-agent session started for ROLE produces at
+/// `.ah/loop-state/agent-outputs/<file>`.
+///
+/// Routing goes through `partition_by_session_start_for_role`, which is the
+/// exact filter mock-agent applies, so this lint sees what the loop driver's
+/// session will see — including the fallback from `coordinator_m1_iter0` to a
+/// fixture tagged plainly `coordinator`.
+///
+/// Two ways of producing the document count, because mock-agent replays every
+/// `writeFile` before any `runCmd` whatever their timeline order
+/// (`crates/mock-agent/src/executor.rs`, `replay_side_effects`):
+///
+/// - a `writeFile` whose `path` is the contract path. This is the declarative
+///   form, and the right one whenever nothing has to happen first.
+/// - a `runCmd` whose command names the contract path, carrying the document
+///   as the single JSON object inside the command. This is the ordered form,
+///   and the only one available to a phase that must observe a side effect
+///   before it may decide — the delayed-feedback supervisor must not report
+///   DEVELOPMENT_COMPLETE until its own request has been answered.
+///
+/// Exactly one producer is required either way. The loop deletes each output
+/// file before its phase launches and reads it only once the session has
+/// ended, so a second producer for the same path is a silent
+/// last-writer-wins race inside one session rather than extra coverage.
+fn sole_agent_output(scenario: &Scenario, role: &str, file: &str, name: &str) -> Result<Value> {
+    let wanted = format!("{AGENT_OUTPUTS_DIR}/{file}");
+    let timeline = scenario.partition_by_session_start_for_role(Some(role));
+    let documents = timeline
+        .historical
+        .iter()
+        .chain(timeline.live.iter())
+        .filter_map(|event| match event {
+            TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                match agent_tool_use.tool_name.as_str() {
+                    "writeFile" => {
+                        let path = agent_tool_use.args.get("path")?.as_str()?;
+                        (path == wanted).then(|| {
+                            agent_tool_use
+                                .args
+                                .get("content")
+                                .and_then(|value| value.as_str())
+                                .unwrap_or_default()
+                                .to_owned()
+                        })
+                    }
+                    "runCmd" => {
+                        let command = agent_tool_use.args.get("cmd")?.as_str()?;
+                        command.contains(&wanted).then(|| json_object_in(command)).flatten()
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+
+    ensure!(
+        documents.len() == 1,
+        "{name} role {role:?} must produce {wanted} exactly once, found {} producer(s); the \
+         loop driver reads only this file and defaults the phase when it is missing",
+        documents.len()
+    );
+    serde_json::from_str(&documents[0])
+        .with_context(|| format!("{name} role {role:?} produced invalid JSON for {wanted}"))
+}
+
+/// The single JSON object a command carries, if it carries exactly one.
+///
+/// A command that writes a contract document embeds it literally, so the
+/// outermost brace pair is the document. Returning `None` for a command with
+/// no braces keeps the caller's "exactly one producer" count honest rather
+/// than turning an unparseable command into a silent zero.
+fn json_object_in(command: &str) -> Option<String> {
+    let start = command.find('{')?;
+    let end = command.rfind('}')?;
+    (end > start).then(|| command[start..=end].to_owned())
 }
 
 fn validate_editor_assertions(document: &EditorScenarioDocument) -> Result<()> {

@@ -1,12 +1,12 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Deadline-bounded `Command::output()` for tests that drive `ah agent sandbox`.
+//! Deadline-bounded `Command::output()` for tests that drive `ah sandbox`.
 //!
 //! # Why
 //!
 //! `std::process::Command::output()` waits for the child **forever**. That is
-//! fine when the child always terminates, but `ah agent sandbox` talks to a
+//! fine when the child always terminates, but `ah sandbox` talks to a
 //! shared AgentHarborFS mount, and a mount whose filesystem host has stopped
 //! answering blocks its clients inside the kernel with no timeout of their own.
 //! When that happened the test inherited the hang: nextest's per-test
@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use wait_timeout::ChildExt;
 
-/// Default bound for one `ah agent sandbox` invocation in these tests.
+/// Default bound for one `ah sandbox` invocation in these tests.
 ///
 /// Generous: the heaviest case in the suite fetches `csources_v3` and compiles
 /// it with mingw inside the sandbox. Individual call sites that know they are

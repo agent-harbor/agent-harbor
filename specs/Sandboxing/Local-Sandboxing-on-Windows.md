@@ -329,7 +329,7 @@ The canonical end-to-end regression detector for filesystem-isolation breakage o
 
 - **Test:** `windows_sandbox_agentharborfs_interpose_does_not_leak_writes`
 - **File:** `crates/ah-cli/tests/sandbox_workspace_agentharborfs_windows.rs`
-- **Assertion shape:** Invokes the real `ah agent sandbox --fs-snapshots agentharborfs-interpose -- bash -c 'touch <marker>'` via `env!("CARGO_BIN_EXE_ah")`, then asserts `<marker>` does NOT exist on the host workspace after the sandbox exits.
+- **Assertion shape:** Invokes the real `ah sandbox --fs-snapshots agentharborfs-interpose -- bash -c 'touch <marker>'` via `env!("CARGO_BIN_EXE_ah")`, then asserts `<marker>` does NOT exist on the host workspace after the sandbox exits.
 
 This test exists because the entire Windows-sandbox e2e suite at `crates/ah-sandbox-windows-e2e-tests/tests/*.rs` exercises Detours-based DLL injection via the test-only `inject::launch_with_dll()` helper, which bypasses the real CLI path. Prior to 2026-05, a regression shipped in which the CLI's Windows branch called `run_in_job_object()` (no DLL injection) instead of a DLL-injecting variant, so every interpose-mode sandbox spawned an un-hooked child that wrote straight to host NTFS. Every helper-based test passed because the helper injected the DLL itself; nothing tested the real CLI path. The test above closes that gap.
 
@@ -941,10 +941,10 @@ Notes:
 
 Every AgentHarborFS session on Windows writes its upper layer into a HostFs **session backstore** under the backstore base chosen by `backstore_placement_for_workspace` (`<workspace-volume>\AgentHarbor\agentharborfs-backstores` when that volume can clone, else the per-user cache directory; `AH_AGENTHARBORFS_BACKSTORE_BASE` overrides):
 
-| Owner                                                                            | Location                                                              |
-| -------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
-| `ah agent sandbox` (the interpose daemon of every Windows AgentHarborFS session) | `<base>\interpose-sessions\agentharborfs-interpose-backstore-<token>` |
-| `agentharborfs-winfsp-host` without `--backstore-root`                           | `<base>\<workspace-leaf>-<hash>.host-<token>`                         |
+| Owner                                                                      | Location                                                              |
+| -------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `ah sandbox` (the interpose daemon of every Windows AgentHarborFS session) | `<base>\interpose-sessions\agentharborfs-interpose-backstore-<token>` |
+| `agentharborfs-winfsp-host` without `--backstore-root`                     | `<base>\<workspace-leaf>-<hash>.host-<token>`                         |
 
 A backstore is **process-scoped state**: its content blobs are named from an in-memory counter and all of its metadata lives in the owning `FsCore`, so nothing can use it after its processes are gone. Its lifecycle is therefore tied to theirs by a lease, specified in [AgentHarborFS-Backing-Storage-Lifecycle.md § 7](../AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md#7-session-backstore-lifecycle):
 
@@ -954,7 +954,7 @@ A backstore is **process-scoped state**: its content blobs are named from an in-
 - Every session start, every WinFsp host start, and every drop of a private `WinFspHost` sweeps the base: a backstore whose lease no live process holds is removed; a held one is never touched. A killed session's backstore is therefore reclaimed by the next start.
 - Whatever teardown cannot remove stays leased-but-unlocked for the next sweep. Directories without a lease (from builds that predate leases) are never swept.
 
-Regression coverage: `crates/agentharborfs-core/src/session_backstore/tests.rs` (killed owner reclaimed, live owner and attached daemon never swept, straggler handles outlasted), `crates/ah-cli/tests/sandbox_backstore_lifecycle_windows.rs` (completed, killed and concurrent `ah agent sandbox` sessions), `crates/ah-fs-snapshots/tests/winfsp_host_backstore_lifecycle.rs` (private host leaves nothing behind).
+Regression coverage: `crates/agentharborfs-core/src/session_backstore/tests.rs` (killed owner reclaimed, live owner and attached daemon never swept, straggler handles outlasted), `crates/ah-cli/tests/sandbox_backstore_lifecycle_windows.rs` (completed, killed and concurrent `ah sandbox` sessions), `crates/ah-fs-snapshots/tests/winfsp_host_backstore_lifecycle.rs` (private host leaves nothing behind).
 
 ---
 

@@ -1545,12 +1545,20 @@ impl GitHubApiClient for MockGitHubApiClient {
         if should_fail {
             // M3: when wired with a pause-state, record the install's
             // pause-until so the webhook handler can queue subsequent
-            // deliveries.  Use a short window (1 second of wall clock +
-            // buffer) so the test's sweeper doesn't have to wait long.
+            // deliveries.
             if let Some(state) = self.pause_state.as_ref() {
                 let now = chrono::Utc::now().timestamp();
-                // Pause for 1 second from now (test-friendly window).
-                state.pause_until(installation_id, now + 1);
+                // The same 30 s buffer production applies in
+                // `maybe_record_pause`, for the same reason: a pause deadline
+                // is whole-second Unix time, so `now + 1` is not "one second
+                // from now" but "until the next second boundary" — 0 to
+                // 1000 ms away depending on where in the current second the
+                // 403 landed. A window that short expires under the caller's
+                // own next request, which turned "a paused install queues the
+                // next delivery" into a coin flip. The window is ended on
+                // demand by `GitHubPauseState::expire_pause_now` instead of by
+                // sleeping, so a long window costs a test nothing.
+                state.pause_until(installation_id, now + 30);
             }
             return Err(GitHubError::Api {
                 status: 403,

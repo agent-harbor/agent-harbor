@@ -111,7 +111,7 @@
 
 - Provide a **read‑only** view with a configurable **blacklist** of sensitive directories and a configurable set of **writable overlays**.
 
-- No interactive gating; intended for trusted or non‑interactive sessions, and the mode used for CI jobs (`ah agent sandbox --mode static`, the REST direct‑launch `local-sandbox` substrate).
+- No interactive gating; intended for trusted or non‑interactive sessions, and the mode used for CI jobs (`ah sandbox --mode static`, the REST direct‑launch `local-sandbox` substrate).
 
 #### 5.4.1 Static‑mode write policy (default‑deny)
 

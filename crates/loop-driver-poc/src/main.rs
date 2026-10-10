@@ -1178,7 +1178,7 @@ mod tests {
 
         // When running the actual binary with these args, the SandboxConfig
         // would be passed to AcpSessionConfig which passes it to
-        // TerminalCommandExecutor, wrapping commands with `ah agent sandbox`.
+        // TerminalCommandExecutor, wrapping commands with `ah sandbox`.
         //
         // Full e2e validation would require running the binary and inspecting
         // that commands execute in a namespace, which requires sudo/capabilities.

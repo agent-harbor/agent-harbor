@@ -1622,7 +1622,7 @@ floor](#security-critical-keys-and-the-monotonic-policy-floor)):
 
 ### Sandbox Configuration
 
-Control Linux local sandboxing behavior and resource limits. These options apply to `ah agent sandbox` commands.
+Control Linux local sandboxing behavior and resource limits. These options apply to `ah sandbox` commands.
 
 TOML keys (top-level section):
 

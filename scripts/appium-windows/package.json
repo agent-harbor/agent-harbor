@@ -1,0 +1,60 @@
+{
+  "name": "agent-harbor-appium-windows-runtime",
+  "version": "3.3.0",
+  "private": true,
+  "description": "Pinned Appium 3 runtime plus both Windows drivers for Agent Harbor desktop automation. Materialized by `repro run setup-appium-windows`; see repro.nim.",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "appium": "3.3.0",
+    "appium-novawindows-driver": "1.4.5",
+    "appium-windows-driver": "6.3.0"
+  },
+  "agentHarbor": {
+    "readme": [
+      "This is the Windows half of the Computer-Use Appium pin (Computer-Use M4.a deliverable 1).",
+      "`appium` and `appium-novawindows-driver` are the default Windows path and are fully pinned:",
+      "the lockfile carries a version and an sha512 for every package in their closure, and the",
+      "matching prebuilt `koffi` native module ships inside the npm tarballs, so `npm ci",
+      "--ignore-scripts` needs no compiler and no second download.",
+      "",
+      "`appium-windows-driver` is the OPTIONAL compatibility driver. The npm package is only a",
+      "bridge: it drives Microsoft's WinAppDriver, a separate Windows installer that is NOT an npm",
+      "artifact. `winAppDriver` below pins exactly which WinAppDriver release that bridge is",
+      "supposed to talk to, but nothing in this repository materializes it yet -- see",
+      "`winAppDriver.status` and the M4.a Implementation Details in",
+      "milestones/Computer-Use/Computer-Use.milestones.org."
+    ],
+    "appiumVersionMustMatch": "nix/npm/appium/package.json",
+    "defaultDriver": "novawindows",
+    "drivers": {
+      "novawindows": {
+        "npmPackage": "appium-novawindows-driver",
+        "role": "default",
+        "automationName": "NovaWindows",
+        "upstream": "https://github.com/AutomateThePlanet/appium-novawindows-driver"
+      },
+      "windows": {
+        "npmPackage": "appium-windows-driver",
+        "role": "compat",
+        "automationName": "Windows",
+        "upstream": "https://github.com/appium/appium-windows-driver"
+      }
+    },
+    "winAppDriver": {
+      "status": "pinned-not-materialized",
+      "requiredBy": "appium-windows-driver",
+      "consumedVia": "APPIUM_WAD_PATH",
+      "tag": "v1.2.99",
+      "assets": {
+        "x86_64": {
+          "url": "https://github.com/microsoft/WinAppDriver/releases/download/v1.2.99/WindowsApplicationDriver-1.2.99-win-x64.exe",
+          "sha256": "4676fd512e0839139259012061d3f3c13156aec99095a0dfc182ef4032e97cdd"
+        },
+        "aarch64": {
+          "url": "https://github.com/microsoft/WinAppDriver/releases/download/v1.2.99/WindowsApplicationDriver-1.2.99-win-arm64.exe",
+          "sha256": "ef0fd3095f4137e4846f8ab466cb25933b6a73ed90db0fda3586ecbc575a3f13"
+        }
+      }
+    }
+  }
+}
