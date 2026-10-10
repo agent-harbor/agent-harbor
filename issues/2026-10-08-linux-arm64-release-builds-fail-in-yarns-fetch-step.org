@@ -66,6 +66,10 @@
 * Consequence
 
   Until this is fixed the arm64 artifacts are best-effort: the publish job no
-  longer requires them (see the comment on its `if:`), so 0.6.2 is released
-  without Linux arm64 and Windows arm64 artifacts. Restore them to the required
+  longer requires them (see the comment on its `if:`), and a manual
+  publish-release.yml run can leave them out with `allow_missing_arm64`. 0.6.7,
+  the first release since 0.6.1 to publish (0.6.2–0.6.6 never did), therefore
+  ships without Linux arm64 and Windows arm64 artifacts: on 2026-10-10 its Linux
+  x86_64 and macOS tarballs went to downloads.agent-harbor.com that way, and
+  linux/latest's aarch64 alias still serves 0.6.0. Restore them to the required
   set when this is closed.
