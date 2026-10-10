@@ -1,0 +1,149 @@
+#+TITLE: A pre-genesis ah binary applies its legacy migrations to a current database, and nothing in the database stops it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-10
+  :observed_in: agent-harbor @ f4252c951
+  :area: crates/ah-db-migrations/src/config.rs (SchemaMarkers::classify), crates/ah-local-db/src/migrations.rs, docs/Database-Migrations.md
+  :END:
+
+* Observed
+
+  An older =ah= (the packaged 0.6.0 release) opened a developer's local daemon
+  database. That database had been created and migrated by a current build:
+  =ah_schema_migrations=, genesis =20260921000001= and the migrations after it.
+  0.6.0 predates the genesis flattening (eba16fe9d, first released in 0.6.1).
+  It knows nothing about =ah_schema_migrations= and runs SQLx's =Migrator::run=
+  over its incremental chain. It found no =_sqlx_migrations=, created one, and
+  applied =20260208000001= (all =CREATE ... IF NOT EXISTS=, so no effect),
+  =20260208000002= (a =tenants= table and a =tenant_id= column on 12 tables)
+  and =20260208000003=, each in its own transaction. It then failed at
+  =20260208000004=. Every current build afterwards refused the database:
+
+  #+begin_src text
+  database has both `ah_schema_migrations` and the retired `_sqlx_migrations` tracking table; refusing to guess which history is authoritative. Drop the `_sqlx_migrations` table manually if the current schema is known to be intact
+  #+end_src
+
+  The developer repaired it by hand: took a backup, diffed the schema against
+  the repository's migrations, and dropped the objects 0.6.0 had added (the
+  =tenants= table, the twelve =tenant_id= columns, =_sqlx_migrations=).
+
+  Reproduced on fixtures, never on a real database. A throwaway test opened a
+  fresh current database with =Database::open_sqlite_path=, then ran SQLx 0.8's
+  =Migrator::run= over v0.6.0's own =crates/ah-local-db/migrations/= (extracted
+  with =git show v0.6.0:...=). That is the call 0.6.0 makes on open. Result:
+
+  #+begin_src text
+  OLD-BINARY ERROR: while executing migration 20260208000004: error returned from database: (code: 1) duplicate column name: repository_id
+  OLD-BINARY _sqlx_migrations rows: [(20260208000001, "initial schema"), (20260208000002, "add multi tenant support"), (20260208000003, "add repository catalog")]
+  tables with tenant_id (12): ["agents", "audit_events", "drafts", "events", "feedback_requests", "fs_snapshots", "repos", "runtimes", "sessions", "task_launch_params", "tasks", "workspaces"]
+  tables added by old binary: ["_sqlx_migrations", "tenants"]
+  CURRENT-BUILD ERROR: Migration error: database has both `ah_schema_migrations` and the retired `_sqlx_migrations` tracking table; ...
+  #+end_src
+
+  Following the refusal's own advice makes things worse. After
+  =DROP TABLE _sqlx_migrations=, the current build opens the database without
+  complaint, and the =tenants= table and all twelve =tenant_id= columns are
+  still there:
+
+  #+begin_src text
+  AFTER DROPPING _sqlx_migrations: open OK; tenants table present=1
+  #+end_src
+
+  So the documented recovery leaves a schema that matches no migration set. No
+  later check notices, because the SQLite open path validates the history, not
+  the catalog.
+
+** What protects future schema changes, and what does not
+
+  Measured with the same fixtures:
+
+  - *Between genesis-era binaries, a downgrade is refused before anything is
+    written.* =plan_migrations= (=crates/ah-db-migrations/src/plan.rs=)
+    validates the whole recorded history before applying anything. A database
+    carrying a version the binary does not embed is refused:
+
+    #+begin_src text
+    NEWER-VERSION ERROR: Migration error: migration 29991231000001 was previously applied but is missing in the resolved migrations
+    #+end_src
+
+    So 0.6.1 or later opening a database migrated by a newer build fails
+    closed. This holds for future migrations as long as every release keeps
+    this runner.
+  - *Pre-genesis binaries are not stopped by anything in the database.* They
+    look only for =_sqlx_migrations=, and a current database deliberately does
+    not have one. Every chain-era binary (0.6.0 and earlier) will therefore run
+    its whole chain against any current database it opens. Such binaries are
+    still installed. One was the system =ah= on the machine where this
+    happened, and =issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org=
+    records that =linux/latest='s aarch64 alias still serves 0.6.0. A guard in
+    new code cannot stop old code, so the only protection available is
+    something old code already obeys.
+
+  That protection exists, and it is cheap. SQLx 0.8's =Migrator::run= refuses
+  before applying anything when =_sqlx_migrations= holds a version it does not
+  know (=VersionMissing=). A throwaway test created SQLx's own
+  =_sqlx_migrations= table in a current database, holding one row for version
+  =20260921000001= (genesis, which no chain-era binary embeds). It then ran
+  v0.6.0's chain over it:
+
+  #+begin_src text
+  SENTINEL: old migrator error: migration 20260921000001 was previously applied but is missing in the resolved migrations; tenants present=0
+  #+end_src
+
+  One caveat. 0.6.0 also runs two checksum and schema "repair" passes before
+  =Migrator::run= when =_sqlx_migrations= exists
+  (=repair_e7d_tenant_to_org_metadata_for_sqlite= and the manifest rewrites in
+  =crates/ah-local-db/src/connection.rs= at =v0.6.0=). From reading them, not
+  from running them, both act only on rows whose versions they recognise, so a
+  sentinel row is inert to them. A real 0.6.0 binary against an isolated
+  =AH_HOME= is the proper check.
+
+* Expected
+
+  Not specified. Proposed: =docs/Database-Migrations.md= § "Legacy databases"
+  covers an old database meeting a new binary (recreate it). It does not cover
+  a new database meeting an old binary, and it says nothing about downgrades at
+  all. It should state that an older =ah= must fail closed, without writing, on
+  a database a newer =ah= has migrated. Where that cannot be enforced (any
+  binary that predates the rule), it should say which releases are affected
+  and how to recover.
+
+* Evidence
+
+  The throwaway test (=crates/ah-local-db/tests=, not committed) used only
+  =tempfile= databases. Each case: =Database::open_sqlite_path= to create a
+  current database; =sqlx::migrate::Migrator::new(<v0.6.0 migrations dir>)= and
+  =.run(&pool)= to stand in for 0.6.0; =Database::open_sqlite_path= again to
+  see the current build's verdict. Release membership: =git merge-base
+  --is-ancestor eba16fe9d v0.6.0= is false, and =v0.6.1= is the first tag whose
+  =crates/ah-local-db/migrations= contains =20260921000001_genesis=.
+
+* Suggested direction
+
+  - *A sentinel old binaries trip on.* Have the current runner keep a
+    =_sqlx_migrations= table holding exactly one row, for a version no
+    chain-era binary embeds (genesis is natural), and teach =classify= to treat
+    "=ah_schema_migrations= plus a =_sqlx_migrations= containing only the
+    sentinel" as =Current=, not as the both-tables refusal. The cost is that
+    =_sqlx_migrations= no longer means "legacy" on its own, so legacy detection
+    must look at its rows, not just whether the table exists. That is a
+    narrower test than today's, and a mistake in it deletes a database, so it
+    needs its own fixtures.
+  - *Make the refusal's advice safe.* "Drop the =_sqlx_migrations= table
+    manually if the current schema is known to be intact" is the only recovery
+    text, and the operator has no way to know whether the schema is intact. The
+    runner can find out itself: compare the catalog against the one its
+    migrations produce. =migration_policy.rs= already derives catalogs this way
+    for genesis. Then it could name the extra objects, or refuse with "back up
+    and recreate" instead of suggesting a drop that leaves them in place.
+
+* Related
+
+  - =issues/2026-10-10-renumbering-an-applied-migration-on-rebase-strands-developer-databases.org=:
+    another way a developer database ends up refused by the current build.
+  - =issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org=:
+    why 0.6.0 is still being served.
+  - =docs/Database-Migrations.md= § "Legacy databases", § "Transition from the
+    2026-09-21 runner"
