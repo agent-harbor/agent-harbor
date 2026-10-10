@@ -3452,7 +3452,19 @@ impl TaskExecutor {
             .get(&session.id)
             .await
             .with_context(|| format!("read session {}'s task", session.id))?;
-        let Some(task_id) = record.and_then(|record| record.task_id) else {
+        // The durable row is the authority once it exists. Until it does, the
+        // store's cache binding is: a session is published to the cache — from
+        // which `process_queued_tasks` claims it — BEFORE its row is written
+        // (`DatabaseSessionStore::cached_task_binding`). Reading only the row
+        // in that window found "no task", and so no launch envelope: a session
+        // naming a slot was refused at random ("its task has no launch
+        // envelope"), and one naming none would have launched with the
+        // launcher defaults while its task declared otherwise.
+        let task_id = match record.and_then(|record| record.task_id) {
+            Some(task_id) => Some(task_id),
+            None => self.session_store.cached_task_binding(&session.id).await,
+        };
+        let Some(task_id) = task_id else {
             return Ok(TaskLaunchContext {
                 plan: crate::sub_session_workspace::launch_plan(None, &session.task.labels)
                     .map_err(anyhow::Error::msg)?,
@@ -12364,6 +12376,96 @@ mod tests {
             outcomes[4].is_err(),
             "a slot whose task has no envelope is refused, not launched with defaults"
         );
+        Ok(())
+    }
+
+    /// A session the executor claims in the create window — published to the
+    /// store's cache, its durable row not yet written, which is the order
+    /// `insert_session_for_team` publishes them in — still launches under its
+    /// task's envelope.
+    ///
+    /// Reading the task only off the row found none in that window, so a
+    /// reviewer naming its launch slot was refused at random with "the session
+    /// names launch slot …, but its task has no launch envelope" (seen as an
+    /// intermittent `review-conformance` failure: "architecture's session …
+    /// ended (failed) before its workspace was ready"), and a session naming no
+    /// slot would have launched with the launcher defaults.
+    #[tokio::test]
+    async fn a_session_claimed_before_its_row_is_written_launches_under_its_tasks_envelope()
+    -> anyhow::Result<()> {
+        let mut log =
+            crate::sub_session_workspace::tests::TestLog::new("launch-envelope-create-window");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let tenant = TenantContext::default();
+        let tasks = TaskStore::for_database(db.as_ref(), &tenant);
+        let task = TaskId("create-window-task".to_string());
+        tasks
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(task.clone()),
+                prompt: "a workflow task".to_string(),
+                workspace_path: Some("/repo".to_string()),
+                created_by_user_id: None,
+            })
+            .await?;
+        tasks
+            .set_sub_session_launch(
+                &task,
+                &serde_json::json!({
+                    "sandbox": true,
+                    "slots": { "architecture": { "account": "work" } },
+                }),
+            )
+            .await?;
+
+        let template = store.create_session(&make_request()).await?.pop().expect("template");
+        let template = store.get_session(&template).await?.expect("template session");
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        for slot in [Some("architecture"), None] {
+            let mut internal = template.clone();
+            internal.session.id = uuid::Uuid::new_v4().to_string();
+            if let Some(slot) = slot {
+                internal.session.task.labels.insert(
+                    crate::sub_session_workspace::LAUNCH_SLOT_LABEL.to_string(),
+                    slot.to_string(),
+                );
+            }
+            // The cache half of the create, and not the row: exactly what the
+            // executor's poll can observe between the two.
+            store.cache_persisted_session(internal.clone(), Some(task.0.clone())).await?;
+            assert!(
+                DbSessionStore::for_database(db.as_ref(), &tenant)
+                    .get(&internal.session.id)
+                    .await?
+                    .is_none(),
+                "the fixture must model the window in which the row does not exist yet"
+            );
+
+            let outcome = executor.task_launch_context(&internal.session).await;
+            log.record(format!("slot {slot:?} -> {outcome:?}"));
+            let context = outcome.unwrap_or_else(|error| {
+                panic!(
+                    "a session of an enveloped task, slot {slot:?}, was refused in the create \
+                     window: {error:#}"
+                )
+            });
+            let plan = context.plan.unwrap_or_else(|| {
+                panic!("slot {slot:?}: the task's envelope was not applied (launcher defaults)")
+            });
+            assert!(
+                plan.args.iter().any(|arg| arg == "__enable_sandbox"),
+                "slot {slot:?}: the task's sandbox was not applied: {:?}",
+                plan.args
+            );
+            if slot.is_some() {
+                assert!(
+                    plan.args.windows(2).any(|pair| pair == ["--account", "work"]),
+                    "the declared slot's account was not applied: {:?}",
+                    plan.args
+                );
+            }
+            assert_eq!(context.task_workspace.as_deref(), Some("/repo"));
+        }
         Ok(())
     }
 

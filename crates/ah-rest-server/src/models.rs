@@ -1597,6 +1597,18 @@ pub struct DatabaseSessionStore {
 }
 
 impl DatabaseSessionStore {
+    /// The task `session_id` was created under, as the live cache records it.
+    ///
+    /// `insert_session_for_team` publishes the cache — this binding first — and
+    /// only then writes the durable row, and the executor claims queued
+    /// sessions from that cache (`list_sessions` merges it in for exactly this
+    /// create window). So a session can be started while its row does not
+    /// exist yet, and a reader that asks only the database for its task sees
+    /// none. This binding is the authority until the row is visible.
+    pub(crate) async fn cached_task_binding(&self, session_id: &str) -> Option<String> {
+        self.session_task_ids.read().await.get(session_id).cloned()
+    }
+
     /// Construct the local/self-hosted store.
     ///
     /// This preserves the historical ID-driven behavior needed by the
