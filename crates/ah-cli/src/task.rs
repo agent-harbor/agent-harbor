@@ -28,7 +28,7 @@ use ah_rest_api_contract::{
     OutputFlavorConfig, OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
     TaskExecutorRequest,
 };
-use ah_rest_client::{AuthConfig, RestClient};
+use ah_rest_client::RestClient;
 use ah_rest_mock_client::MockRestClient;
 use ah_tui_multiplexer::{
     MultiplexerChoice, SessionLauncher, build_multiplexer, create_task_manager_no_recording,

@@ -3822,6 +3822,13 @@ async fn authoritative_executor_tenant(
 /// unless it matches the cert-derived `vm_id`, defeating cross-executor
 /// impersonation (a holder of any valid SVID claiming a victim's
 /// executor_id). The tenant is validated as an additional guard.
+// Eight parameters, one over clippy's threshold. The eighth is the
+// fleet-assignment host registry, which has to be the same instance the REST
+// stack reads or a connected executor registers where nothing looks — the
+// defect this function now closes. Bundling the four optional REST handles
+// into a struct would be the tidier shape and is worth doing, but not in the
+// change that makes placement work.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_executor_connection(
     connection: quinn::Connection,
     registry: ExecutorRegistry,

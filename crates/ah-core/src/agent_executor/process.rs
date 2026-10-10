@@ -457,11 +457,12 @@ impl Process {
 /// name; `EPERM` there means "nobody left", exactly like `ESRCH`.
 #[cfg(unix)]
 fn group_signal_found_no_live_member(errno: Option<i32>) -> bool {
-    match errno {
-        Some(libc::ESRCH) => true,
-        Some(libc::EPERM) => cfg!(target_vendor = "apple"),
-        _ => false,
-    }
+    // Written as a boolean rather than a `match`: with the `cfg!` folded to a
+    // literal, every arm yields a bool and clippy's `match_like_matches_macro`
+    // fails the `-D warnings` gate, while a `matches!` cannot carry the
+    // platform condition on one arm. The two cases stay separate so the EPERM
+    // rationale above still reads against the code it explains.
+    errno == Some(libc::ESRCH) || (cfg!(target_vendor = "apple") && errno == Some(libc::EPERM))
 }
 
 #[cfg(unix)]
