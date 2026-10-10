@@ -1,0 +1,113 @@
+#+TITLE: Windows CI test shards have not reached their test step in two weeks of runs
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-10
+  :observed_in: agent-harbor @ f4252c951
+  :area: `.github/workflows/ci.yml` (test-rust-windows, choose-windows-runner), tests/e2e-tests/loop-modes
+  :END:
+
+* Observed
+
+  I examined every =CI= workflow run from 2026-09-29 to 2026-10-10: 79 runs,
+  213 =Rust tests | windows-x64 (n/3)= shard jobs. None of them reached
+  "Build test binaries", so none reached "Run Rust tests (shard n/3)". Each
+  shard ended in one of these ways:
+
+  | Where the shard ended                                   | Jobs | Of which ran to the 240-minute =timeout-minutes= |
+  |---------------------------------------------------------+------+--------------------------------------------------|
+  | Cancelled or still queued; never assigned a runner      |  136 | n/a                                              |
+  | "Install Playwright browsers"                           |   49 | 45 (2 more in progress at the time of writing)   |
+  | "Install JS dependencies" (=yarn install --immutable=)  |   26 | 17 (2 failed outright)                           |
+  | Failed with no step recorded (runner lost)              |    2 | n/a                                              |
+
+  The two dominant failures are separate:
+
+  - *Playwright hangs after the Chromium download.* In every log I read, the
+    step prints the Chrome for Testing download reaching 100% and then nothing
+    else until the job is cancelled. It never reports the browser installed,
+    and it never starts Firefox. For example, in run 37910971320, shard 1/3
+    (=garm-xpn12jc4r9z0=):
+
+    #+begin_src text
+    14:41:23Z Downloading Chrome for Testing 147.0.7727.15 (playwright chromium v1217) from https://cdn.playwright.dev/builds/cft/147.0.7727.15/win64/chrome-win64.zip
+    14:41:38Z |■■■■...■■■■| 100% of 179.4 MiB
+    16:19:53Z ##[error]The operation was canceled.
+    #+end_src
+
+    Run 37715097462, shard 2/3, is the same: 100% at 13:42:51, then silence
+    until it was cancelled. Run 37990125576, shard 1/3, sat in this step until
+    its 240-minute timeout on 2026-10-10.
+  - *Yarn cannot resolve the registry.* In run 37357015580, shards 2/3 and 3/3
+    (=garm-swwzq3vbkcmm=, =garm-s9nvbotry6j0=), the install retries for about
+    8 minutes and then fails:
+
+    #+begin_src text
+    ➤ YN0001: RequestError: getaddrinfo ENOTFOUND registry.yarnpkg.com
+    ➤ YN0000: · Failed with errors in 8m 21s
+    ##[error]Process completed with exit code 1.
+    #+end_src
+
+    The other yarn-step endings are cancellations, most of them at the timeout.
+
+  The lane is =continue-on-error: true=, so none of this turns a run red.
+
+* Expected
+
+  =test-rust-windows= is the only CI lane that runs the =loop-modes-e2e=
+  matrix. The Linux and macOS lanes run =just test-rust-unit-shard=, which is
+  =--lib= only. The matrix includes the review-isolation case added for M3 of
+  =milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org=
+  (=tests/e2e-tests/loop-modes/tests/review_isolated.rs=). That milestone states
+  the case's "first Windows execution is the lane's run on the =agents-to-dev=
+  promotion pull request that carries it". =agents= itself runs no CI under the
+  branching policy (=metacraft-dev-guidelines/policies/branching-policy.md=,
+  "=agents= Has No CI: Local Gates Only"). The promotion pull request's Windows
+  lane therefore has to be able to finish. In the period sampled it never
+  could, so no Windows test has a recent result.
+
+* Evidence
+
+  Gathered read-only with =gh=:
+
+  #+begin_src sh
+  gh run list --workflow ci.yml --limit 80 --json databaseId,createdAt,headBranch,status,conclusion
+  # for each run:
+  gh api "repos/agent-harbor/agent-harbor/actions/runs/$RUN/jobs?per_page=100" \
+    --jq '.jobs[] | select(.name|test("windows-x64 \\(")) | ...steps...'
+  gh run view --job 113760474669 --log   # run 37910971320 shard 1, the Playwright hang
+  gh run view --job 113109878233 --log   # run 37715097462 shard 2, the same
+  gh run view --job 111922422754 --log   # run 37357015580 shard 2, ENOTFOUND
+  #+end_src
+
+  All runners involved are ephemeral =garm-*= Windows instances. I did not
+  establish why Playwright stops after the download. It could be the
+  extraction, antivirus scanning of the extracted tree, or the Firefox fetch
+  hanging silently. The log does not distinguish these, and the runners are
+  gone. The next step is to run the same command with =DEBUG=pw:install= on a
+  live =garm= Windows runner.
+
+* Suggested direction
+
+  Each of these, alone, would let the shards reach their tests:
+
+  - Give "Install Playwright browsers" a step-level =timeout-minutes= well under
+    the job's 240. A hang then costs minutes, not the shard.
+  - Install only the browsers the Windows Rust shards use, or cache
+    =%LOCALAPPDATA%\ms-playwright= keyed by the Playwright version, so a warm
+    runner never downloads.
+  - Give =yarn install= a step timeout and a retry. Check whether the =garm=
+    Windows image's DNS resolver is the cause, since the same lookup works on
+    the other lanes.
+
+  Separately, a lane that is =continue-on-error= and has not produced a result
+  in two weeks should be reported somewhere a reader of the run will see it.
+
+* Related
+
+  - =issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org=:
+    a different runner pool failing in the same =yarn install= step, also on
+    ephemeral =garm= runners.
+  - =milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org=
+    M3, whose Windows coverage depends on this lane.
