@@ -45,6 +45,15 @@
 //! one. If no machinery is attached (bare-deps deployments) the M1 minimal
 //! behavior remains available; production machinery failures are never hidden
 //! by that bridge.
+//!
+//! # Test doubles
+//!
+//! Controller doubles make transport acknowledgement, refusal, uncertainty and
+//! resume races deterministic without starting an unrelated provider. Observer
+//! recorders inspect publication; the transition-after-read store delegates to
+//! real SQLite while injecting the specific status race under test. SQLite,
+//! durable inbox finalization and history projection remain real. The editor's
+//! official scenario acceptance covers the actual provider process.
 
 use std::collections::HashMap;
 use std::sync::{
@@ -90,6 +99,62 @@ const RESUME_PROMPT_REGISTRATION_POLL: Duration = Duration::from_millis(10);
 const LIVE_DELIVERY_CLAIM_TTL_SECS: i64 = 30;
 const LIVE_DELIVERY_ORDER_TIMEOUT: Duration = Duration::from_secs(35);
 const LIVE_DELIVERY_ORDER_POLL: Duration = Duration::from_millis(10);
+
+/// Shared REST/ACP admission accounting. Initial task input and legacy history
+/// retain their original accounting; typed follow-ups are identified by their
+/// delivered host journal operation, never by matching message text. This avoids
+/// counting the separately recorded initial UserInput twice while counting two
+/// identical follow-ups separately and an operation retry only once.
+pub(crate) async fn current_context_chars(
+    session_store: &Arc<dyn SessionStore>,
+    session_id: &str,
+    session: &ah_rest_api_contract::Session,
+) -> ServerResult<usize> {
+    let mut total = session.task.prompt.chars().count();
+    if let Ok(events) = session_store.get_session_events(session_id).await {
+        for event in events {
+            if let SessionEvent::Log(log) = event {
+                let message = String::from_utf8_lossy(&log.message);
+                if let Some(legacy_input) = message.strip_prefix("user: ") {
+                    total += legacy_input.chars().count();
+                }
+            }
+        }
+    }
+    let org_id = session
+        .org_id
+        .clone()
+        .unwrap_or_else(|| TenantContext::default().org_id().as_str().to_string());
+    if let Some(store) = session_store.session_delivery_store(&org_id) {
+        for operation in store
+            .list_delivered_for_session(session_id, &org_id)
+            .await
+            .map_err(|error| ServerError::Internal(format!("read delivered context: {error}")))?
+        {
+            // durable_events appends the actual host-owned prompt last, after
+            // lifecycle/attribution records. Those other records are not turns.
+            if let Some(event) = operation.events.last().filter(|event| event.kind == "user_input")
+            {
+                let typed =
+                    serde_json::from_str::<SessionEvent>(&event.payload).map_err(|error| {
+                        ServerError::Internal(format!("decode delivered human context: {error}"))
+                    })?;
+                let SessionEvent::UserInput(input) = typed else {
+                    return Err(ServerError::Internal(
+                        "delivered human context has a different event type".into(),
+                    ));
+                };
+                if input.content != operation.message.as_bytes() {
+                    return Err(ServerError::Internal(
+                        "delivered human context differs from its immutable prompt".into(),
+                    ));
+                }
+                total += operation.message.chars().count();
+            }
+        }
+    }
+    Ok(total)
+}
 
 type DeliveryProjectionLockMap = tokio::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>;
 
@@ -432,6 +497,7 @@ pub struct RestSessionInbox {
     recording: RecordingLifecycleSink,
     context_events: Arc<Vec<SessionEvent>>,
     history_actor: &'static str,
+    human_input: bool,
     completion: SessionDeliveryCompletion,
     idempotency_key: String,
     claim_owner: String,
@@ -450,6 +516,7 @@ struct RestSessionInboxConfig {
     recording: RecordingLifecycleSink,
     context_events: Vec<SessionEvent>,
     history_actor: &'static str,
+    human_input: bool,
     completion: SessionDeliveryCompletion,
     idempotency_key: String,
 }
@@ -463,6 +530,7 @@ impl RestSessionInbox {
             recording,
             context_events,
             history_actor,
+            human_input,
             completion,
             idempotency_key,
         } = config;
@@ -473,6 +541,7 @@ impl RestSessionInbox {
             recording,
             context_events: Arc::new(context_events),
             history_actor,
+            human_input,
             completion,
             idempotency_key,
             claim_owner: format!("rest-delivery-{}", uuid::Uuid::new_v4()),
@@ -492,12 +561,26 @@ impl RestSessionInbox {
     fn durable_events(&self, message: &str) -> RunningAgentResult<Vec<DurableDeliveryEvent>> {
         let mut events = self.recording.captured();
         events.extend(self.context_events.iter().cloned());
-        events.push(SessionEvent::log(
-            SessionLogLevel::Info,
-            format!("{}: {message}", self.history_actor),
-            None,
-            chrono::Utc::now().timestamp_millis().max(0) as u64,
-        ));
+        let timestamp = chrono::Utc::now().timestamp_millis().max(0) as u64;
+        // The host journal owns delivered input exactly once. Human prompts
+        // must retain their role, matching initial task input; a presentation
+        // prefix on a Log would make REST consumers treat them as assistant text.
+        events.push(if self.human_input {
+            SessionEvent::user_input(
+                message.to_owned(),
+                "text",
+                None,
+                Some("user".into()),
+                timestamp,
+            )
+        } else {
+            SessionEvent::log(
+                SessionLogLevel::Info,
+                format!("{}: {message}", self.history_actor),
+                None,
+                timestamp,
+            )
+        });
         events
             .into_iter()
             .map(|event| {
@@ -2375,6 +2458,10 @@ async fn deliver_to_session_as_inner(
         recording: recording.clone(),
         context_events,
         history_actor,
+        human_input: matches!(
+            from.as_ref().map(Participant::deliverer).unwrap_or(deliverer),
+            SessionDeliverer::Human
+        ),
         completion,
         idempotency_key,
     });
@@ -2743,6 +2830,7 @@ pub async fn deliver_manager_decision(
         recording: lifecycle.clone(),
         context_events: Vec::new(),
         history_actor: "manager",
+        human_input: false,
         completion: completion.clone(),
         idempotency_key: session_delivery_idempotency_key(
             "",
@@ -3109,6 +3197,363 @@ mod tests {
             .await
             .expect("set delivery test status");
         (store, session_id)
+    }
+
+    #[tokio::test]
+    async fn typed_context_accounting_uses_delivered_identity_and_read_only_scope() {
+        let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+        let session = store.get_session(&session_id).await.unwrap().unwrap().session;
+        let initial = session.task.prompt.clone();
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::user_input(initial.clone(), "text", None, Some("user".into()), 1),
+            )
+            .await
+            .expect("record initial typed input");
+        assert_eq!(
+            current_context_chars(&store, &session_id, &session).await.unwrap(),
+            initial.chars().count(),
+            "the initial typed recording is already represented by task.prompt"
+        );
+        let controller = Arc::new(DeliveryRecordingController::default());
+        let ids = [
+            format!("same-text-a-{}", uuid::Uuid::new_v4()),
+            format!("same-text-b-{}", uuid::Uuid::new_v4()),
+        ];
+        for id in [&ids[0], &ids[1], &ids[0]] {
+            deliver_prompt_operation(
+                store.clone(),
+                Some(controller.clone()),
+                PromptDeliveryRequest {
+                    session_id: &session_id,
+                    liveness_status: SessionStatus::Running,
+                    message: &initial,
+                    deliverer: SessionDeliverer::Human,
+                    from: None,
+                    operation_id: id.clone(),
+                    idempotency_key: "identical input".into(),
+                },
+            )
+            .await
+            .expect("deliver two same-text turns and retry the first");
+        }
+        assert_eq!(
+            current_context_chars(&store, &session_id, &session).await.unwrap(),
+            3 * initial.chars().count(),
+            "both same-text follow-ups count, stable retry and initial recording do not count twice"
+        );
+        assert_eq!(controller.injected.lock().unwrap().len(), 2);
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "user: archived input".into(),
+                    None,
+                    2,
+                ),
+            )
+            .await
+            .unwrap();
+        store
+            .add_session_event(
+                &session_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "manager: retained manager event".into(),
+                    None,
+                    3,
+                ),
+            )
+            .await
+            .unwrap();
+        let expected = 3 * initial.chars().count() + "archived input".chars().count();
+        assert_eq!(
+            current_context_chars(&store, &session_id, &session).await.unwrap(),
+            expected,
+            "legacy user history remains counted and manager history remains excluded"
+        );
+
+        let pool = store.session_delivery_pool().expect("real SQLite pool");
+        let journal = SessionDeliveryStore::new(&pool);
+        let org_id = TenantContext::default().org_id().as_str().to_string();
+        assert_eq!(
+            journal.list_delivered_for_session(&session_id, &org_id).await.unwrap().len(),
+            2
+        );
+        assert!(
+            journal
+                .list_delivered_for_session(&session_id, "different-org")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            journal
+                .list_delivered_for_session("different-session", &org_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let pending_id = format!("expired-context-{}", uuid::Uuid::new_v4());
+        journal
+            .enqueue_claimed(
+                &NewSessionDelivery {
+                    operation_id: pending_id.clone(),
+                    session_id: session_id.clone(),
+                    org_id: org_id.clone(),
+                    message: "not delivered".into(),
+                    idempotency_key: "expired context control".into(),
+                    events: vec![],
+                    completion: SessionDeliveryCompletion::Direct,
+                },
+                "context-read-control",
+                30,
+            )
+            .await
+            .expect("create actual claimed row");
+        sqlx::query("UPDATE session_delivery_operations SET claim_deadline = '1970-01-01 00:00:00' WHERE operation_id = ?")
+            .bind(&pending_id).execute(&pool).await.unwrap();
+        let before = journal.get(&pending_id).await.unwrap().unwrap();
+        assert_eq!(before.state, SessionDeliveryState::Claimed);
+        assert_eq!(
+            current_context_chars(&store, &session_id, &session).await.unwrap(),
+            expected,
+            "an unacknowledged input cannot consume delivered context"
+        );
+        let after = journal.get(&pending_id).await.unwrap().unwrap();
+        assert_eq!(
+            after.state, before.state,
+            "context read cannot recover or reject an expired claim"
+        );
+        assert_eq!(after.claim_owner, before.claim_owner);
+        assert_eq!(after.claim_deadline, before.claim_deadline);
+        assert_eq!(after.attempt, before.attempt);
+        for payload in [
+            "not JSON".to_string(),
+            serde_json::to_string(&SessionEvent::status(SessionStatus::Running, 1)).unwrap(),
+            serde_json::to_string(&SessionEvent::user_input(
+                "different immutable content".into(),
+                "text",
+                None,
+                None,
+                1,
+            ))
+            .unwrap(),
+        ] {
+            let corrupt = serde_json::to_string(&vec![DurableDeliveryEvent {
+                kind: "user_input".into(),
+                payload,
+            }])
+            .unwrap();
+            sqlx::query(
+                "UPDATE session_delivery_operations SET events_json = ? WHERE operation_id = ?",
+            )
+            .bind(corrupt)
+            .bind(&ids[0])
+            .execute(&pool)
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    current_context_chars(&store, &session_id, &session).await,
+                    Err(ServerError::Internal(_))
+                ),
+                "invalid typed delivered history must fail admission accounting rather than be excluded"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn human_prompt_history_is_typed_once_across_retry_and_cold_restart() {
+        let log = FailureLog::new("human-prompt-typed-history-retry-restart");
+        let temp = tempfile::tempdir().expect("create real SQLite fixture");
+        let database_url = format!("sqlite:{}", temp.path().join("history.sqlite").display());
+        let operation_id = format!("typed-human-{}", uuid::Uuid::new_v4());
+        let message = "A follow-up\nwith unchanged human context";
+        let assistant = SessionEvent::log(
+            SessionLogLevel::Info,
+            "user: is a legitimate prefix in this assistant explanation".into(),
+            None,
+            1,
+        );
+        let controller = Arc::new(DeliveryRecordingController::default());
+        let session_id;
+        let original_history;
+        {
+            let db = Arc::new(
+                Database::open(&database_url, &PoolConfig::default())
+                    .await
+                    .expect("open file SQLite"),
+            );
+            let store: Arc<dyn SessionStore> = Arc::new(DatabaseSessionStore::new(db.clone()));
+            session_id = store
+                .create_session(&resume_test_request())
+                .await
+                .expect("create real session")
+                .pop()
+                .expect("session id");
+            let mut session = store.get_session(&session_id).await.expect("load session").unwrap();
+            session.session.status = SessionStatus::Running;
+            store.update_session(&session_id, &session).await.expect("persist live status");
+            store
+                .add_session_event(&session_id, assistant.clone())
+                .await
+                .expect("record assistant prose");
+            for _ in 0..2 {
+                deliver_prompt_operation(
+                    store.clone(),
+                    Some(controller.clone()),
+                    PromptDeliveryRequest {
+                        session_id: &session_id,
+                        liveness_status: SessionStatus::Running,
+                        message,
+                        deliverer: SessionDeliverer::Human,
+                        from: None,
+                        operation_id: operation_id.clone(),
+                        idempotency_key: "exact human payload".into(),
+                    },
+                )
+                .await
+                .expect("deliver or replay exact stable human operation");
+            }
+            let operation = SessionDeliveryStore::new(db.pool())
+                .get(&operation_id)
+                .await
+                .expect("load journal")
+                .expect("journal row");
+            assert_eq!(operation.state, SessionDeliveryState::Delivered);
+            assert!(operation.projection_completed_at.is_some());
+            assert_eq!(operation.events.len(), 1);
+            assert_eq!(operation.events[0].kind, "user_input");
+            let org_id = TenantContext::default().org_id().as_str().to_string();
+            let scoped = SessionDeliveryStore::for_database(db.as_ref(), &org_id);
+            assert_eq!(
+                scoped.list_delivered_for_session(&session_id, &org_id).await.unwrap().len(),
+                1
+            );
+            assert!(
+                matches!(
+                    scoped.list_delivered_for_session(&session_id, "different-org").await,
+                    Err(SessionDeliveryStoreError::Invalid(_))
+                ),
+                "request scope cannot be overridden by a query argument"
+            );
+            original_history =
+                store.get_session_events(&session_id).await.expect("load projected history");
+            log.record(format!(
+                "journal={operation:?} history={original_history:?}"
+            ));
+            db.pool().close().await;
+        }
+        let db = Arc::new(
+            Database::open(&database_url, &PoolConfig::default())
+                .await
+                .expect("reopen SQLite"),
+        );
+        let store: Arc<dyn SessionStore> = Arc::new(DatabaseSessionStore::new(db.clone()));
+        deliver_prompt_operation(
+            store.clone(),
+            Some(controller.clone()),
+            PromptDeliveryRequest {
+                session_id: &session_id,
+                liveness_status: SessionStatus::Running,
+                message,
+                deliverer: SessionDeliverer::Human,
+                from: None,
+                operation_id,
+                idempotency_key: "exact human payload".into(),
+            },
+        )
+        .await
+        .expect("cold replay must not redispatch");
+        let history = store.get_session_events(&session_id).await.expect("cold history");
+        assert_eq!(
+            history, original_history,
+            "cold exact replay cannot append or change roles"
+        );
+        let inputs: Vec<_> = history
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::UserInput(input) => Some(input),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            inputs.len(),
+            1,
+            "host journal projects exactly one actual delivered human input"
+        );
+        assert_eq!(inputs[0].content, message.as_bytes());
+        assert_eq!(inputs[0].input_type, b"text");
+        assert_eq!(inputs[0].user_name.as_deref(), Some(b"user".as_slice()));
+        assert_eq!(inputs[0].user_id, None);
+        assert_eq!(
+            history.iter().filter(|event| **event == assistant).count(),
+            1,
+            "legitimate assistant text starting user: must stay intact"
+        );
+        assert!(
+            !history.iter().any(|event| matches!(event, SessionEvent::Log(entry)
+            if entry.message == format!("user: {message}").as_bytes())),
+            "human delivery cannot masquerade as assistant output"
+        );
+        assert_eq!(
+            *controller.injected.lock().expect("real delivery boundary records"),
+            vec![(session_id, message.to_string())],
+            "stable retries must not resend a turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn nonhuman_delivery_retains_log_and_participant_role_precedence() {
+        let mut peer = Participant::from_deliverer(SessionDeliverer::System);
+        peer.kind = ah_rest_api_contract::ParticipantKind::PeerAgent;
+        for (deliverer, participant, human) in [
+            (SessionDeliverer::Manager, None, false),
+            (SessionDeliverer::System, None, false),
+            (SessionDeliverer::Human, Some(peer), false),
+            (
+                SessionDeliverer::System,
+                Some(Participant::from_deliverer(SessionDeliverer::Human)),
+                true,
+            ),
+        ] {
+            let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
+            let controller = Arc::new(DeliveryRecordingController::default());
+            deliver_to_session_as(
+                store.clone(),
+                Some(controller.clone()),
+                None,
+                &session_id,
+                SessionStatus::Running,
+                "role precedence control",
+                deliverer,
+                participant,
+            )
+            .await
+            .expect("deliver actual journal operation");
+            let delivered = controller.injected.lock().expect("controller records")[0].1.clone();
+            let history = store.get_session_events(&session_id).await.expect("projected history");
+            let inputs: Vec<_> = history
+                .iter()
+                .filter_map(|event| match event {
+                    SessionEvent::UserInput(input) => Some(input),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(inputs.len(), usize::from(human));
+            if human {
+                assert_eq!(inputs[0].content, delivered.as_bytes());
+            } else {
+                assert!(
+                    history.iter().any(|event| matches!(event, SessionEvent::Log(entry)
+                    if entry.message == format!("user: {delivered}").as_bytes())),
+                    "existing nonhuman journal payload must remain unchanged"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -3675,6 +4120,7 @@ mod tests {
                 recording: RecordingLifecycleSink::new(),
                 context_events: vec![context_event],
                 history_actor: "user",
+                human_input: true,
                 completion: completion.clone(),
                 idempotency_key: "feedback retry exact payload".to_string(),
             })
@@ -4067,6 +4513,7 @@ mod tests {
             recording: RecordingLifecycleSink::new(),
             context_events: Vec::new(),
             history_actor: "user",
+            human_input: true,
             completion: SessionDeliveryCompletion::Direct,
             idempotency_key: "direct:owned live request".to_string(),
         });
@@ -4449,6 +4896,7 @@ mod tests {
             recording: RecordingLifecycleSink::new(),
             context_events: Vec::new(),
             history_actor: "user",
+            human_input: true,
             completion: SessionDeliveryCompletion::Direct,
             idempotency_key: "late live status exact payload".to_string(),
         });
@@ -4733,6 +5181,10 @@ mod tests {
                     if String::from_utf8_lossy(&entry.message)
                         .contains("must not disappear during materialization")
             )));
+            assert!(
+                events.iter().all(|event| !matches!(event, SessionEvent::UserInput(input)
+                if input.content == b"must not disappear during materialization"))
+            );
         }
     }
 
@@ -4780,6 +5232,10 @@ mod tests {
                 if String::from_utf8_lossy(&entry.message)
                     .contains("must not be lost after resume")
         )));
+        assert!(
+            events.iter().all(|event| !matches!(event, SessionEvent::UserInput(input)
+            if input.content == b"must not be lost after resume"))
+        );
     }
 
     #[tokio::test]

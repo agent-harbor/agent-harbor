@@ -864,6 +864,13 @@ pub fn reconstruct_timeline(ctx: &ResumeContext) -> ObservedEventTimeline {
 fn rest_event_to_observed(event: &RestSessionEvent, idx: usize) -> Option<ObservedEvent> {
     let id = format!("ahr-{idx}");
     match event {
+        RestSessionEvent::UserInput(input) => Some(ObservedEvent::new(
+            id,
+            ObservedEventKind::UserMessage {
+                content: String::from_utf8_lossy(&input.content).into_owned(),
+            },
+            0,
+        )),
         RestSessionEvent::Log(log) => {
             let text = String::from_utf8_lossy(&log.message).to_string();
             // The unified-delivery path records delivered user messages as
