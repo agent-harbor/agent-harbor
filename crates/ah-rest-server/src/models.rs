@@ -201,6 +201,9 @@ fn session_event_key(event: &SessionEvent) -> Option<String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalSession {
     pub session: Session,
+    /// Direct REST session output. None retains legacy/task single-turn launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<OutputConfig>,
     pub logs: Vec<LogEntry>,
     pub events: Vec<SessionEvent>,
     /// Observed event timeline for session forking support.
@@ -224,6 +227,10 @@ pub struct InternalSession {
 }
 
 impl InternalSession {
+    pub fn non_interactive(&self) -> bool {
+        self.output.map_or(true, |output| output.non_interactive)
+    }
+
     /// Creation timestamp of the wrapped contract session.
     ///
     /// `created_at`/`updated_at` used to be duplicated on `InternalSession`
@@ -359,6 +366,7 @@ fn retain_persisted_starting_point_build(
 
 #[derive(Debug, Default)]
 struct PersistedSessionRuntimeParts {
+    output: Option<OutputConfig>,
     runtime: Option<RuntimeConfig>,
     workspace: Option<WorkspaceInfo>,
     sandbox: Option<SandboxConfig>,
@@ -375,10 +383,17 @@ fn default_runtime_config() -> RuntimeConfig {
     }
 }
 
-fn persisted_runtime_config_json(session: &Session) -> String {
+fn persisted_runtime_config_json(internal: &InternalSession) -> String {
+    let session = &internal.session;
     let mut value =
         serde_json::to_value(&session.runtime).unwrap_or_else(|_| serde_json::json!({}));
     if let serde_json::Value::Object(map) = &mut value {
+        if let Some(output) = internal.output {
+            map.insert(
+                "output".to_string(),
+                serde_json::to_value(output).expect("typed output"),
+            );
+        }
         map.insert(
             "runtime".to_string(),
             serde_json::to_value(&session.runtime).unwrap_or(serde_json::Value::Null),
@@ -442,7 +457,11 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         serde_json::from_value::<StartingPointSelection>(selection.clone()).ok()
     });
 
+    let output = value
+        .get("output")
+        .and_then(|output| serde_json::from_value::<OutputConfig>(output.clone()).ok());
     PersistedSessionRuntimeParts {
+        output,
         runtime,
         workspace,
         sandbox,
@@ -1082,6 +1101,7 @@ impl SessionStore for InMemorySessionStore {
                     logs: vec![],
                     events: vec![status_event.clone()],
                     observed_timeline: None, // Timeline is populated when command tracing is enabled
+                    output: None,
                     fleet_assignment: None,
                 };
 
@@ -1836,7 +1856,7 @@ impl DatabaseSessionStore {
             started_at: session.session.started_at.unwrap_or_else(Utc::now).to_rfc3339(),
             ended_at: session.session.ended_at.map(|dt| dt.to_rfc3339()),
             agent_config: Some(serde_json::to_string(&session.session.agent)?),
-            runtime_config: Some(persisted_runtime_config_json(&session.session)),
+            runtime_config: Some(persisted_runtime_config_json(session)),
             // Encoded by the SHARED helper, so a session the REST server
             // persists and a session `ah review`'s registrar writes carry the
             // same shape in the one ledger that serves `ah session`.
@@ -2040,7 +2060,8 @@ impl DatabaseSessionStore {
             logs: vec![],            // TODO: Implement log storage
             events: vec![],          // TODO: Implement event storage
             observed_timeline: None, // Timeline is populated when command tracing is enabled
-            fleet_assignment: None,  // Populated by task handler when fleet config is provided
+            output: persisted.output,
+            fleet_assignment: None, // Populated by task handler when fleet config is provided
         }
     }
 
@@ -2048,6 +2069,7 @@ impl DatabaseSessionStore {
         mut cached: InternalSession,
         persisted: InternalSession,
     ) -> InternalSession {
+        cached.output = persisted.output;
         cached.session.status = persisted.session.status;
         cached.session.started_at = persisted.session.started_at.or(cached.session.started_at);
         cached.session.ended_at = persisted.session.ended_at;
@@ -2892,6 +2914,7 @@ impl SessionStore for DatabaseSessionStore {
                     logs: vec![],
                     events: vec![status_event.clone()],
                     observed_timeline: None,
+                    output: None,
                     fleet_assignment: None,
                 };
                 tracing::debug!(
@@ -2899,7 +2922,7 @@ impl SessionStore for DatabaseSessionStore {
                     snapshot_provider = %internal_session.session.workspace.snapshot_provider,
                     "create_session: caching session with snapshot_provider"
                 );
-                let runtime_config_json = persisted_runtime_config_json(&internal_session.session);
+                let runtime_config_json = persisted_runtime_config_json(&internal_session);
                 // Publish the authoritative nullable team scope before the
                 // cache row. A concurrent team-scoped list can therefore never
                 // observe a team-owned session as an unscoped cache-only row.
@@ -4401,6 +4424,73 @@ mod tests {
             .collect()
     }
 
+    // Real file-backed SQLite and production store/cache/reload. No store,
+    // filesystem, database, configuration or wait result is substituted.
+    #[tokio::test]
+    async fn session_output_survives_durable_reload_cache_and_legacy_absence() -> anyhow::Result<()>
+    {
+        use sqlx::Row;
+        let directory = tempfile::tempdir()?;
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            directory.path().join("output.sqlite").display()
+        );
+        let db = Arc::new(Database::open(&url, &Default::default()).await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let id = store.create_session(&test_request(None)).await?.pop().expect("task session");
+        let mut session = store.get_session(&id).await?.expect("task session");
+        assert_eq!(
+            session.output, None,
+            "task creation keeps its legacy one-turn mode"
+        );
+        assert!(session.non_interactive());
+        for output in [
+            Some(OutputConfig::default()),
+            Some(OutputConfig {
+                non_interactive: true,
+                format: OutputFormatConfig::StreamJson,
+                flavor: OutputFlavorConfig::Ah,
+            }),
+            None,
+        ] {
+            session.output = output;
+            // Write through another real store, leaving this store's previous
+            // cache intact until its next read reconciles the durable value.
+            let writer = DatabaseSessionStore::new(Arc::clone(&db));
+            writer.update_session(&id, &session).await?;
+            let row = sqlx::query("SELECT runtime_config FROM sessions WHERE id = ?")
+                .bind(&id)
+                .fetch_one(db.pool())
+                .await?;
+            let raw: String = row.try_get("runtime_config")?;
+            let value: serde_json::Value = serde_json::from_str(&raw)?;
+            assert_eq!(
+                value.get("output").cloned(),
+                output.map(|mode| serde_json::to_value(mode).unwrap())
+            );
+            // A new database connection and empty store cache must restore the
+            // real durable value, including non-default format/flavor and None.
+            let reopened = Arc::new(Database::open(&url, &Default::default()).await?);
+            let cold = DatabaseSessionStore::new(reopened);
+            let restored = cold.get_session(&id).await?.expect("durable session");
+            assert_eq!(restored.output, output);
+            assert_eq!(
+                restored.non_interactive(),
+                output.map_or(true, |mode| mode.non_interactive)
+            );
+            assert_eq!(
+                cold.get_session(&id).await?.expect("cached reload").output,
+                output
+            );
+            // Existing cache must also reconcile an authoritative durable change.
+            assert_eq!(
+                store.get_session(&id).await?.expect("merged cache").output,
+                output
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn batch_event_refresh_preserves_an_event_appended_after_the_snapshot() -> anyhow::Result<()> {
         let mut log = TestLog::new("batch-event-refresh-concurrent-append")?;
@@ -5662,6 +5752,7 @@ mod tests {
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: None,
+            output: None,
             fleet_assignment: None,
         };
         let launch_params = TaskLaunchParamsRecord {

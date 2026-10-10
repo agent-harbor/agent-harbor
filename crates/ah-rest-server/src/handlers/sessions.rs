@@ -2067,6 +2067,7 @@ fn legacy_internal_session_from_summary(
         logs: Vec::new(),
         events: Vec::new(),
         observed_timeline: None,
+        output: None,
         fleet_assignment: None,
     };
     reconcile_session_with_live_recorder_process(&mut internal.session);
@@ -2838,6 +2839,7 @@ pub async fn create_session(
     validate_create_session_acp_launch_command(&request, state.config.deployment_mode)?;
 
     // Use workspace path from the request
+    let output = request.output.unwrap_or_default();
     let workspace_path = request.workspace_path.clone();
     let task_id = request.task_id.clone();
 
@@ -2879,10 +2881,12 @@ pub async fn create_session(
     let runtime_config_json = {
         #[derive(serde::Serialize)]
         struct ExtendedRuntimeConfig {
+            output: OutputConfig,
             #[serde(skip_serializing_if = "Option::is_none")]
             sandbox: Option<SandboxConfig>,
         }
         let extended = ExtendedRuntimeConfig {
+            output,
             sandbox: request.sandbox.clone(),
         };
         Some(serde_json::to_string(&extended).map_err(|err| {
@@ -3053,6 +3057,7 @@ pub async fn create_session(
         logs: Vec::new(),
         events: Vec::new(),
         observed_timeline: None,
+        output: Some(output),
         fleet_assignment: None,
     };
     state
@@ -3998,6 +4003,7 @@ async fn create_session_branch_from_request(
         logs: vec![],
         events: vec![status_event],
         observed_timeline: None,
+        output: None,
         fleet_assignment: None,
     };
 
@@ -11750,6 +11756,7 @@ mod tests {
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: Some(timeline),
+            output: None,
             fleet_assignment: None,
         };
         let snapshot = SnapshotMetadata {
@@ -11914,6 +11921,7 @@ mod tests {
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: None,
+            output: None,
             fleet_assignment: None,
         };
 
@@ -12061,6 +12069,7 @@ mod tests {
             logs: Vec::new(),
             events: Vec::new(),
             observed_timeline: None,
+            output: None,
             fleet_assignment: None,
         };
 
@@ -12396,6 +12405,7 @@ mod tests {
             logs: Vec::new(),
             events: vec![event.clone()],
             observed_timeline: None,
+            output: None,
             fleet_assignment: None,
         };
 

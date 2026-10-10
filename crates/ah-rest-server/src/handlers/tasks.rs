@@ -192,6 +192,7 @@ async fn create_hosted_byo_session(
         logs: Vec::new(),
         events: vec![SessionEvent::status(status, now.timestamp_millis() as u64)],
         observed_timeline: None,
+        output: None,
         fleet_assignment: None,
     };
 
@@ -544,6 +545,7 @@ async fn create_executor_startup_anchor_session(
         logs: vec![],
         events: vec![status_event],
         observed_timeline: None,
+        output: None,
         fleet_assignment: None,
     };
 
