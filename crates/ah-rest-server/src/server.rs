@@ -293,6 +293,17 @@ impl Server {
             dependency_tasks.push(surface_reaper.abort_handle());
         }
 
+        // Credential-Automation M24: spawn the login-request expiry sweeper. It
+        // ticks every ~30s and transitions overdue `pending` login requests to
+        // `expired` (past their `expires_at`), reaping each one's surface — so a
+        // stale pending request is never silently auto-resumed. Tests drive a
+        // single tick via `handlers::login::run_login_request_expiry_sweep_at`.
+        if start_unported_global_supervisors {
+            let expiry_sweeper =
+                crate::handlers::login::spawn_login_request_expiry_sweeper(state.clone());
+            dependency_tasks.push(expiry_sweeper.abort_handle());
+        }
+
         // Email-Channel M3: when an email dispatcher + per-row
         // resolver are wired, spawn the multi-tenant
         // `MailboxPollSupervisor`.  One worker per active install row
@@ -825,6 +836,18 @@ impl Server {
             .route(
                 "/credentials/:id/reset",
                 post(handlers::credentials::reset_credential),
+            )
+            // Blind vault-object relay (Credential-Automation M21): the open
+            // server is the target of `ah credentials sync`. Opaque ciphertext
+            // in/out, scoped to the caller's tenant; the server never decrypts.
+            .route(
+                "/vault/objects",
+                get(handlers::vault_objects::list_objects),
+            )
+            .route(
+                "/vault/objects/:id",
+                put(handlers::vault_objects::put_object)
+                    .get(handlers::vault_objects::get_object),
             )
             // General admin-gated config reload (EX15) — reload server
             // configuration without a restart, reporting per-subsystem effects.
@@ -3912,8 +3935,8 @@ mod tests {
         let server = Server::new(config).await.expect("construct production dependencies");
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            7,
-            "local Server::new must own the executor, durable-delivery recovery, four legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper), and scheduled runner"
+            8,
+            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), and scheduled runner"
         );
         let handles = server.dependency_tasks.handles.clone();
         assert!(
@@ -4053,8 +4076,8 @@ mod tests {
 
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            6,
-            "injected local state must own four legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper), the scheduled runner, and branch maintenance"
+            7,
+            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the scheduled runner, and branch maintenance"
         );
         let handles = server.dependency_tasks.handles.clone();
         let branch_handle = handles.last().expect("branch handle is registered last").clone();

@@ -558,6 +558,82 @@ pub fn spawn_login_surface_reaper() -> tokio::task::JoinHandle<()> {
     })
 }
 
+// ===========================================================================
+// Login-request expiry (Credential-Automation M24)
+// ===========================================================================
+
+/// How often the login-request expiry sweep runs.
+const LOGIN_REQUEST_EXPIRY_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One expiry pass: transition overdue `pending` login requests to `expired`
+/// (their `expires_at` is past `now`) and reap each one's surface, so a
+/// `LoginRequest` is a properly-managed resource rather than a `pending` row that
+/// lingers forever (a day-old pending request was being auto-resumed). Exposed as
+/// a seam so tests can drive a deterministic `now`. Returns the expired ids.
+///
+/// Tenant-scoped to the default tenant (the single-tenant/self-hosted case, where
+/// the reported bug lives). A cross-tenant global variant is a follow-up for the
+/// hosted multi-tenant deployment.
+pub async fn run_login_request_expiry_sweep_at(state: &AppState, now: String) -> Vec<String> {
+    let tenant = TenantContext::default();
+    let store = LoginRequestStore::new(state.db.as_ref(), &tenant);
+    let filter = LoginRequestFilter {
+        task_id: None,
+        session_id: None,
+        provider: None,
+        status: Some(DbLoginStatus::Pending),
+        limit: None,
+        offset: None,
+    };
+    let pending = match store.list(&filter).await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(error = %e, "login-request expiry sweep: list failed");
+            return Vec::new();
+        }
+    };
+    let mut expired = Vec::new();
+    for rec in pending {
+        let Some(exp) = rec.expires_at.as_deref() else {
+            continue; // no bound ⇒ never expires
+        };
+        // ISO-8601 UTC millisecond strings compare lexicographically = chronologically.
+        if exp >= now.as_str() {
+            continue;
+        }
+        let id_str = rec.id.0.to_string();
+        match store.transition(rec.id, DbLoginStatus::Expired).await {
+            Ok(_) => {
+                reap_login_surface(&id_str).await;
+                expired.push(id_str);
+            }
+            Err(e) => {
+                warn!(request_id = %id_str, error = %e, "login-request expiry: transition failed");
+            }
+        }
+    }
+    expired
+}
+
+/// Convenience wrapper using the current time.
+pub async fn run_login_request_expiry_sweep(state: &AppState) -> Vec<String> {
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    run_login_request_expiry_sweep_at(state, now).await
+}
+
+/// Spawn the login-request expiry sweeper (mirrors `spawn_login_surface_reaper`):
+/// ticks every `LOGIN_REQUEST_EXPIRY_TICK` and expires overdue pending requests.
+pub fn spawn_login_request_expiry_sweeper(state: AppState) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(LOGIN_REQUEST_EXPIRY_TICK);
+        ticker.tick().await; // skip the immediate first tick
+        loop {
+            ticker.tick().await;
+            let _ = run_login_request_expiry_sweep(&state).await;
+        }
+    })
+}
+
 /// POST /api/v1/login-requests/{id}/surface/heartbeat
 ///
 /// Viewer liveness ping (Login-Surface-Lifecycle). While the WebUI surface panel
