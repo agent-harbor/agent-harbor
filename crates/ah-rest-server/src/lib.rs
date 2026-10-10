@@ -116,6 +116,9 @@ pub mod switch_os_wiring;
 /// schedules, rather than a call stack in a Manager process that a restart
 /// loses.
 pub mod task_graph;
+/// Graph-Workflows GW1 — durable operations keyed by stable caller keys,
+/// shared by program mode and graph execution.
+pub mod task_operations;
 pub mod task_socket;
 /// Test-support: a real bound server plus a stand-in task controller.
 /// See [`test_harness`] for why this is in the crate rather than `tests/`.

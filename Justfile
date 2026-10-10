@@ -5854,9 +5854,25 @@ test-workflow-sdk:
 # `@ts-expect-error`, that reading a field a schema does not declare fails to
 # compile. A regression that widened a schema'd result back to `unknown` would
 # leave every runtime test green.
+#
+# The Python client (`python-libs/agent-harbor-sdk`) mirrors the same REST
+# surface, so it runs here too (`test-sdk-python`): a defect in one client's
+# contract handling is usually a defect in both, and a separate target that
+# nothing aggregated would never run in CI's `sdk` leg.
 test-sdk:
     cd js-libs/sdk && node ../../node_modules/vitest/vitest.mjs run
     cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
+    just test-sdk-python
+
+# Run the Python TaskOrchestrationSDK client tests.
+#
+# stdlib `unittest`, not pytest: the package has no dependencies and the dev
+# shell's python3 carries no pytest. `-m unittest` puts the package directory
+# on `sys.path`, which is how the tests import `agent_harbor` uninstalled.
+# Each test writes its own log under the system temp dir and prints the path
+# only when it fails.
+test-sdk-python:
+    cd python-libs/agent-harbor-sdk && python3 -m unittest discover -s tests -p 'test_*.py'
 
 # Run the @agent-harbor/embed-protocol suite (TPWI M11).
 #

@@ -84,14 +84,59 @@ const SDK_CAPABILITIES: &[&str] = &[
     // Windows build would land on Linux. A client that checks for this string
     // learns the difference; there is no other way to.
     "placement.requirements",
+    // Graph-Workflows GW1: durable operations keyed by stable caller keys.
+    // Which operation KINDS this server executes, and which contract versions
+    // it reads, are reported under `contracts` — a capability string says a
+    // route exists, the contract says what may be sent to it.
+    "startOperation",
+    "readOperation",
+    "listOperations",
+    "waitOperation",
+    "operationEvents",
+    "cancelOperation",
+    "resumeOperation",
 ];
+
+/// Capabilities only `{manager, supervisor}` may call
+/// (`Task-Orchestration-SDK.md` §"Authentication and scope").
+///
+/// `GET /sdk` OMITS them for every other role so a well-behaved wrapper never
+/// offers them. The omission is a convenience, not the boundary: the handlers
+/// enforce the gate on the wire regardless of what discovery said.
+const ROLE_GATED_CAPABILITIES: &[&str] = &[
+    "spawnSession",
+    "channels.notify",
+    "writeLoopState",
+    "putGraph",
+    "startOperation",
+    "cancelOperation",
+    "resumeOperation",
+];
+
+/// The roles the gated capabilities are open to.
+const ORCHESTRATING_ROLES: &[&str] = &["manager", "supervisor"];
+
+/// The capability list one caller may use: everything, minus the gated
+/// capabilities when the caller's role is not orchestrating.
+fn capabilities_for_role(role: &str) -> Vec<&'static str> {
+    let orchestrating = ORCHESTRATING_ROLES.contains(&role);
+    SDK_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|capability| orchestrating || !ROLE_GATED_CAPABILITIES.contains(capability))
+        .collect()
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SdkCapabilitiesResponse {
     version: &'static str,
     task_id: String,
-    capabilities: &'static [&'static str],
+    capabilities: Vec<&'static str>,
+    /// The wire contracts this server speaks and the operation kinds it can
+    /// execute — what a client negotiates against before sending a request
+    /// (`Graph-Workflows.md` §"Shared operation API").
+    contracts: ah_rest_api_contract::workflow::SdkContracts,
     limits: SdkLimits,
 }
 
@@ -107,6 +152,10 @@ pub struct SdkLimits {
     memory_total_bytes: u64,
     graph_nodes: usize,
     graph_depth: usize,
+    /// The most durable operations one task may hold.
+    operations: usize,
+    /// The longest one `waitOperation` call holds the request open.
+    operation_wait_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -208,6 +257,15 @@ pub struct SpawnSubSessionRequest {
     /// such slot, and when the task declared no envelope at all.
     #[serde(default)]
     pub(crate) launch_slot: Option<String>,
+    /// Labels only the SERVER may set, applied after the caller's labels have
+    /// had every server-owned key stripped.
+    ///
+    /// Never read from the wire (`serde(skip)`): a spawner that could write a
+    /// server-owned label could plant, for example, the `sdk.operation` label a
+    /// recovering operation adopts by (`crate::task_operations`). Internal
+    /// callers — the operation dispatcher — set it directly.
+    #[serde(skip)]
+    pub(crate) server_labels: HashMap<String, String>,
 }
 
 /// The server-owned label naming the session whose workspace a continuation
@@ -266,6 +324,50 @@ impl SubSessionWorkingCopy {
 }
 
 impl SpawnSubSessionRequest {
+    /// The request a durable `session` operation dispatches
+    /// (`handlers::operations`).
+    ///
+    /// Built here because the fields are private to this module, and because
+    /// what an operation may NOT set is part of the envelope: no agent is named
+    /// (the tier or the task's own agent decides), no caller label survives
+    /// (`labels` is empty), and the operation's identity rides only in
+    /// `server_labels`, which nothing on the wire can write.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_operation(
+        role: String,
+        prompt: String,
+        parent_session_ids: Vec<String>,
+        metadata: Value,
+        timeout_minutes: Option<u64>,
+        output_schema: Option<Value>,
+        output_repair_attempts: Option<u32>,
+        requires: Vec<RequiredFeature>,
+        tier: Option<String>,
+        server_labels: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            role,
+            prompt,
+            agent: None,
+            parent_session_ids,
+            continues_from: None,
+            prompt_prefix: None,
+            labels: HashMap::new(),
+            metadata,
+            timeout_minutes,
+            output_schema,
+            output_repair_attempts,
+            requires,
+            tier,
+            // An operation works in the task's own workspace and takes no
+            // launch slot, like a graph node: both are a loop's choices.
+            working_copy: None,
+            workspace: None,
+            launch_slot: None,
+            server_labels,
+        }
+    }
+
     /// The prompt the spawned session actually receives.
     ///
     /// The WHOLE of what [`Self::prompt_prefix`] does, which is why it is one
@@ -405,13 +507,18 @@ pub async fn discover_sdk(
 ) -> ServerResult<Json<SdkCapabilitiesResponse>> {
     Ok(Json(SdkCapabilitiesResponse {
         version: SDK_VERSION,
+        capabilities: capabilities_for_role(&sdk.role),
         task_id: sdk.task_id,
-        capabilities: SDK_CAPABILITIES,
+        contracts: ah_rest_api_contract::workflow::sdk_contracts(
+            crate::handlers::operations::EXECUTABLE_KINDS,
+        ),
         limits: SdkLimits {
             memory_per_file_bytes: MEMORY_FILE_LIMIT_BYTES,
             memory_total_bytes: MEMORY_WORKSPACE_LIMIT_BYTES,
             graph_nodes: crate::task_graph::MAX_GRAPH_NODES,
             graph_depth: crate::task_graph::MAX_GRAPH_DEPTH,
+            operations: crate::task_operations::MAX_OPERATIONS_PER_TASK,
+            operation_wait_ms: crate::task_operations::MAX_WAIT_MILLIS,
         },
     }))
 }
@@ -809,6 +916,9 @@ pub(crate) async fn create_sub_session(
     labels.retain(|key, _| {
         !crate::output_schema::is_server_owned_label(key) && key != INHERITED_WORKSPACE_LABEL
     });
+    // Then the labels only the server sets (an operation's identity), which
+    // no caller could have written: they arrive through `server_labels`.
+    labels.extend(request.server_labels.clone());
 
     // The launch slot this session takes. Checked here against the envelope
     // stored on the task row, so a bad slot is the request's own refusal; the
@@ -1594,34 +1704,29 @@ async fn advance_graph(
     // through `task_budget_snapshot_for` — O(N + K·N) event-log loads for one
     // `advance_graph` pass. The per-admission re-read is load-bearing and stays;
     // the N inside each of them is not.
-    let observed_ids: Vec<String> = sessions.iter().map(|session| session.id.clone()).collect();
-    let mut observed_events = state
-        .session_store
-        .get_session_events_batch(&observed_ids)
+    let observed = observe_task_sessions(state, &sessions)
         .await
-        .unwrap_or_default();
-    let mut observed = HashMap::new();
-    for session in &sessions {
-        let mut status = session.status.clone();
-        if let Some(events) = observed_events.remove(&session.id) {
-            if let Some(latest) = crate::handlers::tasks::latest_session_status(&events) {
-                status = latest;
-            }
-        }
-        let result = if matches!(status, SessionStatus::Failed | SessionStatus::Cancelled) {
-            None
-        } else {
-            session
-                .task
-                .labels
-                .get(crate::output_schema::RESULT_LABEL)
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        };
-        observed.insert(
-            session.id.clone(),
-            crate::task_graph::ObservedSession { status, result },
-        );
-    }
+        .into_iter()
+        .map(|(session_id, execution)| {
+            // A failed or cancelled session supplies no result to the graph,
+            // whatever it recorded before it ended.
+            let result = if matches!(
+                execution.status,
+                SessionStatus::Failed | SessionStatus::Cancelled
+            ) {
+                None
+            } else {
+                execution.result
+            };
+            (
+                session_id,
+                crate::task_graph::ObservedSession {
+                    status: execution.status,
+                    result,
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
 
     // Loop: starting a node can complete nothing, but a node whose funding is
     // refused becomes `deferred` immediately, and its dependents have to see
@@ -1671,6 +1776,7 @@ async fn advance_graph(
                 working_copy: None,
                 workspace: None,
                 launch_slot: None,
+                server_labels: HashMap::new(),
             };
             match create_sub_session(state, tenant_ctx, task_id, request).await {
                 Ok(info) => {
@@ -1731,6 +1837,47 @@ async fn advance_graph(
     }
 
     Ok(before != serde_json::to_value(&*document).ok())
+}
+
+/// What every session of a task has got to, read with ONE batched event-log
+/// query.
+///
+/// Shared by the graph scheduler and the operation API so both read a
+/// session's status the same way: the latest status EVENT wins over the stored
+/// record, because the event log is what an executor writes and the record can
+/// lag it. A batch that cannot be read degrades to the stored statuses rather
+/// than failing the caller — the same reading `advance_graph` always had.
+pub(crate) async fn observe_task_sessions(
+    state: &AppState,
+    sessions: &[Session],
+) -> HashMap<String, crate::task_operations::ObservedExecution> {
+    let observed_ids: Vec<String> = sessions.iter().map(|session| session.id.clone()).collect();
+    let mut observed_events = state
+        .session_store
+        .get_session_events_batch(&observed_ids)
+        .await
+        .unwrap_or_default();
+    let mut observed = HashMap::with_capacity(sessions.len());
+    for session in sessions {
+        let mut status = session.status.clone();
+        if let Some(events) = observed_events.remove(&session.id) {
+            if let Some(latest) = crate::handlers::tasks::latest_session_status(&events) {
+                status = latest;
+            }
+        }
+        let labels = &session.task.labels;
+        observed.insert(
+            session.id.clone(),
+            crate::task_operations::ObservedExecution {
+                status,
+                result: labels
+                    .get(crate::output_schema::RESULT_LABEL)
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok()),
+                failure_reason: labels.get(crate::output_schema::FAILURE_REASON_LABEL).cloned(),
+            },
+        );
+    }
+    observed
 }
 
 /// `GET /api/v1/tasks/{id}/graph` — the plan, where it has got to, and the gate.
@@ -2632,7 +2779,7 @@ async fn task_team_scope(
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))
 }
 
-fn ensure_sdk_task(sdk: &SdkAuthContext, task_id: &str) -> ServerResult<()> {
+pub(crate) fn ensure_sdk_task(sdk: &SdkAuthContext, task_id: &str) -> ServerResult<()> {
     if sdk.task_id == task_id {
         Ok(())
     } else {
@@ -2666,7 +2813,7 @@ fn ensure_sdk_role(sdk: &SdkAuthContext, allowed: &[&str], capability: &str) -> 
     }
 }
 
-async fn task_record(
+pub(crate) async fn task_record(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
@@ -2678,7 +2825,10 @@ async fn task_record(
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))
 }
 
-fn task_workspace(task: &ah_local_db::TaskRecord, task_id: &str) -> ServerResult<PathBuf> {
+pub(crate) fn task_workspace(
+    task: &ah_local_db::TaskRecord,
+    task_id: &str,
+) -> ServerResult<PathBuf> {
     let Some(workspace) = task.workspace_path.as_ref() else {
         return Err(ServerError::BadRequest(format!(
             "Task {task_id} has no workspace path configured"
@@ -2687,7 +2837,7 @@ fn task_workspace(task: &ah_local_db::TaskRecord, task_id: &str) -> ServerResult
     Ok(PathBuf::from(workspace))
 }
 
-async fn task_sessions(
+pub(crate) async fn task_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
@@ -3101,7 +3251,7 @@ async fn read_loop_state_file(path: &FsPath) -> ServerResult<(Value, String)> {
 
 /// Atomically replace `path` with `bytes` (temp file + rename). The multi-step
 /// blocking fs work runs on a blocking thread so the async worker is not stalled.
-async fn write_atomic(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) async fn write_atomic(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
     let path = path.to_path_buf();
     let bytes = bytes.to_vec();
     tokio::task::spawn_blocking(move || write_atomic_blocking(&path, &bytes))
@@ -3621,6 +3771,7 @@ mod tests {
             working_copy: None,
             workspace: None,
             launch_slot: None,
+            server_labels: HashMap::new(),
         };
 
         let error = spawn_sub_session(
@@ -3738,6 +3889,7 @@ mod tests {
             working_copy: None,
             workspace: None,
             launch_slot: None,
+            server_labels: HashMap::new(),
         }
     }
 

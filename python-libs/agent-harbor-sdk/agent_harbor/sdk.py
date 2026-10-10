@@ -5,12 +5,13 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 from urllib.error import HTTPError
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 
 
@@ -55,6 +56,109 @@ class BudgetExhausted(SdkError):
         self.reserved = fields.get("reserved", 0)
         self.available = fields.get("available", 0)
         self.required = fields.get("required", 0)
+
+
+#: The operations contract version this SDK writes
+#: (`Graph-Workflows.md` §"Shared operation API").
+OPERATIONS_CONTRACT_VERSION = 1
+
+#: Every typed contract error code (`ContractErrorCode` in
+#: `crates/ah-rest-api-contract/src/workflow.rs`).
+CONTRACT_ERROR_CODES = frozenset(
+    {
+        "unsupported_contract_version",
+        "unsupported_operation_kind",
+        "invalid_operation",
+        "schema_invalid",
+        "input_schema_violation",
+        "output_schema_violation",
+        "output_missing",
+        "asset_unavailable",
+        "policy_violation",
+        "role_forbidden",
+        "operation_key_conflict",
+        "operation_not_found",
+        "precondition_failed",
+        "invalid_lifecycle_transition",
+        "session_not_adoptable",
+        "placement_unsatisfied",
+        "budget_exhausted",
+        "dispatch_failed",
+        "execution_failed",
+        "cancelled",
+        "operation_limit_exceeded",
+    }
+)
+
+_SETTLED_OPERATION_STATUSES = frozenset(
+    {"succeeded", "failed", "cancelled", "blocked", "deferred"}
+)
+
+#: Server-side wait per round trip when the caller set no deadline; the
+#: server's own default (`DEFAULT_WAIT_MILLIS` in
+#: `crates/ah-rest-server/src/task_operations.rs`).
+_DEFAULT_SERVER_WAIT_MS = 30_000
+#: The server clamps any longer wait to this (`MAX_WAIT_MILLIS`).
+_MAX_SERVER_WAIT_MS = 60_000
+#: The shortest interval between two wait requests for one unsettled
+#: operation. Matches the interval at which the server re-reads an operation
+#: while it holds a wait (`WAIT_POLL_INTERVAL`), so polling faster than this
+#: could not observe a settlement any sooner.
+_MIN_WAIT_ROUND_TRIP_S = 0.2
+
+
+class OperationRejected(SdkError):
+    """A typed refusal from the operation API.
+
+    Discriminate on ``code``, never on the message: ``role_forbidden`` and a
+    token-scope refusal are both 403 and call for different responses.
+    """
+
+    def __init__(self, message: str, status: int, detail: dict[str, Any]):
+        super().__init__(message, status, detail)
+        self.code = str(detail.get("error"))
+
+
+class UnsupportedContract(SdkError):
+    """The server does not speak this SDK's operations contract version, or
+    does not execute the operation kind asked for. Raised BEFORE anything is
+    sent, so nothing was recorded."""
+
+    def __init__(self, message: str, code: str, supported: list[Any]):
+        super().__init__(message, 0, {"error": code, "supported": supported})
+        self.code = code
+        self.supported = supported
+
+
+class OperationNotSucceeded(SdkError):
+    """``wait_operation`` settled on something other than ``succeeded``.
+
+    Failed, cancelled, blocked and deferred operations supply NO result; the
+    record (with its typed ``error``) rides on the exception.
+    """
+
+    def __init__(self, operation: dict[str, Any]):
+        error = operation.get("error") or {}
+        suffix = f": {error.get('error')}: {error.get('detail')}" if error else ""
+        super().__init__(
+            f"operation {operation.get('id')} ({operation.get('key')}) is "
+            f"{operation.get('status')}{suffix}",
+            0,
+            operation,
+        )
+        self.operation = operation
+
+
+class OperationWaitTimeout(SdkError):
+    """``wait_operation``'s own deadline passed before the operation settled."""
+
+    def __init__(self, operation: dict[str, Any]):
+        super().__init__(
+            f"operation {operation.get('id')} is still {operation.get('status')}",
+            0,
+            operation,
+        )
+        self.operation = operation
 
 
 @dataclass(frozen=True)
@@ -242,11 +346,168 @@ class TaskOrchestrationSDK:
         self.channels = ChannelClient(self)
         self.context_files = ContextFilesClient(self)
         self.feedback = FeedbackClient(self)
+        self._contracts: dict[str, Any] | None = None
 
     def discover(self) -> dict[str, Any]:
         capabilities = self.request("/sdk")
         self._task_id = str(capabilities["taskId"])
         return capabilities
+
+    def negotiate_contracts(self) -> dict[str, Any]:
+        """Confirm the server reads this SDK's operations contract version and
+        learn which operation kinds it executes. Cached after the first success.
+
+        Raises :class:`UnsupportedContract` against a server that does not
+        speak this version, including one that reports no ``contracts`` at all.
+        """
+        if self._contracts is not None:
+            return self._contracts
+        contracts = self.discover().get("contracts")
+        versions = list(((contracts or {}).get("operations") or {}).get("versions", []))
+        if not contracts or OPERATIONS_CONTRACT_VERSION not in versions:
+            raise UnsupportedContract(
+                f"the server does not speak operations contract "
+                f"{OPERATIONS_CONTRACT_VERSION} (it reads {versions or 'none'})",
+                "unsupported_contract_version",
+                versions,
+            )
+        self._contracts = contracts
+        return contracts
+
+    def start_operation(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Start a durable operation under a stable key, or get back the one
+        that key already names (``disposition == 'existing'``).
+
+        ``request`` is the wire body minus ``contractVersion`` (camelCase keys,
+        e.g. ``{"kind": "session", "key": "impl/M2", "role": ..., "prompt":
+        ...}``). The same key with different input raises
+        :class:`OperationRejected` ``operation_key_conflict``. A placement or
+        budget refusal does not raise: the operation is recorded
+        ``blocked``/``deferred`` and :meth:`resume_operation` re-attempts it.
+        """
+        contracts = self.negotiate_contracts()
+        kinds = list(contracts["operations"].get("kinds", []))
+        kind = request.get("kind")
+        if kind not in kinds:
+            raise UnsupportedContract(
+                f"the server does not execute {kind!r} operations (it executes {kinds})",
+                "unsupported_operation_kind",
+                kinds,
+            )
+        task_id = self.task_id()
+        return self.request(
+            f"/tasks/{quote(task_id, safe='')}/operations",
+            method="POST",
+            body={"contractVersion": OPERATIONS_CONTRACT_VERSION, **request},
+        )
+
+    def _operation_path(self, operation_id: str) -> str:
+        task_id = self.task_id()
+        return (
+            f"/tasks/{quote(task_id, safe='')}/operations/"
+            f"{quote(operation_id, safe='')}"
+        )
+
+    def read_operation(self, operation_id: str) -> dict[str, Any]:
+        return self.request(self._operation_path(operation_id))
+
+    def list_operations(
+        self, *, run_id: str | None = None, status: str | None = None
+    ) -> list[dict[str, Any]]:
+        task_id = self.task_id()
+        query = urlencode(
+            {
+                key: value
+                for key, value in (("runId", run_id), ("status", status))
+                if value is not None
+            }
+        )
+        suffix = f"?{query}" if query else ""
+        response = self.request(f"/tasks/{quote(task_id, safe='')}/operations{suffix}")
+        return list(response.get("operations", []))
+
+    def operation_events(self, operation_id: str) -> list[dict[str, Any]]:
+        response = self.request(f"{self._operation_path(operation_id)}/events")
+        return list(response.get("events", []))
+
+    def wait_operation_record(
+        self, operation_id: str, *, timeout: float | None = None
+    ) -> dict[str, Any]:
+        """Wait until the operation settles and return its SUCCEEDED record.
+
+        Raises :class:`OperationNotSucceeded` for any other settled status and
+        :class:`OperationWaitTimeout` when ``timeout`` (seconds) passes first.
+
+        Each round trip is a server-side long poll (``/wait?timeoutMs=``,
+        `Graph-Workflows.md` §"Shared operation API"), so the loop normally
+        issues one request per server wait. Two things keep it from spinning
+        when a round trip comes back early anyway — a short client socket
+        timeout that leaves almost no room for a server-side wait, or a server
+        that answers without holding the request: the requested wait is never
+        below half the socket timeout (until the caller's own deadline is
+        nearer than that), and an unsettled answer that arrives faster than
+        :data:`_MIN_WAIT_ROUND_TRIP_S` is followed by a client-side pause for
+        the rest of that interval. Neither ever runs past ``timeout``.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            started = time.monotonic()
+            remaining_ms = (
+                _DEFAULT_SERVER_WAIT_MS
+                if deadline is None
+                else max(0, int((deadline - started) * 1000))
+            )
+            wait_ms = min(remaining_ms, _MAX_SERVER_WAIT_MS, self._server_wait_budget_ms())
+            record = self.request(
+                f"{self._operation_path(operation_id)}/wait?timeoutMs={wait_ms}"
+            )
+            if record.get("status") in _SETTLED_OPERATION_STATUSES:
+                if record.get("status") != "succeeded":
+                    raise OperationNotSucceeded(record)
+                return record
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
+                raise OperationWaitTimeout(record)
+            # Pace an early answer so a non-holding server, or a socket budget
+            # of a few milliseconds, costs a handful of requests per second
+            # rather than as many as the connection can carry.
+            pause = _MIN_WAIT_ROUND_TRIP_S - (now - started)
+            if deadline is not None:
+                pause = min(pause, deadline - now)
+            if pause > 0:
+                time.sleep(pause)
+
+    def _server_wait_budget_ms(self) -> int:
+        """The longest server-side wait that still ends inside this client's
+        socket timeout, so a slow operation surfaces as an unsettled record
+        rather than a transport error.
+
+        One second of headroom is left for the round trip, but never more than
+        half the socket timeout, so the server always gets at least half of it
+        to hold the request. A flat one-second deduction made every client with
+        ``timeout <= 1`` ask for a zero-millisecond wait and poll as fast as the
+        server could answer.
+        """
+        socket_ms = int(self.timeout * 1000)
+        return socket_ms - min(1000, socket_ms // 2)
+
+    def wait_operation(self, operation_id: str, *, timeout: float | None = None) -> Any:
+        """Wait for the operation and return its VALIDATED result."""
+        return self.wait_operation_record(operation_id, timeout=timeout).get("result")
+
+    def cancel_operation(self, operation_id: str, etag: str = "*") -> dict[str, Any]:
+        return self.request(
+            f"{self._operation_path(operation_id)}/cancel",
+            method="POST",
+            headers={"If-Match": etag},
+        )
+
+    def resume_operation(self, operation_id: str, etag: str = "*") -> dict[str, Any]:
+        return self.request(
+            f"{self._operation_path(operation_id)}/resume",
+            method="POST",
+            headers={"If-Match": etag},
+        )
 
     def task_id(self) -> str:
         if self._task_id is None:
@@ -463,6 +724,16 @@ class TaskOrchestrationSDK:
         except HTTPError as error:
             detail = _decode_error_detail(error)
             message = _problem_detail(detail) or f"HTTP {error.code}"
+            # Typed contract refusals are matched on their code before the
+            # status-based mapping: a `role_forbidden` is a 403 that is not a
+            # token-scope violation, and the budget refusal below keeps its own
+            # richer type.
+            if _is_contract_error(detail) and not (
+                error.code == 429 and _is_budget_refusal(detail)
+            ):
+                raise OperationRejected(
+                    f"{detail['error']}: {detail['detail']}", error.code, detail
+                ) from error
             if error.code == 403:
                 raise SdkScopeViolation(message, error.code, detail) from error
             if error.code == 412:
@@ -478,6 +749,14 @@ class TaskOrchestrationSDK:
 
 def create_sdk(**options: Any) -> TaskOrchestrationSDK:
     return TaskOrchestrationSDK(**options)
+
+
+def _is_contract_error(detail: Any) -> bool:
+    return (
+        isinstance(detail, dict)
+        and detail.get("error") in CONTRACT_ERROR_CODES
+        and isinstance(detail.get("detail"), str)
+    )
 
 
 def _is_budget_refusal(detail: Any) -> bool:

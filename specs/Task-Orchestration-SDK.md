@@ -1540,6 +1540,11 @@ debugging any REST client.
 | `readGraph` / `putGraph`           | `GET/PUT /api/v1/tasks/{tid}/graph`                          | same as `spawnSession`, per node                                                                            |
 | `budget`                           | `GET  /api/v1/tasks/{tid}/budget`                            | —                                                                                                           |
 | `pipeline` / `parallel`            | none — client-side constructors over `putGraph`              | —                                                                                                           |
+| `startOperation`                   | `POST /api/v1/tasks/{tid}/operations`                        | same as `spawnSession` for a `session` operation                                                            |
+| `readOperation` / `listOperations` | `GET  /api/v1/tasks/{tid}/operations[/{opId}]`               | —                                                                                                           |
+| `waitOperation`                    | `GET  /api/v1/tasks/{tid}/operations/{opId}/wait`            | —                                                                                                           |
+| `operationEvents`                  | `GET  /api/v1/tasks/{tid}/operations/{opId}/events`          | —                                                                                                           |
+| `cancelOperation` / `resume…`      | `POST /api/v1/tasks/{tid}/operations/{opId}/{cancel,resume}` | —                                                                                                           |
 
 ## Capability discovery
 
@@ -1554,6 +1559,11 @@ caller whose role ∉ `{manager, supervisor}`, `spawnSession`,
 `capabilities`, so a well-behaved wrapper never offers them — but the
 server still enforces the gate on the wire (the discovery list is a
 convenience, not the boundary).
+
+The role filter is implemented in `handlers::sdk::capabilities_for_role`: a
+non-`{manager, supervisor}` token is not offered `spawnSession`,
+`channels.notify`, `writeLoopState`, `putGraph`, `startOperation`,
+`cancelOperation`, or `resumeOperation`.
 
 `placement.requirements` is the one entry that is not a route. `requires`
 and `tier` are FIELDS on `spawnSession` and on graph nodes, and a server
@@ -1589,17 +1599,81 @@ difference.
     "readGraph",
     "putGraph",
     "budget",
-    "placement.requirements"
+    "placement.requirements",
+    "startOperation",
+    "readOperation",
+    "listOperations",
+    "waitOperation",
+    "operationEvents",
+    "cancelOperation",
+    "resumeOperation"
   ],
+  "contracts": {
+    "operations": { "versions": [1], "kinds": ["session"], "lifecycle": ["cancel", "resume"] },
+    "workflowGraph": {
+      "schemaVersions": [1],
+      "nodeKinds": [
+        "session",
+        "script",
+        "workflow",
+        "action",
+        "observe",
+        "sequence",
+        "condition",
+        "parallel",
+        "forEach",
+        "wait",
+        "repeatUntil",
+        "extension"
+      ],
+      "expressionOperators": [
+        "ref",
+        "literal",
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+        "and",
+        "or",
+        "not",
+        "exists",
+        "length"
+      ]
+    },
+    "workflowRegistry": { "versions": [1] }
+  },
   "limits": {
     "memoryPerFileBytes": 1048576,
     "memoryTotalBytes": 52428800,
     "feedbackTotalContentBytes": 524288000,
     "graphNodes": 512,
-    "graphDepth": 32
+    "graphDepth": 32,
+    "operations": 4096,
+    "operationWaitMs": 60000
   }
 }
 ```
+
+`contracts` is the negotiation surface for the durable operation API
+([Graph Workflows](Graph-Workflows.md#shared-operation-api)): a client checks
+that `operations.versions` contains the contract version it writes and that
+`operations.kinds` contains the kind it is about to start before it sends the
+request, and every request repeats its `contractVersion` so the server refuses
+one it would misread (`unsupported_contract_version`) instead of dropping
+fields it does not know. `kinds` lists what the server EXECUTES; the contract
+vocabulary is wider and the rest is refused before anything is recorded.
+
+`waitOperation` (TypeScript) and `wait_operation` (Python) loop over the
+server's long poll until the operation settles or the caller's deadline
+passes. Each round trip asks the server to hold for the whole remaining time,
+up to `operationWaitMs` (the Python client also keeps half its socket timeout
+for the server). An unsettled answer that comes back sooner than 200 ms — the
+interval at which the server re-reads a held operation — is followed by a
+client-side pause for the rest of that interval, cut short by the deadline and
+(TypeScript) by the caller's abort signal, so a server or proxy that answers
+without holding costs a few requests a second rather than a busy loop.
 
 `putGraph` is **role-gated** to `{manager, supervisor}` for the same
 reason `spawnSession` is — a graph is a spawn fan-out with a scheduler
@@ -1666,9 +1740,15 @@ answer.
 
 ## Planned Changes: Shared Operations and Visual Workflows
 
-☐ Add durable session/script/action/workflow/wait operations shared by program
-execution and graph constructors. Preserve task authority, operation identity,
-placement, result schemas, and completion gates. Structured loops materialize
-acyclic rounds through the existing task graph scheduler; free cycles remain
-invalid. Version non-session node kinds and advertise capabilities. See
+✓ Durable `session` operations with stable keys, receipts, typed errors,
+contract negotiation, adoption of existing sessions, and cancel/resume are
+implemented (Graph-Workflows GW1): they admit through the same
+`create_sub_session` path as `spawnSession`, so task authority, placement,
+budgets and result schemas are shared rather than re-implemented.
+
+☐ Add script/action/workflow/wait operations shared by program execution and
+graph constructors. Preserve task authority, operation identity, placement,
+result schemas, and completion gates. Structured loops materialize acyclic
+rounds through the existing task graph scheduler; free cycles remain invalid.
+Version non-session node kinds and advertise capabilities. See
 [Graph Workflows](Graph-Workflows.md#shared-operation-api).

@@ -67,6 +67,12 @@ pub fn is_server_owned_label(key: &str) -> bool {
             // a session whose agent it named directly — hiding the substitution
             // rather than revealing it — so the server is its only author.
             | crate::placement::TIER_LABEL
+            // GW1: an operation's identity. Recovery ADOPTS the session that
+            // carries these labels, so a spawner that could write them could
+            // plant the session a recovering operation takes as its execution.
+            | crate::task_operations::OPERATION_LABEL
+            | crate::task_operations::OPERATION_KEY_LABEL
+            | crate::task_operations::OPERATION_ATTEMPT_LABEL
     )
 }
 

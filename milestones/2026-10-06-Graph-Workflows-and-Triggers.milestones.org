@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Review Graph-Workflows.md and Trigger-Bindings.md, then implement GW1.
-  :last_updated: 2026-10-06
-  :current_milestone: GW1
+  :next_steps: Implement GW2 (script, workflow, integration and wait operations) and GW3 (typed graph builder) on the GW1 operation API and contracts.
+  :last_updated: 2026-10-09
+  :current_milestone: GW2
   :executive_summary: Proposed shared operations, visual rigid/smart/custom graphs, external triggers, and WebUI workflow inspection.
   :END:
 
@@ -14,13 +14,13 @@
   :related_specs: [[file:../specs/Graph-Workflows.md][Graph Workflows]], [[file:../specs/Trigger-Bindings.md][Trigger Bindings]], [[file:../specs/Task-Orchestration-SDK.md][Task-Orchestration SDK]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:2026-10-06-Workspace-and-Execution-Profiles.milestones.org][Workspace and Execution Profiles (WA6, WA7)]]
   :END:
 
-  Implementation awaits specification review. Tests below are planned, not existing
-  coverage. Reuse the existing engine, SDK, session supervision, placement, and
-  scheduler. Enabled-Practices runs promotion from a practice-owned schedule (EP5,
-  EP9) and owns the persistent-agent lifecycle (EP11); it deliberately has no generic
-  level-triggered controller. If reactive bindings need one, it belongs here, in
-  Trigger Bindings, and must keep the promotion and persistent-agent rules of
-  Server-Initiated-Workflows.md.
+  GW1 is implemented and its verification passes; tests of later milestones are
+  planned, not existing coverage. Reuse the existing engine, SDK, session
+  supervision, placement, and scheduler. Enabled-Practices runs promotion from a
+  practice-owned schedule (EP5, EP9) and owns the persistent-agent lifecycle
+  (EP11); it deliberately has no generic level-triggered controller. If reactive
+  bindings need one, it belongs here, in Trigger Bindings, and must keep the
+  promotion and persistent-agent rules of Server-Initiated-Workflows.md.
   Workspace-and-Execution-Profiles WA4/WA5 supplies the shared launch contract;
   coordinate GW1/GW2 admission with that contract. GW10 embeds WA7's execution
   panel component (WA7 does not depend on GW10). GW11 reuses WA6's
@@ -32,20 +32,25 @@
 
 ** GW1: Versioned contracts and shared durable operation API
    :PROPERTIES:
-   :status: planned
+   :status: done
    :depends_on:
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Define operation, WorkflowGraph, registry revision, and typed error wire contracts with capability negotiation.
-    - [ ] Add scoped create/read/wait/lifecycle operations and durable keys/receipts; adopt existing session identities.
-    - [ ] Preserve SDK role gates, placement envelopes, budgets, and legacy graph endpoints.
+    - [X] Define operation, WorkflowGraph, registry revision, and typed error wire contracts with capability negotiation.
+      [[file:../crates/ah-rest-api-contract/src/workflow.rs][workflow.rs]]; mirrored in [[file:../js-libs/sdk/src/workflow-contract.ts][workflow-contract.ts]] and the Python SDK; negotiated through =GET /sdk= =contracts=.
+    - [X] Add scoped create/read/wait/lifecycle operations and durable keys/receipts; adopt existing session identities.
+      [[file:../crates/ah-rest-server/src/handlers/operations.rs][handlers/operations.rs]], [[file:../crates/ah-rest-server/src/task_operations.rs][task_operations.rs]]; operations are =task_operations= rows in the server database ([[file:../crates/ah-local-db/src/task_operations.rs][ah-local-db store]], SQLite and PostgreSQL migration =20261010000001_task_operations=): uniqueness-enforced creation per (task, scope, key), a per-task limit serialized on PostgreSQL by an advisory lock, a unique session binding (one operation per adopted session), compare-and-swap updates, leased dispatch claims taken over once; orphaned sessions stopped by the losing replica, by every read of the operation (settled or not) and by every replica's periodic sweep (=sweep_orphaned_sessions=, on hosted PostgreSQL as the product background login through a SELECT-only policy over operations past =pending=); hosted forced tenant RLS and that worker read converged by =ah-migrate= and checked at boot.
+    - [X] Preserve SDK role gates, placement envelopes, budgets, and legacy graph endpoints.
+      Session operations admit through the shared =create_sub_session=; =readGraph=/=putGraph= unchanged; discovery is role-filtered.
 
 *** Verification
     - test_name: e2e_gw_operation_contract_and_idempotency
       description: Real task storage verifies compatible SDK clients, same-key recovery, conflicting-input rejection, authority, and placement errors.
-      status: pending
+      status: passing
+      location: [[file:../crates/ah-rest-server/tests/gw_operations.rs][crates/ah-rest-server/tests/gw_operations.rs]]
+      supporting: =test_task_operations_signed_request_role_pg= ([[file:../crates/ah-rest-server/tests/support/task_operations_signed_request.rs][hosted request login, PostgreSQL]]), =test_task_operations_orphan_sweep_hosted_pg= (real hosted boot: the sweep stops an orphan as the background login), =hosted_server_refuses_drifted_task_operations= ([[file:../crates/ah-rest-server/tests/hosted_rls_boot.rs][hosted_rls_boot.rs]]), =migrator_forces_tenant_isolation_on_task_operations= ([[file:../platform/crates/ah-migrate-hosted/tests/migration_pg.rs][platform ah-migrate-hosted migration_pg.rs]]), Python SDK =OperationsTests= (=just test-sdk-python=, run by =just test-sdk=), TypeScript =operations.test.ts= (=just test-sdk=: paced =waitOperation=), store unit tests in =crates/ah-local-db/src/task_operations.rs=.
 
 ** GW2: Script, workflow, integration, and wait operations
    :PROPERTIES:

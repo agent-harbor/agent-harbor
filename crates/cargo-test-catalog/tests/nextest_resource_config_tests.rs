@@ -190,7 +190,7 @@ const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_ONLY_SELECTORS: &[&str] = &[
     "package(ah-admin-api) & binary(hosted_portal_pg)",
 ];
 const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES: &[&str] = &[
-    // The one-shot migrator's 22 database fixtures. They live in
+    // The one-shot migrator's 23 database fixtures. They live in
     // `ah-migrate-hosted` rather than `ah-platform-api`, which is why
     // `discover_platform_pgcrypto_mutation_targets` scans more than one
     // directory.

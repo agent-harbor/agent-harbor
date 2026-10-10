@@ -51,6 +51,7 @@ pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
 pub mod starting_point_selection;
+pub mod task_operations;
 pub mod team_members;
 pub mod team_membership;
 pub mod tenant;
@@ -207,6 +208,15 @@ pub use share_grants::{
     HOSTED_SHARE_GRANT_RESOLVER_FUNCTION, HOSTED_SHARE_GRANT_RESOLVER_POLICY,
     HOSTED_SHARE_GRANT_RESOLVER_RESULT, HOSTED_SHARE_GRANT_RESOLVER_SEARCH_PATH, NewShareGrant,
     ResolvedShareGrant, ShareGrantRecord, ShareGrantStore,
+};
+/// Durable task operations (Graph-Workflows GW1): one row per (task, scope,
+/// key), created by a uniqueness-enforced insert and changed only by
+/// compare-and-swap on its revision, so every replica of a fleet agrees on
+/// which one owns a dispatch.
+pub use task_operations::{
+    DispatchClaim, HOSTED_SWEEP_POLICY, HOSTED_SWEEP_POLICY_PREDICATE, InsertOutcome,
+    LabelledSession, TaskOperationFilter, TaskOperationRow, TaskOperationStore,
+    TaskOperationSweepReader,
 };
 
 /// Independent safety-action store (Durable-Execution-State-and-HA M8 §4):

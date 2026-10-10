@@ -589,6 +589,18 @@ filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(/dependen
 slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# Graph-Workflows GW1's verification is one sequential scenario over five REST
+# server replicas sharing a database. It runs the TypeScript and Python SDKs
+# as separate processes (`yarn tsx`, `python3`) and waits out four dispatch
+# leases by design: crashed and stalled replicas are only taken over once
+# their claims lapse. It takes about 30 s on an idle host. Under the full
+# `just test-rust` load the SDK process start-ups alone stretch it past the 60 s
+# default wall, which ends a run that is still making progress. A genuine hang
+# fails anyway: every wait in the scenario carries its own bounded deadline.
+filter = 'package(=ah-rest-server) & binary(=gw_operations) & test(=e2e_gw_operation_contract_and_idempotency)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real
 # platform server, an auth proxy and a per-user daemon, then drive the wizard
 # through the device grant on a pty and wait for the machine to appear in the

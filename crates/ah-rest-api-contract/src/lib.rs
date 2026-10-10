@@ -24,6 +24,7 @@ pub mod suggestions;
 pub mod switch_os;
 pub mod types;
 pub mod validation;
+pub mod workflow;
 
 pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
 pub use channels::*;

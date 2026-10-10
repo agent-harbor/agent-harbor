@@ -3,10 +3,37 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import {
+  OPERATIONS_CONTRACT_VERSION,
+  isContractErrorBody,
+  isSettledOperationStatus,
+  type ContractErrorBody,
+  type ContractErrorCode,
+  type OperationEvent,
+  type OperationRecord,
+  type OperationStatus,
+  type SdkContracts,
+  type StartOperationRequest,
+  type StartedOperation,
+} from './workflow-contract.js';
+
+export * from './workflow-contract.js';
+
 export interface SdkCapabilities {
   version: string;
   taskId: string;
+  /**
+   * The capabilities THIS caller may use. Role-filtered: a non-orchestrating
+   * role does not see `spawnSession`, `putGraph`, `startOperation`, … — the
+   * server still enforces the gate on the wire.
+   */
   capabilities: string[];
+  /**
+   * The wire contracts the server speaks and the operation kinds it executes.
+   * Absent on a server that predates durable operations, which is itself the
+   * answer to "can I start an operation here": no.
+   */
+  contracts?: SdkContracts;
   /**
    * The ceilings, reported rather than merely enforced. A Manager that can read
    * `graphNodes` splits a plan; one that cannot gets a `400` after it has
@@ -17,6 +44,8 @@ export interface SdkCapabilities {
     memoryTotalBytes: number;
     graphNodes: number;
     graphDepth: number;
+    operations?: number;
+    operationWaitMs?: number;
   };
 }
 
@@ -693,11 +722,102 @@ export class OutputSchemaRejected extends SdkError {
   }
 }
 
+/**
+ * A typed refusal from the operation API (or a typed failure on an operation
+ * record). Discriminate on `code`, never on the message: `role_forbidden` and a
+ * scope refusal are both 403 and call for different responses.
+ */
+export class OperationRejected extends SdkError {
+  override readonly name = 'OperationRejected';
+
+  constructor(
+    message: string,
+    status: number,
+    readonly body: ContractErrorBody,
+  ) {
+    super(message, status, body);
+  }
+
+  get code(): ContractErrorCode {
+    return this.body.error;
+  }
+}
+
+/**
+ * The client-side half of capability negotiation: the server does not speak
+ * the contract version this SDK writes, or does not execute the operation kind
+ * asked for. Thrown BEFORE anything is sent, so nothing was recorded.
+ */
+export class UnsupportedContract extends SdkError {
+  override readonly name = 'UnsupportedContract';
+
+  constructor(
+    message: string,
+    readonly code: 'unsupported_contract_version' | 'unsupported_operation_kind',
+    readonly supported: readonly (string | number)[],
+  ) {
+    super(message, 0, { error: code, supported });
+  }
+}
+
+/**
+ * `waitOperation` settled on something other than `succeeded`. Failed,
+ * cancelled, blocked and deferred operations supply NO result; the record and
+ * its typed `error` (e.g. `placement_unsatisfied` with `unmet`) ride on the
+ * error so a caller can decide whether to resume, re-key, or stop.
+ */
+export class OperationNotSucceeded extends SdkError {
+  override readonly name = 'OperationNotSucceeded';
+
+  constructor(readonly operation: OperationRecord) {
+    super(
+      `operation ${operation.id} (${operation.key}) is ${operation.status}` +
+        (operation.error ? `: ${operation.error.error}: ${operation.error.detail}` : ''),
+      0,
+      operation,
+    );
+  }
+}
+
+/** `waitOperation`'s own deadline passed before the operation settled. */
+export class OperationWaitTimeout extends SdkError {
+  override readonly name = 'OperationWaitTimeout';
+
+  constructor(readonly operation: OperationRecord) {
+    super(`operation ${operation.id} is still ${operation.status}`, 0, operation);
+  }
+}
+
+export interface WaitOperationOptions {
+  /** Overall deadline. Absent: wait until the operation settles. */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/**
+ * Server-side wait per round trip when the caller set no deadline: the
+ * server's own default (`DEFAULT_WAIT_MILLIS` in
+ * `crates/ah-rest-server/src/task_operations.rs`).
+ */
+const DEFAULT_SERVER_WAIT_MS = 30_000;
+/** The server clamps any longer wait to this (`MAX_WAIT_MILLIS`). */
+const MAX_SERVER_WAIT_MS = 60_000;
+/**
+ * The shortest interval between two wait requests for one unsettled
+ * operation. Matches the interval at which the server re-reads an operation
+ * while it holds a wait (`WAIT_POLL_INTERVAL` in
+ * `crates/ah-rest-server/src/handlers/operations.rs`), so polling faster than
+ * this could not observe a settlement any sooner. The Python client paces
+ * with the same interval (`_MIN_WAIT_ROUND_TRIP_S`).
+ */
+const MIN_WAIT_ROUND_TRIP_MS = 200;
+
 export class TaskOrchestrationSDK {
   private readonly baseUrl: string;
   private readonly token: string;
   private readonly fetchImpl: typeof fetch;
   private discoveredTaskId: string | undefined;
+  private negotiated: SdkContracts | undefined;
 
   constructor(options: TaskOrchestrationSdkOptions = {}) {
     const env = typeof process === 'undefined' ? undefined : process.env;
@@ -719,6 +839,181 @@ export class TaskOrchestrationSDK {
     const capabilities = await this.request<SdkCapabilities>('/sdk');
     this.discoveredTaskId = capabilities.taskId;
     return capabilities;
+  }
+
+  /**
+   * Negotiate the operations contract: confirm the server reads the version
+   * this SDK writes, and learn which operation kinds it executes. Cached after
+   * the first success.
+   *
+   * Throws {@link UnsupportedContract} against a server that does not speak
+   * this version — including one that predates durable operations and reports
+   * no `contracts` at all — so no request is sent that the server would
+   * misread.
+   */
+  async negotiateContracts(): Promise<SdkContracts> {
+    if (this.negotiated) return this.negotiated;
+    const { contracts } = await this.discover();
+    const versions = contracts?.operations.versions ?? [];
+    if (!contracts || !versions.includes(OPERATIONS_CONTRACT_VERSION)) {
+      throw new UnsupportedContract(
+        `the server does not speak operations contract ${OPERATIONS_CONTRACT_VERSION}` +
+          (versions.length > 0 ? ` (it reads ${versions.join(', ')})` : ' (it advertises none)'),
+        'unsupported_contract_version',
+        versions,
+      );
+    }
+    this.negotiated = contracts;
+    return contracts;
+  }
+
+  /**
+   * Start a durable operation under a stable key — or get back the one that
+   * key already names.
+   *
+   * A retry with the same key and the same input returns the SAME operation
+   * (`disposition: 'existing'`) and starts nothing; the same key with
+   * different input throws {@link OperationRejected} `operation_key_conflict`.
+   * A placement or budget refusal does not throw: the operation is recorded
+   * `blocked`/`deferred` with a typed `error`, and {@link resumeOperation}
+   * re-attempts it.
+   */
+  async startOperation<const S extends JsonSchema = JsonSchema>(
+    request: StartOperationRequest<S>,
+  ): Promise<StartedOperation<InferSchema<S>>> {
+    const contracts = await this.negotiateContracts();
+    if (!contracts.operations.kinds.includes(request.kind)) {
+      throw new UnsupportedContract(
+        `the server does not execute '${request.kind}' operations (it executes ${contracts.operations.kinds.join(', ') || 'none'})`,
+        'unsupported_operation_kind',
+        contracts.operations.kinds,
+      );
+    }
+    const taskId = await this.taskId();
+    return this.request<StartedOperation<InferSchema<S>>>(
+      `/tasks/${encodeURIComponent(taskId)}/operations`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ contractVersion: OPERATIONS_CONTRACT_VERSION, ...request }),
+      },
+    );
+  }
+
+  /** The operation's durable record, reconciled with its execution. */
+  async readOperation<R = unknown>(operationId: string): Promise<OperationRecord<R>> {
+    return this.request<OperationRecord<R>>(this.operationPath(await this.taskId(), operationId));
+  }
+
+  /** Every operation of the task, optionally narrowed to one run or status. */
+  async listOperations(
+    filter: { runId?: string; status?: OperationStatus } = {},
+  ): Promise<OperationRecord[]> {
+    const taskId = await this.taskId();
+    const query = new URLSearchParams();
+    if (filter.runId !== undefined) query.set('runId', filter.runId);
+    if (filter.status !== undefined) query.set('status', filter.status);
+    const encoded = query.toString();
+    const suffix = encoded.length > 0 ? `?${encoded}` : '';
+    const response = await this.request<{ operations: OperationRecord[] }>(
+      `/tasks/${encodeURIComponent(taskId)}/operations${suffix}`,
+    );
+    return response.operations;
+  }
+
+  /** What happened to the operation, in order. */
+  async operationEvents(operationId: string): Promise<OperationEvent[]> {
+    const response = await this.request<{ operationId: string; events: OperationEvent[] }>(
+      `${this.operationPath(await this.taskId(), operationId)}/events`,
+    );
+    return response.events;
+  }
+
+  /**
+   * Wait for the operation and return its VALIDATED result.
+   *
+   * Resolves only for `succeeded`. Any other settled status — failed,
+   * cancelled, blocked, deferred — throws {@link OperationNotSucceeded}
+   * carrying the record, because those supply no result and a caller that
+   * carried on would be acting on work that did not happen. Each server-side
+   * wait holds the request open up to the server's `operationWaitMs`; this
+   * loops until the operation settles or `timeoutMs` passes
+   * ({@link OperationWaitTimeout}).
+   */
+  async waitOperation<R = unknown>(
+    operation: string | OperationRecord<R>,
+    options: WaitOperationOptions = {},
+  ): Promise<R> {
+    const record = await this.waitOperationRecord<R>(operation, options);
+    return record.result as R;
+  }
+
+  /**
+   * {@link waitOperation}, returning the whole succeeded record. Pass the
+   * record `startOperation` returned (rather than its id) to keep the result
+   * type inferred from its `outputSchema`.
+   */
+  async waitOperationRecord<R = unknown>(
+    operation: string | OperationRecord<R>,
+    options: WaitOperationOptions = {},
+  ): Promise<OperationRecord<R>> {
+    const operationId = typeof operation === 'string' ? operation : operation.id;
+    const taskId = await this.taskId();
+    const deadline = options.timeoutMs === undefined ? undefined : Date.now() + options.timeoutMs;
+    for (;;) {
+      throwIfAborted(options.signal);
+      const started = Date.now();
+      // Ask the server to hold the request for the whole remaining time (or
+      // its default), up to its maximum. The only thing that shrinks the
+      // requested wait is the caller's own deadline.
+      const remaining =
+        deadline === undefined ? DEFAULT_SERVER_WAIT_MS : Math.max(0, deadline - started);
+      const waitMs = Math.min(remaining, MAX_SERVER_WAIT_MS);
+      const record = await this.request<OperationRecord<R>>(
+        `${this.operationPath(taskId, operationId)}/wait?timeoutMs=${waitMs}`,
+        options.signal ? { signal: options.signal } : {},
+      );
+      if (isSettledOperationStatus(record.status)) {
+        if (record.status !== 'succeeded') {
+          throw new OperationNotSucceeded(record as OperationRecord);
+        }
+        return record;
+      }
+      const now = Date.now();
+      if (deadline !== undefined && now >= deadline) {
+        throw new OperationWaitTimeout(record as OperationRecord);
+      }
+      // Pace an early answer. A server that answers without holding the
+      // request (an older one, or a proxy that cuts long requests short)
+      // would otherwise be polled as fast as the connection allows; this
+      // keeps it to a handful of requests per second, and never sleeps past
+      // the caller's deadline.
+      let pause = MIN_WAIT_ROUND_TRIP_MS - (now - started);
+      if (deadline !== undefined) pause = Math.min(pause, deadline - now);
+      if (pause > 0) await sleep(pause, options.signal);
+    }
+  }
+
+  /**
+   * Cancel an unfinished operation, stopping its execution. Pass the ETag of
+   * the record you decided on (`'*'` cancels whatever revision is current).
+   */
+  async cancelOperation(operationId: string, etag = '*'): Promise<OperationRecord> {
+    return this.request<OperationRecord>(
+      `${this.operationPath(await this.taskId(), operationId)}/cancel`,
+      { method: 'POST', headers: { 'If-Match': etag } },
+    );
+  }
+
+  /** Re-attempt a `blocked` or `deferred` operation's admission. */
+  async resumeOperation(operationId: string, etag = '*'): Promise<OperationRecord> {
+    return this.request<OperationRecord>(
+      `${this.operationPath(await this.taskId(), operationId)}/resume`,
+      { method: 'POST', headers: { 'If-Match': etag } },
+    );
+  }
+
+  private operationPath(taskId: string, operationId: string): string {
+    return `/tasks/${encodeURIComponent(taskId)}/operations/${encodeURIComponent(operationId)}`;
   }
 
   async spawnSession<const S extends JsonSchema = JsonSchema>(
@@ -1270,6 +1565,13 @@ async function errorFromResponse(response: Response): Promise<SdkError> {
       numberOr(detail.required, 0),
     );
   }
+  // Typed contract refusals (operations, workflow contracts) are matched on
+  // their machine-readable code BEFORE the status-based mapping below: an
+  // `input_schema_violation` is a 422 that is not a `submitResult` rejection,
+  // and a `role_forbidden` is a 403 that is not a token-scope violation.
+  if (isContractErrorBody(detail)) {
+    return new OperationRejected(`${detail.error}: ${detail.detail}`, response.status, detail);
+  }
   if (response.status === 403) {
     return new SdkScopeViolation(message, response.status, detail);
   }
@@ -1354,4 +1656,26 @@ function abortReason(signal?: AbortSignal): Error {
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) throw abortReason(signal);
+}
+
+/**
+ * Resolve after `ms`, or reject with the abort reason as soon as `signal`
+ * aborts, so a paced wait never outlives its caller's cancellation.
+ */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(abortReason(signal));
+      return;
+    }
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortReason(signal));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }

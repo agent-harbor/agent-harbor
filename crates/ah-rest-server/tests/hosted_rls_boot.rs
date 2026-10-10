@@ -131,6 +131,8 @@ static INSTALL: Once = Once::new();
 
 #[path = "support/session_effect_namespaces.rs"]
 mod session_effect_namespaces;
+#[path = "support/task_operations_signed_request.rs"]
+mod task_operations_signed_request;
 
 fn ensure_drivers() {
     INSTALL.call_once(install_default_drivers);
@@ -820,7 +822,8 @@ async fn hosted_server_refuses_drifted_session_supervision_ledger() {
 /// its own org's self-enroll revocation or reset its `access_epoch`);
 /// `policy_decision_log` RLS no longer FORCED, a request UPDATE or DELETE on
 /// the append-only decision chain, and the request's INSERT taken away (every
-/// decision append would fail). Each must refuse the real hosted boot naming
+/// decision append would fail). Each
+/// must refuse the real hosted boot naming
 /// the relation; the reverted
 /// catalog must boot again, so the refusals are attributable to the drift.
 #[tokio::test]
@@ -1049,6 +1052,152 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
         restored_error, None,
         "the undrifted (reverted) drafts/events/login_requests/org_executor_policies/\
          policy_decision_log catalog must boot"
+    );
+}
+
+/// `task_operations` (Graph-Workflows GW1) is converged by ah-migrate alone:
+/// request SELECT/INSERT/UPDATE in signed org transactions, plus the orphan
+/// sweep's SELECT on the product background login through one named policy
+/// that admits only operations past `pending`. The boot posture check is the
+/// only thing that notices drift. Independent drifts, one at a time, each
+/// reverted exactly: RLS no longer FORCED; a request DELETE (nothing hosted
+/// removes an operation); the request's UPDATE taken away (no operation could
+/// be dispatched or settled); the sweep policy widened to every row; the sweep
+/// policy turned into an ALL-command policy; the sweep policy dropped (the
+/// sweep would see nothing and stop nothing); a background-login UPDATE (the
+/// sweep never writes an operation); and a platform-worker SELECT (the
+/// platform worker has no consumer). Each must refuse the real hosted boot
+/// naming `task_operations`; the reverted catalog must boot again, so the
+/// refusals are attributable to the drift.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_task_operations() {
+    let mut log = FailureLog::new("task-operations-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_task_ops_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on; see `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
+    let sweep_policy = ah_local_db::HOSTED_SWEEP_POLICY;
+    let sweep_predicate = ah_local_db::HOSTED_SWEEP_POLICY_PREDICATE;
+    let restore_sweep_policy = format!(
+        "CREATE POLICY {sweep_policy} ON public.task_operations \
+           FOR SELECT TO {delivery_worker} USING ({sweep_predicate})"
+    );
+
+    // (drift, exact revert)
+    let drifts = [
+        (
+            "ALTER TABLE public.task_operations NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.task_operations FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            format!(
+                "GRANT DELETE ON TABLE public.task_operations TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.task_operations FROM {}",
+                names.request
+            ),
+        ),
+        (
+            format!(
+                "REVOKE UPDATE ON TABLE public.task_operations FROM {}",
+                names.request
+            ),
+            format!(
+                "GRANT UPDATE ON TABLE public.task_operations TO {}",
+                names.request
+            ),
+        ),
+        (
+            format!("ALTER POLICY {sweep_policy} ON public.task_operations USING (true)"),
+            format!(
+                "ALTER POLICY {sweep_policy} ON public.task_operations USING ({sweep_predicate})"
+            ),
+        ),
+        (
+            format!(
+                "DROP POLICY {sweep_policy} ON public.task_operations; \
+                 CREATE POLICY {sweep_policy} ON public.task_operations \
+                   TO {delivery_worker} USING ({sweep_predicate})"
+            ),
+            format!("DROP POLICY {sweep_policy} ON public.task_operations; {restore_sweep_policy}"),
+        ),
+        (
+            format!("DROP POLICY {sweep_policy} ON public.task_operations"),
+            restore_sweep_policy.clone(),
+        ),
+        (
+            format!("GRANT UPDATE ON TABLE public.task_operations TO {delivery_worker}"),
+            format!("REVOKE UPDATE ON TABLE public.task_operations FROM {delivery_worker}"),
+        ),
+        (
+            format!(
+                "GRANT SELECT ON TABLE public.task_operations TO {}",
+                names.worker
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.task_operations FROM {}",
+                names.worker
+            ),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed task_operations drift `{drift}`: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert task_operations drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push((drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (drift, error) in refusals {
+        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
+        assert!(
+            error.contains("real-hosted `task_operations` posture is unsafe")
+                && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name `task_operations`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) task_operations catalog must boot"
     );
 }
 

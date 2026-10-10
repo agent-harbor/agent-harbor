@@ -2,7 +2,9 @@
 
 <!-- cspell:words fixpoint -->
 
-> **Status:** ☐ Proposed shared workflow operations, graph authoring, and WebUI.
+> **Status:** ◐ Versioned contracts and the shared durable operation API are
+> implemented (GW1, `session` operations); script/workflow/integration/wait
+> operations, graph authoring, execution, and the WebUI are proposed.
 
 ## Overview
 
@@ -62,8 +64,13 @@ and materialized round/instance state in the WebUI.
 ### Shared operation API
 
 Extend `@agent-harbor/sdk` with durable operations for sessions, scripts, workflow
-invocations, integration actions, observations, and waits. The following names
-are proposed, not existing exports:
+invocations, integration actions, observations, and waits. `startOperation`,
+`readOperation`, `listOperations`, `waitOperation`, `operationEvents`,
+`cancelOperation`, and `resumeOperation` are exported by `@agent-harbor/sdk`
+and the Python `agent_harbor` wrapper; the server executes the `session` kind
+today and refuses the other kinds before recording anything
+(`unsupported_operation_kind`). [status:implemented] The script example below
+is the GW2 shape:
 
 ```typescript
 const operation = await sdk.startOperation({
@@ -77,9 +84,32 @@ const result = await sdk.waitOperation(operation.id);
 ```
 
 - Resolve `key` within the task/run and pinned definition revision. A retry returns
-  the same operation; different input under that key is a conflict.
+  the same operation; different input under that key is a conflict. The
+  operation id is derived from task, `scope.runId`, `scope.definitionRevision`
+  and key, and the input digest is SHA-256 over canonical JSON of the
+  normalized request minus `contractVersion`. [status:implemented]
 - Persist intent, dispatch, attempts, execution ownership, outputs, and external
   receipts. Expose read/wait/cancel/resume with the same task capability checks.
+  Intent is recorded exclusively before any effect; each dispatch attempt is
+  claimed durably, with a lease, before its session is created, and the
+  session carries server-owned `sdk.operation`/`sdk.operationAttempt` labels so
+  a dispatch left in doubt by a crash is reconciled by adopting that session
+  rather than launching another. A live claim is honoured by every replica;
+  a lapsed one is taken over by exactly one. Only the session an operation is
+  bound to executes it: a labelled session that lost the race to be recorded
+  (its replica's claim lapsed while it was still creating the session, or a
+  cancel settled the operation first) is an orphan and is stopped — by the
+  losing replica when its own write loses, by every read of the operation on
+  any replica whether or not the operation is settled, and by a periodic
+  sweep every replica runs (a startup pass, then every
+  `operation_orphan_sweep_interval`), so an orphan whose replica stopped right
+  after creating it is stopped whichever replicas survive. The sweep is
+  background work on every plane: on hosted PostgreSQL it runs as the product
+  background login, which reads `task_operations` through one SELECT-only
+  policy admitting operations past `pending`, always for the session's own
+  organization ([Hosted Tenant Isolation](Hosted-Tenant-Isolation.md)). `blocked`
+  (placement) and `deferred` (budget) operations are settled but resumable;
+  only `succeeded` carries a result. [status:implemented]
 - Share existing session supervision, parentage, resource cleanup, placement,
   role gates, and budgets. Scripts cannot select an executor outside the task's
   envelope or acquire broader credentials.
@@ -91,14 +121,61 @@ const result = await sdk.waitOperation(operation.id);
   compatible. SDK helpers wrap/adopt their existing durable identities rather
   than launching duplicate sessions. Direct arbitrary script control remains
   available; only operations submitted through this API have checkpoint semantics.
+  A `session` operation with `adoptSessionId` binds an SDK-spawned session
+  (from `spawnSession` or a task-graph node) as its execution; a session bound
+  to another operation is `session_not_adoptable`. The binding is recorded in
+  the operation's insert, as a column under a unique index, so of two requests
+  adopting one session under different keys the database records exactly one.
+  `readGraph`/`putGraph` keep their shapes. [status:implemented]
 
-Proposed REST operations under `/api/v1/tasks/{taskId}/operations` support
-create, read/list, events, and explicit lifecycle actions. Creation carries the
-stable operation key; conflicting requests return `409`. Reuse task-scoped SDK
-authorization and ETags for mutations. Add a versioned workflow registry with
-validate/publish/read revisions and invoke operations; invocation pins a revision,
-input, and resolved [Execution Profile](Execution-Profiles.md) before dispatch.
-Return typed errors for schema, asset, placement, policy, and idempotency conflicts. Advertise these capabilities to both SDKs.
+REST operations under `/api/v1/tasks/{taskId}/operations` support create
+(`POST`), list (`GET`, `?runId=`/`?status=`), read (`GET /{operationId}`),
+wait (`GET /{operationId}/wait?timeoutMs=`, at most 60 s per call, returning
+once the operation is settled), events (`GET /{operationId}/events`), and the
+explicit lifecycle actions `POST /{operationId}/cancel` and
+`POST /{operationId}/resume`. Creation carries the stable operation key and the
+`contractVersion` it was written against; a replay returns `200` with
+`disposition: "existing"`, conflicting requests return `409`. Creation,
+cancel, and resume are gated to `{manager, supervisor}` like `putGraph`; reads
+are open to every session of the task. Lifecycle mutations require the
+operation's ETag in `If-Match`. Operations are rows of the `task_operations`
+relation in the server database ([State Persistence](State-Persistence.md)),
+never files in the task workspace, which the task's own agents can write:
+creation is a uniqueness-enforced insert on (task, scope, key), every later
+change a compare-and-swap on the operation's revision, so the replicas of an
+active-active fleet agree on one owner per dispatch attempt. A task holds at
+most `limits.operations` operations; the limit is a predicate of the insert,
+and on PostgreSQL the inserts of one task serialize on a transaction-scoped
+advisory lock, so concurrent creates under READ COMMITTED cannot overshoot it
+([Durable Execution State and HA](Durable-Execution-State-and-HA.md)). Hosted
+PostgreSQL holds the relation under the forced tenant floor with request
+SELECT/INSERT/UPDATE, and the product background login reads settled and
+running operations for the orphan sweep and nothing else
+([Hosted Tenant Isolation](Hosted-Tenant-Isolation.md)).
+[status:implemented]
+
+`GET /sdk` advertises `contracts` — the operation contract versions and
+executable kinds, the workflow-graph schema versions, node kinds, and
+expression operators, and the registry revision contract versions — and both
+SDKs negotiate against it before sending a request. Errors are typed
+(`ContractError`: `unsupported_contract_version`, `unsupported_operation_kind`,
+`invalid_operation`, `schema_invalid`, `input_schema_violation`,
+`output_schema_violation`, `output_missing`, `asset_unavailable`,
+`policy_violation`, `role_forbidden`, `operation_key_conflict`,
+`operation_not_found`, `precondition_failed`, `invalid_lifecycle_transition`,
+`session_not_adoptable`, `placement_unsatisfied`, `budget_exhausted`,
+`dispatch_failed`, `execution_failed`, `cancelled`, `operation_limit_exceeded`)
+and carry `field`, `supported`, `violations`, `unmet`, `budget`, or the
+conflicting digests as data. [status:implemented]
+
+Add a versioned workflow registry with validate/publish/read revisions and
+invoke operations; invocation pins a revision, input, and resolved
+[Execution Profile](Execution-Profiles.md) before dispatch. The registry
+revision wire contract (`WorkflowRevision`: name, revision, definition digest,
+definition, separate layout, parent revision, provenance) is defined and
+verified against its digest; its routes are GW7. Return typed errors for
+schema, asset, placement, policy, and idempotency conflicts. Advertise these
+capabilities to both SDKs.
 
 A restarted program reconstructs control flow from durable state and reuses
 stable operation keys. Graph execution reconstructs its position from node
@@ -120,7 +197,11 @@ vocabulary. Asset references include path, digest, interpreter/adapter version,
 and required capabilities. Publish generated JSON Schemas and typed constructors
 from this one contract; SDK, validator, executor, and WebUI share its node registry.
 Separate semantic content from layout coordinates;
-layout changes do not change execution identity. JSON is the canonical wire and
+layout changes do not change execution identity. The `WorkflowDefinition`
+(schema version 1) wire contract — node union, expression vocabulary, assets,
+policies, and the separate `WorkflowLayout` — is defined in the contract crate
+and mirrored in `@agent-harbor/sdk`; its digest excludes layout.
+[status:implemented] JSON is the canonical wire and
 stored graph format; a builder program is an authoring source, not a second
 runtime authority. Arbitrary closures are not serializable graph expressions.
 
@@ -293,6 +374,94 @@ workflow control graphs separate from the existing session-parentage DAG.
   using their exact revision in the WebUI.
 - Compare authoring success, editability, latency, cost, and operational recovery
   across custom/program modes before deciding whether either should be retired.
+
+## Implementation
+
+GW1 (versioned contracts and the shared durable operation API):
+
+- Wire contracts — operations, `WorkflowDefinition`, `WorkflowRevision`,
+  typed `ContractError`, negotiation (`SdkContracts`), canonical JSON, digests
+  and operation ids:
+  [workflow.rs](../crates/ah-rest-api-contract/src/workflow.rs).
+- Normalization, settlement, recovery and lifecycle rules:
+  [task_operations.rs](../crates/ah-rest-server/src/task_operations.rs).
+- Routes, compare-and-swap dispatch through the shared `create_sub_session`
+  admission, claim leases, adoption, recovery, orphan stopping and the
+  periodic orphan sweep (`sweep_orphaned_sessions`, spawned in
+  [server.rs](../crates/ah-rest-server/src/server.rs)):
+  [handlers/operations.rs](../crates/ah-rest-server/src/handlers/operations.rs);
+  the `task_operations` store (exclusive insert, per-task serialized limit,
+  unique session binding, compare-and-swap) in
+  [task_operations.rs](../crates/ah-local-db/src/task_operations.rs) with its
+  SQLite and PostgreSQL migration `20261010000001_task_operations`, and its
+  hosted forced-RLS convergence (request authority plus the background
+  login's settled-operations read for the sweep) in
+  [ah-migrate](../crates/ah-migrate/src/lib.rs) (`TASK_OPERATIONS_REQUEST_PRIVILEGES`)
+  with its real-hosted boot check (`validate_real_hosted_task_operations_posture`);
+  discovery, role-filtered capabilities and the shared session observation in
+  [handlers/sdk.rs](../crates/ah-rest-server/src/handlers/sdk.rs); the SDK
+  route allowlist in [sdk_auth.rs](../crates/ah-rest-server/src/sdk_auth.rs).
+- TypeScript SDK: [workflow-contract.ts](../js-libs/sdk/src/workflow-contract.ts)
+  and the operation methods in [index.ts](../js-libs/sdk/src/index.ts).
+  Python SDK: [sdk.py](../python-libs/agent-harbor-sdk/agent_harbor/sdk.py).
+
+## Key Integration Tests
+
+- [`e2e_gw_operation_contract_and_idempotency`](../crates/ah-rest-server/tests/gw_operations.rs)
+  runs real servers over the real database with the TypeScript and Python
+  SDKs as separate processes. It verifies discovery and role-filtered
+  capabilities; both SDKs negotiating, starting, replaying, detecting key
+  conflicts, refusing kinds the server does not execute client-side, and
+  waiting for a validated result; typed refusals that record nothing; same-key
+  replay across a server restart; recovery of a dispatch left in doubt
+  (session created, record not updated) without a duplicate session; a
+  claimed-but-unperformed dispatch left alone while its claim is live and run
+  exactly once after it lapses; `blocked` placement with `unmet` features, ETag
+  preconditions and `resume` onto a newly enrolled executor; `deferred` budget
+  refusals resumed once the budget frees; role, cross-task and malformed-id
+  authority checks; adoption of a task-graph node's session with `readGraph`
+  unchanged; `output_missing`; cancel stopping the session; two replicas
+  over one database racing creates of one key (one operation, one session),
+  takeovers of a lapsed claim (one dispatch), and adoptions of one session
+  under different keys (one binding, the rest `session_not_adoptable`); and,
+  with a third replica held at its dispatch's in-doubt points by a
+  test-support probe, a claim that lapses while its holder is alive and
+  creating the session (the holder stops its session, one live session
+  remains), cancels landing before and after the holder's session exists,
+  and a holder that stalls past its lease and stops right after creating its
+  session once the operation is settled — that orphan stopped by a read of
+  the settled operation, or, with nobody reading and the holder gone, by a
+  surviving replica's periodic sweep.
+- [`test_task_operations_signed_request_role_pg`](../crates/ah-rest-server/tests/support/task_operations_signed_request.rs)
+  drives the `task_operations` store through the real hosted request login on
+  PostgreSQL under forced RLS: racing inserts of one key yield one row,
+  racing claims one winner, the limit holds even when 32 creates race for a
+  limit of 5 under READ COMMITTED, racing adoptions of one session bind it
+  once, and another organization reads, swaps and plants nothing.
+  [`migrator_forces_tenant_isolation_on_task_operations`](../platform/crates/ah-migrate-hosted/tests/migration_pg.rs)
+  pins the converged posture and repairs drift, including the background
+  login's read (pending operations hidden, no writes);
+  [`hosted_server_refuses_drifted_task_operations`](../crates/ah-rest-server/tests/hosted_rls_boot.rs)
+  proves the real-hosted boot refuses every drift of it; and
+  [`test_task_operations_orphan_sweep_hosted_pg`](../crates/ah-rest-server/tests/support/task_operations_signed_request.rs)
+  boots the real hosted server and proves its sweep, as the background
+  login, stops exactly the orphan of a settled operation — not the
+  execution, not the session of a pending operation, not another
+  organization's session naming the same operation id.
+- Unit tests in [workflow.rs](../crates/ah-rest-api-contract/src/workflow.rs),
+  [task_operations.rs](../crates/ah-rest-server/src/task_operations.rs),
+  [the store](../crates/ah-local-db/src/task_operations.rs),
+  [operations.test.ts](../js-libs/sdk/tests/operations.test.ts) and
+  [test_sdk.py](../python-libs/agent-harbor-sdk/tests/test_sdk.py) cover
+  canonical digests, id derivation, version/kind negotiation, schema
+  publication, status folding, recovery label matching, claim leases, row
+  round-trips, exclusive inserts and compare-and-swap, unique session
+  bindings, the orphan predicate, typed error discrimination, bounded and
+  paced `waitOperation` polling (both SDKs keep to a few requests a second
+  against a server that answers waits without holding them, and honour the
+  caller's deadline and abort), and client-side negotiation
+  against servers that predate the contract (`just test-sdk` runs both SDK
+  suites).
 
 ## Related Specifications
 

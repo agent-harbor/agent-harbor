@@ -271,6 +271,18 @@ impl Server {
             dependency_tasks.push(sweeper.abort_handle());
         }
 
+        // Graph-Workflows GW1: the operation orphan sweep. Every replica runs
+        // it — a startup pass, then one per
+        // `operation_orphan_sweep_interval` — so a session that lost the race
+        // to execute its operation is stopped even when the replica that
+        // created it stopped too and nobody reads the operation again. It is a
+        // PORTED global supervisor: on real-hosted it runs entirely on the
+        // background login, whose `task_operations` read is the named
+        // settled-operations policy ah-migrate converges and the real-hosted
+        // boot verifies (`validate_real_hosted_task_operations_posture`).
+        let sweeper = crate::handlers::operations::spawn_orphan_sweeper(state.clone());
+        dependency_tasks.push(sweeper.abort_handle());
+
         // Session-Sharing M9 (item A11): spawn the auto-approval-after-delay
         // reaper.  It ticks every ~10 s and auto-approves any pending
         // `auto_after_delay` proposal whose delay window has elapsed, through the
@@ -840,14 +852,10 @@ impl Server {
             // Blind vault-object relay (Credential-Automation M21): the open
             // server is the target of `ah credentials sync`. Opaque ciphertext
             // in/out, scoped to the caller's tenant; the server never decrypts.
-            .route(
-                "/vault/objects",
-                get(handlers::vault_objects::list_objects),
-            )
+            .route("/vault/objects", get(handlers::vault_objects::list_objects))
             .route(
                 "/vault/objects/:id",
-                put(handlers::vault_objects::put_object)
-                    .get(handlers::vault_objects::get_object),
+                put(handlers::vault_objects::put_object).get(handlers::vault_objects::get_object),
             )
             // General admin-gated config reload (EX15) — reload server
             // configuration without a restart, reporting per-subsystem effects.
@@ -910,6 +918,35 @@ impl Server {
             // wants more asks the user via `feedback.ask`. See
             // `handlers::sdk::read_budget`.
             .route("/tasks/:id/budget", get(handlers::sdk::read_budget))
+            // Durable operations keyed by stable caller keys, shared by program
+            // and graph execution (`Graph-Workflows.md` §"Shared operation
+            // API", GW1). SDK routes: see `handlers::operations` for the role
+            // gate and `sdk_auth::authorize_operation_tail` for the allowlist.
+            .route(
+                "/tasks/:id/operations",
+                get(handlers::operations::list_operations)
+                    .post(handlers::operations::create_operation),
+            )
+            .route(
+                "/tasks/:id/operations/:operation_id",
+                get(handlers::operations::read_operation),
+            )
+            .route(
+                "/tasks/:id/operations/:operation_id/wait",
+                get(handlers::operations::wait_operation),
+            )
+            .route(
+                "/tasks/:id/operations/:operation_id/events",
+                get(handlers::operations::operation_events),
+            )
+            .route(
+                "/tasks/:id/operations/:operation_id/cancel",
+                post(handlers::operations::cancel_operation),
+            )
+            .route(
+                "/tasks/:id/operations/:operation_id/resume",
+                post(handlers::operations::resume_operation),
+            )
             // Where this task's work actually ran (M19). Guarded by NORMAL
             // REST auth and deliberately ABSENT from the SDK allowlist in
             // `sdk_auth.rs`: `requires` and `tier` are write-only inputs to
@@ -3935,8 +3972,8 @@ mod tests {
         let server = Server::new(config).await.expect("construct production dependencies");
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            8,
-            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), and scheduled runner"
+            9,
+            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, and the scheduled runner"
         );
         let handles = server.dependency_tasks.handles.clone();
         assert!(
@@ -4076,8 +4113,8 @@ mod tests {
 
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            7,
-            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the scheduled runner, and branch maintenance"
+            8,
+            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the scheduled runner, and branch maintenance"
         );
         let handles = server.dependency_tasks.handles.clone();
         let branch_handle = handles.last().expect("branch handle is registered last").clone();

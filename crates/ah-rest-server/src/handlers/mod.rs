@@ -65,6 +65,7 @@ pub mod repositories;
 // SC32 — RemoteRunningAgent REST endpoints (input/model/permissions).
 // `/sessions/{id}/stop` already exists; this module only adds the new ones.
 pub mod domain_approvals;
+pub mod operations;
 pub mod running_agent;
 pub mod sandbox_jobs;
 pub mod scheduled_tasks;
