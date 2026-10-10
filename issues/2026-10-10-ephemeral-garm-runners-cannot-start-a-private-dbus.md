@@ -28,6 +28,30 @@ Caused by: managed child exited before publishing its socket: exit status: 1
 
 panicking at `crates/ah-cli/src/use_cmd/desktop/linux_substrate.rs:860:14`.
 
+Note what the error does **not** say. `managed child exited` means
+`dbus-daemon` was found and ran: a missing binary fails at spawn with ENOENT,
+not with an exit status. So the image HAS `dbus-daemon`, and it dies during
+startup.
+
+`start_private_dbus` (`linux_substrate.rs:351`) invokes it as
+
+```text
+dbus-daemon --session ... --address=unix:path=<runtime>/dbus-session-bus
+```
+
+(The elided flags only disable forking, the pid file and syslog; see
+`linux_substrate.rs:353` for the exact argv.) `--session` is the part that
+reaches outside the private runtime directory: it
+loads the system-wide session configuration (`/usr/share/dbus-1/session.conf`
+and the `session.d` includes it pulls in), and `dbus-daemon` separately
+requires a machine id (`/var/lib/dbus/machine-id` or `/etc/machine-id`).
+Either being absent makes it exit 1 immediately, which fits the 40-65 ms
+failure. Those are the two things to check on the image first.
+
+Which of them it is cannot be settled from the run: the daemon's own log is
+written under the private runtime directory on the guest, and an ephemeral
+guest is gone by the time the job is read.
+
 ## This is not the tail-starvation issue
 
 It looks like the contention family recorded in
