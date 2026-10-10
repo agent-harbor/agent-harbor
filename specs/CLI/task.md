@@ -558,6 +558,7 @@ The `ah task` command preserves and extends the core functionality of the existi
 **Editor and Input Handling:**
 
 - **Editor Discovery**: Uses `$EDITOR` environment variable with intelligent fallback chain (nano, pico, micro, vim, helix, vi)
+- **Scratch File Naming**: The temp file is named so editors can recognize it — see [Editor scratch-file contract](#editor-scratch-file-contract)
 - **Prompt Sources**: Supports `--prompt` for direct text, `--prompt-file` for file input, or an interactive editor session
 - **Editor Selection**: `--prompt-editor` chooses which interactive editor collects the prompt:
   - `external` (default): launches `$EDITOR` on a temporary file, as described below.
@@ -735,6 +736,7 @@ Behavior:
   `--prompt-file`, `--voice-input` or `--voice-prompt-file` is supplied.
 - Interactive editor, `external` (the default, and the behavior when no input flags are given):
   - Editor resolution order MUST be: `$EDITOR` env var if set; otherwise the first available in PATH among: `nano`, `pico`, `micro`, `vim`, `helix`, `vi`. If none are present, default to `nano`.
+  - The scratch file MUST be named per the [Editor scratch-file contract](#editor-scratch-file-contract) below, and MUST already contain the template at the moment the editor is launched.
   - The CLI MUST create a temporary file containing a single leading blank line followed by the exact template below, then launch the editor on that file:
 
 ```
@@ -767,6 +769,65 @@ Behavior:
   - Terminal capability fallback: an inline region requires the terminal to report its cursor
     position. If the terminal does not support this, or stdin/stdout is not a terminal, the CLI
     MUST emit a warning and fall back to the `external` editor rather than failing the command.
+
+#### Editor scratch-file contract
+
+Applies to the `external` interactive editor, and to the `ah plan` prompt editor.
+
+The file handed to `$EDITOR` is not an anonymous temp file. Its name is a
+**public contract**: it is how an editor tells that it is editing an Agent
+Harbor prompt rather than an arbitrary scratch buffer, and it is what the Emacs
+and Vim integrations key their task-prompt modes off (see
+[Emacs-Extension-PRD](../Editor-Support/Emacs-Extension-PRD.md#external-editor-task-prompt-mode)
+and [Vim-Extension-PRD](../Editor-Support/Vim-Extension-PRD.md#external-editor-task-prompt-mode)).
+
+- The scratch file MUST be named `<prefix><pid>-<nonce>.<extension>`, where:
+
+  | Prompt kind                    | Basename prefix   | Extension |
+  | ------------------------------ | ----------------- | --------- |
+  | task prompt (`ah task create`) | `ah-task-prompt-` | `.ahtask` |
+  | plan prompt (`ah plan`)        | `ah-plan-prompt-` | `.ahplan` |
+
+  Concretely: `ah-task-prompt-4242-aB3xY9kLmN.ahtask`.
+
+- `<pid>` is the decimal process id of the `ah` process, so a stray file stays
+  attributable while it exists. `<nonce>` is at least 10 random characters.
+- **Both halves MUST be matched.** A consumer MUST require the basename prefix
+  _and_ the matching extension, and MUST reject a mismatched pair such as
+  `ah-task-prompt-1-x.ahplan`. The extension alone would also claim a user's own
+  `notes.ahtask`; the prefix alone would claim an unrelated file.
+- The file MUST be created exclusively (`O_EXCL`) with a fresh nonce, so two
+  concurrent invocations — including two in the same second, and including a
+  recycled pid — can never be handed the same path. The pid is for attribution,
+  not for uniqueness.
+- The file SHOULD live in `<system temp>/agent-harbor/`, created `0700` on Unix.
+  That directory is **advisory**: on a shared `/tmp` it may already belong to
+  another user, in which case the CLI MUST fall back to the bare system temp
+  directory rather than write prompt text into a directory it does not own.
+  Consumers MUST therefore match on the basename, not on the directory.
+- The file MUST exist and MUST already contain the hint template when the editor
+  is launched. (Writing the template and then releasing the temp-file handle
+  before launching deletes the file; the editor then opens a path that no longer
+  exists and the hint is silently lost.)
+- The CLI MUST pass the following environment variables to the editor process,
+  in addition to passing the path as `argv[1]`:
+
+  | Variable              | Value                             |
+  | --------------------- | --------------------------------- |
+  | `AH_PROMPT_FILE`      | Absolute path of the scratch file |
+  | `AH_PROMPT_KIND`      | `task` or `plan`                  |
+  | `AH_PROMPT_WORKSPACE` | Directory `ah` was invoked from   |
+
+  `AH_PROMPT_FILE` lets an integration driven through an editor server (such as
+  `emacsclient`) confirm which buffer is the prompt. `AH_PROMPT_WORKSPACE` is
+  required for `@` completion to resolve against the user's workspace: the
+  scratch file lives in the temp directory, so the buffer's own directory is
+  useless for that.
+
+- Editors MUST obtain prompt completions from
+  [`ah autocomplete`](completion.md#ah-autocomplete) rather than computing their
+  own, so that the `/`, `~` and `@` triggers offer the same vocabulary as the
+  TUI dashboard's prompt textarea.
 
 **Development Environment Integration:**
 

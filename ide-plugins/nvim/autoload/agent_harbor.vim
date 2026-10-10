@@ -1415,3 +1415,118 @@ endfunction
 function! agent_harbor#voice(...) abort
   return agent_harbor#unsupported('voice input')
 endfunction
+
+" --- Task-prompt mode ------------------------------------------------------
+"
+" Completion for the scratch file `ah task create` / `ah plan` open in
+" `$EDITOR`. Candidates come from `ah autocomplete --json`, which is also the
+" authority for the token rules, so this surface cannot drift away from the TUI
+" dashboard's prompt textarea. See `specs/CLI/task.md`.
+
+function! agent_harbor#task_prompt_workspace() abort
+  " `ah` publishes the invoking directory because the scratch file itself lives
+  " in the temp directory, so `getcwd()` alone would resolve `@` against it.
+  if !empty($AH_PROMPT_WORKSPACE)
+    return $AH_PROMPT_WORKSPACE
+  endif
+  return getcwd()
+endfunction
+
+" Cheap local check: does the token before byte offset a:cursor start with a
+" trigger character? This only decides whether to spawn `ah`; the replacement
+" span still comes from `ah`.
+function! agent_harbor#task_prompt_trigger_active(line, cursor) abort
+  let l:prefix = strpart(a:line, 0, a:cursor)
+  " Token boundaries are whitespace and quotes, matching the dashboard.
+  let l:token = matchstr(l:prefix, '[^[:space:]"'']*$')
+  if empty(l:token)
+    return v:false
+  endif
+  let l:first = l:token[0]
+  if l:first !=# '/' && l:first !=# '~' && l:first !=# '@'
+    return v:false
+  endif
+  " `@` needs at least one character after it; `/` and `~` fire immediately.
+  if l:first ==# '@' && strlen(l:token) < 2
+    return v:false
+  endif
+  return v:true
+endfunction
+
+function! agent_harbor#task_prompt_request(line, cursor) abort
+  let l:cwd = getcwd()
+  try
+    call chdir(agent_harbor#task_prompt_workspace())
+    " A List argument runs the command directly, with no shell quoting to get
+    " wrong -- prompt text routinely contains quotes and spaces.
+    let l:output = system(['ah', 'autocomplete', '--json',
+          \ '--line', a:line,
+          \ '--cursor', string(a:cursor),
+          \ '--limit', '25'])
+  finally
+    call chdir(l:cwd)
+  endtry
+  if v:shell_error != 0
+    throw 'ah autocomplete failed: ' .. trim(l:output)
+  endif
+  return json_decode(l:output)
+endfunction
+
+function! agent_harbor#task_prompt_omnifunc(findstart, base) abort
+  let l:line = getline('.')
+  " `col('.')` is 1-based; `ah autocomplete --cursor` wants a 0-based byte
+  " offset.
+  let l:cursor = col('.') - 1
+
+  if a:findstart
+    let b:agent_harbor_task_prompt_pending = v:null
+    if !agent_harbor#task_prompt_trigger_active(l:line, l:cursor)
+      return -3
+    endif
+    try
+      let l:response = agent_harbor#task_prompt_request(l:line, l:cursor)
+    catch
+      echohl WarningMsg
+      echom 'Agent Harbor completion unavailable: ' .. v:exception
+      echohl None
+      return -3
+    endtry
+    if type(l:response) != v:t_dict || get(l:response, 'tokenStart', v:null) is v:null
+      return -3
+    endif
+    let b:agent_harbor_task_prompt_pending = l:response
+    return l:response.tokenStart
+  endif
+
+  let l:response = get(b:, 'agent_harbor_task_prompt_pending', v:null)
+  let b:agent_harbor_task_prompt_pending = v:null
+  if l:response is v:null
+    return []
+  endif
+  let l:items = []
+  for l:item in get(l:response, 'items', [])
+    " `word` is the full replacement, trigger character included, because the
+    " client replaces the whole token.
+    call add(l:items, {
+          \ 'word': get(l:item, 'replacement', ''),
+          \ 'abbr': get(l:item, 'label', get(l:item, 'replacement', '')),
+          \ 'menu': get(l:item, 'kind', ''),
+          \ 'equal': 1,
+          \ 'icase': 1,
+          \ })
+  endfor
+  return l:items
+endfunction
+
+function! agent_harbor#task_prompt_finish() abort
+  silent write
+  quit
+endfunction
+
+function! agent_harbor#task_prompt_abort() abort
+  " `ah` treats a prompt that is empty after comment stripping as an abort, so
+  " emptying the buffer is the documented way to cancel.
+  silent %delete _
+  silent write
+  quit
+endfunction

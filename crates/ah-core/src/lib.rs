@@ -91,7 +91,10 @@ pub use agent_tasks::AgentTasks;
 
 /// Interactive editor integration for task content creation.
 pub use editor::{
-    EDITOR_HINT, EditorError, edit_content_interactive, edit_content_interactive_with_hint,
+    EDITOR_HINT, EditorError, PLAN_PROMPT_EXTENSION, PLAN_PROMPT_PREFIX, PROMPT_FILE_ENV,
+    PROMPT_KIND_ENV, PROMPT_WORKSPACE_ENV, PromptKind, SCRATCH_DIR_NAME, TASK_PROMPT_EXTENSION,
+    TASK_PROMPT_PREFIX, classify_prompt_path, edit_content_interactive,
+    edit_content_interactive_for, edit_content_interactive_with_hint, prompt_scratch_dir,
 };
 
 /// Nix devshell detection and parsing utilities.

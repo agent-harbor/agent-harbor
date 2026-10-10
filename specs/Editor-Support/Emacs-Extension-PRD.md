@@ -163,6 +163,72 @@ Prompt:
 - Agents are added/removed with `+` and `-` keys when point is in the Agents field.
 - _Save Draft_ posts to `POST /api/v1/drafts`; _Start_ posts to `POST /api/v1/tasks`. Same endpoints the WebUI consumes.
 
+## External-Editor Task Prompt Mode [status:implemented]
+
+A second, independent entry path: the user runs `ah task create` (or `ah plan`)
+in a terminal with no `--prompt`, and `ah` launches `$EDITOR` on a scratch file.
+Unlike the task-entry buffer above, Emacs here is a _sub-process of `ah`_ and the
+prompt is plain text in a file, not a REST payload.
+
+`agent-harbor-task-prompt-mode` (in `agent-harbor-task-prompt.el`) activates on
+that file through an `auto-mode-alist` entry matching the
+[Editor scratch-file contract](../CLI/task.md#editor-scratch-file-contract):
+
+```text
+<tmp>/agent-harbor/ah-task-prompt-<pid>-<nonce>.ahtask
+<tmp>/agent-harbor/ah-plan-prompt-<pid>-<nonce>.ahplan
+```
+
+The regexp ties the basename prefix to the extension in one alternation, so a
+user's own `notes.ahtask` and a mismatched `ah-task-prompt-1-x.ahplan` are both
+left alone.
+
+### Completions
+
+The mode offers completion on the same trigger symbols as the TUI dashboard's
+prompt textarea — `/` and `~` for filesystem paths, `@` for workspace files —
+and it does **not** compute the candidates itself. A
+`completion-at-point-functions` entry shells out to
+[`ah autocomplete --json`](../CLI/completion.md#ah-autocomplete), which is the
+single authority for both the token rules (where a trigger counts, and what span
+a candidate replaces) and the candidate vocabulary. Keeping that in the `ah`
+binary is what stops this mode from drifting away from the dashboard.
+
+- A cheap buffer-local pre-check (does the token at point start with a trigger,
+  at a token boundary?) decides whether to spawn `ah` at all, so typing prose
+  costs nothing. The _replacement span_ still comes from `ah`'s `tokenStart` /
+  `tokenEnd`, so the two surfaces cannot disagree about it.
+- `ah`'s answers are cached per (line, cursor), because
+  `completion-at-point-functions` is called several times per completion attempt
+  and again by `company`/`corfu` front-ends.
+- The subprocess runs with `default-directory` bound to `AH_PROMPT_WORKSPACE`.
+  The buffer's own directory is the temp directory and would resolve `@` against
+  the wrong tree.
+- Candidates are already filtered and ranked by `ah`, so they generally do not
+  share a literal prefix with the typed text (`@edi` matches
+  `crates/ah-core/src/editor.rs`). Emacs's built-in completion styles would
+  discard every one of them, so the mode registers a pass-through style in
+  `completion-styles-alist` and scopes it to its own completion category via a
+  buffer-local `completion-category-overrides`. The style inserts a sole match
+  and leaves an ambiguous token untouched, like every other style.
+- The backtick command palette is deliberately not offered: it is a
+  dashboard-only surface.
+
+### Keys
+
+| Key       | Command                             | Effect                                                           |
+| --------- | ----------------------------------- | ---------------------------------------------------------------- |
+| `TAB`     | `agent-harbor-task-prompt-complete` | Complete the trigger token at point, or indent when none active. |
+| `C-c C-c` | `agent-harbor-task-prompt-finish`   | Save and hand control back to `ah`.                              |
+| `C-c C-k` | `agent-harbor-task-prompt-abort`    | Empty the buffer, save, and exit — `ah`'s documented abort.      |
+
+Handing control back uses `server-edit` when the buffer belongs to an
+`emacsclient` request and `save-buffers-kill-terminal` otherwise, so the mode
+works both for `EDITOR=emacs` and `EDITOR=emacsclient`.
+
+`comment-start` is set to a hash followed by a space, matching the hint block
+`ah` writes and strips.
+
 ## Architecture
 
 ```
@@ -204,6 +270,7 @@ ide-plugins/emacs/
 ├── agent-harbor-sidebar.el               ; *Agent Harbor* side window + sections
 ├── agent-harbor-timeline.el              ; activity card rendering
 ├── agent-harbor-task-entry.el            ; new-task and draft buffer
+├── agent-harbor-task-prompt.el           ; $EDITOR task/plan prompt mode + completion
 ├── agent-harbor-reply.el                 ; reply input overlay
 ├── agent-harbor-workspace.el             ; frame re-rooting, project.el integration
 ├── agent-harbor-branchfs.el              ; BranchFS file-name handler / TRAMP-style method

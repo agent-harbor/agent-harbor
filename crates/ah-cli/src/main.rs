@@ -721,6 +721,7 @@ async fn run() -> Result<()> {
         Some(Commands::ShellCompletion(_)) => {
             unreachable!("completions handled before config loading")
         }
+        Some(Commands::Autocomplete(ref args)) => ah_cli::autocomplete::run(args, cli.json).await,
         Some(Commands::Repo(args)) => {
             args.run(cli.config.as_deref(), &ah_lib, cli.fs_snapshots).await
         }

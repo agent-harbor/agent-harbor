@@ -8,7 +8,7 @@
 //! file that follows the Milestone Files Specification.
 
 use crate::config::Config;
-use ah_core::editor::{EditorError, edit_content_interactive_with_hint};
+use ah_core::editor::{EditorError, PromptKind, edit_content_interactive_for};
 use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
@@ -673,7 +673,7 @@ impl PlanNewArgs {
     ///
     /// This is the no-goal-argument path: the hint is parameterised
     /// from the current flag values, the editor is launched via
-    /// `ah_core::editor::edit_content_interactive_with_hint`, and the
+    /// `ah_core::editor::edit_content_interactive_for`, and the
     /// returned content is run through `process_plan_template` so the
     /// hint block is stripped before the goal is used.
     ///
@@ -685,7 +685,10 @@ impl PlanNewArgs {
     /// empty file (after stripping the hint).
     pub fn prompt_goal_via_editor(&self) -> std::result::Result<String, EditorError> {
         let hint = format_plan_editor_hint(self.output.as_deref(), self.iterations.as_deref());
-        let raw = edit_content_interactive_with_hint(None, &hint)?;
+        // `PromptKind::Plan` names the scratch file `ah-plan-prompt-*.ahplan`
+        // so the editor integrations open it as a plan prompt rather than a
+        // task prompt. See `specs/CLI/task.md` for the contract.
+        let raw = edit_content_interactive_for(None, &hint, PromptKind::Plan)?;
         let processed = process_plan_template(raw, &hint);
         let trimmed = processed.trim();
         if trimmed.is_empty() {
