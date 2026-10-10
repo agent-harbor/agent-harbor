@@ -6884,7 +6884,10 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     cp -f "$(nix build .#llm-api-proxy-portable --no-link --print-out-paths)/bin/llm-api-proxy" target/x86_64-unknown-linux-gnu/release/llm-api-proxy
     chmod +w target/x86_64-unknown-linux-gnu/release/ah target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon target/x86_64-unknown-linux-gnu/release/llm-api-proxy
     @echo "Compiling Electron main process and preload scripts..."
-    cd electron-app && yarn generate-build-info && yarn vite build
+    # build:libs first: the main process bundles @agent-harbor/webui-shared
+    # (and its @agent-harbor/rest-client import), which resolve through their
+    # package `exports` to dist/ — absent on a fresh checkout.
+    cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --x64
     @echo "Linux x64 packages built in electron-app/release/"
 
@@ -6897,7 +6900,10 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
 build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
     @echo "Building Electron app for Linux arm64 (AppImage, deb, rpm)..."
     @echo "Compiling Electron main process and preload scripts..."
-    cd electron-app && yarn generate-build-info && yarn vite build
+    # build:libs first: the main process bundles @agent-harbor/webui-shared
+    # (and its @agent-harbor/rest-client import), which resolve through their
+    # package `exports` to dist/ — absent on a fresh checkout.
+    cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
