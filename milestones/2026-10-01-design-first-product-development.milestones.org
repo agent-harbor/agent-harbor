@@ -414,6 +414,11 @@
       status: passing 2026-10-10
       file: crates/ah-local-db/src/models.rs
 
+    - test_name: feedback_delivery_recovery_runs_real_hosted_as_the_restricted_worker
+      description: The real hosted server boots over a forced-RLS PostgreSQL database holding, in two organizations, requests a crash left undelivered (a tray and a WebUI request never delivered, a Telegram send claimed and interrupted) plus one already settled. Its recovery sweep, running as the session delivery worker login (no row-security bypass, no signed organization context), delivers the two surface requests with links into their own organization's task, records the interrupted send failed without re-sending it, and leaves the settled request untouched. Fails if the sweep is not started real-hosted or if the worker login lacks the authority it needs there, which leaves a hosted request undelivered for good. Runs under =just test-hosted-serving-split-pg=
+      status: passing 2026-10-10
+      file: crates/ah-rest-server/tests/hosted_rls_boot.rs
+
     - test_name: test_the_tray_announces_an_annotated_request_instead_of_flattening_it
       description: An annotated request delivered to the tray is announced with a link to a surface that can serve it, and the tray's feed shows both the announcement and its retraction. Fails if the lightweight surface degrades the request silently, which is the failure the symmetry rule exists to prevent
       status: passing 2026-10-09
@@ -550,10 +555,18 @@
     starts, and only the claim's holder records the outcome
     (=FeedbackRequestStore::claim_channel_delivery= /
     =record_channel_delivery=). =feedback_channels::recover_undelivered=,
-    started after bind and every 30 s (=spawn_delivery_recovery=, a legacy
-    global supervisor: it does not run real-hosted, where the worker role is
-    not granted =feedback_requests=), lists the unfinished deliveries across
-    tenants (=list_delivery_backlog=) and finishes them: a request never
+    started after bind and every 30 s on every deployment
+    (=spawn_delivery_recovery=; real-hosted it runs as the session delivery
+    worker login, whose existing SELECT+UPDATE =ah_session_delivery_worker=
+    policy on =feedback_requests= is all it needs, proven under forced RLS by
+    =hosted_rls_boot::feedback_delivery_recovery_runs_real_hosted_as_the_restricted_worker=),
+    lists the unfinished deliveries across tenants (=list_delivery_backlog=)
+    and finishes each through a store scoped to its organization (on the
+    worker database, which cannot sign an organization context, the
+    pool-backed store whose statements carry the =org_id= predicate --
+    =FeedbackDeliveryContext::feedback_store=; the hand-off relay on the same
+    database delivers through it too, which it could not do real-hosted
+    before): a request never
     attempted (older than a 30 s grace) is delivered exactly as its creator
     would have; a claim whose 10 min lease expired is an interrupted send of
     unknown outcome, re-sent under the same idempotency key
@@ -579,7 +592,8 @@
     - crates/ah-rest-server/src/feedback_channels.rs - origin recording and resolution, claimed delivery, the recovery sweep, retraction, links
     - crates/ah-rest-server/src/handlers/feedback.rs - origin at creation, delivery, retraction on withdrawal, the surface feed endpoint, executor-aware content, the origin-recording test
     - crates/ah-rest-server/src/handlers/tasks.rs - records the task origin
-    - crates/ah-rest-server/src/server.rs - starts the feedback delivery recovery after bind
+    - crates/ah-rest-server/src/server.rs - starts the feedback delivery recovery after bind, on every deployment
+    - crates/ah-rest-server/tests/hosted_rls_boot.rs - the recovery sweep on the real hosted server, under forced RLS as the delivery worker
     - crates/ah-rest-server/src/feedback_relay.rs - the hand-off feedback relay: mirroring, settling, remote error mapping
     - crates/ah-rest-server/src/executor.rs - origin on the hand-off request, the relay pass in the hand-off monitor, the dispatcher's feedback calls
     - crates/ah-local-db/migrations/20261009000002_feedback_relay.up.sql - =relayed_from= / =relay_key= (SQLite)

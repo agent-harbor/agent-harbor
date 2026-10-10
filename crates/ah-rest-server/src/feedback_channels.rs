@@ -117,6 +117,36 @@ impl FeedbackDeliveryContext {
     pub fn db(&self) -> &Database {
         self.db.as_ref()
     }
+
+    /// The feedback-request store of `tenant` on this context's database.
+    ///
+    /// A request handler's database carries the platform's signed
+    /// organization-context provider, and its store establishes that context
+    /// in every transaction (forced row-level security admits only the
+    /// signed organization's rows). The background-worker database a relay
+    /// pass or a recovery sweep delivers on carries none: on a real-hosted
+    /// deployment its login is the session delivery worker, which cannot sign
+    /// a context and reaches `feedback_requests` through its own worker
+    /// policy instead, exactly as every other worker store does. Its store is
+    /// the pool-backed one, scoped to `tenant` by the `org_id` predicate of
+    /// every statement. On SQLite the two are the same.
+    pub fn feedback_store<'s>(&'s self, tenant: &'s TenantContext) -> FeedbackRequestStore<'s> {
+        if self.db.has_tenant_transaction_context() {
+            FeedbackRequestStore::for_database(self.db(), tenant)
+        } else {
+            FeedbackRequestStore::new(self.db.pool(), tenant)
+        }
+    }
+
+    /// The task store of `tenant` on this context's database, chosen as
+    /// [`Self::feedback_store`] chooses.
+    pub fn task_store<'s>(&'s self, tenant: &'s TenantContext) -> TaskStore<'s> {
+        if self.db.has_tenant_transaction_context() {
+            TaskStore::for_database(self.db(), tenant)
+        } else {
+            TaskStore::new(self.db.pool(), tenant)
+        }
+    }
 }
 
 fn now_iso8601() -> String {
@@ -166,7 +196,7 @@ pub async fn resolve_feedback_origin(
     task_id: &str,
     explicit: Option<&ChannelOrigin>,
 ) -> ServerResult<ChannelOrigin> {
-    let tasks = TaskStore::for_database(ctx.db(), tenant_ctx);
+    let tasks = ctx.task_store(tenant_ctx);
     let task = TaskId(task_id.to_string());
     // A request for a task this tenant does not have is a 404, not a missing
     // origin: the task, not its channel, is what is absent.
@@ -485,7 +515,7 @@ async fn deliver_planned(
     planned: PlannedDelivery,
     from: FeedbackDeliveryPrecondition,
 ) -> ServerResult<FeedbackRequestRecord> {
-    let store = FeedbackRequestStore::for_database(ctx.db(), tenant_ctx);
+    let store = ctx.feedback_store(tenant_ctx);
     let PlannedDelivery {
         mut delivery,
         router,
@@ -686,7 +716,7 @@ async fn recover_one(
     item: &ah_local_db::FeedbackDeliveryBacklogItem,
 ) -> anyhow::Result<()> {
     let tenant = TenantContext::new(ah_local_db::TenantId::new(item.org_id.clone())?);
-    let store = FeedbackRequestStore::for_database(ctx.db(), &tenant);
+    let store = ctx.feedback_store(&tenant);
     let Some(record) = store.get(item.id).await? else {
         return Ok(());
     };
@@ -807,7 +837,7 @@ pub async fn withdraw(
     tenant_ctx: &TenantContext,
     record: FeedbackRequestRecord,
 ) -> ServerResult<FeedbackRequestRecord> {
-    let store = FeedbackRequestStore::for_database(ctx.db(), tenant_ctx);
+    let store = ctx.feedback_store(tenant_ctx);
     let retracted = retracted_delivery(ctx, tenant_ctx, &record).await;
     let encoded = retracted.as_ref().map(encode_delivery).transpose()?;
     match store.withdraw_with_channel_delivery(record.id, encoded.as_ref()).await {

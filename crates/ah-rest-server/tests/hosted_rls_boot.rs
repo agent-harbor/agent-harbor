@@ -589,6 +589,277 @@ async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
 }
 
 // ============================================================================
+// (a3) Feedback delivery recovery runs real-hosted, as the restricted worker.
+//
+// A feedback request is committed before it is delivered on its origin
+// channel; the recovery sweep (`feedback_channels::recover_undelivered`)
+// finishes what a stopped server left behind
+// (`specs/Communication-Channels.md` § "Delivery survives a restart"). On a
+// real-hosted deployment it runs on the background-worker pool, which logs in
+// as the session delivery worker: NOSUPERUSER, NOBYPASSRLS, under FORCE ROW
+// LEVEL SECURITY, with no signed organization context. Its only authority on
+// `feedback_requests` is the `ah_session_delivery_worker` policy the one-shot
+// migrator converges. This test boots the real hosted server over a database
+// holding what a crash leaves, in two organizations, and requires the sweep
+// to finish each row there.
+// ============================================================================
+
+/// Insert one organization and one of its tasks, as the fixture superuser.
+async fn seed_feedback_org(admin: &AnyPool, label: &str) -> (String, String) {
+    let org = uuid::Uuid::new_v4().to_string();
+    let task = format!("feedback-recovery-{label}-{}", uniq());
+    sqlx::query(
+        "INSERT INTO public.orgs (id, name, slug, status) \
+         VALUES (CAST($1 AS UUID), $2, $3, 'active')",
+    )
+    .bind(&org)
+    .bind(format!("Feedback recovery {label}"))
+    .bind(format!("feedback-recovery-{label}-{}", uniq()))
+    .execute(admin)
+    .await
+    .unwrap_or_else(|error| panic!("seed org {label}: {error}"));
+    sqlx::query(
+        "INSERT INTO public.tasks (id, org_id, prompt, status) \
+         VALUES ($1, CAST($2 AS UUID), 'recover undelivered feedback', 'running')",
+    )
+    .bind(&task)
+    .bind(&org)
+    .execute(admin)
+    .await
+    .unwrap_or_else(|error| panic!("seed task {label}: {error}"));
+    (org, task)
+}
+
+/// Insert a feedback request in the given delivery state, created long before
+/// the sweep's grace period, as the fixture superuser. `lease` is the claim's
+/// lease for an `in_flight` row.
+async fn seed_feedback_request(
+    admin: &AnyPool,
+    org: &str,
+    task: &str,
+    origin: serde_json::Value,
+    delivery_state: &str,
+    lease: Option<&str>,
+) -> i64 {
+    let channel = origin["channel"].as_str().expect("origin channel").to_string();
+    sqlx::query_scalar(
+        "INSERT INTO public.feedback_requests \
+           (task_id, org_id, feedback_type, question, status, origin, origin_channel, \
+            delivery_state, delivery_lease_until, created_at, updated_at) \
+         VALUES ($1, CAST($2 AS UUID), 'question', 'Keep the guest checkout?', 'pending', \
+                 CAST($3 AS JSONB), $4, $5, $6, \
+                 NOW() - INTERVAL '10 minutes', NOW() - INTERVAL '10 minutes') \
+         RETURNING CAST(id AS BIGINT)",
+    )
+    .bind(task)
+    .bind(org)
+    .bind(origin.to_string())
+    .bind(channel)
+    .bind(delivery_state)
+    .bind(lease)
+    .fetch_one(admin)
+    .await
+    .unwrap_or_else(|error| panic!("seed feedback request ({delivery_state}): {error}"))
+}
+
+/// The recorded delivery state and `FeedbackChannelDelivery` of one request.
+async fn feedback_delivery(admin: &AnyPool, id: i64) -> (String, Option<serde_json::Value>) {
+    let row = sqlx::query(
+        "SELECT delivery_state, CAST(channel_delivery AS TEXT) AS delivery \
+         FROM public.feedback_requests WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(admin)
+    .await
+    .unwrap_or_else(|error| panic!("read feedback request {id}: {error}"));
+    let delivery: Option<String> = row.get("delivery");
+    (
+        row.get("delivery_state"),
+        delivery.map(|text| serde_json::from_str(&text).expect("delivery is JSON")),
+    )
+}
+
+#[tokio::test]
+async fn feedback_delivery_recovery_runs_real_hosted_as_the_restricted_worker() {
+    let mut log = FailureLog::new("hosted-feedback-delivery-recovery");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+
+    let dbname = format!("rlsboot_feedback_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let admin = admin_pool(&db_url).await;
+
+    // The posture this test is about: forced RLS on the relation, and a worker
+    // login that can neither bypass it nor sign an organization context.
+    let (rls, forced): (bool, bool) = sqlx::query_as(
+        "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class \
+         WHERE oid = CAST('public.feedback_requests' AS regclass)",
+    )
+    .fetch_one(&admin)
+    .await
+    .expect("inspect feedback_requests row security");
+    let worker = admin_pool(&worker_url).await;
+    let (worker_role, worker_bypasses): (String, bool) = sqlx::query_as(
+        "SELECT CAST(current_user AS TEXT), rolsuper OR rolbypassrls \
+         FROM pg_catalog.pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(&worker)
+    .await
+    .expect("inspect the worker login");
+    worker.close().await;
+    log.record(format!(
+        "rls={rls} forced={forced} worker_role={worker_role} worker_bypasses={worker_bypasses}"
+    ));
+    assert!(
+        rls && forced,
+        "feedback_requests must be under FORCE ROW LEVEL SECURITY"
+    );
+    assert_eq!(
+        worker_role,
+        ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+            .expect("derive delivery worker role"),
+        "the background pool must log in as the session delivery worker"
+    );
+    assert!(
+        !worker_bypasses,
+        "the worker login must not bypass row security"
+    );
+
+    // What a crash leaves, in two organizations: requests committed and never
+    // delivered on an Agent Harbor surface, a third-party send interrupted
+    // after its claim (its lease long expired), and -- the control -- a request
+    // whose delivery is already settled, which the sweep must leave alone.
+    let (org_a, task_a) = seed_feedback_org(&admin, "a").await;
+    let (org_b, task_b) = seed_feedback_org(&admin, "b").await;
+    let tray = seed_feedback_request(
+        &admin,
+        &org_a,
+        &task_a,
+        serde_json::json!({ "channel": "tray" }),
+        "pending",
+        None,
+    )
+    .await;
+    let settled = seed_feedback_request(
+        &admin,
+        &org_a,
+        &task_a,
+        serde_json::json!({ "channel": "tray" }),
+        "done",
+        None,
+    )
+    .await;
+    let webui = seed_feedback_request(
+        &admin,
+        &org_b,
+        &task_b,
+        serde_json::json!({ "channel": "webui" }),
+        "pending",
+        None,
+    )
+    .await;
+    let interrupted = seed_feedback_request(
+        &admin,
+        &org_b,
+        &task_b,
+        serde_json::json!({ "channel": "telegram", "conversationId": "4242" }),
+        "in_flight",
+        Some("1970-01-01T00:00:00.000Z"),
+    )
+    .await;
+    log.record(format!(
+        "org_a={org_a} org_b={org_b} tray={tray} settled={settled} webui={webui} \
+         interrupted={interrupted}"
+    ));
+
+    // The REAL hosted boot path. The sweep starts when the server binds.
+    let server = match Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await
+    {
+        Ok(server) => server,
+        Err(error) => {
+            log.record(format!("server_boot_error={error:?}"));
+            panic!("hosted server must boot against a clean forced-RLS PostgreSQL, got: {error}");
+        }
+    };
+    let bound = server.bind().await.expect("bind hosted server");
+    let serving = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    // The first pass runs right after bind; allow for a slow host.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let recovered = loop {
+        let states = [
+            feedback_delivery(&admin, tray).await,
+            feedback_delivery(&admin, webui).await,
+            feedback_delivery(&admin, interrupted).await,
+        ];
+        if states.iter().all(|(state, _)| state == "done") {
+            break Some(states);
+        }
+        if tokio::time::Instant::now() > deadline {
+            log.record(format!("unfinished={states:?}"));
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let settled_after = feedback_delivery(&admin, settled).await;
+    serving.abort();
+    let _ = serving.await;
+    log.record(format!(
+        "recovered={recovered:?} settled_after={settled_after:?}"
+    ));
+    admin.close().await;
+    fixture.release().await;
+
+    let [
+        (_, tray_delivery),
+        (_, webui_delivery),
+        (_, interrupted_delivery),
+    ] = recovered.expect("the recovery sweep must finish every unfinished delivery real-hosted");
+    let tray_delivery = tray_delivery.expect("the tray delivery is recorded");
+    assert_eq!(tray_delivery["channel"], "tray");
+    assert_eq!(tray_delivery["state"], "delivered");
+    let link = tray_delivery["link"].as_str().expect("the delivery carries the request link");
+    assert!(
+        link.contains(&format!("/tasks/{task_a}?feedback={tray}")),
+        "the link points at the request in its own organization's task: {link}"
+    );
+    let webui_delivery = webui_delivery.expect("the WebUI delivery is recorded");
+    assert_eq!(webui_delivery["channel"], "webui");
+    assert_eq!(webui_delivery["state"], "delivered");
+    // An interrupted send on a channel that cannot recognise a repeat is
+    // settled at most once: recorded failed with the reason, never re-sent.
+    let interrupted_delivery = interrupted_delivery.expect("the interrupted delivery is settled");
+    assert_eq!(interrupted_delivery["channel"], "telegram");
+    assert_eq!(interrupted_delivery["state"], "failed");
+    assert!(
+        interrupted_delivery["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("was interrupted")),
+        "the settled delivery says it was interrupted: {interrupted_delivery}"
+    );
+    assert_eq!(
+        settled_after,
+        ("done".to_string(), None),
+        "a settled delivery is never touched again"
+    );
+}
+
+// ============================================================================
 // (b) UNSAFE PostgreSQL → the real hosted server refuses to boot / serve.
 // ============================================================================
 

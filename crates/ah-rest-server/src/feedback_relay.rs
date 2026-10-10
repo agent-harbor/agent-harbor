@@ -43,9 +43,7 @@
 use crate::error::{ServerError, ServerResult};
 use crate::executor::RemoteRestTaskDispatcher;
 use crate::feedback_channels::{self, FeedbackDeliveryContext};
-use ah_local_db::{
-    CreateFeedbackRequestParams, FeedbackRequestRecord, FeedbackRequestStore, TenantContext,
-};
+use ah_local_db::{CreateFeedbackRequestParams, FeedbackRequestRecord, TenantContext};
 use ah_rest_api_contract::{FeedbackResponse, FeedbackStatus, feedback_surface_needs};
 use serde::{Deserialize, Serialize};
 
@@ -218,7 +216,7 @@ impl HandoffFeedbackRelay {
         relayed: &RelayedFeedback,
         remote: &FeedbackResponse,
     ) -> ServerResult<Change> {
-        let store = FeedbackRequestStore::for_database(self.ctx.db(), tenant);
+        let store = self.ctx.feedback_store(tenant);
         let key = relayed.relay_key();
         let mirror = store.find_by_relay_key(&key).await?;
         match (mirror, remote.status) {
@@ -279,7 +277,7 @@ impl HandoffFeedbackRelay {
             origin: Some(encode(serde_json::to_value(&origin), "origin")?),
         };
         let relayed_json = encode(serde_json::to_value(relayed), "source")?;
-        let store = FeedbackRequestStore::for_database(self.ctx.db(), tenant);
+        let store = self.ctx.feedback_store(tenant);
         let record = match store.create_relayed(&params, &relayed_json, key).await {
             Ok(record) => record,
             Err(error) => {
@@ -307,7 +305,7 @@ impl HandoffFeedbackRelay {
         mirror: FeedbackRequestRecord,
         remote: &FeedbackResponse,
     ) -> ServerResult<()> {
-        let store = FeedbackRequestStore::for_database(self.ctx.db(), tenant);
+        let store = self.ctx.feedback_store(tenant);
         if remote.status == FeedbackStatus::Answered {
             // Answered on the remote server itself: the mirror carries that
             // answer, so this server's surfaces stop asking.

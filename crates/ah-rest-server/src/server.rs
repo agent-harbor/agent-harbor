@@ -2744,11 +2744,23 @@ impl Server {
         // settle the deliveries it was interrupted making
         // (`specs/Communication-Channels.md` § "Delivery survives a
         // restart"). Started after binding so links are minted against the
-        // bound port when no public base URL is configured. It enumerates
-        // requests across tenants on the background-worker pool, which the
-        // real-hosted catalog does not yet grant on `feedback_requests`, so
-        // it is a legacy global supervisor there like the sweepers above.
-        if should_start_unported_global_supervisors(&self.config) {
+        // bound port when no public base URL is configured.
+        //
+        // It runs on every deployment, real-hosted included. It enumerates
+        // requests across tenants on the background-worker pool and acts on
+        // each through a store scoped to the request's organization
+        // (`FeedbackDeliveryContext::feedback_store`). On a
+        // real-hosted deployment that pool logs in as the session delivery
+        // worker, whose authority on `feedback_requests` is the SELECT+UPDATE
+        // `ah_session_delivery_worker` policy `ah-migrate` converges for
+        // post-acknowledgement finalization (and that dependency construction
+        // asserts exactly, `validate_real_hosted_session_delivery_posture`);
+        // it builds the tenant's channel router through the
+        // channel relations it inherits from the platform worker, as the
+        // hand-off feedback relay on the same pool does. The sweep needs
+        // nothing beyond that: listing is a SELECT, and the claim and the
+        // outcome are UPDATEs of rows it never creates or deletes.
+        {
             let bound_port = listener.local_addr().ok().map(|addr| addr.port());
             let recovery = crate::feedback_channels::spawn_delivery_recovery(
                 crate::feedback_channels::FeedbackDeliveryContext::new(
