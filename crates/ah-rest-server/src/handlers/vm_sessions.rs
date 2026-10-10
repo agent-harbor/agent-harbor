@@ -3044,6 +3044,17 @@ async fn wait_for_executor_gone(
     let mut logged_lapse = false;
     loop {
         registry.tick_all(Instant::now()).await;
+        // Read the row BEFORE the connection binding. The two live under
+        // separate locks, and the access point's disconnect epilogue
+        // (`handle_executor_connection`) drops the binding and then the row.
+        // Read the other way round, an epilogue landing between the reads
+        // shows the old binding beside a missing row, and a dropped binding --
+        // `Superseded`, which reattach recovers from -- is reported as
+        // `Forgotten`, which ends the launch and discards the agent's result.
+        // In this order a missing row was removed before the binding read, so
+        // that read already sees the binding gone (or a newer one).
+        let presence =
+            registry.snapshot_in(&executor_id, &scope).await.map(|row| row.state.presence);
         if let Some(dispatched) = dispatched_connection_id {
             let bound = registry
                 .connection_in(&executor_id, &scope)
@@ -3056,29 +3067,28 @@ async fn wait_for_executor_gone(
                 };
             }
         }
-        let reason =
-            match registry.snapshot_in(&executor_id, &scope).await.map(|row| row.state.presence) {
-                Some(ExecutorPresence::Available) => None,
-                Some(presence @ (ExecutorPresence::Degraded | ExecutorPresence::Lost)) => {
-                    saw_heartbeat_lapse = true;
-                    // Advisory, once per dispatch: the operator should be able to
-                    // see that heartbeats flatlined under a long agent run without
-                    // that observation costing them the run.
-                    if matches!(presence, ExecutorPresence::Lost) && !logged_lapse {
-                        logged_lapse = true;
-                        warn!(
-                            executor_id = %executor_id,
-                            presence = presence.as_str(),
-                            "executor heartbeats lapsed while ExecuteAgent was in flight; \
-                             continuing to await the agent's result (the QUIC connection, not the \
-                             heartbeat, decides whether the response can still arrive)"
-                        );
-                    }
-                    None
+        let reason = match presence {
+            Some(ExecutorPresence::Available) => None,
+            Some(presence @ (ExecutorPresence::Degraded | ExecutorPresence::Lost)) => {
+                saw_heartbeat_lapse = true;
+                // Advisory, once per dispatch: the operator should be able to
+                // see that heartbeats flatlined under a long agent run without
+                // that observation costing them the run.
+                if matches!(presence, ExecutorPresence::Lost) && !logged_lapse {
+                    logged_lapse = true;
+                    warn!(
+                        executor_id = %executor_id,
+                        presence = presence.as_str(),
+                        "executor heartbeats lapsed while ExecuteAgent was in flight; \
+                         continuing to await the agent's result (the QUIC connection, not the \
+                         heartbeat, decides whether the response can still arrive)"
+                    );
                 }
-                Some(ExecutorPresence::Reaped) => Some(ExecutorGoneReason::Reaped),
-                None => Some(ExecutorGoneReason::Forgotten),
-            };
+                None
+            }
+            Some(ExecutorPresence::Reaped) => Some(ExecutorGoneReason::Reaped),
+            None => Some(ExecutorGoneReason::Forgotten),
+        };
         if let Some(reason) = reason {
             return ExecutorGone {
                 reason,
@@ -4154,6 +4164,91 @@ mod tests {
             methods.iter().filter(|method| *method == "await_agent_result").count(),
             1,
             "the reattach must collect the result with the fetch verb, saw {methods:?}; log={}",
+            log.display()
+        );
+    }
+
+    /// The access point's disconnect epilogue drops the binding and then the
+    /// row. Wherever that lands relative to the wait's poll, the dispatch must
+    /// see a superseded connection -- the reattachable outcome -- never a
+    /// forgotten executor.
+    ///
+    /// The poll reads the connection binding and the presence row under two
+    /// separate locks. It used to read the binding first: an epilogue landing
+    /// between the two reads then showed the old binding next to a missing row,
+    /// and the dispatch reported `Forgotten` -- not reattachable, so the launch
+    /// ended at once and discarded the agent's buffered result -- for what is a
+    /// dropped binding. That is the intermittent `Forgotten` of
+    /// `execute_agent_reattach_gives_up_after_the_reattach_window_without_hanging`
+    /// under a loaded full-suite run (it failed in 0.01 s, inside the first
+    /// poll).
+    ///
+    /// The test makes that interleaving certain instead of likely: it holds the
+    /// tables' locks so the poll stops at the binding read, lets that read see
+    /// the dispatched binding, holds the row table so the poll stops again, and
+    /// runs the epilogue there.
+    #[tokio::test]
+    async fn the_disconnect_epilogue_reads_as_a_superseded_connection_never_a_forgotten_executor() {
+        let log = create_test_log("disconnect-epilogue-reads-as-superseded");
+        let (server, client) = loopback_executor_control_endpoints();
+        let server_addr = server.local_addr().expect("loopback server address");
+        let guest = tokio::spawn(async move {
+            let incoming = server.accept().await.expect("incoming QUIC connection");
+            let conn = incoming.await.expect("QUIC handshake");
+            // Hold the connection open; nothing is asked of it.
+            conn.closed().await;
+        });
+        let conn = client
+            .connect(server_addr, "executor.test")
+            .expect("dial loopback executor")
+            .await
+            .expect("executor connection");
+
+        let registry = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
+            presence_config_with_a_short_reattach_window(),
+        ));
+        registry.register("executor-epilogue", "vm-epilogue", Instant::now()).await;
+        registry.set_connection("executor-epilogue", conn.clone()).await;
+
+        let wait = wait_for_executor_gone(
+            registry.clone(),
+            "executor-epilogue".to_string(),
+            PresenceScope::Unscoped,
+            Some(conn.stable_id()),
+        );
+        let mut wait = std::pin::pin!(wait);
+
+        // The poll stops at the binding read.
+        let connections = registry.lock_connections_for_test().await;
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "the poll must wait for the connection table; log={}",
+            log.display()
+        );
+        // Hold the row table, then let the binding read see the dispatched
+        // binding. A poll that reads the row after the binding stops again here.
+        let mut rows = registry.lock_rows_for_test().await;
+        drop(connections);
+        assert!(
+            futures::poll!(wait.as_mut()).is_pending(),
+            "nothing is gone yet; log={}",
+            log.display()
+        );
+        // The epilogue: binding, then row.
+        registry.forget_connection("executor-epilogue").await;
+        rows.forget("executor-epilogue");
+        drop(rows);
+
+        let gone = tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap_or_else(|_| panic!("the wait never resolved; log={}", log.display()));
+        guest.abort();
+        append_test_log(&log, &format!("gone: {:?}", gone.reason));
+        assert_eq!(
+            gone.reason,
+            ExecutorGoneReason::Superseded,
+            "a dropped binding is a superseded connection, whatever the poll read in between; \
+             log={}",
             log.display()
         );
     }
