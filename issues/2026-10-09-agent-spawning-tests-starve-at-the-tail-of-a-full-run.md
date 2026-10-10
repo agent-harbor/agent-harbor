@@ -94,3 +94,67 @@ Note the whole class is invisible to focused verification, for two compounding
 reasons recorded during this work: `just test-rust-package-focused` runs under
 `--profile single`, whose slow-timeout is 600s rather than the default
 profile's 60s, and it runs the named tests with nothing else on the host.
+
+## Also observed in CI, on both hosts (PR runs, 2026-10-02 → 10-09)
+
+The same signature — passes alone or on a lightly-loaded run, fails late in a
+loaded one — showed up in pull-request CI while ten PRs were queued against
+`dev`. Recorded here because it adds three things the local runs above do not
+show: a second host, a wider set of tests, and a consequence.
+
+**`x86_64-linux`** (#636, job `111004368771`), `Summary [890.024s] 15030 tests
+run: 15016 passed, 5 failed, 9 timed out`:
+
+| test                                                                                                | shape                      |
+| --------------------------------------------------------------------------------------------------- | -------------------------- |
+| `ah-core agent_executor::tests::test_agent_process_cancellation_retires_writers_after_waiter_retry` | waits on a spawned process |
+| `ah-core agent_executor::tests::test_agent_process_root_exit_retires_inherited_pipe_writers`        | waits on a spawned process |
+| `ah-rest-server executor::tests::pty_stream_backlog_and_live_updates_are_recorded`                  | waits on child output      |
+| `ah-admin-api request_role_pg_tests::registered_admin_tables_use_signed_request_role_transactions`  | waits on Postgres          |
+| `ah-hang-diag linux::tests::test_linux_classify_sleep`                                              | **not** a wait — see below |
+
+**`aarch64-darwin`** (#649, job `113581816549`), `Summary [779.024s] 14339 tests
+run: 14336 passed, 2 failed, 1 timed out`:
+
+| test                                                                                                         | position    | result             |
+| ------------------------------------------------------------------------------------------------------------ | ----------- | ------------------ |
+| `ah-recorder passthrough_recorder::tests::passthrough_recorder_writes_correlated_snapshot_moment`            | 12498/14339 | FAIL in 2.969s     |
+| `ah-source-snapshot tests::builds_deterministic_recursive_snapshot_without_host_metadata_or_untracked_files` | 12842/14339 | TIMEOUT at 60.021s |
+
+Two qualifications, so this is not read as more support than it is:
+
+- The positions here are ~87% and ~90%, not the last 1%. Same direction, weaker
+  form.
+- `test_linux_classify_sleep` is a different shape and may be a different
+  mechanism. It asserts a _classification_, failing with `Sleep should be
+WaitingForEvent, got BusyLoop` — a loaded host making a sleeping thread look
+  busy is contention-sensitive, but it is not a deadline being missed, so the
+  "derive the wait from progress" direction would not reach it.
+
+The wall-clock correlation is visible from outside the suite as well. Across
+these PRs `Rust tests | x86_64-linux` **failed** in runs of 1h25m–1h47m and
+**passed** in runs of 20–39m, on identical or near-identical diffs — including
+a pass and a fail on a PR whose entire change was one URL in a Markdown table.
+
+### The consequence: `strict: true` turns this into a merge gate
+
+`dev` requires ten status checks and requires branches to be up to date, so
+`Rust tests` failing for contention does not merely retry a test — it blocks
+every merge in the repository until a run happens to land on a quiet host. With
+ten PRs queued, merges proceeded at roughly one per day, each one sending the
+others back to BEHIND and so re-rolling the dice.
+
+Other required checks showed the same duration-dependence over the same window,
+which is why this reads as flakiness rather than as a budget problem:
+
+| check                               | failed at      | passed at     |
+| ----------------------------------- | -------------- | ------------- |
+| `webui`                             | 30m30s – 35m0s | 7m35s – 9m58s |
+| `Deploy WebUI / deploy-site`        | 60-minute kill | 1m55s – 20m   |
+| `lint`                              | 2h1m6s         | 7m35s – 1h17m |
+| `Sandbox isolation \| x86_64-linux` | 3h1m15s, twice | 30m – 50m     |
+
+Two of those had causes of their own, since fixed: `webui` was building
+`ah-cli` for commented-out Playwright steps (#648), and the deploy jobs were
+substituting the full devshell in a job that runs no tests (#649). The other
+two remain instances of this issue.
