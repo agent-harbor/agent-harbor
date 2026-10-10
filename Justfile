@@ -3931,6 +3931,10 @@ test-package-store-symlinks:
 test-assert-webui-ps1:
     @"{{root-dir}}/tests/assert-webui-ps1-test"
 
+# Validate that the release dev shell carries the package verifier's extractors.
+test-release-shell-tools:
+    @"{{root-dir}}/tests/release-shell-tools-test"
+
 # Validate the shared CI repository identity and benchmark workflow boundary.
 test-devops-modules-ci-contract:
     @bash "{{root-dir}}/tests/devops-modules-ci-contract-test"

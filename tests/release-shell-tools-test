@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Regression test: the release dev shell (`nix develop .#release`, which the
+# Linux packages job of release.yml runs in) must itself provide every tool
+# scripts/verify-package-deps.sh unpacks a package with.
+#
+# The 0.6.6 dry run built every Linux package for six hours and then failed
+# its package check with "Neither bsdtar nor rpm2cpio+cpio is available": the
+# release shell carried none of them, and earlier runs had passed only
+# because their runner hosts happened to install them system-wide.
+#
+# The tools are looked up only in the PATH the shell itself declares, read
+# from `nix print-dev-env --json`, so nothing on the host can satisfy the
+# check. (`nix develop --ignore-environment` is not enough: on the first run
+# after the source changed, while it built the shell, the host's
+# /run/current-system/sw/bin reached the command's PATH and the shell's own
+# entries did not.) No mocks: this evaluates the real shell.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/release-shell-tools.XXXXXX.log")"
+
+fail() {
+  printf 'release shell tools regression failed: %s; log: %s (%s bytes)\n' \
+    "$1" "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+}
+
+# One extractor per package format verify-package-deps.sh handles, each the
+# first choice it tries (.deb: dpkg-deb; .rpm: bsdtar, or rpm2cpio + cpio;
+# .pkg.tar.zst: zstd), plus the .rpm fallback pair.
+required=(dpkg-deb bsdtar rpm2cpio cpio zstd)
+
+if ! nix print-dev-env --accept-flake-config --json "${root}#release" \
+  >"${log_file}.env.json" 2>>"$log_file"; then
+  fail "could not evaluate the release shell"
+fi
+shell_path="$(jq -r '.variables.PATH.value // empty' "${log_file}.env.json")"
+rm -f "${log_file}.env.json"
+[[ -n "$shell_path" ]] || fail "the release shell declares no PATH"
+
+missing=()
+for tool in "${required[@]}"; do
+  found=""
+  IFS=: read -ra dirs <<<"$shell_path"
+  for dir in "${dirs[@]}"; do
+    if [[ -x "${dir}/${tool}" ]]; then
+      found="${dir}/${tool}"
+      break
+    fi
+  done
+  echo "${tool}: ${found:-<none>}" >>"$log_file"
+  [[ -n "$found" ]] || missing+=("$tool")
+done
+((${#missing[@]} == 0)) || fail "missing: ${missing[*]}"
+
+echo "release shell tools regression passed; log: ${log_file}"
