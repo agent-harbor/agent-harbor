@@ -1,0 +1,139 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `ah exec design-first`: the research-first workflow in the order
+# `specs/Long-Horizon-Task-Execution.md` prescribes once amended by
+# `specs/Design-First-Product-Development.md` — Phase 1 research and the first
+# mockup concurrently, Phase 4 prioritization after the mockup question, and a
+# Phase 5 plan that keeps the durable design workspace (Storybook).
+#
+# Served by the mocked LLM provider to a real agent; only the provider's
+# answers are scripted. Each phase's role is selected by the one line of its
+# prompt no other phase carries. The research role carries a `${match:facet}`
+# capture, so each facet session is its own instance with its own cursor and
+# reports a feature named after its facet.
+
+name: design-first-mockup
+description: first mockup concurrent with Phase 1, ahead of Phase 4; the plan keeps Storybook
+
+server:
+  mode: mock
+  roles:
+    research:
+      promptContains:
+        - 'You are running Phase 1 feature discovery'
+        - '## Facet: ${match:facet}'
+    mockup:
+      promptContains: 'You are producing the first mockup'
+    plan:
+      promptContains: 'You are running Phase 5 milestone planning'
+
+timeline:
+  # Phase 1 — one research session per facet, running while the mockup is made.
+  - role: research
+    userInputs:
+      - relativeTime: 0
+        input: 'You are running Phase 1 feature discovery'
+  - role: research
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write the features as JSON to `|`}'
+          content: |
+            { "features": [{ "name": "${match:facet} essentials", "description": "What the ${match:facet} facet says a habit tracker needs." }] }
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: research
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The ${match:facet} facet is recorded.'
+
+  # The first mockup — throwaway HTML of the primary screen.
+  - role: mockup
+    userInputs:
+      - relativeTime: 0
+        input: 'You are producing the first mockup'
+  - role: mockup
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write the mockup to `|`}'
+          content: |
+            <!doctype html>
+            <html><head><style>body{font-family:sans-serif;margin:24px}li{padding:8px 0}</style></head>
+            <body><h1>Today</h1><ul><li>&#9744; Drink water</li><li>&#9744; Read 20 pages</li><li>&#9745; Walk</li></ul></body></html>
+          mode: create
+          linesAdded: 3
+          linesRemoved: 0
+      verifyWrite: true
+  - role: mockup
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The first mockup of the primary screen is ready.'
+
+  # Phase 5 — the plan, with the durable design workspace in an early milestone.
+  - role: plan
+    userInputs:
+      - relativeTime: 0
+        input: 'You are running Phase 5 milestone planning'
+  - role: plan
+    agentEdits:
+      files:
+        - path: '${prompt_between:Write the plan to `|`}'
+          content: |
+            #+TITLE: Habit Tracker Milestones
+
+            * Document
+              :PROPERTIES:
+              :next_steps: Start M1
+              :last_updated: 2026-10-09
+              :current_milestone: M1
+              :executive_summary: Plan for the agreed habit tracker
+              :END:
+
+            * Introduction
+              :PROPERTIES:
+              :initiative_goals: Build the habit tracker the user confirmed on the mockup
+              :related_specs: specs/habits
+              :END:
+
+            * Milestones
+
+            ** M1: Design workspace
+               :PROPERTIES:
+               :status: planned
+               :depends_on:
+               :END:
+
+            *** Deliverables
+                - [ ] Stand up Storybook; its first story is the agreed mockup with hardcoded view-model state
+
+            *** Verification
+                - test_name: test_the_agreed_mockup_renders_as_a_story
+                  description: The first story matches the mockup the user confirmed
+                  status: pending
+
+            ** M2: Daily check-in
+               :PROPERTIES:
+               :status: planned
+               :depends_on: M1
+               :END:
+
+            *** Deliverables
+                - [ ] The check-in screen, with a Storybook story for each of its states
+
+            *** Verification
+                - test_name: test_a_check_in_marks_the_habit_done
+                  description: Checking a habit in records it for today
+                  status: pending
+          mode: create
+          linesAdded: 46
+          linesRemoved: 0
+      verifyWrite: true
+  - role: plan
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The plan is written, with the design workspace in M1.'

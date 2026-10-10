@@ -6986,12 +6986,26 @@ pub async fn delete_session(
 
     // Force-cancel the task if it's running. A cancel failure that is_db_unavailable
     // classifies as a Postgres outage falls back to the emergency safety path
-    // (Durable-Execution-State-and-HA M8b §4); other cancel failures are
-    // best-effort here and do not block the delete.
+    // (Durable-Execution-State-and-HA M8b §4). Any other cancel failure fails
+    // the delete BEFORE the session is deleted: the cancellation is what stops
+    // the agent and releases the session's workspace, and a delete that
+    // succeeded anyway would report a session gone whose agent may still run
+    // or whose workspace is still held — with no row left to retry the
+    // release from. The caller sees the failure and the session stays
+    // addressable, so `DELETE` can be retried.
     if let Some(controller) = state.task_controller.as_ref() {
         if let Err(e) = controller.cancel_task(&session_id).await {
             if is_db_unavailable(&e) {
                 maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+            } else {
+                warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "cancelling the session failed; it is not deleted"
+                );
+                return Err(ServerError::Internal(format!(
+                    "failed to cancel session '{session_id}'; it was not deleted: {e:#}"
+                )));
             }
         }
     }

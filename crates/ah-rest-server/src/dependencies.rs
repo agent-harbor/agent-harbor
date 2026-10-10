@@ -240,6 +240,15 @@ pub enum ResumeMaterialization {
     LocalFilesystemFork,
 }
 
+/// A workspace hand-over ([`TaskController::transfer_workspace`]) the
+/// controller refused because it would put two sessions in one workspace or
+/// leak one: the predecessor already handed its workspace to another
+/// continuation, or the receiving session already holds a workspace of its
+/// own. The REST layer answers it with `409 Conflict`.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct WorkspaceTransferRefused(pub String);
+
 /// Task control surface that can be injected into handlers
 #[async_trait]
 pub trait TaskController: Send + Sync {
@@ -292,6 +301,20 @@ pub trait TaskController: Send + Sync {
     /// underlying runtime and leave durable session history in a cancelled state.
     async fn cancel_task(&self, session_id: &str) -> anyhow::Result<()> {
         self.stop_task(session_id).await
+    }
+
+    /// Hand the workspace `from` holds over to `to`, which continues `from`'s
+    /// work in it (`workingCopy: "inherit"` on a spawned sub-session).
+    ///
+    /// After the hand-over, stopping or cancelling `to` releases the workspace
+    /// and stopping or cancelling `from` no longer does. Returns whether there
+    /// was anything to hand over: a session in the task's shared workspace
+    /// holds nothing of its own, and a controller that provisions no
+    /// workspaces holds nothing for any session. A workspace is handed over
+    /// once; a second hand-over from the same session fails with
+    /// [`WorkspaceTransferRefused`].
+    async fn transfer_workspace(&self, _from: &str, _to: &str) -> anyhow::Result<bool> {
+        Ok(false)
     }
 
     /// Inject newline-terminated bytes into a running task's PTY.
@@ -465,6 +488,10 @@ impl TaskController for TaskExecutor {
 
     async fn cancel_task(&self, session_id: &str) -> anyhow::Result<()> {
         self.cancel_task(session_id).await
+    }
+
+    async fn transfer_workspace(&self, from: &str, to: &str) -> anyhow::Result<bool> {
+        self.transfer_provisioned_workspace(from, to).await
     }
 
     async fn inject_message(&self, session_id: &str, message: &str) -> anyhow::Result<()> {

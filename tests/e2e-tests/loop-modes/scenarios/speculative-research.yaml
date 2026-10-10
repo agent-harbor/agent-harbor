@@ -1,0 +1,146 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `ah exec speculate`: research every candidate answer while the user thinks,
+# then prune on the reply.
+#
+# Each candidate answer is explored by its own session, in its own git
+# worktree. The exploring role carries a `${match:direction}` capture on the one
+# line of the brief that differs between siblings, so the mocked provider runs
+# one independent instance per direction and the same file drives any number of
+# them. Each instance writes its findings into its own workspace and ends its
+# turn — after which the daemon still holds that workspace, which is exactly
+# the state an answer has to prune.
+#
+# Every path is anchored at the agent's OWN working directory, read off the
+# environment section of Claude's system prompt (`Primary working directory:`),
+# rather than resolved against the harness workspace: each session runs in a
+# worktree the daemon provisioned after the mocked provider started, so the
+# provider's configured root is not where these sessions are, exactly as a real
+# model writes where its agent runs.
+#
+# The direction the test answers with (`team`) ends its turn after recording
+# its findings, so its explorer is idle-but-holding when the answer arrives.
+# Every OTHER direction is still mid-turn then: after recording its findings it
+# runs a long command in its worktree (`explore_held`), so the answer has to
+# cancel live research -- stop the agent and whatever it is running -- and not
+# only release the workspace of a session that had already finished.
+#
+# The `narrowed` role is the brief the answer drives a KEPT direction on
+# with: a continuation session that runs in the worktree the kept explorer
+# held, so its agent finds the explorer's notes there. It is told apart from
+# the exploration by the heading only the narrowed brief carries, and the
+# exploring role excludes that heading so the two can never be confused.
+
+name: speculative-research
+description: speculative branches per candidate answer, pruned to the answered one and re-aimed
+
+server:
+  mode: mock
+  roles:
+    explore:
+      promptContains:
+        - 'You are researching ONE possible answer'
+        - '## Your direction: team'
+        - '## Your direction: ${match:direction}'
+      promptExcludes:
+        - 'Re-aimed by the user'
+    explore_held:
+      promptContains:
+        - 'You are researching ONE possible answer'
+        - '## Your direction: ${match:direction}'
+      promptExcludes:
+        - 'Re-aimed by the user'
+        - '## Your direction: team'
+    narrowed:
+      promptContains:
+        - "Re-aimed by the user's answer"
+
+timeline:
+  # While the user thinks: one exploration per direction, concurrently, each
+  # recording its findings in the notes file its brief names.
+  - role: explore
+    userInputs:
+      - relativeTime: 0
+        input: 'You are researching ONE possible answer'
+  - role: explore
+    agentEdits:
+      files:
+        - path: "${prompt_between:Primary working directory: |\n}/${prompt_between:your findings to `|`}"
+          content: "Findings for the ${match:direction} audience: speculative, pending the user's answer.\n"
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: explore
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Speculative findings for ${match:direction} are recorded.'
+
+  # The directions the answer will rule out: the same findings, then a long
+  # command still running in the worktree when the answer arrives. The turn
+  # never reaches its end; cancelling the session is what stops it.
+  - role: explore_held
+    userInputs:
+      - relativeTime: 0
+        input: 'You are researching ONE possible answer'
+  - role: explore_held
+    agentEdits:
+      files:
+        - path: "${prompt_between:Primary working directory: |\n}/${prompt_between:your findings to `|`}"
+          content: "Findings for the ${match:direction} audience: speculative, pending the user's answer.\n"
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: explore_held
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: held-research
+      args:
+        cmd: 'tail -f /dev/null'
+        description: 'Long-running research for the ${match:direction} direction'
+        timeout: 600000
+      result: 'research finished'
+      status: ok
+  - role: explore_held
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Speculative findings for ${match:direction} are complete.'
+
+  # After the answer: the kept direction is continued under the narrowed brief.
+  # Its notes file already exists from the exploration, so the real agent reads
+  # it before replacing it; the empty response boundary keeps Claude from
+  # issuing the read and the write as parallel calls.
+  - role: narrowed
+    userInputs:
+      - relativeTime: 0
+        input: "Re-aimed by the user's answer"
+  - role: narrowed
+    agentToolUse:
+      toolName: readFile
+      toolCallId: read-speculative-notes
+      args:
+        path: "${prompt_between:Primary working directory: |\n}/${prompt_between:Update `|`}"
+      result: File read successfully
+      status: ok
+  - role: narrowed
+    llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+  - role: narrowed
+    agentEdits:
+      files:
+        - path: "${prompt_between:Primary working directory: |\n}/${prompt_between:Update `|`}"
+          content: "Narrowed by the user's answer: the ruled-out audiences are closed.\n"
+          mode: create
+          linesAdded: 1
+          linesRemoved: 0
+      verifyWrite: true
+  - role: narrowed
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Re-aimed: the research now serves only the audience the user chose.'

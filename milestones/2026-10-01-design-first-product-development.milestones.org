@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3 and M4 are complete. Start M5: a pending feedback request records the answers being explored and the session exploring each, an arriving answer cancels the excluded sessions and releases their workspaces, survivors are re-aimed, and speculation is bounded. The fan-out machinery is in =ah-lib= (loop modes) and =tests/e2e-tests/loop-modes/=; the phase-ordering entry may first need a mockup-producing scenario under =tests/unified-e2e/scenarios/= (see "Known testing limitations").
-  :last_updated: 2026-10-09
+  :next_steps: The campaign is complete: M1 through M5 have landed and every verification entry passes. Nothing is outstanding in this plan.
+  :last_updated: 2026-10-10
   :current_milestone: M5
-  :executive_summary: M1 done -- structured annotations and anchored comments over images and rendered HTML, attributed per candidate. M2 done -- every feedback request records the channel its task arrived on and is delivered there, served in full or announced with a link according to modelled channel capabilities (annotation included), from local and remote sessions alike, and retracted on withdrawal. M3 done -- `ah desktop capture-pass` walks a running application through planned routes and stores one capture per distinct screen with every route that reached it, in the feedback content directory layout, refusing unusable displays and blank frames; a mockup names its source capture and every annotation on it carries that link back. M4 done -- a mockup derived from the user's own product is marked =derived= with its contract-fixed disclaimer as one field pair (implied by =sourceCapture=), refused at creation and at render when the pair is broken, and shown on the WebUI, the tray (menu and notification), the VS Code banner and chat announcements. M5 next.
+  :executive_summary: M1 done -- structured annotations and anchored comments over images and rendered HTML, attributed per candidate. M2 done -- every feedback request records the channel its task arrived on and is delivered there, served in full or announced with a link according to modelled channel capabilities (annotation included), from local and remote sessions alike, and retracted on withdrawal. M3 done -- `ah desktop capture-pass` walks a running application through planned routes and stores one capture per distinct screen with every route that reached it, in the feedback content directory layout, refusing unusable displays and blank frames; a mockup names its source capture and every annotation on it carries that link back. M4 done -- a mockup derived from the user's own product is marked =derived= with its contract-fixed disclaimer as one field pair (implied by =sourceCapture=), refused at creation and at render when the pair is broken, and shown on the WebUI, the tray (menu and notification), the VS Code banner and chat announcements. M5 done -- a pending options request records the answers under exploration and the session exploring each (=exploration=, server-validated and persisted, readable after the sessions exit); =ah exec speculate= researches each answer in its own daemon-provisioned workspace under a configurable bound with the excess queued, and the answer cancels the excluded sessions through the daemon (releasing their worktrees) and continues each kept one under a narrowed brief in the workspace it held; Long-Horizon's phase order now runs the first mockup concurrently with Phase 1 and ahead of Phase 4, keeping the Storybook milestones (=ah exec design-first=). Campaign complete.
   :END:
 
 * Introduction
@@ -116,10 +116,31 @@
     a leg of CI's TypeScript matrix. =test_every_surface_shows_the_disclaimer=
     additionally renders the same component from source beside the WebUI's
     feedback component and the tray's menu.
-  - *M5's phase-ordering test assumes an artifact that may not exist.*
-    =tests/unified-e2e/tests/plan_implement_e2e.rs= may need a mockup-producing
-    scenario added under =tests/unified-e2e/scenarios/= before it can assert that
-    a mockup precedes Phase 4.
+  - *M5's phase-ordering test assumed an artifact that did not exist.* Resolved
+    by building both the campaign and the scenario. Nothing ran the research
+    phases as one campaign, so there was no order to observe: =ah exec
+    design-first= (=ah-lib/loops/rigid/design-first.ts=) now runs Phase 1
+    research and the first mockup together, raises the mockup question the
+    moment the mockup exists, asks Phase 4 only after it, and refuses a Phase 5
+    plan without the durable design workspace. The mockup-producing scenario is
+    =tests/unified-e2e/scenarios/design-first-mockup.yaml=, served by the LLM
+    API Proxy to a real Claude through the loop-mode harness
+    (=LoopModeTest::with_scenario_path=, so the unified suite reuses that
+    harness's private daemon and hermetic fence rather than re-deriving them).
+    =test_the_first_mockup_runs_before_the_phase_it_used_to_follow= answers
+    both questions over REST and reads the order off the substrate: the
+    concurrency off the order in which the mocked provider received the
+    research and mockup agents' requests (a monotonic sequence), the question
+    order off the requests' millisecond =createdAt=, and the session count off
+    the daemon's rows. Session start/end stamps were tried first and rejected:
+    a session's =ended_at= is written when the executor reaps it, measurably
+    after the loop saw the turn end, so the old order (mockup after research)
+    still produced a mockup start earlier than research's recorded end. With
+    the request sequence the old order fails -- verified by mutating the loop
+    to await research first (research requests 0-5, mockup requests 6-10). The
+    recorder's second-resolution event stamps, which had floored every recorded
+    session's =started_at= to the whole second, are fixed independently
+    (=recorder_events_are_stamped_in_milliseconds=).
 
 * Milestones
 
@@ -944,7 +965,7 @@
 
 ** M5: Research that explores every possible answer and prunes on reply
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :END:
 
@@ -960,16 +981,16 @@
     work already done, not the serialized delay that asking-then-researching incurs.
 
 *** Deliverables
-    - [ ] A pending feedback request can carry the set of answers being explored, so
+    - [x] A pending feedback request can carry the set of answers being explored, so
       the speculation is recorded rather than implicit in which sessions happen to
       be running
-    - [ ] An arriving answer *cancels* the sessions exploring the excluded branches,
+    - [x] An arriving answer *cancels* the sessions exploring the excluded branches,
       releasing their workspaces — not merely annotates a catalog
-    - [ ] Surviving research is re-aimed by the answer, so a reply that rules out a
+    - [x] Surviving research is re-aimed by the answer, so a reply that rules out a
       direction narrows what remains rather than only deleting work
-    - [ ] A bound on speculation, because branches are cheap and not free: a limit
+    - [x] A bound on speculation, because branches are cheap and not free: a limit
       on concurrent speculative sessions, with the excess queued
-    - [ ] Long-Horizon-Task-Execution's phase ordering is amended so the first
+    - [x] Long-Horizon-Task-Execution's phase ordering is amended so the first
       mockup runs concurrently with Phase 1 research and ahead of Phase 4, without
       removing the Storybook mockups later milestones produce
 
@@ -984,36 +1005,238 @@
 
     - test_name: test_a_pending_request_carries_the_set_of_answers_being_explored
       description: A pending feedback request records which candidate answers are under exploration and which session is exploring each. Fails if the speculation is implicit in which sessions happen to be running, which is unreadable the moment one of them exits
-      status: pending
+      status: passing 2026-10-10
       file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
 
     - test_name: test_an_answer_cancels_the_branches_it_excludes
       description: Four speculative sessions, one answer, and the three excluded sessions are cancelled with their workspaces released. Fails if rejected speculation keeps running or keeps its branch, which turns cheap exploration into an accumulating cost
-      status: pending
+      status: passing 2026-10-10
       file: ah-lib/tests/speculative-research.test.ts
 
     - test_name: test_an_excluded_direction_stops_consuming_resources
       description: After an answer rules out a direction, no session continues researching it and no branch for it remains held. Fails if exclusion is recorded without being acted on, which is the difference between pruning and annotating
-      status: pending
+      status: passing 2026-10-10
       file: ah-lib/tests/speculative-research.test.ts
 
     - test_name: test_surviving_research_is_re_aimed_by_the_answer
       description: A reply that rules out one direction narrows the prompt the surviving sessions are driven with rather than leaving them on their original brief. Fails if an answer only deletes work, which spends the user's thinking time without buying anything for the branches that remain
-      status: pending
+      status: passing 2026-10-10
       file: ah-lib/tests/speculative-research.test.ts
 
     - test_name: test_speculation_respects_a_concurrency_bound
       description: More candidate answers than the configured bound queues the excess rather than launching all of them. Fails if "isolation is cheap" is read as "isolation is free"
-      status: pending
+      status: passing 2026-10-10
       file: ah-lib/tests/speculative-research.test.ts
 
     - test_name: test_a_real_fan_out_prunes_to_the_answered_direction_and_releases_the_rest
       description: A real campaign speculating across three directions, answered mid-run, leaves one direction's session alive and no workspace held for the other two, read off the daemon rather than off the loop's own bookkeeping. Fails if pruning holds in the loop body and not in the substrate that owns the resources
-      status: pending
+      status: passing 2026-10-10
       file: tests/e2e-tests/loop-modes/tests/speculative_research.rs
 
     - test_name: test_the_first_mockup_runs_before_the_phase_it_used_to_follow
       description: A driven campaign produces its first mockup concurrently with Phase 1 research and ahead of Phase 4, and the later Storybook mockups still appear. Fails if amending the phase ordering either leaves the mockup last or drops the mockups later phases produce
-      status: pending
+      status: passing 2026-10-10
       file: tests/unified-e2e/tests/plan_implement_e2e.rs
 
+*** Implementation Details
+    The speculation is a field of the request, not a property of the sessions.
+    =FeedbackExploration= (=crates/ah-rest-api-contract/src/speculation.rs=) is
+    =maxConcurrent= plus one =ExploredAnswer= per candidate: the option id, the
+    exploring =sessionId=, a =state= (=queued=, =exploring=, =kept=, =pruned=)
+    and, on a kept answer, the =continuationId= that carries it on. It is
+    returned as =exploration= on every read of the request and written whole
+    with =PUT /api/v1/tasks/{id}/feedback/{fid}/exploration=
+    (=handlers::feedback::put_feedback_exploration=, SDK
+    =feedback.explore=), which stores it in =feedback_requests.exploration=
+    (migration =20261009000004_feedback_exploration=, SQLite and PostgreSQL,
+    pinned in =migration_checksums.sha384=). Every write is checked: only an
+    =options= request is explorable and every answer is one of its options;
+    ids are distinct, =exploring=/=kept= name their session and =queued= does
+    not, and no more answers are =exploring= than the bound (=400=); the record
+    agrees with the request's lifecycle -- nothing kept while pending, an
+    answered request keeps exactly what =selectedOptions= chose and prunes the
+    rest, a withdrawn or expired one prunes everything (=400=); answers are
+    only added, pruning is final and an answer keeps its session (=409=); and
+    every newly named session belongs to the task (=400=). A session already
+    recorded is not re-checked once pruned, because cancelling it deleted its
+    row -- which is why the record exists. The write is conditional on the
+    record it was validated against (=FeedbackRequestStore::set_exploration=),
+    so concurrent explorers cannot overwrite each other.
+
+    The loop is =ah exec speculate= (=ah-lib/workflows/speculate.ts= routing
+    to =ah-lib/loops/rigid/speculate.ts=; the decisions are in
+    =ah-lib/loops/speculative-research.ts=). It raises the =options= question
+    (=--question=, one =--answer id=label= per candidate) or explores a pending
+    one (=--feedback=), records every answer as =queued=, launches up to
+    =--max-concurrent= (default 4, at most 64) as =research= sub-sessions, each
+    in its own workspace (=--working-copy=, =isolated= by default), and records
+    after every launch. The bound counts branches HELD, not agents running: a
+    branch whose turn has ended still holds its workspace until it is pruned
+    or kept, so the excess stays =queued= until the answer and is launched only
+    if kept. The loop then polls the request (no stream held per branch).
+
+    On the answer it prunes first: every excluded session is cancelled with
+    =DELETE /sessions/{id}=, which stops the agent and runs the executor's
+    workspace cleanup even for a session whose turn already ended; a 404 is
+    "already gone"; a refused cancellation fails the run and is NOT recorded
+    as pruned. A queued excluded answer is never launched. Re-aiming follows.
+    The one-turn sessions the executor launches cannot take a follow-up
+    prompt: live delivery has no consumer in a non-interactive launch, and the
+    dormant-resume recipe forks the workspace through a provider (a git
+    worktree's provider cannot branch it), so the narrowed brief is the next
+    turn of the same work instead. Once the kept session's turn has ended, the
+    loop spawns a continuation (=continuesFrom=) with
+    =workingCopy: "inherit"= and the narrowed brief
+    (=workflows/speculation/narrowed.md=: what was chosen, what was ruled out, the
+    user's comment). =inherit= is new on =POST /tasks/{id}/sub-sessions=
+    (=SubSessionWorkingCopy::Inherit=): the predecessor must be a session of
+    the same task (=400=) whose turn has ended (=409=), the continuation runs
+    at its mount path with nothing provisioned, and the executor hands the
+    workspace's cleanup over (=TaskController::transfer_workspace=,
+    =TaskExecutor::transfer_provisioned_workspace=), so the workspace is
+    released by the lifecycle of the session working in it. A kept answer that
+    was still queued starts on the narrowed brief directly. The session
+    resource can report a turn over (its terminal frame arrived) before the
+    executor has reaped the process and written the row =inherit= is judged
+    against; the server rightly refuses that window with =409=, and the loop
+    retries the continuation until the row catches up (bounded at two
+    minutes). That window was measured: the real end-to-end run hit it.
+    The settled record is written once, kept and pruned together, as the
+    server requires.
+
+    =workingCopy= (=in-place=, =isolated=, =worktree=, =cow-overlay=,
+    =inherit=) is new on sub-session spawn; before it, every =ah exec=
+    sub-session ran in place in the task workspace and there was nothing to
+    release.
+
+    Defects found and fixed on the way, each with its regression test: the JS
+    SDK parsed every non-204 success as JSON, so =cancelSession= threw
+    "Unexpected end of JSON input" on the empty =200= =DELETE /sessions/{id}=
+    returns -- after the daemon had already cancelled (=js-libs/sdk/tests/sdk.test.ts=,
+    "cancelSession accepts the empty 200 ..."); and the mocked provider's
+    =${prompt_between:...}= could not read Claude Code's environment section,
+    which current Claude sends as a =role: "system"= message rather than in
+    the top-level =system= field, so a scenario could not follow a session
+    into the worktree the daemon provisioned for it
+    (=a_prompt_between_placeholder_reads_a_system_role_message_last=, which
+    searches such messages last so no existing capture changes).
+
+    The phase ordering: =specs/Long-Horizon-Task-Execution.md= § "The first
+    mockup: concurrent with Phase 1, ahead of Phase 4" amends the order and
+    keeps the Phase 5 Storybook milestone; =ah exec design-first=
+    (=ah-lib/loops/rigid/design-first.ts=) runs it -- facet research sessions
+    and the first-mockup session launched together, the mockup question
+    (=options= =as-shown= / =rethink=, the HTML as a =url= attachment) raised
+    the moment the mockup exists, Phase 4 prioritization raised only after it,
+    a rejected premise stopping before planning, and a Phase 5 plan refused
+    unless a milestone stands up Storybook, the IsoNim editor or an equivalent
+    component-isolation workspace. =ah-lib/tests/design-first-campaign.test.ts=
+    pins the order at the SDK seam; the unified end-to-end test pins it at the
+    daemon (see "Known testing limitations").
+
+    A workspace is handed over once. A second =inherit= from the same
+    predecessor is =409=: the first continuation holds the workspace and may be
+    working in it, and cancelling it would delete the tree from under a second
+    one. The server records the hand-over in the server-owned label
+    =sdk.inheritedWorkspaceFrom= (stripped from a spawner's labels, so it cannot
+    be forged or omitted), and the executor refuses a second hand-over of the
+    same workspace under its cleanup lock, which closes the window two
+    concurrent spawns have between the label check and the hand-over. The
+    hand-over happens before the continuation's row is inserted and is undone
+    if the insert fails, so a refused hand-over never leaves a launched
+    continuation behind. Inheritance is confined to the sessions of the same
+    task in the caller's tenant (=a_continuation_inherits_its_predecessors_workspace_only_after_its_turn=,
+    =a_provisioned_workspace_is_handed_over_to_one_continuation=). The =409=
+    retry the loop runs while the daemon reaps a kept explorer is bounded at
+    two minutes deliberately: the window is the time between the terminal
+    frame and the reaper's row write (sub-second when measured), and a
+    predecessor the executor has not reaped after two minutes is a stuck
+    daemon, which fails the run loudly with =ReaimRefusedError= after the
+    pruning is recorded rather than waiting forever.
+
+    The end-to-end speculation test runs the real =ah exec speculate= with real
+    Claude sessions in real git worktrees and reads the outcome off the daemon
+    (the task's session ledger, each session's row and recorded mount path),
+    off the repository's own =git worktree list= and off the kernel's process
+    table (=/proc/*/cwd=), never off the loop's output. The answer arrives
+    while the two excluded explorers are still mid-turn -- each has written its
+    findings and is running a command in its worktree -- so pruning has to stop
+    live research, not only release the workspace of a finished turn. After
+    the answer each excluded session is gone from the task's ledger, the daemon
+    reports it =cancelled= (a dormant view rebuilt from its recording) or not at
+    all, no process is left in its worktree, and the worktree is gone. Each
+    half was mutated: skipping the executor's workspace cleanup fails with "the
+    excluded solo session's worktree ... is still held" while the loop still
+    reports the branch pruned, and skipping the agent's termination fails with
+    the excluded session still =running= / =live=. The ah-lib tests were
+    mutated the same way (no cancel, no re-aim, bound ignored, a queued
+    excluded answer launched late) and each fails the test that names it.
+
+    Two daemon defects that undermined pruning were fixed on the way, each
+    with its regression test. =DELETE /sessions/{id}= treated any non-outage
+    cancellation failure as best-effort and deleted the session anyway,
+    answering =200= for a session whose workspace could still be held and
+    removing the only row a retry could release it from; it now fails with
+    =500= and keeps the session
+    (=e2e_complete_rest_m2_delete_session_keeps_a_session_whose_cancel_failed=),
+    which is what makes the loop's "a refused cancellation is not recorded as
+    pruned" reachable. And a lifecycle write the executor made after a delete,
+    from a copy read before it, put the deleted session back into the session
+    store's cache, where =GET /sessions/{id}= served it -- typically as
+    =completed= -- and the listing showed it again; deleted sessions are now
+    tombstoned in =DatabaseSessionStore= so a late update is dropped
+    (=database_store_late_update_does_not_resurrect_a_deleted_session=). A
+    session whose turn had already completed before it was pruned is still
+    reported =completed= by its dormant view: that is its verdict, and pruning
+    released its workspace without changing how its work ended.
+
+*** Key Source Files
+    - crates/ah-rest-api-contract/src/speculation.rs - =FeedbackExploration=, =ExploredAnswer=, =ExplorationState=, shape/lifecycle/successor validation, =sessions_to_verify=, =selected_answers=
+    - crates/ah-rest-api-contract/src/types.rs - =exploration= on =FeedbackResponse=
+    - crates/ah-rest-api-contract/src/lib.rs - the speculation schemas in the published OpenAPI document
+    - crates/ah-rest-api-contract/tests/feedback_m17_contract.rs - the exploration contract test
+    - crates/ah-local-db/src/models.rs - =FeedbackRequestRecord::exploration=, =FeedbackRequestStore::set_exploration=
+    - crates/ah-local-db/migrations/20261009000004_feedback_exploration.up.sql - =feedback_requests.exploration= (SQLite)
+    - crates/ah-local-db/migrations/postgres/20261009000004_feedback_exploration.up.sql - =feedback_requests.exploration= (PostgreSQL)
+    - crates/ah-local-db/tests/fixtures/migration_checksums.sha384 - the new migrations pinned
+    - crates/ah-rest-server/src/handlers/feedback.rs - =put_feedback_exploration=, =exploration= on reads
+    - crates/ah-rest-server/src/server.rs - the exploration route
+    - crates/ah-rest-server/src/handlers/sdk.rs - =workingCopy= on sub-session spawn, =SubSessionWorkingCopy::Inherit=, =INHERITED_WORKSPACE_LABEL=, the inherit test
+    - crates/ah-rest-server/src/dependencies.rs - =TaskController::transfer_workspace=, =WorkspaceTransferRefused=
+    - crates/ah-rest-server/src/executor.rs - =transfer_provisioned_workspace= (one hand-over per workspace) and its test
+    - crates/ah-rest-server/tests/feedback_speculation.rs - the exploration endpoint over HTTP
+    - crates/ah-rest-server/src/handlers/sessions.rs - =DELETE /sessions/{id}= keeps a session whose cancellation failed
+    - crates/ah-rest-server/tests/complete_rest_m2_task_lifecycle.rs - the failed-cancellation regression test
+    - crates/ah-rest-server/src/models.rs - =DatabaseSessionStore= tombstones deleted sessions against late updates
+    - crates/ah-tui/src/record.rs - the recorder stamps its events in milliseconds
+    - crates/llm-api-proxy/src/scenario/mod.rs - =${prompt_between}= reads =role: system= messages last
+    - js-libs/sdk/src/index.ts - =feedback.explore=, =workingCopy=, the exploration types, empty-body successes
+    - js-libs/sdk/tests/sdk.test.ts - the SDK's speculation calls and the empty-200 regression test
+    - js-libs/rest-client/src/types.ts - TypeScript exploration types
+    - js-libs/rest-client/src/index.ts - exploration type exports
+    - ah-lib/loops/speculative-research.ts - =speculate=: record, bound, prune, re-aim
+    - ah-lib/loops/rigid/speculate.ts - =ah exec speculate=
+    - ah-lib/workflows/speculate.ts - the =/speculate= router
+    - ah-lib/workflows/speculation/explore.md - the speculative brief
+    - ah-lib/workflows/speculation/narrowed.md - the narrowed brief
+    - ah-lib/loops/utils.ts - =spawnSession= (spawn with parentage, without waiting)
+    - ah-lib/tests/speculative-research.test.ts - the four speculation tests
+    - ah-lib/loops/rigid/design-first.ts - =ah exec design-first=, the amended phase order
+    - ah-lib/workflows/design-first.ts - the =/design-first= router
+    - ah-lib/workflows/design-first/mockup.md - the first-mockup brief
+    - ah-lib/workflows/design-first/research-facet.md - the Phase 1 facet brief
+    - ah-lib/workflows/design-first/plan.md - the Phase 5 brief that keeps the design workspace
+    - ah-lib/tests/design-first-campaign.test.ts - the phase order at the SDK seam
+    - ah-lib/workflows/README.md - the new templates and their variables
+    - tests/e2e-tests/loop-modes/src/lib.rs - =spawn_ah_with_env=, =rest_get=/=rest_post=, =commit_workspace_baseline=, =with_scenario_path=
+    - tests/e2e-tests/loop-modes/tests/speculative_research.rs - the real fan-out pruned by a real answer
+    - tests/e2e-tests/loop-modes/scenarios/speculative-research.yaml - the mocked provider for it
+    - tests/unified-e2e/tests/plan_implement_e2e.rs - the phase-ordering test
+    - tests/unified-e2e/scenarios/design-first-mockup.yaml - the mockup-producing scenario
+    - public-repo/api/openapi.json - regenerated public contract
+    - specs/Design-First-Product-Development.md - § "How a speculation runs"; what exists
+    - specs/Long-Horizon-Task-Execution.md - § "The first mockup: concurrent with Phase 1, ahead of Phase 4"
+    - specs/Agent-Feedback.md - § "Speculative exploration"
+    - specs/Task-Orchestration-SDK.md - § "Working copies of sub-sessions", =feedback.explore=
+    - specs/REST-Service/API.md - =PUT .../exploration=
+    - ah-lib/skills/Design-First-Product-Development.md - =ah exec speculate= and =ah exec design-first=

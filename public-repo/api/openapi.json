@@ -4488,6 +4488,49 @@
           }
         }
       },
+      "ExplorationState": {
+        "type": "string",
+        "description": "What became of one candidate answer's exploration.",
+        "enum": [
+          "queued",
+          "exploring",
+          "kept",
+          "pruned"
+        ]
+      },
+      "ExploredAnswer": {
+        "type": "object",
+        "description": "One candidate answer under exploration.",
+        "required": [
+          "answer",
+          "state"
+        ],
+        "properties": {
+          "answer": {
+            "type": "string",
+            "description": "The candidate answer: the id of one of the request's options."
+          },
+          "continuationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "On a `kept` answer: the session that continues this direction's\nresearch under the narrowed brief the answer produced, in the workspace\nthe exploring session held. Absent when the kept direction was still\nqueued and its first session started on the narrowed brief directly."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session exploring it. Absent while queued, and for a queued answer\npruned before it ever got a session."
+          },
+          "state": {
+            "$ref": "#/components/schemas/ExplorationState",
+            "description": "What became of the exploration."
+          }
+        },
+        "additionalProperties": false
+      },
       "ExtraCredentialInfo": {
         "type": "object",
         "description": "A single credential an Extra requires, summarized for `ExtraInfo`.",
@@ -5412,6 +5455,30 @@
           "failed"
         ]
       },
+      "FeedbackExploration": {
+        "type": "object",
+        "description": "The speculation a feedback request carries: every candidate answer under\nexploration and the session exploring each.",
+        "required": [
+          "maxConcurrent",
+          "answers"
+        ],
+        "properties": {
+          "answers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExploredAnswer"
+            },
+            "description": "The candidate answers, in the order the explorer took them up."
+          },
+          "maxConcurrent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The bound on concurrent speculative sessions in force: at most this many\nanswers are `exploring` at once, and the excess is `queued`.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
       "FeedbackFilterQuery": {
         "type": "object",
         "description": "Query parameters for filtering feedback requests.\n\nGET /api/v1/tasks/{id}/feedback query parameters",
@@ -5618,6 +5685,17 @@
               "null"
             ],
             "description": "Optional expiration timestamp (ISO 8601 format)"
+          },
+          "exploration": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackExploration",
+                "description": "The speculative exploration of this request's candidate answers: which\nanswers are being researched while the user thinks, which session\nexplores each, and what the answer did to them\n(`specs/Agent-Feedback.md` § \"Speculative exploration\"). Recorded on\nthe request so it stays readable after the sessions it names exit."
+              }
+            ]
           },
           "id": {
             "type": "string",

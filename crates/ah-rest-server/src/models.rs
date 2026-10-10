@@ -1553,6 +1553,18 @@ pub struct DatabaseSessionStore {
     /// This cache preserves the original values from session creation so that get_session returns
     /// the correct configuration rather than hardcoded defaults.
     sessions: Arc<tokio::sync::RwLock<HashMap<String, InternalSession>>>,
+    /// Sessions [`SessionStore::delete_session`] removed in this process.
+    ///
+    /// The executor keeps writing lifecycle updates for a session after the
+    /// REST layer has deleted it (a cancellation's own status transitions, the
+    /// reaper recording how the agent exited), each from a copy it read before
+    /// the delete. Without this, `update_session` put that copy back into
+    /// [`Self::sessions`], and the deleted session was served again from the
+    /// cache — typically as `completed`, which is how a pruned speculative
+    /// branch read after it had been cancelled. Updated only while holding the
+    /// [`Self::sessions`] write lock, so a delete and a late update cannot
+    /// interleave. Cleared when a session with the same id is inserted again.
+    deleted_sessions: Arc<tokio::sync::RwLock<HashSet<String>>>,
     /// Task identity retained before the corresponding SQL row becomes visible.
     ///
     /// `insert_session` deliberately populates the live cache first. Keeping
@@ -1611,6 +1623,7 @@ impl DatabaseSessionStore {
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             remotely_placed_session_ids: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
@@ -1661,6 +1674,7 @@ impl DatabaseSessionStore {
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+            deleted_sessions: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
             session_task_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             session_team_ids: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             remotely_placed_session_ids: Arc::new(tokio::sync::RwLock::new(HashSet::new())),
@@ -1688,6 +1702,7 @@ impl DatabaseSessionStore {
             broadcasters: Arc::clone(&self.broadcasters),
             observed_timelines: Arc::clone(&self.observed_timelines),
             sessions: Arc::clone(&self.sessions),
+            deleted_sessions: Arc::clone(&self.deleted_sessions),
             session_task_ids: Arc::clone(&self.session_task_ids),
             session_team_ids: Arc::clone(&self.session_team_ids),
             remotely_placed_session_ids: Arc::clone(&self.remotely_placed_session_ids),
@@ -2880,7 +2895,11 @@ impl SessionStore for DatabaseSessionStore {
                     session_id.clone(),
                     owning_team.as_ref().map(|team| team.as_str().to_string()),
                 );
-                self.sessions.write().await.insert(session_id.clone(), internal_session);
+                {
+                    let mut sessions = self.sessions.write().await;
+                    self.deleted_sessions.write().await.remove(&session_id);
+                    sessions.insert(session_id.clone(), internal_session);
+                }
 
                 // Seed per-session event history and broadcaster (in-memory)
                 let (tx, _) = broadcast::channel(128);
@@ -3005,7 +3024,11 @@ impl SessionStore for DatabaseSessionStore {
         if let Some(task_id) = task_id.as_ref() {
             self.session_task_ids.write().await.insert(session_id.clone(), task_id.clone());
         }
-        self.sessions.write().await.insert(session_id.clone(), session.clone());
+        {
+            let mut sessions = self.sessions.write().await;
+            self.deleted_sessions.write().await.remove(&session_id);
+            sessions.insert(session_id.clone(), session.clone());
+        }
 
         let (tx, _) = broadcast::channel(128);
         for (idx, event) in session.events.iter().enumerate() {
@@ -3052,7 +3075,11 @@ impl SessionStore for DatabaseSessionStore {
         if let Some(task_id) = task_id {
             self.session_task_ids.write().await.insert(session_id.clone(), task_id);
         }
-        self.sessions.write().await.insert(session_id.clone(), session.clone());
+        {
+            let mut sessions = self.sessions.write().await;
+            self.deleted_sessions.write().await.remove(&session_id);
+            sessions.insert(session_id.clone(), session.clone());
+        }
 
         let (tx, _) = broadcast::channel(128);
         for (idx, event) in session.events.iter().enumerate() {
@@ -3229,9 +3256,19 @@ impl SessionStore for DatabaseSessionStore {
         // insert transaction is still pending.
         let cached_task_id = self.session_task_ids.read().await.get(session_id).cloned();
 
-        // Update the in-memory cache
+        // Update the in-memory cache — unless the session has been deleted, in
+        // which case this is a late write from a copy taken before the delete
+        // and must not bring the session back (see `deleted_sessions`).
         let previous_status = {
             let mut sessions = self.sessions.write().await;
+            if self.deleted_sessions.read().await.contains(session_id) {
+                tracing::debug!(
+                    session_id = %session_id,
+                    status = %session.session.status,
+                    "Ignoring a lifecycle update for a deleted session"
+                );
+                return Ok(());
+            }
             let previous = sessions.get(session_id).map(|existing| existing.session.status.clone());
             sessions.insert(session_id.to_string(), session.clone());
             previous
@@ -3324,7 +3361,11 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
-        let removed_session = self.sessions.write().await.remove(session_id);
+        let removed_session = {
+            let mut sessions = self.sessions.write().await;
+            self.deleted_sessions.write().await.insert(session_id.to_string());
+            sessions.remove(session_id)
+        };
         self.session_task_ids.write().await.remove(session_id);
         self.session_team_ids.write().await.remove(session_id);
         self.remotely_placed_session_ids.write().await.remove(session_id);
@@ -4843,6 +4884,66 @@ mod tests {
             Some(fallback_reason)
         );
 
+        Ok(())
+    }
+
+    /// A late lifecycle write for a deleted session must not bring it back.
+    ///
+    /// `DELETE /sessions/{id}` cancels the session and then deletes it, but the
+    /// executor's own bookkeeping for that session (the reaper recording how
+    /// the agent exited, a status transition already in flight) can land
+    /// afterwards, holding a copy taken before the delete. `update_session`
+    /// used to insert that copy into the cache unconditionally, so the deleted
+    /// session came back: `get_session` served it from the cache (in whatever
+    /// status the stale copy carried, typically `completed`), the unfiltered
+    /// listing showed it again, and its status change was appended to the
+    /// event log, which is what a dormant `GET /sessions/{id}` is rebuilt from.
+    #[tokio::test]
+    async fn database_store_late_update_does_not_resurrect_a_deleted_session() -> anyhow::Result<()>
+    {
+        let mut log = TestLog::new("late-update-does-not-resurrect-deleted-session")?;
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+        let mut stale = store.get_session(&session_id).await?.expect("the created session");
+        let events_before = store.get_session_events(&session_id).await?.len();
+        log.record(format!(
+            "created {session_id} with {events_before} event(s)"
+        ))?;
+
+        store.delete_session(&session_id).await?;
+        assert!(store.get_session(&session_id).await?.is_none());
+
+        // The executor finishes with the session using the copy it read before
+        // the delete: a progress write, then the reaper recording the exit.
+        store.update_session(&session_id, &stale).await?;
+        stale.session.status = SessionStatus::Completed;
+        stale.session.ended_at = Some(Utc::now());
+        store.update_session(&session_id, &stale).await?;
+        log.record("applied two late updates from a pre-delete copy")?;
+
+        let resurrected = store.get_session(&session_id).await?;
+        assert!(
+            resurrected.is_none(),
+            "a late update brought the deleted session back as {:?}; see {}",
+            resurrected.map(|session| session.session.status),
+            log.path.display()
+        );
+        let listed = store.list_sessions(&FilterQuery::default()).await?;
+        assert!(
+            listed.iter().all(|session| session.id != session_id),
+            "the deleted session is listed again; see {}",
+            log.path.display()
+        );
+        assert!(
+            store.get_session_events(&session_id).await?.iter().all(|event| !matches!(
+                event,
+                SessionEvent::Status(status) if status.status == SessionStatus::Completed
+            )),
+            "the late update appended a status event to a deleted session's history; see {}",
+            log.path.display()
+        );
         Ok(())
     }
 

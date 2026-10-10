@@ -937,6 +937,12 @@ impl Server {
                 "/tasks/:id/feedback/:fid",
                 delete(handlers::feedback::withdraw_feedback),
             )
+            // PUT /tasks/{id}/feedback/{fid}/exploration - record the
+            // speculative exploration of the request's candidate answers
+            .route(
+                "/tasks/:id/feedback/:fid/exploration",
+                put(handlers::feedback::put_feedback_exploration),
+            )
             // GET /tasks/{id}/feedback/{fid}/content - list feedback content
             .route(
                 "/tasks/:id/feedback/:fid/content",

@@ -5216,6 +5216,44 @@ export interface FeedbackResponseItem {
   origin?: ChannelOrigin;
   /** How the request was delivered on its origin channel */
   delivery?: FeedbackChannelDelivery;
+  /**
+   * The speculative exploration of the request's candidate answers: which
+   * answers are being researched while the user thinks, the session exploring
+   * each, and what the answer did to them (`specs/Agent-Feedback.md`
+   * § "Speculative exploration").
+   */
+  exploration?: FeedbackExploration;
+}
+
+/** What became of one candidate answer's speculative exploration. */
+export type ExplorationState = 'queued' | 'exploring' | 'kept' | 'pruned';
+
+/** One candidate answer under exploration. */
+export interface ExploredAnswer {
+  /** The id of one of the request's options. */
+  answer: string;
+  /** The session exploring it; absent while queued. */
+  sessionId?: string;
+  /** What became of the exploration. */
+  state: ExplorationState;
+  /**
+   * On a kept answer: the session continuing its research under the narrowed
+   * brief, in the workspace the explorer held.
+   */
+  continuationId?: string;
+}
+
+/**
+ * The speculation a feedback request carries, recorded on the request so it
+ * stays readable after the sessions it names exit.
+ *
+ * Written with `PUT /api/v1/tasks/{id}/feedback/{fid}/exploration`.
+ */
+export interface FeedbackExploration {
+  /** At most this many answers are `exploring` at once; the excess is `queued`. */
+  maxConcurrent: number;
+  /** The candidate answers, in the order the explorer took them up. */
+  answers: ExploredAnswer[];
 }
 
 /**

@@ -844,6 +844,14 @@ const PROMPT_BETWEEN_PREFIX: &str = "${prompt_between:";
 /// A placeholder the prompt does not satisfy is an ERROR rather than an empty
 /// substitution. The alternative is a file written somewhere the caller is not
 /// looking, and a caller that then reports a missing artifact with no clue why.
+///
+/// The haystacks are the system prompt, then the user prompts, then — last, so
+/// no existing capture can change which text it is read from — every
+/// `role: "system"` entry of `messages`. Claude Code moved its environment
+/// section ("Primary working directory: …") out of the top-level `system` into
+/// such an entry, and that section is the only place a scenario can learn where
+/// a session whose workspace was provisioned after the mock started (a
+/// worktree, an isolated copy) is actually running.
 fn resolve_prompt_between(text: &str, request: Option<&ProxyRequest>) -> Result<String> {
     let mut haystacks: Vec<String> = Vec::new();
     if let Some(request) = request {
@@ -851,8 +859,23 @@ fn resolve_prompt_between(text: &str, request: Option<&ProxyRequest>) -> Result<
             haystacks.push(system);
         }
         haystacks.extend(extract_prompt_candidates_from_request(request));
+        haystacks.extend(system_role_message_texts(request));
     }
     resolve_prompt_between_in(text, &haystacks)
+}
+
+/// The text of every `role: "system"` entry in an Anthropic- or Chat-style
+/// `messages` array, in order.
+fn system_role_message_texts(request: &ProxyRequest) -> Vec<String> {
+    request
+        .payload
+        .get("messages")
+        .and_then(|messages| messages.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|message| message.get("role").and_then(|role| role.as_str()) == Some("system"))
+        .filter_map(|message| message.get("content").and_then(extract_text_from_content))
+        .collect()
 }
 
 /// [`resolve_prompt_between`] against prompts that did not arrive as an LLM
@@ -7457,6 +7480,33 @@ timeline:
         )
         .expect("capture should resolve from the request's own prompt");
         assert_eq!(resolved, "reports/utils.json");
+    }
+
+    /// A capture can be read off a `role: "system"` entry of `messages`, and
+    /// only after every earlier haystack missed it.
+    ///
+    /// Claude Code sends its environment section — the session's working
+    /// directory — as such an entry. A session running in a worktree the daemon
+    /// provisioned after the mock started writes there, and a scenario anchors
+    /// its paths on that line to follow it.
+    #[test]
+    fn a_prompt_between_placeholder_reads_a_system_role_message_last() {
+        let mut request = claude_multi_block_user_request(false);
+        request.payload["messages"].as_array_mut().unwrap().push(serde_json::json!({
+            "role": "system",
+            "content": [{ "type": "text", "text": "# Environment\n - Primary working directory: /tmp/wt-7\n - Is a git repository: true" }]
+        }));
+        let resolved = resolve_prompt_between(
+            "${prompt_between:Primary working directory: |\n}/notes.md",
+            Some(&request),
+        )
+        .expect("the working directory is read off the system-role message");
+        assert_eq!(resolved, "/tmp/wt-7/notes.md");
+        // A user-prompt capture still resolves from the user prompt, unchanged.
+        assert_eq!(
+            resolve_prompt_between("${prompt_between:Create a | module}", Some(&request)).unwrap(),
+            "utils"
+        );
     }
 
     /// A capture the prompt does not satisfy FAILS rather than writing

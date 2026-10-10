@@ -908,3 +908,292 @@ async fn plan_implement_dry_run_on_a_production_size_plan() {
         "the selector must resolve to exactly the milestone asked for:\n{stdout}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The amended phase ordering: the first mockup ahead of Phase 4
+// ---------------------------------------------------------------------------
+
+/// Poll `probe` until it yields a value, failing with `diagnostics` after
+/// `timeout`.
+fn wait_for<T>(
+    what: &str,
+    timeout: std::time::Duration,
+    mut probe: impl FnMut() -> Option<T>,
+    diagnostics: impl Fn() -> String,
+) -> T {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(value) = probe() {
+            return value;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out after {timeout:?} waiting for {what}\n{}",
+            diagnostics()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
+/// An RFC 3339 timestamp off the daemon, as a comparable instant.
+fn instant(value: &serde_json::Value, what: &str) -> chrono::DateTime<chrono::FixedOffset> {
+    let text = value.as_str().unwrap_or_else(|| panic!("{what} carries no timestamp: {value}"));
+    chrono::DateTime::parse_from_rfc3339(text)
+        .unwrap_or_else(|error| panic!("{what} timestamp {text:?} is not RFC 3339: {error}"))
+}
+
+/// A driven campaign produces its first mockup concurrently with Phase 1
+/// research and ahead of Phase 4, and the later Storybook mockups still appear.
+///
+/// Runs `ah exec design-first` — the research-first workflow in the amended
+/// order — with a real agent against the mocked LLM provider
+/// (`scenarios/design-first-mockup.yaml`), through the loop-mode harness's
+/// private daemon. The test answers the two questions the campaign asks over
+/// REST, then reads the ordering off the substrate, not off the loop's output:
+/// the mockup's agent and the research agents were talking to the model at the
+/// same time (their requests interleave in the order the provider received
+/// them), the daemon has exactly one mockup session beside one research session
+/// per facet, the mockup question was raised before the Phase 4 prioritization
+/// question, the plan session ran only after both, and the plan the campaign accepted stands up Storybook in
+/// an early milestone whose first story is the agreed mockup — which the plan
+/// prompt the provider received asked for. Fails if amending the phase
+/// ordering either leaves the mockup last or drops the mockups later phases
+/// produce.
+///
+/// @tag fanout
+/// @tag e2e
+/// @spec specs/Design-First-Product-Development.md
+/// @spec specs/Long-Horizon-Task-Execution.md
+#[test]
+fn test_the_first_mockup_runs_before_the_phase_it_used_to_follow() {
+    use loop_modes_e2e::{LoopModeTest, Seam};
+
+    // Recorded rather than printed, so a host without the agent shows up in
+    // `just test-results` instead of passing silently.
+    if let Some(unavailable) = loop_modes_e2e::unavailable_for("claude", Seam::SessionEdit) {
+        ci_skip_tracker::record_skipped_test(
+            "plan_implement_e2e::test_the_first_mockup_runs_before_the_phase_it_used_to_follow",
+            &unavailable.reason(),
+        );
+        return;
+    }
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+    let scenario =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/design-first-mockup.yaml");
+    let t = LoopModeTest::with_scenario_path("claude", &scenario).expect("prepare the campaign");
+
+    let (mut run, stdout_path, stderr_path) = t
+        .spawn_ah_with_env(
+            &[
+                "exec",
+                "design-first",
+                "--agent",
+                "claude",
+                "--facets",
+                "market",
+                "--facets",
+                "technical",
+                "--project-name",
+                "habits",
+                "--poll-ms",
+                "250",
+                "A habit tracker people actually keep using",
+            ],
+            &[],
+        )
+        .expect("start the campaign");
+    let output = || {
+        format!(
+            "--- ah stdout ---\n{}\n--- ah stderr ---\n{}\n--- prompts seen ---\n{}",
+            std::fs::read_to_string(&stdout_path).unwrap_or_default(),
+            std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+            t.prompt_trace()
+        )
+    };
+
+    let task_id = wait_for(
+        "the campaign's workflow task",
+        TIMEOUT,
+        || t.try_workflow_tasks().ok()?.first().map(|task| task.id.clone()),
+        output,
+    );
+    let request_for = |phase: &str| {
+        let (_, list) = t.rest_get(&format!("/tasks/{task_id}/feedback")).ok()?;
+        list["items"]
+            .as_array()?
+            .iter()
+            .find(|item| item["context"]["phase"] == phase)
+            .cloned()
+    };
+    let respond = |request: &serde_json::Value, selected: &[&str]| {
+        let (code, body) = t
+            .rest_post(
+                &format!(
+                    "/tasks/{task_id}/feedback/{}/respond",
+                    request["id"].as_str().unwrap()
+                ),
+                serde_json::json!({ "response": { "selectedOptions": selected } }),
+            )
+            .expect("answer a campaign question");
+        assert_eq!(code, 200, "answering {}: {body:#}", request["question"]);
+    };
+
+    // The user is asked about the mockup, and confirms it.
+    let mockup_request = wait_for(
+        "the mockup question",
+        TIMEOUT,
+        || request_for("mockup"),
+        output,
+    );
+    assert_eq!(
+        mockup_request["attachments"][0]["type"], "url",
+        "the first mockup is put to the user as rendered HTML: {mockup_request:#}"
+    );
+    respond(&mockup_request, &["as-shown"]);
+    // Then the features are put to the user for prioritization.
+    let priorities = wait_for(
+        "the Phase 4 prioritization question",
+        TIMEOUT,
+        || request_for("prioritization"),
+        output,
+    );
+    let first_feature =
+        priorities["options"][0]["id"].as_str().expect("a feature option").to_string();
+    respond(&priorities, &[first_feature.as_str()]);
+
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    let status = loop {
+        if let Some(status) = run.try_wait().expect("poll the campaign") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = run.kill();
+            panic!("the campaign did not finish\n{}", output());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    };
+    assert!(status.success(), "the campaign failed\n{}", output());
+
+    // --- The order, read off the daemon. --------------------------------------
+    let (_, listing) = t.rest_get(&format!("/tasks/{task_id}/sessions")).expect("list sessions");
+    let phase_of = |session: &serde_json::Value| -> String {
+        let metadata: serde_json::Value = session["labels"]["sdk.metadata"]
+            .as_str()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        metadata["phase"].as_str().unwrap_or_default().to_string()
+    };
+    let rows: Vec<(String, serde_json::Value)> = listing["sessions"]
+        .as_array()
+        .expect("the task's sessions")
+        .iter()
+        .map(|session| {
+            let id = session["id"].as_str().expect("session id");
+            let (code, row) = t.rest_get(&format!("/sessions/{id}")).expect("read a session");
+            assert_eq!(code, 200, "{row:#}");
+            (phase_of(session), row)
+        })
+        .collect();
+    let in_phase = |phase: &str| -> Vec<&serde_json::Value> {
+        rows.iter().filter(|(p, _)| p == phase).map(|(_, row)| row).collect()
+    };
+    let research = in_phase("research");
+    let mockup = in_phase("mockup");
+    let plan = in_phase("plan");
+    assert_eq!(
+        research.len(),
+        2,
+        "one research session per facet\n{rows:#?}"
+    );
+    assert_eq!(
+        mockup.len(),
+        1,
+        "exactly one first-mockup session\n{rows:#?}"
+    );
+    assert_eq!(plan.len(), 1, "exactly one planning session\n{rows:#?}");
+
+    // Concurrently with Phase 1: the mockup's agent was talking to the model
+    // before the last research request, and research was talking before the
+    // mockup's last request — the turns interleaved. Read off the order in
+    // which the mocked provider RECEIVED the requests, a monotonic sequence of
+    // what the agents actually did, rather than off session timestamps: a
+    // session's `ended_at` is written when the executor reaps it, measurably
+    // after the loop already saw the turn end, so a mockup launched only once
+    // research had ended (the old order) can still carry a start stamp earlier
+    // than research's end stamp. In the request log the old order puts every
+    // mockup request after every research request, and fails this.
+    let requests = t.upstream_requests();
+    let positions = |marker: &str| -> Vec<usize> {
+        requests
+            .iter()
+            .enumerate()
+            .filter(|(_, request)| request.user_texts().iter().any(|text| text.contains(marker)))
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let research_at = positions("You are running Phase 1 feature discovery");
+    let mockup_at = positions("You are producing the first mockup");
+    assert!(
+        !research_at.is_empty() && !mockup_at.is_empty(),
+        "the provider saw no research ({research_at:?}) or no mockup ({mockup_at:?}) request\n{}",
+        output()
+    );
+    let (first_research, last_research) = (research_at[0], research_at[research_at.len() - 1]);
+    let (first_mockup, last_mockup) = (mockup_at[0], mockup_at[mockup_at.len() - 1]);
+    assert!(
+        first_mockup < last_research && first_research < last_mockup,
+        "the first mockup must run concurrently with Phase 1 research, not after it: the \
+         provider received research requests at {research_at:?} and mockup requests at \
+         {mockup_at:?} of {} in total",
+        requests.len()
+    );
+
+    // Ahead of Phase 4: the mockup question was raised before the
+    // prioritization question.
+    let mockup_asked = instant(&mockup_request["createdAt"], "the mockup question");
+    let priorities_asked = instant(&priorities["createdAt"], "the prioritization question");
+    assert!(
+        mockup_asked < priorities_asked,
+        "the mockup question ({mockup_asked}) must precede Phase 4 ({priorities_asked})"
+    );
+
+    // Phase 5 came after both answers, and kept the later mockups.
+    let plan_started = instant(&plan[0]["started_at"], "the planning session's start");
+    assert!(
+        plan_started > priorities_asked,
+        "planning ({plan_started}) ran before the user was asked to prioritize ({priorities_asked}): \
+         {:#}",
+        plan[0]
+    );
+    let plan_text =
+        std::fs::read_to_string(t.workspace().join("specs/habits/habits.milestones.org"))
+            .expect("the campaign's plan");
+    assert!(
+        plan_text.contains("Stand up Storybook; its first story is the agreed mockup"),
+        "the accepted plan must stand up the durable design workspace:\n{plan_text}"
+    );
+    let plan_prompts: Vec<String> = t
+        .agent_prompts()
+        .into_iter()
+        .filter(|prompt| prompt.contains("You are running Phase 5 milestone planning"))
+        .collect();
+    // Counted as present rather than as exactly one: the agent may open the
+    // same conversation more than once on the wire (a retried stream), and
+    // every opening carries the same prompt.
+    assert!(
+        !plan_prompts.is_empty(),
+        "no planning prompt reached the provider\n{}",
+        output()
+    );
+    for prompt in &plan_prompts {
+        assert!(
+            prompt.contains("Storybook")
+                && prompt.contains("whose first stories reproduce the agreed mockup")
+                && prompt.contains("mockups/habits/index.html"),
+            "the planning prompt must ask for the design workspace built from the agreed \
+             mockup:\n{prompt}"
+        );
+    }
+
+    t.assert_only_the_named_agent_spoke();
+}

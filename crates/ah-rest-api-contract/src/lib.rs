@@ -18,6 +18,7 @@ pub mod recording;
 pub mod redaction;
 pub mod sandbox_jobs;
 pub mod sharing;
+pub mod speculation;
 pub mod sudo;
 pub mod suggestions;
 pub mod switch_os;
@@ -35,6 +36,7 @@ pub use link_map::{
     SPAN_TERMINAL, SessionLinkSpansEvent,
 };
 pub use recording::*;
+pub use speculation::*;
 pub use sudo::*;
 pub use switch_os::{
     SwitchOsFence, SwitchOsFencedFile, SwitchOsMaterialization, SwitchOsRequest, SwitchOsResponse,
@@ -278,6 +280,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FeedbackDeliveryFeedItem,
             FeedbackDeliveryFeed,
             FeedbackDeliveryFeedQuery,
+            ExplorationState,
+            ExploredAnswer,
+            FeedbackExploration,
             suggestions::SuggestionStatus,
             suggestions::Suggestion,
             suggestions::SubmitSuggestionRequest,
