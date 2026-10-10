@@ -1,0 +1,87 @@
+#+TITLE: The fleet view drops an auto-enrolled executor's source once the executor registers as a placeable host
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-10
+  :observed_in: agent-harbor @ f4252c951
+  :area: crates/ah-rest-server/src/handlers/capabilities.rs (list_executors_legacy), crates/ah-cli/src/agent/access_point.rs (handle_executor_connection)
+  :END:
+
+* Observed
+
+  Two Fleet Connect end-to-end tests fail on =origin/agents=. Each finds its
+  machine in =GET /api/v1/executors= with no =source= field:
+
+  #+begin_src text
+  FAIL [ 123.666s] ah-cli::fleet_connect_m2_e2e e2e_login_enrolls_machine_without_ah_enroll
+  Error: GET /api/v1/executors never listed a source=auto executor; last=[Object {"id": String("byo-304700aefe91e7b7-1fe6a764284ea9906552a9100e964d4b"), "os": String("linux"), "arch": String("x86_64"), "snapshotCapabilities": Array [], "health": String("healthy"), "tenantId": String("00000000-0000-0000-0000-000000000000"), "capabilities": Object {...}}]
+
+  FAIL [   4.556s] ah-cli::fleet_connect_m3_e2e e2e_revoked_auto_executor_re_enrolls_as_same_row
+  panicked at crates/ah-cli/tests/fleet_connect_m3_e2e.rs:325:5:
+  assertion `left == right` failed: the fleet view must show exactly one daemon-enrolled machine; view=[Object {"id": String("byo-304700ae..."), "os": String("linux"), "arch": String("x86_64"), ...}]
+    left: 0
+   right: 1
+  #+end_src
+
+  The enrollment itself is correct. The M2 test passes its own
+  =source == EnrollmentSource::Auto= check against the daemon's registry before
+  it polls the fleet view. Only the REST projection loses the field.
+
+  =list_executors_legacy= builds the list from two sources, in this order:
+
+  1. the in-memory =DynamicHostRegistry=. These entries are written with
+     =os= taken from the host, =arch: "x86_64"= and =source: None= ("The
+     in-memory host registry predates enrollment provenance and holds no
+     evidence either way").
+  2. the durable gateway leases. These derive =source= from the issued SVID's
+     =owner_user_id= (=EnrollmentProvenance::from_owner_user_id=). A gateway
+     whose id is already in =known_ids= is skipped.
+
+  853221c89 ("fix(fleet): make a named executor actually placeable") made
+  =handle_executor_connection= register every connected executor in that same
+  registry, so placement can resolve it by name. Since then a connected BYO
+  executor always appears first as a registry entry. Its gateway entry, the only
+  one that carries the provenance, is then deduplicated away. The failing
+  responses show this: =os: "linux"= and =arch: "x86_64"= are the registry
+  branch's values, and the gateway branch writes ="unknown"= for both.
+
+* Expected
+
+  =specs/Executor-Enrollment.md= § 2.4.4 "=source = "auto"= rows are
+  daemon-owned" makes the field load-bearing for display: an =auto= executor
+  going offline is the expected result of closing a laptop and must not be shown
+  like an =operator= machine disappearing. The doc comment on
+  =Executor::source= in =crates/ah-rest-api-contract/src/types.rs= says the
+  field is absent only "when the server has no durable evidence either way".
+  Here the server has that evidence, a gateway lease bound to an owner-scoped
+  SVID, and does not report it.
+
+* Evidence
+
+  On =agents= @ f4252c951, inside =nix develop=:
+
+  #+begin_src sh
+  just test-rust-package ah-cli e2e_login_enrolls_machine_without_ah_enroll e2e_revoked_auto_executor_re_enrolls_as_same_row
+  #+end_src
+
+  Both fail as quoted. The link to 853221c89 is inferred from the code and from
+  the shape of the response. I did not bisect it. Before that commit the
+  production registry held only the seeded mock hosts, so a BYO executor could
+  only be listed through the gateway branch.
+
+* Suggested direction
+
+  When a gateway lease and a registry entry share an id, merge them instead of
+  keeping whichever comes first. Take =source= (and the gateway's feature-based
+  =capabilities=) from the lease, and the registry's =os= from the executor's
+  =Hello= labels. Alternatively, carry the provenance on the =AvailableHost=
+  that the access point registers. That is cheaper, but it gives the same fact
+  two homes, which the comment at the provenance lookup is written to avoid.
+
+* Related
+
+  - =milestones/Fleet-Connect.milestones.org=: M2's and M3's verification
+    entries name these two tests.
+  - =milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org=
+    M3's verification records both failing on a clean =origin/agents=.

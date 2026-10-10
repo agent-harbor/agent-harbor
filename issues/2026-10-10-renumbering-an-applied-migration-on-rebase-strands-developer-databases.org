@@ -1,0 +1,104 @@
+#+TITLE: Renumbering a migration on rebase strands every developer database that applied the old number
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-10
+  :observed_in: agent-harbor @ f4252c951
+  :area: docs/Database-Migrations.md, scripts/hooks/check-migrations-append-only.py, crates/ah-db-migrations/src/plan.rs (plan_migrations)
+  :END:
+
+* Observed
+
+  =task_sub_session_launch= was written on a local branch as
+  =20261009000002=. At that time =20261009000001_feedback_channel_symmetry= was
+  the highest version on the branch's base. The pre-rebase commit survives in
+  the reflog as 000b97efc, whose tree has
+  =crates/ah-local-db/migrations/20261009000002_task_sub_session_launch.up.sql=.
+  A dev build of that tree migrated the developer's local daemon database. In
+  the meantime =origin/agents= had taken =20261009000002_feedback_relay=
+  (7b18b5d67, committed 2026-10-09 11:38). When the branch was rebased over it,
+  the migration was renumbered to =20261009000003=. It landed that way in
+  f0ab6ab21 (authored 21:15, committed 00:52 the next day). dacb59a2c later
+  fixed the down files' comments, which still named the old number.
+
+  Every current build then refuses the developer's database. Reproduced with a
+  throwaway test on a =tempfile= database: run the shared runner with 000b97efc's
+  migration set, then =Database::open_sqlite_path= with the current tree:
+
+  #+begin_src text
+  PRE-REBASE rows: [(20261004000001, "vault storage split"), (20261009000001, "feedback channel symmetry"), (20261009000002, "task sub session launch")]
+  PRE-REBASE DB OPENED BY HEAD: Migration error: migration 20261009000002 was previously applied but has been modified (its normalized SQL no longer hashes like the recorded checksum; comments may change, the schema statements may not — see docs/Database-Migrations.md)
+  #+end_src
+
+  The message is accurate as far as it goes, but it points the reader at the
+  wrong thing. Nothing was "modified": version =20261009000002= now names a
+  different migration. The database already has =task_sub_session_launch='s
+  schema and lacks =feedback_relay='s. No supported path forward exists.
+  Applying =20261009000003= would re-run DDL that is already in place, and the
+  runner has no way to apply =feedback_relay= under the number it recorded for
+  something else.
+
+* Expected
+
+  =docs/Database-Migrations.md= forbids this only in terms that do not reach
+  the case:
+
+  - Rule 1: "Never rename or delete a committed migration file." The file was
+    committed only on an unpushed branch, and renumbering it before pushing
+    looks like the right way to satisfy rule 3.
+  - Rule 3: "The version of a new migration must exceed the maximum existing
+    version in its directory ... if two migrations land on the same day,
+    increment the sequence." On =agents= many concurrent agents and branches
+    pick "the next number" without seeing each other's unpushed work, so a
+    collision is the expected case, not a mistake.
+
+  The document never says that a migration becomes immutable as soon as a dev
+  build has applied it to any database, pushed or not. It never says how to
+  avoid a collision on the integration branch, and it never says how to
+  recover a developer database that applied a number later reassigned. Not
+  specified. Proposed: say all three.
+
+  The guard does not cover it either. =migrations-append-only= compares the
+  index with =HEAD= at commit time, which happens before the rebase. It is
+  also declared for the =pre-push= stage, but there it still compares only the
+  index with =HEAD= (it reads neither =--diff-range= nor pre-commit's
+  =PRE_COMMIT_FROM_REF= / =PRE_COMMIT_TO_REF=). So at push time it does not
+  examine the commits being pushed, and nothing compares a branch's migration
+  versions against =origin/agents= before landing.
+
+* Evidence
+
+  #+begin_src sh
+  git ls-tree --name-only 000b97efc crates/ah-local-db/migrations/ | grep 20261009
+  git log --diff-filter=A --format='%h %ad %cd %s' --date=iso -- 'crates/ah-local-db/migrations/*_feedback_relay.up.sql' 'crates/ah-local-db/migrations/*_task_sub_session_launch.up.sql'
+  #+end_src
+
+  The reproduction above ran in a throwaway, uncommitted test in
+  =crates/ah-local-db/tests=. It built a =sqlx::migrate::Migrator= from
+  000b97efc's migration files (via =git show=), applied it with
+  =ah_local_db::migrations::run_sqlite_migrations=, and reopened the database
+  with the current tree.
+
+* Suggested direction
+
+  - *Documentation.* A "Numbering on a shared integration branch" paragraph:
+    choose the version at rebase or land time, not at authoring time; never
+    point a dev build at a long-lived database while a migration's number is
+    still provisional (use an isolated =AH_HOME=); and here is the recovery
+    for a database that applied a reassigned number. For a developer database,
+    "back it up and recreate it" is probably the honest recovery.
+  - *Guard.* Let the hook check the pushed range at =pre-push= (pre-commit
+    exports the range). Better, compare against =origin/agents= in the
+    land/rebase step, refusing a branch that adds a version already present
+    upstream under a different description.
+  - *Diagnosis.* When a recorded checksum matches a different embedded
+    migration, or when the recorded description differs from the embedded one
+    for the same version, say "version N was reassigned from X to Y". The
+    "modified" message points at an edit that never happened.
+
+* Related
+
+  - =issues/2026-10-10-a-pre-genesis-ah-binary-migrates-a-current-database-it-cannot-read.org=:
+    the other way a developer database became unopenable this week.
+  - =docs/Database-Migrations.md= § "Rules", § "Adding a migration"
