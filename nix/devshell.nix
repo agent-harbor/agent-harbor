@@ -989,6 +989,18 @@
           pkgs.zlib
           pkgs.libseccomp
           pkgs.alsa-lib
+          # What scripts/verify-package-deps.sh unpacks the Linux packages
+          # with (`just verify-lightweight-packages-m25`, run in this shell by
+          # the Linux packages job): dpkg-deb for .deb, bsdtar or
+          # rpm2cpio (from pkgs.rpm above) + cpio for .rpm, zstd or bsdtar for
+          # Arch .pkg.tar.zst. Without them the check found these tools only
+          # on runner hosts that install them system-wide, and the 0.6.6
+          # dry run (on a host that does not) failed after six hours of
+          # building. tests/release-shell-tools-test checks the set.
+          pkgs.dpkg
+          pkgs.libarchive
+          pkgs.cpio
+          pkgs.zstd
         ];
         shellHook = ''
           export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
