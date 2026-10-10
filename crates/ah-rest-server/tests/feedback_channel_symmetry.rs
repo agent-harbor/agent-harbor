@@ -1845,10 +1845,11 @@ async fn backdate_delivery(db: &ah_local_db::Database, feedback_id: &str) -> any
 /// to the chat once each and puts the second on the tray's feed once. The
 /// interrupted one is not sent again -- Telegram cannot recognise a repeated
 /// message -- and its delivery is recorded as failed with the reason, the
-/// request still pending and reachable at its link. Three more sweeps race the
-/// restarted server's own for the same backlog, and a later pass finds nothing
-/// left: each request is delivered once. Fails without the recovery sweep
-/// (nothing is ever delivered).
+/// request still pending and reachable at its link. The restarted server's
+/// own startup sweep does this before anything else sweeps, so the test fails
+/// if the server does not start one. Then three sweeps race for a fresh
+/// backlog (a Telegram and a tray request) and a later pass finds nothing
+/// left: each request is delivered once.
 ///
 /// @tag ah-rest-server
 /// @spec specs/Communication-Channels.md
@@ -1917,21 +1918,8 @@ async fn test_a_request_left_undelivered_by_a_stopped_server_is_delivered_once_a
     // --- The restarted server ----------------------------------------------
     let server = start_server(server_state(temp.path()).await?).await?;
     let fid = |record: &ah_local_db::FeedbackRequestRecord| record.id.0.to_string();
-    // Three more deliverers race the restarted server's startup sweep for the
-    // same backlog -- a second replica, an overlapping periodic pass -- with
-    // no grace period. The delivery claim decides each request once.
-    let sweeper_state = server_state(temp.path()).await?;
-    let ctx = FeedbackDeliveryContext::from_state(&sweeper_state);
-    let pool = sweeper_state.background_db.pool().clone();
-    let (a, b, c) = tokio::join!(
-        ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0),
-        ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0),
-        ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0),
-    );
-    log.record(format!("racing sweeps: {a:?} {b:?} {c:?}"));
-    for report in [a?, b?, c?] {
-        assert!(report.failures.is_empty(), "{report:?}");
-    }
+    // The restarted server's own startup sweep delivers what was left. Nothing
+    // else sweeps yet, so this fails if the server does not start one.
     eventually("the restarted server to deliver what was left", || {
         let server = &server;
         let telegram = &telegram;
@@ -1943,6 +1931,42 @@ async fn test_a_request_left_undelivered_by_a_stopped_server_is_delivered_once_a
         }
     })
     .await?;
+
+    // Three more deliverers -- a second replica, an overlapping periodic pass
+    // -- race for a fresh backlog with no grace period: a Telegram request and
+    // a tray request committed and never delivered. The delivery claim
+    // decides each request once.
+    let sweeper_state = server_state(temp.path()).await?;
+    let ctx = FeedbackDeliveryContext::from_state(&sweeper_state);
+    let pool = sweeper_state.background_db.pool().clone();
+    let raced_chat = commit_undelivered_request(
+        &sweeper_state.db,
+        &telegram_task,
+        "Raced: show prices with tax?",
+        &telegram_origin(),
+        None,
+    )
+    .await?;
+    let raced_tray = commit_undelivered_request(
+        &sweeper_state.db,
+        &tray_task,
+        "Raced: keep the banner?",
+        &tray,
+        None,
+    )
+    .await?;
+    for record in [&raced_chat, &raced_tray] {
+        backdate_delivery(&sweeper_state.db, &record.id.0.to_string()).await?;
+    }
+    let (a, b, c) = tokio::join!(
+        ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0),
+        ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0),
+        ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0),
+    );
+    log.record(format!("racing sweeps: {a:?} {b:?} {c:?}"));
+    for report in [a?, b?, c?] {
+        assert!(report.failures.is_empty(), "{report:?}");
+    }
     // A later pass finds nothing left to do.
     let late = ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0).await?;
     assert_eq!(late, Default::default(), "every delivery was settled once");
@@ -1954,8 +1978,13 @@ async fn test_a_request_left_undelivered_by_a_stopped_server_is_delivered_once_a
     let sent_count = |question: &str| texts.iter().filter(|text| text.contains(question)).count();
     assert_eq!(
         sent.len(),
-        2,
-        "exactly the two unsent requests reach the chat: {texts:?}"
+        3,
+        "exactly the three unsent requests reach the chat: {texts:?}"
+    );
+    assert_eq!(
+        sent_count("Raced: show prices with tax?"),
+        1,
+        "racing sweeps send a request once: {texts:?}"
     );
     assert_eq!(
         sent_count("Never sent: keep the guest checkout?"),
@@ -1975,10 +2004,13 @@ async fn test_a_request_left_undelivered_by_a_stopped_server_is_delivered_once_a
     for call in &sent {
         assert_eq!(call["chat_id"], TELEGRAM_CHAT, "{call}");
     }
+    let mut fed = server.feed_ids(builtin_channel::TRAY).await?;
+    fed.sort();
+    let mut expected_fed = vec![fid(&never_fed), fid(&raced_tray)];
+    expected_fed.sort();
     assert_eq!(
-        server.feed_ids(builtin_channel::TRAY).await?,
-        vec![fid(&never_fed)],
-        "the tray carries the recovered request exactly once"
+        fed, expected_fed,
+        "the tray carries each recovered request exactly once"
     );
 
     for (record, task_id) in [(&never_sent, &telegram_task), (&relay_copy, &telegram_task)] {
