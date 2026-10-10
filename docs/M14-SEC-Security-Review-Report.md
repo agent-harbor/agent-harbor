@@ -4,13 +4,13 @@
 **Reviewer:** Claude Opus 4.5
 **Components Reviewed:**
 
-- `crates/ah-admin-api/src/lib.rs` (Router configuration and OpenAPI)
-- `crates/ah-admin-api/src/tenants.rs` (Tenant CRUD operations)
-- `crates/ah-admin-api/src/api_keys.rs` (API key generation and management)
-- `crates/ah-admin-api/src/quotas.rs` (Quota management)
-- `crates/ah-admin-api/src/audit.rs` (Audit log querying)
-- `crates/ah-admin-api/src/usage.rs` (Usage statistics)
-- `crates/ah-admin-api/src/models.rs` (Request/response models and validation)
+- `platform/crates/ah-admin-api/src/lib.rs` (Router configuration and OpenAPI)
+- `platform/crates/ah-admin-api/src/tenants.rs` (Tenant CRUD operations)
+- `platform/crates/ah-admin-api/src/api_keys.rs` (API key generation and management)
+- `platform/crates/ah-admin-api/src/quotas.rs` (Quota management)
+- `platform/crates/ah-admin-api/src/audit.rs` (Audit log querying)
+- `platform/crates/ah-admin-api/src/usage.rs` (Usage statistics)
+- `platform/crates/ah-admin-api/src/models.rs` (Request/response models and validation)
 
 **Status:** PASS WITH CRITICAL FIXES APPLIED
 
@@ -55,7 +55,7 @@ let api_routes = Router::new()
 
 **Fix Applied 2026-05-26:**
 
-- Added router-level admin bearer token middleware in `crates/ah-admin-api/src/auth.rs`
+- Added router-level admin bearer token middleware in `platform/crates/ah-admin-api/src/auth.rs`
 - Added explicit `AdminAuthConfig` and `create_admin_router_with_auth`
 - Made the production binary require `ADMIN_API_BEARER_TOKENS` / `--admin-bearer-tokens`
 - Kept the default library router fail-closed with no accepted tokens

@@ -17,7 +17,7 @@
 import { test, expect, Page } from '@playwright/test';
 import { quotasFixtureTenantId } from '../../test-helpers/admin-api-fixtures';
 
-// These tests drive the real Admin API backend (crates/ah-admin-api), which
+// These tests drive the real Admin API backend (platform/crates/ah-admin-api), which
 // start-servers.sh boots alongside the mock REST API.
 test.describe('Quota Update Reflects Immediately', () => {
   // Use serial mode to avoid test interference

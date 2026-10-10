@@ -10,7 +10,7 @@
  * All endpoints are scoped to the current tenant based on authentication.
  * Unlike the admin API, portal users cannot access other tenants' data.
  *
- * @see /crates/ah-admin-api/src/lib.rs for the backend API implementation
+ * @see /platform/crates/ah-admin-api/src/lib.rs for the backend API implementation
  */
 
 import type {

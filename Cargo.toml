@@ -42,7 +42,6 @@ members = [
   # Production logical-item and plugin protocol types are intentionally deferred
   # to the Active Proxy M2/M4 milestones.
   "crates/ah-active-proxy-bench",
-  "crates/ah-admin-api",
   # Agent abstraction layer (monolith + facades)
   "crates/ah-agents",
   # AMPA Adapter Manifest parser (Phase E.1 of AMPA v1.1)
@@ -812,7 +811,9 @@ detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev
 # live server backend. The repair tracks owned capacity separately from live
 # size, freezes parent-to-child permit transfer when the pool is marked closed,
 # and awaits the raw close of every idle entry before resetting counters.
-# `crates/ah-admin-api/tests/pool_close_pg.rs` is the real-PostgreSQL regression
+# `platform/crates/ah-admin-api/tests/pool_close_pg.rs` is the real-PostgreSQL
+# regression (the crate moved to the commercial workspace in phase 3 of the
+# parent -> platform dependency inversion; the test is unchanged)
 # and FAILS against the previous pin 166dbaa9; the pinned revision is therefore
 # a correctness floor, not a convenience. Any move back down this branch must
 # re-run that test. Branch head at the last repin:

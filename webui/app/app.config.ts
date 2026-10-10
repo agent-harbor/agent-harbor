@@ -70,7 +70,7 @@ if (process.env['QUIET_MODE'] === 'true') {
 const API_TARGET = resolveServerApiTarget();
 
 // -----------------------------------------------------------------------------
-// Admin dashboard + tenant portal backend (crates/ah-admin-api)
+// Admin dashboard + tenant portal backend (platform/crates/ah-admin-api)
 //
 // `/admin/*` and `/portal/*` are BOTH page-route prefixes in this app and API
 // prefixes on the admin backend — `/admin/tenants/:id/api-keys` is a SolidStart

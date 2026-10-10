@@ -325,7 +325,10 @@ RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_
 # `platform/` is a SEPARATE Cargo workspace with its own Cargo.lock, so
 # `cargo nextest run --workspace` from here never runs its tests even though
 # this workspace compiles its crates as cross-workspace `path` dependencies
-# (crates/ah-rest-server, crates/ah-m0-hosted-cell-check, crates/ah-m16-redteam-check).
+# (crates/ah-cli, crates/ah-m0-hosted-cell-check, crates/ah-m16-redteam-check,
+# crates/ah-rest-server — the complete path-based list, measured with
+# `grep -rn --include=Cargo.toml` over `crates/` for the relative prefix into
+# the submodule; a sweep over crate NAMES under-counts it).
 # Reaching those tests requires a second nextest invocation over its manifest,
 # which is what the `test-platform*` recipes below do.
 commercial-manifest := justfile_directory() / "platform" / "Cargo.toml"
@@ -1868,14 +1871,24 @@ test-rust-shard shard total *args: build-rust-test-binaries build-loop-driver
 # statement about not depending on separately built product BINARIES, not a
 # claim that the unit corpus is Postgres-free: `--lib` tests such as
 # `ah-local-db`'s `models::starting_point_store_tests` /
-# `session_delivery_operations::tests` and `ah-admin-api`'s
-# `request_role_pg_tests` hold real-Postgres proofs. Those follow the repo's
+# `session_delivery_operations::tests` hold real-Postgres proofs. Those follow the repo's
 # panic-not-skip discipline, so WITHOUT a DATABASE_URL they do not quietly skip
 # — they fail the shard with "must provide an ephemeral PostgreSQL". Providing
 # the cluster is the prerequisite this target owes them; the helper is also
 # fail-closed (it exits 1 when `initdb`/`pg_ctl`/`createdb`/`psql` are absent)
 # so a runner that loses its Postgres toolchain reports that instead of
 # silently proving nothing.
+#
+# That list USED to name `ah-admin-api`'s `request_role_pg_tests` as a third
+# such proof. It is no longer reachable from here at all: the crate moved to the
+# commercial workspace in phase 3 of the parent -> platform dependency
+# inversion, and `--workspace` here means THIS workspace. Its replacement is the
+# REQUIRED `commercial-platform-pg` job in .github/workflows/ci.yml, which runs
+# `just test-platform` — a whole-workspace platform run against a real server,
+# so a crate added to `platform/Cargo.toml`'s members is picked up there with no
+# further edit. Removing the mention rather than leaving it is the point: a
+# comment that claims a gate covers a fixture it cannot reach is how the
+# coverage gap survives review.
 test-rust-unit-shard shard total *args: build-rust-unit-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{RUST_TEST_UNIT_EXCLUDES}} --lib -E "{{RUST_TEST_UNIT_FILTER}}" --partition hash:{{shard}}/{{total}} {{args}}'
 
@@ -3481,7 +3494,14 @@ webui-build-static:
 # TestContext.cleanup() resets the tenant and wipes them mid-window.
 webui-build-mock:
     cargo build -p ah-rest-server --bin mock_server
-    cargo build -p ah-admin-api --bin ah-admin-api
+    # `ah-admin-api` is a member of the COMMERCIAL workspace (phase 3 of the
+    # parent -> platform dependency inversion), so it needs its own manifest.
+    # CARGO_TARGET_DIR is pinned to the directory start-servers.sh resolves —
+    # `${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/ah-admin-api` — because a
+    # second Cargo workspace otherwise writes to `platform/target` and the
+    # launcher's preflight would report the binary missing.
+    CARGO_TARGET_DIR="{{target_dir}}" cargo build \
+        --manifest-path "{{commercial-manifest}}" -p ah-admin-api --bin ah-admin-api
     cargo build -p ah-cli --bin ah
 
 # Exercise E2E harness path resolution, lock cleanup, and browser provisioning
@@ -5645,6 +5665,14 @@ test-migration-policy-pg:
 # panic-not-skip when PostgreSQL is absent, so this canonical target always
 # provisions a fresh real server before exercising the one-shot migrator and
 # the prepared, DDL-free hosted serving path.
+#
+# THREE of the four legs now cross a workspace boundary, and each `-p` that does
+# needs the commercial manifest. `ah-migrate-hosted` moved in phase 2 of the
+# parent -> platform dependency inversion and `ah-admin-api` in phase 3; a bare
+# `-p <name>` for either resolves to nothing here, so this recipe would exit
+# non-zero for a reason unrelated to the gate (or, with a different nextest
+# version, pass having run nothing). All four legs still run against the ONE
+# ephemeral server this recipe provisions.
 test-hosted-serving-split-pg:
     "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
         env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
@@ -5654,7 +5682,9 @@ test-hosted-serving-split-pg:
           cargo nextest run --manifest-path "{{commercial-manifest}}" \
             --config-file "{{commercial-nextest-config}}" --profile platform-single \
             -p ah-migrate-hosted --test migration_pg; \
-          cargo nextest run -p ah-admin-api --profile single; \
+          cargo nextest run --manifest-path "{{commercial-manifest}}" \
+            --config-file "{{commercial-nextest-config}}" --profile platform-single \
+            -p ah-admin-api; \
           cargo nextest run -p ah-rest-server --profile single \
             --test hosted_boot_pg --test hosted_rls_boot'
 

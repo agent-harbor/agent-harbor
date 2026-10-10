@@ -155,8 +155,6 @@ const LOOP_MODES_AMP_SELECTOR: &str = "package(loop-modes-e2e) & test(/_amp$/)";
 const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
-    "package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)",
-    "package(ah-admin-api) & binary(hosted_portal_pg)",
     "package(ah-cli) & binary(executor_gateway_org_lease)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
     "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
@@ -170,22 +168,39 @@ const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS: &[&str] = &[
 /// Platform selectors that must appear ONLY in the platform configs, and must
 /// NOT be added to `.config/nextest.toml`.
 ///
-/// `ah-migrate-hosted` is a member of the commercial workspace and no parent
-/// crate depends on it, so it is absent from the parent's `cargo metadata`
-/// entirely — unlike `ah-platform-api` above. A `package(...)` operator naming
-/// it in the ROOT config is not a harmless no-op: nextest refuses the whole
-/// filter expression with "no packages matched this", which was MEASURED to
-/// make every parent nextest invocation exit 96 (`cargo nextest list
-/// -p ah-hosted-catalog` went from 0 to 96 with that one line present). So this
-/// list is asserted against the two platform profiles and deliberately left out
-/// of the root expectation.
-const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_ONLY_SELECTORS: &[&str] =
-    &["(package(ah-migrate-hosted) & binary(migration_pg))"];
+/// `ah-migrate-hosted` and `ah-admin-api` are members of the commercial
+/// workspace and no parent crate depends on either, so both are absent from the
+/// parent's `cargo metadata` entirely — unlike `ah-platform-api` above. A
+/// `package(...)` operator naming one in the ROOT config is not a harmless
+/// no-op: nextest refuses the whole filter expression with "no packages matched
+/// this", which was MEASURED to make every parent nextest invocation exit 96
+/// (`cargo nextest list -p ah-hosted-catalog` went from 0 to 96 with that one
+/// line present). So this list is asserted against the two platform profiles
+/// and deliberately left out of the root expectation.
+///
+/// `ah-admin-api`'s two entries were in the ROOT list until phase 3 of the
+/// parent -> platform dependency inversion moved the crate; they are the same
+/// two strings, relocated rather than rewritten. The first names a LIBRARY test
+/// rather than a binary, which is why it is a `test(...)` selector — and why
+/// `discover_platform_pgcrypto_library_sources` exists below: the `tests/`-only
+/// platform scan cannot see the source that fixture lives in.
+const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_ONLY_SELECTORS: &[&str] = &[
+    "(package(ah-migrate-hosted) & binary(migration_pg))",
+    "package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)",
+    "package(ah-admin-api) & binary(hosted_portal_pg)",
+];
 const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES: &[&str] = &[
     // The one-shot migrator's 22 database fixtures. They live in
     // `ah-migrate-hosted` rather than `ah-platform-api`, which is why
-    // `discover_platform_pgcrypto_mutation_targets` scans two directories.
+    // `discover_platform_pgcrypto_mutation_targets` scans more than one
+    // directory.
     "migration_pg",
+    // The commercial admin/tenant-portal control plane's hosted lifecycle
+    // fixture, which arrived with the crate in phase 3 of the parent ->
+    // platform dependency inversion. Its sibling fixture is a LIBRARY test
+    // (`src/request_role_pg_tests.rs`) and so is not a binary stem at all; it
+    // is censused by `PLATFORM_PGCRYPTO_LIBRARY_SOURCES` below.
+    "hosted_portal_pg",
     "m0b_schema_security",
     "m0d_hosted_cell",
     "m10_executor_pg",
@@ -208,18 +223,15 @@ const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES: &[&str] = &[
     "ws15_share_backends_pg",
 ];
 const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
-    PgcryptoMutationTarget {
-        source: "crates/ah-admin-api/src/request_role_pg_tests.rs",
-        package: "ah-admin-api",
-        cargo_target_args: &["--lib"],
-        nextest_target: "ah-admin-api",
-    },
-    PgcryptoMutationTarget {
-        source: "crates/ah-admin-api/tests/hosted_portal_pg.rs",
-        package: "ah-admin-api",
-        cargo_target_args: &["--test", "hosted_portal_pg"],
-        nextest_target: "ah-admin-api::hosted_portal_pg",
-    },
+    // `crates/ah-admin-api/{src/request_role_pg_tests.rs,tests/hosted_portal_pg.rs}`
+    // are deliberately absent: the commercial admin/tenant-portal control plane
+    // moved to `platform/crates/ah-admin-api` in phase 3 of the parent ->
+    // platform dependency inversion, so both fixtures are PLATFORM targets now
+    // — `hosted_portal_pg` in `SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES` and
+    // `request_role_pg_tests.rs` in `PLATFORM_PGCRYPTO_LIBRARY_SOURCES`. Their
+    // two selectors moved to `SHARED_PGCRYPTO_AUTHORITY_PLATFORM_ONLY_SELECTORS`
+    // for the reason documented there: a `package()` naming a package this
+    // workspace cannot see makes nextest refuse the whole expression.
     PgcryptoMutationTarget {
         source: "crates/ah-cli/tests/executor_gateway_org_lease.rs",
         package: "ah-cli",
@@ -2357,8 +2369,14 @@ fn e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group(
         .map(|binary| (*binary).to_string())
         .collect::<BTreeSet<_>>();
     let discovered_platform_binaries = discover_platform_pgcrypto_mutation_targets(&root);
-    let mutation_target_count =
-        ROOT_PGCRYPTO_MUTATION_TARGETS.len() + discovered_platform_binaries.len();
+    let expected_platform_library_sources = PLATFORM_PGCRYPTO_LIBRARY_SOURCES
+        .iter()
+        .map(|source| (*source).to_string())
+        .collect::<BTreeSet<_>>();
+    let discovered_platform_library_sources = discover_platform_pgcrypto_library_sources(&root);
+    let mutation_target_count = ROOT_PGCRYPTO_MUTATION_TARGETS.len()
+        + discovered_platform_binaries.len()
+        + discovered_platform_library_sources.len();
     let max_threads = config
         .get("test-groups")
         .and_then(toml::Value::as_table)
@@ -2370,6 +2388,7 @@ fn e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group(
         "group={SHARED_PGCRYPTO_AUTHORITY_GROUP}\nmax_threads={max_threads:?}\n\
          root_sources={discovered_root_sources:#?}\n\
          platform_binaries={discovered_platform_binaries:#?}\n\
+         platform_library_sources={discovered_platform_library_sources:#?}\n\
          mutation_target_count={}\ndefault_filter={}\nsingle_filter={}\n",
         mutation_target_count,
         filter_for_group(&config, "default", SHARED_PGCRYPTO_AUTHORITY_GROUP),
@@ -2431,6 +2450,10 @@ fn e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group(
     assert_eq!(
         discovered_platform_binaries, expected_platform_binaries,
         "the root nextest allowlist must cover every platform integration target whose source can install or upgrade the signed-context PostgreSQL layer; {context}"
+    );
+    assert_eq!(
+        discovered_platform_library_sources, expected_platform_library_sources,
+        "the authority catalog must cover every commercial LIBRARY source that can install or upgrade the signed-context PostgreSQL layer; a fixture compiled into a crate's lib has no `binary(...)` of its own, so the `tests/`-only platform scan cannot see it; {context}"
     );
     assert_eq!(
         platform_config
@@ -2523,14 +2546,30 @@ fn e2e_signed_context_postgres_fixtures_share_one_exact_cluster_authority_group(
         1,
         "platform/.config/nextest.toml must define one shared authority override; {context}"
     );
-    assert!(
-        platform_own_authority_filters[0]
-            .lines()
-            .map(str::trim)
-            .any(|line| line == SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS[0]),
-        "platform/.config/nextest.toml must keep its platform API authority selector synchronized \
-         with the root authority selector; {context}"
-    );
+    // EVERY platform selector, not just `PLATFORM_SELECTORS[0]`. The original
+    // assertion indexed `[0]`, which is the same hole the two platform profiles
+    // in `.config/nextest-platform.toml` had before it was widened above: a
+    // selector could be added to either constant and omitted from THIS file
+    // with nothing failing. Phase 3 would have hit it — `ah-admin-api`'s two
+    // selectors are in `PLATFORM_ONLY_SELECTORS`, which `[0]` never reaches —
+    // and the platform workspace run from inside `platform/` (its own CI, and a
+    // bare `cargo nextest` there) would have raced the shared crypto executor.
+    let platform_own_filter_lines = platform_own_authority_filters[0]
+        .lines()
+        .map(str::trim)
+        .map(|line| line.strip_prefix('|').unwrap_or(line).trim())
+        .filter(|line| !line.is_empty())
+        .collect::<BTreeSet<_>>();
+    for selector in SHARED_PGCRYPTO_AUTHORITY_PLATFORM_SELECTORS
+        .iter()
+        .chain(SHARED_PGCRYPTO_AUTHORITY_PLATFORM_ONLY_SELECTORS)
+    {
+        assert!(
+            platform_own_filter_lines.contains(selector),
+            "platform/.config/nextest.toml must keep platform selector `{selector}` synchronized \
+             with the authority allowlist; {context}"
+        );
+    }
 
     for profile in ["default", "single"] {
         let profile_overrides = profile_overrides(&config, profile);
@@ -8676,20 +8715,25 @@ fn discover_root_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
 /// Scan the commercial workspace's integration-test directories for the same
 /// mutation evidence the root walk looks for.
 ///
-/// TWO directories, not one. `ah-platform-api/tests` has always been here;
+/// THREE directories, not one. `ah-platform-api/tests` has always been here;
 /// `ah-migrate-hosted/tests` joined it when the one-shot migrator's 22 database
-/// fixtures moved out of the product workspace. Had this scan stayed on one
-/// directory, the exact-set assertion above would still have PASSED — the
-/// discovered set and the expected set would simply both have lost
+/// fixtures moved out of the product workspace, and `ah-admin-api/tests` when
+/// the commercial admin/tenant-portal control plane did. Had this scan stayed
+/// on one directory, the exact-set assertion above would still have PASSED —
+/// the discovered set and the expected set would simply both have lost
 /// `migration_pg` — so a migration-bearing binary would have left the
 /// singleton-authority allowlist with no test failing. That is the precise
 /// shape of silent coverage loss this whole check exists to prevent, so the
 /// directory list is derived from nothing and must be extended by hand when a
 /// commercial crate gains `*_pg`-style integration tests.
+///
+/// It covers `tests/` ONLY, which is a second instance of the same trap one
+/// directory level down: see `discover_platform_pgcrypto_library_sources`.
 fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> {
     let test_directories = [
         root.join("platform/crates/ah-platform-api/tests"),
         root.join("platform/crates/ah-migrate-hosted/tests"),
+        root.join("platform/crates/ah-admin-api/tests"),
     ];
     let mut discovered = BTreeSet::new();
     let direct_mutation_markers = [
@@ -8735,6 +8779,98 @@ fn discover_platform_pgcrypto_mutation_targets(root: &Path) -> BTreeSet<String> 
         }
     }
     discovered
+}
+
+/// Commercial-workspace LIBRARY sources that can install or upgrade the
+/// signed-context PostgreSQL layer, as paths rather than binary stems.
+///
+/// # Why a second platform scan exists
+///
+/// `discover_platform_pgcrypto_mutation_targets` above reads `tests/`
+/// directories and yields binary stems, because an integration target maps one
+/// file to one `binary(...)` selector. A fixture compiled into a crate's
+/// LIBRARY has no binary of its own: it is only addressable as
+/// `package(...) & test(...)`, and it does not live under `tests/` at all. The
+/// `tests/`-only scan therefore cannot see one.
+///
+/// That is not hypothetical. `ah-admin-api`'s
+/// `registered_admin_tables_use_signed_request_role_transactions` lives in
+/// `src/request_role_pg_tests.rs`, and it prepares the authoritative platform
+/// security layer against a real cluster. While the crate was in the product
+/// workspace the ROOT walk found it (that walk covers `src/` via
+/// [`searchable_test_source`] and the `test`-in-filename fallback). When phase 3
+/// of the parent -> platform dependency inversion moved the crate, the root
+/// walk stopped seeing the file and the platform walk never looked at `src/` —
+/// so the discovered set and the expected set would BOTH have lost it and the
+/// exact-set assertion would have PASSED. Identical in shape to the
+/// `migration_pg` near-miss that gave the `tests/` scan its second directory,
+/// one directory level down.
+///
+/// # The entry that was already there
+///
+/// `platform/crates/ah-platform-api/src/test_support.rs` is in NO prior census
+/// and is discovered by this walk: a `pub mod` compiled unconditionally into
+/// the library (not behind `#[cfg(test)]`) that calls `PgNames::with_suffix(`
+/// and `cleanup_isolated_pg_names(`. Like
+/// `crates/ah-rest-server/tests/support/session_effect_namespaces.rs` in the
+/// root catalog, it has no nextest target of its own: its callers are the
+/// `ah-platform-api` integration binaries already in
+/// [`SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES`], so it is covered by their
+/// grouping and needs no selector of its own.
+const PLATFORM_PGCRYPTO_LIBRARY_SOURCES: &[&str] = &[
+    "platform/crates/ah-admin-api/src/request_role_pg_tests.rs",
+    "platform/crates/ah-platform-api/src/test_support.rs",
+];
+
+/// Walk `platform/crates/*/src` with the ROOT walk's marker list and the ROOT
+/// walk's notion of which part of a file is a test, and return the sources that
+/// can install the signed-context layer.
+///
+/// Deliberately the root walk's logic rather than
+/// `discover_platform_pgcrypto_mutation_targets`' shorter marker list: the
+/// shorter list is missing `HostedCellUnderTest::boot(` and `run_migration(`,
+/// so reusing it here would reintroduce the same blind spot in a new place.
+/// `tests/` paths are skipped because the scan above owns them, and skipping
+/// them is what keeps the two discovered sets disjoint.
+fn discover_platform_pgcrypto_library_sources(root: &Path) -> BTreeSet<String> {
+    let mut files = Vec::new();
+    collect_rust_files(&root.join("platform/crates"), &mut files);
+    let mutation_markers = [
+        "crypto_executor: \"ah_crypto_executor\"",
+        "PgNames::with_suffix(",
+        "HostedCellUnderTest::boot(",
+        "boot_hosted_cell(",
+        "boot_hosted_cell_in(",
+        "cleanup_isolated_pg_names(",
+        "migrate_hosted_database(",
+        "run_migration(",
+        "run_postgres_crypto_bootstrap_in(",
+        "run_postgres_migrations_in(",
+        "run_postgres_rls_layer_in(",
+        "upgrade_legacy_signed_org_context_",
+    ];
+
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let relative = normalize_path(path.strip_prefix(root).expect("file under workspace"));
+            if relative.contains("/tests/") {
+                return None;
+            }
+            let source = fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()));
+            if !mutation_markers.iter().any(|marker| source.contains(marker)) {
+                return None;
+            }
+            let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+            let searchable = searchable_test_source(&relative, &source)
+                .or_else(|| file_name.contains("test").then(|| source.clone()))?;
+            mutation_markers
+                .iter()
+                .any(|marker| searchable.contains(marker))
+                .then_some(relative)
+        })
+        .collect()
 }
 
 /// The cargo/binaries metadata the shared-authority resolutions are replayed

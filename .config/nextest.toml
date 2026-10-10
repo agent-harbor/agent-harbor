@@ -301,10 +301,19 @@ threads-required = "num-test-threads"
 # Root and platform integration tests that install the signed-context
 # PostgreSQL layer all mutate the singleton `ah_crypto_executor` membership.
 # Keep this exact allowlist aligned with the dedicated platform nextest config.
+#
+# `ah-admin-api`'s two entries were REMOVED, not dropped by oversight: the crate
+# is a member of the commercial workspace now and no crate here depends on it,
+# so it is absent from this workspace's `cargo metadata` entirely. Naming it in
+# a `package()` operator is not a harmless no-op — nextest refuses the whole
+# filter expression with "no packages matched this", which makes EVERY parent
+# nextest invocation exit 96. Its selectors live in the two platform configs and
+# in the catalog guard's platform-only list; see
+# `SHARED_PGCRYPTO_AUTHORITY_PLATFORM_ONLY_SELECTORS` in
+# crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs, which is the
+# same treatment `ah-migrate-hosted` already has and for the same reason.
 filter = '''
-  package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)
-  | package(ah-admin-api) & binary(hosted_portal_pg)
-  | package(ah-cli) & binary(executor_gateway_org_lease)
+  package(ah-cli) & binary(executor_gateway_org_lease)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
@@ -1374,9 +1383,7 @@ store-failure-output = true
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
 filter = '''
-  package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)
-  | package(ah-admin-api) & binary(hosted_portal_pg)
-  | package(ah-cli) & binary(executor_gateway_org_lease)
+  package(ah-cli) & binary(executor_gateway_org_lease)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))

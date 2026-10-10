@@ -19,7 +19,7 @@
 import { test, expect, Page } from '@playwright/test';
 import { installClipboardSpy } from '../../test-helpers/clipboard';
 
-// These tests drive the real Portal API backend (crates/ah-admin-api's portal
+// These tests drive the real Portal API backend (platform/crates/ah-admin-api's portal
 // router), which start-servers.sh boots alongside the mock REST API.
 test.describe('Tenant Creates API Key', () => {
   // Use serial mode to avoid test interference
