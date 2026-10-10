@@ -849,14 +849,6 @@ impl Server {
                 "/credentials/:id/reset",
                 post(handlers::credentials::reset_credential),
             )
-            // Blind vault-object relay (Credential-Automation M21): the open
-            // server is the target of `ah credentials sync`. Opaque ciphertext
-            // in/out, scoped to the caller's tenant; the server never decrypts.
-            .route("/vault/objects", get(handlers::vault_objects::list_objects))
-            .route(
-                "/vault/objects/:id",
-                put(handlers::vault_objects::put_object).get(handlers::vault_objects::get_object),
-            )
             // General admin-gated config reload (EX15) — reload server
             // configuration without a restart, reporting per-subsystem effects.
             // The `marketplace` subsystem re-scans the signed registry + offered
@@ -2246,6 +2238,28 @@ impl Server {
             .route("/user/preferences", put(handlers::user::update_preferences))
             // Tray-icon metrics SSE feed (M8)
             .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
+
+        // Blind vault-object relay (Credential-Automation M21): the open
+        // server is the target of `ah credentials sync`. Opaque ciphertext
+        // in/out, scoped to the caller's tenant; the server never decrypts.
+        //
+        // Open server only. On the real-hosted branch the merged
+        // `ah_platform_api::platform_router` already serves
+        // `/api/v1/vault/objects` through `ah-vault-sync`, over the signed
+        // tenant transactions of the split vault storage; mounting the product
+        // relay there as well makes axum refuse the overlapping route and
+        // every hosted boot panic.
+        let api_routes = if hosted_cell.is_none() {
+            api_routes
+                .route("/vault/objects", get(handlers::vault_objects::list_objects))
+                .route(
+                    "/vault/objects/:id",
+                    put(handlers::vault_objects::put_object)
+                        .get(handlers::vault_objects::get_object),
+                )
+        } else {
+            api_routes
+        };
 
         // Dev-only mock-push endpoint.  Mounted only when the
         // `test-mocks` Cargo feature is enabled.  The runtime guard
