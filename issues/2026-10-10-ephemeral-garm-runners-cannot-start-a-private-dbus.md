@@ -1,0 +1,83 @@
+# `test_drop_reaps_owned_dbus_and_removes_runtime` fails on every ephemeral GARM runner because the image cannot start a private D-Bus
+
+|             |                                                               |
+| ----------- | ------------------------------------------------------------- |
+| Status      | open                                                          |
+| Recorded    | 2026-10-10                                                    |
+| Observed in | agent-harbor `dev` (`4cd27fe47`), PR #649 CI                  |
+| Area        | GARM ephemeral runner image, Rust tests gate, linux_substrate |
+
+## Observed
+
+`ah-cli use_cmd::desktop::linux_substrate::tests::test_drop_reaps_owned_dbus_and_removes_runtime`
+fails whenever the `x86_64-linux` Rust shard is scheduled onto an ephemeral
+GARM runner, and passes on the persistent ones:
+
+| run                  | runner                            | pool       | result   |
+| -------------------- | --------------------------------- | ---------- | -------- |
+| #649 linux attempt 2 | a `garm-*` ephemeral guest        | ephemeral  | **FAIL** |
+| #649 linux attempt 3 | a different `garm-*` guest        | ephemeral  | **FAIL** |
+| #644 linux           | `gpu-server-001-agent-harbor-002` | persistent | pass     |
+
+The failure is the private bus refusing to come up at all:
+
+```
+start private D-Bus: private D-Bus did not publish its socket
+Caused by: managed child exited before publishing its socket: exit status: 1
+```
+
+panicking at `crates/ah-cli/src/use_cmd/desktop/linux_substrate.rs:860:14`.
+
+## This is not the tail-starvation issue
+
+It looks like the contention family recorded in
+`2026-10-09-agent-spawning-tests-starve-at-the-tail-of-a-full-run.md`, and it
+is not. Three properties separate them:
+
+- **It fails in 40-65 ms**, because the child exits immediately rather than a
+  deadline being missed.
+- **It is independent of run length.** The same test failed in a 223s shard run
+  and in a 707s one. The starving tests fail only in long runs.
+- **It is at ~28% of the suite** (position 4259-4266 of 15077), not in the last
+  1%.
+
+What correlates is the runner pool, not the load. In the same window, that
+file's own family behaved differently on the same PRs: #651's linux shard
+failed on `ah-rest-server executor::tests::pty_stream_backlog_and_live_updates_are_recorded`
+at position 10490/15077 on a PERSISTENT runner (`gpu-server-002`). Two
+different mechanisms, both presenting as "Rust tests failed".
+
+## Why it blocks everything
+
+The `Rust tests` gate is `needs: [test, commercial-platform-pg, sandbox-isolation]`
+and requires each to be `success`. `dev` requires that gate and requires
+branches to be up to date. The matrix comment on the `test` job says Linux
+shards "take any Linux x64 runner (ephemeral GARM pools or ...)", so which pool
+a shard lands on is luck -- and landing on GARM means the gate cannot pass, so
+nothing in the repository merges until a shard happens to draw a persistent
+runner.
+
+## Expected
+
+Either the ephemeral image can start a private `dbus-daemon`, or the shard does
+not run tests that need one.
+
+**Not decided.** The options are not equivalent:
+
+1. **Provision `dbus-daemon` in the GARM image.** Correct fix: the test is
+   asserting real behaviour and should keep asserting it.
+2. **Restrict the Rust shards to persistent runners by label.** Cheap, but it
+   gives up the isolation the ephemeral pool exists to provide, and the pool was
+   recently grown (10 -> 14 Linux runners), suggesting capacity is wanted.
+3. **Let the test skip when no session bus is available.** Rejected as written:
+   `sandbox-isolation` documents the project's standard directly -- the suites
+   "FAIL rather than skip when a capability is missing ... so a runner that lost
+   a capability shows up red, never as a vacuous green". A skip here would hide
+   exactly the condition this issue is about.
+
+## Reproduction
+
+Push any branch, let the `x86_64-linux` Rust shard schedule, and read the
+runner name in the job log. `garm-*` fails, `gpu-server-*` passes. The D-Bus
+log path the error names is on the runner and does not survive an ephemeral
+guest, so diagnosing further needs the image, not the run.
