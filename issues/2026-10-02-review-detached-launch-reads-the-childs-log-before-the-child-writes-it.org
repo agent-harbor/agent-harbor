@@ -279,6 +279,27 @@
   makes it the most expensive flake in the suite to work around and raises the
   value of the fix sketched above.
 
+** Still seen on 2026-10-09; not reproduced on 2026-10-10
+
+  Seen during the design-first campaign's verification (`agents` @
+  `1424a909e` plus the uncommitted M2 tree), at the same assertion (then
+  `review_detached_launch.rs:465`), this time with the log read **empty**:
+
+  ```text
+  thread 'the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id' panicked at
+  crates/ah-cli/tests/review_detached_launch.rs:465:5:
+  the child's own diagnosis has to land in its log, or a detached setup failure is unexplainable:
+  ```
+
+  It failed in 2 of 5 focused runs
+  (`cargo nextest run -p ah-cli --profile single -E "binary(daemon_reconnect) | binary(review_detached_launch)"`)
+  and in the full `just test-rust-package ah-cli` run of the same tree, on a
+  host busy with other campaign work. At `00392256b` (a local commit, rebased before push as `a4a1f48d4`; 2026-10-10, after
+  `f0ab6ab21` reworked `ah review`'s reviewers), on an otherwise idle host, 6
+  focused runs of the same two binaries passed; consistent with the idle-host
+  rate above, not evidence that the race is gone. The assertion is now
+  `review_detached_launch.rs:494`.
+
 * Related
 
   - `milestones/2026-09-26-Agent-Notification-Channel.milestones.org` — the
