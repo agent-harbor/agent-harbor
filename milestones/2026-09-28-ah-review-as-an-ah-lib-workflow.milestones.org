@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 is done: `ah review changes|codebase` is the ah-lib loop ah-lib/loops/review-fan-out.ts, run as a daemon-backed workflow task whose reviewers it launches through the orchestration SDK (no review-specific plumbing command remains); a project overrides it with loops/review-fan-out.mjs in an ah-lib overlay the operator names (--ah-lib-overlay) or trusts (AH_REVIEW_TRUST_PROJECT_LOOP=1 for the repository's .ah/ah-lib-overlay), and a reviewed repository can run no code through it unasked; the Rust loop body is gone (crates/ah-cli/tests/review_is_a_workflow.rs). The conformance suite passes 7 of 7 against it (`just test-rust-package review-conformance`, AH_REVIEW_CONFORMANCE_REQUIRE_COW=1 on hosts with the ZFS dataset and privileged snapshots daemon). Start M3: give the loop-mode matrix an isolated-working-copy scenario (tests/loop-modes/review_isolated.rs) that fails when collection is removed — now a one-place mutation, `collectBranches` in ah-lib/loops/review-isolation.ts. No CI lane runs the conformance suite on Linux yet.
-  :last_updated: 2026-10-09
-  :current_milestone: M3
+  :next_steps: None; the plan is complete. `ah review` is the ah-lib loop ah-lib/loops/review-fan-out.ts (M2), held to the M1 conformance suite, and the loop-mode matrix reviews in an isolated working copy (M3: tests/e2e-tests/loop-modes/tests/review_isolated.rs, `ah review codebase --working-copy worktree` under the real claude CLI, red when collectBranches is removed). Context, not open work: the matrix runs in CI only on the Windows lane (test-rust-windows; the Linux and macOS lanes run --lib only, which is the repository's CI design), and `agents` runs no CI by policy, so the case's first Windows execution is the agents-to-dev promotion pull request; M3 records what was checked statically for Windows and the two portability fixes it made.
+  :last_updated: 2026-10-10
+  :current_milestone: M3 (completed; all milestones complete)
   :executive_summary: Finishes the M8-M11 ah-lib migration by moving `ah review`'s reviewer-driving loop out of Rust, which is the last such loop still implemented twice and which had already drifted -- losing reviewer branch collection -- exactly as the spec warns a second implementation will.
   :END:
 
@@ -38,7 +38,8 @@
   - *They are the loops the matrix tests.* The loop-mode matrix "reviews IN PLACE", so
     the Rust isolated path is exercised by neither the matrix nor
     =ah-lib/tests/milestone-review-isolation.test.ts=, which covers the TypeScript loop.
-    That is why the missing fetch shipped unnoticed.
+    That is why the missing fetch shipped unnoticed. (M3 below gave the matrix an
+    isolated-workspace case that fails without collection.)
   - *The example set is the design.* review-fan-out is deliberately in
     =ah-lib/loops/=; a second divergent implementation of an existing example inverts
     the argument the set rests on.
@@ -78,19 +79,33 @@
     production =AH_CLAUDE_BINARY= override, which sits below whichever loop body
     launches it. No LLM provider is contacted.
 
-    - test_name: test_the_conformance_suite_passes_against_the_rust_implementation
-      description: Establishes the baseline. Fails if the suite encodes behaviour the shipped command does not have, which would otherwise be discovered as a "regression" during migration
-      status: passing 2026-10-09; 7 of 7 cases (in-place, worktree x5, cow-overlay on ZFS). Retired in M2 with its subject, the Rust loop body; this result is the baseline the ah-lib loop was held to (see M2, "What happened to the Rust baseline")
-      file: tests/e2e-tests/review-conformance/mod.rs
-      vacuity_guard: Each case asserts every requested reviewer actually ran (agent traces, each reporting reviewer launched exactly once) and that each scripted commit moved the reviewer's HEAD before asserting where that commit ended up; the cow-overlay case additionally asserts the reviewer's object store differs from the caller's, so it cannot silently degrade into a shared-store run, and the detached-HEAD case asserts its reviewer started on a branch and finished off it
-      allowed_mocks: The reviewer agent binary only (scripted, deterministic). Launcher, recorder, workspace providers (git worktree, ZFS through the privileged snapshots daemon), schema gate, collection, coordinator merge, teardown, session registrar and report are the shipped ones
-
     - test_name: test_the_suite_covers_an_isolated_working_copy
       description: A cow-overlay or worktree run is included and asserts a reviewer's commit reaches the caller. Fails if the suite only ever reviews in place, which is the blind spot that hid the branch loss
       status: passing 2026-10-09; runs the two collection-dependent cases, worktree detached-HEAD and cow-overlay (ZFS) — against the Rust loop body in M1, against the ah-lib loop since M2
       file: tests/e2e-tests/review-conformance/mod.rs
       falsifying_mutation: Replacing the collect_reviewer_branches call in crates/ah-cli/src/review.rs with an empty ReviewCollectionReport turned both tests red. With ZFS: on the detached-HEAD worktree case ("security's commit ... is in the caller's object store but no branch reaches it", "... was not merged into ah-review/<run-id>" -- while the run itself exited 0, the silent loss) and on the cow-overlay case ("... is not in the caller's repository at all", "ah-review/<run-id> was not created"). With the ZFS dataset hidden (AH_ZFS_TEST_DATASET=nonexistent_pool/none, cow-overlay recorded as a skip) both tests stayed red on the detached-HEAD case, so collection is guarded on hosts without ZFS. Restored byte-identically (sha256 checked)
       negative_control: The four attached-commit worktree cases pass with and without the collection step, as they must -- a worktree shares the caller's refs -- so the two failures under the mutation are attributable to collection and not to the fixture
+
+    *Retired entry, kept as the record of M1's baseline.* M1 was verified by a
+    second test, =test_the_conformance_suite_passes_against_the_rust_implementation=
+    (=tests/e2e-tests/review-conformance/mod.rs=, as of =087c4aa28=), which
+    established the baseline: it failed if the suite encoded behaviour the
+    shipped command did not have, which would otherwise have been discovered as a
+    "regression" during migration. It passed on 2026-10-09, 7 of 7 cases
+    (in-place, worktree x5, cow-overlay on ZFS). Vacuity guard: each case
+    asserted every requested reviewer actually ran (agent traces, each reporting
+    reviewer launched exactly once) and that each scripted commit moved the
+    reviewer's HEAD before asserting where that commit ended up; the cow-overlay
+    case additionally asserted the reviewer's object store differed from the
+    caller's, and the detached-HEAD case that its reviewer started on a branch
+    and finished off it. Allowed mocks: the reviewer agent binary only;
+    launcher, recorder, workspace providers, schema gate, collection,
+    coordinator merge, teardown, session registrar and report were the shipped
+    ones. M2 deleted its subject, the Rust loop body, and the test with it
+    (=26654a5f3=); it is no longer a live verification pointer, because no test
+    of that name exists to run. The same catalogue, unchanged, is what
+    =test_the_conformance_suite_passes_against_the_ah_lib_loop= (M2) runs now
+    (see M2, "What happened to the Rust baseline").
 
 *** Implementation Details
     No Rust behaviour change was needed. The immediate fix the plan refers to had
@@ -558,25 +573,38 @@
     - crates/ah-cli/src/review/mod.rs - =ah review= argument parsing and subcommand dispatch
     - crates/ah-cli/src/review/dispatch.rs - Resolution, trust decision, launch envelope, run plan, the daemon-backed hand-off
     - crates/ah-cli/src/review/run.rs - The run's record: registration, the loop's event channel, settlement
-    - crates/ah-cli/src/review/merge.rs, conflict.rs, resolver.rs - =ah review merge=, its submodule guard and the SDK-launched =--loop smart= resolver
+    - crates/ah-cli/src/review/merge.rs - =ah review merge= and its submodule guard
+    - crates/ah-cli/src/review/conflict.rs - The =--loop rigid|smart|agentic= axis for the coordinator merge
+    - crates/ah-cli/src/review/resolver.rs - The SDK-launched =--loop smart= resolver
     - crates/ah-cli/src/review/cleanup.rs - =ah review cleanup= / =cleanup-orphans=, the lifetime rule and content invariant
-    - crates/ah-cli/src/review/invocation.rs, subject.rs, record.rs - Shared resolution, the reviewed subject, the phase ledger
+    - crates/ah-cli/src/review/invocation.rs - Shared resolution
+    - crates/ah-cli/src/review/subject.rs - The reviewed subject
+    - crates/ah-cli/src/review/record.rs - The phase ledger
     - crates/ah-cli/src/exec_cmd.rs - =for_workflow=, =with_sub_session_launch=, =with_daemon_from_this_build=, =@exec-script=, =without_repository_scripts=
     - crates/ah-cli/src/session_watch.rs - =ah session watch=
     - crates/ah-rest-api-contract/src/types.rs - =SubSessionLaunchEnvelope=, =SubSessionSupervisor=
     - crates/ah-rest-server/src/sub_session_workspace.rs - Spawn workspaces and launch labels
-    - crates/ah-rest-server/src/handlers/sdk.rs, executor.rs, placement.rs - Spawn handling, provisioning, envelope storage
+    - crates/ah-rest-server/src/handlers/sdk.rs - Spawn handling
+    - crates/ah-rest-server/src/executor.rs - Provisioning and the per-launch envelope read
+    - crates/ah-rest-server/src/placement.rs - Where a spawned session is placed, and its placement record
     - ah-lib/workflows/review.ts - The router
     - ah-lib/loops/review-fan-out.ts - The loop, its policy and the project-override entry
     - ah-lib/loops/review-isolation.ts - The fan-out core shared with =ah implement=: reviewer sessions, concurrency, collection, manifest, archive
-    - ah-lib/loops/review-gates.ts, review-prompts.ts - Report gates and reviewer prompts
-    - ah-lib/tests/review-sdk-double.ts, review-fan-out.test.ts, review-fan-out-override.test.ts, review-collection.test.ts, review-gates.test.ts, review-prompts.test.ts - The loop's tests
+    - ah-lib/loops/review-gates.ts - Report gates
+    - ah-lib/loops/review-prompts.ts - Reviewer prompts
+    - ah-lib/tests/review-sdk-double.ts - The loop tests' SDK double
+    - ah-lib/tests/review-fan-out.test.ts - The loop's tests
+    - ah-lib/tests/review-fan-out-override.test.ts - Project-loop override tests
+    - ah-lib/tests/review-collection.test.ts - Collection tests
+    - ah-lib/tests/review-gates.test.ts - Gate tests
+    - ah-lib/tests/review-prompts.test.ts - Prompt tests
     - crates/ah-cli/tests/review_is_a_workflow.rs - The guard, and the untrusted-repository test
-    - tests/e2e-tests/review-conformance/subject.rs, run.rs - =ah_lib_loop()=, the precondition probe, each run's own daemon
+    - tests/e2e-tests/review-conformance/subject.rs - =ah_lib_loop()= and the precondition probe
+    - tests/e2e-tests/review-conformance/run.rs - Each run's own daemon
 
 ** M3: The loop-mode matrix covers isolated review
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :complexity: small
    :END:
@@ -586,12 +614,169 @@
     invisible to it. Close that.
 
 *** Deliverables
-    - [ ] At least one matrix scenario names =--working-copy= and asserts collected
-      reviewer work
-    - [ ] The scenario runs in CI on the platforms the matrix already covers
+    - [X] At least one matrix scenario names =--working-copy= and asserts collected
+      reviewer work — =tests/e2e-tests/loop-modes/scenarios/review-isolated.yaml=,
+      driven by =tests/e2e-tests/loop-modes/tests/review_isolated.rs= as
+      =ah review codebase --working-copy worktree=
+    - [X] The scenario runs in CI on the platforms the matrix already covers — it
+      is a test target of =loop-modes-e2e= and needs nothing the rest of the
+      matrix does not (a worktree needs only git), so every runner that runs the
+      matrix runs it; see "Where it runs in CI" for which runner that is
 
 *** Verification
+    Determinism: only the LLM provider is mocked (=llm-api-proxy test-server=
+    with the scenario), as for every matrix case; the =ah= binary, the ah-lib
+    review loop, the daemon that provisions the worktree and launches the
+    reviewer, the real =claude= CLI and its Bash tool, the report gates,
+    collection, =ah review merge= and =ah review cleanup= are the shipped ones.
+
     - test_name: test_the_matrix_exercises_an_isolated_working_copy
       description: A matrix case runs with an isolated working copy and fails if a reviewer's commit does not reach the caller. Mutation control: removing the collection step must turn this case red
-      status: pending
-      file: tests/loop-modes/review_isolated.rs
+      status: passing 2026-10-10 on Linux, under =claude=: alone, through =just test-rust-single test_the_matrix_exercises_an_isolated_working_copy= (1 passed), and in =just test-loop-modes= (120 of 120, 0 skipped, on =a765c990d= plus this change). Red under both collection mutations below and green again once restored
+      file: tests/e2e-tests/loop-modes/tests/review_isolated.rs
+      vacuity_guard: The reviewer's commit command prints the commit it made, whether HEAD was left detached and the git dir it committed through; the agent sends that back upstream as its tool result, and the case reads it off the mock's request log and requires =head=detached=, a linked worktree's git dir (=…/worktrees/…=), the commit present in the caller's object store with the reviewed commit as its parent, the run's own tally (=1 reviewers, 1 passed, 0 failed=), the fix absent from the caller's working tree and the caller's HEAD and branch unmoved. So a reviewer that did not run, ran in the caller's checkout, or committed on its attached task branch (which a worktree would "collect" by itself) fails the case by name instead of passing it
+      falsifying_mutation: Run 2026-10-10 by the implementation and again by its review (on the Windows-portable scenario), each mutation restored byte-identically (sha256 checked) and the case green again afterwards. (1) The call site: =collectBranches(...)= in =runReviewFanOut= (=ah-lib/loops/review-fan-out.ts=) replaced by an empty =CollectionReport=. (2) The step itself: =collectBranches= in =ah-lib/loops/review-isolation.ts= returns its empty report before looking at any target. Under both the run still exited 0 and reported =1 reviewers, 1 passed, 0 failed= -- the silent loss -- and the case failed with "the architecture reviewer's commit <sha> is in the caller's object store but no branch reaches it: the run did not collect the reviewer's work from its isolated workspace". The premise checks (detached HEAD, linked worktree, commit in the shared object store) passed under both, so the failure is collection's and not the fixture's
+      allowed_mocks: The LLM provider only (=llm-api-proxy test-server=, scenario =review-isolated.yaml=)
+
+*** Implementation Details
+    **Where the matrix is.** The plan named =tests/loop-modes/=; the loop-mode
+    matrix lives in the =loop-modes-e2e= package at =tests/e2e-tests/loop-modes/=,
+    so the case is =tests/e2e-tests/loop-modes/tests/review_isolated.rs= with its
+    scenario beside the others in =scenarios/review-isolated.yaml=. Cargo
+    discovers the test target by itself (the package declares no
+    =[[test]]= list), so every path that runs the package runs it:
+    =just test-loop-modes= (=cargo nextest run -p loop-modes-e2e=), the
+    workspace recipes, and the package-wide =loop-modes-e2e= nextest override in
+    =.config/nextest.toml= (test group and the 8-period slow-timeout), which the
+    case falls under without a rule of its own. No Justfile or nextest change was
+    needed; the run reports 119 tests where it reported 118.
+
+    **The case.** =ah review codebase --agent claude --reviewers architecture
+    --working-copy worktree --no-sandbox --no-detach --path src --output-dir
+    <outside the repo>= over a seeded one-file repository, the real =claude= CLI
+    answering a mocked provider. The scripted reviewer detaches HEAD, writes and
+    commits =src/review_fix_architecture.rs= through Claude Code's own Bash tool
+    (=runCmd=), then writes its report the same way. Every step is a shell
+    command rather than an =agentEdits= write, because the mock resolves a
+    relative edit path against the CALLER's checkout (=workspace_root=) while
+    this reviewer works in a worktree the daemon provisioned elsewhere — and the
+    report path the prompt names is relative to that worktree.
+
+    **Why it is sensitive to collection.** A worktree shares the caller's object
+    store and refs, so an attached commit is on the reviewer's task branch — a
+    caller branch — the moment it is made, and a naive worktree case passes with
+    collection deleted (M1's negative control). Detaching first, as M1's
+    conformance case does with a scripted agent, leaves the task branch at the
+    base commit and the fix reachable only from the worktree's HEAD; the run's
+    =collectBranches= (=git fetch <worktree> HEAD:refs/heads/<task branch>=) is
+    then the only thing that puts it on a branch before =ah review cleanup=
+    releases the worktree. The case asserts the commit is reachable from
+    =refs/heads=, merged into =ah-review/<run-id>= with the fix's exact content,
+    absent from the caller's working tree, and the caller's HEAD and branch
+    unmoved; and, before any of that, the premise (detached, in a linked
+    worktree, commit in the shared store on top of the reviewed commit) from the
+    reviewer's own tool output in the request log.
+
+    **Which agents.** The case runs under =claude=, which is provisioned on
+    every runner that runs the matrix (=repro.nim= =claude-code >=2.1=). The
+    driver (=drive_review_isolated(agent)=) is written per agent like every
+    =loop_modes.rs= driver, but no other column is claimed: the commit has to be
+    made through the agent's shell tool inside a worktree whose git dir lives
+    under the CALLER's =.git/worktrees/=, outside the agent's working
+    directory, which a sandboxing agent (codex's workspace-write policy) may
+    refuse, and none of the other four has been run through it.
+
+    **Where it runs in CI.** The loop-mode matrix runs in exactly one CI lane:
+    =test-rust-windows= in =.github/workflows/ci.yml= (Windows x64, three
+    shards), whose "Run Rust tests" step is =dev-exec just test-rust-shard
+    <shard> 3= — =cargo nextest run --workspace= minus
+    =RUST_TEST_EXCLUDES_WINDOWS= (=unified-e2e=, =cgroup-enforcement-tests=; not
+    =loop-modes-e2e=), after =just build-rust-test-binaries=, which on Windows
+    builds =ah-cli= and =llm-api-proxy= (=CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS=),
+    the two binaries whose absence would make the case skip. The Linux and macOS
+    =test= lanes run =just test-rust-unit-shard= (=--lib= only), so they run no
+    test of =loop-modes-e2e= at all, this case included; that is the matrix's
+    existing coverage, not a choice made here. Nothing in the case depends on the
+    platform beyond git and the agent: no copy-on-write filesystem, no snapshots
+    daemon, no sandbox.
+
+    **Windows.** The case runs (it does not skip) wherever =ah=, =llm-api-proxy=
+    and =claude= are present, and on the Windows lane all three are: the two
+    binaries are built by the lane itself (above), and =claude= is provisioned by
+    =repro.nim= (=claude-code >=2.1=, in the package list =env.ps1= hard-fails
+    without). A skip would be recorded through =ci-skip-tracker=, not passed.
+    Its shell steps run through Claude Code's Bash tool, which on Windows is
+    Git Bash — the same tool, with the same =git add && git commit= shape, that
+    =review-harness='s =review-recording-cleanup-success.yaml= drives on that
+    lane. Reviewing the case for Windows found two things a Linux run could
+    not show, both fixed before landing: (1) the loop names the report path
+    with Node's =path.join=, so on Windows it is =target\ah-review\…=, which a
+    POSIX =dirname= need not split; the report step now normalises =\= to =/=
+    before creating the directory and writing the file; (2) the evidence
+    parser took =git-dir== up to the first space, which a Windows profile
+    path can contain; it now takes the rest of the line (=git-dir== is printed
+    last). The worktree's git dir lying outside the agent's working directory
+    is not a Windows concern for =claude= (=--no-sandbox=, and Git Bash reads
+    =C:/…= paths). No Windows host was reachable to run it by hand from the
+    Linux workstation this was verified on, and =agents= runs no CI by policy
+    (=metacraft-dev-guidelines/policies/branching-policy.md=, "=agents= Has No
+    CI: Local Gates Only"); the case's first Windows execution is the lane's
+    run on the =agents-to-dev= promotion pull request that carries it. For
+    the record, of the 60 most recent =CI= runs (2026-09-29 to 2026-10-09) none
+    carried a =test-rust-windows= shard to its test step — every shard was
+    cancelled, still queued, or (run =37357015580=) failed in =yarn install=
+    on =getaddrinfo ENOTFOUND registry.yarnpkg.com= — so no loop-mode case has
+    a recent Windows result; that is the lane's state, not this case's.
+
+    **A launch race found on the way, and fixed.** One verification run of
+    =review-conformance= failed one case (=worktree-one-at-a-time-with-a-clean-reviewer=:
+    "architecture's session … ended (failed) before its workspace was ready";
+    the next three runs passed). Its kept daemon log named the cause: "refusing
+    to launch session … the session names launch slot architecture, but its
+    task has no launch envelope". =DatabaseSessionStore::insert_session_for_team=
+    publishes a new session to its cache before it writes the durable row, and
+    the executor claims queued sessions from that cache (=list_sessions= merges
+    it in for exactly that window), but =TaskExecutor::task_launch_context=
+    looked the session's task up only in the durable row — so a session claimed
+    in the window had "no task", hence no envelope: refused at random when it
+    named a slot, and launched with the launcher defaults (sandbox off) when it
+    named none, against M2's fail-closed rule. The task id now falls back to the
+    cache's own binding (=DatabaseSessionStore::cached_task_binding=) while the
+    row is not yet visible. Regression test:
+    =executor::tests::a_session_claimed_before_its_row_is_written_launches_under_its_tasks_envelope=
+    (=crates/ah-rest-server/src/executor.rs=) publishes a slotted and a
+    slot-less session of an enveloped task to the cache only, and requires both
+    to get the envelope's plan; with the fallback reverted it fails with the
+    production error, restored it passes (sha256 checked).
+
+    Verified 2026-10-10 on the final tree (=a765c990d= plus this change), all
+    through the =just= recipes in the Nix dev shell: the case alone
+    (=just test-rust-single=, 1 passed, no skip recorded);
+    =just test-loop-modes= 120 of 120, 0 skipped (one unrelated retry:
+    =loop_mode_design_fanout_amp=, "width 3: previews/editorial/refined.txt is
+    missing", passed on its second try); =review-conformance= 2 of 2 (7
+    cases, =AH_REVIEW_CONFORMANCE_REQUIRE_COW=1=); =review-harness= 18 of 18;
+    =just test-ah-lib= 347 (30 files); workspace clippy as the pre-commit hook
+    runs it (=--all-targets --all-features -D warnings=) clean; prek clean on
+    the changed files; =ah lint --check-tests --check-paths --status-gate=
+    clean on this file. Two package runs have failures that are not this
+    change's — each failing test was re-run on a clean checkout of
+    =origin/agents= (=a765c990d=) and failed there identically:
+    =ah-rest-server= 2181 of 2203 (9 skipped), the 22 failures all in
+    =hosted_boot_pg= and =hosted_rls_boot=, where the hosted router panics at
+    boot with "Overlapping method route. Handler for =GET
+    /api/v1/vault/objects/:id= already exists" (the open server's vault-object
+    relay from =025a2f76f= collides with =ah-vault-sync='s own route on hosted
+    boot); =ah-cli= 3779 of 3783 (17 skipped), failing
+    =scenario_task_follow_up_append=,
+    =integration_test_dirty_starting_point_preserves_staged_changes=,
+    =e2e_login_enrolls_machine_without_ah_enroll= and
+    =e2e_revoked_auto_executor_re_enrolls_as_same_row=.
+
+*** Key Source Files
+    - tests/e2e-tests/loop-modes/tests/review_isolated.rs - The isolated-review matrix case and its premise and collection assertions
+    - tests/e2e-tests/loop-modes/scenarios/review-isolated.yaml - The mocked provider: a worktree reviewer that commits on a detached HEAD and reports it
+    - ah-lib/loops/review-isolation.ts - =collectBranches=, the step the case guards
+    - ah-lib/loops/review-fan-out.ts - The loop that calls it before the merge and teardown
+    - crates/ah-rest-server/src/executor.rs - =task_launch_context=: a session's task (and launch envelope) during the create window
+    - crates/ah-rest-server/src/models.rs - =DatabaseSessionStore::cached_task_binding=

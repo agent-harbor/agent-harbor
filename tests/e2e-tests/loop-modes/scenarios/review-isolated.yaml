@@ -1,0 +1,118 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `ah review codebase --working-copy worktree`: one reviewer, in a workspace of
+# its own, that fixes what it finds and COMMITS ON A DETACHED HEAD.
+#
+# The matrix used to review only IN PLACE, and an in-place reviewer commits
+# straight onto the caller's branch, so nothing it did could tell a run that
+# collects reviewer work from one that does not. That is how `ah review` shipped
+# without branch collection
+# (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.org`).
+#
+# A worktree on its own does not close that gap either: it shares the caller's
+# object store AND refs, so a commit made on the reviewer's attached task branch
+# is on a caller branch the moment it is made, collected or not. Detaching HEAD
+# before committing is what makes the case sensitive to collection: the task
+# branch stays at the base commit, and the only thing that can put the fix on a
+# caller branch is the run collecting the reviewer's HEAD
+# (`collectBranches` in `ah-lib/loops/review-isolation.ts`:
+# `git fetch <workspace> HEAD:refs/heads/<task branch>`). The M1 conformance
+# suite pins the same contract with a scripted agent
+# (`tests/e2e-tests/review-conformance/cases.rs`,
+# `worktree-reviewer-commits-on-a-detached-head`); this is the same shape with
+# the REAL agent CLI below the loop.
+#
+# Every step runs through the agent's own shell tool (`runCmd`), never through
+# `agentEdits`: the mock resolves a relative edit path against the CALLER's
+# checkout (`--scenario-define workspace_root=<repo>`), while this reviewer
+# works in a worktree elsewhere — a scripted edit would land in the caller's
+# tree, which is the opposite of what the case is about. A shell command runs
+# in the agent's own working directory, which is the worktree the daemon
+# provisioned for it.
+#
+# The commit command ends by printing what it did — the commit, whether HEAD
+# was left detached, and the git dir it committed through — and the agent sends
+# that output back upstream as the tool result. The test reads it off the
+# request log: that is how it learns which commit the reviewer made, and how it
+# checks the premise (the reviewer really was isolated, really did detach)
+# rather than assuming it.
+#
+# Turn accounting and round boundaries as in
+# `tests/e2e-tests/review-harness/scenarios/review-recording-cleanup-success.yaml`.
+
+name: review-isolated
+description: an isolated (worktree) reviewer commits its fix on a detached HEAD, and the run must collect it
+
+server:
+  mode: mock
+  roles:
+    # The first anchor is unique to the architecture reviewer's role file
+    # (`ah-lib/review-agents/`), the second is emitted by the review command
+    # itself (`dynamicPromptContext`, `ah-lib/loops/review-prompts.ts`).
+    architecture_reviewer:
+      promptContains:
+        - 'TOPIC: ARCHITECTURE / LAYERING / MODULE BOUNDARIES'
+        - '# REVIEW INVOCATION CONTEXT'
+
+timeline:
+  - role: architecture_reviewer
+    userInputs:
+      - relativeTime: 0
+        input: 'TOPIC: ARCHITECTURE / LAYERING / MODULE BOUNDARIES'
+
+  # Round 1 — the fix, committed after detaching HEAD from the task branch the
+  # workspace was prepared on. Only the edited path is staged: the workspace
+  # also holds the run's own `target/ah-review/` report directory.
+  - role: architecture_reviewer
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: architecture-fix-commit
+      args:
+        command: >-
+          git checkout -q --detach &&
+          echo "// Layering fix committed on a detached HEAD by the architecture reviewer." > src/review_fix_architecture.rs &&
+          git add -- src/review_fix_architecture.rs &&
+          git commit -q -m "review(architecture): isolated loop-mode fix" &&
+          if git symbolic-ref -q HEAD >/dev/null; then head_state=attached; else head_state=detached; fi &&
+          echo "loop-mode-reviewer-commit=$(git rev-parse HEAD) head=$head_state git-dir=$(git rev-parse --absolute-git-dir)"
+        description: 'Commit the architecture fix'
+      result: 'committed'
+      status: ok
+
+  - role: architecture_reviewer
+    llmResponse: []
+    _meta:
+      toolRoundBoundaryFor: [claude]
+
+  # Round 2 — the report, naming the fix that is now a real commit beyond the
+  # reviewer's base (the fix-without-commit and hallucination gates both read
+  # `<base>..HEAD`). Written relative to the agent's own working directory,
+  # because the prompt names it relative to the reviewer's workspace.
+  #
+  # The loop composes that path with Node's `path.join`, so on Windows it
+  # arrives as `target\ah-review\<run-id>\ah-review-architecture.json`, and
+  # Claude Code's Bash tool there is Git Bash, a POSIX shell whose tools are not
+  # obliged to read `\` as a separator: a `dirname` that does not would answer
+  # `.`, create nothing, and the redirect would fail on a directory that does
+  # not exist. Normalising the separators to `/` first (which Git Bash and
+  # Windows both accept) makes one command correct on every platform the
+  # matrix runs on, rather than relying on how one shell splits a path.
+  - role: architecture_reviewer
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: architecture-report
+      args:
+        command: >-
+          report=$(printf '%s' '${prompt_between:the prompt variable `|`.}' | tr '\\' '/') &&
+          mkdir -p "$(dirname "$report")" &&
+          printf '%s\n' '{"summary": "Moved the layering fix into its own module.", "fixes_applied": [{"path": "src/review_fix_architecture.rs", "description": "Isolate the layering fix in its own module.", "verification": "Committed and inspected with git show."}], "blocking_issues": [], "warnings": [], "verdict": "pass"}' > "$report"
+        description: 'Write the review report'
+      result: 'written'
+      status: ok
+
+  - role: architecture_reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'Committed the layering fix and wrote the report.'
