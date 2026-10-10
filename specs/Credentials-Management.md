@@ -107,7 +107,7 @@ Credentials can be optionally encrypted at rest using AES-256-GCM:
 
 - **Default behavior**: Credentials stored in plaintext for immediate access
 - **Optional encryption**: Users can enable encryption with a passphrase
-- **Master key derivation**: PBKDF2 from user-provided passphrase when encryption enabled
+- **Master key derivation**: Argon2id from user-provided passphrase when encryption enabled (defaults ≥ 64 MiB memory, ≥ 3 iterations, parallelism 1, tuned to ≈ 1 s; parameters stored with the encrypted blob so costs can be raised over time). See `Platform-Login-and-Credential-Sync.md` §"Two-Secret Key Derivation".
 - **Interactive unlock**: Encrypted credentials require passphrase entry on first use per session
 - **File format**: Plain JSON by default, encrypted JSON with authentication tags when enabled
 - **Key rotation**: Support for credential re-encryption with new keys
@@ -1043,7 +1043,7 @@ Recommendations:
 - **Default storage**: Credentials stored in plaintext for immediate access without unlock
 - **Per-account encryption**: Individual accounts can be encrypted while others remain accessible
 - **Selective security**: Encrypt only sensitive accounts (e.g., production, company accounts)
-- **Master key management**: PBKDF2-derived keys with configurable rounds per encrypted account
+- **Master key management**: Argon2id-derived keys with configurable cost parameters (memory/iterations/parallelism) per encrypted account
 - **Interactive unlock**: Encrypted accounts require passphrase entry on first use per session
 - **Key rotation**: Support for credential re-encryption with new keys for individual accounts
 - **Memory safety**: Credentials decrypted only in memory where possible and zeroed after use.
@@ -1113,8 +1113,11 @@ storage-path = "credentials"
 
 # Global encryption defaults (optional)
 encryption-enabled = false  # Default encryption for new accounts
-encryption-cipher = "aes-256-gcm"  # Default cipher for encryption
-pbkdf2-iterations = 100000
+encryption-cipher = "xchacha20-poly1305"  # Default committing AEAD (aes-256-gcm supported where AES-NI is guaranteed)
+# Argon2id KDF cost parameters
+argon2-memory-kib = 65536   # 64 MiB
+argon2-iterations = 3
+argon2-parallelism = 1
 
 # Auto-verification settings
 auto-verify-interval = "24h"  # Check credential validity periodically
