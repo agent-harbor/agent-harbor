@@ -404,6 +404,16 @@
       status: passing 2026-10-09
       file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
 
+    - test_name: test_a_request_left_undelivered_by_a_stopped_server_is_delivered_once_after_restart
+      description: A server stops after committing four requests and before delivering them (a Telegram request never sent, a tray request never fed, a relay copy never sent, and a Telegram send claimed and interrupted). After a restart the recovery sweep sends the first and third to the chat once each and puts the second on the tray's feed once; the interrupted one is not sent again and is recorded failed with the reason, still pending at its link; racing sweeps and a later pass deliver nothing twice. Fails without the recovery sweep, which leaves every request undelivered for good
+      status: passing 2026-10-10
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_feedback_channel_delivery_is_claimed_and_recorded_once
+      description: The delivery state machine's compare-and-set transitions -- a second claim, a record without the claim's lease, a take-over of a live claim and a second settlement of an expired one are all refused, and the cross-tenant backlog lists exactly the unfinished deliveries. Fails if two deliverers can both claim a send, which is how a request reaches a chat twice
+      status: passing 2026-10-10
+      file: crates/ah-local-db/src/models.rs
+
     - test_name: test_the_tray_announces_an_annotated_request_instead_of_flattening_it
       description: An annotated request delivered to the tray is announced with a link to a surface that can serve it, and the tray's feed shows both the announcement and its retraction. Fails if the lightweight surface degrades the request silently, which is the failure the symmetry rule exists to prevent
       status: passing 2026-10-09
@@ -530,23 +540,56 @@
     =migration_checksums.sha384=. =public-repo/api/openapi.json= was
     regenerated (new channel schemas and the =origin= / =delivery= fields).
 
+    Delivery survives a restart. The request row is committed before it is
+    delivered, so a server that stopped in between used to leave it pending
+    with no delivery and nothing that would ever deliver it. Delivery is now a
+    durable state machine on the row (=feedback_requests.delivery_state=:
+    =pending= → =in_flight= → =done=, with =delivery_lease_until= in database
+    time as the claim's lease and token). Delivering to an Agent Harbor
+    surface is one conditional write; a third-party send is claimed before it
+    starts, and only the claim's holder records the outcome
+    (=FeedbackRequestStore::claim_channel_delivery= /
+    =record_channel_delivery=). =feedback_channels::recover_undelivered=,
+    started after bind and every 30 s (=spawn_delivery_recovery=, a legacy
+    global supervisor: it does not run real-hosted, where the worker role is
+    not granted =feedback_requests=), lists the unfinished deliveries across
+    tenants (=list_delivery_backlog=) and finishes them: a request never
+    attempted (older than a 30 s grace) is delivered exactly as its creator
+    would have; a claim whose 10 min lease expired is an interrupted send of
+    unknown outcome, re-sent under the same idempotency key
+    (=ah-feedback:<id>:<channel>= as the message id) only on a channel whose
+    sends are idempotent (=CommunicationChannel::idempotent_sends=, which no
+    built-in transport claims), and otherwise recorded =failed= with the
+    reason and never sent twice -- at most once, documented in
+    =specs/Communication-Channels.md= § "Delivery survives a restart". The
+    handler, the relay and the sweep all deliver through the same path, so a
+    relay copy left undelivered is recovered too. Migration
+    =20261010000002_feedback_delivery_state= (SQLite and PostgreSQL) adds the
+    two columns and a partial index; the SQLite one reclassifies existing rows
+    (a surface request with no delivery becomes =pending=, a third-party one an
+    expired claim), the PostgreSQL one cannot read rows under forced RLS and
+    leaves them =done=.
+
 *** Key Source Files
     - crates/ah-core/src/communication.rs - capability fields, =unmet=/=serves=, built-in channel set, =LauncherChannel=/=TrayChannel=/=RestApiChannel=, =send_tracked=/=retract=, router delivery and retraction, the two model tests
     - crates/ah-core/src/telegram_channel.rs - tracked sends and =deleteMessage= retraction
     - crates/ah-bot-manager/src/telegram_api.rs - =TelegramApiClient::delete_message= (real and mock)
     - crates/ah-rest-api-contract/src/channels.rs - =ChannelOrigin=, =ChannelCapability=, =feedback_surface_needs=, =FeedbackChannelDelivery=, feed types
     - crates/ah-rest-api-contract/src/types.rs - =origin= on task and feedback requests, =origin= / =delivery= on feedback responses
-    - crates/ah-rest-server/src/feedback_channels.rs - origin recording and resolution, delivery, retraction, links
+    - crates/ah-rest-server/src/feedback_channels.rs - origin recording and resolution, claimed delivery, the recovery sweep, retraction, links
     - crates/ah-rest-server/src/handlers/feedback.rs - origin at creation, delivery, retraction on withdrawal, the surface feed endpoint, executor-aware content, the origin-recording test
     - crates/ah-rest-server/src/handlers/tasks.rs - records the task origin
+    - crates/ah-rest-server/src/server.rs - starts the feedback delivery recovery after bind
     - crates/ah-rest-server/src/feedback_relay.rs - the hand-off feedback relay: mirroring, settling, remote error mapping
     - crates/ah-rest-server/src/executor.rs - origin on the hand-off request, the relay pass in the hand-off monitor, the dispatcher's feedback calls
     - crates/ah-local-db/migrations/20261009000002_feedback_relay.up.sql - =relayed_from= / =relay_key= (SQLite)
     - crates/ah-local-db/migrations/postgres/20261009000002_feedback_relay.up.sql - =relayed_from= / =relay_key= (PostgreSQL)
+    - crates/ah-local-db/migrations/20261010000002_feedback_delivery_state.up.sql - the delivery state machine's columns and backfill (SQLite)
+    - crates/ah-local-db/migrations/postgres/20261010000002_feedback_delivery_state.up.sql - the delivery state machine's columns (PostgreSQL)
     - crates/ah-cli/src/task.rs - CLI-written task rows record the CLI origin (=record_cli_task_origin=)
     - crates/ah-cli/src/run_sessions.rs - review and run sessions record the CLI origin through =record_cli_task_origin=
     - crates/ah-rest-server/tests/feedback_channel_symmetry.rs - symmetry, annotation, launcher, remote executor and withdrawal tests
-    - crates/ah-local-db/src/models.rs - =TaskStore::set_origin=/=origin=, origin and delivery columns on feedback requests
+    - crates/ah-local-db/src/models.rs - =TaskStore::set_origin=/=origin=, origin and delivery columns on feedback requests, the delivery claim and backlog
     - crates/ah-local-db/migrations/20261009000001_feedback_channel_symmetry.up.sql - schema (SQLite)
     - crates/ah-local-db/migrations/postgres/20261009000001_feedback_channel_symmetry.up.sql - schema (PostgreSQL)
     - electron-app/src/main/tray-activity.ts - tray feed parsing, entries, change detection, menu section

@@ -690,6 +690,12 @@ request (`delivery`). An annotated request on a channel without a drawing
 surface is therefore announced with a link, not shown as a picture the user
 cannot mark. See
 [Communication-Channels.md §Channel Symmetry](Communication-Channels.md#channel-symmetry).
+Delivery is durable: a request whose server stopped before delivering it is
+delivered by a recovery sweep once the server is back, and a send interrupted
+with an unknown outcome is never repeated on a channel that cannot recognise
+the repeat (it is recorded `failed`, the request still answerable at its link)
+— see
+[Communication-Channels.md §Delivery survives a restart](Communication-Channels.md#delivery-survives-a-restart).
 
 Error / timeout branches:
 

@@ -2739,6 +2739,29 @@ impl Server {
             }
         };
 
+        // Feedback delivery recovery: deliver the feedback requests a stopped
+        // server committed but never delivered on their origin channel, and
+        // settle the deliveries it was interrupted making
+        // (`specs/Communication-Channels.md` § "Delivery survives a
+        // restart"). Started after binding so links are minted against the
+        // bound port when no public base URL is configured. It enumerates
+        // requests across tenants on the background-worker pool, which the
+        // real-hosted catalog does not yet grant on `feedback_requests`, so
+        // it is a legacy global supervisor there like the sweepers above.
+        if should_start_unported_global_supervisors(&self.config) {
+            let bound_port = listener.local_addr().ok().map(|addr| addr.port());
+            let recovery = crate::feedback_channels::spawn_delivery_recovery(
+                crate::feedback_channels::FeedbackDeliveryContext::new(
+                    std::sync::Arc::clone(&self.pending_state.background_db),
+                    std::sync::Arc::clone(&self.pending_state.background_channel_store),
+                    &self.config,
+                    bound_port,
+                ),
+                self.pending_state.background_db.pool().clone(),
+            );
+            self.dependency_tasks.push(recovery.abort_handle());
+        }
+
         let scheduled_tasks_shutdown_tx = self.pending_state.scheduled_tasks_shutdown_tx.clone();
         let branch_maintenance_shutdown_tx =
             self.pending_state.branch_maintenance_shutdown_tx.clone();

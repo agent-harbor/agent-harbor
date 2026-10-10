@@ -453,6 +453,20 @@ pub trait CommunicationChannel: Send + Sync {
         })
     }
 
+    /// Whether [`send_tracked`](Self::send_tracked) delivers a message at
+    /// most once per [`ChannelMessage::id`], so that sending it again after
+    /// an interrupted attempt whose outcome is unknown cannot post it twice.
+    ///
+    /// The default is `false`, and no built-in transport overrides it:
+    /// Telegram's `sendMessage`, Slack's `chat.postMessage`, incoming webhooks
+    /// and SMTP take no idempotency key. A caller that cannot tell whether an
+    /// interrupted send reached the platform must therefore choose between
+    /// at-most-once and at-least-once itself
+    /// (`specs/Communication-Channels.md` § "Delivery survives a restart").
+    fn idempotent_sends(&self) -> bool {
+        false
+    }
+
     /// Remove a previously delivered message from the channel.
     ///
     /// The default is [`ChannelError::Unsupported`]: a transport that cannot
@@ -718,6 +732,14 @@ impl ChannelRouter {
         message: &ChannelMessage,
     ) -> Result<ChannelReceipt, ChannelError> {
         self.connected_channel(channel_type)?.send_tracked(message)
+    }
+
+    /// Whether the connected channel of `channel_type` sends idempotently
+    /// ([`CommunicationChannel::idempotent_sends`]). `false` when no such
+    /// channel is connected.
+    pub fn sends_idempotently(&self, channel_type: &str) -> bool {
+        self.connected_channel(channel_type)
+            .is_ok_and(|channel| channel.idempotent_sends())
     }
 
     /// Retract a delivery from the connected channel of `channel_type`.

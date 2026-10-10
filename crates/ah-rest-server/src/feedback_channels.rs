@@ -27,6 +27,14 @@
 //!    the platform allows it, a withdrawal notice is posted where it does not,
 //!    and a surface feed reports the delivery as retracted -- and records the
 //!    withdrawal and the retraction together.
+//! 4. **Surviving a restart.** The request row is committed before it is
+//!    delivered, so delivery is a durable state machine on the row
+//!    (`pending` → `in_flight` → `done`, see
+//!    [`FeedbackDeliveryPrecondition`]): a third-party send is claimed before
+//!    it starts, and [`recover_undelivered`] -- run at startup and
+//!    periodically -- delivers what a stopped server never attempted and
+//!    settles what it was interrupted sending, without ever sending a
+//!    request twice on a channel that cannot recognise a repeat.
 //!
 //! Delivery depends on the task's origin only, never on where the session
 //! runs: a request raised by a session on another executor is delivered by
@@ -40,7 +48,8 @@ use ah_core::communication::{
     ConversationContext, MessageId, Urgency, builtin_channel_capabilities,
 };
 use ah_local_db::{
-    Database, FeedbackRequestRecord, FeedbackRequestStore, TaskId, TaskStore, TenantContext,
+    Database, FeedbackDeliveryPrecondition, FeedbackRequestRecord, FeedbackRequestStore, TaskId,
+    TaskStore, TenantContext,
 };
 use ah_rest_api_contract::{
     ChannelCapability, ChannelOrigin, DerivedMockup, FeedbackAttachment, FeedbackChannelDelivery,
@@ -342,19 +351,51 @@ pub fn recorded_origin(record: &FeedbackRequestRecord) -> Option<ChannelOrigin> 
         .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
-/// Deliver a freshly created request on its origin channel and record the
-/// delivery on the request. Returns the updated record.
-///
-/// Delivery failures do not fail request creation: the request is valid and
-/// stays answerable through its link; the delivery is recorded as `failed`
-/// with the reason, so nothing pretends the user was told.
-pub async fn deliver(
+/// How long a deliverer's claim on a third-party send lasts, in database
+/// time. Far longer than a chat platform's send takes, so a claim expires only
+/// when its deliverer died (or hung) between claiming and recording the
+/// outcome; an expired claim is then an interruption whose outcome is unknown.
+pub const FEEDBACK_DELIVERY_LEASE_SECS: i64 = 600;
+
+/// How old a never-attempted request must be before a recovery sweep delivers
+/// it. A younger one belongs to the handler (or relay pass) that is creating it
+/// right now, which delivers it itself; the sweep is for requests whose
+/// creator died. Either way the claim makes a race harmless -- this only keeps
+/// the sweep from routinely beating the creator to it.
+pub const FEEDBACK_DELIVERY_RECOVERY_GRACE_SECS: i64 = 30;
+
+/// How often the recovery sweep runs after the one at startup.
+pub const FEEDBACK_DELIVERY_RECOVERY_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(30);
+
+/// Most requests one sweep pass takes on; the rest wait for the next pass.
+const FEEDBACK_DELIVERY_RECOVERY_BATCH: i64 = 100;
+
+/// The idempotency key of delivering request `feedback_id` on `channel`,
+/// carried as the channel message id. Stable across attempts, so a channel
+/// whose sends are idempotent ([`ChannelRouter::sends_idempotently`])
+/// recognises a re-send after an interrupted attempt as the same message.
+fn delivery_message_id(feedback_id: &str, channel: &str) -> MessageId {
+    MessageId(format!("ah-feedback:{feedback_id}:{channel}"))
+}
+
+/// What delivering a request on its origin channel amounts to, before
+/// anything is sent: the delivery to record, and the tenant router to send it
+/// through when the origin is a connected third-party channel.
+struct PlannedDelivery {
+    delivery: FeedbackChannelDelivery,
+    /// `Some` only for an available third-party channel: the one case where
+    /// delivering is a side effect outside this database.
+    router: Option<Arc<ChannelRouter>>,
+}
+
+async fn plan_delivery(
     ctx: &FeedbackDeliveryContext,
     tenant_ctx: &TenantContext,
     record: &FeedbackRequestRecord,
     origin: &ChannelOrigin,
     needs: Vec<ChannelCapability>,
-) -> ServerResult<FeedbackRequestRecord> {
+) -> PlannedDelivery {
     let feedback_id = record.id.0.to_string();
     let link = feedback_link(ctx, &record.task_id, &feedback_id);
     // Agent Harbor's own surfaces need no router: their delivery is this
@@ -390,43 +431,355 @@ pub async fn deliver(
         retraction: None,
         error: None,
     };
-
     if capabilities.is_none() {
         delivery.state = FeedbackDeliveryState::Failed;
         delivery.error = Some(format!(
             "channel '{}' is not available on this server; the request is reachable at its link",
             origin.channel
         ));
-    } else if let Some(router) = router {
-        let message = ChannelMessage {
-            id: MessageId::new(),
-            content: delivery_text(&record.question, &delivery, recorded_derived_mockup(record)),
-            urgency: Urgency::High,
-            title: Some("Agent Harbor needs your input".to_string()),
-            category: Some(FEEDBACK_REQUEST_CATEGORY.to_string()),
-            conversation: conversation_for(origin),
+        return PlannedDelivery {
+            delivery,
+            router: None,
         };
-        let channel = origin.channel.clone();
-        match with_router(router, move |router| {
-            router.deliver_to_channel(&channel, &message)
-        })
+    }
+    PlannedDelivery { delivery, router }
+}
+
+/// Deliver a freshly created request on its origin channel and record the
+/// delivery on the request. Returns the updated record.
+///
+/// Delivery failures do not fail request creation: the request is valid and
+/// stays answerable through its link; the delivery is recorded as `failed`
+/// with the reason, so nothing pretends the user was told.
+///
+/// Delivery is claimed before anything is sent (see
+/// [`FeedbackDeliveryPrecondition`]), so it happens at most once however many
+/// deliverers race for it -- the creating handler, a relay pass, a recovery
+/// sweep. A caller that loses the race sends nothing and gets the request as
+/// it stands, which may still show no delivery while the winner sends.
+pub async fn deliver(
+    ctx: &FeedbackDeliveryContext,
+    tenant_ctx: &TenantContext,
+    record: &FeedbackRequestRecord,
+    origin: &ChannelOrigin,
+    needs: Vec<ChannelCapability>,
+) -> ServerResult<FeedbackRequestRecord> {
+    let planned = plan_delivery(ctx, tenant_ctx, record, origin, needs).await;
+    deliver_planned(
+        ctx,
+        tenant_ctx,
+        record,
+        origin,
+        planned,
+        FeedbackDeliveryPrecondition::Unclaimed,
+    )
+    .await
+}
+
+/// Carry out a planned delivery whose current state is `from`.
+async fn deliver_planned(
+    ctx: &FeedbackDeliveryContext,
+    tenant_ctx: &TenantContext,
+    record: &FeedbackRequestRecord,
+    origin: &ChannelOrigin,
+    planned: PlannedDelivery,
+    from: FeedbackDeliveryPrecondition,
+) -> ServerResult<FeedbackRequestRecord> {
+    let store = FeedbackRequestStore::for_database(ctx.db(), tenant_ctx);
+    let PlannedDelivery {
+        mut delivery,
+        router,
+    } = planned;
+    let Some(router) = router else {
+        // A surface channel's delivery *is* this record (the surface reads it
+        // from its feed), and an unavailable channel is not sent to: either
+        // way recording it is the whole delivery, and the conditional write
+        // makes it happen once.
+        return record_outcome(&store, record, &from, &delivery).await;
+    };
+
+    // A third-party send is a side effect this database cannot undo or
+    // repeat safely, so it is claimed first; a deliverer that does not get
+    // the claim does not send.
+    let Some(lease) = store
+        .claim_channel_delivery(record.id, &from, FEEDBACK_DELIVERY_LEASE_SECS)
         .await
-        {
-            Ok(receipt) => delivery.platform_message_id = receipt.platform_message_id,
-            Err(error) => {
-                tracing::warn!(feedback_id, channel = %origin.channel, %error, "feedback delivery failed");
-                delivery.state = FeedbackDeliveryState::Failed;
-                delivery.error = Some(error.to_string());
-            }
+        .map_err(|error| ServerError::Internal(format!("failed to claim delivery: {error}")))?
+    else {
+        return current_record(&store, record).await;
+    };
+
+    let feedback_id = record.id.0.to_string();
+    let message = ChannelMessage {
+        id: delivery_message_id(&feedback_id, &origin.channel),
+        content: delivery_text(&record.question, &delivery, recorded_derived_mockup(record)),
+        urgency: Urgency::High,
+        title: Some("Agent Harbor needs your input".to_string()),
+        category: Some(FEEDBACK_REQUEST_CATEGORY.to_string()),
+        conversation: conversation_for(origin),
+    };
+    let channel = origin.channel.clone();
+    match with_router(router, move |router| {
+        router.deliver_to_channel(&channel, &message)
+    })
+    .await
+    {
+        Ok(receipt) => delivery.platform_message_id = receipt.platform_message_id,
+        Err(error) => {
+            tracing::warn!(feedback_id, channel = %origin.channel, %error, "feedback delivery failed");
+            delivery.state = FeedbackDeliveryState::Failed;
+            delivery.error = Some(error.to_string());
         }
     }
-    // A surface channel's delivery *is* this record: the surface reads it
-    // from its feed.
+    record_outcome(
+        &store,
+        record,
+        &FeedbackDeliveryPrecondition::Claimed(lease),
+        &delivery,
+    )
+    .await
+}
 
-    FeedbackRequestStore::for_database(ctx.db(), tenant_ctx)
-        .set_channel_delivery(record.id, &encode_delivery(&delivery)?)
+/// Record `delivery` if `from` still holds; otherwise another deliverer got
+/// there first and its record stands.
+async fn record_outcome(
+    store: &FeedbackRequestStore<'_>,
+    record: &FeedbackRequestRecord,
+    from: &FeedbackDeliveryPrecondition,
+    delivery: &FeedbackChannelDelivery,
+) -> ServerResult<FeedbackRequestRecord> {
+    match store
+        .record_channel_delivery(record.id, from, &encode_delivery(delivery)?)
         .await
-        .map_err(|error| ServerError::Internal(format!("failed to record delivery: {error}")))
+        .map_err(|error| ServerError::Internal(format!("failed to record delivery: {error}")))?
+    {
+        Some(recorded) => Ok(recorded),
+        None => current_record(store, record).await,
+    }
+}
+
+async fn current_record(
+    store: &FeedbackRequestStore<'_>,
+    record: &FeedbackRequestRecord,
+) -> ServerResult<FeedbackRequestRecord> {
+    store
+        .get(record.id)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("failed to read feedback request: {error}"))
+        })?
+        .ok_or_else(|| ServerError::Internal(format!("feedback request {} disappeared", record.id)))
+}
+
+/// The error recorded on a delivery whose send was interrupted with an
+/// unknown outcome on a channel that cannot recognise a repeat.
+fn interrupted_delivery_error(channel: &str) -> String {
+    format!(
+        "delivery to '{channel}' was interrupted and may or may not have reached it; it is not \
+         sent again, because '{channel}' cannot recognise a repeated message and a duplicate \
+         question is not something a channel can take back. The request is reachable at its link"
+    )
+}
+
+/// What a recovery sweep does with a delivery that was claimed and never
+/// recorded: whether its send reached the channel is unknown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InterruptedDelivery {
+    /// Nothing was sent outside this database (an Agent Harbor surface, or a
+    /// channel that is not available): record it as a first delivery would.
+    Record,
+    /// The channel recognises a repeat of the same message id: send again
+    /// (at least once on the wire, once on the channel).
+    Resend,
+    /// The channel cannot recognise a repeat: record the delivery as failed
+    /// with the reason and do not send again (at most once).
+    RecordUncertain,
+}
+
+fn interrupted_delivery_action(third_party: bool, idempotent_sends: bool) -> InterruptedDelivery {
+    match (third_party, idempotent_sends) {
+        (false, _) => InterruptedDelivery::Record,
+        (true, true) => InterruptedDelivery::Resend,
+        (true, false) => InterruptedDelivery::RecordUncertain,
+    }
+}
+
+/// The capabilities a stored request needs from a surface, recomputed from
+/// the recorded row exactly as creation computed them from the request body.
+fn recorded_needs(record: &FeedbackRequestRecord) -> Vec<ChannelCapability> {
+    let attachments = record
+        .attachments
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<Vec<FeedbackAttachment>>(value.clone()).ok());
+    let options = record
+        .options
+        .as_ref()
+        .and_then(|value| serde_json::from_value::<Vec<FeedbackOption>>(value.clone()).ok());
+    ah_rest_api_contract::feedback_surface_needs(
+        crate::handlers::feedback::db_to_contract_feedback_type(&record.feedback_type),
+        attachments.as_deref(),
+        options.as_deref(),
+        record.content_dir.as_deref(),
+    )
+}
+
+/// What one [`recover_undelivered`] pass did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FeedbackDeliveryRecoveryReport {
+    /// Never-attempted requests this pass delivered (or found delivered by a
+    /// concurrent deliverer).
+    pub delivered: usize,
+    /// Interrupted deliveries this pass settled.
+    pub interrupted: usize,
+    /// Requests this pass could not settle, with the reason; the next pass
+    /// tries them again.
+    pub failures: Vec<String>,
+}
+
+/// Finish the deliveries a stopped server left behind.
+///
+/// A request row is committed before it is delivered on its origin channel,
+/// so a server that stops in between leaves a pending request nobody was
+/// told about. This pass, run at startup and periodically
+/// ([`spawn_delivery_recovery`]), finds those requests across every tenant on
+/// `backlog_pool` (the background-worker pool) and finishes them:
+///
+/// - a request never attempted, older than `unclaimed_grace_secs`, is
+///   delivered exactly as its creator would have delivered it;
+/// - a claimed delivery whose lease expired is an interrupted send with an
+///   unknown outcome: on an Agent Harbor surface or an unavailable channel it
+///   is recorded (nothing left this database), on a channel whose sends are
+///   idempotent it is sent again under the same idempotency key, and on any
+///   other channel it is recorded as failed with the reason, never sent twice.
+///
+/// Every step is a conditional write on the delivery state, so concurrent
+/// passes (and the request's own creator) cannot deliver anything twice.
+pub async fn recover_undelivered(
+    ctx: &FeedbackDeliveryContext,
+    backlog_pool: &sqlx::AnyPool,
+    unclaimed_grace_secs: i64,
+) -> anyhow::Result<FeedbackDeliveryRecoveryReport> {
+    let system = ah_local_db::SystemContext::new(ah_local_db::SystemPrivilege);
+    let backlog = FeedbackRequestStore::list_delivery_backlog(
+        backlog_pool,
+        &system,
+        unclaimed_grace_secs,
+        FEEDBACK_DELIVERY_RECOVERY_BATCH,
+    )
+    .await?;
+    let mut report = FeedbackDeliveryRecoveryReport::default();
+    for item in backlog {
+        match recover_one(ctx, &item).await {
+            Ok(()) if item.interrupted => report.interrupted += 1,
+            Ok(()) => report.delivered += 1,
+            Err(error) => report.failures.push(format!(
+                "feedback request {} (org {}): {error}",
+                item.id, item.org_id
+            )),
+        }
+    }
+    Ok(report)
+}
+
+async fn recover_one(
+    ctx: &FeedbackDeliveryContext,
+    item: &ah_local_db::FeedbackDeliveryBacklogItem,
+) -> anyhow::Result<()> {
+    let tenant = TenantContext::new(ah_local_db::TenantId::new(item.org_id.clone())?);
+    let store = FeedbackRequestStore::for_database(ctx.db(), &tenant);
+    let Some(record) = store.get(item.id).await? else {
+        return Ok(());
+    };
+    let origin = recorded_origin(&record)
+        .ok_or_else(|| anyhow::anyhow!("the request's recorded origin is unreadable"))?;
+    let planned = plan_delivery(ctx, &tenant, &record, &origin, recorded_needs(&record)).await;
+    if !item.interrupted {
+        deliver_planned(
+            ctx,
+            &tenant,
+            &record,
+            &origin,
+            planned,
+            FeedbackDeliveryPrecondition::Unclaimed,
+        )
+        .await?;
+        return Ok(());
+    }
+    let idempotent = planned
+        .router
+        .as_ref()
+        .is_some_and(|router| router.sends_idempotently(&origin.channel));
+    // Whether anything may have left this database depends on the channel,
+    // not on whether it is connected right now: a Telegram send interrupted
+    // before the bot was disconnected may still have reached the chat.
+    let third_party = !is_surface_channel(&origin.channel);
+    match interrupted_delivery_action(third_party, idempotent) {
+        // `idempotent` implies a connected router, so the re-send has one.
+        InterruptedDelivery::Resend => {
+            deliver_planned(
+                ctx,
+                &tenant,
+                &record,
+                &origin,
+                planned,
+                FeedbackDeliveryPrecondition::ClaimExpired,
+            )
+            .await?;
+        }
+        InterruptedDelivery::Record => {
+            record_outcome(
+                &store,
+                &record,
+                &FeedbackDeliveryPrecondition::ClaimExpired,
+                &planned.delivery,
+            )
+            .await?;
+        }
+        InterruptedDelivery::RecordUncertain => {
+            let mut delivery = planned.delivery;
+            delivery.state = FeedbackDeliveryState::Failed;
+            delivery.error = Some(interrupted_delivery_error(&origin.channel));
+            tracing::warn!(feedback_id = %record.id, channel = %origin.channel, "feedback delivery was interrupted with an unknown outcome; recorded as failed, not re-sent");
+            record_outcome(
+                &store,
+                &record,
+                &FeedbackDeliveryPrecondition::ClaimExpired,
+                &delivery,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Run [`recover_undelivered`] now and then every
+/// [`FEEDBACK_DELIVERY_RECOVERY_INTERVAL`] for the life of the server.
+pub fn spawn_delivery_recovery(
+    ctx: FeedbackDeliveryContext,
+    backlog_pool: sqlx::AnyPool,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match recover_undelivered(&ctx, &backlog_pool, FEEDBACK_DELIVERY_RECOVERY_GRACE_SECS)
+                .await
+            {
+                Ok(report) => {
+                    if report.delivered + report.interrupted > 0 {
+                        tracing::info!(
+                            delivered = report.delivered,
+                            interrupted = report.interrupted,
+                            "recovered undelivered feedback requests"
+                        );
+                    }
+                    for failure in report.failures {
+                        tracing::warn!(%failure, "feedback delivery recovery failed");
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "feedback delivery recovery sweep failed"),
+            }
+            tokio::time::sleep(FEEDBACK_DELIVERY_RECOVERY_INTERVAL).await;
+        }
+    })
 }
 
 /// Withdraw a pending request, taking its delivery off the channel that
@@ -636,6 +989,33 @@ mod tests {
             );
             assert!(text.ends_with("https://ah.example/tasks/t?feedback=1"));
         }
+    }
+
+    /// An interrupted delivery is re-sent only where the channel recognises
+    /// the repeat; elsewhere it is recorded, never sent twice.
+    #[test]
+    fn an_interrupted_delivery_is_resent_only_on_an_idempotent_channel() {
+        assert_eq!(
+            interrupted_delivery_action(false, false),
+            InterruptedDelivery::Record
+        );
+        assert_eq!(
+            interrupted_delivery_action(true, true),
+            InterruptedDelivery::Resend
+        );
+        assert_eq!(
+            interrupted_delivery_action(true, false),
+            InterruptedDelivery::RecordUncertain
+        );
+        // The idempotency key is the same on every attempt.
+        assert_eq!(
+            delivery_message_id("42", "telegram"),
+            delivery_message_id("42", "telegram")
+        );
+        assert_ne!(
+            delivery_message_id("42", "telegram"),
+            delivery_message_id("43", "telegram")
+        );
     }
 
     #[test]

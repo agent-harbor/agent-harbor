@@ -338,7 +338,15 @@ async fn server_state(temp: &Path) -> anyhow::Result<AppState> {
 /// `public_base_url` (the hand-off test runs two servers and tells their links
 /// apart by origin).
 async fn server_state_at(temp: &Path, public_base_url: &str) -> anyhow::Result<AppState> {
+    // A master key on disk, as production keeps one, so the channel tokens a
+    // test connects are still readable by a server restarted over the same
+    // database (the ephemeral default key dies with the process).
+    let master_key = temp.join("token-master.key");
+    if !master_key.exists() {
+        fs::write(&master_key, "7".repeat(64))?;
+    }
     let config = ServerConfig {
+        token_encryption_key_path: Some(master_key),
         bind_addr: "127.0.0.1:0".parse()?,
         database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
         recordings_dir: Some(temp.join("recordings")),
@@ -1760,5 +1768,255 @@ async fn test_a_handed_off_task_returns_its_requests_on_the_originating_channel(
 
     server.stop().await;
     remote.stop().await;
+    Ok(())
+}
+
+/// Commit a feedback request on `task_id` the way the server does before it
+/// delivers it -- and deliver nothing: the row a server leaves behind when it
+/// stops between committing a request (or a relay copy, when `relayed` is
+/// given) and delivering it.
+async fn commit_undelivered_request(
+    db: &ah_local_db::Database,
+    task_id: &str,
+    question: &str,
+    origin: &ChannelOrigin,
+    relayed: Option<&str>,
+) -> anyhow::Result<ah_local_db::FeedbackRequestRecord> {
+    let tenant = TenantContext::default();
+    let store = ah_local_db::FeedbackRequestStore::for_database(db, &tenant);
+    let params = ah_local_db::CreateFeedbackRequestParams {
+        task_id: task_id.to_string(),
+        feedback_type: ah_local_db::FeedbackType::Question,
+        question: question.to_string(),
+        options: None,
+        attachments: None,
+        context: None,
+        session_id: None,
+        content_dir: None,
+        timeout: None,
+        expires_at: None,
+        origin: Some(serde_json::to_value(origin)?),
+    };
+    Ok(match relayed {
+        None => store.create(&params).await?,
+        Some(remote_feedback_id) => {
+            let relayed_from = json!({
+                "targetRestUrl": REMOTE_PUBLIC_BASE_URL,
+                "remoteTaskId": "remote-task",
+                "remoteFeedbackId": remote_feedback_id,
+            });
+            store.create_relayed(&params, &relayed_from, &relayed_from.to_string()).await?
+        }
+    })
+}
+
+/// Backdate a request so it stands for a crash that happened longer ago than
+/// the recovery sweep's grace period: `created_at` for a request never
+/// attempted, the claim's lease for one interrupted mid-send.
+async fn backdate_delivery(db: &ah_local_db::Database, feedback_id: &str) -> anyhow::Result<()> {
+    let long_ago = "2000-01-01T00:00:00.000Z";
+    sqlx::query(
+        "UPDATE feedback_requests SET created_at = ?, \
+           delivery_lease_until = CASE WHEN delivery_lease_until IS NULL THEN NULL ELSE ? END \
+         WHERE id = ?",
+    )
+    .bind(long_ago)
+    .bind(long_ago)
+    .bind(feedback_id.parse::<i64>()?)
+    .execute(db.pool())
+    .await?;
+    Ok(())
+}
+
+/// A server that stops between committing a feedback request and delivering
+/// it does not lose the request, and does not deliver it twice.
+///
+/// The first server commits four requests and stops before delivering any of
+/// them -- each row is exactly what the request handler (or the hand-off
+/// relay) has committed at that moment:
+///
+/// - a question from a Telegram-originated task, never sent;
+/// - a question from a tray-originated task, never put on the tray's feed;
+/// - a relay copy of a remote request on the Telegram task, never sent;
+/// - a question on the Telegram task whose send was claimed and interrupted,
+///   so whether it reached the chat is unknown.
+///
+/// After a restart the new server's recovery sweep sends the first and third
+/// to the chat once each and puts the second on the tray's feed once. The
+/// interrupted one is not sent again -- Telegram cannot recognise a repeated
+/// message -- and its delivery is recorded as failed with the reason, the
+/// request still pending and reachable at its link. Three more sweeps race the
+/// restarted server's own for the same backlog, and a later pass finds nothing
+/// left: each request is delivered once. Fails without the recovery sweep
+/// (nothing is ever delivered).
+///
+/// @tag ah-rest-server
+/// @spec specs/Communication-Channels.md
+/// @spec specs/Agent-Feedback.md
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_request_left_undelivered_by_a_stopped_server_is_delivered_once_after_restart()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("delivery-recovery");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let telegram = fake_telegram().await;
+
+    // --- The server that stops -------------------------------------------
+    let state = server_state(temp.path()).await?;
+    let db = Arc::clone(&state.db);
+    let server = start_server(state).await?;
+    server.connect_telegram(&telegram).await?;
+    let (telegram_task, _) = server.create_task(&workspace, Some(telegram_origin())).await?;
+    let tray = ChannelOrigin::surface(builtin_channel::TRAY);
+    let (tray_task, _) = server.create_task(&workspace, Some(tray.clone())).await?;
+
+    let never_sent = commit_undelivered_request(
+        &db,
+        &telegram_task,
+        "Never sent: keep the guest checkout?",
+        &telegram_origin(),
+        None,
+    )
+    .await?;
+    let never_fed =
+        commit_undelivered_request(&db, &tray_task, "Never fed: ship dark mode?", &tray, None)
+            .await?;
+    let relay_copy = commit_undelivered_request(
+        &db,
+        &telegram_task,
+        "Relay copy: which payment provider?",
+        &telegram_origin(),
+        Some("remote-1"),
+    )
+    .await?;
+    let interrupted = commit_undelivered_request(
+        &db,
+        &telegram_task,
+        "Interrupted: drop the coupon field?",
+        &telegram_origin(),
+        None,
+    )
+    .await?;
+    let tenant = TenantContext::default();
+    let lease = ah_local_db::FeedbackRequestStore::for_database(&db, &tenant)
+        .claim_channel_delivery(
+            interrupted.id,
+            &ah_local_db::FeedbackDeliveryPrecondition::Unclaimed,
+            ah_rest_server::feedback_channels::FEEDBACK_DELIVERY_LEASE_SECS,
+        )
+        .await?;
+    assert!(lease.is_some(), "the interrupted send held the claim");
+    for record in [&never_sent, &never_fed, &relay_copy, &interrupted] {
+        backdate_delivery(&db, &record.id.0.to_string()).await?;
+    }
+    server.stop().await;
+    drop(db);
+    assert!(telegram_calls(&telegram, "sendMessage").await.is_empty());
+
+    // --- The restarted server ----------------------------------------------
+    let server = start_server(server_state(temp.path()).await?).await?;
+    let fid = |record: &ah_local_db::FeedbackRequestRecord| record.id.0.to_string();
+    // Three more deliverers race the restarted server's startup sweep for the
+    // same backlog -- a second replica, an overlapping periodic pass -- with
+    // no grace period. The delivery claim decides each request once.
+    let sweeper_state = server_state(temp.path()).await?;
+    let ctx = FeedbackDeliveryContext::from_state(&sweeper_state);
+    let pool = sweeper_state.background_db.pool().clone();
+    let (a, b, c) = tokio::join!(
+        ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0),
+        ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0),
+        ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0),
+    );
+    log.record(format!("racing sweeps: {a:?} {b:?} {c:?}"));
+    for report in [a?, b?, c?] {
+        assert!(report.failures.is_empty(), "{report:?}");
+    }
+    eventually("the restarted server to deliver what was left", || {
+        let server = &server;
+        let telegram = &telegram;
+        let tray_fid = fid(&never_fed);
+        async move {
+            let sent = telegram_calls(telegram, "sendMessage").await.len();
+            let fed = server.feed_ids(builtin_channel::TRAY).await?;
+            Ok((sent >= 2 && fed.contains(&tray_fid)).then_some(()))
+        }
+    })
+    .await?;
+    // A later pass finds nothing left to do.
+    let late = ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0).await?;
+    assert_eq!(late, Default::default(), "every delivery was settled once");
+
+    let sent = telegram_calls(&telegram, "sendMessage").await;
+    log.record(format!("telegram sendMessage: {sent:?}"));
+    let texts: Vec<&str> =
+        sent.iter().map(|call| call["text"].as_str().unwrap_or_default()).collect();
+    let sent_count = |question: &str| texts.iter().filter(|text| text.contains(question)).count();
+    assert_eq!(
+        sent.len(),
+        2,
+        "exactly the two unsent requests reach the chat: {texts:?}"
+    );
+    assert_eq!(
+        sent_count("Never sent: keep the guest checkout?"),
+        1,
+        "{texts:?}"
+    );
+    assert_eq!(
+        sent_count("Relay copy: which payment provider?"),
+        1,
+        "{texts:?}"
+    );
+    assert_eq!(
+        sent_count("Interrupted: drop the coupon field?"),
+        0,
+        "an interrupted send of unknown outcome is never repeated: {texts:?}"
+    );
+    for call in &sent {
+        assert_eq!(call["chat_id"], TELEGRAM_CHAT, "{call}");
+    }
+    assert_eq!(
+        server.feed_ids(builtin_channel::TRAY).await?,
+        vec![fid(&never_fed)],
+        "the tray carries the recovered request exactly once"
+    );
+
+    for (record, task_id) in [(&never_sent, &telegram_task), (&relay_copy, &telegram_task)] {
+        let body = server.get_feedback(task_id, &fid(record)).await?;
+        log.record(format!("recovered={body}"));
+        assert_eq!(body["status"], "pending", "{body}");
+        assert_eq!(delivery(&body)["state"], "delivered", "{body}");
+        assert_eq!(
+            delivery(&body)["platformMessageId"],
+            TELEGRAM_SENT_MESSAGE_ID.to_string()
+        );
+        assert_eq!(
+            delivery(&body)["link"],
+            link_for(task_id, &fid(record)),
+            "{body}"
+        );
+    }
+    let body = server.get_feedback(&tray_task, &fid(&never_fed)).await?;
+    assert_eq!(delivery(&body)["state"], "delivered", "{body}");
+    assert_eq!(delivery(&body)["channel"], builtin_channel::TRAY, "{body}");
+
+    let body = server.get_feedback(&telegram_task, &fid(&interrupted)).await?;
+    log.record(format!("interrupted={body}"));
+    assert_eq!(
+        body["status"], "pending",
+        "still answerable at its link: {body}"
+    );
+    assert_eq!(delivery(&body)["state"], "failed", "{body}");
+    let error = delivery(&body)["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("interrupted") && error.contains("may or may not"),
+        "the failure says why: {body}"
+    );
+    assert_eq!(
+        delivery(&body)["link"],
+        link_for(&telegram_task, &fid(&interrupted))
+    );
+
+    server.stop().await;
     Ok(())
 }

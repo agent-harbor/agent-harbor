@@ -355,6 +355,27 @@ In either mode, a request that shows a mockup derived from the user's own produc
 
 The delivery is recorded on the request as a `FeedbackChannelDelivery` (`channel`, `mode`, `needs`, `unmet`, `link`, `state`, `platformMessageId`, `deliveredAt`, and on withdrawal `retractedAt` / `retraction`) and returned with the request. Agent Harbor's own surfaces read their deliveries from `GET /api/v1/feedback-deliveries?channel=<id>`; third-party channels are sent to through the channels the task's tenant has connected (a `ChannelRouter` built for the request from the channel store, as `send_notification` does — never a server-wide router, which would carry other tenants' bots). A channel that is not available records the delivery as `failed`, with the reason, and the request stays pending and reachable at its link — nothing pretends the user was told.
 
+### Delivery survives a restart
+
+A request is committed before it is delivered, so a server that stops in between must not leave it pending with nobody told. Delivery is therefore a durable state machine on the request (`feedback_requests.delivery_state`), not a step that happens once in the creating handler:
+
+- **`pending`** — committed, nothing attempted.
+- **`in_flight`** — a deliverer has claimed the delivery until a lease (`delivery_lease_until`, in database time) and may have started sending. Only a third-party send is claimed; it is the one delivery that is a side effect outside the database.
+- **`done`** — the outcome is recorded in the request's `FeedbackChannelDelivery` (`delivered`, `failed`, later `retracted`); nothing further is attempted.
+
+Every transition is a compare-and-set on that state, and the claim's lease is its token: a deliverer that does not win the claim does not send, and only the holder of the claim records the outcome. The creating handler, the hand-off relay and the recovery sweep all deliver through the same path, so however they race, a request is sent at most once.
+
+A **recovery sweep** runs when the server starts and periodically after (`feedback_channels::recover_undelivered`, every 30 s). It takes:
+
+1. **Requests never attempted** — `pending`, still pending, older than a short grace period (30 s; a younger one belongs to the handler creating it). They are delivered exactly as their creator would have delivered them, served in full or announced. Delivering to an Agent Harbor surface writes only the request's own feed record, so these are always safe to deliver.
+2. **Interrupted sends** — `in_flight` with an expired lease (10 min, far longer than a platform send takes). Whether the message reached the channel is unknown. What happens next depends on the channel:
+   - on a channel whose sends are **idempotent** (`CommunicationChannel::idempotent_sends`) the request is sent again with the same idempotency key — the channel message id `ah-feedback:<request id>:<channel>`, stable across attempts — so the platform recognises the repeat: at least once on the wire, once on the channel;
+   - on **any other channel** the delivery is **at most once**: it is recorded `failed`, with an error saying it was interrupted and may or may not have arrived, and is not sent again. The request stays pending and answerable at its link, as for any failed delivery.
+
+No built-in third-party channel accepts an idempotency key today — Telegram's `sendMessage`, Slack's `chat.postMessage`, incoming webhooks and SMTP have none — so every interrupted third-party send is settled at most once. The choice is deliberate. A duplicated question cannot be taken back once the user has seen it twice, and the request is never lost by it: it stays pending and reachable at its link, and its failed delivery says why. The window it applies to is the platform call itself; a server that stops anywhere before the claim leaves the request `pending`, and the sweep delivers it.
+
+The sweep enumerates requests across tenants on the background-worker database. On a real-hosted deployment (forced row-level security on PostgreSQL) the worker role is not yet granted `feedback_requests`, so the sweep does not run there, and a request whose server stopped before delivering it stays undelivered and reachable at its link.
+
 ### Remote sessions
 
 Delivery is independent of where the session runs. The user is at a workstation; the session may be on an executor on another machine. The request is delivered by the server that owns the task and its channels, on the task's origin channel, with a link to that server's surface. Content follows [Agent-Feedback.md §Content directory](Agent-Feedback.md#content-directory): when the asking session is on another executor (or the task has no workspace on the server), uploads (`PUT .../content/{path}`) go to a server-held store rather than to a path that only exists on the executor, and a content file the agent wrote in its own workspace there is served by reading it through that executor (`ReadSessionFile`), with the server's own content type and CSP. The agent authoring the request does not need to know where it runs.

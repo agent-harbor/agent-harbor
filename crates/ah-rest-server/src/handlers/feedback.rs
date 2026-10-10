@@ -139,7 +139,7 @@ pub(crate) fn contract_to_db_feedback_type(
 }
 
 /// Convert db FeedbackType to contract FeedbackType
-fn db_to_contract_feedback_type(
+pub(crate) fn db_to_contract_feedback_type(
     ft: &ah_local_db::FeedbackType,
 ) -> ah_rest_api_contract::FeedbackType {
     match ft {

@@ -3351,6 +3351,39 @@ pub struct FeedbackRequestFilter {
     pub offset: Option<i64>,
 }
 
+/// Which state a feedback request's channel delivery must be in for a
+/// conditional delivery write to apply (`feedback_requests.delivery_state`).
+///
+/// Delivery on the origin channel is a small state machine -- `pending` (not
+/// attempted), `in_flight` (claimed until a lease, the send may have begun),
+/// `done` (the outcome is recorded) -- so that a request whose server died
+/// before delivering it is found and delivered by a sweep, and so that two
+/// deliverers (the creating handler and a sweep, or two sweeps) can never both
+/// send it. Every transition is a compare-and-set on this precondition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedbackDeliveryPrecondition {
+    /// Nothing was attempted (`pending`) and the request is still pending.
+    Unclaimed,
+    /// The caller holds this claim: `in_flight` with exactly this lease, as
+    /// returned by [`FeedbackRequestStore::claim_channel_delivery`].
+    Claimed(String),
+    /// A claim whose lease expired in database time: its deliverer stopped
+    /// (or hung) somewhere between claiming and recording the outcome.
+    ClaimExpired,
+}
+
+/// A request whose delivery a sweep must finish, across every tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackDeliveryBacklogItem {
+    /// The tenant the request belongs to.
+    pub org_id: String,
+    /// The request.
+    pub id: FeedbackRequestId,
+    /// `true` for an expired `in_flight` claim (an interrupted delivery whose
+    /// outcome is unknown), `false` for a request never attempted.
+    pub interrupted: bool,
+}
+
 // =============================================================================
 // Feedback Request Store
 // =============================================================================
@@ -3570,12 +3603,12 @@ impl<'a> FeedbackRequestStore<'a> {
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at,
-                origin, origin_channel, relayed_from, relay_key
+                origin, origin_channel, relayed_from, relay_key, delivery_state
             )
             VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
                     {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
                     {timestamp_expression}, {timestamp_expression},
-                    {json_expression}, ?, {json_expression}, ?)
+                    {json_expression}, ?, {json_expression}, ?, 'pending')
             RETURNING {projection},
                       NULL AS delivery_operation_state
             "#,
@@ -3948,6 +3981,179 @@ impl<'a> FeedbackRequestStore<'a> {
             .ok_or_else(|| crate::Error::generic("Delivered feedback request disappeared"))?;
         tx.commit().await?;
         Ok(record)
+    }
+
+    /// The SQL condition a [`FeedbackDeliveryPrecondition`] stands for, and
+    /// the claim lease it binds (for `Claimed`). `now` is database time.
+    fn delivery_precondition_sql(
+        precondition: &FeedbackDeliveryPrecondition,
+    ) -> (&'static str, Option<&str>) {
+        match precondition {
+            FeedbackDeliveryPrecondition::Unclaimed => {
+                ("delivery_state = 'pending' AND status = 'pending'", None)
+            }
+            FeedbackDeliveryPrecondition::Claimed(lease) => (
+                "delivery_state = 'in_flight' AND delivery_lease_until = ?",
+                Some(lease.as_str()),
+            ),
+            FeedbackDeliveryPrecondition::ClaimExpired => (
+                "delivery_state = 'in_flight' AND delivery_lease_until < ?",
+                None,
+            ),
+        }
+    }
+
+    /// Claim the request's channel delivery for `lease_secs` of database time,
+    /// moving it to `in_flight`. `from` is [`FeedbackDeliveryPrecondition::Unclaimed`]
+    /// for a first attempt, or [`FeedbackDeliveryPrecondition::ClaimExpired`]
+    /// to take over an interrupted one.
+    ///
+    /// Returns the claim's lease -- the token [`Self::record_channel_delivery`]
+    /// needs -- or `None` when the precondition no longer holds: another
+    /// deliverer claimed or finished it first, or the request is no longer
+    /// pending. A caller that gets `None` must not send.
+    pub async fn claim_channel_delivery(
+        &self,
+        id: FeedbackRequestId,
+        from: &FeedbackDeliveryPrecondition,
+        lease_secs: i64,
+    ) -> crate::Result<Option<String>> {
+        if matches!(from, FeedbackDeliveryPrecondition::Claimed(_)) {
+            return Err(crate::Error::generic(
+                "a held feedback delivery claim cannot be claimed again",
+            ));
+        }
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let lease = crate::db_time::db_now_plus_conn(tx.as_mut(), lease_secs).await?;
+        let (condition, _) = Self::delivery_precondition_sql(from);
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests \
+                 SET delivery_state = 'in_flight', delivery_lease_until = ? \
+                 WHERE id = ? AND org_id = {org_expression} AND {condition}"
+            ),
+        );
+        let mut query =
+            sqlx::query(&sql).bind(&lease).bind(id.0).bind(self.tenant.org_id().as_str());
+        if matches!(from, FeedbackDeliveryPrecondition::ClaimExpired) {
+            query = query.bind(&now);
+        }
+        let affected = query.execute(tx.as_mut()).await?.rows_affected();
+        tx.commit().await?;
+        Ok((affected == 1).then_some(lease))
+    }
+
+    /// Record the outcome of delivering the request on its origin channel (the
+    /// JSON `FeedbackChannelDelivery`) and mark the delivery `done` -- only if
+    /// `from` still holds.
+    ///
+    /// Returns the updated record, or `None` when the precondition no longer
+    /// holds (another deliverer recorded first, or the caller's claim was
+    /// taken over after its lease expired); nothing is written then.
+    pub async fn record_channel_delivery(
+        &self,
+        id: FeedbackRequestId,
+        from: &FeedbackDeliveryPrecondition,
+        delivery: &serde_json::Value,
+    ) -> crate::Result<Option<FeedbackRequestRecord>> {
+        let delivery_json = serde_json::to_string(delivery)?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let (condition, lease) = Self::delivery_precondition_sql(from);
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests \
+                 SET channel_delivery = {json_expression}, delivery_state = 'done', \
+                     delivery_lease_until = NULL \
+                 WHERE id = ? AND org_id = {org_expression} AND {condition}"
+            ),
+        );
+        let mut query = sqlx::query(&sql)
+            .bind(&delivery_json)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str());
+        match from {
+            FeedbackDeliveryPrecondition::Unclaimed => {}
+            FeedbackDeliveryPrecondition::Claimed(_) => query = query.bind(lease),
+            FeedbackDeliveryPrecondition::ClaimExpired => query = query.bind(&now),
+        }
+        let affected = query.execute(tx.as_mut()).await?.rows_affected();
+        if affected != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Delivered feedback request disappeared"))?;
+        tx.commit().await?;
+        Ok(Some(record))
+    }
+
+    /// The requests, across every tenant, whose channel delivery a sweep must
+    /// finish: pending requests never attempted and created before
+    /// `unclaimed_older_than_secs` ago (younger ones belong to the handler that
+    /// is creating them), and claims whose lease has expired. Oldest first, at
+    /// most `limit`.
+    ///
+    /// Cross-tenant by nature, hence the [`crate::SystemContext`]: run it on
+    /// the background-worker pool, and act on each item through a store scoped
+    /// to its `org_id`.
+    pub async fn list_delivery_backlog(
+        pool: &AnyPool,
+        _system: &crate::SystemContext,
+        unclaimed_older_than_secs: i64,
+        limit: i64,
+    ) -> crate::Result<Vec<FeedbackDeliveryBacklogItem>> {
+        let mut conn = pool.acquire().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(conn.as_mut());
+        let now = crate::db_time::db_now_conn(conn.as_mut()).await?;
+        let created_before =
+            crate::db_time::db_now_plus_conn(conn.as_mut(), -unclaimed_older_than_secs).await?;
+        let (id_projection, org_projection, timestamp_expression) = if is_postgres {
+            (
+                "CAST(id AS BIGINT)",
+                "CAST(org_id AS TEXT)",
+                "CAST(? AS TIMESTAMPTZ)",
+            )
+        } else {
+            ("id", "org_id", "?")
+        };
+        let sql = portable_conn(
+            conn.as_mut(),
+            &format!(
+                "SELECT {id_projection} AS id, {org_projection} AS org_id, delivery_state \
+                 FROM feedback_requests \
+                 WHERE (delivery_state = 'pending' AND status = 'pending' \
+                        AND origin IS NOT NULL AND created_at < {timestamp_expression}) \
+                    OR (delivery_state = 'in_flight' AND delivery_lease_until < ?) \
+                 ORDER BY id LIMIT ?"
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(&created_before)
+            .bind(&now)
+            .bind(limit)
+            .fetch_all(conn.as_mut())
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let state: String = row.try_get(2)?;
+                Ok(FeedbackDeliveryBacklogItem {
+                    id: FeedbackRequestId(row.try_get(0)?),
+                    org_id: row.try_get(1)?,
+                    interrupted: state == "in_flight",
+                })
+            })
+            .collect()
     }
 
     /// Record the speculative exploration of this request's candidate answers
@@ -7250,6 +7456,155 @@ mod tests {
         );
         let stored = feedback_store.get(feedback.id).await.unwrap().unwrap();
         assert_eq!(stored.channel_delivery.as_ref(), Some(&retracted));
+    }
+
+    /// A request's channel delivery is claimed once and recorded once: a
+    /// second claim, a record without the claim's lease, and a take-over of a
+    /// claim whose lease has not expired are all refused, and only an expired
+    /// claim can be taken over or settled by a recovery sweep, which lists
+    /// exactly the requests whose delivery is unfinished.
+    #[tokio::test]
+    async fn test_feedback_channel_delivery_is_claimed_and_recorded_once() {
+        let db = setup_test_db().await;
+        insert_test_task(&db, "test-task").await;
+        let tenant_ctx = TenantContext::default();
+        let store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let params = |question: &str| CreateFeedbackRequestParams {
+            task_id: "test-task".to_string(),
+            feedback_type: FeedbackType::Question,
+            question: question.to_string(),
+            options: None,
+            attachments: None,
+            context: None,
+            session_id: None,
+            content_dir: None,
+            timeout: None,
+            expires_at: None,
+            origin: Some(serde_json::json!({ "channel": "telegram" })),
+        };
+        let system = crate::SystemContext::new(crate::SystemPrivilege);
+        let backlog = |grace: i64| {
+            FeedbackRequestStore::list_delivery_backlog(db.pool(), &system, grace, 100)
+        };
+        let feedback = store.create(&params("Keep the guest checkout?")).await.unwrap();
+
+        // A fresh request is in the backlog once it is older than the grace.
+        assert!(
+            backlog(3_600).await.unwrap().is_empty(),
+            "too young to sweep"
+        );
+        assert_eq!(
+            backlog(-1).await.unwrap(),
+            vec![FeedbackDeliveryBacklogItem {
+                org_id: tenant_ctx.org_id().as_str().to_string(),
+                id: feedback.id,
+                interrupted: false,
+            }]
+        );
+
+        let unclaimed = FeedbackDeliveryPrecondition::Unclaimed;
+        let lease = store
+            .claim_channel_delivery(feedback.id, &unclaimed, 600)
+            .await
+            .unwrap()
+            .expect("the first claim wins");
+        assert_eq!(
+            store.claim_channel_delivery(feedback.id, &unclaimed, 600).await.unwrap(),
+            None,
+            "a claimed delivery cannot be claimed again"
+        );
+        assert_eq!(
+            store
+                .claim_channel_delivery(
+                    feedback.id,
+                    &FeedbackDeliveryPrecondition::ClaimExpired,
+                    600
+                )
+                .await
+                .unwrap(),
+            None,
+            "a live claim cannot be taken over"
+        );
+        assert!(
+            backlog(-1).await.unwrap().is_empty(),
+            "a live claim is not swept"
+        );
+
+        let delivered = serde_json::json!({ "channel": "telegram", "state": "delivered" });
+        let stale = FeedbackDeliveryPrecondition::Claimed("1970-01-01T00:00:00.000Z".to_string());
+        assert!(
+            store
+                .record_channel_delivery(feedback.id, &stale, &delivered)
+                .await
+                .unwrap()
+                .is_none(),
+            "only the claim's holder records the outcome"
+        );
+        assert!(
+            store
+                .record_channel_delivery(feedback.id, &unclaimed, &delivered)
+                .await
+                .unwrap()
+                .is_none(),
+            "a claimed delivery is not recorded as unclaimed"
+        );
+        let recorded = store
+            .record_channel_delivery(
+                feedback.id,
+                &FeedbackDeliveryPrecondition::Claimed(lease.clone()),
+                &delivered,
+            )
+            .await
+            .unwrap()
+            .expect("the holder records");
+        assert_eq!(recorded.channel_delivery.as_ref(), Some(&delivered));
+        assert!(
+            store
+                .record_channel_delivery(
+                    feedback.id,
+                    &FeedbackDeliveryPrecondition::Claimed(lease),
+                    &delivered
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "a recorded delivery is final"
+        );
+        assert!(backlog(-1).await.unwrap().is_empty());
+
+        // A claim whose lease expired is an interrupted delivery: swept as
+        // such, and settled once.
+        let interrupted = store.create(&params("Drop the coupon field?")).await.unwrap();
+        store
+            .claim_channel_delivery(interrupted.id, &unclaimed, -1)
+            .await
+            .unwrap()
+            .expect("claimed");
+        assert_eq!(
+            backlog(3_600).await.unwrap(),
+            vec![FeedbackDeliveryBacklogItem {
+                org_id: tenant_ctx.org_id().as_str().to_string(),
+                id: interrupted.id,
+                interrupted: true,
+            }]
+        );
+        let failed = serde_json::json!({ "channel": "telegram", "state": "failed" });
+        let expired = FeedbackDeliveryPrecondition::ClaimExpired;
+        assert!(
+            store
+                .record_channel_delivery(interrupted.id, &expired, &failed)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .record_channel_delivery(interrupted.id, &expired, &failed)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(backlog(-1).await.unwrap().is_empty());
     }
 
     #[tokio::test]

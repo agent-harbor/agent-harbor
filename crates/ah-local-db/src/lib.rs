@@ -480,6 +480,8 @@ pub use models::{
     // Draft types
     DraftRecord,
     DraftStore,
+    FeedbackDeliveryBacklogItem,
+    FeedbackDeliveryPrecondition,
     FeedbackRequestFilter,
     FeedbackRequestId,
     FeedbackRequestRecord,
