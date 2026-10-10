@@ -1715,6 +1715,7 @@ dependencies = [
  "fs2",
  "jsonschema 0.17.1",
  "libc",
+ "mail-parser",
  "password-hash",
  "rand 0.8.6",
  "regex",

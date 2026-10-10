@@ -45,6 +45,11 @@ libc = { workspace = true }
 
 # JSON Schema validation
 jsonschema = "0.17"
+
+# RFC 5322 / MIME parser for the IMAP email-link ingress bridge (CM4 / M23,
+# `email_imap_source`). Shares the workspace pin used by the ah-bot-manager
+# Email-Channel adapter.
+mail-parser = { workspace = true }
 password-hash = "0.5"
 rand = { version = "0.8", features = ["std"] }
 
