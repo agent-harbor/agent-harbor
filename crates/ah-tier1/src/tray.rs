@@ -10,6 +10,9 @@ use std::sync::mpsc;
 use anyhow::Context;
 
 pub const TRAY_MENU_SHOW_ID: &str = "ah-tier1-show-window";
+pub const TRAY_MENU_NEW_TASK_ID: &str = "ah-tier1-new-task";
+pub const TRAY_MENU_NEW_CHAT_ID: &str = "ah-tier1-new-chat";
+pub const TRAY_MENU_OPEN_APP_ID: &str = "ah-tier1-open-app";
 pub const TRAY_MENU_QUIT_ID: &str = "ah-tier1-quit";
 pub const TRAY_ICON_SIZE: u32 = 22;
 
@@ -47,6 +50,14 @@ pub struct RgbaColor {
 }
 
 impl RgbaColor {
+    /// Template-image ink for the macOS menu bar, which retints it.
+    pub const BLACK: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0xff,
+    };
+
     pub const IDLE_CALM_GRAY: Self = Self {
         r: 0x9c,
         g: 0xa3,
@@ -146,6 +157,12 @@ pub enum TrayInput {
 pub enum TrayAction {
     ShowWindow,
     ToggleWindow,
+    /// Show the launcher in task mode.
+    NewTask,
+    /// Show the launcher in web chat mode.
+    NewChat,
+    /// Open the full Agent Harbor app.
+    OpenApp,
     Quit,
 }
 
@@ -158,6 +175,9 @@ pub fn action_for_tray_input(input: &TrayInput) -> Option<TrayAction> {
         } => Some(TrayAction::ToggleWindow),
         TrayInput::IconClick { .. } => None,
         TrayInput::MenuItem { id } if id == TRAY_MENU_SHOW_ID => Some(TrayAction::ShowWindow),
+        TrayInput::MenuItem { id } if id == TRAY_MENU_NEW_TASK_ID => Some(TrayAction::NewTask),
+        TrayInput::MenuItem { id } if id == TRAY_MENU_NEW_CHAT_ID => Some(TrayAction::NewChat),
+        TrayInput::MenuItem { id } if id == TRAY_MENU_OPEN_APP_ID => Some(TrayAction::OpenApp),
         TrayInput::MenuItem { id } if id == TRAY_MENU_QUIT_ID => Some(TrayAction::Quit),
         TrayInput::MenuItem { .. } => None,
     }
@@ -444,8 +464,7 @@ pub struct SystemTray {
 struct TrayComponents {
     _tray_icon: tray_icon::TrayIcon,
     _menu: tray_icon::menu::Menu,
-    _show_item: tray_icon::menu::MenuItem,
-    _quit_item: tray_icon::menu::MenuItem,
+    _items: Vec<tray_icon::menu::MenuItem>,
 }
 
 #[cfg(all(feature = "tray", target_os = "linux"))]
@@ -495,13 +514,37 @@ impl SystemTray {
         Self::install_with_audio_state(action_tx, None)
     }
 
+    /// Must run on the main thread with the event loop running: macOS only
+    /// shows status items created after the application has launched.
     pub fn install_with_audio_state(
         action_tx: mpsc::Sender<TrayAction>,
         audio_state_rx: Option<mpsc::Receiver<TrayAudioState>>,
     ) -> anyhow::Result<Self> {
-        let _ = audio_state_rx;
+        let components = build_tray_components(action_tx, None)?;
+        MAIN_THREAD_TRAY_ICON.with(|slot| {
+            *slot.borrow_mut() = Some(components._tray_icon.clone());
+        });
+        if let Some(audio_state_rx) = audio_state_rx {
+            // The icon is main-thread state, and Tier-1 must not wake up
+            // periodically while idle, so each state change is forwarded
+            // into the event loop as it arrives.
+            std::thread::Builder::new()
+                .name("ah-tier1-tray-audio".to_owned())
+                .spawn(move || {
+                    while let Ok(state) = audio_state_rx.recv() {
+                        let _ = slint::invoke_from_event_loop(move || {
+                            MAIN_THREAD_TRAY_ICON.with(|slot| {
+                                if let Some(tray_icon) = slot.borrow().as_ref() {
+                                    apply_audio_state_icon(tray_icon, state);
+                                }
+                            });
+                        });
+                    }
+                })
+                .context("failed to spawn tray audio-state forwarder")?;
+        }
         Ok(Self {
-            _components: build_tray_components(action_tx, None)?,
+            _components: components,
         })
     }
 }
@@ -512,28 +555,39 @@ fn build_tray_components(
     audio_state_rx: Option<mpsc::Receiver<TrayAudioState>>,
 ) -> anyhow::Result<TrayComponents> {
     use tray_icon::{
-        Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
-        menu::{Menu, MenuEvent, MenuItem},
+        MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
+        menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     };
 
-    let show_item = MenuItem::with_id(TRAY_MENU_SHOW_ID, "Show Window", true, None);
-    let quit_item = MenuItem::with_id(TRAY_MENU_QUIT_ID, "Quit", true, None);
-    let menu = Menu::with_items(&[&show_item, &quit_item])
-        .context("failed to build ah-tier1 tray menu")?;
-    let image = render_tray_icon(
-        TRAY_ICON_SIZE,
-        RgbaColor::IDLE_CALM_GRAY,
-        TrayAudioState::Idle,
-    );
-    let icon = Icon::from_rgba(image.rgba, image.width, image.height)
-        .context("failed to create AH constellation tray icon")?;
+    // TODO(tray-activity): the menu also carries the fleet section and the
+    // tray channel's feedback entries (specs/Agent-Harbor-GUI.md, "Tooltip +
+    // context menu" and "Fleet scope"), ported from
+    // electron-app/src/main/tray.ts.
+    let new_task_item = MenuItem::with_id(TRAY_MENU_NEW_TASK_ID, "New Task…", true, None);
+    let new_chat_item = MenuItem::with_id(TRAY_MENU_NEW_CHAT_ID, "New Chat…", true, None);
+    let open_app_item = MenuItem::with_id(TRAY_MENU_OPEN_APP_ID, "Open Agent Harbor", true, None);
+    let quit_item = MenuItem::with_id(TRAY_MENU_QUIT_ID, "Quit Agent Harbor", true, None);
+    let menu = Menu::with_items(&[
+        &new_task_item,
+        &new_chat_item,
+        &PredefinedMenuItem::separator(),
+        &open_app_item,
+        &PredefinedMenuItem::separator(),
+        &quit_item,
+    ])
+    .context("failed to build ah-tier1 tray menu")?;
+    let icon = tray_icon_for_audio_state(TrayAudioState::Idle)?;
 
+    // The menu bar convention on macOS is a menu on any click; elsewhere a
+    // left click toggles the launcher and a right click opens the menu.
+    let menu_on_left_click = cfg!(target_os = "macos");
     let builder = TrayIconBuilder::new()
         .with_tooltip("Agent Harbor")
         .with_menu(Box::new(menu.clone()))
-        .with_menu_on_left_click(false)
+        .with_menu_on_left_click(menu_on_left_click)
         .with_menu_on_right_click(true)
-        .with_icon(icon);
+        .with_icon(icon)
+        .with_icon_as_template(cfg!(target_os = "macos"));
     let tray_id = builder.id().clone();
     let tray_icon = builder.build().context("failed to register ah-tier1 tray icon")?;
 
@@ -542,13 +596,7 @@ fn build_tray_components(
         let tray_icon_for_audio = tray_icon.clone();
         gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
             while let Ok(state) = audio_state_rx.try_recv() {
-                let image = render_tray_icon(TRAY_ICON_SIZE, RgbaColor::IDLE_CALM_GRAY, state);
-                match Icon::from_rgba(image.rgba, image.width, image.height) {
-                    Ok(icon) => {
-                        let _ = tray_icon_for_audio.set_icon(Some(icon));
-                    }
-                    Err(_err) => {}
-                }
+                apply_audio_state_icon(&tray_icon_for_audio, state);
             }
             gtk::glib::ControlFlow::Continue
         });
@@ -600,7 +648,41 @@ fn build_tray_components(
     Ok(TrayComponents {
         _tray_icon: tray_icon,
         _menu: menu,
-        _show_item: show_item,
-        _quit_item: quit_item,
+        _items: vec![new_task_item, new_chat_item, open_app_item, quit_item],
     })
+}
+
+/// Idle on macOS is a template image the menu bar tints for light and dark
+/// appearance; audio states carry their colored overlay and are not
+/// templates.
+#[cfg(feature = "tray")]
+fn tray_icon_for_audio_state(state: TrayAudioState) -> anyhow::Result<tray_icon::Icon> {
+    // TODO(tray-activity): replace with the activity renderer (state color,
+    // fill level, breathing animation, agent-count badge, macOS monochrome)
+    // from specs/Agent-Harbor-GUI.md "Animated Tray Icon".
+    let color = if cfg!(target_os = "macos") && state == TrayAudioState::Idle {
+        RgbaColor::BLACK
+    } else {
+        RgbaColor::IDLE_CALM_GRAY
+    };
+    let image = render_tray_icon(TRAY_ICON_SIZE, color, state);
+    tray_icon::Icon::from_rgba(image.rgba, image.width, image.height)
+        .context("failed to create AH constellation tray icon")
+}
+
+#[cfg(all(feature = "tray", not(target_os = "linux")))]
+thread_local! {
+    static MAIN_THREAD_TRAY_ICON: std::cell::RefCell<Option<tray_icon::TrayIcon>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "tray")]
+fn apply_audio_state_icon(tray_icon: &tray_icon::TrayIcon, state: TrayAudioState) {
+    let Ok(icon) = tray_icon_for_audio_state(state) else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    let _ = tray_icon.set_icon_with_as_template(Some(icon), state == TrayAudioState::Idle);
+    #[cfg(not(target_os = "macos"))]
+    let _ = tray_icon.set_icon(Some(icon));
 }

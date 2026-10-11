@@ -69,9 +69,10 @@ pub use autostart::{
     windows_install_command, windows_uninstall_command,
 };
 pub use tray::{
-    RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, TrayAction, TrayAudioState,
-    TrayIconImage, TrayInput, TrayMouseButton, TrayMouseButtonState, action_for_tray_input,
-    render_constellation_icon, render_tray_icon,
+    RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_NEW_CHAT_ID, TRAY_MENU_NEW_TASK_ID, TRAY_MENU_OPEN_APP_ID,
+    TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, TrayAction, TrayAudioState, TrayIconImage, TrayInput,
+    TrayMouseButton, TrayMouseButtonState, action_for_tray_input, render_constellation_icon,
+    render_tray_icon,
 };
 pub use view_model::{
     AdvancedDelivery, AdvancedOptions, AdvancedSplitMode, AdvancedWorkspaceMode, AgentDefinition,
@@ -1982,7 +1983,34 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
     }
 }
 
+/// Run as a menu-bar app on macOS: the tray icon is the only presence, with
+/// no Dock icon, app switcher entry, or app menu (and so no stray Cmd-Q).
+/// Must run before the first window is created.
+fn select_resident_launcher_backend() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use slint::winit_030::{
+            SlintEvent,
+            winit::{
+                event_loop::EventLoop,
+                platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS},
+            },
+        };
+        let mut event_loop = EventLoop::<SlintEvent>::with_user_event();
+        event_loop
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_default_menu(false);
+        slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .with_winit_event_loop_builder(event_loop)
+            .select()
+            .map_err(|err| anyhow!("failed to select the Slint winit backend: {err}"))?;
+    }
+    Ok(())
+}
+
 fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
+    select_resident_launcher_backend()?;
     let controller = LauncherController::new()?;
     let (audio_event_tx, audio_event_rx) = mpsc::channel();
     let (audio_state_tx, audio_state_rx) = mpsc::channel();
@@ -2018,13 +2046,27 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     let _tray_action_thread = spawn_tray_action_dispatcher(
         tray_action_rx,
         controller.weak(),
+        controller.view_model_state(),
         controller.visible_state(),
         controller.animation_state(),
     );
 
+    // Status items only appear when created after the application has
+    // finished launching, so the tray is installed from inside the loop.
     #[cfg(feature = "tray")]
-    let _system_tray =
-        tray::SystemTray::install_with_audio_state(tray_action_tx, Some(audio_state_rx))?;
+    let _system_tray = {
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let installed = std::rc::Rc::clone(&slot);
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            match tray::SystemTray::install_with_audio_state(tray_action_tx, Some(audio_state_rx)) {
+                Ok(tray) => *installed.borrow_mut() = Some(tray),
+                Err(err) => write_diagnostic(format_args!(
+                    "ah-tier1 failed to install the tray icon: {err:#}"
+                )),
+            }
+        });
+        slot
+    };
 
     #[cfg(not(feature = "tray"))]
     let _system_tray = {
@@ -2137,6 +2179,7 @@ fn capture_visuals(output_dir: PathBuf) -> anyhow::Result<()> {
 }
 
 fn preview_scenario(slug: &str) -> anyhow::Result<()> {
+    select_resident_launcher_backend()?;
     let scenario = visual_capture_scenarios()
         .into_iter()
         .find(|scenario| scenario.slug == slug)
@@ -2414,6 +2457,7 @@ fn uninstall_autostart() -> anyhow::Result<()> {
 fn spawn_tray_action_dispatcher(
     rx: mpsc::Receiver<TrayAction>,
     launcher: slint::Weak<LauncherWindow>,
+    view_model: Arc<Mutex<LauncherViewModel>>,
     visible: Arc<AtomicBool>,
     animation: Arc<Mutex<LauncherAnimationController>>,
 ) -> std::thread::JoinHandle<()> {
@@ -2422,6 +2466,7 @@ fn spawn_tray_action_dispatcher(
             queue_launcher_action(
                 action,
                 launcher.clone(),
+                Arc::clone(&view_model),
                 Arc::clone(&visible),
                 Arc::clone(&animation),
             );
@@ -2522,6 +2567,7 @@ fn apply_audio_event_to_launcher(
 fn queue_launcher_action(
     action: TrayAction,
     launcher: slint::Weak<LauncherWindow>,
+    view_model: Arc<Mutex<LauncherViewModel>>,
     visible: Arc<AtomicBool>,
     animation: Arc<Mutex<LauncherAnimationController>>,
 ) {
@@ -2529,7 +2575,7 @@ fn queue_launcher_action(
         let Some(ui) = launcher.upgrade() else {
             return;
         };
-        if let Err(err) = apply_launcher_action(&ui, &visible, &animation, action) {
+        if let Err(err) = apply_launcher_action(&ui, &view_model, &visible, &animation, action) {
             write_diagnostic(format_args!("ah-tier1 launcher action failed: {err:#}"));
         }
     }) {
@@ -2541,6 +2587,7 @@ fn queue_launcher_action(
 
 fn apply_launcher_action(
     ui: &LauncherWindow,
+    view_model: &Arc<Mutex<LauncherViewModel>>,
     visible: &AtomicBool,
     animation: &Arc<Mutex<LauncherAnimationController>>,
     action: TrayAction,
@@ -2548,10 +2595,50 @@ fn apply_launcher_action(
     match action {
         TrayAction::ShowWindow => show_launcher(ui, visible, animation, true),
         TrayAction::ToggleWindow => toggle_launcher(ui, visible, animation, true),
+        TrayAction::NewTask | TrayAction::NewChat => {
+            let mode = if action == TrayAction::NewTask {
+                LauncherMode::CodingTask
+            } else {
+                LauncherMode::WebChat
+            };
+            set_launcher_mode_and_focus_prompt(ui, view_model, mode);
+            if visible.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                show_launcher(ui, visible, animation, true)
+            }
+        }
+        TrayAction::OpenApp => open_full_app(),
         TrayAction::Quit => {
             hide_launcher_immediately(ui, visible, animation);
             slint::quit_event_loop().context("failed to quit Slint event loop")
         }
+    }
+}
+
+/// Bundle identifier of the Electron app (electron-app/electron-builder.yml).
+#[cfg(target_os = "macos")]
+const FULL_APP_BUNDLE_ID: &str = "com.agentharbor.AgentHarbor";
+
+/// Open (or bring forward) the full Agent Harbor app.
+fn open_full_app() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-b", FULL_APP_BUNDLE_ID])
+            .spawn()
+            .context("failed to open the Agent Harbor app")?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // TODO(tray-open-app): launch the installed GUI on Linux (its .desktop
+        // entry) and Windows (its Start-menu shortcut); see
+        // specs/Agent-Harbor-GUI.md "Packaging Strategy".
+        write_diagnostic(format_args!(
+            "ah-tier1: opening the Agent Harbor app is not wired on this platform yet"
+        ));
+        Ok(())
     }
 }
 
