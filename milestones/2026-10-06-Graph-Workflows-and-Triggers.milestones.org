@@ -21,8 +21,9 @@
   (EP11); it deliberately has no generic level-triggered controller. If reactive
   bindings need one, it belongs here, in Trigger Bindings, and must keep the
   promotion and persistent-agent rules of Server-Initiated-Workflows.md.
-  Workspace-and-Execution-Profiles WA4/WA5 supplies the shared launch contract;
-  coordinate GW1/GW2 admission with that contract. GW10 embeds WA7's execution
+  Workspace-and-Execution-Profiles WA4/WA5 supplies the shared launch contract.
+  GW1's session operations admit through the existing =create_sub_session=
+  without it; WA5 adapts them to the contract. GW10 embeds WA7's execution
   panel component (WA7 does not depend on GW10). GW11 reuses WA6's
   draft/activation mechanism for workflow definitions. Trigger bindings (GW8) and
   workflow operations (GW2) adopt execution profiles in WA5b.

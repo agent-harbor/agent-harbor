@@ -35,7 +35,7 @@ Measured against `agents` on 2026-10-09.
 | What references workspaces | Workspace ID in every task, session and event               | Three incompatible families: `tasks.workspace_path` (a path, not an ID); `sessions.workspace_id` (an integer foreign key into `workspaces`, which the CLI sets to `None`); free-form string IDs in chat project/room bindings, RBAC, delegated agents and scheduled-task payloads (user-supplied, e.g. `ah manager bind`). The `workspaces` table (integer `id`, `UNIQUE(name)`, `external_id`, `org_id`, `team_id`) has no production writer. Extras defaults key the DB workspace scope by the integer `id`. |
 | `.ah-workspace`            | TOML `name`, `repos`, `server`                              | Parsed, but only `ah workspace create` writes it, and `repos`/`server` are only printed: `enumerate_repos` ignores the `repos` filter.                                                                                                                                                                                                                                                                                                                                                                         |
 | `.ah/config.toml`          | Workspace-level configuration overrides                     | Never loaded. Repository scope is `<repo>/.agents/config.toml` ([Configuration](Configuration.md)).                                                                                                                                                                                                                                                                                                                                                                                                            |
-| DB workspace scope         | Merged between User and Repo                                | Merged by the server's resolver, but no production path selects it (every non-test `workspace_key` is `None`), and the client's `load_config` injects no DB layers.                                                                                                                                                                                                                                                                                                                                            |
+| DB workspace scope         | Merged between User and Repo                                | Merged by the server's resolver, but only the extras-defaults endpoint selects it (by integer `workspaces.id`); session configuration resolution passes `workspace_key: None`, and the client's `load_config` injects no DB layers.                                                                                                                                                                                                                                                                            |
 | Detection                  | Highest ancestor with ≥ 1 VCS child; `.ah/` marks a root    | Nearest ancestor with more than one VCS child. A member repository's own `.ah/` (e.g. its `semantic-index.db`) makes that member its own workspace; see [issue](../issues/2026-10-09-workspace-detection-treats-a-member-repos-ah-directory-as-a-workspace-root.org).                                                                                                                                                                                                                                          |
 
 Multi-repo checkouts created by Reprobuild do not use the legacy `.repo/` layout:
@@ -75,16 +75,21 @@ Extend `.ah-workspace` with an `id` and an explicit workspace source declaration
   server-side contributions (trigger listeners, owned schedules, persistent agents).
   `ah workspace unenroll` revokes that authority without deleting history.
   Checking out a repository, or fetching a new revision of it, never enrolls it.
+- **Unenrolled workspaces.** A workspace found by auto-detection, without an
+  enrolled `.ah-workspace`, has no `ws_` ID and no server identity. Local tools
+  identify it by the path-derived ID of today (`Workspace::id`), which changes
+  when the checkout moves.
 
 **Migration** reconciles the three reference families, not a registration that does
 not exist:
 
 1. Give each `workspaces` row a `uid` holding the ULID; existing integer IDs remain
    internal keys so `sessions.workspace_id` and the extras-defaults DB scope keep
-   working.
-2. Map `tasks.workspace_path` values to workspace IDs by detecting the workspace at
-   each recorded path that still exists; unresolvable paths keep their path and are
-   reported, never guessed.
+   working. Replace the global `UNIQUE(name)` with uniqueness per owning team, so
+   two teams may use the same name ([Workspaces](Workspaces.md#multi-tenant-scoping)).
+2. Map `tasks.workspace_path` and `sessions.workspace_path` values to workspace IDs
+   by detecting the workspace at each recorded path that still exists; unresolvable
+   paths keep their path and are reported, never guessed.
 3. Map free-form string workspace references (chat bindings, RBAC, delegated
    agents, scheduled-task payloads) by exact name match within the owning team;
    report every unmatched or ambiguous reference instead of creating workspaces.
@@ -127,7 +132,8 @@ workspace values must be able to override it without pins. That makes DB overrid
 visible as ordinary higher-layer values with origins, never silent rewrites of Git.
 
 Its trust tier is **untrusted**, like Repo scope. Enrolling a source revision
-(above) raises that revision to the configured tier; a later revision fetched from
+(above) raises that revision to the configured tier, so the tier belongs to the
+loaded revision rather than to the scope; a later revision fetched from
 the remote is untrusted again until it is activated. Pins and the security policy
 floor apply unchanged. Hosted users may use DB workspace configuration without any
 Git repository.
@@ -243,9 +249,13 @@ or scanning the repositories it does not use.
    with an empty mount on Linux and denies it on macOS and Windows. The path-class
    contract is already verified on all three platforms by
    `crates/ah-cli/tests/sandbox_path_classes.rs`.
-5. Verify the layout, then publish the session root and only then provision the
-   sandbox. Renames therefore never touch a directory the sandbox has already
-   pinned by device and inode.
+5. Verify the layout and publish the session root before the first sandboxed
+   command starts. Hidden paths are applied by path each time a sandboxed command
+   starts, and a path that does not exist then is skipped. A command started
+   before parking would therefore see the excluded repositories at their original
+   paths and, after the renames, in an uncovered parking directory inside its
+   writable workspace. Parking renames only children of the session root, so the
+   root's device/inode pin does not detect a late rename.
 
 No move journal is kept. The instance is private and disposable: a crash before
 publication discards the instance and re-clones it from the baseline, which is
@@ -265,7 +275,9 @@ hidden, so the parking directory is not the only place excluded code exists:
   (for example `.zfs/snapshot`), and the clones-cache directory of every excluded
   repository. The executor's clones cache is per tenant, so even a readable cache
   never spans tenants. Full baseline preparation does not authorize a narrower
-  session to read every repository.
+  session to read every repository. This needs a sandbox backend whose path-class
+  cell in the [Sandbox Spec](Sandboxing/Sandbox-Spec.md) capability matrix is
+  measured; until SBP-M4 measures `devcontainer` and `vm`, they refuse it.
 - **A developer's own machine — a focus and speed aid, not a boundary.** Only the
   parking directory is hidden. The developer's live checkout and the shared clones
   cache stay readable, as everything else on the machine does. The session records
@@ -300,7 +312,8 @@ Planned; no coverage is claimed. The campaign file lists each test with its
 assurance fields.
 
 - Source resolution from any working directory inside root, member, and nested
-  repositories, with a member repository that has its own `.ah/`.
+  repositories, with a member repository that has its own `.ah/`, for both an
+  enrolled and an unenrolled workspace.
 - Precedence property test: for random layer contents, the workspace-file value
   wins over DB team and loses to User and DB workspace, and pins still bind.
 - Migration dry run over a database seeded with all three reference families,

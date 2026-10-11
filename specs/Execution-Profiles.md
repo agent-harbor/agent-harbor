@@ -122,10 +122,12 @@ explicitly migrate at a safe checkpoint with changed evidence recorded.
 | Webhook/event binding         | Connection, source authentication, filter/mapping, delivery identity and backlog.                       |
 | Persistent agent              | Feed, consumption checkpoint, ownership lease, aliases, fork mode and retirement.                       |
 
-The first four exist today and are adapted first (WA5). Webhook bindings
-([Trigger Bindings](Trigger-Bindings.md), GW8), workflow operations (GW1/GW2) and
-persistent agents ([Persistent Agents](Persistent-Agents.md), EP11) are themselves
-planned; each adopts the profile when it lands (WA5b). Until then a practice-owned
+The first four exist today and are adapted first (WA5), together with the session
+operations of [Graph Workflows](Graph-Workflows.md) GW1, which already admit
+through the SDK's sub-session creation. Graph workflow operations (GW2), webhook
+bindings ([Trigger Bindings](Trigger-Bindings.md), GW8) and persistent agents
+([Persistent Agents](Persistent-Agents.md), EP11) are themselves planned; each
+adopts the profile when it lands (WA5b). Until then a practice-owned
 schedule or persistent agent launches with its Extension's principal and the
 default task profile, as [Enabled Practices](Enabled-Practices.md) states.
 
@@ -170,8 +172,9 @@ and conversation dispatch. Conversation dispatch (`RealAgentHandler` behind
 `MessageHandler` in `ah-rest-server/src/channel_inbound.rs`) starts an agent process
 directly and never creates a task, so adapting it means moving it onto ordinary
 task creation, not adding a field. Adapt manual CLI/REST creation, scheduled-task
-launch settings, delegated-agent templates and conversation dispatch first; adapt
-workflow operations, trigger bindings and persistent agents as those land. Preserve existing APIs: old inline fields
+launch settings, delegated-agent templates, conversation dispatch and the existing
+session operations first; adapt graph workflow operations, trigger bindings and
+persistent agents as those land. Preserve existing APIs: old inline fields
 normalize into an anonymous resolved profile. Ambiguous inline/profile duplicates
 are rejected unless the command explicitly defines them as overrides.
 

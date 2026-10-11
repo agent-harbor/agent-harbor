@@ -1191,9 +1191,11 @@ Validation expectations for VM/devcontainer review sessions:
 
 ## Planned Changes: Full Workspace Baselines and Session Subsets
 
-☐ Prepare starting points keyed by workspace source, repository commit map,
-materializer/build inputs, platform, and access partition. Derive private session
-views by moving excluded repositories out of the workspace and agent access;
-preserve shared baselines, warm artifacts, dependency closure, and linked Git metadata.
-Journal moves/recovery and use safe provider fallbacks across filesystems. See
+☐ Prepare starting points keyed by workspace source revision, repository commit
+map, dependency closure, materializer/build inputs, platform, and tenant. Derive
+each session view as a copy-on-write clone of the baseline in which excluded
+repositories are renamed into a parking directory hidden from the agent; preserve
+shared baselines, warm artifacts, dependency closure, and linked Git metadata. No
+move journal is kept: a crash discards the clone. Providers without copy-on-write
+clones materialize only the selected closure. See
 [Workspace Repositories](Workspace-Repositories.md#full-workspace-starting-points-and-session-views).
