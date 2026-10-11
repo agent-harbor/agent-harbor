@@ -159,13 +159,13 @@ replaying a run is an explicit workflow invocation, not a preview side effect.
 
 Proposed REST contract, using existing authentication and ETags:
 
-| Endpoint                                     | Contract                                                                                 |
-| -------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| `POST /api/v1/trigger-sources/{id}/events`   | Adapter-authenticated ingestion; accepted event ID/receipt after durable persistence.    |
-| `GET /api/v1/trigger-bindings/{id}`          | Effective binding/revision, source health, backlog, and owned controller/schedule state. |
-| `GET /api/v1/trigger-bindings/{id}/events`   | Scoped delivery history with redacted payload/artifact links and task/run IDs.           |
-| `POST /api/v1/trigger-bindings/{id}/preview` | Pure validation/mapping; no dispatch.                                                    |
-| `POST /api/v1/trigger-bindings/{id}/replay`  | Authorized explicit resume/new-run selection with an idempotency key.                    |
+| Endpoint                                     | Contract                                                                                            |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/trigger-sources/{id}/events`   | Adapter-authenticated ingestion; accepted event ID/receipt after durable persistence.               |
+| `GET /api/v1/trigger-bindings/{id}`          | Effective binding/revision, source health, backlog, and level-triggered campaign or schedule state. |
+| `GET /api/v1/trigger-bindings/{id}/events`   | Scoped delivery history with redacted payload/artifact links and task/run IDs.                      |
+| `POST /api/v1/trigger-bindings/{id}/preview` | Pure validation/mapping; no dispatch.                                                               |
+| `POST /api/v1/trigger-bindings/{id}/replay`  | Authorized explicit resume/new-run selection with an idempotency key.                               |
 
 Binding mutation uses the normal scoped configuration API. The WebUI shows
 source → filter/condition → workflow, effective origins, revisions, credentials
