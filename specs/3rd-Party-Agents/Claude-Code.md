@@ -142,10 +142,13 @@ Claude Code does not provide an official checkpointing mechanism that restores b
 Claude Code supports resuming conversations across sessions. This is distinct from checkpointing and does not restore filesystem state.
 
 - **Session resumption**: Use `--resume [sessionId]` to continue from a previous conversation
-- **Continue mode**: `--continue` resumes the most recent conversation
-- **Session IDs**: Each conversation has a unique session ID for targeted resumption via `--session-id <uuid>`
+- **Continue mode**: `--continue` resumes the most recent conversation in the current directory
+- **Fork on resume**: `--fork-session` with `--resume <sessionId>` or `--continue` copies the history into a new session ID instead of appending to the original, which is left unchanged. This is the native fork [Persistent Agents](../Persistent-Agents.md#how-a-fork-is-made) prefers for Claude Code.
+- **Session IDs**: Each conversation has a unique session ID. `--session-id <uuid>` chooses the ID of a new conversation; resumption is by `--resume <sessionId>`
 - **Automatic session tracking**: Conversations are automatically saved and can be resumed
-- **Granularity**: No official support to resume at an arbitrary message/tool step inside a session
+- **Granularity**: No official support to resume or fork at an arbitrary message/tool step inside a session; a fork starts from the end of the resumed history
+
+Evidence for `--fork-session`: `claude --help` of Claude Code 2.1.280 (2026-10-11) documents it as "When resuming, create a new session ID instead of reusing the original (use with --resume or --continue)", and `--session-id` as "Use a specific session ID for the conversation". The 2026-08-24 Anthropic prompt-cache experiment created two children of one base session with `--resume <base> --fork-session` under Claude Code 2.1.220 and found one base history and two full child histories on disk ([Anthropic Active-Proxy Evidence](../../docs/research/Active-Proxy/Anthropic.md)). Whether the fork's first request reproduces the parent's prefix is measured by the per-agent fork tests of the Enabled Practices plan, EP10.
 
 ### Where are chat sessions stored?
 

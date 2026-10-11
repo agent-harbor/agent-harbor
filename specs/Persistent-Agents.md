@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-10-09
+last_updated: 2026-10-11
 ---
 
 # Persistent Agents
@@ -60,7 +60,7 @@ it depends on the session's **prompt mode**, fixed when the session starts:
   becomes part of the session's history.
 - `fork` (the default for persistent agents): the prompt is answered by a
   **short-lived fork** of the session at its latest state. The fork's answer is
-  returned to the asker, the fork exits, and nothing is written to the parent.
+  returned to the asker, the fork ends, and nothing is written to the parent.
 
 `ah session prompt --btw` forces a fork for one prompt to any session, whatever its
 mode; `--inline` forces an ordinary turn on a fork-mode session, for an operator who
@@ -79,12 +79,19 @@ A fork inherits the parent's context, and is cheap only if its first request
 reproduces the parent's last request prefix byte-for-byte so that the provider's
 prompt cache is read rather than rewritten. Per agent, in order of preference:
 
-1. **A native fork, as a separate short-lived process**: Claude Code
-   `--resume <id> --fork-session`; Codex `codex fork` or the app-server
-   `thread/fork` with `ephemeral`; goose ACP `session/fork`.
+1. **A native fork**, either as a separate short-lived process — Claude Code
+   `--resume <id> --fork-session`, Codex `codex exec fork --ephemeral <id>`
+   (`codex fork` is the interactive picker) — or inside the parent's running
+   agent, keyed by its ID: the Codex app-server's `thread/fork` with `ephemeral`,
+   and goose's ACP `session/fork`. Only an ephemeral Codex fork keeps the
+   parent's cache key ([Prompt Caching](3rd-Party-Agents/Prompt-Caching.md)). The
+   Codex request's cache-preserving `experimentalPredictionMode` requires a
+   loaded, persisted parent and no configuration overrides. goose's `session/fork` is an unstable ACP method that
+   goose serves without advertising it in its capabilities, so it is probed.
 2. **Agent Harbor's session-file reconstruction**
    ([`session_forker.rs`](../crates/ah-core/src/session_forker.rs)), which writes a
-   native session file ending at the fork point and launches the agent over it.
+   native session file ending at the fork point and launches the agent over it,
+   without restoring a filesystem snapshot.
 3. Driving a fork through an agent's terminal UI is not used.
 
 The fork runs on the executor that hosts the parent, in the parent's working

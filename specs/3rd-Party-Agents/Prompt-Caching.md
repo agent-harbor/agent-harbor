@@ -80,9 +80,17 @@ Sources: <https://ai.google.dev/gemini-api/docs/caching>,
 | opencode    | Breakpoints on system, last tool, last two messages; always 5 minutes (vendored Go version)                                                                                                                                               | —                                                                                                                                                                                                                                        | `third-party/opencode/internal/llm/provider/anthropic.go:60-193`                                                                                                  |
 | cline       | One breakpoint on the last user text part; always 5 minutes                                                                                                                                                                               | —                                                                                                                                                                                                                                        | `third-party/cline/sdk/packages/llms/src/providers/ai-sdk.ts:401-425`                                                                                             |
 
-**Codex forks are expected to start cold**: a fork gets a new thread ID, which
-changes both its cache key and the ID of its instruction item. Whether a
-`prompt_cache_key` override restores reuse is to be established by test.
+**Only an ephemeral Codex fork keeps the parent's cache key.** A fork gets a new
+thread ID, which changes the ID of its instruction item. Since Codex `bc5957eac9`
+(2026-09-11, "Preserve parent cache affinity for ephemeral forks") an
+**ephemeral** fork of a root session sends the parent's session ID as its
+`prompt_cache_key` (`fork_cache_key` in `core/src/session/session.rs`); a
+non-ephemeral fork sends its own and is expected to start cold. `codex exec fork
+--ephemeral` and the app-server's `thread/fork` with `ephemeral: true` both take
+the ephemeral path. The app-server's `experimentalPredictionMode` also inherits
+the loaded parent's effective configuration, tools and history "to maximize
+prompt-cache reuse". Whether the changed instruction item still breaks the prefix
+is to be established by test.
 
 ## What Breaks Prefix Identity
 

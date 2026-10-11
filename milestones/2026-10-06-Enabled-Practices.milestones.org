@@ -141,7 +141,6 @@
     - [ ] Extract spec-driven-development guidance from the base and role prompts into the =spec-driven-development= built-in, enabled by default.
     - [ ] Author =feature-branches= and =agents-branch-workflow= (options, fragments, landing-branch defaults) and =reprobuild=. The promotion schedule declaration is added in EP9, with the workflow it runs, because =[[schedules]]= parsing arrives in EP5.
     - [ ] Generate the agents-branch-workflow rules from, or test them against, the metacraft-dev-guidelines branching and promotion policies.
-    - [ ] Update the stale per-agent survey: Claude Code supports =--resume <id> --fork-session=.
 
 *** Verification
     - test_name: e2e_practices_default_guidance_preserved
@@ -159,7 +158,6 @@
     - ah-lib/AH-lite-system-prompt.md - Spec-driven text to extract
     - ah-lib/roles/ - Role prompts with spec-driven references
     - ah-lib/guides/Spec-Driven-Development.md - Guide owned by the practice
-    - specs/3rd-Party-Agents/Claude-Code.md - Fork flag survey
 
 ** EP5: Extension-owned schedules and reconciliation
    :PROPERTIES:
@@ -437,37 +435,52 @@
    :END:
 
 *** Deliverables
-    - [ ] Per agent, select the fork mechanism: native separate-process fork (Claude Code =--fork-session=, Codex =codex fork= or app-server =thread/fork=, goose ACP =session/fork=), else =SessionForker= reconstruction.
-    - [ ] Fork at the parent's latest completed turn while the parent keeps running; the fork answers, returns its answer, and exits.
-    - [ ] Run each fork under its own proxy session; attribute Codex in-process forks by =thread_id=.
-    - [ ] Record the per-agent result (mechanism, prefix match, divergence point) as a capability matrix.
+    - [ ] Per agent, select the fork mechanism. As a separate short-lived process: Claude Code =--resume <id> --fork-session=, Codex =codex exec fork --ephemeral <id>=, since only an ephemeral fork keeps the parent's =prompt_cache_key= (=codex fork= is the interactive picker). Inside the parent's running agent, keyed by its ID: Codex app-server =thread/fork= with =ephemeral=, whose cache-preserving =experimentalPredictionMode= needs a loaded, persisted parent and no configuration overrides; goose ACP =session/fork=, unstable and unadvertised, so probed. Otherwise =SessionForker= reconstruction.
+    - [ ] Read =loadSession= and =sessionCapabilities= from the agent's ACP =initialize= response; the client sends them as its own capabilities today (=issues/2026-10-11-the-acp-client-advertises-agent-capabilities-as-client-capabilities.org=).
+    - [ ] Add a =SessionForker= mode that writes the session file without restoring a snapshot, so a reconstructed fork runs in the parent's working directory.
+    - [ ] Fork at the parent's latest completed turn while the parent keeps running; the fork answers, returns its answer, and exits, or for an in-process fork is released.
+    - [ ] Give each fork its own session, linked to its parent, under its own proxy session; a Codex in-process fork is told apart by its =thread_id=. EP14 attributes captured requests to that session; EP15 rolls them up to the parent and alias.
+    - [ ] Record the per-agent result (mechanism, prefix match, divergence point, =prompt_cache_key=) as a capability matrix.
+    - [X] Update the stale per-agent surveys for Claude Code's =--fork-session=: =specs/3rd-Party-Agents/Claude-Code.md= and =specs/3rd-Party-Agents/Session-Forking-Implementation-Details.md=.
 
 *** Verification
-    - test_name: e2e_coordinator_fork_reproduces_parent_prefix
-      description: Per agent, real binary against the scenario LLM mock; the fork's first request equals the parent's last request plus the question, reporting the first divergent byte otherwise.
+    - test_name: e2e_agent_fork_reproduces_parent_prefix
+      description: Per agent and mechanism, real binary against the scenario LLM mock; compares the fork's first request with the parent's last request, then the parent's last response, then the question, and records the mechanism, match or first divergent byte, and =prompt_cache_key= in the matrix. Asserts equality only where the matrix expects it. Codex runs ephemeral and not, since only an ephemeral fork keeps the parent's =prompt_cache_key=, and a fork's new thread ID changes its instruction item.
       status: pending
-    - test_name: e2e_coordinator_fork_answer_returned_and_exits
-      description: The fork's answer reaches the asker and the fork process and its resources are released.
+    - test_name: e2e_agent_fork_answer_returned_and_released
+      description: The fork's answer reaches the asker; a process fork exits, an in-process fork's thread or session is released, and their resources are freed.
       status: pending
-    - test_name: e2e_coordinator_fork_isolated_from_parent
+    - test_name: e2e_agent_fork_isolated_from_parent
       description: The parent's next request contains neither the question nor the answer.
       status: pending
-    - test_name: e2e_coordinator_fork_while_parent_busy
+    - test_name: e2e_agent_fork_while_parent_busy
       description: The parent processes a delivered event while a fork runs; neither blocks the other.
       status: pending
-    - test_name: e2e_coordinator_fork_proxy_attribution
-      description: The proxy attributes fork traffic to the fork session, never to the parent.
+    - test_name: e2e_agent_fork_reconstructed_in_parent_directory
+      description: A reconstructed fork restores no snapshot, runs in the parent's working directory, and its first request carries that directory.
       status: pending
-    - test_name: live_coordinator_fork_cache_read
-      description: Opt-in, real provider; the fork's first response reports cache-read tokens covering the inherited prefix.
+    - test_name: e2e_agent_fork_acp_capability_probe
+      description: Real goose over ACP; the client reads the agent's capabilities from =initialize=, finds the unadvertised =session/fork= by probing, and an ACP agent without it falls back to reconstruction.
+      status: pending
+    - test_name: e2e_agent_fork_session_identity
+      description: Each fork is recorded as its own session linked to its parent, under its own proxy session; a Codex in-process fork's requests carry its own =thread_id=.
+      status: pending
+    - test_name: live_agent_fork_cache_read
+      description: Opt-in, real provider; where the matrix expects a match, the fork's first response reports cache-read tokens covering the inherited prefix; the Codex rows record whether it does.
       status: pending
 
 *** Key Source Files
-    - crates/ah-core/src/session_forker.rs - Session-file reconstruction
+    - crates/ah-core/src/session_forker.rs - Session-file reconstruction; always restores a snapshot workspace
     - crates/ah-agents/src/session_writer_registry.rs - Per-agent writers
     - crates/ah-agents/src/acp_session.rs - ACP client without fork or load support
+    - crates/ah-agents/src/agent_init.rs - =initialize= request and response
+    - crates/ah-running-agent/src/lib.rs - =AgentInput::AcpRequest= passthrough for =session/fork=
+    - crates/ah-cli/src/session_fork.rs - In-session fork endpoint (agentic-UX M10)
+    - crates/ah-rest-server/src/handlers/sessions.rs - =seed_native_session_for_branch= reconstruction
+    - crates/llm-api-proxy/src/mitm.rs - =codex_request_session_key= keys Codex traffic by =thread_id=
     - crates/llm-api-proxy/src/main.rs - Sub-agent tracking
     - tests/e2e-tests/acp-client-runs-scenario/ - Real-agent scenario harness
+    - specs/3rd-Party-Agents/Claude-Code.md - Session continuation and fork flags
 
 ** EP14: Cost and cache accounting
    :PROPERTIES:
@@ -636,7 +649,7 @@
 
 *** Verification
     - test_name: e2e_cost_attribution_session_fork_alias
-      description: Requests from a session and its fork are attributed separately and rolled up under the parent's alias.
+      description: Requests from a session and its fork, including a Codex in-process fork told apart by =thread_id=, are attributed separately and rolled up under the parent's alias.
       status: pending
 
 *** Key Source Files
