@@ -349,6 +349,14 @@ jobs:
       - name: Run complete Extras package tests
         run: just test-rust-package-focused ah-extensions --locked --retries 0
 
+      # Plugin Framework X10: `ah-plugin-host`'s integration tests are outside
+      # the --lib unit shard below, so the complete package runs here on both
+      # required Unix platforms. Its namespace tests (foreign /proc, hidepid) need
+      # unprivileged user namespaces, which these runners are not known to
+      # allow; they run in `sandbox-isolation`, whose prerequisites verify them.
+      - name: Run complete plugin-host package tests
+        run: just test-plugin-host --locked --retries 0
+
       # GOSTI2/AH1 gate: GostiOrchestrator (local subprocess + `vm-harness
       # serve`) against the Nix-pinned gosti binary on its deterministic mock
       # backend. Integration tests are outside the --lib unit shard below, so
@@ -608,6 +616,15 @@ jobs:
       # later steps, then fails with one line per missing capability.
       - name: Provide and check sandbox prerequisites
         run: scripts/check-sandbox-isolation-prereqs.sh --provision
+
+      # Plugin Framework X10: `ah-plugin-host`'s namespace tests (foreign
+      # /proc, RR4-1's `hidepid` /proc, and RR5-2's escapee hidden from the
+      # reaper) build user + PID + mount namespaces with `unshare`. They need the unprivileged namespaces the step above
+      # verified, and fail rather than skip without them (the `test` job runs
+      # the rest of the package). This run is not pinned to a delegated
+      # cgroup, so it does not guarantee `LinuxCgroup` coverage.
+      - name: Run plugin-host namespace tests (foreign /proc, hidepid)
+        run: just test-plugin-host-namespaces --locked --retries 0
 
       - name: Run Linux sandbox isolation suites
         run: just test-sandbox-isolation

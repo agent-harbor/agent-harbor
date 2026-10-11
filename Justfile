@@ -349,6 +349,12 @@ RUST_TEST_UNIT_EXCLUDES := "--exclude ah-command-trace-shim-static"
 # builds WITHOUT `--features fuse` (see `build-rust-unit-test-binaries`). On a
 # host where FUSE looks available they drove that FUSE-less host, which exits
 # at once, and each timed out after 30 s; fs-tests.yml covers FUSE mounts.
+# `ah-plugin-host`'s `process::tests::namespace::*` (the foreign-/proc test
+# and the `hidepid` tests, which remount their own namespace's /proc) build
+# user + PID + mount namespaces and need unprivileged user namespaces, which
+# the generic runners are not known to allow;
+# `test-plugin-host-namespaces` runs them in the `sandbox-isolation` job, whose
+# prerequisite check verifies them.
 RUST_TEST_UNIT_FILTER := \
   "not (" + \
   "package(acp-client-runs-scenario) " + \
@@ -363,6 +369,7 @@ RUST_TEST_UNIT_FILTER := \
   "| package(ah-cli) & test(/task::tests::integration_/) " + \
   "| package(ah-cli) & test(use_cmd::desktop::script_runner::tests::desktop_script_defaults_to_root_app_for_tree_sessions) " + \
   "| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer) " + \
+  "| package(ah-plugin-host) & test(/^process::tests::namespace::/) " + \
   "| package(sandbox-integration)" + \
   ")"
 
@@ -982,6 +989,30 @@ test-fleet-connect-e2e *args:
 
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
+
+# Plugin Framework X10: the complete `ah-plugin-host` package — its unit tests
+# and the integration tests the generic `--lib` shard never runs — except the
+# namespace tests (foreign /proc, hidepid), which need unprivileged user
+# namespaces (see `test-plugin-host-namespaces`). Required on Linux and macOS
+# (ci.yml `test`).
+test-plugin-host *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-plugin-host --profile single -E "not test(/^process::tests::namespace::/)" {{args}}'
+
+# Plugin Framework X10: `ah-plugin-host`'s namespace tests — the foreign-/proc
+# test, the RR4-1 `hidepid` test (a dead tree is never provable through a
+# `hidepid` /proc) and the RR5-2 hidden-escapee test (a same-uid, non-dumpable
+# `setsid()` escapee that `hidepid=ptraceable` hides from the capability-less
+# reaper is still killed through the subreaper's children, and the kill is
+# answered "unconfirmed"). They build user + PID + mount namespaces with
+# `unshare` (the `hidepid` ones remount the namespace's own /proc; a
+# single-uid namespace suffices: `hidepid` hides a non-dumpable process even
+# from its own uid without `CAP_SYS_PTRACE`) and FAIL (never skip) without
+# unprivileged user namespaces, so they run where those are verified: ci.yml's
+# `sandbox-isolation` job (Linux). `--no-tests=fail`: a renamed test cannot
+# turn this into a run of nothing. Not covered here: the `LinuxCgroup`
+# containment (this run is not pinned to a delegated cgroup).
+test-plugin-host-namespaces *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-plugin-host --profile single --lib --no-tests=fail -E "test(/^process::tests::namespace::/)" {{args}}'
 
 # GOSTI2/AH1 gate `t_ah_creates_vm_via_gosti` plus the stub-level crud
 # contract test and the binding's unit tests. Drives GostiOrchestrator (local

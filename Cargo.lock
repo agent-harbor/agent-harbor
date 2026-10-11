@@ -2679,6 +2679,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-plugin-host"
+version = "0.6.5"
+dependencies = [
+ "ah-proc-contain",
+ "blake3",
+ "libc",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.2",
+ "tracing",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
 name = "ah-plugin-protocol"
 version = "0.6.5"
 dependencies = [
