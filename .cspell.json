@@ -1661,6 +1661,7 @@
     "nodev",
     "noexec",
     "NOFILE",
+    "nofork",
     "nographic",
     "nogroup",
     "nohup",

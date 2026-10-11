@@ -114,18 +114,37 @@ fuse-overlayfs`), which is gated on `VMH_RUNNER_DOCKER=1`. An image built
    what we are seeing, because the failure is an exit status rather than a spawn
    error, so the deployed image does carry it.
 
-2. **Nothing establishes a machine id.** `dbus-uuidgen`,
-   `systemd-machine-id-setup` and `/etc/machine-id` appear nowhere in the
-   recipe. Debian cloud bases ship `/etc/machine-id` deliberately EMPTY so each
-   instance generates its own on first boot; `dbus-daemon` refuses to start
-   without one. That fits every observation: the binary exists, it exits 1, and
-   it does so in ~50 ms, before any socket work.
+2. **`--session` needs a config file, and Debian 12 ships it separately.**
+   `/usr/share/dbus-1/session.conf` comes from `dbus-session-bus-common`, not
+   from the package carrying the daemon, so a guest can have `dbus-daemon` on
+   PATH and no session configuration.
 
-So the likely fix is in the recipe, not in agent-harbor: make `dbus`
-unconditional and ensure a machine id at build or first boot. Both are small.
-Neither is applied here, and neither is CONFIRMED -- confirming it needs a shell
-on one of these guests to read `/etc/machine-id` and run `dbus-daemon --session`
-by hand, which an ephemeral guest does not survive long enough to offer.
+**Reproduced, not inferred.** Run by hand with no session config present,
+`dbus-daemon` fails exactly the way these guests do:
+
+```text
+$ dbus-daemon --session --nofork --address=unix:path=/tmp/x
+Failed to start message bus: Failed to open ".../session.conf": No such file or directory
+exit 1
+```
+
+That matches every observation: the binary exists, it exits 1, and it does so
+before any socket work.
+
+**A machine id is NOT the cause**, although it is the folklore answer and an
+earlier revision of this file said so. Falsified by experiment: on a host with
+neither `/etc/machine-id` nor `/var/lib/dbus/machine-id`, `dbus-daemon` given a
+config file starts and keeps running. So `dbus-uuidgen` is not the fix, and
+baking a machine id into the image would be actively wrong -- every cloned
+guest would claim one identity, and systemd mints a per-instance id at boot
+anyway.
+
+The fix is in the recipe, not in this repository: vm-harness
+`guest-recipes/linux-x64-runner/build-runner-image.sh` now installs `dbus` in
+the CI baseline instead of only inside the docker bake, and asserts
+`session.conf` so a future slimming of that package list fails the build. Still
+unconfirmed end to end -- that needs a built image and a guest, and an ephemeral
+guest does not outlive the job that created it.
 
 ## Reproduction
 
