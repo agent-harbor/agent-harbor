@@ -99,6 +99,34 @@ not run tests that need one.
    a capability shows up red, never as a vacuous green". A skip here would hide
    exactly the condition this issue is about.
 
+## Traced into the image build
+
+The guest is the `vmh-linux-runner` Incus image from vm-harness
+(`guest-recipes/linux-x64-runner/build-runner-image.sh`), a Debian
+system-container built on the `debian/12/cloud` base. Two things in that recipe
+bear on this:
+
+1. **`dbus` is installed conditionally, not unconditionally.** The base apt step
+   installs `git xz-utils ca-certificates fuse3`. `dbus` appears only inside the
+   HR1 docker-runtime block (`apt-get install -y -qq iptables uidmap dbus
+fuse-overlayfs`), which is gated on `VMH_RUNNER_DOCKER=1`. An image built
+   without that flag would have no `dbus-daemon` at all -- though that is NOT
+   what we are seeing, because the failure is an exit status rather than a spawn
+   error, so the deployed image does carry it.
+
+2. **Nothing establishes a machine id.** `dbus-uuidgen`,
+   `systemd-machine-id-setup` and `/etc/machine-id` appear nowhere in the
+   recipe. Debian cloud bases ship `/etc/machine-id` deliberately EMPTY so each
+   instance generates its own on first boot; `dbus-daemon` refuses to start
+   without one. That fits every observation: the binary exists, it exits 1, and
+   it does so in ~50 ms, before any socket work.
+
+So the likely fix is in the recipe, not in agent-harbor: make `dbus`
+unconditional and ensure a machine id at build or first boot. Both are small.
+Neither is applied here, and neither is CONFIRMED -- confirming it needs a shell
+on one of these guests to read `/etc/machine-id` and run `dbus-daemon --session`
+by hand, which an ephemeral guest does not survive long enough to offer.
+
 ## Reproduction
 
 Push any branch, let the `x86_64-linux` Rust shard schedule, and read the
