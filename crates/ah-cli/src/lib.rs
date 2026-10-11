@@ -330,6 +330,11 @@ pub enum Commands {
         /// constrained value (Configuration.md §"Security-critical keys").
         #[arg(long = "explain-security")]
         explain_security: bool,
+        /// Explain where configuration comes from: the workspace configuration
+        /// source and its origin, every layer's location and load outcome, and
+        /// (with a key) which layer set that key.
+        #[arg(long = "explain", conflicts_with_all = ["value", "delete", "explain_security"])]
+        explain: bool,
     },
     Health(health::HealthArgs),
     /// Launch the interactive onboarding wizard

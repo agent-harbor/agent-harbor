@@ -150,6 +150,7 @@ fn verify_live_launch_uses_enablement_resolver_with_options_and_roles() {
     let launch = resolve_launch_enablement(
         &merged,
         &[], // no file `[extras] default` array — the key model IS the source
+        &config_core::provenance::Provenance::default(),
         &with,
         &[],
         &store,
@@ -322,6 +323,7 @@ fn verify_remote_bundle_threads_options() {
     let launch = resolve_launch_enablement(
         &merged,
         &[],
+        &config_core::provenance::Provenance::default(),
         &with,
         &[],
         &store,

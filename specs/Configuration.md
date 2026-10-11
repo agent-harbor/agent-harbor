@@ -23,8 +23,11 @@ Layered configuration supports system, user, repo, and repo-user scopes. Values 
   - macOS: `$HOME/Library/Application Support/agent-harbor/config.toml`
   - Windows: `%APPDATA%/agent-harbor/config.toml` (precedence is given to `~/.config` when both exist as noted below)
   - Custom (when `AH_HOME` is set): `$AH_HOME/config.toml`
+- Workspace file: `.agents/workspace.toml` of the workspace's one selected configuration source — the root checkout by default, or a dedicated repository at a pinned commit and path ([Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence)). Members' `.agents/workspace.toml` files are never discovered.
 - Repo: `<repo>/.agents/config.toml`
 - Repo‑user: `<repo>/.agents/config.user.toml` (ignored by VCS; add to `.gitignore`)
+
+A legacy `<workspace>/.ah/config.toml` is **not** a configuration location: it is never loaded. `ah config --explain` and `ah workspace show` report it as unread, and `ah workspace import-legacy-config` imports it explicitly into the workspace file.
 
 Paths are illustrative; the CLI prints the exact search order in `ah config --explain` and logs them at debug level.
 
@@ -64,15 +67,22 @@ Precedence order for **ordinary preferences** (highest to lowest):
 6. **Repo scope** — `<repo>/.agents/config.toml`
 7. **DB workspace scope** — database workspace-level layer
 8. **User scope** — `~/.config/agent-harbor/config.toml` (or `$AH_HOME/config.toml`)
-9. **DB team scope** — database team-level layer. The more-specific of the two
-   organization tiers; higher priority than the DB org scope so a team value
-   refines an org value, but subject to any org (or system) pins.
-10. **DB org scope** — database organization-level layer. Higher priority than
+9. **Workspace-file scope** — `.agents/workspace.toml` of the workspace's selected
+   configuration source. Committed content shared by everyone who checks the
+   workspace out, so it loses to the developer's own User scope and to the DB
+   workspace scope, and beats the DB team and org scopes. Its trust tier belongs
+   to the **loaded revision**: untrusted unless the loaded file is the enrolled
+   revision of the enrolled source
+   ([Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence)).
+10. **DB team scope** — database team-level layer. The more-specific of the two
+    organization tiers; higher priority than the DB org scope so a team value
+    refines an org value, but subject to any org (or system) pins.
+11. **DB org scope** — database organization-level layer. Higher priority than
     the system scope (an org-wide default beats a machine default), but still
     subject to any **non-overridable pins** set by the system scope (see
     [Non-overridable pins](#non-overridable-pins-generalized)). Because pins mask
     foundation-upward, an org pin binds the higher DB team scope.
-11. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
+12. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
 
 The database layers are absent in a purely local/OSS run with no server; there,
 the order collapses to the original file/env/CLI chain. When a `remote-server`
@@ -100,7 +110,7 @@ resolved values reveals.
 
 Two policies, by **who chose the file**:
 
-- **A discovered layer** (system, user, repo, repo-user) is **loaded if it can
+- **A discovered layer** (system, user, workspace file, repo, repo-user) is **loaded if it can
   be, skipped with a warning if it cannot.** The warning names the scope, the
   absolute path, and the **failing key or the failing line**, and goes to
   standard error on every invocation that resolves configuration — not to the
@@ -218,7 +228,12 @@ Three sections exist primarily so the floor has keys to constrain:
 (`trust-class`). Every key in the latter two is security-critical.
 
 **Scope trust is three-valued, and the grant is not a scope.** Untrusted workspace
-scopes (`repo`, `repo-user`) may narrow and never relax. The invoking user's own input
+scopes (`repo`, `repo-user`, and the workspace file at any revision other than the
+enrolled one) may narrow and never relax. The workspace file is the one scope whose
+tier is carried **per loaded layer** rather than by the scope: the resolved
+provenance records each loaded layer's tier, and the floor, the Extras floor and
+`--explain-security` read it from there, so a scope-only answer cannot trust a
+revision nobody enrolled. The invoking user's own input
 (`ENV`, `--config`, flags) may relax for their own session but **not** under a
 third-party grant — `--no-monitoring` is refused outright there. The enforced
 system/org/**grant** policy is applied **after** every scope has resolved, so

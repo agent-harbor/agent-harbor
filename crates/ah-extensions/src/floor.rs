@@ -60,7 +60,7 @@ pub fn ref_identity(reference: &str) -> String {
     }
 }
 
-/// Whether a scope is a trusted floor scope for the security-critical Extra
+/// Whether the layer at a scope is trusted for the security-critical Extra
 /// grant dimension.
 ///
 /// # This used to be a deny-list, and TPWI M17 made it an allow-list
@@ -73,9 +73,10 @@ pub fn ref_identity(reference: &str) -> String {
 /// smaller enum than the one it receives: a new `Scope` variant was silently
 /// *trusted*, and adding one required no edit here at all.
 ///
-/// It now delegates to [`Scope::trust_tier`], whose `match` has no wildcard arm,
-/// so a new scope is a compile error until somebody states its tier. The verdict
-/// is unchanged for all eleven current variants — this closes the open-enum hazard
+/// It now delegates to [`Scope::trust_tier`] (through the resolution's
+/// per-layer tier), whose `match` has no wildcard arm, so a new scope is a
+/// compile error until somebody states its tier. The verdict was unchanged for
+/// all eleven variants of the time — this closed the open-enum hazard
 /// without moving any scope across the line — and it is now **one** definition
 /// shared with the security-critical policy floor
 /// (`ah_config_types::policy_floor`), so the two cannot disagree about which
@@ -90,8 +91,16 @@ pub fn ref_identity(reference: &str) -> String {
 ///
 /// [`ConfigScopeTier::may_relax_without_grant`]:
 ///     ah_config_types::policy_floor::ConfigScopeTier::may_relax_without_grant
-fn is_trusted_floor_scope(scope: Scope) -> bool {
-    scope.trust_tier().is_trusted_for_extras_floor()
+///
+/// # Per loaded layer, not per scope
+///
+/// The tier is asked of `resolution` — the layer it loaded at `scope` — rather
+/// than of the scope. The two agree for every scope but the workspace file, whose
+/// tier belongs to the loaded revision (trusted only at the enrolled revision).
+/// An empty provenance answers with each scope's base tier, which for the
+/// workspace file is untrusted.
+fn is_trusted_layer(resolution: &config_core::provenance::Provenance, scope: Scope) -> bool {
+    resolution.trust_tier(scope).is_trusted_for_extras_floor()
 }
 
 /// A diagnostic emitted when the monotonic policy floor clamps (drops) a
@@ -143,7 +152,7 @@ pub struct LayeredDefault {
 ///   scope *remove/narrow* freely: a repo list that omits a user Extra removes
 ///   it, and removals always win.
 /// - **Floor** = the set of Extra names that any *trusted* scope
-///   ([`is_trusted_floor_scope`]) listed. A privileged Extra is permitted only
+///   ([`is_trusted_layer`]) listed. A privileged Extra is permitted only
 ///   if it is in this set (a trusted scope granted it).
 /// - **Clamp** = for each Extra in the requested set introduced by an
 ///   *untrusted* scope, drop it (with a diagnostic) when it is privileged and
@@ -151,6 +160,31 @@ pub struct LayeredDefault {
 ///   are kept.
 pub fn compose_layered_default_with_floor<F>(
     per_scope: &[(Scope, Vec<String>)],
+    is_privileged: F,
+) -> LayeredDefault
+where
+    F: FnMut(&str) -> Option<bool>,
+{
+    compose_layered_default_with_floor_in(
+        per_scope,
+        &config_core::provenance::Provenance::default(),
+        is_privileged,
+    )
+}
+
+/// [`compose_layered_default_with_floor`] for contributions read out of a
+/// resolved configuration: each scope is trusted or not by the tier of the layer
+/// `resolution` loaded there.
+///
+/// The difference is the workspace file, whose tier belongs to the revision
+/// loaded rather than to its scope. The plain form judges every scope at its
+/// base tier — for the workspace file, untrusted — so it is right for
+/// hand-assembled contributions and fail-safe, but it would clamp an Extra an
+/// enrolled workspace file granted. Production callers holding a resolution use
+/// this one.
+pub fn compose_layered_default_with_floor_in<F>(
+    per_scope: &[(Scope, Vec<String>)],
+    resolution: &config_core::provenance::Provenance,
     mut is_privileged: F,
 ) -> LayeredDefault
 where
@@ -165,7 +199,7 @@ where
     // Names any trusted scope granted — the floor of permitted privileged Extras.
     let mut permitted: HashSet<String> = HashSet::new();
     for (scope, list) in per_scope {
-        if is_trusted_floor_scope(*scope) {
+        if is_trusted_layer(resolution, *scope) {
             for reference in list {
                 permitted.insert(ref_identity(reference));
             }
@@ -185,7 +219,7 @@ where
 
         // A trusted winning scope needs no clamp; the floor only constrains
         // additions introduced by an untrusted (workspace) scope.
-        if is_trusted_floor_scope(winner_scope) || permitted.contains(&identity) {
+        if is_trusted_layer(resolution, winner_scope) || permitted.contains(&identity) {
             effective.push(reference.clone());
             continue;
         }
@@ -287,6 +321,7 @@ fn format_scope(scope: Scope) -> &'static str {
         Scope::System => "system",
         Scope::DbOrg => "db-org",
         Scope::DbTeam => "db-team",
+        Scope::WorkspaceFile => "workspace-file",
         Scope::User => "user",
         Scope::DbWorkspace => "db-workspace",
         Scope::Repo => "repo",
@@ -355,6 +390,9 @@ mod tests {
             (Scope::System, true),
             (Scope::DbOrg, true),
             (Scope::DbTeam, true),
+            // The workspace file's BASE tier; an enrolled revision's loaded
+            // layer is trusted through `is_trusted_layer`.
+            (Scope::WorkspaceFile, false),
             (Scope::User, true),
             (Scope::DbWorkspace, true),
             (Scope::Repo, false),
@@ -364,21 +402,21 @@ mod tests {
             (Scope::CliConfig, true),
             (Scope::Flags, true),
         ];
-        // `Configuration.md` §"Configuration Layers and Precedence" lists eleven
-        // layers; a twelfth variant without a row here fails the count below and
+        // `Configuration.md` §"Configuration Layers and Precedence" lists twelve
+        // layers; a thirteenth variant without a row here fails the count below and
         // fails `Scope::trust_tier`'s wildcard-free `match` at compile time.
-        assert_eq!(expected.len(), 11);
+        assert_eq!(expected.len(), 12);
         for (scope, trusted) in expected {
             assert_eq!(
-                is_trusted_floor_scope(*scope),
+                is_trusted_layer(&config_core::provenance::Provenance::default(), *scope),
                 *trusted,
                 "{scope:?} has the wrong Extras-floor trust"
             );
         }
-        // Exactly two scopes are untrusted, and they are the two in-tree files.
-        // A count rather than a floor: a scope silently moving to the trusted
-        // side changes it.
-        assert_eq!(expected.iter().filter(|(_, trusted)| !trusted).count(), 2);
+        // Exactly three scopes are untrusted at their base tier, and they are the
+        // three in-tree files. A count rather than a floor: a scope silently
+        // moving to the trusted side changes it.
+        assert_eq!(expected.iter().filter(|(_, trusted)| !trusted).count(), 3);
     }
 
     #[test]

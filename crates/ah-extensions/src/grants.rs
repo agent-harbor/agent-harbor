@@ -189,8 +189,11 @@ impl TrustedScope {
             }
             // The machine owner's own configuration is the approving party.
             Scope::User => GrantRole::Owner,
-            // In-tree repository files are attacker-controlled content.
-            Scope::Repo | Scope::RepoUser => {
+            // In-tree repository files are attacker-controlled content. The
+            // committed workspace file is too: an enrolled revision earns the
+            // configured tier for the policy floor, but an approval is consent
+            // the machine owner gives, and no checked-out file can give it.
+            Scope::Repo | Scope::RepoUser | Scope::WorkspaceFile => {
                 return Err(GrantError::RepositoryCannotApprove {
                     key: GRANTS_KEY.to_string(),
                 });

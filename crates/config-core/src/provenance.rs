@@ -14,8 +14,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// as pre-built JSON at the positions defined in Configuration.md
 /// (§"Configuration Layers and Precedence"):
 ///
-/// `System < DbOrg < DbTeam < User < DbWorkspace < Repo < DbRepo < RepoUser <
-/// Env < CliConfig < Flags`.
+/// `System < DbOrg < DbTeam < WorkspaceFile < User < DbWorkspace < Repo < DbRepo
+/// < RepoUser < Env < CliConfig < Flags`.
 ///
 /// The organization tier ([`Scope::DbOrg`]) sits just above `System` — the
 /// broadest, most-foundational database tier — and the team tier
@@ -23,6 +23,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// ordinary merge; but because CFG1's universal pins mask foundation-upward, an
 /// `org`-tier pin binds the team tier (an org pin cannot be overridden by a team
 /// value).
+///
+/// The workspace file ([`Scope::WorkspaceFile`]) sits **below the User scope and
+/// above DB team** (`specs/Workspace-Repositories.md` §"Configuration source and
+/// precedence"): committed content shared by everyone who checks the workspace
+/// out must not override a developer's own User configuration, and server-side
+/// DB workspace values must be able to override it without pins.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Scope {
     /// `/etc/agent-harbor/config.toml` (machine defaults, lowest precedence).
@@ -34,6 +40,11 @@ pub enum Scope {
     /// Database **team** layer — more specific than the org tier and just above
     /// it, subordinate to org pins. Below User.
     DbTeam,
+    /// `.agents/workspace.toml` read from the workspace's **one** selected
+    /// configuration source (the root checkout, or a dedicated repository at a
+    /// pinned revision). Below User, above DB team. Its trust tier is carried
+    /// per loaded layer: see [`Provenance::trust_tier`].
+    WorkspaceFile,
     /// `~/.config/agent-harbor/config.toml`.
     User,
     /// Database workspace layer — below the repository tier.
@@ -53,6 +64,27 @@ pub enum Scope {
 }
 
 impl Scope {
+    /// Every scope, in precedence order (lowest first).
+    ///
+    /// Written out rather than derived so a test sweeping the whole domain does
+    /// not depend on the `Ord` it may be checking; a variant missing here fails
+    /// [`Scope::policy_tag`]'s and [`Scope::trust_tier`]'s wildcard-free `match`es
+    /// no less, but it fails the sweeps that use this list by name.
+    pub const ALL: &'static [Scope] = &[
+        Scope::System,
+        Scope::DbOrg,
+        Scope::DbTeam,
+        Scope::WorkspaceFile,
+        Scope::User,
+        Scope::DbWorkspace,
+        Scope::Repo,
+        Scope::DbRepo,
+        Scope::RepoUser,
+        Scope::Env,
+        Scope::CliConfig,
+        Scope::Flags,
+    ];
+
     /// Whether this scope is one of the database-sourced layers.
     pub fn is_database(self) -> bool {
         matches!(
@@ -61,9 +93,24 @@ impl Scope {
         )
     }
 
-    /// The **trust tier** this scope carries for security-critical keys
+    /// The **base trust tier** this scope carries for security-critical keys
     /// (TPWI M17; `specs/Configuration.md` §"Security-critical keys and the
     /// monotonic policy floor").
+    ///
+    /// # A base, not the answer, for the workspace file
+    ///
+    /// For every scope but one this *is* the tier. [`Scope::WorkspaceFile`] is the
+    /// exception: its tier belongs to the **revision that was loaded**, not to the
+    /// scope (`specs/Workspace-Repositories.md` §"Configuration source and
+    /// precedence"). An enrolled source revision carries the configured tier; any
+    /// other revision of the same file — a fresh clone that was never enrolled, a
+    /// newer commit fetched from the remote, an uncommitted edit — is untrusted. So
+    /// the base here is the *untrusted* one, and only a loaded layer that proves it
+    /// is the enrolled revision raises it, through
+    /// [`crate::workspace_file::WorkspaceFileLayer::trust_tier`] and
+    /// [`Provenance::trust_tier`]. Consumers of the floor read the tier from the
+    /// provenance, never from here, so a scope-only answer cannot trust a revision
+    /// nobody enrolled.
     ///
     /// # Why this is an allow-list and not a deny-list
     ///
@@ -99,8 +146,9 @@ impl Scope {
             | Scope::DbWorkspace
             | Scope::DbRepo => Tier::Configured,
             // In-tree workspace files — attacker-supplied when a repository is
-            // cloned.
-            Scope::Repo | Scope::RepoUser => Tier::Untrusted,
+            // cloned. The workspace file is untrusted until its loaded layer
+            // proves it is the enrolled revision (see above).
+            Scope::Repo | Scope::RepoUser | Scope::WorkspaceFile => Tier::Untrusted,
             // The invoking user's own per-invocation input.
             Scope::Env | Scope::CliConfig | Scope::Flags => Tier::InvokingUser,
         }
@@ -115,6 +163,7 @@ impl Scope {
             Scope::System => "system",
             Scope::DbOrg => "db-org",
             Scope::DbTeam => "db-team",
+            Scope::WorkspaceFile => "workspace-file",
             Scope::User => "user",
             Scope::DbWorkspace => "db-workspace",
             Scope::Repo => "repo",
@@ -126,7 +175,11 @@ impl Scope {
         }
     }
 
-    /// This scope as a [`ah_config_types::policy_floor::ScopeRef`].
+    /// This scope as a [`ah_config_types::policy_floor::ScopeRef`], at its
+    /// **base** tier.
+    ///
+    /// Use [`Provenance::policy_scope_ref`] for a scope that came out of a resolved
+    /// configuration: that one carries the tier of the layer actually loaded.
     pub fn policy_scope_ref(self) -> ah_config_types::policy_floor::ScopeRef {
         ah_config_types::policy_floor::ScopeRef::new(self.policy_tag(), self.trust_tier())
     }
@@ -145,7 +198,7 @@ mod scope_tier_tests {
     /// `ah-extensions` + `config-core` loop. The reason is worth recording: an
     /// exhaustive sweep over all eleven variants already existed, in
     /// `ah_extensions::floor`, and it asserts
-    /// `is_trusted_floor_scope` — a *boolean* that is `true` for both of those
+    /// `is_trusted_floor_scope` (now `is_trusted_layer`) — a *boolean* that is `true` for both of those
     /// tiers. A sweep over the right domain comparing the wrong property is not
     /// coverage of this mapping, and the crate that owns the mapping had no test at
     /// all.
@@ -162,6 +215,9 @@ mod scope_tier_tests {
             (Scope::System, Tier::Configured),
             (Scope::DbOrg, Tier::Configured),
             (Scope::DbTeam, Tier::Configured),
+            // The workspace file's BASE tier. Its loaded layer may raise it, but
+            // only by proving the enrolled revision (see `Provenance::trust_tier`).
+            (Scope::WorkspaceFile, Tier::Untrusted),
             (Scope::User, Tier::Configured),
             (Scope::DbWorkspace, Tier::Configured),
             (Scope::DbRepo, Tier::Configured),
@@ -176,9 +232,17 @@ mod scope_tier_tests {
             (Scope::CliConfig, Tier::InvokingUser),
             (Scope::Flags, Tier::InvokingUser),
         ];
-        // `Configuration.md` lists eleven layers. A twelfth variant fails this
+        // `Configuration.md` lists twelve layers. A thirteenth variant fails this
         // count, and fails `trust_tier`'s wildcard-free `match` at compile time.
-        assert_eq!(expected.len(), 11);
+        assert_eq!(expected.len(), 12);
+        // `Scope::ALL` lists exactly these variants, in precedence order.
+        let mut listed: Vec<Scope> = expected.iter().map(|(scope, _)| *scope).collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            Scope::ALL,
+            "Scope::ALL must list every variant in order"
+        );
         for (scope, tier) in expected {
             assert_eq!(
                 scope.trust_tier(),
@@ -187,7 +251,7 @@ mod scope_tier_tests {
             );
         }
         // Enumerated rather than counted, so a variant moving between tiers fails
-        // by name: six configured, two untrusted, three invoking-user.
+        // by name: six configured, three untrusted, three invoking-user.
         let by_tier = |want: Tier| {
             expected
                 .iter()
@@ -197,7 +261,11 @@ mod scope_tier_tests {
         };
         assert_eq!(
             by_tier(Tier::Untrusted),
-            vec!["Repo".to_string(), "RepoUser".to_string()]
+            vec![
+                "WorkspaceFile".to_string(),
+                "Repo".to_string(),
+                "RepoUser".to_string()
+            ]
         );
         assert_eq!(
             by_tier(Tier::InvokingUser),
@@ -244,6 +312,36 @@ pub struct Provenance {
     /// `--explain`) so a would-be override discarded by a pin is visible and
     /// auditable (requested vs effective).
     pub dropped: BTreeMap<String, Vec<(Scope, J)>>,
+    /// The trust tier of each layer that was **loaded**, keyed by its scope.
+    ///
+    /// Recorded by the loader for every layer it merged. It differs from
+    /// [`Scope::trust_tier`] only for [`Scope::WorkspaceFile`], whose tier belongs
+    /// to the revision loaded rather than to the scope; the loader accepts at most
+    /// one workspace-file layer, so one entry per scope is one entry per layer.
+    /// Read it through [`Provenance::trust_tier`].
+    pub layer_tiers: BTreeMap<Scope, ah_config_types::policy_floor::ConfigScopeTier>,
+}
+
+impl Provenance {
+    /// The trust tier of the layer this resolution loaded at `scope`.
+    ///
+    /// Falls back to the scope's base tier for a scope with no loaded layer — a
+    /// hand-built provenance in a test, or a history entry for a layer that
+    /// recorded none. For [`Scope::WorkspaceFile`] that base is *untrusted*, so the
+    /// fallback can never trust a workspace file whose revision nobody checked.
+    pub fn trust_tier(&self, scope: Scope) -> ah_config_types::policy_floor::ConfigScopeTier {
+        self.layer_tiers.get(&scope).copied().unwrap_or_else(|| scope.trust_tier())
+    }
+
+    /// `scope` as a [`ah_config_types::policy_floor::ScopeRef`] carrying the tier of
+    /// the layer this resolution actually loaded there.
+    ///
+    /// This is the form every consumer of the policy floor must use for a scope
+    /// read out of [`Provenance::changes`]: [`Scope::policy_scope_ref`] knows only
+    /// the base tier.
+    pub fn policy_scope_ref(&self, scope: Scope) -> ah_config_types::policy_floor::ScopeRef {
+        ah_config_types::policy_floor::ScopeRef::new(scope.policy_tag(), self.trust_tier(scope))
+    }
 }
 
 /// Record provenance changes between two JSON configurations

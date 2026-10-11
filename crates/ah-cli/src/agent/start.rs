@@ -7424,6 +7424,7 @@ impl AgentStartArgs {
     ) -> anyhow::Result<
         Option<(
             Vec<(config_core::Scope, Vec<String>)>,
+            config_core::provenance::Provenance,
             Vec<crate::agent::extras_launch::ResolvedExtra>,
             serde_json::Value,
         )>,
@@ -7499,6 +7500,7 @@ impl AgentStartArgs {
         let launch = extras_launch::resolve_launch_enablement(
             &config_result.resolved_json,
             &per_scope,
+            &config_result.provenance,
             &self.with_extras,
             &self.without_extras,
             &store,
@@ -7519,7 +7521,15 @@ impl AgentStartArgs {
             return Ok(None);
         }
 
-        Ok(Some((per_scope, launch.resolved, launch.merged)))
+        // The provenance travels with the contributions: the trust of each
+        // contribution is the tier of the layer this resolution loaded (a
+        // workspace file is trusted only at its enrolled revision).
+        Ok(Some((
+            per_scope,
+            config_result.provenance,
+            launch.resolved,
+            launch.merged,
+        )))
     }
 
     /// Build the base64 delivery bundle for a REMOTE-executor launch's effective
@@ -7542,7 +7552,8 @@ impl AgentStartArgs {
     ) -> anyhow::Result<Option<(String, String)>> {
         use crate::agent::{extras_launch, extras_remote};
 
-        let Some((_per_scope, resolved, merged)) = self.resolve_effective_extras()? else {
+        let Some((_per_scope, _resolution, resolved, merged)) = self.resolve_effective_extras()?
+        else {
             return Ok(None);
         };
         let caps = agent_software.extra_translation_capability();
@@ -7621,8 +7632,8 @@ impl AgentStartArgs {
         // ⇒ strict no-op (no Extras configured/requested). `merged` is the resolved
         // fragment (with the file-array bridge overlaid) — the source of the stored
         // per-extra `options` values threaded into materialization.
-        let (per_scope, resolved, merged) = match self.resolve_effective_extras()? {
-            Some(triple) => triple,
+        let (per_scope, resolution, resolved, merged) = match self.resolve_effective_extras()? {
+            Some(resolution) => resolution,
             None => return Ok(unrestricted()),
         };
 
@@ -7635,7 +7646,7 @@ impl AgentStartArgs {
         // Applied by the caller before sandbox setup.
         let egress_hosts = extras_launch::declared_egress_hosts(&resolved);
         let posture = ExtrasSandboxPosture::for_tier(
-            trust_tier_for_launch(&per_scope, &resolved),
+            trust_tier_for_launch(&per_scope, &resolution, &resolved),
             egress_hosts,
         );
         for note in &posture.notes {

@@ -5,11 +5,14 @@
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
+use crate::config::WorkspaceResolution;
 use ah_core::workspace::{self, WorkspaceConfig};
+use ah_core::workspace_source::{SourceOutcome, WorkspaceSourceDecl, WorkspaceSourceKind};
 use ah_repo::VcsRepo;
 use ah_workspace_delta::{DeltaApplicationResult, WorkspaceDelta, apply_delta};
 use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand, ValueEnum};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 #[derive(Args)]
@@ -37,6 +40,17 @@ pub enum WorkspaceCommands {
         /// Friendly name for the workspace
         #[arg(long)]
         name: Option<String>,
+    },
+    /// Import a legacy `.ah/config.toml`, which is never loaded, into the
+    /// workspace file of the workspace's root configuration source
+    #[command(name = "import-legacy-config")]
+    ImportLegacyConfig {
+        /// The legacy file to import (default: the only one the workspace has)
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Report what would be imported without writing anything
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Workspace delta operations for cross-environment starting points
     Delta {
@@ -70,6 +84,9 @@ pub async fn run(args: &WorkspaceArgs, cwd: &Path) -> anyhow::Result<()> {
         WorkspaceCommands::List { format } => run_list(format, cwd).await,
         WorkspaceCommands::Show { name } => run_show(name.as_deref(), cwd).await,
         WorkspaceCommands::Create { path, name } => run_create(path, name.as_deref()).await,
+        WorkspaceCommands::ImportLegacyConfig { from, dry_run } => {
+            run_import_legacy_config(from.as_deref(), *dry_run, cwd)
+        }
         WorkspaceCommands::Delta { command } => run_delta(command).await,
     }
 }
@@ -154,25 +171,16 @@ async fn run_list(_format: &OutputFormat, cwd: &Path) -> anyhow::Result<()> {
 }
 
 async fn run_show(name: Option<&str>, cwd: &Path) -> anyhow::Result<()> {
-    let ws_root = if let Some(name) = name {
-        PathBuf::from(name)
-    } else {
-        match workspace::detect_workspace(cwd) {
-            Some(ws) => ws.root,
-            None => anyhow::bail!(
-                "No workspace detected. Specify a workspace path or run from within one."
-            ),
-        }
-    };
+    let start = name.map(PathBuf::from).unwrap_or_else(|| cwd.to_path_buf());
+    let resolution = WorkspaceResolution::detect(&start).ok_or_else(|| match name {
+        Some(name) => anyhow::anyhow!("Not a workspace: {name}"),
+        None => anyhow::anyhow!(
+            "No workspace detected. Specify a workspace path or run from within one."
+        ),
+    })?;
+    let ws = &resolution.workspace;
 
-    let ws = workspace::detect_workspace(&ws_root)
-        .ok_or_else(|| anyhow::anyhow!("Not a workspace: {}", ws_root.display()))?;
-
-    let repos = workspace::enumerate_repos(&ws.root);
-
-    println!("Workspace: {}", ws.root.display());
-    println!("ID: {}", ws.id);
-    println!("Detection: {:?}", ws.detection_method);
+    print!("{}", render_workspace_source(&resolution));
     println!();
 
     if let Some(ref config) = ws.config {
@@ -189,6 +197,7 @@ async fn run_show(name: Option<&str>, cwd: &Path) -> anyhow::Result<()> {
         println!();
     }
 
+    let repos = workspace::enumerate_repos(&ws.root);
     println!("Repositories ({}):", repos.len());
     for repo in &repos {
         let name = repo.file_name().unwrap_or_default().to_string_lossy();
@@ -208,26 +217,264 @@ async fn run_show(name: Option<&str>, cwd: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The workspace, its identity and its configuration source — which
+/// repository, revision and path the workspace file comes from, why that source
+/// is selected, and what came of reading it — plus any legacy `.ah/config.toml`
+/// that is present and not read.
+///
+/// Shared by `ah workspace show` and `ah config --explain`, so the two cannot
+/// describe the source differently.
+pub(crate) fn render_workspace_source(resolution: &WorkspaceResolution) -> String {
+    let ws = &resolution.workspace;
+    let source = &resolution.source;
+    let mut out = String::new();
+    let _ = writeln!(out, "Workspace: {}", ws.root.display());
+    let _ = writeln!(out, "ID: {}", ws.id);
+    let _ = writeln!(out, "Identity: {}", ws.id_kind);
+    let _ = writeln!(out, "Detection: {:?}", ws.detection_method);
+    if let Some(error) = &ws.config_error {
+        let _ = writeln!(out, ".ah-workspace: INVALID — {error}");
+    }
+
+    let _ = writeln!(out, "Configuration source: {}", source.kind);
+    let _ = writeln!(out, "  Origin: {}", source.origin);
+    let _ = writeln!(
+        out,
+        "  Repository: {}",
+        source
+            .repository
+            .as_deref()
+            .map(|repo| repo.display().to_string())
+            .unwrap_or_else(|| "(none)".to_string())
+    );
+    let declared_rev = match ws.config.as_ref().and_then(|config| config.source.as_ref()) {
+        Some(WorkspaceSourceDecl::Dedicated { rev, .. }) => Some(rev.as_str()),
+        _ => None,
+    };
+    let revision = match (&source.outcome, declared_rev) {
+        (SourceOutcome::Loaded(layer), _) => layer.loaded_revision.to_string(),
+        (_, Some(rev)) => format!("{rev} (pinned; not resolved)"),
+        (_, None) => "(none)".to_string(),
+    };
+    let _ = writeln!(out, "  Revision: {revision}");
+    let _ = writeln!(
+        out,
+        "  Path: {}",
+        source.path.as_deref().unwrap_or("(none)")
+    );
+    let file = match &source.outcome {
+        SourceOutcome::Loaded(layer) => format!(
+            "loaded at the workspace-file scope from {} (trust: {} — {})",
+            layer.origin,
+            layer.trust_tier(),
+            layer.trust_reason()
+        ),
+        SourceOutcome::Absent => "absent (the source has no workspace file)".to_string(),
+        SourceOutcome::DatabaseOnly => {
+            "none (db-only source: the workspace's configuration comes from the DB workspace scope)"
+                .to_string()
+        }
+        SourceOutcome::Failed(reason) => format!("NOT LOADED — {reason}"),
+    };
+    let _ = writeln!(out, "  Workspace file: {file}");
+
+    let legacy = workspace::legacy_ah_configs(ws);
+    if !legacy.is_empty() {
+        let _ = writeln!(out, "Legacy configuration (never loaded):");
+        for path in legacy {
+            let _ = writeln!(
+                out,
+                "  {} — UNREAD; import it with `ah workspace import-legacy-config --from {}`",
+                path.display(),
+                path.display()
+            );
+        }
+    }
+    out
+}
+
+/// `ah workspace import-legacy-config`: move the settings of a legacy
+/// `.ah/config.toml` — which no loader reads — into the workspace file of the
+/// root configuration source, where they resolve at the workspace-file scope.
+///
+/// Explicit by design (`specs/Workspace-Repositories.md`: "reported as unread
+/// and offered for import, never loaded implicitly"). It refuses rather than
+/// guesses: a key the workspace file already sets to a different value is a
+/// conflict, reported by name and never by value, and nothing is written. The
+/// imported file is renamed to `config.toml.imported`, so it is no longer
+/// reported as unread.
+fn run_import_legacy_config(from: Option<&Path>, dry_run: bool, cwd: &Path) -> anyhow::Result<()> {
+    let resolution = WorkspaceResolution::detect(cwd)
+        .ok_or_else(|| anyhow::anyhow!("No workspace detected from {}", cwd.display()))?;
+    let legacy = workspace::legacy_ah_configs(&resolution.workspace);
+    let from = match from {
+        Some(path) => {
+            let path = dunce::canonicalize(path)
+                .with_context(|| format!("cannot find {}", path.display()))?;
+            if !legacy.iter().any(|candidate| candidate == &path) {
+                bail!(
+                    "{} is not a legacy .ah/config.toml of the workspace at {}",
+                    path.display(),
+                    resolution.workspace.root.display()
+                );
+            }
+            path
+        }
+        None => match legacy.as_slice() {
+            [] => bail!(
+                "the workspace at {} has no legacy .ah/config.toml",
+                resolution.workspace.root.display()
+            ),
+            [only] => only.clone(),
+            many => bail!(
+                "the workspace has {} legacy files; name one with --from: {}",
+                many.len(),
+                many.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+            ),
+        },
+    };
+    if resolution.source.kind != WorkspaceSourceKind::Root {
+        bail!(
+            "the workspace's configuration source is {} ({}); the import writes the root \
+             checkout's .agents/workspace.toml, which that source does not read. Move the \
+             settings into the selected source instead.",
+            resolution.source.kind,
+            resolution.source.origin
+        );
+    }
+    let target = resolution.workspace.root.join(config_core::workspace_file::WORKSPACE_FILE_PATH);
+    let renamed = from.with_extension("toml.imported");
+    if renamed.exists() {
+        bail!(
+            "{} already exists; remove it before importing {} again",
+            renamed.display(),
+            from.display()
+        );
+    }
+
+    let legacy_text = std::fs::read_to_string(&from)
+        .with_context(|| format!("cannot read {}", from.display()))?;
+    // The same validation a loaded layer gets. The faults name keys and lines,
+    // never values: a configuration value is as likely as not a secret.
+    if let Err(faults) =
+        config_core::loader::parse_layer(&legacy_text, config_core::Scope::WorkspaceFile)
+    {
+        bail!(
+            "{} is not a valid configuration layer, so it was not imported — {}",
+            from.display(),
+            config_core::LayerFault::join(&faults)
+        );
+    }
+    let legacy_doc: toml::Table = legacy_text
+        .parse()
+        .with_context(|| format!("cannot parse {}", from.display()))?;
+    let mut target_doc: toml::Table = match std::fs::read_to_string(&target) {
+        Ok(text) => text.parse().with_context(|| format!("cannot parse {}", target.display()))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot read {}", target.display()));
+        }
+    };
+
+    let mut imported = Vec::new();
+    let mut conflicts = Vec::new();
+    merge_legacy_table(
+        &mut target_doc,
+        &legacy_doc,
+        "",
+        &mut imported,
+        &mut conflicts,
+    );
+    if !conflicts.is_empty() {
+        bail!(
+            "not imported: {} already sets {} to a different value. Resolve the conflict by \
+             hand, then import again.",
+            target.display(),
+            conflicts.join(", ")
+        );
+    }
+    let rendered = toml::to_string_pretty(&target_doc)?;
+    if let Err(faults) =
+        config_core::loader::parse_layer(&rendered, config_core::Scope::WorkspaceFile)
+    {
+        bail!(
+            "the merged workspace file would not be a valid configuration layer — {}",
+            config_core::LayerFault::join(&faults)
+        );
+    }
+
+    if dry_run {
+        println!(
+            "Would import {} key(s) from {} into {} (workspace-file scope): {}",
+            imported.len(),
+            from.display(),
+            target.display(),
+            imported.join(", ")
+        );
+        return Ok(());
+    }
+    crate::config_commands::write_text_atomically(&target, &rendered)?;
+    std::fs::rename(&from, &renamed).with_context(|| {
+        format!(
+            "imported into {}, but could not rename {} to {}; rename it by hand",
+            target.display(),
+            from.display(),
+            renamed.display()
+        )
+    })?;
+    println!(
+        "Imported {} key(s) from {} into {} (workspace-file scope): {}",
+        imported.len(),
+        from.display(),
+        target.display(),
+        imported.join(", ")
+    );
+    println!("The imported file was renamed to {}.", renamed.display());
+    Ok(())
+}
+
+/// Merge `source` into `target` leaf by leaf, recording each dotted key added
+/// and each key `target` already sets to a different value. Tables merge;
+/// everything else — arrays included — is a leaf, as in the configuration merge.
+fn merge_legacy_table(
+    target: &mut toml::Table,
+    source: &toml::Table,
+    prefix: &str,
+    imported: &mut Vec<String>,
+    conflicts: &mut Vec<String>,
+) {
+    for (key, value) in source {
+        let dotted = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match (target.get_mut(key), value) {
+            (Some(toml::Value::Table(existing)), toml::Value::Table(incoming)) => {
+                merge_legacy_table(existing, incoming, &dotted, imported, conflicts);
+            }
+            (Some(existing), incoming) => {
+                if existing != incoming {
+                    conflicts.push(dotted);
+                }
+            }
+            (None, incoming) => {
+                target.insert(key.clone(), incoming.clone());
+                imported.push(dotted);
+            }
+        }
+    }
+}
+
 async fn run_create(path: &Path, name: Option<&str>) -> anyhow::Result<()> {
     // Ensure directory exists
     std::fs::create_dir_all(path)?;
 
     let config = WorkspaceConfig {
         name: name.map(|s| s.to_string()),
-        repos: None,
-        server: None,
+        ..WorkspaceConfig::default()
     };
-
-    let config_path = path.join(".ah-workspace");
-    let toml_content = toml::to_string_pretty(&config)?;
-    // toml serialises an all-None struct as empty; write a header so the file
-    // is clearly intentional and human-editable.
-    let content = if toml_content.trim().is_empty() {
-        "# Agent Harbor workspace configuration\n# See: ah workspace show\n".to_string()
-    } else {
-        toml_content
-    };
-    std::fs::write(&config_path, content)?;
+    let config_path = workspace::write_workspace_config(path, &config)?;
 
     println!("Created workspace at: {}", path.display());
     println!("Configuration: {}", config_path.display());

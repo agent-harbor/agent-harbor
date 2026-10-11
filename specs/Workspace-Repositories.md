@@ -26,17 +26,17 @@ the code, not from that description.
 
 ## Current State
 
-Measured against `agents` on 2026-10-09.
+Measured against `agents` on 2026-10-09; the Workspace ID, `.ah-workspace`, `.ah/config.toml` and Detection rows updated 2026-10-11.
 
 | Area                       | Specified in [Workspaces](Workspaces.md)                    | Implemented                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | -------------------------- | ----------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Workspace ID               | Order-independent hash of the repositories' remote URLs     | First 16 hex characters of the SHA-256 of the canonical root **path** (`ah_core::workspace::Workspace::id`). The ID changes whenever the checkout moves; nothing derives an ID from remotes.                                                                                                                                                                                                                                                                                                                   |
+| Workspace ID               | Order-independent hash of the repositories' remote URLs     | An `.ah-workspace` `id` (`ws_<ULID>`) is read and used as the workspace ID; it survives moving the checkout. Without one the ID is the first 16 hex characters of the SHA-256 of the canonical root **path** (`ah_core::workspace::workspace_id`), which changes whenever the checkout moves. Nothing derives an ID from remotes; nothing yet writes an `id` (enrollment is planned below).                                                                                                                    |
 | Server registration        | `PUT /api/v1/workspaces/{id}`, deferred `pending-sync.json` | None. `GET /workspaces` and `GET /workspaces/:id` are placeholders (`ah-rest-server/src/handlers/workspaces.rs`); `workspace.auto_register` and `pending-sync.json` appear nowhere in code.                                                                                                                                                                                                                                                                                                                    |
 | What references workspaces | Workspace ID in every task, session and event               | Three incompatible families: `tasks.workspace_path` (a path, not an ID); `sessions.workspace_id` (an integer foreign key into `workspaces`, which the CLI sets to `None`); free-form string IDs in chat project/room bindings, RBAC, delegated agents and scheduled-task payloads (user-supplied, e.g. `ah manager bind`). The `workspaces` table (integer `id`, `UNIQUE(name)`, `external_id`, `org_id`, `team_id`) has no production writer. Extras defaults key the DB workspace scope by the integer `id`. |
-| `.ah-workspace`            | TOML `name`, `repos`, `server`                              | Parsed, but only `ah workspace create` writes it, and `repos`/`server` are only printed: `enumerate_repos` ignores the `repos` filter.                                                                                                                                                                                                                                                                                                                                                                         |
-| `.ah/config.toml`          | Workspace-level configuration overrides                     | Never loaded. Repository scope is `<repo>/.agents/config.toml` ([Configuration](Configuration.md)).                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `.ah-workspace`            | TOML `name`, `repos`, `server`                              | Parsed, with `id` and the `[source]` declaration below; a declaration that does not parse is reported, not ignored. Only `ah workspace create` writes it, and `repos`/`server` are only printed: `enumerate_repos` ignores the `repos` filter.                                                                                                                                                                                                                                                                 |
+| `.ah/config.toml`          | Workspace-level configuration overrides                     | Never loaded. Reported as unread by `ah workspace show` and `ah config --explain`, and imported explicitly by `ah workspace import-legacy-config`. Repository scope is `<repo>/.agents/config.toml`; workspace scope is the selected source's `.agents/workspace.toml` ([Configuration](Configuration.md)).                                                                                                                                                                                                    |
 | DB workspace scope         | Merged between User and Repo                                | Merged by the server's resolver, but only the extras-defaults endpoint selects it (by integer `workspaces.id`); session configuration resolution passes `workspace_key: None`, and the client's `load_config` injects no DB layers.                                                                                                                                                                                                                                                                            |
-| Detection                  | Highest ancestor with ≥ 1 VCS child; `.ah/` marks a root    | Nearest ancestor with more than one VCS child. A member repository's own `.ah/` (e.g. its `semantic-index.db`) makes that member its own workspace; see [issue](../issues/2026-10-09-workspace-detection-treats-a-member-repos-ah-directory-as-a-workspace-root.org).                                                                                                                                                                                                                                          |
+| Detection                  | Highest ancestor with ≥ 1 VCS child; `.ah/` marks a root    | `.ah-workspace`, then the highest ancestor that groups repositories, then the nearest repository. `.ah/` is not a marker, so a member repository's own `.ah/` no longer makes it a workspace ([Workspaces](Workspaces.md#auto-detection-algorithm)).                                                                                                                                                                                                                                                           |
 
 Multi-repo checkouts created by Reprobuild do not use the legacy `.repo/` layout:
 each member repository has a real `.git` whose `objects/info/alternates` holds an
@@ -103,7 +103,41 @@ The workspace repository is normally the root checkout containing membership
 metadata and `.agents/workspace.toml`. Configuration may instead come from a named
 dedicated repository with a pinned commit and path. Select exactly one source; no
 implicit discovery of every sibling's workspace file. Record source repository,
-revision, relative path, and origin. Distinguish root-repo scope
+revision, relative path, and origin.
+
+The source is declared by the `[source]` table of `.ah-workspace`:
+
+```toml
+[source]
+kind = "root"        # the default when no [source] table is present
+```
+
+```toml
+[source]
+kind = "dedicated"
+repo = "workspace-config"            # repository directory, relative to the workspace root
+rev = "<full 40- or 64-hex commit>"  # pinned; a branch or abbreviated id is refused
+path = "agents/workspace.toml"       # file, relative to that repository
+```
+
+```toml
+[source]
+kind = "db-only"     # no workspace file; the DB workspace scope holds the configuration
+```
+
+- **root** reads the root checkout's working-tree `.agents/workspace.toml`. Its
+  revision is `HEAD` when the file is byte-for-byte its content at `HEAD`, and
+  _uncommitted_ otherwise (an edit, an untracked file, a root outside version
+  control). An absent file is not an error.
+- **dedicated** reads `path` from the pinned commit's tree in the object store of
+  `repo`, never from its working tree. A missing commit or path is reported and
+  no file is loaded. `repo` and `path` must be relative paths inside the workspace.
+- **db-only** reads no file.
+
+A source that cannot be read loads nothing and is reported; no other source is
+substituted for it. `ah config --explain` and `ah workspace show` report the
+selected source's kind, origin (declared, or the default), repository, revision,
+path, and the workspace file's load outcome and trust tier. Distinguish root-repo scope
 `.agents/config.toml` from workspace scope `.agents/workspace.toml`, including in
 single-repo workspaces, where both files live in the one repository. In a
 multi-repo workspace, "repo scope" means the repository selected by
@@ -134,7 +168,12 @@ visible as ordinary higher-layer values with origins, never silent rewrites of G
 Its trust tier is **untrusted**, like Repo scope. Enrolling a source revision
 (above) raises that revision to the configured tier, so the tier belongs to the
 loaded revision rather than to the scope; a later revision fetched from
-the remote is untrusted again until it is activated. Pins and the security policy
+the remote is untrusted again until it is activated. Concretely, a loaded
+workspace file carries the configured tier only when its bytes are the content
+of the enrolled commit of the enrolled source (the same repository and path);
+an uncommitted edit, another commit, or another file of the enrolled commit is
+untrusted. The enrolled source and revision come from the enrollment record,
+never from a file inside the checkout. Pins and the security policy
 floor apply unchanged. Hosted users may use DB workspace configuration without any
 Git repository.
 

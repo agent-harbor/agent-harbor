@@ -52,7 +52,10 @@ use config_core::Scope;
 use serde::Serialize;
 use serde_json::Value as Json;
 
-use crate::extras_resolve::{compose_layered_default_with_floor, ref_identity, resolve_extras};
+use crate::extras_resolve::{
+    compose_layered_default_with_floor, compose_layered_default_with_floor_in, ref_identity,
+    resolve_extras,
+};
 
 // The on-disk Extra store (the `ExtraStore` trait + `DirExtraStore`) and the
 // `name[@version]` identity helper now live in `ah_extras::store` so the launch
@@ -227,6 +230,7 @@ pub struct LaunchEnablement {
 pub fn resolve_launch_enablement(
     merged_config: &Json,
     per_scope: &[(Scope, Vec<String>)],
+    resolution: &config_core::provenance::Provenance,
     with: &[String],
     without: &[String],
     store: &dyn ExtraStore,
@@ -240,7 +244,7 @@ pub fn resolve_launch_enablement(
     //    could otherwise self-grant a privileged Extra just by listing it in its
     //    `[extras] default` array. `compose_layered_default_with_floor` clamps
     //    that; we fail closed on any clamp before touching the vault.
-    let composed = compose_layered_default_with_floor(per_scope, |reference| {
+    let composed = compose_layered_default_with_floor_in(per_scope, resolution, |reference| {
         store
             .extra_dir(&ref_name(reference))
             .and_then(|dir| load_extra(&dir).ok())
@@ -879,15 +883,21 @@ pub(crate) fn egress_host_from_url(url: &str) -> Option<String> {
 /// third-party posture (fail-safe: the stricter posture wins).
 pub fn trust_tier_for_launch(
     per_scope: &[(Scope, Vec<String>)],
+    resolution: &config_core::provenance::Provenance,
     resolved: &[ResolvedExtra],
 ) -> TrustTier {
     use ah_extras::provenance::ExtraProvenance;
     use ah_extras::store::ref_name;
 
-    // Names any UNTRUSTED (workspace) scope introduced.
+    // Names any UNTRUSTED (workspace) layer introduced: repo, repo-user, or a
+    // workspace file whose loaded revision is not the enrolled one. Asked of the
+    // resolution, because that last one's tier is the revision's, not the scope's.
     let untrusted_names: HashSet<String> = per_scope
         .iter()
-        .filter(|(scope, _)| matches!(scope, Scope::Repo | Scope::RepoUser))
+        .filter(|(scope, _)| {
+            resolution.trust_tier(*scope)
+                == ah_config_types::policy_floor::ConfigScopeTier::Untrusted
+        })
         .flat_map(|(_, refs)| refs.iter().map(|r| ref_name(r)))
         .collect();
 
@@ -2896,7 +2906,11 @@ command = "/usr/bin/tool"
         let resolved =
             resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
         assert_eq!(
-            trust_tier_for_launch(&per_scope, &resolved),
+            trust_tier_for_launch(
+                &per_scope,
+                &config_core::provenance::Provenance::default(),
+                &resolved
+            ),
             TrustTier::FirstParty
         );
 
@@ -2909,7 +2923,11 @@ command = "/usr/bin/tool"
         let resolved =
             resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
         assert_eq!(
-            trust_tier_for_launch(&per_scope, &resolved),
+            trust_tier_for_launch(
+                &per_scope,
+                &config_core::provenance::Provenance::default(),
+                &resolved
+            ),
             TrustTier::ThirdParty
         );
     }
@@ -2953,7 +2971,11 @@ command = "/usr/bin/tool"
         let resolved =
             resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
         assert_eq!(
-            trust_tier_for_launch(&per_scope, &resolved),
+            trust_tier_for_launch(
+                &per_scope,
+                &config_core::provenance::Provenance::default(),
+                &resolved
+            ),
             TrustTier::FirstParty,
             "a signature-verified known-publisher Extra in a trusted scope is first-party"
         );
@@ -2964,7 +2986,11 @@ command = "/usr/bin/tool"
         let resolved =
             resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
         assert_eq!(
-            trust_tier_for_launch(&per_scope, &resolved),
+            trust_tier_for_launch(
+                &per_scope,
+                &config_core::provenance::Provenance::default(),
+                &resolved
+            ),
             TrustTier::ThirdParty,
             "an unsigned Extra is third-party even in a trusted scope"
         );
@@ -2975,7 +3001,11 @@ command = "/usr/bin/tool"
         let resolved =
             resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
         assert_eq!(
-            trust_tier_for_launch(&per_scope, &resolved),
+            trust_tier_for_launch(
+                &per_scope,
+                &config_core::provenance::Provenance::default(),
+                &resolved
+            ),
             TrustTier::FirstParty,
             "missing provenance preserves the EX7 config-scope signal (trusted ⇒ first-party)"
         );
@@ -2987,7 +3017,11 @@ command = "/usr/bin/tool"
         let resolved =
             resolve_launch_extras(&per_scope, &[], &[], &store, &RevocationList::empty()).unwrap();
         assert_eq!(
-            trust_tier_for_launch(&per_scope, &resolved),
+            trust_tier_for_launch(
+                &per_scope,
+                &config_core::provenance::Provenance::default(),
+                &resolved
+            ),
             TrustTier::ThirdParty,
             "an untrusted-scope Extra stays third-party even with a known-publisher sidecar"
         );

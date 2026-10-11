@@ -20,10 +20,12 @@ pub mod schema;
 // the checked-in copy still matches. It lives in `src/` so it can be unit-tested
 // (a build script cannot be).
 pub mod schema_gate;
+pub mod workspace_file;
 
 pub use provenance::{Scope, Scope::*};
 pub use schema::SchemaRoot;
 
+use ah_config_types::policy_floor::ConfigScopeTier;
 use anyhow::Result;
 use serde_json::Value as J;
 
@@ -430,8 +432,8 @@ pub fn load_all(paths: &paths::Paths, cli_layer: Option<&J>) -> Result<Resolved>
 /// and repo layers (or any other scope) without config-core knowing their
 /// source. Full precedence lattice (low → high):
 ///
-/// system < db-org/team < user < db-workspace < repo < db-repo < repo-user <
-/// env < cli-config < flags.
+/// system < db-org/team < workspace-file < user < db-workspace < repo < db-repo <
+/// repo-user < env < cli-config < flags.
 ///
 /// **Generalized pins.** Any layer (file *or* injected) may declare an
 /// `enforced` array of dotted keys. Masking is applied **foundation-upward**:
@@ -579,6 +581,64 @@ pub fn load_all_with_policy(
     injected: &[InjectedLayer],
     policy: FileLayerPolicy,
 ) -> Result<Resolved> {
+    load_all_with_workspace_file(paths, cli_layer, injected, None, policy)
+}
+
+/// Turn the selected source's workspace file into a layer under `policy`,
+/// recording a [`LayerLoadError`] rather than discarding one.
+///
+/// The same two policies as [`load_file_layer`], applied to bytes the caller
+/// already read: the workspace file is a *discovered* layer (nobody named it on
+/// this command line), so under [`FileLayerPolicy::IgnoreInvalid`] a broken one
+/// is reported and skipped — refusing would let one committed typo deny the CLI to
+/// everyone who checks the workspace out.
+fn load_workspace_file_layer(
+    layer: &workspace_file::WorkspaceFileLayer,
+    policy: FileLayerPolicy,
+    errors: &mut Vec<LayerLoadError>,
+) -> Result<Option<loader::Layer>> {
+    match loader::parse_layer(&layer.contents, Scope::WorkspaceFile) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(faults) if policy == FileLayerPolicy::IgnoreInvalid => {
+            errors.push(LayerLoadError {
+                scope: Scope::WorkspaceFile,
+                path: std::path::PathBuf::from(&layer.origin),
+                kind: LayerLoadErrorKind::Invalid,
+                faults,
+            });
+            Ok(None)
+        }
+        Err(faults) => {
+            let detail = if faults.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", LayerFault::join(&faults))
+            };
+            anyhow::bail!(
+                "invalid WorkspaceFile configuration layer at {}{detail}",
+                layer.origin
+            )
+        }
+    }
+}
+
+/// [`load_all_with_policy`] plus the **workspace-file** layer of the workspace's
+/// selected configuration source.
+///
+/// At most one workspace file is merged — the selected source's
+/// (`specs/Workspace-Repositories.md`: "Select exactly one source; no implicit
+/// discovery of every sibling's workspace file") — at [`Scope::WorkspaceFile`],
+/// below User and above DB team. Its trust tier is the layer's own
+/// ([`workspace_file::WorkspaceFileLayer::trust_tier`]) and is recorded in
+/// [`provenance::Provenance::layer_tiers`], so the policy floor judges this
+/// revision rather than the scope.
+pub fn load_all_with_workspace_file(
+    paths: &paths::Paths,
+    cli_layer: Option<&J>,
+    injected: &[InjectedLayer],
+    workspace_file: Option<&workspace_file::WorkspaceFileLayer>,
+    policy: FileLayerPolicy,
+) -> Result<Resolved> {
     use Scope::*;
 
     let mut prov = provenance::Provenance::default();
@@ -590,6 +650,13 @@ pub fn load_all_with_policy(
     let mut layer_errors: Vec<LayerLoadError> = Vec::new();
     let system_layer = load_file_layer(&paths.system, System, policy, &mut layer_errors)?;
     let user_layer = load_file_layer(&paths.user, User, policy, &mut layer_errors)?;
+    let workspace_layer = workspace_file
+        .map(|layer| load_workspace_file_layer(layer, policy, &mut layer_errors))
+        .transpose()?
+        .flatten();
+    let workspace_tier = workspace_file
+        .map(workspace_file::WorkspaceFileLayer::trust_tier)
+        .unwrap_or_else(|| WorkspaceFile.trust_tier());
     let repo_layer = paths
         .repo
         .as_ref()
@@ -613,33 +680,46 @@ pub fn load_all_with_policy(
     // Assemble every layer as (json, scope, fragment). File/env/CLI layers carry
     // no fragment; injected layers may. We then order them by scope (precedence)
     // so masking can be applied foundation-upward regardless of insertion order.
-    let mut layers: Vec<(&J, Scope, Option<&str>)> = Vec::new();
+    //
+    // Each layer also carries its trust tier. Every layer but the workspace file
+    // takes its scope's; the workspace file takes the one its revision earned.
+    let mut layers: Vec<(&J, Scope, Option<&str>, ConfigScopeTier)> = Vec::new();
+    fn push<'a>(
+        json: &'a J,
+        scope: Scope,
+        fragment: Option<&'a str>,
+    ) -> (&'a J, Scope, Option<&'a str>, ConfigScopeTier) {
+        (json, scope, fragment, scope.trust_tier())
+    }
     if let Some(l) = system_layer.as_ref() {
-        layers.push((&l.json, System, None));
+        layers.push(push(&l.json, System, None));
+    }
+    if let Some(l) = workspace_layer.as_ref() {
+        layers.push((&l.json, WorkspaceFile, None, workspace_tier));
     }
     if let Some(l) = user_layer.as_ref() {
-        layers.push((&l.json, User, None));
+        layers.push(push(&l.json, User, None));
     }
     if let Some(l) = repo_layer.as_ref() {
-        layers.push((&l.json, Repo, None));
+        layers.push(push(&l.json, Repo, None));
     }
     if let Some(l) = repo_user_layer.as_ref() {
-        layers.push((&l.json, RepoUser, None));
+        layers.push(push(&l.json, RepoUser, None));
     }
-    layers.push((&env_layer, Env, None));
+    layers.push(push(&env_layer, Env, None));
     if let Some(l) = cli_config_layer.as_ref() {
-        layers.push((&l.json, CliConfig, None));
+        layers.push(push(&l.json, CliConfig, None));
     }
     if let Some(l) = cli_layer {
-        layers.push((l, Flags, None));
+        layers.push(push(l, Flags, None));
     }
     for inj in injected {
-        layers.push((&inj.json, inj.scope, inj.fragment.as_deref()));
+        layers.push(push(&inj.json, inj.scope, inj.fragment.as_deref()));
     }
 
     // Stable sort by scope: `Ord` == precedence, so this yields foundation-first
     // order while preserving insertion order among same-scope layers.
-    layers.sort_by_key(|(_, scope, _)| *scope);
+    layers.sort_by_key(|(_, scope, _, _)| *scope);
 
     // Conflict detection (Configuration.md §"Conflict warnings"): capture the
     // leaf values of the in-tree repo scope and, per database-repo fragment, the
@@ -672,7 +752,15 @@ pub fn load_all_with_policy(
     // masked out of every layer processed after the pin was recorded.
     let mut pinned: std::collections::BTreeMap<String, Scope> = Default::default();
 
-    for (layer, scope, fragment) in layers {
+    for (layer, scope, fragment, tier) in layers {
+        // Two layers at one scope (an injected layer beside a loaded one) record
+        // the weaker tier: the scope's history no longer says which of them a value
+        // came from, and guessing the stronger one would trust the other.
+        prov.layer_tiers
+            .entry(scope)
+            .and_modify(|recorded| *recorded = (*recorded).min(tier))
+            .or_insert(tier);
+
         // 1. Mask keys already pinned by more-foundational layers. Before
         //    removing each pinned key, capture any *differing* value this
         //    higher layer set for it: that override is being dropped by the

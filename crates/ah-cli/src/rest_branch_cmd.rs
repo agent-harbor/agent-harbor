@@ -1217,6 +1217,7 @@ fn scope_db_tag(scope: Scope) -> &'static str {
         Scope::System => "system",
         Scope::DbOrg => "db-org",
         Scope::DbTeam => "db-team",
+        Scope::WorkspaceFile => "workspace-file",
         Scope::User => "user",
         Scope::DbWorkspace => "db-workspace",
         Scope::Repo => "repo",
@@ -1252,12 +1253,16 @@ fn scope_db_tag(scope: Scope) -> &'static str {
 /// The env read still happens exactly once, inside
 /// [`SessionPolicy::from_env`], which is the one place this repository spells the
 /// marker.
-fn branch_hook_floor_refusal(kind: HookKind, scope: Scope, value: &str) -> Option<FloorRefusal> {
+fn branch_hook_floor_refusal(
+    kind: HookKind,
+    scope: ah_config_types::policy_floor::ScopeRef,
+    value: &str,
+) -> Option<FloorRefusal> {
     let key = match kind {
         HookKind::PreCreate => SecurityCriticalKey::BranchPreCreate,
         HookKind::PostCreate => SecurityCriticalKey::BranchPostCreate,
     };
-    let request = KeyRequest::single(key, scope.policy_scope_ref(), SecurityValue::text(value));
+    let request = KeyRequest::single(key, scope, SecurityValue::text(value));
     apply_policy_floor(&[request], SessionPolicy::from_env())
         .first_refusal()
         .cloned()
@@ -1349,7 +1354,9 @@ async fn resolve_branch_hook(
     //    the one door the floor left open.
     if let Some(cmd) = flag_override {
         if !cmd.trim().is_empty() {
-            if let Some(refusal) = branch_hook_floor_refusal(kind, Scope::Flags, cmd) {
+            if let Some(refusal) =
+                branch_hook_floor_refusal(kind, Scope::Flags.policy_scope_ref(), cmd)
+            {
                 bail!(
                     "{refusal} (a `--branch-{}` flag cannot relax a third-party BYOS grant's \
                      policy floor. Value: {cmd})",
@@ -1369,7 +1376,9 @@ async fn resolve_branch_hook(
     };
     if let Ok(cmd) = std::env::var(env_key) {
         if !cmd.trim().is_empty() {
-            if let Some(refusal) = branch_hook_floor_refusal(kind, Scope::Env, &cmd) {
+            if let Some(refusal) =
+                branch_hook_floor_refusal(kind, Scope::Env.policy_scope_ref(), &cmd)
+            {
                 bail!(
                     "{refusal} (the {env_key} environment override cannot relax a third-party \
                      BYOS grant's policy floor. Value: {cmd})",
@@ -1394,7 +1403,11 @@ async fn resolve_branch_hook(
     }
 
     let scope = provenance.winner.get(kind.provenance_key()).copied();
-    let untrusted = matches!(scope, Some(Scope::Repo) | Some(Scope::RepoUser));
+    // The introducing LAYER's tier: a workspace file is untrusted unless its
+    // loaded revision is the enrolled one, so the scope alone cannot answer.
+    let untrusted = scope.is_some_and(|scope| {
+        provenance.trust_tier(scope) == ah_config_types::policy_floor::ConfigScopeTier::Untrusted
+    });
     if !untrusted {
         return Ok(Some(ResolvedHook {
             hook,
@@ -1409,7 +1422,9 @@ async fn resolve_branch_hook(
     // consent cannot relax the floor. Decided by the general policy floor, and
     // asserted BEFORE the consent store is opened — the refusal must not depend
     // on, or leave a trace in, a database the grant floor makes irrelevant.
-    if let Some(refusal) = branch_hook_floor_refusal(kind, scope, &command_text) {
+    if let Some(refusal) =
+        branch_hook_floor_refusal(kind, provenance.policy_scope_ref(scope), &command_text)
+    {
         bail!(
             "{refusal} (refusing repo-provided `branch.{}` hook: the grant's policy floor \
              forbids repo/repo-user hooks and cannot be relaxed by consent or an env \

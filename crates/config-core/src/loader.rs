@@ -157,16 +157,26 @@ pub enum LayerReadFailure {
 /// value is the useful half.
 pub fn read_layer(path: &Path, scope: crate::Scope) -> Result<Layer, LayerReadFailure> {
     let content = std::fs::read_to_string(path).map_err(LayerReadFailure::Unreadable)?;
+    parse_layer(&content, scope).map_err(LayerReadFailure::Invalid)
+}
 
-    let toml = content.parse::<toml::Value>().map_err(|error| {
-        LayerReadFailure::Invalid(vec![crate::LayerFault::from_toml_error(&content, &error)])
-    })?;
+/// Parse and validate a configuration layer from bytes already in hand.
+///
+/// [`read_layer`] without the read: the workspace-file layer of a pinned
+/// dedicated source comes out of a Git object, not a working-tree path, and it
+/// must go through exactly the same TOML, `[general]` and schema handling as a
+/// file — two parsers is how a key valid in one layer becomes invalid in another.
+/// The faults are value-free for the same reason as [`read_layer`]'s.
+pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crate::LayerFault>> {
+    let toml = content
+        .parse::<toml::Value>()
+        .map_err(|error| vec![crate::LayerFault::from_toml_error(content, &error)])?;
     let mut json = toml_to_json(toml);
     flatten_general_section(&mut json);
 
     let faults = schema_faults(&json);
     if !faults.is_empty() {
-        return Err(LayerReadFailure::Invalid(faults));
+        return Err(faults);
     }
 
     Ok(Layer { scope, json })
