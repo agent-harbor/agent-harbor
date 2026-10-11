@@ -1326,11 +1326,14 @@ impl LauncherController {
 
     #[doc(hidden)]
     pub fn apply_audio_entry_event_for_test(&self, event: AudioEntryEvent) {
-        {
-            let mut view_model = lock_view_model(&self.view_model);
-            view_model.apply_audio_entry_event(&event);
-            sync_view_model_to_ui(&self.ui, &view_model);
-        }
+        apply_audio_event_to_launcher(
+            &self.ui,
+            &self.view_model,
+            &self.visible,
+            &self.animation,
+            self.configure_native_window,
+            &event,
+        );
     }
 
     #[doc(hidden)]
@@ -1994,6 +1997,8 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
         audio_state_tx.clone(),
         controller.weak(),
         controller.view_model_state(),
+        controller.visible_state(),
+        controller.animation_state(),
     );
 
     let _hotkeys = RegisteredLauncherShortcuts::new(
@@ -2429,6 +2434,8 @@ fn spawn_audio_event_dispatcher(
     tray_state_tx: mpsc::Sender<TrayAudioState>,
     launcher: slint::Weak<LauncherWindow>,
     view_model: Arc<Mutex<LauncherViewModel>>,
+    visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("ah-tier1-audio-events".to_owned())
@@ -2448,19 +2455,68 @@ fn spawn_audio_event_dispatcher(
                             wav_path.display()
                         ));
                     }
+                    AudioEntryEvent::DictationStarted => {
+                        write_diagnostic(format_args!("ah-tier1 audio: dictation started"));
+                    }
+                    AudioEntryEvent::Transcript { text } => {
+                        write_diagnostic(format_args!(
+                            "ah-tier1 audio: transcript chars={}",
+                            text.chars().count()
+                        ));
+                    }
                 }
                 let launcher = launcher.clone();
                 let view_model = Arc::clone(&view_model);
+                let visible = Arc::clone(&visible);
+                let animation = Arc::clone(&animation);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = launcher.upgrade() {
-                        let mut view_model = lock_view_model(&view_model);
-                        view_model.apply_audio_entry_event(&event);
-                        sync_view_model_to_ui(&ui, &view_model);
+                        apply_audio_event_to_launcher(
+                            &ui,
+                            &view_model,
+                            &visible,
+                            &animation,
+                            true,
+                            &event,
+                        );
                     }
                 });
             }
         })
         .expect("spawn Tier-1 audio event dispatcher")
+}
+
+/// Apply an audio event; dictation shows the launcher and fills its prompt.
+fn apply_audio_event_to_launcher(
+    ui: &LauncherWindow,
+    view_model: &Arc<Mutex<LauncherViewModel>>,
+    visible: &Arc<AtomicBool>,
+    animation: &Arc<Mutex<LauncherAnimationController>>,
+    configure_native_window: bool,
+    event: &AudioEntryEvent,
+) {
+    let dictation = matches!(
+        event,
+        AudioEntryEvent::DictationStarted | AudioEntryEvent::Transcript { .. }
+    );
+    {
+        let mut view_model = lock_view_model(view_model);
+        view_model.apply_audio_entry_event(event);
+        if matches!(event, AudioEntryEvent::Transcript { .. }) {
+            ui.set_prompt_text(view_model.prompt().into());
+        }
+        sync_view_model_to_ui(ui, &view_model);
+    }
+    if dictation {
+        if !visible.load(Ordering::SeqCst) {
+            if let Err(err) = show_launcher(ui, visible, animation, configure_native_window) {
+                write_diagnostic(format_args!(
+                    "ah-tier1 failed to show launcher for dictation: {err:#}"
+                ));
+            }
+        }
+        ui.invoke_focus_prompt_for_test();
+    }
 }
 
 fn queue_launcher_action(
@@ -2929,6 +2985,10 @@ impl AudioCommandRunner for FootprintAudioRunner {
         Command::new("true")
             .status()
             .context("failed to run footprint no-op audio command")
+    }
+
+    fn transcribe_voice_prompt_file(&self, _wav_path: &std::path::Path) -> anyhow::Result<String> {
+        Ok("footprint measurement".to_owned())
     }
 }
 
@@ -4644,6 +4704,7 @@ mod tests {
             audio::idle_voice_handoff_command(&wav_path, Some("Harbor, please")),
             vec![
                 OsString::from("task"),
+                OsString::from("create"),
                 OsString::from("--voice-prompt-file"),
                 wav_path.into_os_string(),
                 OsString::from("--voice-required-leader"),

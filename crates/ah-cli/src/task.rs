@@ -476,6 +476,12 @@ pub struct TaskCreateArgs {
     #[arg(long = "voice-required-leader", value_name = "TEXT")]
     pub voice_required_leader: Option<String>,
 
+    /// Transcribe the voice prompt (`--voice-input` or `--voice-prompt-file`),
+    /// print it to stdout, and exit without creating a task. Desktop launchers
+    /// use this to put dictated text into their composer for editing.
+    #[arg(long = "print-voice-prompt", hide = true)]
+    pub print_voice_prompt: bool,
+
     /// Record the dev shell name in the commit
     #[arg(
         short = 's',
@@ -797,6 +803,7 @@ impl Default for TaskCreateArgs {
             voice_input: false,
             voice_prompt_file: None,
             voice_required_leader: None,
+            print_voice_prompt: false,
             devshell: None,
             push_to_remote: None,
             non_interactive: false,
@@ -1300,6 +1307,12 @@ impl TaskCreateArgs {
         fs_snapshots: crate::tui::FsSnapshotsType,
         json: bool,
     ) -> Result<()> {
+        // Dictation for desktop composers: the same transcription a voice task
+        // uses, with no detach, repository, server or launch involved.
+        if self.print_voice_prompt {
+            return self.print_voice_prompt().await;
+        }
+
         // The detach decision, resolved through the one helper every launching
         // command uses, and taken BEFORE the task is created: a detached
         // launch must cost the caller a liveness grace, not a session. The
@@ -2602,6 +2615,20 @@ impl TaskCreateArgs {
             session_id,
             manager.description()
         );
+    }
+
+    /// `--print-voice-prompt`: transcribe the voice prompt and print it to
+    /// stdout instead of creating a task.
+    #[allow(clippy::disallowed_methods)] // stdout is this mode's output
+    async fn print_voice_prompt(&self) -> Result<()> {
+        if self.voice_input == self.voice_prompt_file.is_some() {
+            anyhow::bail!(
+                "Error: --print-voice-prompt requires exactly one of --voice-input or --voice-prompt-file"
+            );
+        }
+        let prompt = self.get_prompt_content().await?.unwrap_or_default();
+        println!("{}", prompt.trim());
+        Ok(())
     }
 
     /// Get prompt content from --prompt, --prompt-file, --voice-input, or
@@ -4462,6 +4489,7 @@ fi
             voice_input: false,
             voice_prompt_file: None,
             voice_required_leader: None,
+            print_voice_prompt: false,
             devshell: None,
             push_to_remote: None,
             non_interactive: false,
@@ -4532,6 +4560,35 @@ fi
                 .to_string()
                 .contains("required leader phrase")
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn print_voice_prompt_transcribes_without_creating_a_task() {
+        let mut args = base_task_args();
+        args.print_voice_prompt = true;
+        assert!(
+            args.print_voice_prompt()
+                .await
+                .expect_err("print mode needs a voice source")
+                .to_string()
+                .contains("--print-voice-prompt requires")
+        );
+
+        let temp_dir = TempDir::new().unwrap();
+        let audio_path = temp_dir.path().join("dictation.wav");
+        let wav_data = ah_voice::AudioRecorder::encode_wav(&[0.0; 1_600], 16_000)
+            .expect("encode dictation test WAV");
+        fs::write(&audio_path, wav_data).expect("write dictation test WAV");
+        let _override_guard = TaskCreateArgs::set_voice_transcription_provider_override_for_tests(
+            std::sync::Arc::new(ah_voice::FixtureAsrBackend::with_default_text(
+                "refactor the launcher",
+            )),
+        );
+        args.voice_prompt_file = Some(audio_path);
+        args.print_voice_prompt()
+            .await
+            .expect("print mode transcribes through the task pipeline");
     }
 
     #[tokio::test]
@@ -6150,6 +6207,7 @@ Ensure MFA is enforced
             voice_input: false,
             voice_prompt_file: None,
             voice_required_leader: None,
+            print_voice_prompt: false,
             dry_run: false,
             execution: TaskExecutionMode::Auto,
             schedule: None,
@@ -6312,6 +6370,7 @@ Ensure MFA is enforced
             voice_input: false,
             voice_prompt_file: None,
             voice_required_leader: None,
+            print_voice_prompt: false,
             dry_run: false,
             execution: TaskExecutionMode::Auto,
             schedule: None,

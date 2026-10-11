@@ -117,20 +117,27 @@ draft.
 ## Audio Entry Modes
 
 Audio entry is global and does not require the launcher window to be visible.
-It routes user speech to the Manager Agent through the existing voice pipeline.
+Hold-to-talk dictates into the launcher composer; the always-on leader keyword
+routes speech to the Manager Agent directly. Both use the existing voice
+pipeline.
 
 ### Hold-To-Talk Shortcut
 
 - A configurable global hold-to-talk shortcut starts microphone capture on key
-  down and finalizes capture on key up.
-- The finalized audio message is processed exactly like `ah task --voice-input`
-  or `ah task --voice-prompt-file`: recording/audio normalization,
-  transcription, domain correction, intent parsing, and Manager Agent routing
-  must use the shared Agent Harbor voice/task path. Tier-1 must not maintain a
-  divergent transcription path or a second intent parser.
-- Very short captures, empty/silent captures, microphone-denied errors,
-  transcription failures, daemon startup failures, and Manager Agent routing
-  failures surface as explicit errors in the tray/menu state and optional
+  down and finalizes capture on key up. Holding the composer's microphone
+  button does the same.
+- Hold-to-talk is dictation. Pressing it shows the launcher with an active
+  capture row; on release the transcript is appended to the composer prompt,
+  where it can be edited, combined with `@`/`/` mentions, and sent with Enter.
+  Nothing is sent to the Manager Agent until the user submits.
+- Transcription uses the shared voice/task path:
+  `ah task create --voice-prompt-file <wav> --print-voice-prompt` runs the same
+  normalization, transcription and domain correction as
+  `ah task create --voice-prompt-file`, prints the prompt, and exits without
+  creating a task. Tier-1 must not maintain a divergent transcription path, and
+  the resident launcher loads no ASR model.
+- Very short captures, empty/silent captures, microphone-denied errors, and
+  transcription failures surface as explicit errors in the tray/menu state and optional
   launcher status, without losing the captured audio until the retry/discard
   decision is made.
 - Hold-to-talk is inactive while conflicting secure input states are detected,
