@@ -363,10 +363,25 @@ jobs:
         if: matrix.name == 'x86_64-linux'
         run: just build-cgroup-tests
 
-      # TODO: Enable test filesystems and daemon for full E2E coverage
-      # Currently disabled because:
-      # 1. CI runners may not have ZFS/Btrfs kernel modules loaded
-      # 2. Needs investigation into runner infrastructure setup
+      # TODO: Enable test filesystems and daemon for full E2E coverage.
+      #
+      # The original reason recorded here — "CI runners may not have ZFS/Btrfs
+      # kernel modules loaded" — is not what blocks this, and was never
+      # measured. On a NixOS host of this class both `zfs`/`spl` and `btrfs` are
+      # loaded and `/dev/zfs` is world-rw; what the setup actually needs is
+      # privilege (`sudo just create-test-filesystems` does `zpool create`,
+      # which is not delegable) plus the `zfs`/`zpool` userland, which comes
+      # from the NixOS *system* profile and not from the Nix devshell.
+      #
+      # Before re-enabling, confirm on the runner itself (not on a dev host):
+      #   1. passwordless sudo — see D5 in the research doc below;
+      #   2. `zfs`/`zpool` on PATH for the step's shell;
+      #   3. the modules, which is the one thing this comment used to assert.
+      #
+      # docs/research/Unprivileged-ZFS-Branching-And-Namespace-Delegation.md
+      # records what is and is not possible without privilege, and why the
+      # privileged daemon is still required for ZFS (but not, per D7, for
+      # btrfs).
       # See: https://github.com/agent-harbor/agent-harbor/pull/377
       #
       # - name: Create test filesystems (Linux)

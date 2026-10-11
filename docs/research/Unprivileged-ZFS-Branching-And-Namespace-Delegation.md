@@ -8,7 +8,8 @@ Started from a CI question — can an ephemeral runner launch
 Linux namespace-delegation mechanism (`zoned` / `zfs zone`) that the current
 Agent Harbor snapshot design does not know about. This document records where a
 solution is needed, what the upstream sources say, what was proved on this host,
-and what we decided.
+and what we decided. A follow-up question — whether btrfs can do the same —
+turned out to have a much better answer, recorded in section 3 and D7.
 
 ## 1. The contexts needing a solution
 
@@ -248,6 +249,49 @@ cannot be _mounted_ outside its namespace.
 privileged daemon. The daemon issues **no `zpool` commands at all**: it is
 dataset-level only, which is precisely the scope delegation can cover.
 
+### btrfs, by contrast, already does unprivileged branching
+
+Asked as a follow-up — "can we do the same for btrfs?" — and the answer is
+better than for ZFS. Measured on this host (`btrfs-progs v6.19.1`, kernel
+6.12.85) against the project's own test filesystem
+(`~/.cache/agent-harbor/btrfs_mount`, a loopback image mounted
+`user_subvol_rm_allowed`, with `test_subvol` owned by the developer), running as
+an ordinary user with **no `sudo` anywhere**:
+
+| operation                               | result                        |
+| --------------------------------------- | ----------------------------- |
+| `subvolume create`                      | OK                            |
+| `subvolume snapshot` (writable)         | OK, CoW-independent of origin |
+| `subvolume snapshot -r` (read-only)     | OK                            |
+| subvolume created **inside** a snapshot | OK                            |
+| snapshot **of** a snapshot (tree depth) | OK                            |
+| `subvolume delete`                      | OK (`user_subvol_rm_allowed`) |
+| `property set -ts … ro false`           | OK                            |
+| **mount step to make a branch visible** | **none needed**               |
+| `subvolume list` / `subvolume show`     | **EPERM**                     |
+
+Two things make this qualitatively different from ZFS:
+
+1. **No mount operation exists to be denied.** A new subvolume appears as a
+   directory inside the parent mount. This is precisely the wall ZFS hits (D4),
+   and btrfs does not have it.
+2. **Depth works without any delegation step.** Nesting needed no setup, so the
+   C4 requirement — many sandboxes, further branches from inside them, unlimited
+   depth — is satisfied natively, with none of `zfs zone`'s one-namespace limit.
+
+The only refusal is the `TREE_SEARCH` ioctl behind `subvolume list`/`show`,
+which wants `CAP_SYS_ADMIN`. Both have unprivileged substitutes: plain
+directory reads enumerate branches, and a subvolume root is identifiable because
+its **inode number is 256** (confirmed: both `test_subvol` and a fresh child
+report `inode=256`).
+
+Two sharp edges for teardown, both reachable unprivileged once known:
+
+- Deleting a **read-only** snapshot fails with `Read-only file system`. Clearing
+  `ro` first (unprivileged, verified) then deleting works.
+- Deleting a subvolume that **contains** a subvolume fails with
+  `Directory not empty`. Deletion must run bottom-up.
+
 ## 4. Decisions
 
 ### D1 — Keep the privileged daemon. Do not pursue delegation-per-sandbox yet
@@ -348,9 +392,40 @@ loaded", is the real reason the daemon has never run in CI — see D6.
 `.github/workflows/ci.yml` disables the test-filesystem and daemon steps with
 "CI runners may not have ZFS/Btrfs kernel modules loaded". Measured: both modules
 are loaded on bare metal **and** visible inside the ephemeral containers, and
-`/dev/zfs` is present in both. The comment is wrong and should be replaced with
-the actual blockers (missing userland; unprivileged container; per-namespace
-delegation).
+`/dev/zfs` is present in both. The comment is wrong and has been replaced with
+the actual blockers (missing userland; privilege needed for the non-delegable
+`zpool create`; per-namespace delegation), plus a short pre-flight checklist to
+run **on a runner** rather than on a dev host, since the measurements above come
+from this workstation and the ephemeral containers, not from the self-hosted
+runners that currently execute the Linux matrix.
+
+### D7 — btrfs can lose the daemon from its branch path; ZFS cannot
+
+`BtrfsProvider` routes `create`/`snapshot`/`delete` through
+`ah-fs-snapshots-daemon` today, exactly like `ZfsProvider`. For ZFS that is
+load-bearing (mounting is unavailable unprivileged). **For btrfs the measurements
+above show it is not** — every branch operation we rely on succeeds as an
+ordinary user, and no mount step is involved.
+
+The provider already has the right shape to exploit this: `snapshot_usage` uses
+a `try_direct_qgroup_show` → daemon-fallback pattern
+(`crates/ah-fs-snapshots/src/btrfs.rs:253`), with the fallback justified in a
+comment because qgroup ioctls need root. Extending that same
+try-direct-then-escalate pattern to `create`/`snapshot`/`delete` would let btrfs
+branching run with no daemon at all where the filesystem permits it, while
+keeping the daemon for the cases that need it (a root-owned parent, no
+`user_subvol_rm_allowed`).
+
+Not done in this change — it touches the provider's hot path and deserves its
+own tests, including the two teardown edges above. Recorded here as the
+measured, actionable conclusion. Note that the **capability-detection** path is
+already correct: `get_subvolume_for_path` is allowed to fail and degrades the
+score from 80 to 75 with an explicit note
+(`crates/ah-fs-snapshots/src/btrfs.rs:425`), so the EPERM on `subvolume show`
+costs only that note and blocks nothing.
+
+Requirement C1 is unaffected: this depends on mount options and ownership we
+cannot assume on an end user's machine, so the daemon stays the general answer.
 
 ## 5. Open questions
 
