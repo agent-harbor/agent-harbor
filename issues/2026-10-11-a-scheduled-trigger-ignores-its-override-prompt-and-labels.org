@@ -1,0 +1,41 @@
+#+TITLE: A scheduled-task trigger ignores its override prompt and labels
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-11
+  :observed_in: agent-harbor @ 8a49dd7f7
+  :area: crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs, crates/ah-rest-server/src/handlers/scheduled_tasks.rs
+  :END:
+
+* Observed
+
+  `POST /api/v1/scheduled-tasks/{id}/trigger` stores `override_prompt` and
+  `labels` in a `scheduled_task_run_extras` row and points the run's
+  `metadata_json` at it. The dispatcher posts the stored `task_payload_json`
+  verbatim; nothing in `crates/ah-scheduled-tasks-runtime` reads the extras row
+  or `override_prompt_id`. Even once triggers are dispatched (see the related
+  issue), a triggered run would use the stored prompt and labels.
+
+* Expected
+
+  `specs/Scheduled-Tasks.md` § Lifecycle controls: "An optional
+  `override_prompt` lets the operator run the schedule once with a one-off
+  prompt without editing the stored `target`"; § Task spec: the override
+  replaces `task_payload_json.prompt` for that run.
+
+* Evidence
+
+  Measured from source at the commit above: `grep -rn override_prompt
+  crates/ah-scheduled-tasks-runtime/src` returns nothing.
+
+* Suggested direction
+
+  Resolve the run's extras in the dispatcher and apply them to a copy of the
+  payload. Regression test: a trigger with an override prompt creates a task
+  whose prompt is the override, and the next scheduled fire uses the stored one.
+
+* Related
+
+  [[file:2026-10-11-a-manual-scheduled-task-trigger-is-never-dispatched.org]].
+  `milestones/2026-10-06-Enabled-Practices.milestones.org` EP5.

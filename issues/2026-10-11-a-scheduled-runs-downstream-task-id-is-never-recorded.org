@@ -1,0 +1,43 @@
+#+TITLE: A scheduled run's downstream task ID is never recorded
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-11
+  :observed_in: agent-harbor @ 8a49dd7f7
+  :area: crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs
+  :END:
+
+* Observed
+
+  After `POST /tasks`, `RestFireDispatcher` reads the created task's ID from the
+  response as `id` or `task.id`. The server's `CreateTaskResponse`
+  (`crates/ah-rest-api-contract/src/types.rs`) serializes it as `task_id`, so
+  the lookup always yields `None` and every run row has `target_task_id: null`.
+  Every later operation that needs it does nothing: `Replace` and the
+  `timeout_secs` watcher call `cancel` with no ID, which returns `Ok` at once
+  ("No downstream task exists yet"), and an operator cannot go from a run to
+  its task.
+
+* Expected
+
+  `specs/Scheduled-Tasks.md` § Relationship to existing systems: "The returned
+  task id is recorded on the run row as `target_task_id`"; § Run history shows
+  it on the run.
+
+* Evidence
+
+  Measured from source at the commit above: the `body_json.get("id")` /
+  `get("task").get("id")` lookup in the dispatcher's task path, and
+  `#[serde(rename = "task_id")]` on `CreateTaskResponse::task_id`.
+
+* Suggested direction
+
+  Deserialize the response into `CreateTaskResponse` instead of probing JSON
+  keys, and record `session_ids` as well. Regression test through the real
+  server: a fired run's row carries the ID of the task the server created.
+
+* Related
+
+  [[file:2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing.org]].
+  `milestones/2026-10-06-Enabled-Practices.milestones.org` EP5.
