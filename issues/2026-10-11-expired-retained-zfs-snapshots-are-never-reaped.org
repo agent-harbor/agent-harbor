@@ -1,0 +1,94 @@
+#+TITLE: Expired retained ZFS snapshots are never reaped: no periodic reconciler runs on the host
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-11
+  :observed_in: agent-harbor 0.6.0 (host package) and `agents` @ e33b89f81
+  :area: `crates/ah-fs-snapshots-daemon`, `crates/ah-cli/src/gc.rs`, `ah agent fs snapshot`
+  :END:
+
+* Observed
+
+  On nixos-ci-bare-002 (an office CI and development host, /home on ZFS,
+  machine-wide `ah-fs-snapshots-daemon` running as root), retained snapshots of
+  the host's /home dataset accumulated with nothing reclaiming them:
+
+  #+begin_example
+  $ zfs list -H -t snapshot -o name | grep -c retained-snapshot
+  1117        # 2026-10-11; 740 on 2026-10-09 morning, ~800 created per busy day
+  $ zfs get -H -o property,value all zfs_root/root/home@ah_snapshot_retained-snapshot-ah_2994996_1791503905327711738_0 | grep ^ah:
+  ah:branch        retained-snapshot-ah_2994996_1791503905327711738_0
+  ah:lease-id      zfs-retained-snapshot-ah_2994996_1791503905327711738_0
+  ah:owner         ah-local
+  ah:lifecycle     retained-snapshot
+  ah:lease-expires 1791590305       # creation + 24 h
+  #+end_example
+
+  An earlier batch of 640 clones from March had accumulated the same way.
+
+  The creator, caught by sampling the process table against the pid embedded in
+  each new snapshot name, was =ah agent fs snapshot= run as a Claude Code
+  PostToolUse hook from the user's own =~/.claude/settings.json= (a user-level
+  hook, not written by an ah launch), once per file-changing tool call in every
+  Claude session on the host. Each call takes a retained snapshot of whatever
+  ZFS dataset the cwd is on, with a 24 h lease that nothing renews.
+
+  Everything needed to reclaim them is already present: each snapshot is
+  =ah:owner=-tagged with an expiring lease, and =ah gc zfs-snapshots --apply
+  --include-session-snapshots= removes exactly the expired, owned ones. Nothing
+  runs it.
+
+* Expected
+
+  [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] § 4, "The reconciler / reaper": the control loop runs
+  "on startup" *and* "periodically", and an "owner gone/abandoned past the
+  salvage window" resource is reaped. Retained ZFS snapshots whose lease has
+  expired are exactly that case. Today no periodic pass covers them: the async
+  reconciler deliberately skips retained rows (see the comment above the
+  retained-child cascade in =crates/ah-fs-snapshots/src/zfs.rs=), and
+  =ah gc= runs only when a person runs it.
+
+  A killed process (test, session, hook) is the same case: its resources keep
+  their tags and lease, and must be reclaimed by the periodic pass, not by the
+  process that died.
+
+* Evidence
+
+  - Counts and properties above: =zfs list= / =zfs get= on nixos-ci-bare-002, as
+    an unprivileged user.
+  - Creator identification: a 0.3 s =ps= sampler matched new
+    =retained-snapshot-ah_<pid>_…= names to =<ah> agent fs snapshot= processes
+    whose parent was =/bin/sh -c <ah> agent fs snapshot 2>/dev/null || true=
+    under a =claude --dangerously-skip-permissions --resume …= session.
+  - =ah gc zfs-snapshots --include-session-snapshots --min-age-hours 24 --json=
+    (dry run) on the host lists them as candidates once their lease passes.
+
+* Suggested direction
+
+  Two options, not exclusive:
+
+  1. *Daemon-side periodic pass* (the spec's model). The machine-wide
+     =ah-fs-snapshots-daemon= runs the =ah gc zfs-snapshots= selection on a
+     timer, for resources in its allowlisted datasets whose =ah:owner= is the
+     local deployment and whose lease has expired past a salvage window. Cost:
+     the daemon gains a destructive background loop, so its protections
+     (owner, lifecycle, lease, minimum age, exact clone relation) must stay
+     exactly the =ah gc= ones; reuse that code, do not re-derive it.
+  2. *Packaged schedule*. Ship a systemd timer in the agent-harbor NixOS module
+     (the =services.agent-harbor= module in the agent-harbor nixpkgs fork, and
+     =nix/home-manager-module.nix= for user installs) that runs the same
+     =ah gc= command. Cheaper, but only covers Nix-managed hosts.
+
+  Until one of these lands, metacraft-labs/infra schedules option 2 itself on
+  the office CI hosts (=mcl.agentHarbor.reapExpiredZfsResources=, hourly,
+  =--min-age-hours 72=).
+
+  Separately (fixed in e33b89f81, related but not the cause here): a host-home
+  Claude launch wrote the snapshot hook into the user's real
+  =~/.claude/settings.json=; it now passes the hook with =--settings= instead.
+
+* Related
+
+  - [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] § 2 (R1–R3 ownership tags) and § 4.
+  - =crates/ah-cli/src/gc.rs= =GcZfsSnapshotsArgs= (the existing reaper).
