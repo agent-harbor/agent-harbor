@@ -283,20 +283,57 @@ potential path to host pool operations. Today's design — sandboxes never touch
 `/dev/zfs`, the daemon does the work — is the safer one and should be stated as
 a deliberate choice rather than an accident.
 
-### D3 — `create-test-filesystems` gains explicit modes, keeping today's behavior
+### D3 — the two modes already exist; the gap is sudo-free operation inside them
 
-- `loopback` (default, unchanged): `truncate` + `zpool create` on a file, needs
-  real privilege. Keeps every current workflow working.
-- `delegated` (new): consume a dataset that was provisioned and delegated to us;
-  create `test_dataset` children beneath it. `zpool create` is **not** delegable,
-  and `quota` cannot be set from inside a namespace, so the provisioner sets both.
+**Correction to this document's first draft.** `create-test-filesystems.sh`
+already has exactly the two shapes proposed:
+
+- **file-backed pool mode** (default): `truncate` + `zpool create` on a file.
+- **native dataset mode** (`AH_ZFS_NATIVE_PARENT`): creates a child dataset under
+  an existing host pool, no `zpool create` at all.
+
+It also already delegates, via `scripts/lib/zfs-test-delegation.sh`
+(`ah_ensure_zfs_test_dataset_access` runs `zfs allow -u <user>
+clone,create,destroy,mount,mountpoint,snapshot,userprop`) and chowns the test
+mountpoint to the user. The "delegated mode" this research proposed is therefore
+not new work.
+
+What is missing is narrower: **native mode shells out to `sudo`
+unconditionally** (`sudo zfs create`, `sudo zfs set quota`) even when the parent
+dataset is already delegated to the caller and those commands would succeed
+without it. In a container holding a delegated dataset `sudo` may not exist at
+all, and `quota` cannot be set from inside a namespace (`zfs-zone(8)`). The
+change is to make native mode use `sudo` only when it needs to, and to let the
+provisioner own the quota.
+
+Note the delegation set already includes `mount`, which ZFS on Linux will not
+honour for a non-root user (D4). That is not a bug — the daemon does the
+mounting — but the presence of `mount` in the delegation must not be read as
+evidence that unprivileged mounting works.
+
+A trap worth recording, because it was hit while implementing this: a delegated
+`zfs create` **creates the dataset and still exits non-zero**, printing
+`filesystem successfully created, but it may only be mounted by root`. Any
+"try unprivileged, else escalate" wrapper that keys only on the exit status will
+therefore escalate after having already succeeded, and the escalated retry fails
+with `dataset already exists`. The wrapper must treat that specific message as
+success. This is exactly the sudo-free local path, failing in a way that looks
+like a permissions error but is not one.
 
 ### D4 — C2 (sudo-free local testing) is achievable only in part
 
 `zfs allow` gets a developer create/snapshot/clone/destroy without `sudo`. It
-does **not** get them `mount`. Suites that only exercise dataset metadata can run
-sudo-free; anything that mounts a branch still needs the one-time privileged
-setup or a zone. Worth doing for what it covers — the delegation is a one-time
+does **not** get them `mount`. This was tested twice, to rule out the obvious
+confound. With the mountpoint's parent **root-owned**, the failure reads as a
+mere directory problem: `failed to create mountpoint: Permission denied`.
+Repeated against the real test dataset — whose mountpoint **is owned by the
+user** and which carries the project's full delegation set — it still fails:
+`filesystem successfully created, but it may only be mounted by root`,
+`mounted=no`, and the clone likewise. Directory ownership is not the obstacle;
+unprivileged mounting is unavailable on OpenZFS-on-Linux outside a zone.
+
+Suites that only exercise dataset metadata can run sudo-free; anything that
+mounts a branch still needs the one-time privileged setup or a zone. Worth doing for what it covers — the delegation is a one-time
 `zfs allow` — provided we do not advertise it as "no sudo needed" generally.
 
 ### D5 — Ephemeral CI runners get passwordless sudo regardless

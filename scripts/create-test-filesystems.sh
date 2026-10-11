@@ -18,6 +18,38 @@ source "$SCRIPT_DIR/lib/detect-fuse.sh"
 # lifecycle for both newly created and pre-existing datasets.
 source "$SCRIPT_DIR/lib/zfs-test-delegation.sh"
 
+# Run a `zfs` command unprivileged when the caller already holds the delegation
+# for it, and only fall back to `sudo` when that genuinely fails.
+#
+# Native-dataset mode used to escalate unconditionally. That is wrong in two
+# situations we now support. A developer whose parent dataset is already
+# delegated (`zfs allow`) does not need `sudo` to create a child dataset, and a
+# container holding a dataset delegated with `zfs zone` may have no `sudo` at
+# all. See docs/research/Unprivileged-ZFS-Branching-And-Namespace-Delegation.md
+# for what delegation does and does not cover — notably that it does NOT cover
+# mounting outside a zone, which is why the privileged daemon still exists.
+ah_zfs() {
+  local out rc
+  out="$(zfs "$@" 2>&1)"
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    return 0
+  fi
+  # A delegated `zfs create`/`clone` CREATES the dataset and still exits
+  # non-zero, because ZFS on Linux will not let a non-root user mount it:
+  #   "filesystem successfully created, but it may only be mounted by root"
+  # That is success for our purposes — the daemon does the mounting. Escalating
+  # here would re-run the command and fail with "dataset already exists".
+  if printf '%s' "$out" | grep -q 'may only be mounted by root'; then
+    return 0
+  fi
+  if ! command -v sudo >/dev/null 2>&1; then
+    printf '%s\n' "$out" >&2
+    return "$rc"
+  fi
+  sudo zfs "$@"
+}
+
 echo "Creating reusable test filesystems in $CACHE_DIR"
 echo "These filesystems will be shared across git worktrees and persist between test runs."
 echo ""
@@ -57,15 +89,18 @@ if command -v zfs >/dev/null 2>&1; then
     # Create parent dataset if needed.
     if ! zfs list "$ZFS_PARENT" >/dev/null 2>&1; then
       echo "Creating dataset $ZFS_PARENT..."
-      sudo zfs create -o mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
+      ah_zfs create -o mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
     fi
 
     # Create test_dataset if needed.
     if ! zfs list "$ZFS_DATASET" >/dev/null 2>&1; then
       echo "Creating dataset $ZFS_DATASET..."
-      sudo zfs create -o mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
+      ah_zfs create -o mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
       # Set a quota to prevent unbounded growth.
-      sudo zfs set quota="$AH_TEST_FS_SIZE" "$ZFS_PARENT"
+      # `quota` cannot be set from inside a user namespace (zfs-zone(8)), so a
+      # delegated container leaves it to whoever provisioned the dataset.
+      ah_zfs set quota="$AH_TEST_FS_SIZE" "$ZFS_PARENT" ||
+        echo "Note: could not set quota on $ZFS_PARENT; the provisioner owns it."
       ZFS_DATASET_WAS_CREATED=1
       echo "Native ZFS dataset created at $ZFS_NATIVE_MOUNT/test_dataset (quota: $AH_TEST_FS_SIZE)."
     else
@@ -74,8 +109,8 @@ if command -v zfs >/dev/null 2>&1; then
       MOUNTPOINT=$(zfs get -H -o value mountpoint "$ZFS_DATASET")
       if [ "$MOUNTPOINT" = "none" ] || [ "$MOUNTPOINT" = "-" ]; then
         echo "Fixing missing mountpoint..."
-        sudo zfs set mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
-        sudo zfs set mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
+        ah_zfs set mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
+        ah_zfs set mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
         MOUNTPOINT="$ZFS_NATIVE_MOUNT/test_dataset"
       fi
     fi
