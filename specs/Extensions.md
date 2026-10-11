@@ -1441,7 +1441,11 @@ with:
 - a **contract** — option keys and types every provider must declare, which core
   code reads from the active provider. The `branching-model` contract is
   `landing-branch` (optional string) and `publish-landing-branch-on-start`
-  (boolean, default `false`); `build-tool` declares none.
+  (boolean, default `false`), plus optional `[[landing_branch_rules]]` tables
+  that core validates a milestone landing branch against
+  ([Enabled Practices → Branching practices](Enabled-Practices.md#branching-practices));
+  `build-tool` declares none. A manifest that declares `[[landing_branch_rules]]`
+  without providing `branching-model` is rejected.
 
 A new final step of [Enablement Resolution](#enablement-resolution), after the
 entitlement and disabled-state clamp of step 3, rejects two effective providers of an exclusive slot in one scope, and rejects a
@@ -1496,6 +1500,10 @@ in every instantiation `scope` where the Extension is effective and the optional
 and the target (`workflow` or a task template) accept `${options.*}`
 interpolation; changing an option updates the materialized task in place.
 `on_retire` chooses what happens to an in-flight run when the schedule is retired.
+A `workflow` target materializes as the scheduler's `workflow` target and a task
+template as its `task` target
+([Scheduled Tasks → Planned Changes](Scheduled-Tasks.md#planned-changes-extension-owned-schedules));
+either fires as the Extension's execution principal.
 
 ### `[[persistent_agents]]`
 

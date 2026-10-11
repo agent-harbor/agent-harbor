@@ -911,16 +911,22 @@ Berlin")` returns the cron `0 9 * * 1-5` with
 ☐ Extensions — in particular [enabled practices](Enabled-Practices.md) —
 declare `[[schedules]]` templates
 ([Extensions → `[[schedules]]`](Extensions.md#schedules)) that the server
-materialises and retires by reconciliation. The scheduler needs four additions;
+materialises and retires by reconciliation. The scheduler needs six additions;
 everything else (recurrence, misfire, concurrency policy, run history) is reused
 unchanged.
 
 1. **Ownership.** A nullable `owner` on `ScheduledTask` and its table: the key
-   `(extension, part id, instantiation scope)` within the tenant, unique when
-   present. A task with no owner is manual and is never modified or deleted by
-   reconciliation. The API refuses to delete an owned task or edit its recurrence
-   and target directly (they come from the Extension's options); pause and resume
-   remain allowed.
+   `(extension, part kind, part id, instantiation scope)` within the tenant —
+   the owner key of
+   [Enabled Practices](Enabled-Practices.md#practice-owned-server-resources) —
+   unique when present. Part kind is always `schedule` here; it is stored so a
+   scheduled task and a persistent agent share one key shape and one reconciler,
+   and a schedule and a persistent agent that happen to share a part id never
+   collide. A task with no owner is manual and is never modified or deleted by
+   reconciliation. The API refuses to delete an owned task or to edit its
+   recurrence, target, concurrency policy, owner or scope directly (they come
+   from the Extension's manifest and options); pause and resume remain allowed.
+   A refusal names the owning Extension and the option that controls the field.
 2. **Workspace and repository scope.** Honour the already-specified
    `workspace_id`, and add an optional canonical repository, so an owned task is
    instantiated per scope. Today the implementation stores only `org_id` and
@@ -930,13 +936,36 @@ unchanged.
    uniqueness is unchanged; owned tasks derive a reserved name from the owner key
    so the two namespaces cannot collide.
 4. **Retirement and the fire-time check.** Reconciliation retires an owned task
-   (`retired_at`, not deletion) when its owner is no longer effective; a retired
-   task never fires, keeps its run history, and is revived — same id — when the
-   owner becomes effective again. The dispatcher additionally re-checks, at fire
-   time, that the owning Extension is still effective for the scope, closing the
-   window between a configuration change and the next reconciliation. An in-flight
-   run of a retired task is cancelled or allowed to finish per the template's
+   (`retired_at`, not deletion and not the `Disabled` soft-delete status) when
+   its owner is no longer effective, including when the workspace of its scope
+   is deleted from the server; a retired task never fires, keeps its run
+   history, and is revived — same id — when the owner becomes effective again.
+   The dispatcher additionally re-checks, at fire time, that the owning
+   Extension is still effective for the scope, closing the window between a
+   configuration change and the next reconciliation. An in-flight run of a
+   retired task is cancelled or allowed to finish per the template's
    `on_retire`.
+5. **Workflow target.** The implemented target is a tagged union with two
+   variants, `task` (a `POST /api/v1/tasks` payload) and `delegated_agent_inbound`.
+   A template's task form materializes as `task`, with the scope's workspace and
+   repository filled in. A template's `workflow = "<ah-lib reference>"` adds a
+   third variant, `workflow`, carrying the workflow reference, the instantiation
+   scope and the Extension's resolved options. Its fire creates one task,
+   labelled with the workflow and the owner key, that runs the workflow on the
+   Generalized Workflow Engine `ah exec` uses — a
+   [workflow task](Task-Orchestration-SDK.md#the-tasks-launch-envelope) with no
+   session of its own — in a server-managed working copy of the scope's
+   repository. No server-side workflow runner exists today: `ah exec` runs the
+   engine only on the client, against the caller's checkout in place, so this
+   addition includes a server-side runner. The workflow receives the owner key,
+   the scope and the resolved options as JSON input. The reference resolves through the ah-lib overlay chain when the
+   schedule is materialized; an unresolvable reference fails reconciliation for
+   that part with a visible error and creates no row.
+6. **Execution principal.** An owned task fires as its Extension's execution
+   principal (see
+   [Server-Initiated Workflows → Rules](Server-Initiated-Workflows.md#rules-for-server-initiated-work)),
+   not as the identity of the host credential the dispatcher posts with today.
+   The created task records that principal and the owner key.
 
 Reconciliation runs on configuration-fragment writes and reloads, on Extension
 install, update and removal, at server startup, and on a periodic sweep; the full

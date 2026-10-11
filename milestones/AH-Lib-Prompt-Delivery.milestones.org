@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Begin AHLIB-M0
-  :last_updated: 2026-09-17
+  :last_updated: 2026-10-11
   :current_milestone: AHLIB-M0
   :status: active
   :END:
@@ -97,7 +97,7 @@ This campaign builds directly on four foundational milestone campaigns in Agent 
       - Section "[prompts]" specifying ~system-prompt-mode~ and per-role overrides (~prompts.roles.<role>~).
 
 *** Deliverables
-    - [ ] Implement ~resolveRolePrompt(role, config)~ in ~ah-lib/loops/utils.ts~ resolving ~prompts.roles.<role>~ from config, falling back to ~ah-lib/roles/<role>/lite-prompt.md~ (or ~full-prompt.md~), then root ~AH-lite-system-prompt.md~ across the overlay chain (~.ah/ah-lib-overlay~ -> workspace -> base).
+    - [ ] Implement ~resolveRolePrompt(role, config)~ in ~ah-lib/loops/utils.ts~ with the precedence of the Rust resolver (~resolve_role~ in ~crates/ah-cli/src/role_prompt.rs~): ~prompts.roles.<role>.<tier>-prompt~, then ~prompts.<tier>-prompt~, then the built-in ~ah-lib/roles/<role>/<tier>-prompt.md~ across the overlay chain (~.ah/ah-lib-overlay~ -> workspace -> base). The root ~AH-lite-system-prompt.md~ and ~AH-full-system-prompt.md~ are not role-prompt fallbacks: they are the mandatory base prompt, resolved separately through ~prompts.base-lite-prompt~ and ~prompts.base-full-prompt~ (~specs/Configuration.md~).
     - [ ] Update ~runSession()~ calls in ~ah-lib/loops/milestone-execution.ts~ (~implementation~, ~coordinator~, ~supervisor~, ~reviewer~) to attach ~systemPrompt~ and ~systemPromptMode~ alongside the task turn prompt.
     - [ ] Update ~ah-lib/loops/smart/~ and ~ah-lib/loops/agentic/~ to resolve and dispatch role prompts.
     - [ ] Add unit tests in ~ah-lib/tests/role-prompt-resolution.test.ts~ validating resolution precedence, overlay overrides, and fallback behavior.

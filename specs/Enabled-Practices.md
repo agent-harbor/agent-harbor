@@ -200,9 +200,12 @@ entitlement, or deletion of the workspace. Cleanup is therefore **desired-state
 reconciliation keyed by ownership**, not an on-disable hook:
 
 - Every practice-owned resource carries an owner key
-  `(tenant, extension, part kind, part id, instantiation scope)`. Manually created
-  scheduled tasks and sessions have no owner and are never modified or removed by
-  reconciliation.
+  `(tenant, extension, part kind, part id, instantiation scope)`. The part kind
+  (`schedule` or `persistent_agent`) is part of the key for both kinds, so one
+  reconciler, generic over part kind with one applier per kind, serves both, and
+  a schedule and a persistent agent that share a part id stay distinct. Manually
+  created scheduled tasks and sessions have no owner and are never modified or
+  removed by reconciliation.
 - Reconciliation computes the desired set from resolved configuration, compares
   it with the owned rows, and creates, updates in place, or retires. An option
   change updates the existing row; it never duplicates it.
@@ -279,9 +282,31 @@ options:
 | `landing-branch`                  | optional string  | Default landing branch for milestone files when task input names none.                    |
 | `publish-landing-branch-on-start` | boolean, `false` | Commit and publish a newly assigned `:landing_branch:` before dispatching implementation. |
 
+A provider may also declare **landing-branch rules**, against which core
+validates every designation (see [Milestone Landing Branch](#milestone-landing-branch)):
+
+```toml
+[[landing_branch_rules]]
+when  = "${options.repository-class} == 'product'"   # optional; same syntax as [[schedules]]
+allow = ["agents", "dev"]                            # branch-name glob patterns
+deny  = ["stable", "agents-to-dev-*"]                # optional
+```
+
+Rules are evaluated in order and the first whose `when` holds (a rule without
+`when` always holds) applies: a designation must match one `allow` pattern and
+no `deny` pattern. Patterns accept `${options.*}` interpolation. When no rule
+applies, or the provider declares none, any valid branch name is accepted. Core
+never names a provider or a repository class; class-dependent rules live in the
+provider that defines the class. `feature-branches` declares no rules.
+
 `agents-branch-workflow` adds `repository-class` (enum `product`,
 `specification`, `infrastructure`, `third-party-fork`; required) and
-`promotion-check-interval` (duration, default `30m`). Its rules restate the
+`promotion-check-interval` (duration, default `30m`). Its landing-branch rules
+follow the branch rules listed below: `product` allows `agents` and the PR-gated
+`dev`; `specification` allows `latest`; `infrastructure` allows `live`;
+`third-party-fork` allows the branch its `landing-branch` option names. Every
+class denies `stable`, which changes only by promotion, and the
+`agents-to-dev-*` branches the promotion workflow owns. Its rules restate the
 Metacraft
 [branching policy](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/branching-policy.md)
 and its
@@ -367,11 +392,19 @@ At the first actual implementation dispatch (for example through `ah implement`)
    not guess from the forge default branch, and do not confuse an execution or
    sandbox branch with the landing branch. If still unresolved, request a
    designation before dispatch.
-2. Validate the name against the active branching model and repository class, then
-   set `:landing_branch:` and `:last_updated:`.
+2. Validate the name, then set `:landing_branch:` and `:last_updated:`. The name
+   must be a valid branch name (`git check-ref-format --branch`) and must satisfy
+   the active `branching-model` provider's
+   [landing-branch rules](#branching-practices), which is how the repository
+   class constrains it. An existing designation is validated too, so a
+   repository-class change that invalidates it is reported. A refusal names the
+   provider, the applying rule and the origin of each option the rule reads,
+   blocks dispatch, and requests another designation; nothing is written.
 3. If `publish-landing-branch-on-start` is `false` or no branching practice is
    active, leave the transition as a local edit for the normal landing workflow and
-   report that it is unpublished.
+   report that it is unpublished, with the reason (option off, or no branching
+   practice), in the dispatch output and the task's events, as a published
+   designation reports its commit.
 4. If `true`, create a commit containing only that metadata transition and publish
    it before dispatch: a fast-forward push where direct push is permitted, the
    required pull-request flow where the branch is PR-gated.
@@ -402,6 +435,10 @@ for prompt assembly and scaffolding. Its setup questions are the practices'
 option schemas; its existing tooling flags map to practices as those are
 registered (`--task-runner`/`--devenv` reprobuild choices select `reprobuild`).
 
+Selections are made by `ah repo init` itself before its agentic task launches,
+through option flags or an interactive front end in a terminal; the task runs
+non-interactively and asks no practice question (see
+[CLI → ah repo init → Planned Changes](CLI/repo.md#planned-changes-enabled-practices)).
 Inferred selections from existing repository files are shown for the user to
 accept; detection alone enables nothing. Existing explicit values survive a rerun
 unless replaced. Conflicts with pins or exclusive slots are reported before any
@@ -425,13 +462,15 @@ repo init.
   persistent agents; no schedule fires and no persistent agent receives a delivery
   afterwards; manual resources are untouched; option changes update rather than
   duplicate; re-enabling resumes the same persistent session from its checkpoint.
-- Landing-branch assignment, publication, retry, conflict, inheritance and
-  dry-run behaviour follow the rules above against real Git remotes.
+- Landing-branch assignment, validation against the provider's rules, publication
+  and the unpublished report, retry, conflict, inheritance and dry-run behaviour
+  follow the rules above against real Git remotes.
 - For each supported agent, a fork of a running session answers a question, its
   first request reproduces the parent's prefix, and the parent's next request
   contains neither the question nor the answer.
-- Repo init enables practices once, preserves them on rerun, and its dry run is
-  read-only.
+- Repo init enables practices once, from flags or interactive answers, applies
+  inferred selections only when accepted, preserves them on rerun, and its dry run
+  is read-only.
 
 ## Related Specifications
 

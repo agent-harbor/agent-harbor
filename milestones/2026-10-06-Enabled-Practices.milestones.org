@@ -28,7 +28,8 @@
   EP1 (practice model) has no dependency in this file but waits on two external
   milestones. From EP1 follow EP2 (prompt assembly), then EP3 (standard
   practice content); EP5 (owned schedules); EP4 (Practices view, after EP2 and
-  EP5); EP6 (landing branch); and EP7 (repo init, after EP3 and EP5). EP9
+  EP5); EP6 (landing branch, after EP5, whose guard evaluator EP6 reuses for
+  landing-branch rules); and EP7 (repo init, after EP3 and EP5). EP9
   (promotion and the PR-gated landing-branch route) needs EP3, EP5, EP6 and EP8.
   EP11 defines the persistent-agent type on EP1, EP5, EP10 and EP14; EP12
   (Coordinator) and EP13 (Spec Index) instantiate it on EP11 and EP14, and EP15
@@ -183,7 +184,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Extract spec-driven-development guidance from the base and role prompts into the =spec-driven-development= built-in, enabled by default: spec authority and spec-first changes, specs as target reality, spec and milestone separation, greppable milestone IDs, the research → spec → plan workflow, and the =Spec-Driven-Development.md= reference. The milestone closure gate (=ah milestone check= / =complete=, never hand-edit =:status:=) is a workflow protocol rule and stays in the base prompts.
+    - [ ] Extract spec-driven-development guidance from the base and role prompts into the =spec-driven-development= built-in, enabled by default: spec authority and spec-first changes, specs as target reality, spec and milestone separation, greppable milestone IDs, the research → spec → plan workflow, and the =Spec-Driven-Development.md= reference. The milestone closure gate (=ah milestone check= / =complete=, never hand-edit =:status:=) is a workflow protocol rule and stays in the base prompts. In the same change, update =specs/ah-lib/ah-lib-file-inventory.md=: its rows for =AH-full-system-prompt.md= and =roles/implementation/= describe those prompts as enforcing or following Spec-Driven Development, which stops being true when the guidance moves into the practice.
     - [ ] Author =feature-branches= and =agents-branch-workflow= (options, fragments, landing-branch defaults) and =reprobuild=. The promotion schedule declaration is added in EP9, with the workflow it runs, because =[[schedules]]= parsing arrives in EP5.
     - [ ] Commit a pinned snapshot of =policies/branching-policy.md= and =policies/how-to-promote-agents-to-dev.md= from metacraft-dev-guidelines =latest= under =fixtures/metacraft-branching-policy/=, with a =SOURCE.toml= recording repository URL, branch, commit and a SHA-256 per file. Add a =just refresh-branching-policy-snapshot [<checkout>]= recipe (default =../metacraft-dev-guidelines=) that refuses a dirty or non-=latest= checkout, copies both files and rewrites =SOURCE.toml=. The agents-branch-workflow rules are hand-written and tested against the snapshot, which needs no sibling checkout in CI.
 
@@ -206,6 +207,7 @@
     - ah-lib/AH-lite-system-prompt.md - Spec-driven text to extract
     - ah-lib/roles/ - Role prompts with spec-driven references
     - ah-lib/guides/Spec-Driven-Development.md - Guide owned by the practice
+    - specs/ah-lib/ah-lib-file-inventory.md - Inventory rows describing the spec-driven text, updated with the extraction
     - fixtures/ - Parent of the new =metacraft-branching-policy/= snapshot and its =SOURCE.toml=
     - Justfile - Home of the new =refresh-branching-policy-snapshot= recipe
 
@@ -218,10 +220,12 @@
    :END:
 
 *** Deliverables
-    - [ ] Scheduler: nullable owner key, workspace and repository scope, upsert by owner, retirement with revival, fire-time effectiveness check, =on_retire=.
+    - [ ] Scheduler: nullable owner key =(tenant, extension, part kind, part id, instantiation scope)= (part kind =schedule=), workspace and repository scope, upsert by owner, retirement with revival (=retired_at=, distinct from the =Disabled= soft-delete status), fire-time effectiveness check, =on_retire=.
     - [ ] Add the =[[schedules]]= part with =${options.*}= interpolation and an optional =when= guard.
-    - [ ] Reconciler as a pure desired-set function plus an applier, run on fragment writes and reloads, Extension install/update/removal, startup and a periodic sweep.
-    - [ ] Show owned schedules as managed in WebUI and TUI; refuse direct deletion and recurrence edits, allow pause.
+    - [ ] Add the =workflow= variant to =ScheduledTaskSpec= (today =Task= and =DelegatedAgentInbound=) and its dispatch: a fire creates one workflow task, labelled with the workflow and the owner key, that runs the referenced ah-lib workflow on the Generalized Workflow Engine in a server-managed working copy of the scope's repository, with the owner key, scope and resolved options as JSON input. No server-side runner for the engine exists (=ah exec= runs it only in the client, editing the caller's checkout in place), so this milestone adds one that reuses the engine and =workflow_task_request='s task shape with a server-managed working copy instead of =in_place=. Map a template's =workflow= target to it and a task template to =Task= with the scope's workspace and repository; resolve the reference through the overlay chain at materialization and fail reconciliation for that part, visibly, when it does not resolve.
+    - [ ] Fire owned schedules as the Extension's execution principal =extension:<name>= (Server-Initiated-Workflows.md, Authority): no organization role, launches confined to the owned resource's workspace and repository, acting in the team that owns that workspace, the Extension's effective capability envelope, the default task profile and budget. The dispatcher's host bearer token is not the task's identity; the task records the principal, owner key and enablement origin.
+    - [ ] Reconciler as a pure desired-set function plus an applier per part kind, keyed by the full owner key and generic over part kind so EP11 adds the persistent-agent applier without changing it; run on fragment writes and reloads, Extension install/update/removal, server deletion of a workspace (WA1), startup and a periodic sweep. Owned rows whose workspace no longer exists are retired.
+    - [ ] Show owned schedules as managed by the practice in WebUI, TUI and =ah scheduled-task list|show=. REST refuses deletion and edits of recurrence, target, concurrency policy, owner and scope of an owned row, naming the Extension and the controlling option; the CLI, WebUI and TUI relay that refusal; pause and resume stay allowed.
 
 *** Verification
     - test_name: e2e_practices_schedule_retired_on_toggle_off
@@ -254,12 +258,29 @@
     - test_name: e2e_practices_schedule_two_servers_no_duplicates
       description: Postgres-gated; two servers reconciling concurrently produce exactly one owned row per key.
       status: pending
+    - test_name: e2e_practices_schedule_workflow_target_runs_workflow
+      description: A fixture Extension in an ah-lib overlay declares a schedule whose =workflow= names a fixture workflow that writes its JSON input to a file. With an injected clock past the fire and no =ah exec= client running, the real server creates one workflow task labelled with the workflow and owner key, and the file holds the owner key, the repository scope and the resolved option values. Setting an option so the =when= guard is false retires the row; a reference that does not resolve leaves no row and reports the part's error.
+      status: pending
+    - test_name: e2e_practices_schedule_fires_as_extension_principal
+      description: Real server with a non-owner human token as the dispatcher's credential. The fired task records =extension:<name>= and the owner key as its creator, not the token's user; the workflow's attempt to read an organization-level resource is refused; a repository-scope =.agents/config.toml= that names a broader capability does not widen the task's envelope.
+      status: pending
+    - test_name: e2e_practices_schedule_retired_on_workspace_deletion
+      description: Deleting the workspace from the server retires its workspace- and repository-scope owned rows before their next fire; run history remains readable and no task is created afterwards.
+      status: pending
+    - test_name: e2e_practices_schedule_owned_edit_refusals
+      description: Through REST, =ah scheduled-task= and the TUI view model, deleting an owned schedule and editing its recurrence, target or scope are refused with the owning Extension and controlling option named, and the row is unchanged; pause and resume succeed; the same edits on a manual schedule succeed.
+      status: pending
+    - test_name: e2e_practices_reconciler_owner_key_includes_part_kind
+      description: A test-only second part kind, registered through the applier interface EP11 uses, shares a part id with a schedule in one Extension and scope. Reconciliation keeps two owned resources, and disabling the second part's =when= guard retires only it. The test-only kind is justified in the test header: the persistent-agent applier arrives in EP11.
+      status: pending
 
 *** Key Source Files
-    - crates/ah-domain-types/src/scheduled_task.rs - ScheduledTask model
+    - crates/ah-domain-types/src/scheduled_task.rs - =ScheduledTask= model and the =ScheduledTaskSpec= target union that gains =Workflow=
     - crates/ah-local-db/src/scheduled_tasks.rs - Store
     - crates/ah-local-db/migrations/ - Schema migrations (SQLite and Postgres)
-    - crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs - Fire-time check
+    - crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs - Fire-time check; =RestFireDispatcher= posts every fire with one host bearer token today
+    - crates/ah-cli/src/exec_cmd.rs - Client-side Generalized Workflow Engine and =workflow_task_request=, the workflow-task shape a workflow fire reuses
+    - crates/ah-rest-server/src/middleware/tenant.rs - =AuthenticatedTenantPrincipal=, which the Extension principal must fit without an organization role
     - crates/ah-scheduled-tasks-runtime/src/runner.rs - Scheduler loop that fires due schedules
     - crates/ah-cli/src/scheduled_task.rs - =ah scheduled-task= REST wrappers, which do not yet show the managed flag or relay its refusals
     - crates/ah-tui/src/scheduled_tasks.rs - TUI schedules view
@@ -299,7 +320,7 @@
 ** EP6: Milestone landing branch
    :PROPERTIES:
    :status: planned
-   :depends_on: EP1
+   :depends_on: EP1 EP5
    :complexity: large
    :END:
 
@@ -307,6 +328,8 @@
     - [ ] Make every milestone-file writer preserve unmodelled Document properties. The TypeScript whole-file writer =writeStatusFile= drops them today; the surgical =setCurrentMilestoneInText= and =setMilestoneStatusInText= already preserve them.
     - [ ] Parse optional =:landing_branch:= in inline, indexed and split-only plans, with root inheritance and page overrides.
     - [ ] Assign at first actual implementation dispatch from task input or the active branching-model provider (EP1's active-provider API); never in dry run, planning or review. Tests use a fixture branching-model provider, so EP3's built-ins are not required.
+    - [ ] Add the optional =[[landing_branch_rules]]= tables (=when=, =allow=, =deny=) to the =branching-model= slot contract and the manifest schema, rejected in a manifest that does not provide the slot. Evaluate =when= and =${options.*}= with EP5's guard and interpolation code. Validate every new and existing designation with =git check-ref-format --branch= and the first applying rule before writing; a refusal names the provider, the rule and each option's origin, writes nothing and blocks dispatch. =agents-branch-workflow='s rules are declared in EP9, after both EP3's manifest and this schema exist.
+    - [ ] Report the outcome of every assignment in the dispatch output, =--json= and the task's events: published with its commit, or assigned and unpublished with the reason (=publish-landing-branch-on-start= off, or no branching practice active).
     - [ ] Publish a metadata-only commit by fast-forward push when =publish-landing-branch-on-start= is set and the branch permits direct push; retries reuse the commit. A PR-gated designation is refused before dispatch until EP9 adds its pull-request route.
     - [ ] Once implemented, document =:landing_branch:= in the agent-facing =ah-lib/specs/Milestones-Files.md= (property table and wiki inheritance), stating only what agents must honour.
 
@@ -316,6 +339,12 @@
       status: pending
     - test_name: e2e_practices_landing_branch_layouts_and_inheritance
       description: Real Org fixtures cover absence, inline, indexed inheritance and override, split-only ownership, and subset starts.
+      status: pending
+    - test_name: e2e_practices_landing_branch_validated_against_provider_rules
+      description: A fixture branching-model provider declares class-keyed rules. Through the real =ah implement= dispatch on a temporary repository, a designation the applying rule allows is written; a denied name, a name no =allow= pattern matches and an invalid ref name are each refused before dispatch with the provider, rule and option origin named, and the file and VCS are unchanged; changing the class option makes an existing designation fail validation and be reported. With no provider, any valid ref name is accepted.
+      status: pending
+    - test_name: e2e_practices_landing_branch_unpublished_reported
+      description: With =publish-landing-branch-on-start= false, and separately with no branching practice enabled, dispatch writes =:landing_branch:= as an uncommitted local edit, creates no commit and pushes nothing to the bare remote, and the human output, =--json= and the task's events report it unpublished with the matching reason.
       status: pending
     - test_name: e2e_practices_landing_branch_not_assigned_in_dry_run_or_review
       description: Dry run, planning and standalone review leave the file and VCS unchanged.
@@ -345,6 +374,7 @@
     - ah-lib/loops/milestone-execution.ts - Loop dispatch point
     - crates/ah-repo/src/repo.rs - Commit and push helpers
     - crates/ah-repo/src/test_helpers.rs - Bare-remote test fixtures
+    - crates/ah-extensions/src/schema.rs - Manifest schema that gains =[[landing_branch_rules]]=
 
 ** EP7: Repo init enables practices
    :PROPERTIES:
@@ -354,26 +384,39 @@
    :END:
 
 *** Deliverables
-    - [ ] Ask the practices' option schemas as setup questions; one choice per exclusive slot.
-    - [ ] Write enablement and options through the configuration writer; map existing tooling flags to practices.
-    - [ ] Preserve explicit values on rerun; report pin and slot conflicts before writing.
-    - [ ] Dry run shows the configuration delta, assembled prompt, and owned resources from the EP5 desired-set function, read-only.
+    - [ ] Resolve practice selections in the =ah repo init= process before the agentic task launches; the task keeps =non_interactive= and =assume_yes= and asks no practice question. Selection, writing and launch are separate functions so the selection is testable without a terminal or an agent.
+    - [ ] Add =--practice=, =--no-practice=, =--practice-option <name>.<key>=<value>=, =--accept-inferred= and =--non-interactive= (CLI/repo.md, Planned Changes: Enabled Practices); map =--task-runner repro= and =--devenv repro= to =reprobuild=.
+    - [ ] Interactive front end when standard input and output are terminals and =--non-interactive= is absent: one choice per exclusive slot (providers and "none"), yes/no per other practice, then each enabled practice's options from its option schema with existing explicit values or defaults pre-filled; flags answer their questions.
+    - [ ] Infer selections from repository files and remote branch names (=repro.nim= or =repro-workspace.toml= → =reprobuild=; a remote =agents= branch → =agents-branch-workflow= with =repository-class = "product"=); show each with its evidence. An inferred selection takes effect only when accepted interactively or with =--accept-inferred=.
+    - [ ] Write enablement and options at repository scope (=.agents/config.toml=) through the configuration writer.
+    - [ ] Preserve explicit values on rerun; report pin, slot and missing-required-option conflicts before writing, naming the pinning scope or the flag that resolves them.
+    - [ ] Replace the prompt-only =--dry-run= output (=RepoInitArgs::run= prints =plan.prompt=) with the configuration delta (key, current value and origin, new value), the assembled prompt of the initialization task and the owned resources from the EP5 desired-set function, read-only; add the =practices= object, and for a dry run =delta=, =prompt= and =ownedResources=, to =--json=.
 
 *** Verification
     - test_name: e2e_practices_repo_init_writes_and_later_launch_uses
-      description: Initialise a temporary repository, then a later launch assembles its prompt from the written selections.
+      description: Initialise a temporary repository with =--practice= and =--practice-option= flags and =--non-interactive=, with the scripted =mock-agent= as the launched agent (no model call is under test). The flags' values are in =.agents/config.toml= before the task starts, and a later launch assembles its prompt from the written selections.
       status: pending
     - test_name: e2e_practices_repo_init_rerun_preserves_pins
       description: A rerun keeps explicit selections and reports a pinned conflict without writing.
       status: pending
     - test_name: e2e_practices_repo_init_dry_run_read_only
-      description: Dry run leaves the filesystem, VCS and scheduler unchanged while reporting delta, prompt and owned resources.
+      description: Dry run leaves the filesystem, VCS and scheduler unchanged while reporting delta, prompt and owned resources, in human output and =--json=.
+      status: pending
+    - test_name: e2e_practices_repo_init_inferred_not_applied_without_acceptance
+      description: A temporary repository with =repro.nim= and an =agents= branch on a bare remote. A non-interactive run lists both inferred selections with their evidence and leaves both practices unset in =.agents/config.toml=; a run with =--accept-inferred= enables them with =repository-class = "product"=.
+      status: pending
+    - test_name: e2e_practices_repo_init_interactive_questions
+      description: The real CLI under a pseudo-terminal asks one branching-model choice, the reprobuild yes/no and the chosen provider's option questions from its schema, pre-selects inferred answers, skips a question a flag answered, and writes exactly the accepted answers; declining an inferred selection leaves it unset.
+      status: pending
+    - test_name: e2e_practices_repo_init_non_interactive_missing_required_option
+      description: Without a terminal, enabling =agents-branch-workflow= with no =repository-class= fails before any write and before task launch, naming =--practice-option agents-branch-workflow.repository-class=; nothing prompts.
       status: pending
 
 *** Key Source Files
     - crates/ah-cli/src/repo.rs - =ah repo init=
     - crates/ah-cli/src/config_commands.rs - Configuration writer
-    - ah-lib/workflows/repo-init.md - Init prompt
+    - ah-lib/workflows/repo-init.md - Init prompt; its choices list gains the written practice selections
+    - specs/CLI/repo.md - Flags, interactive and non-interactive behaviour, and =--json= keys
 
 ** EP8: Forge write client
    :PROPERTIES:
@@ -429,7 +472,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Declare the promotion schedule in =agents-branch-workflow= (=[[schedules]]=, every =promotion-check-interval=, =product= repositories only).
+    - [ ] Declare the promotion schedule in =agents-branch-workflow= (=[[schedules]]=, every =promotion-check-interval=, =product= repositories only), and its =[[landing_branch_rules]]= (EP6): =product= allows =agents= and =dev=, =specification= =latest=, =infrastructure= =live=, =third-party-fork= its =landing-branch= option; every class denies =stable= and =agents-to-dev-*=.
     - [ ] Promotion workflow run by the agents-branch-workflow schedule with =Forbid= concurrency, returning immediately when there is nothing to do.
     - [ ] Discover unlanded =agents-to-dev-*= branches through EP8's prefix listing and pull-request lookup; adopt exactly one, or contribute to the newest and report the rest by name, tip and pull request when several are unlanded.
     - [ ] Before creating a branch, finish a predecessor: when =agents= does not contain =dev=, complete the predecessor's back-merge first.
@@ -442,6 +485,9 @@
     - [ ] Route PR-gated landing-branch designations (EP6) through the EP8 forge client's pull-request and merge-commit flow.
 
 *** Verification
+    - test_name: e2e_practices_agents_branch_landing_rules_follow_snapshot
+      description: For each =repository-class=, the built-in's landing-branch rules accept the landing branch the pinned branching-policy snapshot gives that class and refuse =stable= and an =agents-to-dev-<date>= name, through the EP6 validation path.
+      status: pending
     - test_name: e2e_practices_promotion_fixpoint_with_arrivals
       description: Real Git remotes and the fake forge; features arrive during promotion and dev moves; the sequence ends at zero divergence with fixed cuts.
       status: pending
