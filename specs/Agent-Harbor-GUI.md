@@ -264,7 +264,7 @@ entirely by `ah webui` which writes the chosen port to the PID file.
 
 ### Native OS Integration
 
-- System tray presence with quick actions (see [Animated Tray Icon](#animated-tray-icon) below). The tray icon is owned by the resident Tier-1 launcher (`ah-tier1`, see [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_), not by this app, so a running GUI never adds a second icon; the GUI ensures Tier 1 is installed and running
+- System tray presence with quick actions (see [Animated Tray Icon](#animated-tray-icon) below). The tray icon is owned by the resident Tier-1 launcher (`ah-tier1`, see [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_), not by this app, so a running GUI never adds a second icon; the GUI ensures Tier 1 is installed and running, and passes its own executable (`AH_TIER1_APP_BIN`; the AppImage path for an AppImage) so the tray's "Open Agent Harbor" can start it on Linux and Windows. Tier 1 remembers the path for its login launches; on macOS it opens the bundle by identifier.
 - Native OS notifications for task completion
 - Global keyboard shortcuts for common operations
 - Platform-specific protocol association (registry, launch services, MIME types)

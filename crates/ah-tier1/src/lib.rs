@@ -2041,7 +2041,10 @@ fn schedule_hide_animation_completion(
 /// Run the Tier-1 launcher until the Slint event loop exits.
 pub fn run(config: Tier1Config) -> anyhow::Result<()> {
     match config.mode.clone() {
-        Tier1Mode::Run => run_until_quit(config),
+        Tier1Mode::Run => {
+            record_full_app_binary();
+            run_until_quit(config)
+        }
         Tier1Mode::VerifyHotkeyX11 { timeout } => verify_hotkey_x11(config, timeout),
         Tier1Mode::MeasureIdleCpu { duration } => measure_idle_cpu(config, duration),
         Tier1Mode::MeasureAudioFootprint { duration } => measure_audio_footprint(config, duration),
@@ -2049,7 +2052,10 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::CaptureVisuals { output_dir } => capture_visuals(output_dir),
         Tier1Mode::Preview { scenario } => preview_scenario(&scenario),
         Tier1Mode::CaptureTrayGallery { output } => capture_tray_gallery(&output),
-        Tier1Mode::Install { binary_path } => install_autostart(binary_path),
+        Tier1Mode::Install { binary_path } => {
+            record_full_app_binary();
+            install_autostart(binary_path)
+        }
         Tier1Mode::Uninstall => uninstall_autostart(),
     }
 }
@@ -3008,14 +3014,67 @@ fn open_full_app() -> anyhow::Result<()> {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        // TODO(tray-open-app): launch the installed GUI on Linux (its .desktop
-        // entry) and Windows (its Start-menu shortcut); see
-        // specs/Agent-Harbor-GUI.md "Packaging Strategy".
-        write_diagnostic(format_args!(
-            "ah-tier1: opening the Agent Harbor app is not wired on this platform yet"
-        ));
+        // The app holds a single-instance lock, so starting it again brings
+        // the running window forward.
+        let Some(binary) = full_app_binary() else {
+            write_diagnostic(format_args!(
+                "ah-tier1: the Agent Harbor app has not told Tier 1 where it is installed yet; \
+                 start it once from the desktop"
+            ));
+            return Ok(());
+        };
+        Command::new(&binary)
+            .spawn()
+            .with_context(|| format!("failed to start {}", binary.display()))?;
         Ok(())
     }
+}
+
+/// Environment variable through which the app tells Tier 1 its own
+/// executable (src/main/tier1-launcher.ts), for "Open Agent Harbor".
+pub const APP_BIN_ENV_VAR: &str = "AH_TIER1_APP_BIN";
+
+/// Where the app executable is remembered, so a Tier 1 started at login
+/// (without the app's environment) can still open the app.
+fn full_app_record_path() -> PathBuf {
+    tier1_daemon_pid_file_path().with_file_name("tier1-app-path")
+}
+
+fn record_full_app_binary() {
+    let Some(binary) = env::var_os(APP_BIN_ENV_VAR).filter(|value| !value.is_empty()) else {
+        return;
+    };
+    if let Err(err) = write_full_app_record(&full_app_record_path(), std::path::Path::new(&binary))
+    {
+        write_diagnostic(format_args!(
+            "ah-tier1 could not remember the app location: {err:#}"
+        ));
+    }
+}
+
+fn write_full_app_record(record: &std::path::Path, binary: &std::path::Path) -> anyhow::Result<()> {
+    if let Some(parent) = record.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let text = binary
+        .to_str()
+        .ok_or_else(|| anyhow!("app path is not valid UTF-8: {}", binary.display()))?;
+    std::fs::write(record, text).with_context(|| format!("writing {}", record.display()))
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn full_app_binary() -> Option<PathBuf> {
+    env::var_os(APP_BIN_ENV_VAR)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| read_full_app_record(&full_app_record_path()))
+}
+
+fn read_full_app_record(record: &std::path::Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(record).ok()?;
+    let binary = PathBuf::from(text.trim());
+    binary.is_file().then_some(binary)
 }
 
 fn verify_hotkey_x11(config: Tier1Config, timeout: Duration) -> anyhow::Result<()> {
@@ -5069,6 +5128,22 @@ mod tests {
             "a browser opens web links"
         );
         assert!(!app_handles_url("ah-tier1-no-such-scheme://x"));
+    }
+
+    #[test]
+    fn remembers_the_app_location_for_later_launches() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let record = dir.path().join("state").join("tier1-app-path");
+        let app = dir.path().join("agent-harbor");
+        std::fs::write(&app, b"").expect("fake app");
+
+        assert_eq!(read_full_app_record(&record), None);
+        write_full_app_record(&record, &app).expect("record");
+        assert_eq!(read_full_app_record(&record), Some(app.clone()));
+
+        // An uninstalled app is forgotten rather than launched.
+        std::fs::remove_file(&app).expect("uninstall");
+        assert_eq!(read_full_app_record(&record), None);
     }
 
     #[test]

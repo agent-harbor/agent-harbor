@@ -49,6 +49,12 @@ export interface EnsureTier1Options {
   /** The `ah` CLI Tier 1 hands voice prompts and daemon spawns to. */
   ahBinary: string;
   /**
+   * This app's executable, which Tier 1 starts for its "Open Agent Harbor"
+   * menu item on Linux and Windows (macOS opens the bundle by id). Tier 1
+   * remembers it for the launches it does at login.
+   */
+  appBinary?: string;
+  /**
    * Register Tier 1 to start at login. Only a packaged app does this: a
    * development build must not point the user's login items at a cargo
    * target directory.
@@ -68,7 +74,8 @@ export function ensureTier1Running(options: EnsureTier1Options): void {
     logger.warn('[tier1] ah-tier1 not found; the tray icon and launcher hotkeys are unavailable');
     return;
   }
-  const env = { ...process.env, AH_TIER1_AH_BIN: options.ahBinary };
+  const env: NodeJS.ProcessEnv = { ...process.env, AH_TIER1_AH_BIN: options.ahBinary };
+  if (options.appBinary) env['AH_TIER1_APP_BIN'] = options.appBinary;
 
   if (options.registerAutostart) {
     // Idempotent: reports "unchanged" when the login item already points here.

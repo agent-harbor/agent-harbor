@@ -894,7 +894,13 @@ app.whenReady().then(async () => {
 
     // The tray icon and launcher hotkeys live in the resident Tier-1
     // launcher; make sure it is registered for login and running.
-    ensureTier1Running({ ahBinary: getAhBinaryPath(), registerAutostart: app.isPackaged });
+    ensureTier1Running({
+      ahBinary: getAhBinaryPath(),
+      registerAutostart: app.isPackaged,
+      // An AppImage runs from a temporary mount; relaunch it through the
+      // image itself. A development build has no executable of its own.
+      appBinary: app.isPackaged ? (process.env['APPIMAGE'] ?? process.execPath) : undefined,
+    });
 
     // Initialize global keyboard shortcuts (M7)
     // These work even when the app is not focused

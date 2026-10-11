@@ -25,6 +25,7 @@ interface Tier1Module {
   ensureTier1Running(options: {
     ahBinary: string;
     registerAutostart: boolean;
+    appBinary?: string;
     binaryPath?: string | null;
     spawnImpl?: unknown;
     execFileImpl?: unknown;
@@ -109,6 +110,7 @@ test('starts ah-tier1 detached and points it at the bundled ah', async () => {
     expect(spawned[0].env.AH_TIER1_AH_BIN).toBe(
       '/Applications/Agent Harbor.app/Contents/Resources/cli/ah',
     );
+    expect(spawned[0].env.AH_TIER1_APP_BIN).toBeUndefined();
   });
 });
 
@@ -121,6 +123,7 @@ test('a packaged app also registers ah-tier1 to start at login', async () => {
     module.ensureTier1Running({
       ahBinary: 'ah',
       registerAutostart: true,
+      appBinary: '/opt/Agent Harbor/agent-harbor',
       binaryPath: binary,
       spawnImpl,
       execFileImpl,
@@ -130,7 +133,11 @@ test('a packaged app also registers ah-tier1 to start at login', async () => {
     expect(executed).toEqual([
       expect.objectContaining({ file: binary, args: ['install', '--binary', binary] }),
     ]);
+    // Both the login registration and the running copy learn where the app
+    // is, for the tray's "Open Agent Harbor".
+    expect(executed[0].env.AH_TIER1_APP_BIN).toBe('/opt/Agent Harbor/agent-harbor');
     expect(spawned).toHaveLength(1);
+    expect(spawned[0].env.AH_TIER1_APP_BIN).toBe('/opt/Agent Harbor/agent-harbor');
   });
 });
 
