@@ -94,8 +94,18 @@ mac:
       to: cli/ah
       filter:
         - '**/*'
+    # Resident Tier-1 launcher: owns the tray icon and launcher hotkeys;
+    # the app starts it (src/main/tier1-launcher.ts).
+    - from: ../target/aarch64-apple-darwin/release/ah-tier1
+      to: cli/ah-tier1
+      filter:
+        - '**/*'
     - from: ../target/x86_64-apple-darwin/release/ah
       to: cli/ah
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/ah-tier1
+      to: cli/ah-tier1
       filter:
         - '**/*'
     - from: ../target/aarch64-apple-darwin/release/codex
@@ -252,8 +262,18 @@ win:
       to: cli/ah.exe
       filter:
         - '**/*'
+    # Resident Tier-1 launcher: owns the tray icon and launcher hotkeys;
+    # the app starts it (src/main/tier1-launcher.ts).
+    - from: ../target/x86_64-pc-windows-msvc/release/ah-tier1.exe
+      to: cli/ah-tier1.exe
+      filter:
+        - '**/*'
     - from: ../target/aarch64-pc-windows-msvc/release/ah.exe
       to: cli/ah.exe
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/ah-tier1.exe
+      to: cli/ah-tier1.exe
       filter:
         - '**/*'
     - from: ../target/x86_64-pc-windows-msvc/release/llm-api-proxy.exe
@@ -375,8 +395,19 @@ linux:
       to: cli/ah
       filter:
         - '**/*'
+    # Resident Tier-1 launcher (src/main/tier1-launcher.ts).
+    # TODO(linux-tier1-package): the Linux release stages portable Nix builds
+    # (Justfile `stage-linux-*`); add an ah-tier1 portable derivation there.
+    - from: ../target/x86_64-unknown-linux-gnu/release/ah-tier1
+      to: cli/ah-tier1
+      filter:
+        - '**/*'
     - from: ../target/aarch64-unknown-linux-gnu/release/ah
       to: cli/ah
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-unknown-linux-gnu/release/ah-tier1
+      to: cli/ah-tier1
       filter:
         - '**/*'
     - from: ../target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon

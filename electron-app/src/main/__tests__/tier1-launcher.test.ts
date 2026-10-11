@@ -1,0 +1,154 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The app starts the resident Tier-1 launcher instead of creating a tray of
+ * its own. `tier1-launcher.ts` imports `electron`, so it is bundled with a
+ * stub in its place, and the spawn/execFile calls are captured.
+ */
+
+import { test, expect } from '@playwright/test';
+import { build } from 'esbuild';
+import { chmod, mkdtemp, rm, writeFile } from 'fs/promises';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { pathToFileURL } from 'url';
+
+interface Call {
+  file: string;
+  args: string[];
+  env: Record<string, string | undefined>;
+  options?: Record<string, unknown>;
+}
+
+interface Tier1Module {
+  ensureTier1Running(options: {
+    ahBinary: string;
+    registerAutostart: boolean;
+    binaryPath?: string | null;
+    spawnImpl?: unknown;
+    execFileImpl?: unknown;
+    logger?: Pick<Console, 'log' | 'warn' | 'error'>;
+  }): void;
+}
+
+async function withModule<T>(run: (module: Tier1Module, dir: string) => Promise<T>): Promise<T> {
+  const dir = await mkdtemp(join(tmpdir(), 'tier1-launcher-test-'));
+  const electronStub = join(dir, 'electron-stub.mjs');
+  await writeFile(electronStub, 'export const app = { isPackaged: false };\n');
+  const bundlePath = join(dir, 'tier1-launcher.mjs');
+  await build({
+    entryPoints: [join(process.cwd(), 'src/main/tier1-launcher.ts')],
+    outfile: bundlePath,
+    bundle: true,
+    platform: 'node',
+    format: 'esm',
+    target: 'node20',
+    logLevel: 'silent',
+    plugins: [
+      {
+        name: 'tier1-launcher-test-mocks',
+        setup(buildApi) {
+          buildApi.onResolve({ filter: /^electron$/ }, () => ({ path: electronStub }));
+        },
+      },
+    ],
+  });
+  try {
+    const module = (await import(
+      `${pathToFileURL(bundlePath).href}?t=${Date.now()}`
+    )) as Tier1Module;
+    return await run(module, dir);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+const quietLogger = { log: () => {}, warn: () => {}, error: () => {} };
+
+function recorders() {
+  const spawned: Call[] = [];
+  const executed: Call[] = [];
+  const spawnImpl = (file: string, args: string[], options: { env: Call['env'] }) => {
+    spawned.push({ file, args, env: options.env, options });
+    return { on: () => {}, unref: () => {} };
+  };
+  const execFileImpl = (
+    file: string,
+    args: string[],
+    options: { env: Call['env'] },
+    callback: (error: Error | null, stdout: string, stderr: string) => void,
+  ) => {
+    executed.push({ file, args, env: options.env });
+    callback(null, 'ah-tier1 install: unchanged', '');
+  };
+  return { spawned, executed, spawnImpl, execFileImpl };
+}
+
+test('starts ah-tier1 detached and points it at the bundled ah', async () => {
+  await withModule(async (module, dir) => {
+    const binary = join(dir, 'ah-tier1');
+    await writeFile(binary, '#!/bin/sh\n');
+    await chmod(binary, 0o755);
+    const { spawned, executed, spawnImpl, execFileImpl } = recorders();
+
+    module.ensureTier1Running({
+      ahBinary: '/Applications/Agent Harbor.app/Contents/Resources/cli/ah',
+      registerAutostart: false,
+      binaryPath: binary,
+      spawnImpl,
+      execFileImpl,
+      logger: quietLogger,
+    });
+
+    expect(executed).toEqual([]);
+    expect(spawned).toHaveLength(1);
+    expect(spawned[0].file).toBe(binary);
+    expect(spawned[0].args).toEqual([]);
+    expect(spawned[0].options).toMatchObject({ detached: true, stdio: 'ignore' });
+    expect(spawned[0].env.AH_TIER1_AH_BIN).toBe(
+      '/Applications/Agent Harbor.app/Contents/Resources/cli/ah',
+    );
+  });
+});
+
+test('a packaged app also registers ah-tier1 to start at login', async () => {
+  await withModule(async (module, dir) => {
+    const binary = join(dir, 'ah-tier1');
+    await writeFile(binary, '#!/bin/sh\n');
+    const { spawned, executed, spawnImpl, execFileImpl } = recorders();
+
+    module.ensureTier1Running({
+      ahBinary: 'ah',
+      registerAutostart: true,
+      binaryPath: binary,
+      spawnImpl,
+      execFileImpl,
+      logger: quietLogger,
+    });
+
+    expect(executed).toEqual([
+      expect.objectContaining({ file: binary, args: ['install', '--binary', binary] }),
+    ]);
+    expect(spawned).toHaveLength(1);
+  });
+});
+
+test('a missing ah-tier1 is reported, not spawned', async () => {
+  await withModule(async module => {
+    const warnings: string[] = [];
+    const { spawned, spawnImpl, execFileImpl } = recorders();
+
+    module.ensureTier1Running({
+      ahBinary: 'ah',
+      registerAutostart: true,
+      binaryPath: '/nonexistent/ah-tier1',
+      spawnImpl,
+      execFileImpl,
+      logger: { ...quietLogger, warn: (message: string) => warnings.push(message) },
+    });
+
+    expect(spawned).toEqual([]);
+    expect(warnings[0]).toContain('ah-tier1 not found');
+  });
+});

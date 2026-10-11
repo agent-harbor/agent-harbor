@@ -2032,7 +2032,47 @@ fn select_resident_launcher_backend() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where the resident launcher records that an instance is running: next
+/// to the daemon's PID file, or `AH_TIER1_INSTANCE_LOCK`.
+fn tier1_instance_lock_path() -> PathBuf {
+    env::var_os("AH_TIER1_INSTANCE_LOCK")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| tier1_daemon_pid_file_path().with_file_name("tier1.lock"))
+}
+
+/// Take the resident launcher's instance lock, or `None` when another
+/// instance holds it. One instance owns the hotkeys and the only tray icon,
+/// so the GUI, login autostart and a terminal can all start Tier 1 safely.
+fn acquire_tier1_instance_lock(path: &std::path::Path) -> anyhow::Result<Option<std::fs::File>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening the instance lock {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => {
+            Err(err).with_context(|| format!("locking {}", path.display()))
+        }
+    }
+}
+
 fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
+    let lock_path = tier1_instance_lock_path();
+    let Some(_instance_lock) = acquire_tier1_instance_lock(&lock_path)? else {
+        write_diagnostic(format_args!(
+            "ah-tier1 is already running (instance lock {})",
+            lock_path.display()
+        ));
+        return Ok(());
+    };
     select_resident_launcher_backend()?;
     let controller = LauncherController::new()?;
     let (audio_event_tx, audio_event_rx) = mpsc::channel();
@@ -4986,6 +5026,16 @@ mod tests {
         .expect_err("microphone device selection requires an explicit form");
 
         assert!(err.to_string().contains("--voice-microphone-device"));
+    }
+
+    #[test]
+    fn a_second_resident_launcher_finds_the_instance_lock_taken() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("tier1.lock");
+        let first = acquire_tier1_instance_lock(&path).expect("lock").expect("first instance");
+        assert!(acquire_tier1_instance_lock(&path).expect("lock").is_none());
+        drop(first);
+        assert!(acquire_tier1_instance_lock(&path).expect("lock").is_some());
     }
 
     #[test]
