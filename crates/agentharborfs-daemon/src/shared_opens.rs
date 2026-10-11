@@ -784,8 +784,11 @@ mod tests {
                 pid: OWNER.pid,
                 origin_pid: OWNER.pid,
             },
-            object: PathBuf::from(r"C:\backstore\ws")
-                .join(path.rsplit('\\').next().unwrap_or(path)),
+            // The fixture models a Windows object name on every test host.
+            object: PathBuf::from(format!(
+                r"C:\backstore\ws\{}",
+                path.rsplit('\\').next().unwrap_or(path)
+            )),
             scope,
         }
     }
@@ -834,7 +837,7 @@ mod tests {
         // `a.txt`'s delete was cancelled through another handle; `b.txt` is
         // still held.
         let done = shared.settle_deferred(|object| {
-            if object.ends_with("a.txt") {
+            if object.as_os_str() == std::ffi::OsStr::new(r"C:\backstore\ws\a.txt") {
                 DeferredState::Present
             } else {
                 DeferredState::Pending

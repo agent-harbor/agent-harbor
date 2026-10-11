@@ -3908,7 +3908,11 @@ impl FsCore {
             let Some(rest) = target.strip_prefix(prefix) else {
                 continue;
             };
-            if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
+            #[cfg(not(windows))]
+            if Path::new(rest).is_absolute() {
+                return rest.to_string();
+            }
+            if rest.get(..4).is_some_and(|head| head.eq_ignore_ascii_case("UNC\\")) {
                 return format!(r"\\{}", &rest[4..]);
             }
             let bytes = rest.as_bytes();
