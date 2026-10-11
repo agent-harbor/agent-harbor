@@ -2,6 +2,10 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=scripts/lib/fuse-host-processes.sh
+source "$SCRIPT_DIR/lib/fuse-host-processes.sh"
+
 mountpoint="$1"
 
 is_mounted() {
@@ -21,11 +25,12 @@ fi
 echo "🔌 Unmounting FUSE filesystem from $mountpoint..."
 
 kill_fuse_host() {
-  if pgrep -f agentharborfs-fuse-host >/dev/null 2>&1; then
-    echo "⚠️  Killing lingering agentharborfs-fuse-host processes"
-    pkill -f agentharborfs-fuse-host >/dev/null 2>&1 || true
-    sleep 1
-  fi
+  # Was `pkill -f agentharborfs-fuse-host`, which matches the string anywhere in
+  # a command line. On a host that also runs a GitHub Actions runner that
+  # pattern matches `cargo nextest run ... --exclude agentharborfs-fuse-host`,
+  # so this function could kill an unrelated CI job and the runner's own shell
+  # wrappers. Kill only processes whose argv[0] is the binary.
+  agentharborfs_kill_hosts
 }
 
 # Try fusermount first (Linux), then umount
