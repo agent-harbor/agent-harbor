@@ -332,6 +332,34 @@ pub struct FeedbackChannelDelivery {
     /// Why delivery (or retraction) failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// `true` when whether the message reached the channel is unknown: its
+    /// send was interrupted, or the channel answered with a temporary
+    /// failure (a timeout, a 5xx) that does not say whether it posted the
+    /// message first. Such a delivery is `failed` and is not sent again, but
+    /// unlike a delivery that definitely failed, withdrawing the request
+    /// posts a withdrawal notice for it (and the flag stays once that
+    /// delivery is `retracted`). Omitted when `false`.
+    #[serde(
+        rename = "outcomeUnknown",
+        default,
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub outcome_unknown: bool,
+    /// How many attempts to retract this delivery failed for a reason that
+    /// may pass (the channel was unreachable). While the request is
+    /// withdrawn and the delivery not yet `retracted`, the server keeps
+    /// retrying with a growing delay, up to a limit, after which `error`
+    /// says it gave up. Omitted when zero.
+    #[serde(
+        rename = "retractionAttempts",
+        default,
+        skip_serializing_if = "is_zero"
+    )]
+    pub retraction_attempts: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// One entry of a channel's feedback feed.

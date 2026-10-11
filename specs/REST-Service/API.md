@@ -1994,7 +1994,12 @@ A feedback request flows through four stages:
   channel carries a notice that links to `link` instead of a reduced
   request. `state` is `delivered`, `retracted` (after withdrawal) or
   `failed` (with `error`; the request stays pending and reachable at
-  `link`). `platformMessageId` is kept when the channel reports one. The
+  `link`). `platformMessageId` is kept when the channel reports one.
+  `outcomeUnknown: true` marks a `failed` delivery that may nevertheless have
+  reached the channel (an interrupted send, or a temporary channel failure);
+  withdrawing the request posts a withdrawal notice for it.
+  `retractionAttempts` counts retraction attempts that failed transiently and
+  are being retried. The
   same two fields appear on `GET .../feedback/{feedbackId}` and in the
   list. See [Communication-Channels.md §Channel Symmetry](../Communication-Channels.md#channel-symmetry).
 

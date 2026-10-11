@@ -27,6 +27,16 @@
 //!   server as the launched environment's access point instead of starting a
 //!   container around it. Everything after the launch — the hand-off request,
 //!   the remote task, the relay of its feedback — runs for real.
+//! - **A failing channel store** in the store-blip case
+//!   ([`FlakyChannelStore`]): it wraps the real database-backed store and
+//!   fails chosen reads (a pool timeout, an undecryptable secret) on demand,
+//!   because a real database cannot be made to time out on one statement
+//!   deterministically, and what that test covers is how delivery classifies
+//!   the error. Every read it does not fail goes to the real store.
+//!
+//! The withdrawal-during-send case forces its interleaving from the outside:
+//! the fake Bot API holds the request's `sendMessage` until the test has
+//! withdrawn the request ([`HeldFirstSend`]); the server has no test hook.
 //!
 //! The launcher, the tray and the WebUI are Agent Harbor's own surfaces; they
 //! read their deliveries from the server's per-channel feed
@@ -2050,5 +2060,1192 @@ async fn test_a_request_left_undelivered_by_a_stopped_server_is_delivered_once_a
     );
 
     server.stop().await;
+    Ok(())
+}
+
+// =============================================================================
+// Withdrawal racing an in-flight send, and channel store blips
+// =============================================================================
+
+/// The fake Bot API's answer to `sendMessage`.
+fn sent_message_template() -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "ok": true,
+        "result": {
+            "message_id": TELEGRAM_SENT_MESSAGE_ID,
+            "chat": { "id": TELEGRAM_CHAT.parse::<i64>().expect("numeric chat") },
+            "date": 1_700_000_000_i64
+        }
+    }))
+}
+
+/// A `sendMessage` responder that holds the first call -- the request's own
+/// delivery -- inside the platform call until the test releases it, so the
+/// test can act while the send is in flight: the server has claimed the
+/// delivery and is waiting for Telegram's answer. This is how the
+/// interleaving is forced deterministically, from the outside, with no hook
+/// in the server: the real `TelegramChannel` is simply waiting on HTTP.
+///
+/// `wiremock` runs each mock server on its own thread, so blocking here
+/// stalls only the fake Bot API, and only until the test releases it.
+struct HeldFirstSend {
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl wiremock::Respond for HeldFirstSend {
+    fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+        let entered = self.entered.lock().expect("entered lock").take();
+        if let Some(entered) = entered {
+            let _ = entered.send(());
+            let _ =
+                self.release.lock().expect("release lock").recv_timeout(Duration::from_secs(30));
+        }
+        sent_message_template()
+    }
+}
+
+/// A fake Bot API whose first `sendMessage` is held (see [`HeldFirstSend`]).
+/// Returns the server, a receiver that fires once that send is in flight,
+/// and the sender that releases it.
+async fn fake_telegram_holding_first_send() -> (
+    MockServer,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let telegram = MockServer::start().await;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/bot.*/sendMessage$"))
+        .respond_with(HeldFirstSend {
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            release: std::sync::Mutex::new(release_rx),
+        })
+        .mount(&telegram)
+        .await;
+    Mock::given(method("POST"))
+        .and(path_regex(r"^/bot.*/deleteMessage$"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "ok": true, "result": true })),
+        )
+        .mount(&telegram)
+        .await;
+    (telegram, entered_rx, release_tx)
+}
+
+/// A live Telegram delivery as the server records it, with the platform
+/// message id `message_id`.
+fn telegram_delivery(task_id: &str, feedback_id: &str, message_id: &str) -> Value {
+    serde_json::to_value(ah_rest_api_contract::FeedbackChannelDelivery {
+        channel: "telegram".to_string(),
+        mode: FeedbackDeliveryMode::Request,
+        needs: vec![ChannelCapability::InlineReply],
+        unmet: vec![],
+        link: link_for(task_id, feedback_id),
+        state: FeedbackDeliveryState::Delivered,
+        platform_message_id: Some(message_id.to_string()),
+        delivered_at: "2026-10-11T00:00:00.000Z".to_string(),
+        retracted_at: None,
+        retraction: None,
+        error: None,
+        outcome_unknown: false,
+        retraction_attempts: 0,
+    })
+    .expect("delivery encodes")
+}
+
+/// The recorded delivery of a stored request, parsed.
+fn stored_delivery(
+    record: &ah_local_db::FeedbackRequestRecord,
+) -> ah_rest_api_contract::FeedbackChannelDelivery {
+    serde_json::from_value(record.channel_delivery.clone().expect("a recorded delivery"))
+        .expect("the recorded delivery parses")
+}
+
+/// `(delivery_state, delivery_lease_until)` of a stored request.
+async fn delivery_state_of(
+    db: &ah_local_db::Database,
+    feedback_id: ah_local_db::FeedbackRequestId,
+) -> anyhow::Result<(String, Option<String>)> {
+    use sqlx::Row as _;
+    let row = sqlx::query(
+        "SELECT delivery_state, delivery_lease_until FROM feedback_requests WHERE id = ?",
+    )
+    .bind(feedback_id.0)
+    .fetch_one(db.pool())
+    .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
+}
+
+/// Expire whatever claim or retry time a request carries, standing for the
+/// lease (10 min) or the retry delay passing.
+async fn expire_delivery_lease(
+    db: &ah_local_db::Database,
+    feedback_id: ah_local_db::FeedbackRequestId,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "UPDATE feedback_requests SET delivery_lease_until = '2000-01-01T00:00:00.000Z' \
+         WHERE id = ? AND delivery_lease_until IS NOT NULL",
+    )
+    .bind(feedback_id.0)
+    .execute(db.pool())
+    .await?;
+    Ok(())
+}
+
+/// A request withdrawn while its Telegram send is in flight is retracted
+/// from the chat once the send lands.
+///
+/// The request is created over HTTP from a Telegram-originated task, and the
+/// fake Bot API holds its `sendMessage` -- the server has claimed the
+/// delivery and is waiting on Telegram. The agent withdraws the request over
+/// HTTP meanwhile; that withdrawal finds no message to retract (none exists
+/// yet) and succeeds. Then Telegram answers. The server, recording the
+/// delivery, finds the request withdrawn and deletes the message it just
+/// posted: one `sendMessage`, one `deleteMessage` for that message, the
+/// request withdrawn with its delivery `retracted`/`deleted`. Fails if the
+/// send's holder records its delivery without noticing the withdrawal, which
+/// leaves the question in the chat for good: nothing revisits a withdrawn
+/// request.
+///
+/// @tag ah-rest-server
+/// @spec specs/Communication-Channels.md
+/// @spec specs/Agent-Feedback.md
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_request_withdrawn_while_its_send_is_in_flight_is_retracted_from_the_chat()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("withdrawn-in-flight");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let (telegram, send_entered, release_send) = fake_telegram_holding_first_send().await;
+    let server = start_server(server_state(temp.path()).await?).await?;
+    server.connect_telegram(&telegram).await?;
+    let (task_id, _) = server.create_task(&workspace, Some(telegram_origin())).await?;
+
+    // Create the request; its delivery blocks inside the Telegram call.
+    let creation = {
+        let http = server.http.clone();
+        let url = format!("{}/api/v1/tasks/{task_id}/feedback", server.base_url);
+        tokio::spawn(async move {
+            let response = http.post(url).json(&plain_question()).send().await?;
+            let status = response.status();
+            let text = response.text().await?;
+            anyhow::ensure!(status == StatusCode::OK, "create feedback {status}: {text}");
+            anyhow::Ok(serde_json::from_str::<Value>(&text)?)
+        })
+    };
+    tokio::task::spawn_blocking(move || send_entered.recv_timeout(Duration::from_secs(20)))
+        .await?
+        .map_err(|_| anyhow::anyhow!("the request's send never reached Telegram"))?;
+
+    // The send is in flight: the request is committed, its delivery claimed.
+    let listed: Value = server
+        .http
+        .get(format!(
+            "{}/api/v1/tasks/{task_id}/feedback",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    log.record(format!("listed while in flight={listed}"));
+    let feedback_id = listed["items"][0]["id"].as_str().expect("the request is listed").to_string();
+    assert!(
+        listed["items"][0]["delivery"].is_null(),
+        "nothing is recorded while the send is in flight: {listed}"
+    );
+    let withdrawn = server.withdraw(&task_id, &feedback_id).await?;
+    log.record(format!("withdrawn={withdrawn}"));
+    assert_eq!(withdrawn["status"], "withdrawn");
+
+    // Telegram answers; the send's holder records it and retracts.
+    release_send.send(()).ok();
+    let created = tokio::time::timeout(Duration::from_secs(30), creation).await???;
+    log.record(format!("created={created}"));
+
+    let sent = telegram_calls(&telegram, "sendMessage").await;
+    let deleted = telegram_calls(&telegram, "deleteMessage").await;
+    log.record(format!("sendMessage={sent:?} deleteMessage={deleted:?}"));
+    assert_eq!(sent.len(), 1, "the question is sent once and never again");
+    assert_eq!(
+        deleted,
+        vec![json!({ "chat_id": TELEGRAM_CHAT, "message_id": TELEGRAM_SENT_MESSAGE_ID })],
+        "the message the in-flight send posted is deleted from the chat"
+    );
+    let body = server.get_feedback(&task_id, &feedback_id).await?;
+    log.record(format!("after={body}"));
+    assert_eq!(body["status"], "withdrawn", "{body}");
+    assert_eq!(delivery(&body)["state"], "retracted", "{body}");
+    assert_eq!(delivery(&body)["retraction"], "deleted", "{body}");
+    assert_eq!(
+        delivery(&body)["platformMessageId"],
+        TELEGRAM_SENT_MESSAGE_ID.to_string()
+    );
+
+    server.stop().await;
+    Ok(())
+}
+
+/// A retraction a withdrawal left owed is finished whatever stopped in
+/// between, and the question is never re-sent.
+///
+/// Three Telegram requests are withdrawn while their delivery is in flight,
+/// each interleaving forced through the store exactly as the server's own
+/// steps leave the row:
+///
+/// - **sent, recorded, never retracted** -- the send's holder recorded the
+///   delivered message on the withdrawn request and died before retracting
+///   it;
+/// - **sent, never recorded** -- the holder died inside the platform call, so
+///   whether the question reached the chat is unknown and there is no message
+///   id to delete;
+/// - **a stale withdrawal** -- the withdrawal read the request before the
+///   send was recorded, so it saw nothing to retract, and the send was
+///   recorded (while the request was still pending) before the withdrawal
+///   was written.
+///
+/// Once the holders' leases expire the recovery sweep deletes the first
+/// message by its id and posts a withdrawal notice in the conversation for
+/// the second, re-sending neither question; the stale withdrawal deletes the
+/// third message itself. A later sweep finds nothing left. Fails if an owed
+/// retraction is dropped by a crash or a stale read, which leaves a question
+/// in the chat for a request that no longer exists.
+///
+/// @tag ah-rest-server
+/// @spec specs/Communication-Channels.md
+/// @spec specs/Agent-Feedback.md
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_retraction_owed_by_a_withdrawal_survives_a_crash_and_a_stale_read()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("owed-retraction");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let telegram = fake_telegram().await;
+    let server = start_server(server_state(temp.path()).await?).await?;
+    server.connect_telegram(&telegram).await?;
+    let (task_id, _) = server.create_task(&workspace, Some(telegram_origin())).await?;
+    // Nothing else may sweep while the test lays out the interleavings.
+    server.stop().await;
+
+    let state = server_state(temp.path()).await?;
+    let ctx = FeedbackDeliveryContext::from_state(&state);
+    let pool = state.background_db.pool().clone();
+    let tenant = TenantContext::default();
+    let store = ah_local_db::FeedbackRequestStore::for_database(&state.db, &tenant);
+    let unclaimed = ah_local_db::FeedbackDeliveryPrecondition::Unclaimed;
+    let lease_secs = ah_rest_server::feedback_channels::FEEDBACK_DELIVERY_LEASE_SECS;
+    let fid = |record: &ah_local_db::FeedbackRequestRecord| record.id.0.to_string();
+
+    // Sent, recorded on the withdrawn request, never retracted.
+    let recorded = commit_undelivered_request(
+        &state.db,
+        &task_id,
+        "Recorded: keep the wishlist?",
+        &telegram_origin(),
+        None,
+    )
+    .await?;
+    let lease = store
+        .claim_channel_delivery(recorded.id, &unclaimed, lease_secs)
+        .await?
+        .expect("claimed");
+    store.withdraw_with_channel_delivery(recorded.id, None).await?;
+    let after = store
+        .record_channel_delivery(
+            recorded.id,
+            &ah_local_db::FeedbackDeliveryPrecondition::Claimed(lease),
+            &telegram_delivery(&task_id, &fid(&recorded), "8001"),
+        )
+        .await?
+        .expect("the holder recorded its delivery");
+    assert_eq!(after.status, ah_local_db::FeedbackStatus::Withdrawn);
+
+    // Sent, never recorded.
+    let unrecorded = commit_undelivered_request(
+        &state.db,
+        &task_id,
+        "Unrecorded: drop the gift wrap?",
+        &telegram_origin(),
+        None,
+    )
+    .await?;
+    store
+        .claim_channel_delivery(unrecorded.id, &unclaimed, lease_secs)
+        .await?
+        .expect("claimed");
+    store.withdraw_with_channel_delivery(unrecorded.id, None).await?;
+
+    for record in [&recorded, &unrecorded] {
+        expire_delivery_lease(&state.db, record.id).await?;
+    }
+    let report = ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0).await?;
+    log.record(format!("sweep={report:?}"));
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert_eq!(report.interrupted, 2, "{report:?}");
+
+    // The stale withdrawal: read before the send was recorded.
+    let stale = commit_undelivered_request(
+        &state.db,
+        &task_id,
+        "Stale: show the size guide?",
+        &telegram_origin(),
+        None,
+    )
+    .await?;
+    let lease = store
+        .claim_channel_delivery(stale.id, &unclaimed, lease_secs)
+        .await?
+        .expect("claimed");
+    let read_before_the_send_was_recorded = store.get(stale.id).await?.expect("stored");
+    store
+        .record_channel_delivery(
+            stale.id,
+            &ah_local_db::FeedbackDeliveryPrecondition::Claimed(lease),
+            &telegram_delivery(&task_id, &fid(&stale), "8003"),
+        )
+        .await?
+        .expect("recorded while still pending");
+    let withdrawn = ah_rest_server::feedback_channels::withdraw(
+        &ctx,
+        &tenant,
+        read_before_the_send_was_recorded,
+    )
+    .await?;
+    assert_eq!(withdrawn.status, ah_local_db::FeedbackStatus::Withdrawn);
+
+    let late = ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0).await?;
+    assert_eq!(
+        late,
+        Default::default(),
+        "every owed retraction was finished once"
+    );
+
+    let sent = telegram_calls(&telegram, "sendMessage").await;
+    let deleted = telegram_calls(&telegram, "deleteMessage").await;
+    log.record(format!("sendMessage={sent:?} deleteMessage={deleted:?}"));
+    assert_eq!(
+        deleted,
+        vec![
+            json!({ "chat_id": TELEGRAM_CHAT, "message_id": 8001 }),
+            json!({ "chat_id": TELEGRAM_CHAT, "message_id": 8003 }),
+        ],
+        "each recorded message is deleted by its id, once"
+    );
+    assert_eq!(
+        sent.len(),
+        1,
+        "only the withdrawal notice is sent: {sent:?}"
+    );
+    let notice = sent[0]["text"].as_str().unwrap_or_default();
+    assert!(
+        notice.contains("Withdrawn") && notice.contains("Unrecorded: drop the gift wrap?"),
+        "the send of unknown outcome is retracted by a notice: {notice}"
+    );
+    assert!(
+        !notice.contains("Answer here"),
+        "the question is not sent again: {notice}"
+    );
+    assert_eq!(sent[0]["chat_id"], TELEGRAM_CHAT);
+    assert_eq!(
+        sent[0]["reply_to_message_id"],
+        TELEGRAM_THREAD.parse::<i64>()?
+    );
+
+    for (record, retraction) in [
+        (&recorded, FeedbackRetraction::Deleted),
+        (&unrecorded, FeedbackRetraction::Notice),
+        (&stale, FeedbackRetraction::Deleted),
+    ] {
+        let stored = store.get(record.id).await?.expect("stored");
+        log.record(format!(
+            "{}: {:?}",
+            record.question, stored.channel_delivery
+        ));
+        assert_eq!(stored.status, ah_local_db::FeedbackStatus::Withdrawn);
+        let delivery = stored_delivery(&stored);
+        assert_eq!(
+            delivery.state,
+            FeedbackDeliveryState::Retracted,
+            "{}",
+            record.question
+        );
+        assert_eq!(delivery.retraction, Some(retraction), "{}", record.question);
+        assert_eq!(
+            delivery_state_of(&state.db, record.id).await?,
+            ("done".to_string(), None),
+            "{}",
+            record.question
+        );
+    }
+    Ok(())
+}
+
+/// A channel store wrapping the real one, whose reads fail on demand: the
+/// tenant's channel list (`list_for_supervisor`) with a pool timeout -- a
+/// database blip -- or a channel's secret (`reveal_token`) with a pool
+/// timeout or with an authentication failure, which is not a blip.
+///
+/// Justified stand-in: what is under test is how delivery classifies a
+/// channel store error, and a real database cannot be made to time out on
+/// one statement deterministically. Every call that is not failed goes to
+/// the real `DbChannelStore` over the test's database.
+struct FlakyChannelStore {
+    inner: Arc<dyn ah_bot_manager::ChannelStore>,
+    fail_list: std::sync::atomic::AtomicUsize,
+    fail_reveal: std::sync::Mutex<Option<fn() -> ah_bot_manager::ChannelStoreError>>,
+}
+
+impl FlakyChannelStore {
+    fn new(inner: Arc<dyn ah_bot_manager::ChannelStore>) -> Self {
+        Self {
+            inner,
+            fail_list: std::sync::atomic::AtomicUsize::new(0),
+            fail_reveal: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn fail_next_lists(&self, count: usize) {
+        self.fail_list.store(count, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn fail_reveals_with(&self, error: Option<fn() -> ah_bot_manager::ChannelStoreError>) {
+        *self.fail_reveal.lock().expect("fail_reveal lock") = error;
+    }
+}
+
+fn database_blip() -> ah_bot_manager::ChannelStoreError {
+    ah_bot_manager::ChannelStoreError::Manager(ah_bot_manager::BotManagerError::Sqlx(
+        sqlx::Error::PoolTimedOut,
+    ))
+}
+
+fn undecryptable_secret() -> ah_bot_manager::ChannelStoreError {
+    ah_bot_manager::ChannelStoreError::Manager(ah_bot_manager::BotManagerError::AuthFailure)
+}
+
+#[async_trait]
+impl ah_bot_manager::ChannelStore for FlakyChannelStore {
+    async fn create(
+        &self,
+        tenant: &TenantContext,
+        params: &ah_bot_manager::CreateChannelParams,
+    ) -> Result<ah_bot_manager::MaskedChannel, ah_bot_manager::ChannelStoreError> {
+        self.inner.create(tenant, params).await
+    }
+
+    async fn get(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+    ) -> Result<Option<ah_bot_manager::MaskedChannel>, ah_bot_manager::ChannelStoreError> {
+        self.inner.get(tenant, id).await
+    }
+
+    async fn list(
+        &self,
+        tenant: &TenantContext,
+    ) -> Result<Vec<ah_bot_manager::MaskedChannel>, ah_bot_manager::ChannelStoreError> {
+        self.inner.list(tenant).await
+    }
+
+    async fn update(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+        update: &ah_bot_manager::ChannelUpdate,
+    ) -> Result<ah_bot_manager::MaskedChannel, ah_bot_manager::ChannelStoreError> {
+        self.inner.update(tenant, id, update).await
+    }
+
+    async fn delete(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+    ) -> Result<(), ah_bot_manager::ChannelStoreError> {
+        self.inner.delete(tenant, id).await
+    }
+
+    async fn set_token(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+        plaintext: Option<&str>,
+    ) -> Result<(), ah_bot_manager::ChannelStoreError> {
+        self.inner.set_token(tenant, id, plaintext).await
+    }
+
+    async fn reveal_token(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+    ) -> Result<Option<String>, ah_bot_manager::ChannelStoreError> {
+        let failure = *self.fail_reveal.lock().expect("fail_reveal lock");
+        match failure {
+            Some(error) => Err(error()),
+            None => self.inner.reveal_token(tenant, id).await,
+        }
+    }
+
+    async fn list_for_supervisor(
+        &self,
+    ) -> Result<Vec<ah_bot_manager::SupervisorChannelRow>, ah_bot_manager::ChannelStoreError> {
+        let failing = self
+            .fail_list
+            .fetch_update(
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+                |remaining| remaining.checked_sub(1),
+            )
+            .is_ok();
+        if failing {
+            return Err(database_blip());
+        }
+        self.inner.list_for_supervisor().await
+    }
+
+    async fn set_last_error(
+        &self,
+        tenant: &TenantContext,
+        id: &str,
+        reason: &str,
+    ) -> Result<(), ah_bot_manager::ChannelStoreError> {
+        self.inner.set_last_error(tenant, id, reason).await
+    }
+
+    async fn list_stats(
+        &self,
+        tenant: &TenantContext,
+    ) -> Result<Vec<ah_bot_manager::ChannelStats>, ah_bot_manager::ChannelStoreError> {
+        self.inner.list_stats(tenant).await
+    }
+
+    async fn find_by_webhook_secret(
+        &self,
+        secret: &str,
+    ) -> Result<Option<ah_bot_manager::SupervisorChannelRow>, ah_bot_manager::ChannelStoreError>
+    {
+        self.inner.find_by_webhook_secret(secret).await
+    }
+
+    async fn count_branded_bots_for_tenant(
+        &self,
+        tenant: &TenantContext,
+    ) -> Result<u32, ah_bot_manager::ChannelStoreError> {
+        self.inner.count_branded_bots_for_tenant(tenant).await
+    }
+}
+
+/// A database blip while reading the tenant's channels defers a delivery; it
+/// is never recorded as a permanent "channel not available".
+///
+/// With Telegram connected, the channel store's reads fail with a pool
+/// timeout:
+///
+/// - a request's creator delivering it records nothing and leaves it
+///   pending for the sweep;
+/// - a sweep that cannot list the tenant's channels, or cannot read the
+///   Telegram row's secret, defers the request -- nothing recorded, nothing
+///   sent -- and the next pass skips it until the retry time, so an outage
+///   is not retried hot; once the retry time passes and the store answers,
+///   the request is delivered to the chat once;
+/// - a withdrawal that cannot read the channel still withdraws, and the
+///   deletion it owes is made by the sweep once the store answers.
+///
+/// A secret that cannot be decrypted is not a blip: that request's delivery
+/// is recorded `failed`, channel not available. Fails if a transient store
+/// error is recorded as a final failure, which tells the user's own
+/// connected chat nothing, for good.
+///
+/// @tag ah-rest-server
+/// @spec specs/Communication-Channels.md
+/// @spec specs/Agent-Feedback.md
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_channel_store_blip_defers_delivery_instead_of_failing_it() -> anyhow::Result<()> {
+    let mut log = TestLog::new("channel-store-blip");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let telegram = fake_telegram().await;
+    let server = start_server(server_state(temp.path()).await?).await?;
+    server.connect_telegram(&telegram).await?;
+    let (task_id, _) = server.create_task(&workspace, Some(telegram_origin())).await?;
+    // Nothing else may sweep while the test drives the passes itself.
+    server.stop().await;
+
+    let state = server_state(temp.path()).await?;
+    let flaky = Arc::new(FlakyChannelStore::new(Arc::clone(&state.channel_store)));
+    let ctx = FeedbackDeliveryContext::new(
+        Arc::clone(&state.db),
+        Arc::clone(&flaky) as Arc<dyn ah_bot_manager::ChannelStore>,
+        &state.config,
+        None,
+    );
+    let pool = state.background_db.pool().clone();
+    let tenant = TenantContext::default();
+    let store = ah_local_db::FeedbackRequestStore::for_database(&state.db, &tenant);
+    let sweep = || ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0);
+
+    // The creator's delivery hits the blip: nothing is recorded.
+    let created = commit_undelivered_request(
+        &state.db,
+        &task_id,
+        "Blip at creation: free shipping?",
+        &telegram_origin(),
+        None,
+    )
+    .await?;
+    flaky.fail_next_lists(1);
+    let after_creation = ah_rest_server::feedback_channels::deliver(
+        &ctx,
+        &tenant,
+        &created,
+        &telegram_origin(),
+        vec![ChannelCapability::InlineReply],
+    )
+    .await?;
+    assert!(
+        after_creation.channel_delivery.is_none(),
+        "a blip is not recorded as the delivery: {:?}",
+        after_creation.channel_delivery
+    );
+    assert_eq!(delivery_state_of(&state.db, created.id).await?.0, "pending");
+
+    // The sweep hits the blip (the channel list, then the channel's secret):
+    // deferred, nothing recorded or sent, and not retried on the next pass.
+    let listed = commit_undelivered_request(
+        &state.db,
+        &task_id,
+        "Blip at the sweep: gift cards?",
+        &telegram_origin(),
+        None,
+    )
+    .await?;
+    for record in [&created, &listed] {
+        backdate_delivery(&state.db, &record.id.0.to_string()).await?;
+    }
+    flaky.fail_next_lists(1);
+    flaky.fail_reveals_with(Some(database_blip));
+    let report = sweep().await?;
+    log.record(format!("blip sweep={report:?}"));
+    assert_eq!(report.deferred, 2, "{report:?}");
+    assert_eq!(report.delivered, 0, "{report:?}");
+    assert!(report.failures.is_empty(), "{report:?}");
+    for record in [&created, &listed] {
+        let stored = store.get(record.id).await?.expect("stored");
+        assert!(
+            stored.channel_delivery.is_none(),
+            "{}: a blip is not recorded: {:?}",
+            record.question,
+            stored.channel_delivery
+        );
+        assert_eq!(delivery_state_of(&state.db, record.id).await?.0, "pending");
+    }
+    flaky.fail_reveals_with(None);
+    let next = sweep().await?;
+    assert_eq!(
+        next,
+        Default::default(),
+        "a deferred delivery waits for its retry time"
+    );
+    assert!(telegram_calls(&telegram, "sendMessage").await.is_empty());
+
+    // The retry time passes and the store answers: delivered once.
+    for record in [&created, &listed] {
+        expire_delivery_lease(&state.db, record.id).await?;
+    }
+    let report = sweep().await?;
+    log.record(format!("recovered sweep={report:?}"));
+    assert_eq!(report.delivered, 2, "{report:?}");
+    for record in [&created, &listed] {
+        let stored = store.get(record.id).await?.expect("stored");
+        let delivery = stored_delivery(&stored);
+        assert_eq!(
+            delivery.state,
+            FeedbackDeliveryState::Delivered,
+            "{}",
+            record.question
+        );
+        assert_eq!(
+            delivery.platform_message_id.as_deref(),
+            Some(TELEGRAM_SENT_MESSAGE_ID.to_string().as_str())
+        );
+    }
+    assert_eq!(telegram_calls(&telegram, "sendMessage").await.len(), 2);
+
+    // A withdrawal during a blip still withdraws; the sweep deletes later.
+    flaky.fail_reveals_with(Some(database_blip));
+    let withdrawn = ah_rest_server::feedback_channels::withdraw(
+        &ctx,
+        &tenant,
+        store.get(listed.id).await?.expect("stored"),
+    )
+    .await?;
+    assert_eq!(withdrawn.status, ah_local_db::FeedbackStatus::Withdrawn);
+    assert!(telegram_calls(&telegram, "deleteMessage").await.is_empty());
+    let (state_now, retry_at) = delivery_state_of(&state.db, listed.id).await?;
+    assert_eq!(state_now, "in_flight", "the deletion stays owed");
+    assert!(
+        retry_at.is_some_and(|retry_at| retry_at.as_str() > "2026"),
+        "with a retry time"
+    );
+    flaky.fail_reveals_with(None);
+    expire_delivery_lease(&state.db, listed.id).await?;
+    let report = sweep().await?;
+    log.record(format!("retraction sweep={report:?}"));
+    assert_eq!(
+        telegram_calls(&telegram, "deleteMessage").await,
+        vec![json!({ "chat_id": TELEGRAM_CHAT, "message_id": TELEGRAM_SENT_MESSAGE_ID })]
+    );
+    let delivery = stored_delivery(&store.get(listed.id).await?.expect("stored"));
+    assert_eq!(delivery.state, FeedbackDeliveryState::Retracted);
+    assert_eq!(delivery.retraction, Some(FeedbackRetraction::Deleted));
+
+    // An undecryptable secret is not a blip: recorded failed.
+    let undecryptable = commit_undelivered_request(
+        &state.db,
+        &task_id,
+        "Broken secret: loyalty points?",
+        &telegram_origin(),
+        None,
+    )
+    .await?;
+    backdate_delivery(&state.db, &undecryptable.id.0.to_string()).await?;
+    flaky.fail_reveals_with(Some(undecryptable_secret));
+    let report = sweep().await?;
+    log.record(format!("undecryptable sweep={report:?}"));
+    assert_eq!(report.deferred, 0, "{report:?}");
+    let delivery = stored_delivery(&store.get(undecryptable.id).await?.expect("stored"));
+    assert_eq!(delivery.state, FeedbackDeliveryState::Failed);
+    assert!(
+        delivery.error.as_deref().is_some_and(|error| error.contains("not available")),
+        "{delivery:?}"
+    );
+    assert_eq!(telegram_calls(&telegram, "sendMessage").await.len(), 2);
+    Ok(())
+}
+
+/// A Bot API refusal, as Telegram answers one: `ok: false` with the HTTP
+/// status as `error_code`.
+fn bot_api_error(status: u16, description: &str) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_json(json!({
+        "ok": false,
+        "error_code": status,
+        "description": description,
+    }))
+}
+
+/// Make the fake Bot API answer the next call of `bot_method` with
+/// `response`, once; later calls get the fake's usual answer again.
+async fn answer_next_call_with(
+    telegram: &MockServer,
+    bot_method: &str,
+    response: ResponseTemplate,
+) {
+    Mock::given(method("POST"))
+        .and(path_regex(format!(r"^/bot.*/{bot_method}$")))
+        .respond_with(response)
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(telegram)
+        .await;
+}
+
+/// How far in the future (in seconds of database time) request `id`'s
+/// `delivery_lease_until` lies -- the retry time of a deferred or retried
+/// delivery.
+async fn seconds_until_retry(
+    db: &ah_local_db::Database,
+    feedback_id: ah_local_db::FeedbackRequestId,
+) -> anyhow::Result<i64> {
+    use sqlx::Row as _;
+    let row = sqlx::query(
+        "SELECT delivery_lease_until, strftime('%Y-%m-%dT%H:%M:%fZ', 'now') \
+         FROM feedback_requests WHERE id = ?",
+    )
+    .bind(feedback_id.0)
+    .fetch_one(db.pool())
+    .await?;
+    let lease: Option<String> = row.try_get(0)?;
+    let now: String = row.try_get(1)?;
+    let lease = lease.ok_or_else(|| anyhow::anyhow!("no retry time"))?;
+    let lease = chrono::DateTime::parse_from_rfc3339(&lease)?;
+    let now = chrono::DateTime::parse_from_rfc3339(&now)?;
+    Ok((lease - now).num_seconds())
+}
+
+/// A retraction that fails because Telegram is briefly unreachable is
+/// retried by the recovery sweep with a growing delay until it succeeds; one
+/// Telegram refuses for good is final; and one that keeps failing is given
+/// up after the attempt limit.
+///
+/// A Telegram request is delivered and withdrawn while `deleteMessage`
+/// answers 502: the withdrawal succeeds and records the failed attempt, and
+/// the deletion stays owed with a retry time a minute ahead. A sweep before
+/// then calls nothing (no hot loop). Once the retry time passes the sweep
+/// tries again, gets another 502 and doubles the delay; the next attempt
+/// deletes the message and the delivery is `retracted`. A second request's
+/// deletion is refused with "message to delete not found" -- recorded once,
+/// never retried. A third request, one attempt short of the limit, is given
+/// up on its next 502. Fails if a transient retraction failure is recorded
+/// as final (the question stays in the chat for good), if it is retried
+/// before its retry time, or if a permanent one is retried.
+///
+/// @tag ah-rest-server
+/// @spec specs/Communication-Channels.md
+/// @spec specs/Agent-Feedback.md
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_retraction_that_fails_transiently_is_retried_until_it_succeeds()
+-> anyhow::Result<()> {
+    use ah_rest_server::feedback_channels::{
+        FEEDBACK_RETRACTION_MAX_ATTEMPTS, FEEDBACK_RETRACTION_RETRY_BASE_SECS,
+    };
+    let mut log = TestLog::new("retraction-retried");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let telegram = fake_telegram().await;
+    let server = start_server(server_state(temp.path()).await?).await?;
+    server.connect_telegram(&telegram).await?;
+    let (task_id, _) = server.create_task(&workspace, Some(telegram_origin())).await?;
+    // Nothing else may sweep while the test drives the passes itself.
+    server.stop().await;
+
+    let state = server_state(temp.path()).await?;
+    let ctx = FeedbackDeliveryContext::from_state(&state);
+    let pool = state.background_db.pool().clone();
+    let tenant = TenantContext::default();
+    let store = ah_local_db::FeedbackRequestStore::for_database(&state.db, &tenant);
+    let sweep = || ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0);
+    let delivered = |question: &'static str| {
+        let (ctx, tenant, db, task_id) = (&ctx, &tenant, &state.db, &task_id);
+        async move {
+            let record =
+                commit_undelivered_request(db, task_id, question, &telegram_origin(), None).await?;
+            let record = ah_rest_server::feedback_channels::deliver(
+                ctx,
+                tenant,
+                &record,
+                &telegram_origin(),
+                vec![ChannelCapability::InlineReply],
+            )
+            .await?;
+            anyhow::ensure!(
+                stored_delivery(&record).state == FeedbackDeliveryState::Delivered,
+                "{question}: delivered"
+            );
+            anyhow::Ok(record)
+        }
+    };
+    let unreachable = || bot_api_error(502, "Bad Gateway");
+
+    // Withdrawn while Telegram answers 502: withdrawn, the deletion owed.
+    let flaky = delivered("Telegram down: keep the banner?").await?;
+    answer_next_call_with(&telegram, "deleteMessage", unreachable()).await;
+    let withdrawn =
+        ah_rest_server::feedback_channels::withdraw(&ctx, &tenant, flaky.clone()).await?;
+    log.record(format!("withdrawn={:?}", withdrawn.channel_delivery));
+    assert_eq!(withdrawn.status, ah_local_db::FeedbackStatus::Withdrawn);
+    let delivery = stored_delivery(&withdrawn);
+    assert_eq!(
+        delivery.state,
+        FeedbackDeliveryState::Delivered,
+        "not retracted yet"
+    );
+    assert_eq!(delivery.retraction_attempts, 1);
+    assert!(
+        delivery.error.as_deref().is_some_and(|error| error.contains("it is retried")),
+        "{delivery:?}"
+    );
+    assert_eq!(
+        delivery_state_of(&state.db, flaky.id).await?.0,
+        "in_flight",
+        "still owed"
+    );
+    let wait = seconds_until_retry(&state.db, flaky.id).await?;
+    assert!(
+        (FEEDBACK_RETRACTION_RETRY_BASE_SECS - 5..=FEEDBACK_RETRACTION_RETRY_BASE_SECS)
+            .contains(&wait),
+        "the first retry is a minute ahead: {wait}s"
+    );
+
+    // Not retried before its retry time.
+    assert_eq!(
+        sweep().await?,
+        Default::default(),
+        "no retry before the retry time"
+    );
+    assert_eq!(telegram_calls(&telegram, "deleteMessage").await.len(), 1);
+
+    // The retry time passes; Telegram is still down: the delay doubles.
+    expire_delivery_lease(&state.db, flaky.id).await?;
+    answer_next_call_with(&telegram, "deleteMessage", unreachable()).await;
+    let report = sweep().await?;
+    log.record(format!("second attempt={report:?}"));
+    assert_eq!(report.retrying, 1, "{report:?}");
+    assert!(report.failures.is_empty(), "{report:?}");
+    let delivery = stored_delivery(&store.get(flaky.id).await?.expect("stored"));
+    assert_eq!(delivery.retraction_attempts, 2);
+    let wait = seconds_until_retry(&state.db, flaky.id).await?;
+    assert!(
+        (2 * FEEDBACK_RETRACTION_RETRY_BASE_SECS - 5..=2 * FEEDBACK_RETRACTION_RETRY_BASE_SECS)
+            .contains(&wait),
+        "the second retry waits twice as long: {wait}s"
+    );
+
+    // Telegram is back: deleted.
+    expire_delivery_lease(&state.db, flaky.id).await?;
+    let report = sweep().await?;
+    log.record(format!("third attempt={report:?}"));
+    assert_eq!(report.interrupted, 1, "{report:?}");
+    let delivery = stored_delivery(&store.get(flaky.id).await?.expect("stored"));
+    assert_eq!(delivery.state, FeedbackDeliveryState::Retracted);
+    assert_eq!(delivery.retraction, Some(FeedbackRetraction::Deleted));
+    assert_eq!(delivery.error, None);
+    assert_eq!(
+        delivery_state_of(&state.db, flaky.id).await?,
+        ("done".to_string(), None)
+    );
+
+    // A refusal that will repeat is final.
+    let gone = delivered("Already gone: show reviews?").await?;
+    answer_next_call_with(
+        &telegram,
+        "deleteMessage",
+        bot_api_error(400, "Bad Request: message to delete not found"),
+    )
+    .await;
+    let withdrawn =
+        ah_rest_server::feedback_channels::withdraw(&ctx, &tenant, gone.clone()).await?;
+    let delivery = stored_delivery(&withdrawn);
+    log.record(format!("refused={delivery:?}"));
+    assert_eq!(delivery.state, FeedbackDeliveryState::Delivered);
+    assert_eq!(delivery.retraction_attempts, 0);
+    assert!(
+        delivery
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("message to delete not found")),
+        "{delivery:?}"
+    );
+    assert_eq!(
+        delivery_state_of(&state.db, gone.id).await?,
+        ("done".to_string(), None),
+        "a permanent failure is not retried"
+    );
+
+    // One attempt short of the limit: the next transient failure is final.
+    let stubborn = delivered("Down for good: free returns?").await?;
+    let mut almost = stored_delivery(&stubborn);
+    almost.retraction_attempts = FEEDBACK_RETRACTION_MAX_ATTEMPTS - 1;
+    let stubborn = store.set_channel_delivery(stubborn.id, &serde_json::to_value(&almost)?).await?;
+    answer_next_call_with(&telegram, "deleteMessage", unreachable()).await;
+    let withdrawn =
+        ah_rest_server::feedback_channels::withdraw(&ctx, &tenant, stubborn.clone()).await?;
+    let delivery = stored_delivery(&withdrawn);
+    log.record(format!("given up={delivery:?}"));
+    assert_eq!(
+        delivery.retraction_attempts,
+        FEEDBACK_RETRACTION_MAX_ATTEMPTS
+    );
+    assert!(
+        delivery.error.as_deref().is_some_and(|error| error.contains("giving up")),
+        "{delivery:?}"
+    );
+    assert_eq!(
+        delivery_state_of(&state.db, stubborn.id).await?,
+        ("done".to_string(), None)
+    );
+
+    for record in [&gone, &stubborn] {
+        expire_delivery_lease(&state.db, record.id).await?;
+    }
+    assert_eq!(sweep().await?, Default::default(), "nothing is left owed");
+    let deleted = telegram_calls(&telegram, "deleteMessage").await;
+    log.record(format!("deleteMessage={deleted:?}"));
+    assert_eq!(
+        deleted.len(),
+        5,
+        "three attempts, one refusal, one given up"
+    );
+    Ok(())
+}
+
+/// A delivery whose outcome is unknown is retracted by a withdrawal notice
+/// when its request is withdrawn later; one that definitely failed is not.
+///
+/// Three Telegram requests:
+///
+/// - **interrupted** -- its send was claimed and never recorded, and the
+///   recovery sweep settled it at most once: `failed`, outcome unknown, not
+///   re-sent;
+/// - **unanswered** -- Telegram answered its `sendMessage` with a 502, which
+///   does not say whether the message was posted: `failed`, outcome unknown;
+/// - **refused** -- Telegram refused its `sendMessage` (400, chat not found):
+///   `failed`, nothing on the channel.
+///
+/// Withdrawing each posts a withdrawal notice in the conversation for the
+/// first two (`retracted`, `notice`) and nothing for the third, which stays
+/// `failed`. Fails if a withdrawal treats an uncertain delivery as a definite
+/// failure, which leaves a question that may be in the chat with nothing
+/// telling the user it no longer needs an answer.
+///
+/// @tag ah-rest-server
+/// @spec specs/Communication-Channels.md
+/// @spec specs/Agent-Feedback.md
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_withdrawal_after_an_uncertain_delivery_posts_a_notice() -> anyhow::Result<()> {
+    let mut log = TestLog::new("uncertain-then-withdrawn");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let telegram = fake_telegram().await;
+    let server = start_server(server_state(temp.path()).await?).await?;
+    server.connect_telegram(&telegram).await?;
+    let (task_id, _) = server.create_task(&workspace, Some(telegram_origin())).await?;
+    server.stop().await;
+
+    let state = server_state(temp.path()).await?;
+    let ctx = FeedbackDeliveryContext::from_state(&state);
+    let pool = state.background_db.pool().clone();
+    let tenant = TenantContext::default();
+    let store = ah_local_db::FeedbackRequestStore::for_database(&state.db, &tenant);
+    let deliver = |record: ah_local_db::FeedbackRequestRecord| {
+        let (ctx, tenant) = (&ctx, &tenant);
+        async move {
+            ah_rest_server::feedback_channels::deliver(
+                ctx,
+                tenant,
+                &record,
+                &telegram_origin(),
+                vec![ChannelCapability::InlineReply],
+            )
+            .await
+        }
+    };
+
+    // Interrupted mid-send, settled by the sweep as an unknown outcome.
+    let interrupted = commit_undelivered_request(
+        &state.db,
+        &task_id,
+        "Interrupted: show the size chart?",
+        &telegram_origin(),
+        None,
+    )
+    .await?;
+    store
+        .claim_channel_delivery(
+            interrupted.id,
+            &ah_local_db::FeedbackDeliveryPrecondition::Unclaimed,
+            -1,
+        )
+        .await?
+        .expect("claimed");
+    let report = ah_rest_server::feedback_channels::recover_undelivered(&ctx, &pool, 0).await?;
+    log.record(format!("sweep={report:?}"));
+    assert_eq!(report.interrupted, 1, "{report:?}");
+    let interrupted = store.get(interrupted.id).await?.expect("stored");
+    let settled = stored_delivery(&interrupted);
+    assert_eq!(settled.state, FeedbackDeliveryState::Failed);
+    assert!(settled.outcome_unknown, "{settled:?}");
+    assert!(
+        telegram_calls(&telegram, "sendMessage").await.is_empty(),
+        "not re-sent"
+    );
+
+    // Telegram answered 502: posted or not, nobody knows.
+    let unanswered = commit_undelivered_request(
+        &state.db,
+        &task_id,
+        "Unanswered: offer gift wrap?",
+        &telegram_origin(),
+        None,
+    )
+    .await?;
+    answer_next_call_with(&telegram, "sendMessage", bot_api_error(502, "Bad Gateway")).await;
+    let unanswered = deliver(unanswered).await?;
+    let failed = stored_delivery(&unanswered);
+    assert_eq!(failed.state, FeedbackDeliveryState::Failed);
+    assert!(
+        failed.outcome_unknown,
+        "a 502 does not say the message was not posted: {failed:?}"
+    );
+
+    // Telegram refused: nothing is on the channel.
+    let refused = commit_undelivered_request(
+        &state.db,
+        &task_id,
+        "Refused: show the FAQ?",
+        &telegram_origin(),
+        None,
+    )
+    .await?;
+    answer_next_call_with(
+        &telegram,
+        "sendMessage",
+        bot_api_error(400, "Bad Request: chat not found"),
+    )
+    .await;
+    let refused = deliver(refused).await?;
+    let failed = stored_delivery(&refused);
+    assert_eq!(failed.state, FeedbackDeliveryState::Failed);
+    assert!(!failed.outcome_unknown, "{failed:?}");
+
+    let sends_before = telegram_calls(&telegram, "sendMessage").await.len();
+    for record in [&interrupted, &unanswered, &refused] {
+        let withdrawn =
+            ah_rest_server::feedback_channels::withdraw(&ctx, &tenant, record.clone()).await?;
+        log.record(format!(
+            "{}: {:?}",
+            record.question, withdrawn.channel_delivery
+        ));
+        assert_eq!(withdrawn.status, ah_local_db::FeedbackStatus::Withdrawn);
+    }
+    let notices: Vec<Value> = telegram_calls(&telegram, "sendMessage")
+        .await
+        .into_iter()
+        .skip(sends_before)
+        .collect();
+    log.record(format!("notices={notices:?}"));
+    assert_eq!(
+        notices.len(),
+        2,
+        "one notice for each uncertain delivery: {notices:?}"
+    );
+    for (notice, question) in notices.iter().zip([
+        "Interrupted: show the size chart?",
+        "Unanswered: offer gift wrap?",
+    ]) {
+        let text = notice["text"].as_str().unwrap_or_default();
+        assert!(
+            text.contains("Withdrawn") && text.contains(question),
+            "{text}"
+        );
+        assert_eq!(notice["chat_id"], TELEGRAM_CHAT);
+    }
+    assert!(
+        telegram_calls(&telegram, "deleteMessage").await.is_empty(),
+        "no message id to delete"
+    );
+    for (record, state_after) in [
+        (&interrupted, FeedbackDeliveryState::Retracted),
+        (&unanswered, FeedbackDeliveryState::Retracted),
+        (&refused, FeedbackDeliveryState::Failed),
+    ] {
+        let delivery = stored_delivery(&store.get(record.id).await?.expect("stored"));
+        assert_eq!(delivery.state, state_after, "{}", record.question);
+        if state_after == FeedbackDeliveryState::Retracted {
+            assert_eq!(delivery.retraction, Some(FeedbackRetraction::Notice));
+        }
+        assert_eq!(
+            delivery_state_of(&state.db, record.id).await?,
+            ("done".to_string(), None),
+            "{}",
+            record.question
+        );
+    }
     Ok(())
 }

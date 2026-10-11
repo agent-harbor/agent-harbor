@@ -5148,6 +5148,14 @@ export interface FeedbackChannelDelivery {
   retractedAt?: string;
   retraction?: 'deleted' | 'notice' | 'feed';
   error?: string;
+  /**
+   * On a `failed` delivery: the send was interrupted or met a temporary
+   * channel failure, so the message may still have reached the channel.
+   * Withdrawing the request posts a withdrawal notice for it.
+   */
+  outcomeUnknown?: boolean;
+  /** Retraction attempts that failed transiently and are being retried. */
+  retractionAttempts?: number;
 }
 
 /** One entry of a surface's feed (`GET /api/v1/feedback-deliveries`). */

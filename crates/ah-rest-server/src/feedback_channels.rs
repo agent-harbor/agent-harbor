@@ -4,8 +4,8 @@
 //! Channel symmetry for feedback requests.
 //!
 //! `specs/Communication-Channels.md` § "Channel Symmetry": a feedback request
-//! goes back on the channel its task arrived on. This module owns the three
-//! steps of that rule on the server:
+//! goes back on the channel its task arrived on. This module owns the steps
+//! of that rule on the server:
 //!
 //! 1. **Recording the origin.** A task records the channel it arrived on when
 //!    it is created ([`task_origin_from_request`], [`record_task_origin`]); a
@@ -35,6 +35,17 @@
 //!    periodically -- delivers what a stopped server never attempted and
 //!    settles what it was interrupted sending, without ever sending a
 //!    request twice on a channel that cannot recognise a repeat.
+//!    The same state machine carries the retraction a withdrawal owes when
+//!    the request was withdrawn while its send was in flight: whoever settles
+//!    the claim -- the sender recording its outcome, or a sweep after the
+//!    sender died -- retracts it ([`settle_owed_retraction`]). A retraction
+//!    the channel could not take right now is retried with a growing delay
+//!    ([`retraction_retry_delay_secs`]), and a delivery whose outcome is
+//!    unknown (`outcome_unknown`) is retracted by a withdrawal notice.
+//! 5. **Telling a blip from an absence.** A channel store that cannot be read
+//!    right now ([`ChannelStoreUnavailable`]) is not a channel that is not
+//!    connected: the delivery is left unrecorded and retried later
+//!    ([`FEEDBACK_DELIVERY_RETRY_SECS`]), never recorded as `failed`.
 //!
 //! Delivery depends on the task's origin only, never on where the session
 //! runs: a request raised by a session on another executor is delivered by
@@ -249,16 +260,53 @@ pub fn channel_capabilities(router: &ChannelRouter, channel: &str) -> Option<Cha
 /// tenant's bot and would miss a channel connected after startup. This is the
 /// same tenant-scoped construction `send_notification` and the channel test
 /// endpoint use.
+///
+/// Fails with [`ChannelStoreUnavailable`] when the store could not be read in
+/// a way a later attempt may not repeat (the database was unreachable), for
+/// the tenant's channel list or for `channel`'s own row. Every other channel
+/// store problem yields a router without the channel, which callers report as
+/// the channel not being available -- the case that is final.
 async fn tenant_router(
     ctx: &FeedbackDeliveryContext,
     tenant_ctx: &TenantContext,
-) -> Arc<ChannelRouter> {
-    crate::dependencies::build_tenant_channel_router_from_store(
-        ctx.channel_store.as_ref(),
-        tenant_ctx,
-    )
-    .await
+    channel: &str,
+) -> Result<Arc<ChannelRouter>, ChannelStoreUnavailable> {
+    match crate::dependencies::load_tenant_channel_router(ctx.channel_store.as_ref(), tenant_ctx)
+        .await
+    {
+        Ok(loaded) => match loaded.unreadable.get(channel) {
+            Some(error) => Err(ChannelStoreUnavailable(format!(
+                "channel '{channel}' could not be read from the channel store: {error}"
+            ))),
+            None => Ok(loaded.router),
+        },
+        Err(error) if error.is_transient() => Err(ChannelStoreUnavailable(format!(
+            "the tenant's channels could not be read from the channel store: {error}"
+        ))),
+        Err(error) => {
+            tracing::warn!(%error, "the tenant's channel store is unreadable; no third-party channel is available");
+            Ok(Arc::new(ChannelRouter::cli_only()))
+        }
+    }
 }
+
+/// Reading the tenant's channels from the channel store failed in a way a
+/// later attempt may not repeat (see [`ah_bot_manager::ChannelStoreError::is_transient`]).
+///
+/// Whether the channel is connected is then unknown, so nothing is decided
+/// from it: a delivery is left unrecorded and deferred, never recorded as
+/// `failed` -- a database blip must not turn into a permanent "channel not
+/// available" on a request whose channel is connected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelStoreUnavailable(String);
+
+impl std::fmt::Display for ChannelStoreUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ChannelStoreUnavailable {}
 
 /// Whether `channel` is one of Agent Harbor's own surfaces, which read their
 /// deliveries from the per-channel feed.
@@ -398,6 +446,51 @@ pub const FEEDBACK_DELIVERY_RECOVERY_GRACE_SECS: i64 = 30;
 pub const FEEDBACK_DELIVERY_RECOVERY_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(30);
 
+/// How long a delivery (or an owed retraction) waits before the next attempt
+/// when it could not be planned because the channel store was unreachable
+/// ([`ChannelStoreUnavailable`]). Longer than the sweep interval, so an outage
+/// costs each affected request one attempt per minute rather than one per
+/// pass, and the rows it defers drop out of the backlog meanwhile instead of
+/// filling every pass's batch.
+pub const FEEDBACK_DELIVERY_RETRY_SECS: i64 = 60;
+
+/// The delay before the first retry of a retraction that failed because the
+/// channel was unreachable ([`ChannelError::is_transient`]); each further
+/// failure doubles it, up to [`FEEDBACK_RETRACTION_RETRY_MAX_SECS`].
+pub const FEEDBACK_RETRACTION_RETRY_BASE_SECS: i64 = 60;
+
+/// The longest delay between two attempts at a retraction.
+pub const FEEDBACK_RETRACTION_RETRY_MAX_SECS: i64 = 3_600;
+
+/// How many transiently failed attempts a retraction gets before the failure
+/// is recorded as final. With the delays above the last attempt comes about
+/// six hours after the first -- long enough to ride out a platform outage,
+/// short enough that Telegram still lets a bot delete its message (48 hours).
+pub const FEEDBACK_RETRACTION_MAX_ATTEMPTS: u32 = 12;
+
+/// The delay before the next attempt at a retraction that has failed
+/// transiently `failed_attempts` times (at least once): the base delay,
+/// doubled per further failure, capped.
+pub fn retraction_retry_delay_secs(failed_attempts: u32) -> i64 {
+    let doublings = failed_attempts.saturating_sub(1).min(20);
+    FEEDBACK_RETRACTION_RETRY_BASE_SECS
+        .saturating_mul(1_i64 << doublings)
+        .min(FEEDBACK_RETRACTION_RETRY_MAX_SECS)
+}
+
+/// Whether `delivery` may be on its channel right now, so that withdrawing
+/// its request owes a retraction: it was delivered, or its send failed in a
+/// way that does not say whether the message arrived (`outcome_unknown`),
+/// which a withdrawal notice retracts. The store reads the same predicate
+/// from the recorded JSON.
+fn delivery_owes_retraction(delivery: &FeedbackChannelDelivery) -> bool {
+    match delivery.state {
+        FeedbackDeliveryState::Delivered => true,
+        FeedbackDeliveryState::Failed => delivery.outcome_unknown,
+        FeedbackDeliveryState::Retracted => false,
+    }
+}
+
 /// Most requests one sweep pass takes on; the rest wait for the next pass.
 const FEEDBACK_DELIVERY_RECOVERY_BATCH: i64 = 100;
 
@@ -425,7 +518,7 @@ async fn plan_delivery(
     record: &FeedbackRequestRecord,
     origin: &ChannelOrigin,
     needs: Vec<ChannelCapability>,
-) -> PlannedDelivery {
+) -> Result<PlannedDelivery, ChannelStoreUnavailable> {
     let feedback_id = record.id.0.to_string();
     let link = feedback_link(ctx, &record.task_id, &feedback_id);
     // Agent Harbor's own surfaces need no router: their delivery is this
@@ -433,7 +526,7 @@ async fn plan_delivery(
     let router = if is_surface_channel(&origin.channel) {
         None
     } else {
-        Some(tenant_router(ctx, tenant_ctx).await)
+        Some(tenant_router(ctx, tenant_ctx, &origin.channel).await?)
     };
     let capabilities = match &router {
         None => builtin_channel_capabilities(&origin.channel),
@@ -460,6 +553,8 @@ async fn plan_delivery(
         retracted_at: None,
         retraction: None,
         error: None,
+        outcome_unknown: false,
+        retraction_attempts: 0,
     };
     if capabilities.is_none() {
         delivery.state = FeedbackDeliveryState::Failed;
@@ -467,12 +562,12 @@ async fn plan_delivery(
             "channel '{}' is not available on this server; the request is reachable at its link",
             origin.channel
         ));
-        return PlannedDelivery {
+        return Ok(PlannedDelivery {
             delivery,
             router: None,
-        };
+        });
     }
-    PlannedDelivery { delivery, router }
+    Ok(PlannedDelivery { delivery, router })
 }
 
 /// Deliver a freshly created request on its origin channel and record the
@@ -487,6 +582,11 @@ async fn plan_delivery(
 /// deliverers race for it -- the creating handler, a relay pass, a recovery
 /// sweep. A caller that loses the race sends nothing and gets the request as
 /// it stands, which may still show no delivery while the winner sends.
+///
+/// When the tenant's channels cannot be read right now
+/// ([`ChannelStoreUnavailable`]) nothing is recorded: the request stays
+/// `pending` and the recovery sweep delivers it once its grace period has
+/// passed, instead of a database blip being recorded as a final failure.
 pub async fn deliver(
     ctx: &FeedbackDeliveryContext,
     tenant_ctx: &TenantContext,
@@ -494,7 +594,13 @@ pub async fn deliver(
     origin: &ChannelOrigin,
     needs: Vec<ChannelCapability>,
 ) -> ServerResult<FeedbackRequestRecord> {
-    let planned = plan_delivery(ctx, tenant_ctx, record, origin, needs).await;
+    let planned = match plan_delivery(ctx, tenant_ctx, record, origin, needs).await {
+        Ok(planned) => planned,
+        Err(unavailable) => {
+            tracing::warn!(feedback_id = %record.id, channel = %origin.channel, %unavailable, "feedback delivery left to the recovery sweep: the channel store could not be read");
+            return Ok(record.clone());
+        }
+    };
     deliver_planned(
         ctx,
         tenant_ctx,
@@ -558,16 +664,46 @@ async fn deliver_planned(
         Err(error) => {
             tracing::warn!(feedback_id, channel = %origin.channel, %error, "feedback delivery failed");
             delivery.state = FeedbackDeliveryState::Failed;
+            // A channel that was unreachable or answered with a temporary
+            // failure (a timeout, a 5xx) does not say whether it posted the
+            // message first, so a later withdrawal still owes it a notice.
+            delivery.outcome_unknown = error.is_transient();
             delivery.error = Some(error.to_string());
         }
     }
-    record_outcome(
-        &store,
-        record,
-        &FeedbackDeliveryPrecondition::Claimed(lease),
-        &delivery,
-    )
-    .await
+    // The request may have been withdrawn while the send was in flight. The
+    // withdrawal could not retract a message that did not exist yet, so the
+    // store keeps the claim (`in_flight`, same lease) when it records a live
+    // delivery on a withdrawn request, and this holder retracts it now. If
+    // this process dies before that, the lease expires and the sweep does.
+    let claimed = FeedbackDeliveryPrecondition::Claimed(lease.clone());
+    match store
+        .record_channel_delivery(record.id, &claimed, &encode_delivery(&delivery)?)
+        .await
+        .map_err(|error| ServerError::Internal(format!("failed to record delivery: {error}")))?
+    {
+        Some(recorded)
+            if matches!(recorded.status, ah_local_db::FeedbackStatus::Withdrawn)
+                && delivery_owes_retraction(&delivery) =>
+        {
+            tracing::info!(feedback_id, channel = %origin.channel, "feedback request was withdrawn while its delivery was in flight; retracting it");
+            match settle_owed_retraction(ctx, tenant_ctx, recorded, &lease).await {
+                Ok(RetractionOutcome::Recorded(record) | RetractionOutcome::Retrying(record)) => {
+                    Ok(record)
+                }
+                Ok(RetractionOutcome::Deferred) => current_record(&store, record).await,
+                Err(error) => {
+                    // The withdrawal and the delivery are both recorded and
+                    // the retraction stays owed under this claim; the sweep
+                    // finishes it once the lease expires.
+                    tracing::warn!(feedback_id, %error, "retracting a delivery withdrawn in flight failed; the recovery sweep retries it");
+                    current_record(&store, record).await
+                }
+            }
+        }
+        Some(recorded) => Ok(recorded),
+        None => current_record(&store, record).await,
+    }
 }
 
 /// Record `delivery` if `from` still holds; otherwise another deliverer got
@@ -659,8 +795,17 @@ pub struct FeedbackDeliveryRecoveryReport {
     /// Never-attempted requests this pass delivered (or found delivered by a
     /// concurrent deliverer).
     pub delivered: usize,
-    /// Interrupted deliveries this pass settled.
+    /// Interrupted deliveries this pass settled, including retractions a
+    /// withdrawal left owed.
     pub interrupted: usize,
+    /// Requests this pass could not plan because the channel store could not
+    /// be read; each was deferred by [`FEEDBACK_DELIVERY_RETRY_SECS`] and is
+    /// retried by a later pass. Nothing was recorded on them.
+    pub deferred: usize,
+    /// Owed retractions this pass attempted that failed because the channel
+    /// was unreachable; each is retried after a growing delay
+    /// ([`retraction_retry_delay_secs`]).
+    pub retrying: usize,
     /// Requests this pass could not settle, with the reason; the next pass
     /// tries them again.
     pub failures: Vec<String>,
@@ -680,7 +825,14 @@ pub struct FeedbackDeliveryRecoveryReport {
 ///   unknown outcome: on an Agent Harbor surface or an unavailable channel it
 ///   is recorded (nothing left this database), on a channel whose sends are
 ///   idempotent it is sent again under the same idempotency key, and on any
-///   other channel it is recorded as failed with the reason, never sent twice.
+///   other channel it is recorded as failed with the reason, never sent twice;
+/// - a claim whose lease expired on a *withdrawn* request is a retraction
+///   still owed (the request was withdrawn while its send was in flight, and
+///   whoever held the send died before retracting): it is retracted, never
+///   re-sent ([`settle_owed_retraction`]).
+///
+/// A request that cannot be planned because the channel store is unreachable
+/// is deferred ([`FEEDBACK_DELIVERY_RETRY_SECS`]) rather than recorded.
 ///
 /// Every step is a conditional write on the delivery state, so concurrent
 /// passes (and the request's own creator) cannot deliver anything twice.
@@ -700,8 +852,10 @@ pub async fn recover_undelivered(
     let mut report = FeedbackDeliveryRecoveryReport::default();
     for item in backlog {
         match recover_one(ctx, &item).await {
-            Ok(()) if item.interrupted => report.interrupted += 1,
-            Ok(()) => report.delivered += 1,
+            Ok(Recovered::Deferred) => report.deferred += 1,
+            Ok(Recovered::Retrying) => report.retrying += 1,
+            Ok(Recovered::Settled) if item.interrupted => report.interrupted += 1,
+            Ok(Recovered::Settled) => report.delivered += 1,
             Err(error) => report.failures.push(format!(
                 "feedback request {} (org {}): {error}",
                 item.id, item.org_id
@@ -711,29 +865,52 @@ pub async fn recover_undelivered(
     Ok(report)
 }
 
+/// What [`recover_one`] did with a backlog item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Recovered {
+    /// Delivered, recorded, retracted -- or found settled by someone else.
+    Settled,
+    /// Deferred: the channel store could not be read.
+    Deferred,
+    /// An owed retraction failed transiently and is scheduled again.
+    Retrying,
+}
+
 async fn recover_one(
     ctx: &FeedbackDeliveryContext,
     item: &ah_local_db::FeedbackDeliveryBacklogItem,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Recovered> {
     let tenant = TenantContext::new(ah_local_db::TenantId::new(item.org_id.clone())?);
     let store = ctx.feedback_store(&tenant);
     let Some(record) = store.get(item.id).await? else {
-        return Ok(());
+        return Ok(Recovered::Settled);
     };
+    if item.interrupted && matches!(record.status, ah_local_db::FeedbackStatus::Withdrawn) {
+        // A withdrawn request is never delivered again; what its expired
+        // claim stands for is a retraction nobody finished.
+        return take_over_owed_retraction(ctx, &tenant, &record).await;
+    }
     let origin = recorded_origin(&record)
         .ok_or_else(|| anyhow::anyhow!("the request's recorded origin is unreadable"))?;
-    let planned = plan_delivery(ctx, &tenant, &record, &origin, recorded_needs(&record)).await;
+    let from = if item.interrupted {
+        FeedbackDeliveryPrecondition::ClaimExpired
+    } else {
+        FeedbackDeliveryPrecondition::Unclaimed
+    };
+    let planned = match plan_delivery(ctx, &tenant, &record, &origin, recorded_needs(&record)).await
+    {
+        Ok(planned) => planned,
+        Err(unavailable) => {
+            tracing::warn!(feedback_id = %record.id, channel = %origin.channel, %unavailable, "feedback delivery deferred: the channel store could not be read");
+            store
+                .defer_channel_delivery(record.id, &from, FEEDBACK_DELIVERY_RETRY_SECS)
+                .await?;
+            return Ok(Recovered::Deferred);
+        }
+    };
     if !item.interrupted {
-        deliver_planned(
-            ctx,
-            &tenant,
-            &record,
-            &origin,
-            planned,
-            FeedbackDeliveryPrecondition::Unclaimed,
-        )
-        .await?;
-        return Ok(());
+        deliver_planned(ctx, &tenant, &record, &origin, planned, from).await?;
+        return Ok(Recovered::Settled);
     }
     let idempotent = planned
         .router
@@ -743,43 +920,67 @@ async fn recover_one(
     // not on whether it is connected right now: a Telegram send interrupted
     // before the bot was disconnected may still have reached the chat.
     let third_party = !is_surface_channel(&origin.channel);
-    match interrupted_delivery_action(third_party, idempotent) {
+    let delivery = match interrupted_delivery_action(third_party, idempotent) {
         // `idempotent` implies a connected router, so the re-send has one.
         InterruptedDelivery::Resend => {
-            deliver_planned(
-                ctx,
-                &tenant,
-                &record,
-                &origin,
-                planned,
-                FeedbackDeliveryPrecondition::ClaimExpired,
-            )
-            .await?;
+            deliver_planned(ctx, &tenant, &record, &origin, planned, from).await?;
+            return Ok(Recovered::Settled);
         }
-        InterruptedDelivery::Record => {
-            record_outcome(
-                &store,
-                &record,
-                &FeedbackDeliveryPrecondition::ClaimExpired,
-                &planned.delivery,
-            )
-            .await?;
-        }
+        InterruptedDelivery::Record => planned.delivery,
         InterruptedDelivery::RecordUncertain => {
             let mut delivery = planned.delivery;
             delivery.state = FeedbackDeliveryState::Failed;
+            delivery.outcome_unknown = true;
             delivery.error = Some(interrupted_delivery_error(&origin.channel));
             tracing::warn!(feedback_id = %record.id, channel = %origin.channel, "feedback delivery was interrupted with an unknown outcome; recorded as failed, not re-sent");
-            record_outcome(
-                &store,
-                &record,
-                &FeedbackDeliveryPrecondition::ClaimExpired,
-                &delivery,
-            )
-            .await?;
+            delivery
+        }
+    };
+    // Recorded only while the request is not withdrawn: a withdrawal that
+    // lands after this pass read the request turns the interrupted send into
+    // an owed retraction, which must not be closed as a plain failure.
+    if store
+        .record_channel_delivery_unless_withdrawn(record.id, &from, &encode_delivery(&delivery)?)
+        .await?
+        .is_none()
+    {
+        let current = current_record(&store, &record).await?;
+        if matches!(current.status, ah_local_db::FeedbackStatus::Withdrawn) {
+            return take_over_owed_retraction(ctx, &tenant, &current).await;
         }
     }
-    Ok(())
+    Ok(Recovered::Settled)
+}
+
+/// Claim the expired claim of a withdrawn request and finish the retraction
+/// it owes. Losing the claim means another sweep (or the withdrawing caller)
+/// is finishing it.
+async fn take_over_owed_retraction(
+    ctx: &FeedbackDeliveryContext,
+    tenant: &TenantContext,
+    record: &FeedbackRequestRecord,
+) -> anyhow::Result<Recovered> {
+    let store = ctx.feedback_store(tenant);
+    let Some(lease) = store
+        .claim_channel_delivery(
+            record.id,
+            &FeedbackDeliveryPrecondition::ClaimExpired,
+            FEEDBACK_DELIVERY_LEASE_SECS,
+        )
+        .await?
+    else {
+        return Ok(Recovered::Settled);
+    };
+    // Re-read under the claim: the delivery recorded now is the one to take
+    // back.
+    let record = current_record(&store, record).await?;
+    Ok(
+        match settle_owed_retraction(ctx, tenant, record, &lease).await? {
+            RetractionOutcome::Recorded(_) => Recovered::Settled,
+            RetractionOutcome::Retrying(_) => Recovered::Retrying,
+            RetractionOutcome::Deferred => Recovered::Deferred,
+        },
+    )
 }
 
 /// Run [`recover_undelivered`] now and then every
@@ -822,10 +1023,22 @@ pub fn spawn_delivery_recovery(
 /// channel call takes a network round trip in between -- would let any
 /// reader (a surface's feed, the relay's poll, a client reading the request)
 /// observe a withdrawn request whose delivery still claims to be live, and an
-/// interruption in that window would leave it so for good, the message still
-/// on the channel: a withdrawn request is never revisited. In this order an
+/// interruption in that window would leave it so. In this order an
 /// interruption leaves the request pending, so the next withdrawal attempt
 /// (a retried `DELETE`, the relay's next pass) retracts it again.
+///
+/// When this call retracts nothing -- the delivery had not been recorded yet
+/// (its send is in flight), the record it read was already stale, or the
+/// channel store could not be read -- the withdrawal write keeps the
+/// retraction owed on the delivery state machine instead of dropping it, and
+/// this call then tries to finish it itself ([`complete_owed_retraction`]).
+/// A send still in flight is retracted by its holder when it records the
+/// outcome; anything left over is finished by the recovery sweep.
+///
+/// When the retraction fails because the channel was unreachable, the
+/// withdrawal records the failed attempt and leaves the retraction owed with
+/// a retry time ([`retraction_retry_delay_secs`]); the recovery sweep tries
+/// again then. A failure that will repeat is recorded as final.
 ///
 /// When the request can no longer be withdrawn (it was answered, withdrawn by
 /// a concurrent caller, or reserved for answer delivery in the meantime) the
@@ -838,14 +1051,40 @@ pub async fn withdraw(
     record: FeedbackRequestRecord,
 ) -> ServerResult<FeedbackRequestRecord> {
     let store = ctx.feedback_store(tenant_ctx);
-    let retracted = retracted_delivery(ctx, tenant_ctx, &record).await;
-    let encoded = retracted.as_ref().map(encode_delivery).transpose()?;
-    match store.withdraw_with_channel_delivery(record.id, encoded.as_ref()).await {
+    let attempt = match retracted_delivery(ctx, tenant_ctx, &record).await {
+        Ok(attempt) => attempt,
+        Err(unavailable) => {
+            // Nothing was taken off the channel; withdrawing without a
+            // delivery leaves the retraction owed (see above).
+            tracing::warn!(feedback_id = %record.id, %unavailable, "retraction on withdrawal deferred: the channel store could not be read");
+            None
+        }
+    };
+    let encoded = attempt.as_ref().map(|attempt| encode_delivery(&attempt.delivery)).transpose()?;
+    let written = match (&attempt, &encoded) {
+        // The channel was unreachable: the withdrawal records the failed
+        // attempt and leaves the retraction owed, retried by the sweep once
+        // the delay has passed.
+        (Some(attempt), Some(delivery)) if attempt.retry => {
+            store
+                .withdraw_with_retraction_retry(
+                    record.id,
+                    delivery,
+                    retraction_retry_delay_secs(attempt.delivery.retraction_attempts),
+                )
+                .await
+        }
+        _ => store.withdraw_with_channel_delivery(record.id, encoded.as_ref()).await,
+    };
+    match written {
+        Ok(withdrawn) if encoded.is_none() => {
+            Ok(complete_owed_retraction(ctx, tenant_ctx, withdrawn).await)
+        }
         Ok(withdrawn) => Ok(withdrawn),
         Err(refusal) => {
-            let took_it_off_the_channel = retracted
+            let took_it_off_the_channel = attempt
                 .as_ref()
-                .is_some_and(|delivery| delivery.state == FeedbackDeliveryState::Retracted);
+                .is_some_and(|attempt| attempt.delivery.state == FeedbackDeliveryState::Retracted);
             if let (true, Some(delivery)) = (took_it_off_the_channel, encoded.as_ref()) {
                 // A concurrent withdrawal records its own retraction; any
                 // other end state (an answer) does not, so record ours.
@@ -865,25 +1104,282 @@ pub async fn withdraw(
     }
 }
 
-/// Take a request's delivery off the channel that carried it, and return the
-/// delivery as it now stands: retracted, or still delivered with the reason
-/// the retraction failed. `None` when there is nothing on a channel to
-/// retract (no delivery recorded, or one that never reached the channel).
+/// Finish, right away, a retraction the withdrawal of `withdrawn` left owed,
+/// when nobody else holds it: claim it (an owed retraction is armed with an
+/// already-expired lease) and settle it. A claim held by a send still in
+/// flight is not taken -- that sender retracts when it records its outcome.
+///
+/// The withdrawal is already committed, so a failure here is not the
+/// caller's error: it is logged, the obligation stays on the row, and the
+/// recovery sweep finishes it. Returns the request as it now stands.
+async fn complete_owed_retraction(
+    ctx: &FeedbackDeliveryContext,
+    tenant_ctx: &TenantContext,
+    withdrawn: FeedbackRequestRecord,
+) -> FeedbackRequestRecord {
+    let store = ctx.feedback_store(tenant_ctx);
+    let attempt = async {
+        let Some(lease) = store
+            .claim_channel_delivery(
+                withdrawn.id,
+                &FeedbackDeliveryPrecondition::ClaimExpired,
+                FEEDBACK_DELIVERY_LEASE_SECS,
+            )
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!("failed to claim retraction: {error}"))
+            })?
+        else {
+            return ServerResult::Ok(None);
+        };
+        let record = current_record(&store, &withdrawn).await?;
+        match settle_owed_retraction(ctx, tenant_ctx, record, &lease).await? {
+            RetractionOutcome::Recorded(record) | RetractionOutcome::Retrying(record) => {
+                Ok(Some(record))
+            }
+            RetractionOutcome::Deferred => Ok(None),
+        }
+    };
+    match attempt.await {
+        Ok(Some(record)) => record,
+        Ok(None) => current_record(&store, &withdrawn).await.unwrap_or(withdrawn),
+        Err(error) => {
+            tracing::warn!(feedback_id = %withdrawn.id, %error, "finishing the retraction owed by a withdrawal failed; the recovery sweep retries it");
+            withdrawn
+        }
+    }
+}
+
+/// What [`settle_owed_retraction`] did.
+#[derive(Debug)]
+enum RetractionOutcome {
+    /// The retraction (or the finding that there was nothing to retract) is
+    /// recorded and the delivery is `done`; the request as it now stands. Also
+    /// returned, with the current request, when the claim was lost meanwhile.
+    Recorded(FeedbackRequestRecord),
+    /// The channel was unreachable: the failed attempt is recorded and the
+    /// claim released with a retry time that grows with each failure
+    /// ([`retraction_retry_delay_secs`]); a later sweep tries again. The
+    /// request as it now stands.
+    Retrying(FeedbackRequestRecord),
+    /// The channel store could not be read; the claim was released with a
+    /// retry time and a later sweep finishes it.
+    Deferred,
+}
+
+/// Retract the delivery of the withdrawn `record` while holding its claim
+/// `lease`, and record the outcome.
+///
+/// What is retracted depends on what is known about the delivery:
+///
+/// - **recorded live** (`delivered`, with the platform message id when the
+///   channel gave one): taken off the channel exactly as a withdrawal does --
+///   deleted where the platform can delete, a withdrawal notice where it
+///   cannot, `retracted` on a surface feed;
+/// - **recorded with an unknown outcome** (`failed` with `outcome_unknown`:
+///   the send was interrupted, or failed in a way that does not say whether
+///   it arrived) or **not recorded at all** (a third-party send interrupted
+///   before its outcome was recorded, then withdrawn): there is no message id
+///   to delete, so a withdrawal notice is posted in the conversation -- the
+///   only retraction that is right whether or not the question arrived. The
+///   request itself is never sent again;
+/// - **recorded, definitely not on the channel** (`failed`, already
+///   `retracted`): the delivery is closed as it stands.
+///
+/// A retraction that succeeds, or fails in a way that will repeat, is
+/// recorded and the delivery is `done`. One that fails because the channel
+/// was unreachable is recorded with its error and attempt count and stays
+/// owed: the claim is released with a retry time that grows with every
+/// failure ([`retraction_retry_delay_secs`]), until
+/// [`FEEDBACK_RETRACTION_MAX_ATTEMPTS`] makes the failure final.
+///
+/// Retraction is at least once: a holder that dies after the platform call
+/// and before recording it leaves the claim to expire, and the sweep retracts
+/// again (a second `deleteMessage` of a deleted message fails harmlessly and
+/// is recorded as such; a second notice is possible). The question it takes
+/// back is still delivered at most once.
+async fn settle_owed_retraction(
+    ctx: &FeedbackDeliveryContext,
+    tenant_ctx: &TenantContext,
+    record: FeedbackRequestRecord,
+    lease: &str,
+) -> ServerResult<RetractionOutcome> {
+    let store = ctx.feedback_store(tenant_ctx);
+    let attempt = match recorded_delivery(&record) {
+        Some(delivery) if delivery.state == FeedbackDeliveryState::Delivered => {
+            retract_delivery(ctx, tenant_ctx, &record, delivery).await.map(Some)
+        }
+        Some(delivery) if delivery_owes_retraction(&delivery) => {
+            unknown_outcome_retraction(ctx, tenant_ctx, &record, Some(delivery)).await
+        }
+        Some(_) => Ok(None),
+        None => unknown_outcome_retraction(ctx, tenant_ctx, &record, None).await,
+    };
+    let attempt = match attempt {
+        Ok(attempt) => attempt,
+        Err(unavailable) => {
+            tracing::warn!(feedback_id = %record.id, %unavailable, "owed retraction deferred: the channel store could not be read");
+            store
+                .defer_channel_delivery(
+                    record.id,
+                    &FeedbackDeliveryPrecondition::Claimed(lease.to_string()),
+                    FEEDBACK_DELIVERY_RETRY_SECS,
+                )
+                .await
+                .map_err(|error| {
+                    ServerError::Internal(format!("failed to defer retraction: {error}"))
+                })?;
+            return Ok(RetractionOutcome::Deferred);
+        }
+    };
+    if let Some(attempt) = attempt.as_ref().filter(|attempt| attempt.retry) {
+        let delay = retraction_retry_delay_secs(attempt.delivery.retraction_attempts);
+        tracing::warn!(feedback_id = %record.id, attempts = attempt.delivery.retraction_attempts, delay_secs = delay, "owed retraction failed transiently; retrying later");
+        let retrying = store
+            .retry_channel_retraction(
+                record.id,
+                lease,
+                &encode_delivery(&attempt.delivery)?,
+                delay,
+            )
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!("failed to schedule the retraction again: {error}"))
+            })?;
+        return Ok(match retrying {
+            Some(retrying) => RetractionOutcome::Retrying(retrying),
+            None => RetractionOutcome::Recorded(current_record(&store, &record).await?),
+        });
+    }
+    let encoded = attempt.as_ref().map(|attempt| encode_delivery(&attempt.delivery)).transpose()?;
+    let recorded = store
+        .record_channel_retraction(record.id, lease, encoded.as_ref())
+        .await
+        .map_err(|error| ServerError::Internal(format!("failed to record retraction: {error}")))?;
+    Ok(RetractionOutcome::Recorded(match recorded {
+        Some(recorded) => recorded,
+        None => current_record(&store, &record).await?,
+    }))
+}
+
+/// One attempt to retract a delivery: the delivery as it now stands, and
+/// whether the attempt failed in a way a later attempt may not repeat and
+/// should be made again ([`ChannelError::is_transient`], within
+/// [`FEEDBACK_RETRACTION_MAX_ATTEMPTS`]).
+#[derive(Debug)]
+struct RetractionAttempt {
+    delivery: FeedbackChannelDelivery,
+    retry: bool,
+}
+
+/// The retraction of a withdrawn request's third-party delivery whose
+/// outcome is unknown: `recorded` (a `failed` delivery with
+/// `outcome_unknown`), or `None` for a send interrupted before its outcome
+/// was recorded. Either way there is no message id to delete, so a withdrawal
+/// notice is posted. `Ok(None)` when nothing can have left this database (an
+/// Agent Harbor surface, or no readable origin).
+async fn unknown_outcome_retraction(
+    ctx: &FeedbackDeliveryContext,
+    tenant_ctx: &TenantContext,
+    record: &FeedbackRequestRecord,
+    recorded: Option<FeedbackChannelDelivery>,
+) -> Result<Option<RetractionAttempt>, ChannelStoreUnavailable> {
+    let Some(origin) = recorded_origin(record) else {
+        return Ok(None);
+    };
+    if is_surface_channel(&origin.channel) {
+        return Ok(None);
+    }
+    let unretracted = |reason: String| {
+        format!(
+            "{} It was withdrawn meanwhile, and {reason}",
+            interrupted_delivery_error(&origin.channel)
+        )
+    };
+    let delivery = match recorded {
+        Some(recorded) => recorded,
+        None => {
+            let planned =
+                plan_delivery(ctx, tenant_ctx, record, &origin, recorded_needs(record)).await?;
+            if planned.router.is_none() {
+                let mut delivery = planned.delivery;
+                delivery.state = FeedbackDeliveryState::Failed;
+                delivery.outcome_unknown = true;
+                delivery.error = Some(unretracted(format!(
+                    "no withdrawal notice could be posted because '{}' is not available on this \
+                     server",
+                    origin.channel
+                )));
+                return Ok(Some(RetractionAttempt {
+                    delivery,
+                    retry: false,
+                }));
+            }
+            planned.delivery
+        }
+    };
+    // Retract it as a delivery with no message id, which posts the notice.
+    let mut notice = delivery;
+    notice.state = FeedbackDeliveryState::Delivered;
+    notice.platform_message_id = None;
+    let mut attempt = retract_delivery(ctx, tenant_ctx, record, notice).await?;
+    attempt.delivery.outcome_unknown = true;
+    if attempt.delivery.state != FeedbackDeliveryState::Retracted {
+        let reason = attempt.delivery.error.take().unwrap_or_default();
+        attempt.delivery.state = FeedbackDeliveryState::Failed;
+        attempt.delivery.error = Some(unretracted(format!(
+            "the withdrawal notice was not posted ({reason})"
+        )));
+    }
+    Ok(Some(attempt))
+}
+
+/// Take a request's recorded delivery off the channel that carried it, and
+/// return the attempt (see [`RetractionAttempt`]). `Ok(None)` when nothing
+/// can be on a channel (no delivery recorded, or one that definitely never
+/// reached it). A delivery whose outcome is unknown is retracted by a
+/// withdrawal notice ([`unknown_outcome_retraction`]).
 async fn retracted_delivery(
     ctx: &FeedbackDeliveryContext,
     tenant_ctx: &TenantContext,
     record: &FeedbackRequestRecord,
-) -> Option<FeedbackChannelDelivery> {
-    let mut delivery = recorded_delivery(record)?;
-    if delivery.state != FeedbackDeliveryState::Delivered {
-        return None;
+) -> Result<Option<RetractionAttempt>, ChannelStoreUnavailable> {
+    let Some(delivery) = recorded_delivery(record) else {
+        return Ok(None);
+    };
+    match delivery.state {
+        FeedbackDeliveryState::Delivered => {
+            retract_delivery(ctx, tenant_ctx, record, delivery).await.map(Some)
+        }
+        _ if delivery_owes_retraction(&delivery) => {
+            unknown_outcome_retraction(ctx, tenant_ctx, record, Some(delivery)).await
+        }
+        _ => Ok(None),
     }
+}
+
+/// Take the live `delivery` of `record` off its channel: deleted where the
+/// platform can delete the message (and reported its id), a withdrawal notice
+/// in the same conversation where it cannot, `retracted` on a surface feed.
+///
+/// Returns the attempt: the delivery retracted, or still as it was with the
+/// reason the retraction failed. A failure because the channel was
+/// unreachable counts against [`FEEDBACK_RETRACTION_MAX_ATTEMPTS`] in
+/// `retraction_attempts` and asks for a retry until the limit is reached;
+/// any other failure is final. Fails only when the channel store could not
+/// be read, in which case nothing was attempted.
+async fn retract_delivery(
+    ctx: &FeedbackDeliveryContext,
+    tenant_ctx: &TenantContext,
+    record: &FeedbackRequestRecord,
+    mut delivery: FeedbackChannelDelivery,
+) -> Result<RetractionAttempt, ChannelStoreUnavailable> {
     let origin = recorded_origin(record);
 
     let retraction = if is_surface_channel(&delivery.channel) {
         Ok(FeedbackRetraction::Feed)
     } else {
-        let router = tenant_router(ctx, tenant_ctx).await;
+        let router = tenant_router(ctx, tenant_ctx, &delivery.channel).await?;
         let receipt = ChannelReceipt {
             message_id: MessageId::new(),
             platform_message_id: delivery.platform_message_id.clone(),
@@ -904,8 +1400,9 @@ async fn retracted_delivery(
         };
         match deleted {
             Ok(()) => Ok(FeedbackRetraction::Deleted),
-            // The platform cannot delete (an incoming webhook): tell the user
-            // in the same conversation that the request no longer exists.
+            // The platform cannot delete (an incoming webhook), or there is
+            // no message id to delete: tell the user in the same
+            // conversation that the request no longer exists.
             Err(ChannelError::Unsupported(_)) => {
                 let notice = ChannelMessage {
                     id: MessageId::new(),
@@ -929,6 +1426,7 @@ async fn retracted_delivery(
         }
     };
 
+    let mut retry = false;
     match retraction {
         Ok(retraction) => {
             delivery.state = FeedbackDeliveryState::Retracted;
@@ -940,15 +1438,62 @@ async fn retracted_delivery(
             // The announcement may still be on the channel; say so instead of
             // claiming a retraction that did not happen.
             tracing::warn!(feedback_id = %record.id, channel = %delivery.channel, %error, "feedback retraction failed");
-            delivery.error = Some(format!("retraction failed: {error}"));
+            if error.is_transient() {
+                delivery.retraction_attempts = delivery.retraction_attempts.saturating_add(1);
+                retry = delivery.retraction_attempts < FEEDBACK_RETRACTION_MAX_ATTEMPTS;
+                delivery.error = Some(if retry {
+                    format!(
+                        "retraction failed (attempt {}; it is retried): {error}",
+                        delivery.retraction_attempts
+                    )
+                } else {
+                    format!(
+                        "retraction failed {} times; giving up: {error}",
+                        delivery.retraction_attempts
+                    )
+                });
+            } else {
+                delivery.error = Some(format!("retraction failed: {error}"));
+            }
         }
     }
-    Some(delivery)
+    Ok(RetractionAttempt { delivery, retry })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retraction retried after transient failures waits a minute, then
+    /// twice as long after each further failure, never more than an hour,
+    /// and the limit is reached within Telegram's 48-hour deletion window.
+    /// Fails if the delay does not grow (a long outage would be retried at
+    /// the same pace for hours) or grows without bound.
+    #[test]
+    fn retraction_retries_back_off_up_to_an_hour() {
+        let delays: Vec<i64> = (1..=FEEDBACK_RETRACTION_MAX_ATTEMPTS)
+            .map(retraction_retry_delay_secs)
+            .collect();
+        assert_eq!(
+            delays[..7],
+            [
+                60,
+                120,
+                240,
+                480,
+                960,
+                1_920,
+                FEEDBACK_RETRACTION_RETRY_MAX_SECS
+            ]
+        );
+        assert!(delays.iter().all(|delay| *delay <= FEEDBACK_RETRACTION_RETRY_MAX_SECS));
+        assert_eq!(
+            retraction_retry_delay_secs(u32::MAX),
+            FEEDBACK_RETRACTION_RETRY_MAX_SECS
+        );
+        let until_given_up: i64 = delays[..delays.len() - 1].iter().sum();
+        assert!(until_given_up < 48 * 3_600, "{until_given_up}s");
+    }
 
     fn delivery(
         mode: FeedbackDeliveryMode,
@@ -969,6 +1514,8 @@ mod tests {
             retracted_at: None,
             retraction: None,
             error: None,
+            outcome_unknown: false,
+            retraction_attempts: 0,
         }
     }
 

@@ -4089,22 +4089,54 @@ pub async fn build_channel_registry_snapshot(store: &dyn ChannelStore) -> Result
 ///
 /// On any DB error we fall back to a CLI-only router rather than
 /// surfacing the error — this keeps the M1 "test message" UX usable
-/// when the store is transiently unavailable.
+/// when the store is transiently unavailable. A caller that must tell a
+/// store it could not read from a channel that is not connected (feedback
+/// delivery, which records the difference) uses
+/// [`load_tenant_channel_router`] instead.
 pub async fn build_tenant_channel_router_from_store(
     store: &dyn ChannelStore,
     tenant_ctx: &TenantContext,
 ) -> Arc<ChannelRouter> {
-    let rows = match store.list_for_supervisor().await {
-        Ok(rows) => rows,
+    match load_tenant_channel_router(store, tenant_ctx).await {
+        Ok(loaded) => loaded.router,
         Err(err) => {
             tracing::warn!(
                 error = %err,
                 "failed to load DB-backed channel registry for tenant; falling back to CLI-only router"
             );
-            return Arc::new(ChannelRouter::cli_only());
+            Arc::new(ChannelRouter::cli_only())
         }
-    };
+    }
+}
+
+/// A tenant's outbound channel router as [`load_tenant_channel_router`]
+/// built it, with the connected channels it could not build because the
+/// store could not be read at that moment.
+pub struct TenantChannelRouter {
+    /// The tenant's outbound router: every connected channel whose row was
+    /// read and whose transport could be built.
+    pub router: Arc<ChannelRouter>,
+    /// Channel type → error, for connected channels missing from
+    /// [`Self::router`] only because reading their row failed transiently
+    /// ([`ah_bot_manager::ChannelStoreError::is_transient`]). Such a channel
+    /// is connected but unreadable right now, which is not the same as not
+    /// connected: a caller recording an outcome should try again later.
+    pub unreadable: HashMap<String, String>,
+}
+
+/// [`build_tenant_channel_router_from_store`] without the fallback: an error
+/// listing the tenant's channels is returned instead of being turned into a
+/// CLI-only router, and a row that could not be read transiently is reported
+/// in [`TenantChannelRouter::unreadable`] instead of being skipped silently.
+/// A row that can never be read (its token does not decrypt, its org id is
+/// malformed) is skipped as before: that channel cannot be used.
+pub async fn load_tenant_channel_router(
+    store: &dyn ChannelStore,
+    tenant_ctx: &TenantContext,
+) -> std::result::Result<TenantChannelRouter, ah_bot_manager::ChannelStoreError> {
+    let rows = store.list_for_supervisor().await?;
     let mut registry = ChannelRegistry::default();
+    let mut unreadable = HashMap::new();
     for row in rows {
         if row.org_id != tenant_ctx.org_id().as_str() {
             continue;
@@ -4112,6 +4144,14 @@ pub async fn build_tenant_channel_router_from_store(
         match supervisor_row_to_registration(store, &row).await {
             Ok(registration) => {
                 registry.channels.insert(row.channel_type.clone(), registration);
+            }
+            Err(err) if err.is_transient() => {
+                tracing::warn!(
+                    channel_id = %row.id,
+                    error = %err,
+                    "could not read channel registration for tenant; reporting it unreadable"
+                );
+                unreadable.insert(row.channel_type.clone(), err.to_string());
             }
             Err(err) => {
                 tracing::warn!(
@@ -4125,13 +4165,16 @@ pub async fn build_tenant_channel_router_from_store(
     // M3: outbound-only router.  Per-request handlers like
     // `send_notification` use this for fan-out only; inbound polling is
     // owned by the supervisor's per-bot worker.
-    Arc::new(build_outbound_only_router(&registry))
+    Ok(TenantChannelRouter {
+        router: Arc::new(build_outbound_only_router(&registry)),
+        unreadable,
+    })
 }
 
 async fn supervisor_row_to_registration(
     store: &dyn ChannelStore,
     row: &SupervisorChannelRow,
-) -> Result<ChannelRegistration> {
+) -> std::result::Result<ChannelRegistration, ah_bot_manager::ChannelStoreError> {
     let mut config: HashMap<String, String> = row.config.clone();
 
     // Promote the dedicated columns into the config map so the existing
@@ -4153,15 +4196,15 @@ async fn supervisor_row_to_registration(
     // Decrypt the token under this row's tenant DEK.  Builders expect the
     // plaintext under the channel-specific key (`bot_token` for Telegram,
     // `webhook_url` etc.).
-    let tenant_ctx = TenantContext::new(
-        TenantId::new(&row.org_id)
-            .map_err(|e| anyhow::anyhow!("invalid org_id in channels row {}: {e}", row.id))?,
-    );
-    if let Some(plaintext) = store
-        .reveal_token(&tenant_ctx, &row.id)
-        .await
-        .map_err(|e| anyhow::anyhow!("reveal_token for {}: {e}", row.id))?
-    {
+    let tenant_ctx = TenantContext::new(TenantId::new(&row.org_id).map_err(|e| {
+        ah_bot_manager::BotManagerError::other(format!(
+            "invalid org_id in channels row {}: {e}",
+            row.id
+        ))
+    })?);
+    // The error keeps its kind (`ChannelStoreError::is_transient` reads it),
+    // so a caller can tell an unreachable store from an unreadable secret.
+    if let Some(plaintext) = store.reveal_token(&tenant_ctx, &row.id).await? {
         let key = match row.channel_type.as_str() {
             "telegram" => "bot_token",
             "slack" => "bot_token",

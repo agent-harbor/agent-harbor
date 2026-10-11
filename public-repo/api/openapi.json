@@ -5220,6 +5220,10 @@
             },
             "description": "What the request needs from a surface (see [`feedback_surface_needs`])."
           },
+          "outcomeUnknown": {
+            "type": "boolean",
+            "description": "`true` when whether the message reached the channel is unknown: its\nsend was interrupted, or the channel answered with a temporary\nfailure (a timeout, a 5xx) that does not say whether it posted the\nmessage first. Such a delivery is `failed` and is not sent again, but\nunlike a delivery that definitely failed, withdrawing the request\nposts a withdrawal notice for it (and the flag stays once that\ndelivery is `retracted`). Omitted when `false`."
+          },
           "platformMessageId": {
             "type": [
               "string",
@@ -5244,6 +5248,12 @@
                 "description": "How the retraction removed the delivery."
               }
             ]
+          },
+          "retractionAttempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many attempts to retract this delivery failed for a reason that\nmay pass (the channel was unreachable). While the request is\nwithdrawn and the delivery not yet `retracted`, the server keeps\nretrying with a growing delay, up to a limit, after which `error`\nsays it gave up. Omitted when zero.",
+            "minimum": 0
           },
           "state": {
             "$ref": "#/components/schemas/FeedbackDeliveryState",

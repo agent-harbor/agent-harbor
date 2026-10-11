@@ -707,7 +707,13 @@ Error / timeout branches:
   the delivery from the channel that carried it — the platform message is
   deleted where possible, a withdrawal notice is posted where not, and an
   Agent Harbor surface's feed marks it retracted — so no announcement is left
-  pointing at a request that no longer exists.
+  pointing at a request that no longer exists. This holds when the request is
+  withdrawn while its delivery is still being sent: the sender retracts the
+  message once it lands, and a crash on either side leaves the retraction to
+  the recovery sweep. A retraction the channel could not take right now (it
+  was unreachable) is retried with a growing delay, and a delivery whose
+  outcome was never known is retracted by a withdrawal notice
+  ([Communication-Channels.md §Withdrawal retracts the delivery](Communication-Channels.md#withdrawal-retracts-the-delivery)).
 - The user can dismiss the iframe (`ah.feedback.cancel`) without
   submitting. The request stays `pending` and can be answered later.
 
