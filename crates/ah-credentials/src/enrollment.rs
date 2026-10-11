@@ -46,9 +46,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::CredentialsConfig;
 use crate::email_link::InboundAddress;
 use crate::error::{Error, Result};
-use crate::login_driver::{
-    CapturedCredential, ChallengeHook, LoginTransport, login_and_store,
-};
+use crate::login_driver::{CapturedCredential, ChallengeHook, LoginTransport, login_and_store};
 use crate::two_factor::{AutonomyLevel, ManagedPasskeyCredential, VaultTwoFactorStore};
 
 /// What the user is establishing with this login — the `purpose` field of the
@@ -429,9 +427,7 @@ async fn mint_issued_token(
                 .to_string(),
         )
     })?;
-    let captured = minter
-        .mint_and_store(config, &intent.account, &inputs.passphrase)
-        .await?;
+    let captured = minter.mint_and_store(config, &intent.account, &inputs.passphrase).await?;
     Ok(EnrolledFactor::IssuedToken {
         expires_at: captured.expires_at,
         mint_count: captured.mint_count,

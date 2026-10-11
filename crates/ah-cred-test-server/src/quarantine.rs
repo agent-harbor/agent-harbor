@@ -173,7 +173,12 @@ impl QuarantineLedger {
     }
 
     /// Record that `account` exhausted its retry budget on transient flakiness.
-    pub fn quarantine(&mut self, account: impl Into<String>, flake_attempts: u32, reason: impl Into<String>) {
+    pub fn quarantine(
+        &mut self,
+        account: impl Into<String>,
+        flake_attempts: u32,
+        reason: impl Into<String>,
+    ) {
         let account = account.into();
         // Keep a single entry per account (last reason wins).
         self.quarantined.retain(|q| q.account != account);
@@ -207,7 +212,12 @@ impl QuarantineLedger {
         let items: Vec<String> = self
             .quarantined
             .iter()
-            .map(|q| format!("{} (after {} flaky attempts: {})", q.account, q.flake_attempts, q.last_reason))
+            .map(|q| {
+                format!(
+                    "{} (after {} flaky attempts: {})",
+                    q.account, q.flake_attempts, q.last_reason
+                )
+            })
             .collect();
         format!("QUARANTINED providers: [{}]", items.join("; "))
     }
@@ -220,7 +230,10 @@ pub enum RetryOutcome<T> {
     /// The operation succeeded (optionally after transient retries).
     Ok(T),
     /// Every attempt flaked transiently; the account was quarantined.
-    Quarantined { flake_attempts: u32, last_reason: String },
+    Quarantined {
+        flake_attempts: u32,
+        last_reason: String,
+    },
     /// A hard (non-transient) failure occurred and must surface.
     HardFailure(String),
 }
@@ -286,8 +299,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     #[test]
     fn classifier_flags_known_transient_signatures() {
@@ -299,7 +312,10 @@ mod tests {
         // A genuine auth rejection is NOT transient.
         assert!(!c.is_transient("invalid credentials: wrong TOTP code"));
         assert!(!c.is_transient("login succeeded but no token was captured"));
-        assert!(matches!(c.classify("429 slow down"), ProviderError::Flake(_)));
+        assert!(matches!(
+            c.classify("429 slow down"),
+            ProviderError::Flake(_)
+        ));
         assert!(matches!(
             c.classify("invalid credentials"),
             ProviderError::Hard(_)
@@ -384,7 +400,10 @@ mod tests {
             })
             .await;
         assert!(outcome.is_quarantined());
-        assert!(!outcome.is_ok(), "a quarantined account must never count as a pass");
+        assert!(
+            !outcome.is_ok(),
+            "a quarantined account must never count as a pass"
+        );
         assert!(ledger.is_quarantined("grok"));
         assert_eq!(ledger.entries()[0].flake_attempts, 3);
     }
@@ -400,7 +419,9 @@ mod tests {
                 let calls = calls2.clone();
                 async move {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    Err(ProviderError::Hard("invalid credentials: wrong TOTP".into()))
+                    Err(ProviderError::Hard(
+                        "invalid credentials: wrong TOTP".into(),
+                    ))
                 }
             })
             .await;

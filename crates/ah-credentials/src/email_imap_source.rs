@@ -196,10 +196,7 @@ pub fn parse_inbound_email(
 ) -> Option<InboundEmail> {
     let message = mail_parser::MessageParser::default().parse(raw)?;
 
-    let from = message
-        .from()
-        .and_then(first_address)
-        .unwrap_or_default();
+    let from = message.from().and_then(first_address).unwrap_or_default();
 
     let subject = message.subject().map(str::to_string).unwrap_or_default();
 
@@ -318,7 +315,10 @@ Your Claude verification code is 483920. It expires in 10 minutes.\r\n";
 
         assert_eq!(email.from, "no-reply@mail.anthropic.com");
         assert_eq!(email.subject, "Sign in to Claude");
-        assert_eq!(email.authenticated_domain.as_deref(), Some("mail.anthropic.com"));
+        assert_eq!(
+            email.authenticated_domain.as_deref(),
+            Some("mail.anthropic.com")
+        );
         assert!(
             email.body.contains("https://claude.ai/magic-link?token=abc123XYZ-one-time"),
             "body carries the one-time link: {:?}",
@@ -330,7 +330,8 @@ Your Claude verification code is 483920. It expires in 10 minutes.\r\n";
     #[tokio::test]
     async fn ingests_and_extracts_link_then_consumes_single_use() {
         let now = Utc::now();
-        let source = ImapInboundSource::new(FakeMailbox::new(vec![claude_msg(CLAUDE_MAGIC_LINK, 1)]));
+        let source =
+            ImapInboundSource::new(FakeMailbox::new(vec![claude_msg(CLAUDE_MAGIC_LINK, 1)]));
 
         // One poll cycle buffers the parsed message.
         assert_eq!(source.ingest_once(now).await.unwrap(), 1);
@@ -370,7 +371,8 @@ Your Claude verification code is 483920. It expires in 10 minutes.\r\n";
     #[tokio::test]
     async fn extracts_cross_device_code_shape() {
         let now = Utc::now();
-        let source = ImapInboundSource::new(FakeMailbox::new(vec![claude_msg(CLAUDE_CODE_EMAIL, 7)]));
+        let source =
+            ImapInboundSource::new(FakeMailbox::new(vec![claude_msg(CLAUDE_CODE_EMAIL, 7)]));
         assert_eq!(source.ingest_once(now).await.unwrap(), 1);
 
         let store = PendingLinkStore::new();

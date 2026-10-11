@@ -25,11 +25,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use ah_authenticator::{
-    AuthenticatorService, FactorChallenge, RecordingAuditSink,
-};
-use ah_cred_test_server::{AppState, ServerConfig, serve};
+use ah_authenticator::{AuthenticatorService, FactorChallenge, RecordingAuditSink};
 use ah_cred_test_server::webauthn_rp::verify_totp;
+use ah_cred_test_server::{AppState, ServerConfig, serve};
 use ah_credentials::config::CredentialsConfig;
 use ah_credentials::enrollment::{
     EnrollFactor, EnrollPurpose, EnrolledFactor, EnrollmentInputs, EnrollmentIntent,
@@ -102,9 +100,7 @@ async fn enroll_totp_seals_seed_that_solves_against_mock() {
     let mut inputs = base_inputs(passphrase);
     inputs.totp_seed_base32 = Some(RFC6238_BASE32.to_string());
 
-    let outcome = perform_enrollment(&config, &intent, &inputs)
-        .await
-        .expect("totp enrollment");
+    let outcome = perform_enrollment(&config, &intent, &inputs).await.expect("totp enrollment");
     assert_eq!(outcome.enrolled.len(), 1);
     let (label, sealed_path) = match &outcome.enrolled[0] {
         EnrolledFactor::Totp { label, sealed_path } => (label.clone(), sealed_path.clone()),
@@ -226,9 +222,7 @@ async fn enroll_passkey_mints_seals_and_registers_verifiable_against_mock() {
         client: http.clone(),
     }));
 
-    let outcome = perform_enrollment(&config, &intent, &inputs)
-        .await
-        .expect("passkey enrollment");
+    let outcome = perform_enrollment(&config, &intent, &inputs).await.expect("passkey enrollment");
     let (credential_id_b64, sealed_path) = match &outcome.enrolled[0] {
         EnrolledFactor::Passkey {
             credential_id_b64,
@@ -410,9 +404,7 @@ async fn mint_issued_token_mints_and_stores_shared_setup_token() {
         DeferredChallengeHook,
     )));
 
-    let outcome = perform_enrollment(&config, &intent, &inputs)
-        .await
-        .expect("mint issued token");
+    let outcome = perform_enrollment(&config, &intent, &inputs).await.expect("mint issued token");
     assert_eq!(outcome.enrolled.len(), 1);
     match &outcome.enrolled[0] {
         EnrolledFactor::IssuedToken { mint_count, .. } => {
@@ -500,13 +492,14 @@ async fn full_enrollment_runs_every_requested_driver() {
         DeferredChallengeHook,
     )));
 
-    let outcome = perform_enrollment(&config, &intent, &inputs)
-        .await
-        .expect("full enrollment");
+    let outcome = perform_enrollment(&config, &intent, &inputs).await.expect("full enrollment");
 
     // Dispatch order: the enroll list, then the issued-token purpose.
     assert_eq!(outcome.enrolled.len(), 4);
-    assert!(matches!(outcome.enrolled[0], EnrolledFactor::Passkey { .. }));
+    assert!(matches!(
+        outcome.enrolled[0],
+        EnrolledFactor::Passkey { .. }
+    ));
     assert!(matches!(outcome.enrolled[1], EnrolledFactor::Totp { .. }));
     assert!(matches!(
         outcome.enrolled[2],

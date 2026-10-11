@@ -116,7 +116,11 @@ fn read_stored(owner: &str, id: &str) -> Option<StoredObject> {
 /// Optimistic-concurrency check (pure, unit-tested). The write must advance the
 /// version by exactly one (1 for a fresh object), and — when `base_version` is
 /// given — it must equal the currently stored version.
-fn check_version(stored: Option<i64>, version: i64, base_version: Option<i64>) -> Result<(), String> {
+fn check_version(
+    stored: Option<i64>,
+    version: i64,
+    base_version: Option<i64>,
+) -> Result<(), String> {
     let current = stored.unwrap_or(0);
     let expected = current + 1;
     if version != expected {
@@ -139,7 +143,9 @@ pub async fn put_object(
 ) -> ServerResult<Json<PutObjectResponse>> {
     let owner = tenant_ctx.org_id().as_str().to_string();
     if req.ciphertext.is_empty() {
-        return Err(ServerError::BadRequest("ciphertext cannot be empty".to_string()));
+        return Err(ServerError::BadRequest(
+            "ciphertext cannot be empty".to_string(),
+        ));
     }
     if req.version < 1 {
         return Err(ServerError::BadRequest("version must be >= 1".to_string()));

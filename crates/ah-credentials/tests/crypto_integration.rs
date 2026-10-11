@@ -150,7 +150,10 @@ fn test_tampered_ciphertext_is_rejected() {
     let mut envelope: serde_json::Value = serde_json::from_slice(&encrypted).unwrap();
     let ciphertext = envelope["ciphertext"].as_str().unwrap();
     let mut tampered = ciphertext.as_bytes().to_vec();
-    assert!(!tampered.is_empty(), "v2 envelope must carry a sealed ciphertext");
+    assert!(
+        !tampered.is_empty(),
+        "v2 envelope must carry a sealed ciphertext"
+    );
     // Flip a byte near the middle so it stays valid base64 length-wise but
     // decodes to different bytes (or invalid base64) — either way `open` fails.
     let mid = tampered.len() / 2;
