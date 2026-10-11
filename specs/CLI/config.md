@@ -22,6 +22,14 @@ OPTIONS
   --user                       Target user-level configuration (default)
   --show-origin                Show where each setting comes from (when listing)
   --delete                     Delete the specified configuration key
+  --explain                    Explain where configuration comes from: the
+                               workspace configuration source (kind, origin,
+                               repository, revision, path, trust), every layer's
+                               location and load outcome, unread legacy
+                               .ah/config.toml files, and with KEY the layer
+                               that set it
+  --explain-security           Report every security-critical key's requested
+                               value, scope and constrained effective value
 ```
 
 **Usage Patterns:**
@@ -31,6 +39,7 @@ OPTIONS
 - `ah config <KEY> <VALUE>` - Set a configuration key to a value
 - `ah config <KEY> --delete` - Delete a configuration key
 - `ah config --show-origin [KEY]` - Show value origin information
+- `ah config [KEY] --explain` - Explain the configuration sources (and, with a key, its provenance)
 
 The positional set/delete forms currently write user scope. `--user` is accepted for explicitness. Other write scopes are available through the provisional compatibility subcommands below.
 

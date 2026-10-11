@@ -34,7 +34,8 @@ ah-org-context = { workspace = true }
 # TPWI M17: `ah-config-types` carries the scope trust tier the Extras floor and
 # the security-critical policy floor share, so there is one definition of "is
 # this scope untrusted" rather than two. `config_core::Scope::trust_tier` is the
-# mapping; `floor::is_trusted_floor_scope` delegates to it.
+# mapping; `floor::is_trusted_layer` reads it through the resolution's per-layer
+# tier.
 ah-config-types = { workspace = true }
 anyhow = { workspace = true }
 config-core = { workspace = true }

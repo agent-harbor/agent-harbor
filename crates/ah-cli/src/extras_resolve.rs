@@ -30,5 +30,6 @@ pub use ah_extras::enablement::{
 };
 pub use ah_extras::floor::{
     EXTRAS_DEFAULT_KEY, ExtraClampDiagnostic, LayeredDefault, compose_layered_default_with_floor,
-    layered_default_contributions, ref_identity, resolve_extras,
+    compose_layered_default_with_floor_in, layered_default_contributions, ref_identity,
+    resolve_extras,
 };

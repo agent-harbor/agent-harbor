@@ -68,7 +68,7 @@ impl ConfigCommands {
             ConfigCommands::Set { key, value, scope } => {
                 set_config_value(&key, &value, &scope, global_config).await
             }
-            ConfigCommands::Explain { key } => explain_config(&key, global_config).await,
+            ConfigCommands::Explain { key } => explain(Some(&key), None, global_config).await,
             ConfigCommands::Reload { .. } => anyhow::bail!(
                 "internal: `ah config reload` must be dispatched with a loaded config"
             ),
@@ -172,16 +172,19 @@ async fn show_config(
     show_origin: bool,
     config_file: Option<&str>,
 ) -> Result<()> {
-    let mut paths = paths::discover_paths(None); // TODO: Get repo root from context
-    if let Some(config_path) = config_file {
-        paths.cli_config = Some(std::path::PathBuf::from(config_path));
-    }
-    let resolved = load_all(&paths, None)?;
+    // The same resolution a command run here performs, including the
+    // workspace's configuration source; the repository layers still come only
+    // from `--repo` (see `crate::config::load_config`).
+    let result = crate::config::load_config(None, config_file, None)?;
+    let resolved = ResolvedView {
+        json: &result.resolved_json,
+        provenance: &result.provenance,
+    };
 
     println!("Configuration:");
     if let Some(filter) = key_filter {
         // Show specific key
-        if let Some(value) = get_nested_value(&resolved.json, filter) {
+        if let Some(value) = get_nested_value(resolved.json, filter) {
             if show_origin {
                 if let Some(scope) = resolved.provenance.winner.get(filter) {
                     println!("{}={} (from {})", filter, value, format_scope(*scope));
@@ -196,20 +199,22 @@ async fn show_config(
         }
     } else {
         // Show all configuration
-        print_json_with_provenance(&resolved.json, "", show_origin, &resolved.provenance);
+        print_json_with_provenance(resolved.json, "", show_origin, resolved.provenance);
     }
 
     Ok(())
 }
 
-async fn get_config_value(key: &str, config_file: Option<&str>) -> Result<()> {
-    let mut paths = paths::discover_paths(None);
-    if let Some(config_path) = config_file {
-        paths.cli_config = Some(std::path::PathBuf::from(config_path));
-    }
-    let resolved = load_all(&paths, None)?;
+/// The two parts of a resolution `ah config show` and `ah config get` read.
+struct ResolvedView<'a> {
+    json: &'a serde_json::Value,
+    provenance: &'a config_core::provenance::Provenance,
+}
 
-    if let Some(value) = get_nested_value(&resolved.json, key) {
+async fn get_config_value(key: &str, config_file: Option<&str>) -> Result<()> {
+    let resolved = crate::config::load_config(None, config_file, None)?;
+
+    if let Some(value) = get_nested_value(&resolved.resolved_json, key) {
         println!("{}", value);
     } else {
         println!("Configuration key '{}' not found", key);
@@ -340,7 +345,16 @@ pub fn write_config_key(path: &std::path::Path, key: &str, value: toml::Value) -
     insert_toml_dotted(&mut document, key, value)?;
     let rendered = toml::to_string_pretty(&document)
         .map_err(|err| anyhow::anyhow!("failed to serialize config '{}': {err}", path.display()))?;
+    write_text_atomically(path, &rendered)
+}
 
+/// Replace `path` with `rendered` by writing a sibling temporary file and
+/// renaming it over the original, carrying the original's permissions.
+///
+/// See [`write_config_key`] for why each step is there; the workspace-file
+/// import writes through this too, so neither writer can leave a truncated
+/// configuration file behind.
+pub(crate) fn write_text_atomically(path: &std::path::Path, rendered: &str) -> Result<()> {
     let parent = path.parent().ok_or_else(|| {
         anyhow::anyhow!("config path '{}' has no parent directory", path.display())
     })?;
@@ -482,14 +496,109 @@ fn remove_toml_dotted(root: &mut toml::Value, dotted: &str) -> Result<bool> {
     Ok(table.remove(parts[parts.len() - 1]).is_some())
 }
 
-async fn explain_config(key: &str, config_file: Option<&str>) -> Result<()> {
-    let mut paths = paths::discover_paths(None);
-    if let Some(config_path) = config_file {
-        paths.cli_config = Some(std::path::PathBuf::from(config_path));
+/// `ah config --explain`, `ah config <key> --explain` and `ah config explain <key>`.
+///
+/// Resolves exactly as a command run here would — the repository discovered from
+/// the working directory (unless `--repo` names one), the workspace detected
+/// from it and that workspace's one configuration source — and reports the
+/// key's provenance (when one is named), the workspace configuration source with
+/// its origin, every layer's location and load outcome, and any legacy
+/// `.ah/config.toml` that is present and not read.
+pub async fn explain(
+    key: Option<&str>,
+    repo: Option<String>,
+    config_file: Option<&str>,
+) -> Result<()> {
+    let discovered = match repo {
+        Some(path) => Some(path),
+        None => config_core::paths::discover_repo_root_from_cwd()
+            .map(|root| root.to_string_lossy().into_owned()),
+    };
+    let resolved = crate::config::load_config(discovered.as_deref(), config_file, None)?;
+    let mut out = String::new();
+    if let Some(key) = key {
+        out.push_str(&render_key_explain(
+            key,
+            &resolved.provenance,
+            &resolved.conflicts,
+            &|scope| layer_origin(&resolved, scope),
+        ));
+        out.push('\n');
     }
-    let resolved = load_all(&paths, None)?;
-    print!("{}", render_explain(key, &resolved));
+    out.push_str(&render_configuration_sources(&resolved));
+    print!("{out}");
     Ok(())
+}
+
+/// Where the layer a resolution loaded at `scope` came from, when it has a
+/// location: a file path, or the workspace file's source origin.
+fn layer_origin(
+    resolved: &crate::config::ConfigResult,
+    scope: config_core::Scope,
+) -> Option<String> {
+    use config_core::Scope;
+    let path = |path: &std::path::Path| path.display().to_string();
+    match scope {
+        Scope::System => Some(path(&resolved.paths.system)),
+        Scope::User => Some(path(&resolved.paths.user)),
+        Scope::Repo => resolved.paths.repo.as_deref().map(path),
+        Scope::RepoUser => resolved.paths.repo_user.as_deref().map(path),
+        Scope::CliConfig => resolved.paths.cli_config.as_deref().map(path),
+        Scope::WorkspaceFile => resolved
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.source.layer())
+            .map(|layer| layer.origin.clone()),
+        Scope::DbOrg
+        | Scope::DbTeam
+        | Scope::DbWorkspace
+        | Scope::DbRepo
+        | Scope::Env
+        | Scope::Flags => None,
+    }
+}
+
+/// The workspace configuration source and every layer's location and load
+/// outcome, for `ah config --explain`.
+fn render_configuration_sources(resolved: &crate::config::ConfigResult) -> String {
+    use config_core::Scope;
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    match &resolved.workspace {
+        Some(workspace) => {
+            out.push_str(&crate::workspace_cmd::render_workspace_source(workspace));
+        }
+        None => {
+            let _ = writeln!(out, "Workspace: (none detected from the working directory)");
+        }
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Configuration layers (lowest precedence first):");
+    for scope in Scope::ALL {
+        let status = if let Some(error) = resolved.layer_errors.iter().find(|e| e.scope == *scope) {
+            format!("NOT LOADED: {error}")
+        } else {
+            match (*scope, layer_origin(resolved, *scope)) {
+                (Scope::WorkspaceFile, Some(origin)) => format!(
+                    "{origin} (loaded; trust: {})",
+                    resolved.provenance.trust_tier(Scope::WorkspaceFile)
+                ),
+                (Scope::WorkspaceFile, None) => "(no workspace file loaded)".to_string(),
+                (_, Some(origin)) => {
+                    let present = std::path::Path::new(&origin).exists();
+                    format!("{origin} ({})", if present { "loaded" } else { "absent" })
+                }
+                (scope, None) if scope.is_database() => {
+                    "(database layer; injected only when a server supplies it)".to_string()
+                }
+                (Scope::Env, None) => "AH_* environment variables".to_string(),
+                (Scope::Flags, None) => "command-line flags".to_string(),
+                (_, None) => "(not configured for this invocation)".to_string(),
+            }
+        };
+        let _ = writeln!(out, "  {}: {status}", format_scope(*scope));
+    }
+    out
 }
 
 /// Render the human-readable `ah config <key> --explain` report from an
@@ -500,9 +609,20 @@ async fn explain_config(key: &str, config_file: Option<&str>) -> Result<()> {
 /// fragment**, the explicit **pin state** (and the scope that bound the pin),
 /// any overrides a pin **dropped**, and any **database-repo vs in-tree-repo
 /// conflict warning** recorded during resolution.
+#[cfg(test)]
 fn render_explain(key: &str, resolved: &config_core::Resolved) -> String {
+    render_key_explain(key, &resolved.provenance, &resolved.conflicts, &|_| None)
+}
+
+/// [`render_explain`] over the parts of a resolution, with `origin` naming where
+/// the winning layer came from (a file, or the workspace file's source).
+fn render_key_explain(
+    key: &str,
+    prov: &config_core::provenance::Provenance,
+    conflicts: &[config_core::ConflictRecord],
+    origin: &dyn Fn(config_core::Scope) -> Option<String>,
+) -> String {
     use std::fmt::Write as _;
-    let prov = &resolved.provenance;
     let mut out = String::new();
 
     let Some(scope) = prov.winner.get(key).copied() else {
@@ -512,6 +632,9 @@ fn render_explain(key: &str, resolved: &config_core::Resolved) -> String {
 
     let _ = writeln!(out, "Configuration key: {key}");
     let _ = writeln!(out, "Winning scope: {}", format_scope(scope));
+    if let Some(origin) = origin(scope) {
+        let _ = writeln!(out, "Winning layer: {origin}");
+    }
 
     // Database layer + owning fragment for a database-sourced winning value.
     if scope.is_database() {
@@ -572,7 +695,7 @@ fn render_explain(key: &str, resolved: &config_core::Resolved) -> String {
     }
 
     // Database-repo vs in-tree-repo conflict warning.
-    for c in resolved.conflicts.iter().filter(|c| c.key == key) {
+    for c in conflicts.iter().filter(|c| c.key == key) {
         let _ = writeln!(
             out,
             "WARNING: database-repo override shadows the in-tree repo value"
@@ -630,14 +753,18 @@ fn security_critical_keys() -> Vec<&'static str> {
     SecurityCriticalKey::ALL.iter().map(|key| key.dotted()).collect()
 }
 
-/// Whether the winning scope is an untrusted workspace scope (repo/repo-user)
-/// for a security-critical key. Such a scope may only *narrow* a
+/// Whether the layer a resolution loaded at `scope` is untrusted for a
+/// security-critical key: repo, repo-user, or a workspace file whose loaded
+/// revision is not the enrolled one. Such a layer may only *narrow* a
 /// security-critical value; a relaxation is ignored/clamped.
-fn is_untrusted_scope(scope: config_core::Scope) -> bool {
-    matches!(
-        scope,
-        config_core::Scope::Repo | config_core::Scope::RepoUser
-    )
+///
+/// Asked of the provenance rather than of the scope, because the workspace
+/// file's tier belongs to the revision that was loaded.
+fn is_untrusted_layer(
+    prov: &config_core::provenance::Provenance,
+    scope: config_core::Scope,
+) -> bool {
+    prov.trust_tier(scope) == ah_config_types::policy_floor::ConfigScopeTier::Untrusted
 }
 
 /// `ah config --explain-security`: print, for every security-critical key, the
@@ -677,7 +804,7 @@ pub async fn explain_security(repo: Option<String>, config_file: Option<&str>) -
         let winner = prov.winner.get(key).copied();
         let state = if requested.is_none() {
             HookConsent::Unknown
-        } else if !winner.is_some_and(is_untrusted_scope) {
+        } else if !winner.is_some_and(|scope| is_untrusted_layer(prov, scope)) {
             HookConsent::Trusted
         } else if let (Some(db), Some(value)) = (db.as_ref(), requested) {
             let scope_tag = format_scope(winner.expect("winner present"));
@@ -855,13 +982,13 @@ fn render_explain_security(
         match winner {
             Some(scope) => {
                 let _ = writeln!(out, "  introducing scope: {}", format_scope(scope));
-                let permitted = !is_untrusted_scope(scope);
+                let permitted = !is_untrusted_layer(prov, scope);
                 if permitted {
                     let _ = writeln!(out, "  scope permitted to set it: yes");
                 } else {
                     let _ = writeln!(
                         out,
-                        "  scope permitted to set it: UNTRUSTED (repo/repo-user may only narrow; a relaxation is clamped)"
+                        "  scope permitted to set it: UNTRUSTED (repo, repo-user and an unenrolled workspace-file revision may only narrow; a relaxation is clamped)"
                     );
                 }
                 if scope.is_database() {
@@ -1027,6 +1154,7 @@ fn format_scope(scope: config_core::Scope) -> &'static str {
         config_core::Scope::System => "system",
         config_core::Scope::DbOrg => "db-org",
         config_core::Scope::DbTeam => "db-team",
+        config_core::Scope::WorkspaceFile => "workspace-file",
         config_core::Scope::User => "user",
         config_core::Scope::DbWorkspace => "db-workspace",
         config_core::Scope::Repo => "repo",

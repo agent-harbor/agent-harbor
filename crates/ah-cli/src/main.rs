@@ -493,8 +493,16 @@ async fn run() -> Result<()> {
             show_origin,
             user,
             explain_security,
+            explain,
         }) => {
-            if explain_security {
+            if explain && subcommand.is_none() {
+                ah_cli::config_commands::explain(
+                    key.as_deref(),
+                    cli.repo.clone(),
+                    cli.config.as_deref(),
+                )
+                .await
+            } else if explain_security {
                 ah_cli::config_commands::explain_security(cli.repo.clone(), cli.config.as_deref())
                     .await
             } else {

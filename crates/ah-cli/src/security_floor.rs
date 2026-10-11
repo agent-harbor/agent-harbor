@@ -67,8 +67,10 @@ fn history_for(
     };
     changes
         .iter()
+        // The tier is the loaded LAYER's, not the scope's: a workspace file is
+        // trusted only at its enrolled revision (`Provenance::trust_tier`).
         .filter_map(|(scope, value)| {
-            security_value_from_json(key, value).map(|v| (scope.policy_scope_ref(), v))
+            security_value_from_json(key, value).map(|v| (provenance.policy_scope_ref(*scope), v))
         })
         .collect()
 }
@@ -159,14 +161,14 @@ pub fn credential_storage_request_from_provenance(
             value
                 .as_str()
                 .and_then(CredentialStorageMode::from_id)
-                .map(|mode| (scope.policy_scope_ref(), mode))
+                .map(|mode| (provenance.policy_scope_ref(*scope), mode))
         });
     let acknowledged_by = provenance
         .changes
         .get(PLAINTEXT_ACKNOWLEDGED_KEY)
         .and_then(|changes| changes.last())
         .filter(|(_, value)| value.as_bool() == Some(true))
-        .map(|(scope, _)| scope.policy_scope_ref());
+        .map(|(scope, _)| provenance.policy_scope_ref(*scope));
     CredentialStorageRequest {
         mode,
         acknowledged_by,

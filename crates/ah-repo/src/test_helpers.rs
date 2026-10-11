@@ -12,6 +12,8 @@ use std::process::Stdio;
 use tempfile::TempDir;
 use tokio::process::Command;
 
+pub mod multi_repo;
+
 fn git_runtime_config_args() -> [&'static str; 4] {
     ["-c", "gc.auto=0", "-c", "maintenance.auto=false"]
 }

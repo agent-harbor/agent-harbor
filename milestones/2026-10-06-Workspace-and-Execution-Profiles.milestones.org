@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Review the 2026-10-11 revision, then start WA1. WA2 follows; WA2b, WA3 and WA4 can then proceed in parallel.
+  :next_steps: Continue WA1: enrollment and its record (which raises an enrolled workspace-file revision to the configured tier), the catalog API, CLI reconciliation, migration and the DB workspace scope. WA2 follows; WA2b, WA3 and WA4 can then proceed in parallel.
   :last_updated: 2026-10-11
   :current_milestone: WA1
   :executive_summary: Enrolled workspace identity and sources, project materializers, parked-repo session views, shared execution contracts.
@@ -17,8 +17,8 @@
   WA1 and WA2 come first. WA2b, WA3 and WA4 then proceed in parallel: WA4
   needs WA1's catalog, because a profile names an enrolled workspace, and WA2's
   =plan=, because preview returns the dependency closure. WA5-WA8 build on
-  them. All milestones and tests below are planned; no implementation coverage
-  is claimed.
+  them. WA1 is in progress: coverage is claimed only for the deliverables
+  ticked and the tests marked passing; everything else below is planned.
 
   Revised 2026-10-09 after a review against the code. Main changes:
   - *Current state corrected.* The workspace ID hashes the root path, not
@@ -71,7 +71,7 @@
 
 ** WA1: Workspace identity and configuration source
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :complexity: large
    :END:
@@ -81,30 +81,34 @@
     - [ ] Workspace catalog API (create/read/list/enroll) replacing the placeholder handlers; one team per workspace. A migration adds the =uid= column and replaces the global =UNIQUE(name)= on =workspaces= with uniqueness per owning team.
     - [ ] Reconcile the existing =ah workspace create=/=list=/=show= commands, and the =repos=, =delete= and =register= commands =Workspaces.md= specifies but the CLI lacks, with enroll/unenroll.
     - [ ] =ah workspace migrate [--dry-run]= reconciling =tasks.workspace_path=, =sessions.workspace_path=, the integer =workspaces.id= and the free-form string references, with a conflict report and no guessed mappings.
-    - [ ] Root, dedicated (pinned repo/rev/path) and DB-only sources; exactly one selected, with no discovery of siblings' workspace files; =.agents/config.toml= (repo scope) and =.agents/workspace.toml= (workspace scope) kept distinct; source and origin reported by =ah config --explain= and =ah workspace show=.
-    - [ ] A =.ah/config.toml= found on disk is reported as unread and offered for import, never loaded implicitly.
-    - [ ] =Scope::WorkspaceFile= between User and DB team. Its trust tier is carried per loaded layer, because =Scope::trust_tier()= depends on the scope alone: untrusted unless the loaded revision is the enrolled one.
+    - [X] Root, dedicated (pinned repo/rev/path) and DB-only sources; exactly one selected, with no discovery of siblings' workspace files; =.agents/config.toml= (repo scope) and =.agents/workspace.toml= (workspace scope) kept distinct; source and origin reported by =ah config --explain= and =ah workspace show=.
+    - [X] A =.ah/config.toml= found on disk is reported as unread and offered for import, never loaded implicitly.
+    - [X] =Scope::WorkspaceFile= between User and DB team. Its trust tier is carried per loaded layer, because =Scope::trust_tier()= depends on the scope alone: untrusted unless the loaded revision is the enrolled one.
     - [ ] Wire the DB workspace scope into session configuration resolution and client-side DB-layer injection. Today only the extras-defaults endpoint selects it, keyed by the integer =workspaces.id=.
-    - [ ] Fix auto-detection so a member repository's =.ah/= no longer becomes the workspace root (issue 2026-10-09), and correct =Workspaces.md= to match. An unenrolled workspace keeps the path-derived local ID.
+    - [X] Fix auto-detection so a member repository's =.ah/= no longer becomes the workspace root (issue 2026-10-09), and correct =Workspaces.md= to match. An unenrolled workspace keeps the path-derived local ID.
 
 *** Verification
     - test_name: test_workspace_file_scope_precedence_property
       description: Property test in config-core over random layer contents. Workspace-file values beat DB team/org and System, lose to User, DB workspace and every repo layer, and are still bound by pins set below them.
-      status: pending
+      file: crates/config-core/tests/workspace_file_scope_precedence.rs
+      status: passing 2026-10-11
       falsifying_mutation: Placing the scope above User in the =Scope= order turns the test red.
     - test_name: test_workspace_file_scope_trust_tier
       description: Before enrollment the workspace file cannot set keys restricted to configured tiers; at the enrolled revision it can; a checkout of the same source at a different, unenrolled revision is untrusted again. Activating a newly fetched revision is WA6.
-      status: pending
+      file: crates/ah-cli/tests/wa1_workspace_file_trust.rs
+      status: passing 2026-10-11
       negative_control: The same keys in User scope are accepted in all three states.
       falsifying_mutation: Deriving the tier from the scope alone, as =Scope::trust_tier()= does today, accepts the keys at the unenrolled revision.
     - test_name: e2e_wa1_resolution_from_any_working_directory
       description: Real Git fixture with an enrolled root workspace repo, members with their own committed and generated =.ah/= directories, and a nested submodule. =ah workspace show= from every directory yields one root and one ID, and moving the checkout keeps the ID.
-      status: pending
+      file: crates/ah-cli/tests/wa1_workspace_resolution_e2e.rs
+      status: passing 2026-10-11
       vacuity_guard: The fixture asserts each member actually contains =.ah/= before probing.
       negative_control: An unrelated sibling checkout outside the workspace resolves to a different ID.
     - test_name: e2e_wa1_unenrolled_detection_ignores_member_ah_directories
       description: The same fixture without =.ah-workspace=. =ah workspace show= from the root, from inside each member and its =.ah/=, and from the nested submodule reports the fixture root and one path-derived ID. Moving the checkout changes that ID, as specified for unenrolled workspaces.
-      status: pending
+      file: crates/ah-cli/tests/wa1_workspace_resolution_e2e.rs
+      status: passing 2026-10-11
       vacuity_guard: The fixture asserts that no =.ah-workspace= exists and that each member contains =.ah/=.
       falsifying_mutation: Restoring the =.ah/= step of =detect_workspace()= makes each member resolve as its own root.
     - test_name: e2e_wa1_catalog_api_create_read_list
@@ -121,11 +125,13 @@
       negative_control: A value set for another workspace does not appear.
     - test_name: e2e_wa1_source_selection_and_origin_reported
       description: Root, dedicated and DB-only sources each resolve, and =ah config --explain= and =ah workspace show= report source repository, revision, path and origin. With a root source, a member's =.agents/workspace.toml= is not read. The root's =.agents/config.toml= and =.agents/workspace.toml= report different scopes, in a single-repo workspace too.
-      status: pending
+      file: crates/ah-cli/tests/wa1_workspace_resolution_e2e.rs
+      status: passing 2026-10-11
       vacuity_guard: The member's file sets a distinct value that would be visible if it were read.
     - test_name: e2e_wa1_legacy_ah_config_reported_not_loaded
       description: A =.ah/config.toml= in the workspace is reported as unread and offered for import; its values never appear in resolved configuration.
-      status: pending
+      file: crates/ah-cli/tests/wa1_workspace_resolution_e2e.rs
+      status: passing 2026-10-11
       negative_control: After an explicit import the values resolve with the import's origin.
     - test_name: e2e_wa1_migration_reconciles_reference_families
       description: Real local database seeded with path-keyed tasks and sessions, integer-keyed sessions and string references (including an unresolvable path and an ambiguous name). Dry run reports every mapping and conflict and writes nothing; the real run preserves all task and session rows.
@@ -141,7 +147,7 @@
     - =crates/config-core/src/provenance.rs=: =Scope=, =Scope::trust_tier()= (returns =ah_config_types::policy_floor::ConfigScopeTier=); =crates/ah-cli/src/config.rs=: =load_config()= / =load_config_with_injected()=.
     - =crates/ah-rest-server/src/config.rs= (DB workspace merge, =workspace_key=); =crates/ah-rest-server/src/handlers/extras_defaults.rs= (the one production selector of the DB workspace scope).
     - =crates/ah-local-db/migrations/20260921000001_genesis.up.sql= and its PostgreSQL twin (=workspaces= with =UNIQUE(name)=, =tasks.workspace_path=, =sessions.workspace_path=, =sessions.workspace_id=).
-    - =issues/2026-10-09-workspace-detection-treats-a-member-repos-ah-directory-as-a-workspace-root.org=.
+    - The 2026-10-09 detection issue (a member repository's =.ah/= became the workspace root) is fixed; its issue file was removed with the fix.
 
 ** WA2: Materializer protocol, plain Git adapter and conformance suite
    :PROPERTIES:

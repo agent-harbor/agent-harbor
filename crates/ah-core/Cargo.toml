@@ -33,6 +33,7 @@ async-stream = "0.3"
 async-trait = { workspace = true }
 browser-credentials-migration = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
+config-core = { workspace = true }
 dirs = { workspace = true }
 dunce = "1.0"
 ethereum_ssz = { workspace = true }

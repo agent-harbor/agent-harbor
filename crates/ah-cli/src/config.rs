@@ -22,14 +22,17 @@ use ah_config_types::secret_shielding::SecretShieldingConfig;
 use ah_config_types::starting_point::StartingPointConfig;
 use ah_config_types::sudo::SudoConfig;
 use ah_core::task_config::TaskConfig;
+use ah_core::workspace::Workspace;
+use ah_core::workspace_source::{SourceOutcome, WorkspaceSource};
 use ah_fs_snapshots::fs_snapshots_config::FsSnapshotsConfig;
 use ah_logging::logging_config::LoggingConfig;
 use ah_rest_client::network_config::NetworkConfig;
 use ah_tui::tui_config::TuiConfig;
 use anyhow::Result;
-use config_core::{InjectedLayer, load_all_with_injected, paths};
+use config_core::workspace_file::EnrolledSource;
+use config_core::{FileLayerPolicy, InjectedLayer, load_all_with_workspace_file, paths};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Root configuration struct that composes all subsystem configurations.
 /// Uses Serde flattening to merge subsystem configs into the final JSON structure.
@@ -367,6 +370,87 @@ pub struct ConfigResult {
     pub clamped_keys: crate::security_floor::ClampedConsumerKeys,
     /// What the substitution changed in `config.sandbox`.
     pub sandbox_clamp: crate::security_floor::SandboxClampReport,
+    /// The workspace this resolution ran in and its configuration source — the
+    /// one `.agents/workspace.toml` merged at the workspace-file scope, or why
+    /// none was. `None` outside any workspace. Reported by `ah config --explain`
+    /// and `ah workspace show`.
+    pub workspace: Option<WorkspaceResolution>,
+}
+
+/// The workspace a configuration resolution ran in, and its selected
+/// configuration source.
+#[derive(Debug, Clone)]
+pub struct WorkspaceResolution {
+    /// The detected workspace.
+    pub workspace: Workspace,
+    /// Its configuration source, and the layer read from it.
+    pub source: WorkspaceSource,
+}
+
+impl WorkspaceResolution {
+    /// Detect the workspace at `start` and resolve its configuration source,
+    /// judging the loaded revision against `enrolled`.
+    ///
+    /// `enrolled` must come from the workspace's enrollment record, never from a
+    /// file inside the checkout (see `config_core::workspace_file`). Production
+    /// callers use [`Self::detect`], which reads that record; this form exists so
+    /// the trust rule can be exercised against an explicit enrollment.
+    pub fn resolve(start: &Path, enrolled: Option<&EnrolledSource>) -> Option<Self> {
+        let workspace = ah_core::workspace::detect_workspace(start)?;
+        let source = ah_core::workspace_source::resolve_workspace_source(&workspace, enrolled);
+        Some(Self { workspace, source })
+    }
+
+    /// Detect the workspace at `start` and resolve its configuration source
+    /// against the workspace's enrollment record.
+    pub fn detect(start: &Path) -> Option<Self> {
+        let workspace = ah_core::workspace::detect_workspace(start)?;
+        let enrolled = enrollment_record(&workspace);
+        let source =
+            ah_core::workspace_source::resolve_workspace_source(&workspace, enrolled.as_ref());
+        Some(Self { workspace, source })
+    }
+}
+
+/// The enrolled source recorded for `workspace`.
+///
+/// This is the one place configuration resolution learns about enrollment. No
+/// enrollment store exists yet — recording and registering enrollments is a
+/// separate WA1 deliverable — so no workspace has an enrollment record and the
+/// answer is `None`: every workspace-file revision is untrusted, which is what
+/// an unenrolled workspace is. When the store lands, this reads it.
+fn enrollment_record(_workspace: &Workspace) -> Option<EnrolledSource> {
+    None
+}
+
+/// Report, once per process per message, a workspace configuration source
+/// that could not be read.
+///
+/// Standard error for the reason [`config_core::warn_about_unloaded_layers`]
+/// gives: configuration is resolved before logging exists. A source that does
+/// not resolve loads nothing, so a user relying on it has to be told.
+fn warn_about_workspace_source(source: &WorkspaceSource) {
+    use std::io::Write as _;
+    static REPORTED: std::sync::Mutex<Option<std::collections::BTreeSet<String>>> =
+        std::sync::Mutex::new(None);
+    let SourceOutcome::Failed(reason) = &source.outcome else {
+        return;
+    };
+    let message = format!(
+        "warning: the workspace configuration source ({} source, {}) was not loaded: {reason}",
+        source.kind, source.origin
+    );
+    let fresh = {
+        let mut guard = match REPORTED.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.get_or_insert_with(Default::default).insert(message.clone())
+    };
+    if fresh {
+        // A closed stderr must not fail configuration loading.
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    }
 }
 
 /// Load and merge configuration from all sources (system, user, repo, repo-user, env, CLI)
@@ -389,11 +473,35 @@ pub fn load_config(
 /// database-repo vs in-tree-repo conflict is returned in
 /// [`ConfigResult::conflicts`]. `load_config` is the file/env/CLI-only case
 /// (`injected = &[]`), preserved for the many existing callers.
+///
+/// The workspace is detected from `repo_path` when one is given, otherwise from
+/// the process working directory, and its selected source's workspace file is
+/// merged at the workspace-file scope.
 pub fn load_config_with_injected(
     repo_path: Option<&str>,
     cli_config: Option<&str>,
     cli_overrides: Option<&serde_json::Value>,
     injected: &[InjectedLayer],
+) -> Result<ConfigResult> {
+    let start = match repo_path {
+        Some(path) => Some(PathBuf::from(path)),
+        None => std::env::current_dir().ok(),
+    };
+    let workspace = start.as_deref().and_then(WorkspaceResolution::detect);
+    load_config_in_workspace(repo_path, cli_config, cli_overrides, injected, workspace)
+}
+
+/// [`load_config_with_injected`] in an already-resolved workspace.
+///
+/// The one resolution path. The workspace file of the selected source — and only
+/// that source's — is merged at the workspace-file scope, with the trust tier its
+/// loaded revision earned when `workspace` was resolved.
+pub fn load_config_in_workspace(
+    repo_path: Option<&str>,
+    cli_config: Option<&str>,
+    cli_overrides: Option<&serde_json::Value>,
+    injected: &[InjectedLayer],
+    workspace: Option<WorkspaceResolution>,
 ) -> Result<ConfigResult> {
     // Discover configuration file paths
     let repo_path_buf = repo_path.map(PathBuf::from);
@@ -405,8 +513,21 @@ pub fn load_config_with_injected(
         paths.cli_config = Some(PathBuf::from(config_path));
     }
 
-    // Load and merge all configuration layers, including the injected DB layers.
-    let mut resolved = load_all_with_injected(&paths, cli_overrides, injected)?;
+    // The workspace's one configuration source.
+    if let Some(resolution) = &workspace {
+        warn_about_workspace_source(&resolution.source);
+    }
+    let workspace_file = workspace.as_ref().and_then(|resolution| resolution.source.layer());
+
+    // Load and merge all configuration layers, including the injected DB layers
+    // and the workspace file.
+    let mut resolved = load_all_with_workspace_file(
+        &paths,
+        cli_overrides,
+        injected,
+        workspace_file,
+        FileLayerPolicy::IgnoreInvalid,
+    )?;
 
     // Reconcile the `auto-answer` knob's env/CLI surface with its config-file
     // surface. The env var is `AH_AUTO_ANSWER` (and the CLI overlay writes
@@ -477,6 +598,7 @@ pub fn load_config_with_injected(
         layer_errors: resolved.layer_errors,
         clamped_keys,
         sandbox_clamp,
+        workspace,
     })
 }
 
@@ -1204,6 +1326,7 @@ log-level = "debug"  # overrides system
                 show_origin: false,
                 user: false,
                 explain_security: false,
+                explain: false,
             }),
         };
 
@@ -1248,6 +1371,7 @@ log-level = "debug"  # overrides system
                 show_origin: false,
                 user: false,
                 explain_security: false,
+                explain: false,
             }),
         };
 
@@ -1288,6 +1412,7 @@ log-level = "debug"  # overrides system
                 show_origin: false,
                 user: false,
                 explain_security: false,
+                explain: false,
             }),
         };
 
@@ -1330,6 +1455,7 @@ log-level = "debug"  # overrides system
                 show_origin: false,
                 user: false,
                 explain_security: false,
+                explain: false,
             }),
         };
 
@@ -1703,6 +1829,7 @@ editor = "vim"
                 show_origin: false,
                 user: false,
                 explain_security: false,
+                explain: false,
             }),
         };
 
@@ -1776,6 +1903,7 @@ editor = "vim"
                 show_origin: false,
                 user: false,
                 explain_security: false,
+                explain: false,
             }),
         };
 

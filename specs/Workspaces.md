@@ -1,7 +1,7 @@
 ---
 title: Workspaces
 status: Draft
-last_updated: 2026-03-17
+last_updated: 2026-10-11
 ---
 
 # Workspaces
@@ -42,27 +42,41 @@ Key properties:
 
 ## Auto-Detection Algorithm
 
-When Agent Harbor needs to determine the current workspace, it walks up from the current working directory (CWD) using the following ordered rules. The first match wins.
+When Agent Harbor needs to determine the current workspace, it walks up from the current working directory (CWD) using the following ordered rules. The first match wins. Every working directory inside one workspace — its root, any member repository, a member's `.ah/` directory, a submodule nested in a member — resolves to the same root and the same ID.
+
+The upward walk never considers the filesystem root or its direct children, the user's home directory, or the system temporary directory, so unrelated repositories beside them never join a workspace.
 
 ### 1. Explicit marker
 
-If any ancestor of CWD contains an `.ah-workspace` file or directory, that ancestor is the workspace root. This is the strongest signal and overrides all heuristics.
+If any ancestor of CWD contains an `.ah-workspace` file or directory, the nearest such ancestor is the workspace root. This is the strongest signal and overrides all heuristics.
 
-### 2. Implicit AH state
+### 2. Repository grouping: the highest grouping ancestor
 
-If any ancestor of CWD contains an `.ah/` directory (created by prior AH operations), that ancestor is a candidate workspace root. This handles the common case where a user has already run AH commands in the workspace.
+Otherwise, the workspace root is the **highest** ancestor of CWD (CWD included) that groups repositories: it directly contains at least one VCS-root child (identified by markers such as `.git`, `.hg`, `.bzr`, `.fossil`) and either
 
-### 3. Heuristic: top-most VCS parent
+- is itself a VCS root — a workspace repository whose members are checked out inside it, or
+- directly contains at least two VCS roots side by side.
 
-Starting from CWD, find the highest ancestor directory that directly contains at least one VCS-root child (identified by markers such as `.git/`, `.hg/`, `.bzr/`, `.fossil`). This covers the typical multi-repo layout where several repositories sit side by side under a common parent.
+Taking the highest grouping ancestor is what keeps a member repository from becoming its own workspace when it contains a nested repository (a submodule), and keeps every working directory in the workspace on one root. The same rule groups a workspace repository that sits beside other repositories (for example `~/code/project` next to `~/code/other`) into their common parent; an `.ah-workspace` marker at the intended root (rule 1) keeps it separate.
 
-### 4. Single-repo fallback
+### 3. Single-repo fallback
 
-If only a single VCS root is found (no sibling repositories), the VCS root itself is treated as the workspace. No parent directory is promoted.
+If no ancestor groups repositories, the nearest VCS root is the workspace. A lone repository inside an ordinary directory is its own workspace; that directory is not promoted.
 
-### 5. CWD fallback
+### 4. No workspace
 
-If none of the above conditions are met, the current VCS root obtained from the standard [CLI-Repository-Selection](CLI-Repository-Selection.md) algorithm is used as the workspace root. If no VCS root is detected at all, AH reports an error.
+If no VCS root is found at all, there is no workspace and AH reports an error where one is required.
+
+### `.ah/` is not a marker
+
+An `.ah/` directory never selects a workspace root. It is untracked local and runtime state, and every repository that has run AH commands has one (its semantic index, and in some repositories committed recipes), so it marks a member as often as a root. Earlier revisions of this document treated any ancestor containing `.ah/` as a root, which made a member repository with its own `.ah/` resolve as a separate workspace.
+
+### Workspace identity
+
+- An **enrolled** workspace is identified by the `id` its `.ah-workspace` carries: `ws_` followed by a [ULID](https://github.com/ulid/spec) (see [Workspace Repositories → Identity](Workspace-Repositories.md#identity)). It is opaque and does not change when the checkout moves.
+- An **unenrolled** workspace — found by the rules above without an `.ah-workspace` `id` — has no `ws_` ID and no server identity. Local tools identify it by a **path-derived ID**: the first 16 hexadecimal characters of the SHA-256 of the canonical root path. It changes when the checkout moves.
+
+An `.ah-workspace` that does not parse, or whose `id` is not a valid `ws_<ULID>`, is reported by `ah workspace show` and `ah config --explain`; the workspace then falls back to the path-derived ID and selects no configuration source.
 
 ## Explicit Configuration
 
@@ -75,16 +89,22 @@ A workspace can be explicitly configured by placing an `.ah-workspace` file (TOM
 ### `.ah-workspace` format
 
 ```toml
+id = "ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6"      # enrolled identity (optional)
 name = "my-project"
 repos = ["frontend", "backend", "infra"]  # optional, overrides auto-discovery
 server = "https://ah.example.com"         # optional, overrides global config
+
+[source]                                  # optional; default: the root checkout
+kind = "root"                             # "root" | "dedicated" | "db-only"
 ```
 
-| Field    | Type     | Required | Description                                                                 |
-| -------- | -------- | -------- | --------------------------------------------------------------------------- |
-| `name`   | string   | No       | Human-readable workspace name. Defaults to the directory name.              |
-| `repos`  | string[] | No       | Explicit list of repository directory names. When set, only these are used. |
-| `server` | string   | No       | AH server URL for this workspace. Overrides the global `server` setting.    |
+| Field    | Type     | Required | Description                                                                                                                                                              |
+| -------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `id`     | string   | No       | Enrolled workspace identity, `ws_<ULID>`. Absent for an unenrolled workspace.                                                                                            |
+| `name`   | string   | No       | Human-readable workspace name. Defaults to the directory name.                                                                                                           |
+| `repos`  | string[] | No       | Explicit list of repository directory names. When set, only these are used.                                                                                              |
+| `server` | string   | No       | AH server URL for this workspace. Overrides the global `server` setting.                                                                                                 |
+| `source` | table    | No       | The workspace's configuration source; see [Workspace Repositories → Configuration source and precedence](Workspace-Repositories.md#configuration-source-and-precedence). |
 
 When `repos` is specified, AH validates that each listed directory exists and contains a recognized VCS root. Missing or non-VCS directories produce a warning at workspace load time.
 
@@ -132,7 +152,8 @@ Each workspace on a server has exactly one Manager Agent. The Manager Agent is t
 The Manager Agent's external state lives within the workspace's `.ah/` directory:
 
 - `.ah/memory/` — Agent Memory files (Markdown documents capturing decisions, preferences, and project context).
-- `.ah/config.toml` — workspace-level configuration overrides.
+
+Workspace-level configuration does not live in `.ah/`. It is the committed `.agents/workspace.toml` of the workspace's selected configuration source (the workspace-file scope; see [Configuration](Configuration.md)). A legacy `.ah/config.toml` is never loaded: `ah workspace show` and `ah config --explain` report it as unread, and `ah workspace import-legacy-config` imports it explicitly.
 
 The Semantic Index database is stored per repository (in each repo's `.ah/semantic-index.db`), not at the workspace level. Workspace-scoped searches aggregate results from all constituent repository indexes.
 
@@ -168,10 +189,11 @@ A typical multi-repo workspace looks like this:
 
 ```
 my-workspace/
-├── .ah-workspace           # explicit marker (optional)
+├── .ah-workspace           # explicit marker and identity (optional)
+├── .agents/
+│   └── workspace.toml      # workspace configuration (root source; committed)
 ├── .ah/
 │   ├── memory/             # Agent Memory files (markdown)
-│   ├── config.toml         # workspace-level config
 │   └── pending-sync.json   # deferred server registrations (transient)
 ├── frontend/
 │   ├── .git/
@@ -192,14 +214,16 @@ A single-repo workspace collapses to:
 ```
 my-app/
 ├── .git/
+├── .agents/
+│   ├── config.toml         # repo scope
+│   └── workspace.toml      # workspace-file scope (same repo = workspace)
 ├── .ah/
 │   ├── memory/
-│   ├── semantic-index.db   # per-repo index (same repo = workspace)
-│   └── config.toml
+│   └── semantic-index.db   # per-repo index (same repo = workspace)
 └── src/
 ```
 
-In both cases, the `.ah/` directory is the home for all workspace-scoped AH state. It is safe to add `.ah/` to `.gitignore`; AH never requires it to be version-controlled.
+In both cases, the `.ah/` directory is the home for all workspace-scoped AH runtime state, and the member repositories' own `.ah/` directories do not affect detection. It is safe to add `.ah/` to `.gitignore`; AH never requires it to be version-controlled. In a single-repo workspace `.agents/config.toml` (repo scope) and `.agents/workspace.toml` (workspace-file scope) live in the one repository and remain two distinct layers.
 
 ## CLI Commands
 
@@ -221,7 +245,7 @@ ah workspace create /home/user/projects/my-workspace
 
 ### `ah workspace show`
 
-Displays details for the current workspace (resolved via auto-detection or `--workspace`). Output includes name, root path, list of repositories, server registration status, and Manager Agent state.
+Displays details for the current workspace (resolved via auto-detection or `--workspace`). Output includes the root path, the workspace ID and whether it is enrolled or path-derived, the detection method, the configuration source (kind, origin, repository, revision, path, and the workspace file's load outcome and trust tier), any unread legacy `.ah/config.toml`, the name, the list of repositories, and Manager Agent state.
 
 ```bash
 ah workspace show
@@ -233,6 +257,14 @@ Lists all repositories within the current workspace, including their VCS type, c
 
 ```bash
 ah workspace repos
+```
+
+### `ah workspace import-legacy-config`
+
+Imports a legacy `.ah/config.toml` — which no loader reads — into the root configuration source's `.agents/workspace.toml`, then renames the legacy file to `config.toml.imported`. A key the workspace file already sets to a different value is reported by name and nothing is written. Refused when the workspace's configuration source is not the root checkout.
+
+```bash
+ah workspace import-legacy-config [--from <PATH>] [--dry-run]
 ```
 
 ### `ah workspace delete`
@@ -290,7 +322,7 @@ implemented, and the proposal replaces them; see
   path. The enrolled `ws_<ULID>` identity replaces both.
 - **Non-Goals.** "Managing repository cloning" and "a single rooted directory" no
   longer hold once project materialization and dedicated configuration repositories exist.
-- **`.ah/config.toml`.** Never loaded. Shared workspace configuration moves to the
-  committed `.agents/workspace.toml`; `.ah/` stays untracked runtime state.
-- **Auto-detection step 2** selects a member repository that has its own `.ah/`;
-  see [the recorded issue](../issues/2026-10-09-workspace-detection-treats-a-member-repos-ah-directory-as-a-workspace-root.org).
+
+The auto-detection algorithm, workspace identity, `.ah-workspace` format and the
+`.ah/config.toml` treatment above already reflect the implemented part of the
+proposal.

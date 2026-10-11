@@ -19,7 +19,7 @@ use config_core::provenance::Provenance;
 
 use crate::audit::{PublishAuditRecord, PublishAuditSink, PublishDecision};
 use crate::floor::{
-    compose_layered_default_with_floor, layered_default_contributions, ref_identity,
+    compose_layered_default_with_floor_in, layered_default_contributions, ref_identity,
 };
 use crate::market::{PublisherIdentity, Registry};
 use crate::org::OrgContext;
@@ -319,7 +319,7 @@ impl TrustPolicy {
 pub fn effective_default(provenance: &Provenance) -> DefaultSet {
     let per_scope = layered_default_contributions(provenance);
     let store = DirExtraStore::new(extras_store_roots());
-    let composed = compose_layered_default_with_floor(&per_scope, |reference| {
+    let composed = compose_layered_default_with_floor_in(&per_scope, provenance, |reference| {
         store
             .extra_dir(&ref_name(reference))
             .and_then(|dir| load_extra(&dir).ok())
