@@ -78,6 +78,19 @@ jobs:
           SKIP_FUSE_BUILD: 1
           SKIP_CONTROL_CLI_BUILD: 1
 
+      # Every harness above writes its diagnostics to logs/<harness>-<ts>/ and
+      # prints only a one-line summary to stdout. Without this, a failing job
+      # shows "Recipe `test-fuse-mount-cycle` failed with exit code 1" and
+      # nothing about the mount that actually failed — the `pjdfstest` job below
+      # already uploads its logs for exactly this reason.
+      - name: Upload FUSE harness logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuse-harness-logs
+          path: logs/
+          if-no-files-found: warn
+
   pjdfstest:
     name: pjdfstest suite
     needs: fuse-harness
