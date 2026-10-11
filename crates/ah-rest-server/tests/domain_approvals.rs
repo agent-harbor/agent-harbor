@@ -148,6 +148,7 @@ fn task_request(prompt: &str) -> CreateTaskRequest {
         parent_session_id: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     }
 }
 

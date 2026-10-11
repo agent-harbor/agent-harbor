@@ -54,6 +54,7 @@ use ah_domain_types::AgentSoftware;
 
 use crate::common_agent_flags::CommonAgentFlags;
 
+#[cfg(unix)]
 pub(crate) const REVIEW_ACCEPTED_REPORT_FILE_ENV: &str = "AH_REVIEW_ACCEPTED_REPORT_FILE";
 #[cfg(unix)]
 const REVIEW_ACCEPTED_REPORT_STABLE_SECONDS: u64 = 5;
@@ -2202,9 +2203,10 @@ macro_rules! define_agent_launcher {
             /// `auto` for a direct agent launcher keeps the foreground, and
             /// detaching is an explicit request. The reason is in
             /// `crate::common_agent_flags::AGENT_LAUNCHER_RATIONALE`: Agent
-            /// Harbor launches agents *by invoking this command* inside a shell
-            /// it has marked `IN_AGENT_SHELL`, so that signal cannot also mean
-            /// "the caller wants a detached sub-session".
+            /// Harbor launches agents *by invoking this command* (the daemon's
+            /// executor, for every session it starts) in an environment that
+            /// may carry `IN_AGENT_SHELL`, so that signal cannot also mean "the
+            /// caller wants a detached sub-session".
             #[command(flatten)]
             pub detach: crate::common_agent_flags::DetachFlags,
 

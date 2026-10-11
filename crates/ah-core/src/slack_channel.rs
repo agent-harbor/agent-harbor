@@ -179,18 +179,29 @@ impl CommunicationChannel for SlackChannel {
 
         tokio::task::block_in_place(|| {
             rt.block_on(async {
+                // A transport failure, a 5xx and a 429 (rate limited) may
+                // succeed later; any other refusal repeats. See
+                // <https://api.slack.com/messaging/webhooks#handling_errors>
+                // and <https://api.slack.com/apis/rate-limits>.
                 let resp = client.post(&url).json(&payload).send().await.map_err(|e| {
-                    ChannelError::DeliveryFailed(format!("Slack webhook request failed: {e}"))
+                    ChannelError::Unavailable(format!("Slack webhook request failed: {e}"))
                 })?;
 
-                if resp.status().is_success() {
+                let status = resp.status();
+                if status.is_success() {
                     Ok(msg_id)
                 } else {
-                    Err(ChannelError::DeliveryFailed(format!(
+                    let message = format!(
                         "Slack webhook returned {}: {}",
-                        resp.status(),
+                        status,
                         resp.text().await.unwrap_or_default()
-                    )))
+                    );
+                    if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+                    {
+                        Err(ChannelError::Unavailable(message))
+                    } else {
+                        Err(ChannelError::DeliveryFailed(message))
+                    }
                 }
             })
         })

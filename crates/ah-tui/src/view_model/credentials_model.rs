@@ -300,10 +300,7 @@ pub fn credential_kind_label(kind: CredentialKind) -> String {
 
 /// Display label for one executor lineage (a shared kind has no executor id).
 pub fn executor_label(entry: &ExecutorHealthEntry) -> String {
-    entry
-        .executor
-        .clone()
-        .unwrap_or_else(|| SHARED_EXECUTOR_LABEL.to_string())
+    entry.executor.clone().unwrap_or_else(|| SHARED_EXECUTOR_LABEL.to_string())
 }
 
 /// A human label for a 2FA factor kind.
@@ -404,8 +401,9 @@ pub fn recommend_action(credential: &CredentialHealthView) -> RecommendedAction 
         RefreshUrgency::ReactiveInvalidation => RecommendedAction {
             action: RecommendedActionKind::Refresh,
             label: "Refresh now".to_string(),
-            reason: "A 401/403 was observed for this credential — re-run the login flow to recover."
-                .to_string(),
+            reason:
+                "A 401/403 was observed for this credential — re-run the login flow to recover."
+                    .to_string(),
         },
         RefreshUrgency::ExpiryReLogin => RecommendedAction {
             action: RecommendedActionKind::Refresh,
@@ -489,10 +487,7 @@ pub fn group_credentials_by_agent(
 ) -> HashMap<String, Vec<CredentialHealthView>> {
     let mut groups: HashMap<String, Vec<CredentialHealthView>> = HashMap::new();
     for credential in credentials {
-        groups
-            .entry(credential.agent.clone())
-            .or_default()
-            .push(credential.clone());
+        groups.entry(credential.agent.clone()).or_default().push(credential.clone());
     }
     groups
 }
@@ -506,8 +501,16 @@ pub fn group_credentials_by_agent(
 /// cell should ever contain such bytes. Used by the security-invariant test.
 /// (Twin of `SECRET_FIELD_PATTERN` in credentials-vm.ts.)
 pub const SECRET_FIELD_PATTERN: &[&str] = &[
-    "secret", "token", "cookie", "seed", "password", "access_key", "access-key", "sealed",
-    "api_key", "apikey",
+    "secret",
+    "token",
+    "cookie",
+    "seed",
+    "password",
+    "access_key",
+    "access-key",
+    "sealed",
+    "api_key",
+    "apikey",
 ];
 
 // =============================================================================
@@ -575,10 +578,7 @@ impl CredentialsScreenModel {
         factors_by_credential: HashMap<String, Vec<FactorView>>,
         now: DateTime<Utc>,
     ) -> Self {
-        let credentials = credentials
-            .iter()
-            .map(|c| to_credential_render_model(c, now))
-            .collect();
+        let credentials = credentials.iter().map(|c| to_credential_render_model(c, now)).collect();
         Self {
             credentials,
             factors_by_credential,
@@ -622,8 +622,7 @@ impl CredentialsScreenModel {
 
     /// The focused executor row within the focused card, if any.
     pub fn selected_executor(&self) -> Option<&ExecutorRenderRow> {
-        self.selected_credential()
-            .and_then(|c| c.executors.get(self.selected_executor))
+        self.selected_credential().and_then(|c| c.executors.get(self.selected_executor))
     }
 
     /// Move the credential selection down (clamped), resetting the executor row.
@@ -763,10 +762,19 @@ mod tests {
 
     #[test]
     fn expiry_and_refresh_formatting_matches_webui() {
-        assert_eq!(format_expiry(Some(now() + chrono::Duration::hours(2)), now()), "in 2h");
-        assert_eq!(format_expiry(Some(now() - chrono::Duration::hours(1)), now()), "Expired");
+        assert_eq!(
+            format_expiry(Some(now() + chrono::Duration::hours(2)), now()),
+            "in 2h"
+        );
+        assert_eq!(
+            format_expiry(Some(now() - chrono::Duration::hours(1)), now()),
+            "Expired"
+        );
         assert_eq!(format_expiry(None, now()), "—");
-        assert_eq!(format_last_refresh(Some(now() - chrono::Duration::minutes(30)), now()), "30m ago");
+        assert_eq!(
+            format_last_refresh(Some(now() - chrono::Duration::minutes(30)), now()),
+            "30m ago"
+        );
         assert_eq!(format_last_refresh(None, now()), "Never");
     }
 

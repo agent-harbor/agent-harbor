@@ -112,7 +112,7 @@ fn terminate_for_broken_stdout() -> ! {
 ///
 /// after logging "Runner started" and before it could signal readiness, which
 /// surfaced as `remote_review_projects_only_selected_provenance_into_private_child_store`
-/// failing with "daemon exited during initialisation before signalling
+/// (a test of the since-retired Rust `ah review` loop) failing with "daemon exited during initialisation before signalling
 /// readiness after 5 attempt(s)".
 ///
 /// See `ah_core::async_entrypoint` for the bisection this is based on, its
@@ -392,12 +392,6 @@ async fn run() -> Result<()> {
         // `ah threads` prints thread lists / conversation content to stdout; keep
         // the browser-automation logs quiet so that output stays clean.
         Some(Commands::Threads(_)) => CliLogLevel::Warn,
-        // `ah review step` is the review loop's plumbing: one run makes a few
-        // dozen of these invocations, and each one's start-up INFO lines on the
-        // operator's terminal would bury the run's own output. Warnings and
-        // errors still reach the terminal, as they did when the loop was one
-        // process.
-        Some(Commands::Review(ref args)) if args.is_step() => CliLogLevel::Warn,
         _ => default_level,
     };
     let mut logging_args = config_result.config.logging().to_cli_logging_args();
@@ -727,6 +721,7 @@ async fn run() -> Result<()> {
         Some(Commands::ShellCompletion(_)) => {
             unreachable!("completions handled before config loading")
         }
+        Some(Commands::Autocomplete(ref args)) => ah_cli::autocomplete::run(args, cli.json).await,
         Some(Commands::Repo(args)) => {
             args.run(cli.config.as_deref(), &ah_lib, cli.fs_snapshots).await
         }

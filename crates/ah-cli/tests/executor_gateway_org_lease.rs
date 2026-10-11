@@ -369,6 +369,9 @@ impl Gateway {
                             &local_tenant,
                             Some(database),
                             Some(router),
+                            // This test is about gateway lease ownership, not
+                            // placement, so it registers no assignable host.
+                            None,
                         )
                         .await;
                         outcomes.lock().await.push(match outcome {

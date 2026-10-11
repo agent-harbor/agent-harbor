@@ -48,6 +48,31 @@ per plausible answer, and cancel the ones the reply rules out. Cancelling matter
 more than launching: research that continues down an excluded direction is the
 waste this is meant to avoid.
 
+Do not hand-roll it. Ask the question as an `options` request whose options are the
+answers you would research, and let Agent Harbor run the speculation:
+
+```bash
+ah exec speculate --question "Who is this for?" \
+  --answer solo="Individuals" --answer team="Small teams" --answer family="Families" \
+  --max-concurrent 3 "A habit tracker people keep using"
+# or, for a request you already raised:
+ah exec speculate --feedback <id> "<brief>"
+```
+
+It researches each answer in a workspace of its own, at most `--max-concurrent` at a
+time (the rest wait in a queue and only start if the answer keeps them), records on
+the request which session explores which answer, and when the user replies it
+cancels the sessions the answer ruled out — releasing their workspaces — and drives
+the kept direction on with a narrowed brief that says what was chosen and what was
+ruled out. A queued answer the reply rules out never starts. Read the request's
+`exploration` to see where everything stands; it stays readable after the
+sessions it names are gone.
+
+For a new product, `ah exec design-first "<what they asked for>"` runs the whole
+opening in this order: research facets and the first mockup together, the mockup
+question the moment the mockup exists, prioritization of the features only after
+it, and a plan that keeps the durable design workspace.
+
 The feature map is a living document, so do not agonize over when it first lands.
 Create it before the feedback and edit it, or create it afterwards — either is fine,
 because it will keep changing.
@@ -96,14 +121,26 @@ skill's "visual verification only" rule is for _understanding_ a UI, and does no
 apply here. If the pass refuses — no display, a blank frame, no GUI session — fix
 the cause; never substitute a blank image or a screenshot of something else.
 
-#### Always disclaim a derived mockup
+#### Always mark a derived mockup
 
 A mockup built from someone's own software looks almost right, so every place it
 approximates will read to them as a bug you introduced or a redesign they did not
-ask for. State plainly, on the artifact:
+ask for. Mark every such mockup's attachment as derived, with its disclaimer:
 
-> This is a visual mockup, not a rendering of your actual product. Differences from
-> your real screens are artifacts of the mockup, not proposed changes.
+```json
+"derived": {
+  "disclaimer": "This is a visual mockup, not a rendering of your actual product. Differences from your real screens are artifacts of the mockup, not proposed changes."
+}
+```
+
+The text is fixed — copy it exactly (`DERIVED_MOCKUP_DISCLAIMER` in
+`@agent-harbor/rest-client`); the server refuses the marker with any other text
+or none, and its error tells you the exact text. Every surface then shows the
+disclaimer for you — on the mockup, in the tray, in the editor, in a chat
+message — so do not paint it into the image as well. A mockup that names its
+`sourceCapture` is marked automatically, but mark it anyway, and always mark a
+mockup derived from anything else the user's product is known by (a screenshot
+they sent, your knowledge of it), which nothing can mark for you.
 
 Without it, the feedback you get is about the wrong thing, and you have spent the
 most expensive resource in the loop — a human round trip — on noise.
@@ -140,9 +177,9 @@ poll it. Keep working, and handle the answer when it arrives.
 
 The principle and its reasoning are in
 [`specs/Design-First-Product-Development.md`](../../specs/Design-First-Product-Development.md);
-the feedback subsystem is `specs/Agent-Feedback.md`. Annotation, channel-symmetric
-delivery and the capture pass are built. The enforced disclaimer and pruning
-speculative research are not yet, and are tracked in
-`milestones/2026-10-01-design-first-product-development.milestones.org`. Until they
-land, write the disclaimer into the artifact yourself, and treat the ordering as
-the part that matters most.
+the feedback subsystem is `specs/Agent-Feedback.md`. Everything this skill asks for
+is built: annotation, channel-symmetric delivery, the capture pass, the enforced
+derived-mockup disclaimer, speculative research that prunes on the reply
+(`ah exec speculate`), and the first mockup ahead of prioritization
+(`ah exec design-first`). The delivery record is
+`milestones/2026-10-01-design-first-product-development.milestones.org`.

@@ -17,6 +17,7 @@ fn sample_attachment() -> FeedbackAttachment {
         height: Some(360),
         caption: Some("Preview".to_string()),
         source_capture: None,
+        derived: None,
     }
 }
 
@@ -41,6 +42,7 @@ fn test_feedback_contract_round_trips_all_types() {
             height: None,
             caption: Some("External details".to_string()),
             source_capture: None,
+            derived: None,
         },
     ];
     let context = json!({
@@ -147,6 +149,7 @@ fn test_feedback_contract_round_trips_all_types() {
         },
         origin: None,
         delivery: None,
+        exploration: None,
     };
     let response_json = serde_json::to_value(&response).expect("serialize feedback response");
     assert_eq!(response_json["taskId"], "task-1");
@@ -267,6 +270,7 @@ fn candidate(id: &str) -> FeedbackOption {
             height: Some(800),
             caption: None,
             source_capture: None,
+            derived: None,
         }]),
     }
 }
@@ -313,6 +317,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
         height: Some(720),
         caption: Some("Checkout flow".to_string()),
         source_capture: None,
+        derived: None,
     }];
     let create = CreateFeedbackRequest {
         feedback_type: FeedbackType::Options,
@@ -434,6 +439,7 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
         },
         origin: None,
         delivery: None,
+        exploration: None,
     };
     let recorded_round_trip: FeedbackResponse =
         serde_json::from_value(serde_json::to_value(&recorded).unwrap()).unwrap();
@@ -557,4 +563,551 @@ fn test_an_anchor_is_representable_on_both_the_request_and_the_response() {
     clashing.options.as_mut().unwrap()[2].attachments.as_mut().unwrap()[0].id =
         Some("candidate-a".to_string());
     assert!(clashing.validate_contract().is_err());
+}
+
+/// Append-only log for one test, in the system temp directory. Its path is in
+/// every assertion message, so a failure names the file to open rather than
+/// printing the payloads inline.
+struct ContractLog {
+    path: std::path::PathBuf,
+}
+
+impl ContractLog {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("ah-contract-{name}-{}.log", std::process::id()));
+        std::fs::write(&path, "").expect("create log file");
+        Self { path }
+    }
+
+    fn record(&self, line: impl AsRef<str>) {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.path)
+            .expect("open log file");
+        writeln!(file, "{}", line.as_ref()).expect("write log line");
+    }
+
+    fn hint(&self) -> String {
+        format!("(log: {})", self.path.display())
+    }
+}
+
+/// A derived attachment cannot be serialized without its disclaimer text, and
+/// a payload carrying one without the other fails to deserialize.
+///
+/// The marker is `derived: { disclaimer }`, a single value: the Rust type has
+/// no way to build the marker without the disclaimer, so every derived
+/// attachment written to the wire carries the full text — including one whose
+/// only sign of being derived is the `sourceCapture` it names, which is
+/// derived by definition. Reading goes the other way: on an otherwise valid
+/// attachment, the marker without a disclaimer (`true`, `{}`), a disclaimer
+/// that is empty or reworded so that it drops a half, a disclaimer outside the
+/// marker, and an unknown field beside it are all deserialization errors,
+/// whether the attachment stands alone or sits on a request's option. The
+/// published OpenAPI document offers exactly one disclaimer value. Fails if
+/// the marker is a loose boolean a renderer may ignore.
+///
+/// @tag agent-question
+/// @tag ah-rest-api-contract
+/// @spec specs/Design-First-Product-Development.md
+/// @spec specs/Agent-Feedback.md
+#[test]
+fn test_the_derived_marker_and_its_disclaimer_are_one_field_pair_on_the_wire() {
+    use ah_rest_api_contract::{DERIVED_MOCKUP_DISCLAIMER, DerivedMockup, SourceCapture};
+
+    let log = ContractLog::new("derived-marker-one-field-pair");
+
+    // The disclaimer states both halves the specification requires.
+    assert!(
+        DERIVED_MOCKUP_DISCLAIMER.contains("visual mockup, not a rendering of your actual product"),
+        "the disclaimer must say this is a mockup, not the product"
+    );
+    assert!(
+        DERIVED_MOCKUP_DISCLAIMER.contains("artifacts of the mockup, not proposed changes"),
+        "the disclaimer must say differences are mockup artifacts, not proposals"
+    );
+
+    // --- Writing: a derived attachment always carries its disclaimer. -----
+    let marked = FeedbackAttachment {
+        id: Some("mockup-checkout".to_string()),
+        caption: Some("Proposed checkout".to_string()),
+        derived: Some(DerivedMockup::new()),
+        ..sample_attachment()
+    };
+    let wire = serde_json::to_value(&marked).expect("serialize");
+    log.record(format!("marked={wire}"));
+    assert_eq!(
+        wire["derived"],
+        json!({ "disclaimer": DERIVED_MOCKUP_DISCLAIMER }),
+        "the marker is written with the full disclaimer {}",
+        log.hint()
+    );
+    assert!(
+        wire.get("disclaimer").is_none(),
+        "no loose disclaimer {}",
+        log.hint()
+    );
+
+    // An attachment that names the capture it was built from is derived by
+    // definition: written with the marker although its author never set it.
+    let from_capture = FeedbackAttachment {
+        id: Some("mockup-settings".to_string()),
+        source_capture: Some(SourceCapture {
+            screen: "fixture-settings".to_string(),
+            src: "assets/captures/fixture-settings.png".to_string(),
+        }),
+        ..sample_attachment()
+    };
+    assert_eq!(from_capture.derived, None);
+    assert_eq!(from_capture.derived_mockup(), Some(DerivedMockup::new()));
+    let capture_wire = serde_json::to_value(&from_capture).expect("serialize");
+    log.record(format!("from_capture={capture_wire}"));
+    assert_eq!(
+        capture_wire["derived"]["disclaimer"],
+        DERIVED_MOCKUP_DISCLAIMER,
+        "a capture-derived mockup is written disclaimed {}",
+        log.hint()
+    );
+
+    // ...and an ordinary attachment carries neither.
+    let plain = serde_json::to_value(sample_attachment()).expect("serialize");
+    assert!(plain.get("derived").is_none() && plain.get("disclaimer").is_none());
+
+    // --- Reading: the pair is accepted only whole. ------------------------
+    let read = |value: serde_json::Value| serde_json::from_value::<FeedbackAttachment>(value);
+    let round_trip = read(wire.clone()).expect("the written marker reads back");
+    assert_eq!(round_trip, marked);
+    assert_eq!(
+        round_trip.derived.map(|d| d.disclaimer()),
+        Some(DERIVED_MOCKUP_DISCLAIMER)
+    );
+    let capture_read = read(json!({
+        "type": "image",
+        "src": "assets/mockup-settings.png",
+        "sourceCapture": { "screen": "fixture-settings", "src": "assets/captures/fixture-settings.png" }
+    }))
+    .expect("a capture-derived mockup without the marker reads");
+    assert_eq!(
+        capture_read.derived,
+        Some(DerivedMockup::new()),
+        "reading a sourceCapture implies the marker {}",
+        log.hint()
+    );
+
+    let base = json!({ "id": "mockup-checkout", "type": "image", "src": "assets/checkout.png" });
+    let with = |patch: serde_json::Value| {
+        let mut value = base.clone();
+        for (key, field) in patch.as_object().expect("patch object") {
+            value[key] = field.clone();
+        }
+        value
+    };
+    // The accepted case is the scaffolding every refusal below changes once.
+    read(with(
+        json!({ "derived": { "disclaimer": DERIVED_MOCKUP_DISCLAIMER } }),
+    ))
+    .expect("the whole pair reads");
+
+    let reworded = "This is a visual mockup, not a rendering of your actual product.";
+    let refused = [
+        ("marker as a bare boolean", json!({ "derived": true })),
+        ("marker without its disclaimer", json!({ "derived": {} })),
+        (
+            "empty disclaimer",
+            json!({ "derived": { "disclaimer": "" } }),
+        ),
+        (
+            "disclaimer missing its second half",
+            json!({ "derived": { "disclaimer": reworded } }),
+        ),
+        (
+            "an unknown field beside the disclaimer",
+            json!({ "derived": { "disclaimer": DERIVED_MOCKUP_DISCLAIMER, "hidden": true } }),
+        ),
+        (
+            "disclaimer without the marker",
+            json!({ "disclaimer": DERIVED_MOCKUP_DISCLAIMER }),
+        ),
+        (
+            "disclaimer beside the marker rather than in it",
+            json!({ "derived": {}, "disclaimer": DERIVED_MOCKUP_DISCLAIMER }),
+        ),
+    ];
+    for (label, patch) in refused {
+        let payload = with(patch);
+        let alone = read(payload.clone());
+        log.record(format!("{label}: {payload} -> {alone:?}"));
+        assert!(
+            alone.is_err(),
+            "{label}: an attachment must not deserialize {}",
+            log.hint()
+        );
+
+        // The same attachment on a request's option is refused with the request.
+        let request = serde_json::from_value::<CreateFeedbackRequest>(json!({
+            "type": "options",
+            "question": "Which checkout?",
+            "options": [{ "id": "a", "label": "A", "attachments": [payload] }]
+        }));
+        assert!(
+            request.is_err(),
+            "{label}: the request must not deserialize {}",
+            log.hint()
+        );
+    }
+
+    // A reworded disclaimer is told the exact text to send.
+    let message = read(with(json!({ "derived": { "disclaimer": reworded } })))
+        .expect_err("refused")
+        .to_string();
+    assert!(
+        message.contains(DERIVED_MOCKUP_DISCLAIMER),
+        "the refusal names the disclaimer to send: {message} {}",
+        log.hint()
+    );
+
+    // --- The request names the marker it calls for. -----------------------
+    let request: CreateFeedbackRequest = serde_json::from_value(json!({
+        "type": "options",
+        "question": "Which checkout?",
+        "options": [
+            { "id": "a", "label": "A", "attachments": [base.clone()] },
+            { "id": "b", "label": "B", "attachments": [with(json!({
+                "id": "mockup-b",
+                "derived": { "disclaimer": DERIVED_MOCKUP_DISCLAIMER }
+            }))] }
+        ]
+    }))
+    .expect("request reads");
+    assert_eq!(request.derived_mockup(), Some(DerivedMockup::new()));
+    let undisclaimed: CreateFeedbackRequest = serde_json::from_value(json!({
+        "type": "question",
+        "question": "Which checkout?",
+        "attachments": [base.clone()]
+    }))
+    .expect("request reads");
+    assert_eq!(undisclaimed.derived_mockup(), None);
+
+    // --- The published contract offers exactly one disclaimer. ------------
+    let openapi = serde_json::to_value(ah_rest_api_contract::openapi_schema()).expect("openapi");
+    let schemas = &openapi["components"]["schemas"];
+    assert_eq!(
+        schemas["MockupDisclaimer"]["enum"],
+        json!([DERIVED_MOCKUP_DISCLAIMER]),
+        "{}",
+        log.hint()
+    );
+    assert_eq!(
+        schemas["DerivedMockup"]["required"],
+        json!(["disclaimer"]),
+        "{}",
+        log.hint()
+    );
+    assert!(
+        schemas["FeedbackAttachment"]["properties"]["derived"].is_object(),
+        "{}",
+        log.hint()
+    );
+}
+
+/// A pending feedback request records which candidate answers are under
+/// exploration and which session is exploring each.
+///
+/// The record is a field of the request itself (`exploration`), so it is read
+/// back with the request — from `GET .../feedback/{fid}` — rather than
+/// inferred from whichever sessions happen to be alive. The test builds the
+/// pending variant-comparison request four directions are being explored for,
+/// with the bound holding the fourth in the queue, and reads every answer's
+/// session back off the wire. It then follows the same record through the
+/// answer: the chosen direction is kept, the rest pruned, and the record still
+/// names the session each pruned direction had although those sessions are
+/// gone. Every refusal uses the same scaffolding plus one change: an exploring
+/// answer that names no session (the implicit speculation this field exists to
+/// replace), an answer that is not one of the request's options, a record on a
+/// request that has no options, more exploring answers than the bound, a kept
+/// answer while the request is still pending, a record that keeps a direction
+/// the response excluded, an un-pruned direction, and an unknown field. Fails if
+/// the speculation is implicit in which sessions happen to be running, which is
+/// unreadable the moment one of them exits.
+///
+/// @tag fanout
+/// @tag ah-rest-api-contract
+/// @spec specs/Design-First-Product-Development.md
+/// @spec specs/Agent-Feedback.md
+#[test]
+fn test_a_pending_request_carries_the_set_of_answers_being_explored() {
+    use ah_rest_api_contract::{
+        ExplorationState, ExploredAnswer, FeedbackExploration, MAX_SPECULATIVE_SESSIONS,
+    };
+
+    let log = ContractLog::new("pending-request-carries-exploration");
+    let directions = ["solo", "team", "family", "enterprise"];
+    let options: Vec<FeedbackOption> = directions.iter().map(|id| sample_option(id)).collect();
+    let explored =
+        |state_of: &dyn Fn(&str) -> (Option<String>, ExplorationState)| FeedbackExploration {
+            max_concurrent: 3,
+            answers: directions
+                .iter()
+                .map(|answer| {
+                    let (session_id, state) = state_of(answer);
+                    ExploredAnswer {
+                        answer: answer.to_string(),
+                        session_id,
+                        state,
+                        continuation_id: None,
+                    }
+                })
+                .collect(),
+        };
+    // Three exploring under a bound of three; the fourth waits for a slot.
+    let pending = explored(&|answer| match answer {
+        "enterprise" => (None, ExplorationState::Queued),
+        other => (Some(format!("ses-{other}")), ExplorationState::Exploring),
+    });
+
+    let request = FeedbackResponse {
+        id: "fb-speculate".to_string(),
+        task_id: "task-1".to_string(),
+        session_id: None,
+        feedback_type: FeedbackType::Options,
+        question: "Who is this product for?".to_string(),
+        options: Some(options.clone()),
+        attachments: None,
+        context: None,
+        content_dir: None,
+        status: FeedbackStatus::Pending,
+        delivery_operation_id: None,
+        delivery_operation_state: None,
+        response: None,
+        comment: None,
+        timeout: None,
+        created_at: "2026-10-09T12:00:00Z".to_string(),
+        updated_at: "2026-10-09T12:00:05Z".to_string(),
+        expires_at: None,
+        links: ah_rest_api_contract::FeedbackLinks {
+            self_link: "/api/v1/tasks/task-1/feedback/fb-speculate".to_string(),
+            respond: "/api/v1/tasks/task-1/feedback/fb-speculate/respond".to_string(),
+            content: None,
+        },
+        origin: None,
+        delivery: None,
+        exploration: Some(pending.clone()),
+    };
+
+    // --- The wire carries every answer and the session exploring it. -------
+    let wire = serde_json::to_value(&request).expect("serialize the pending request");
+    log.record(format!("pending={wire}"));
+    assert_eq!(
+        wire["exploration"],
+        json!({
+            "maxConcurrent": 3,
+            "answers": [
+                { "answer": "solo", "sessionId": "ses-solo", "state": "exploring" },
+                { "answer": "team", "sessionId": "ses-team", "state": "exploring" },
+                { "answer": "family", "sessionId": "ses-family", "state": "exploring" },
+                { "answer": "enterprise", "state": "queued" }
+            ]
+        }),
+        "the exploration is part of the request a reader GETs {}",
+        log.hint()
+    );
+    let read: FeedbackResponse = serde_json::from_value(wire).expect("deserialize");
+    assert_eq!(read, request);
+    let exploration = read.exploration.as_ref().expect("the request carries its exploration");
+    exploration
+        .validate_for_request(
+            read.feedback_type,
+            read.options.as_deref(),
+            read.status,
+            read.response.as_ref(),
+        )
+        .expect("a pending exploration of the request's own options is valid");
+    for answer in ["solo", "team", "family"] {
+        assert_eq!(
+            exploration.session_for(answer),
+            Some(format!("ses-{answer}").as_str()),
+            "{}",
+            log.hint()
+        );
+    }
+    assert_eq!(exploration.session_for("enterprise"), None);
+    assert_eq!(exploration.in_state(ExplorationState::Queued).count(), 1);
+
+    // --- After the answer: kept and pruned, sessions still named. ----------
+    // The kept direction's research continues in a session of its own, under
+    // the narrowed brief, and the record names it beside the explorer.
+    let mut answered = explored(&|answer| match answer {
+        "team" => (Some("ses-team".to_string()), ExplorationState::Kept),
+        "enterprise" => (None, ExplorationState::Pruned),
+        other => (Some(format!("ses-{other}")), ExplorationState::Pruned),
+    });
+    answered.answers[1].continuation_id = Some("ses-team-narrowed".to_string());
+    assert_eq!(
+        serde_json::to_value(&answered.answers[1]).unwrap(),
+        json!({
+            "answer": "team",
+            "sessionId": "ses-team",
+            "state": "kept",
+            "continuationId": "ses-team-narrowed"
+        }),
+        "{}",
+        log.hint()
+    );
+    let response = json!({ "selectedOptions": ["team"] });
+    answered
+        .validate_for_request(
+            FeedbackType::Options,
+            Some(&options),
+            FeedbackStatus::Answered,
+            Some(&response),
+        )
+        .expect("the answer keeps the chosen direction and prunes the rest");
+    answered.validate_successor_of(&pending).expect("pruning follows exploring");
+    assert_eq!(
+        answered.session_for("solo"),
+        Some("ses-solo"),
+        "a pruned direction still names the session that explored it {}",
+        log.hint()
+    );
+
+    // --- Refusals: the accepted record plus one change each. ---------------
+    let refuse = |label: &str, result: Result<(), String>, needle: &str| {
+        let error = result.expect_err(label);
+        log.record(format!("{label}: {error}"));
+        assert!(
+            error.contains(needle),
+            "{label}: expected a refusal naming '{needle}', got '{error}' {}",
+            log.hint()
+        );
+    };
+    let pending_check = |record: &FeedbackExploration| {
+        record.validate_for_request(
+            FeedbackType::Options,
+            Some(&options),
+            FeedbackStatus::Pending,
+            None,
+        )
+    };
+
+    let mut implicit = pending.clone();
+    implicit.answers[0].session_id = None;
+    refuse(
+        "an exploring answer without its session",
+        pending_check(&implicit),
+        "names no session",
+    );
+
+    let mut stranger = pending.clone();
+    stranger.answers[1].answer = "pets".to_string();
+    refuse(
+        "an answer that is not an option",
+        pending_check(&stranger),
+        "not one of the request's options",
+    );
+
+    refuse(
+        "a request without options",
+        pending.validate_for_request(FeedbackType::Question, None, FeedbackStatus::Pending, None),
+        "only an options request",
+    );
+
+    let mut unbounded = pending.clone();
+    unbounded.answers[3] = ExploredAnswer {
+        answer: "enterprise".to_string(),
+        session_id: Some("ses-enterprise".to_string()),
+        state: ExplorationState::Exploring,
+        continuation_id: None,
+    };
+    refuse(
+        "more exploring than the bound",
+        pending_check(&unbounded),
+        "above the bound",
+    );
+    let mut zero_bound = pending.clone();
+    zero_bound.max_concurrent = 0;
+    refuse("a zero bound", pending_check(&zero_bound), "maxConcurrent");
+    let mut huge_bound = pending.clone();
+    huge_bound.max_concurrent = MAX_SPECULATIVE_SESSIONS + 1;
+    refuse(
+        "an unbounded bound",
+        pending_check(&huge_bound),
+        "maxConcurrent",
+    );
+
+    refuse(
+        "a kept answer before the answer arrived",
+        pending_check(&answered),
+        "has not been answered",
+    );
+
+    let mut kept_excluded = answered.clone();
+    kept_excluded.answers[0].state = ExplorationState::Kept;
+    refuse(
+        "keeping a direction the response excluded",
+        kept_excluded.validate_for_request(
+            FeedbackType::Options,
+            Some(&options),
+            FeedbackStatus::Answered,
+            Some(&response),
+        ),
+        "excluded it",
+    );
+    refuse(
+        "a still-exploring record on an answered request",
+        pending.validate_for_request(
+            FeedbackType::Options,
+            Some(&options),
+            FeedbackStatus::Answered,
+            Some(&response),
+        ),
+        "after the request was answered",
+    );
+
+    let mut continued_pruned = answered.clone();
+    continued_pruned.answers[0].continuation_id = Some("ses-solo-narrowed".to_string());
+    refuse(
+        "continuing a pruned direction",
+        continued_pruned.validate_shape(),
+        "only a kept answer",
+    );
+
+    let mut revived = answered.clone();
+    revived.answers[0].state = ExplorationState::Exploring;
+    refuse(
+        "reviving a pruned direction",
+        revived.validate_successor_of(&answered),
+        "pruning is final",
+    );
+    let mut forgotten = pending.clone();
+    forgotten.answers.remove(0);
+    refuse(
+        "dropping an explored answer",
+        forgotten.validate_successor_of(&pending),
+        "can only add answers",
+    );
+
+    let mut extra = serde_json::to_value(&pending).expect("serialize");
+    extra["answers"][0]["note"] = json!("free text");
+    assert!(
+        serde_json::from_value::<FeedbackExploration>(extra).is_err(),
+        "an unknown field is refused rather than ignored {}",
+        log.hint()
+    );
+
+    // --- The published contract carries the field. -------------------------
+    let openapi = serde_json::to_value(ah_rest_api_contract::openapi_schema()).expect("openapi");
+    let schemas = &openapi["components"]["schemas"];
+    assert!(
+        schemas["FeedbackResponse"]["properties"]["exploration"].is_object(),
+        "{}",
+        log.hint()
+    );
+    assert_eq!(
+        schemas["ExplorationState"]["enum"],
+        json!(["queued", "exploring", "kept", "pruned"]),
+        "{}",
+        log.hint()
+    );
 }

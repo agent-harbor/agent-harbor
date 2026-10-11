@@ -558,3 +558,74 @@ async fn concurrent_notification_migrations_wait_and_both_succeed() {
     );
     log.record("two blocked startup migrations serialized and both reached current schema");
 }
+
+/// Re-running the migrations over an ALREADY-MIGRATED database waits for a
+/// writer that holds the lock, rather than failing at once with
+/// `SQLITE_BUSY`.
+///
+/// This is the case every producer that opens the daemon's own ledger is in:
+/// `ah review` (and any CLI command publishing to a supervisor) calls
+/// `NotificationStore::open_at_url` against a `daemon.sqlite` the running
+/// daemon writes to constantly. The migration lock used to be taken with
+/// `CREATE TABLE IF NOT EXISTS …; INSERT …` as the transaction's first
+/// statements — and on a database where the lock table already exists, the
+/// `CREATE` only READS the schema. The transaction then held a read snapshot
+/// and had to promote it for the `INSERT`, which SQLite refuses immediately
+/// while another connection holds the write lock (or has committed since the
+/// snapshot), without consulting the busy handler
+/// (<https://www.sqlite.org/isolation.html>, "BEGIN DEFERRED"). The producer
+/// logged "could not open the notification store … database is locked" and
+/// published nothing — a review run that finished with no `session.finished`.
+///
+/// The blocker here writes to a DIFFERENT table, as the daemon does: what is
+/// contended is the database's single writer lock, not the migration-lock row.
+#[tokio::test]
+async fn migrations_over_a_current_database_wait_for_an_unrelated_writer() {
+    let mut log = TestLog::new("notification-migration-unrelated-writer");
+    let temp = tempfile::tempdir().expect("create notification migration tempdir");
+    let path = temp.path().join("busy-ledger.sqlite");
+    let pool = open_pool(&path).await;
+    NotificationStore::new(pool.clone())
+        .run_migrations()
+        .await
+        .expect("bring the database to the current schema first");
+    pool.execute("CREATE TABLE daemon_owned (id INTEGER PRIMARY KEY, value TEXT)")
+        .await
+        .expect("create a table standing in for the daemon's own");
+
+    // The daemon: a writer holding the database's write lock across the
+    // moment the producer opens its store.
+    let mut blocker = pool.acquire().await.expect("acquire the blocking connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *blocker)
+        .await
+        .expect("take the SQLite write lock");
+    sqlx::query("INSERT INTO daemon_owned (value) VALUES ('in flight')")
+        .execute(&mut *blocker)
+        .await
+        .expect("stage the daemon's write");
+    log.record("held the write lock with an unrelated uncommitted write");
+
+    // The producer, on a pool of its own as `open_at_url` builds one.
+    let url = format!("sqlite:{}", path.display());
+    let producer = tokio::spawn(async move { NotificationStore::open_at_url(&url).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    sqlx::query("COMMIT")
+        .execute(&mut *blocker)
+        .await
+        .expect("release the write lock");
+    drop(blocker);
+
+    let opened = producer.await.expect("producer task panicked");
+    if let Err(error) = &opened {
+        log.record(format!("open_at_url failed: {error:#}"));
+    }
+    let store = opened.unwrap_or_else(|error| {
+        panic!(
+            "opening the notification store over a database another connection was writing \
+             must wait for the writer (busy_timeout), not fail: {error}"
+        )
+    });
+    assert_current_schema(store.pool()).await;
+    log.record("the producer waited for the writer and opened a current store");
+}

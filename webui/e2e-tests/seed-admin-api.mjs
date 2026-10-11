@@ -6,7 +6,7 @@
 /**
  * Seed the throwaway admin/portal database used by the E2E suite.
  *
- * The admin + portal backend (`crates/ah-admin-api`, binary `ah-admin-api`) is
+ * The admin + portal backend (`platform/crates/ah-admin-api`, binary `ah-admin-api`) is
  * started by start-servers.sh against an empty SQLite file, so every fixture
  * the specs operate on has to be created here. Seeding goes through the REAL
  * admin REST API rather than raw SQL: that way the fixture data is produced by

@@ -124,6 +124,124 @@ pub fn validate_optional_task_executor(
     }
 }
 
+/// Refuse a [`SubSessionLaunchEnvelope`] the server would have to guess about:
+/// an unknown launcher flag, a value that is not one of the documented
+/// spellings, or a value that could be read as a flag of its own.
+///
+/// Every value the envelope carries ends up on a launcher's command line or in
+/// its environment on the host that runs the sub-sessions, so the rules are
+/// the same wherever an envelope comes from — a create-task request, or the
+/// task row the daemon stored it on and reads back at launch time.
+pub fn validate_sub_session_launch_envelope(
+    envelope: &SubSessionLaunchEnvelope,
+) -> Result<(), String> {
+    for flag in &envelope.launcher_flags {
+        if !SubSessionLaunchEnvelope::ACCEPTED_LAUNCHER_FLAGS.contains(&flag.as_str()) {
+            return Err(format!(
+                "subSessionLaunch.launcherFlags accepts only {:?}, not {flag:?}",
+                SubSessionLaunchEnvelope::ACCEPTED_LAUNCHER_FLAGS
+            ));
+        }
+    }
+    if let Some(home) = envelope.home_isolation.as_deref() {
+        if home != "isolated" && home != "host" {
+            return Err(format!(
+                "subSessionLaunch.homeIsolation must be `isolated` or `host`, not {home:?}"
+            ));
+        }
+    }
+    if let Some(kind) = envelope.sandbox_type.as_deref() {
+        if !SubSessionLaunchEnvelope::ACCEPTED_SANDBOX_TYPES.contains(&kind) {
+            return Err(format!(
+                "subSessionLaunch.sandboxType must be one of {:?}, not {kind:?}",
+                SubSessionLaunchEnvelope::ACCEPTED_SANDBOX_TYPES
+            ));
+        }
+    }
+    let values = [
+        ("vmOrchestrator", envelope.vm_orchestrator.as_deref()),
+        ("vmGuestOs", envelope.vm_guest_os.as_deref()),
+        ("vmName", envelope.vm_name.as_deref()),
+        ("startingPoint", envelope.starting_point.as_deref()),
+        ("account", envelope.account.as_deref()),
+    ];
+    for (name, value) in values {
+        if let Some(value) = value {
+            validate_launch_value(name, value)?;
+        }
+    }
+    if let Some(supervisor) = &envelope.supervisor {
+        validate_supervisor_session_id(&supervisor.session_id)?;
+        if let Some(database) = supervisor.database.as_deref() {
+            validate_supervisor_database(database)?;
+        }
+    }
+    for (slot, assignment) in &envelope.slots {
+        validate_launch_value("slots", slot)?;
+        if let Some(account) = assignment.account.as_deref() {
+            validate_launch_value("slots.account", account)?;
+        }
+        for file in &assignment.collect_output_files {
+            validate_collect_output_file(slot, file)?;
+        }
+    }
+    Ok(())
+}
+
+/// A plain launcher-flag VALUE: non-blank, not readable as a flag of its own,
+/// no control characters.
+pub fn validate_launch_value(name: &str, value: &str) -> Result<(), String> {
+    if value.trim().is_empty() || value.starts_with('-') || value.chars().any(char::is_control) {
+        return Err(format!(
+            "subSessionLaunch.{name} must be a plain value, not {value:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// `subSessionLaunch.supervisor.sessionId` — handed to a launcher as
+/// `AH_SUPERVISOR_SESSION_ID`, so a session id's own charset and nothing else.
+pub fn validate_supervisor_session_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 200
+        || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "subSessionLaunch.supervisor.sessionId must be a session id, not {id:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// `subSessionLaunch.supervisor.database` — handed to a launcher as
+/// `AH_SUPERVISOR_DAEMON_DB_PATH`: an absolute path with no control characters.
+pub fn validate_supervisor_database(database: &str) -> Result<(), String> {
+    if !std::path::Path::new(database).is_absolute() || database.chars().any(char::is_control) {
+        return Err(format!(
+            "subSessionLaunch.supervisor.database must be an absolute path, not {database:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// One `--collect-output-file` of a slot: a relative path inside the
+/// workspace that cannot be read as a flag and carries no control characters.
+pub fn validate_collect_output_file(slot: &str, file: &str) -> Result<(), String> {
+    if file.trim().is_empty()
+        || file.starts_with('-')
+        || file.chars().any(char::is_control)
+        || std::path::Path::new(file).is_absolute()
+        || file.starts_with('\\')
+        || file.split(['/', '\\']).any(|part| part == "..")
+    {
+        return Err(format!(
+            "subSessionLaunch.slots.{slot}.collectOutputFiles must be relative paths inside the \
+             workspace, not {file:?}"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +304,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
@@ -246,6 +365,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         };
 
         assert!(validate_create_task_request(&request).is_err());
@@ -355,6 +475,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -653,6 +774,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
@@ -928,5 +1050,41 @@ mod tests {
         assert!(!response_json.contains("secretShielding"));
         assert!(!response_json.contains("super-secret-literal-value"));
         assert!(!response_json.contains("DATABASE_URL"));
+    }
+
+    /// The envelope gaps a launcher would otherwise have had to guess about:
+    /// a `collectOutputFiles` entry readable as a flag or carrying a control
+    /// character, and a `sandboxType` no launcher documents. The legitimate
+    /// spellings stay accepted.
+    #[test]
+    fn a_launch_envelope_refuses_flag_shaped_output_files_and_unknown_sandbox_types() {
+        let refused = [
+            serde_json::json!({ "slots": { "a": { "collectOutputFiles": ["-o/etc/x"] } } }),
+            serde_json::json!({ "slots": { "a": { "collectOutputFiles": ["--prompt-file=x"] } } }),
+            serde_json::json!({ "slots": { "a": { "collectOutputFiles": ["out\nfile"] } } }),
+            serde_json::json!({ "slots": { "a": { "collectOutputFiles": ["out\u{0}.json"] } } }),
+            serde_json::json!({ "slots": { "a": { "collectOutputFiles": ["\\server\\x"] } } }),
+            serde_json::json!({ "sandbox": true, "sandboxType": "none" }),
+            serde_json::json!({ "sandbox": true, "sandboxType": "--no-sandbox" }),
+            serde_json::json!({ "sandbox": true, "sandboxType": "Local" }),
+            serde_json::json!({ "supervisor": { "sessionId": "s", "database": "/db\n.sqlite" } }),
+        ];
+        for value in refused {
+            let envelope: SubSessionLaunchEnvelope =
+                serde_json::from_value(value.clone()).expect("well-formed JSON");
+            assert!(
+                validate_sub_session_launch_envelope(&envelope).is_err(),
+                "{value} must be refused"
+            );
+        }
+        for kind in SubSessionLaunchEnvelope::ACCEPTED_SANDBOX_TYPES {
+            let envelope: SubSessionLaunchEnvelope = serde_json::from_value(serde_json::json!({
+                "sandbox": true,
+                "sandboxType": kind,
+                "slots": { "a": { "collectOutputFiles": ["target/ah-review/run/out.json"] } }
+            }))
+            .expect("well-formed JSON");
+            assert_eq!(validate_sub_session_launch_envelope(&envelope), Ok(()));
+        }
     }
 }

@@ -162,9 +162,18 @@ fn test_tui_credentials_screen_renders_matrix() {
     let text = buffer_text(&buffer);
 
     // ---- Screen chrome + every account renders -------------------------------
-    assert!(text.contains("Credentials"), "screen title missing:\n{text}");
-    assert!(text.contains("work@anthropic"), "claude account missing:\n{text}");
-    assert!(text.contains("team@openai"), "codex account missing:\n{text}");
+    assert!(
+        text.contains("Credentials"),
+        "screen title missing:\n{text}"
+    );
+    assert!(
+        text.contains("work@anthropic"),
+        "claude account missing:\n{text}"
+    );
+    assert!(
+        text.contains("team@openai"),
+        "codex account missing:\n{text}"
+    );
     assert!(text.contains("ci@xai"), "xai account missing:\n{text}");
 
     // ---- Per-executor matrix: column header + executor rows ------------------
@@ -181,9 +190,15 @@ fn test_tui_credentials_screen_renders_matrix() {
     );
 
     // ---- Urgency labels (per-executor, reactive-first) -----------------------
-    assert!(text.contains("Re-login soon"), "expiry-re-login urgency missing");
+    assert!(
+        text.contains("Re-login soon"),
+        "expiry-re-login urgency missing"
+    );
     assert!(text.contains("Needs attention"), "reactive urgency missing");
-    assert!(text.contains("Rotation due"), "rotation-due urgency missing");
+    assert!(
+        text.contains("Rotation due"),
+        "rotation-due urgency missing"
+    );
     assert!(text.contains("Healthy"), "healthy urgency missing");
 
     // ---- Expiry + last-refresh columns ---------------------------------------
@@ -197,10 +212,15 @@ fn test_tui_credentials_screen_renders_matrix() {
         text.contains("Reset recommended"),
         "reset recommendation banner missing:\n{text}"
     );
-    assert!(text.contains("Refresh now"), "refresh-now recommendation missing");
+    assert!(
+        text.contains("Refresh now"),
+        "refresh-now recommendation missing"
+    );
     assert!(text.contains("Rotate"), "rotate recommendation missing");
     // Footer advertises the three key actions.
-    assert!(text.contains("Refresh now") && text.contains("2FA enroll") && text.contains("Use reset"));
+    assert!(
+        text.contains("Refresh now") && text.contains("2FA enroll") && text.contains("Use reset")
+    );
 
     // ---- Urgency coloring: the critical row carries the theme error color ----
     let theme = Theme::default();
@@ -223,11 +243,11 @@ fn test_tui_credentials_screen_renders_matrix() {
     // "token"/"cookie" themselves, which legitimately appear in kind labels
     // like "Long-lived token" / "Browser session".)
     let secret_value_sentinels = [
-        "sk-ant-",      // Anthropic key prefix
-        "ghp_",         // GitHub PAT prefix
-        "Bearer ",      // bearer header
-        "eyJ",          // JWT prefix
-        "sessionid=",   // cookie assignment
+        "sk-ant-",    // Anthropic key prefix
+        "ghp_",       // GitHub PAT prefix
+        "Bearer ",    // bearer header
+        "eyJ",        // JWT prefix
+        "sessionid=", // cookie assignment
         "BEGIN PRIVATE",
     ];
     for sentinel in secret_value_sentinels {

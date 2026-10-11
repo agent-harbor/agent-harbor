@@ -38,7 +38,7 @@ use anyhow::{Context, Result};
 use loop_modes_e2e::proxy::{LlmProxy, UpstreamRequest, read_request_log};
 use tempfile::TempDir;
 
-use crate::ah_binary_path;
+use crate::{OwnedDaemon, ah_binary_path};
 
 /// The account name the credential fixture stores.
 pub const ACCOUNT: &str = "review-cleanup-account";
@@ -154,6 +154,15 @@ fn write_test_log(test_name: &str, behavior: &str, output: &Output) -> Result<Pa
     Ok(path)
 }
 
+/// Keep the run's daemon log — which is also where `ah review`'s own warnings
+/// go, since the namespace points `AH_LOG_FILE` at it — beside the test log,
+/// before the fenced home it lives in is deleted: `<log>.daemon.log`.
+fn keep_daemon_log(daemon: &OwnedDaemon, log: &Path) {
+    let mut kept = log.as_os_str().to_os_string();
+    kept.push(".daemon.log");
+    let _ = fs::copy(daemon.daemon().log_file(), PathBuf::from(kept));
+}
+
 /// `path (N bytes)`, the one phrase every failure here ends with so a reader
 /// can open the full log instead of having it pasted into their context.
 pub fn log_hint(path: &Path) -> String {
@@ -176,6 +185,10 @@ pub fn collect_files(root: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
 }
 
 pub struct ReviewCommandResult {
+    /// The run's own daemon (dropped first: stopped before its home goes).
+    /// `ah review` runs as a workflow task on it, and it launches the
+    /// reviewers.
+    pub daemon: OwnedDaemon,
     /// Kept named (not `_repo`) because the success case reads real git history
     /// out of it to prove the agent's Bash tool actually ran.
     pub repo: TempDir,
@@ -194,7 +207,7 @@ pub struct ReviewCommandResult {
     pub output: Output,
     pub log: PathBuf,
     /// The run's id, which IS its run directory's name
-    /// (`crates/ah-cli/src/review/machinery.rs`'s `review_run_id`). Carried so a caller
+    /// (`crates/ah-cli/src/review/invocation.rs`'s `review_run_id`). Carried so a caller
     /// does not re-derive it and get it subtly wrong.
     pub run_id: String,
     /// The ledger this run registered its sessions in.
@@ -229,10 +242,11 @@ pub struct ReviewCommandResult {
 /// that somehow escaped the mock would reach a live endpoint carrying a
 /// deliberately invalid bearer.
 fn apply_mock_provider_env(command: &mut Command, proxy_root: &str, agent_home: &Path) {
-    // The one load-bearing override. It survives all three hops of the review
-    // chain: `ah review` never strips it (it is absent from
-    // `REVIEW_CREDENTIAL_ENV_VARS`), and the recorder re-exports it as the first
-    // entry of its Claude allowlist (`agent_launchers.rs:342`).
+    // The one load-bearing override. It survives every hop of the review
+    // chain: `ah review` hands it to the daemon it starts (the reviewer's
+    // launcher inherits the daemon's environment, and no credential scrub
+    // treats a base URL as a credential), and the recorder re-exports it as
+    // the first entry of its Claude allowlist (`agent_launchers.rs`).
     command.env("ANTHROPIC_BASE_URL", proxy_root);
 
     // REMOVE — never REPLACE — every credential alias Claude Code accepts.
@@ -373,32 +387,13 @@ pub struct ReviewRunOptions<'a> {
     /// `tests/review_parentage_shape.rs::test_an_in_place_review_registers_its_children_too`
     /// is what keeps that true.
     pub working_copy: &'a str,
-    /// The run directory to pass as `--output-dir`, overriding the one this
-    /// harness would compose under its own output root.
+    /// A project review loop (`loops/review-fan-out.mjs`) to run in place of
+    /// the shipped one, from an ah-lib overlay named on the command line.
     ///
-    /// ## Why a seam that names the run directory exists
-    ///
-    /// `ReviewRecordingDaemonGuard::new` can genuinely fail, and M3 recorded
-    /// that it could not prove what happens to the children a run has already
-    /// registered when it does — because there was no way to name the run
-    /// directory from a test, and the failure is a property of that directory.
-    /// `ReviewCleanupRoot::open` opens the run directory with
-    /// `O_RDONLY|O_DIRECTORY|O_NOFOLLOW`, so a run directory that
-    /// `create_dir_all` accepts and that open refuses is exactly a **symlink to
-    /// a directory**. Naming one is all this seam is for.
-    ///
-    /// M3 predicted `ELOOP` for that open. The errno is actually `ENOTDIR`,
-    /// measured: with both flags set Linux rejects the symlink for not being a
-    /// directory before it reaches the `O_NOFOLLOW` check, and only
-    /// `O_NOFOLLOW` alone gives `ELOOP`. Nothing here asserts on the errno —
-    /// the case asserts that the *run* failed and that the message names the
-    /// run directory — precisely so that this distinction cannot decide
-    /// whether a settlement is covered.
-    ///
-    /// `None` keeps the harness's own composition, which is what every other
-    /// case uses. When it is `Some`, `run_dir_name` must still be the
-    /// directory's final component, because that component **is** the run id.
-    pub run_dir: Option<&'a Path>,
+    /// The seam for a run that fails AFTER it registered its children and
+    /// BEFORE the loop launched anyone: a loop that throws at once. `None`
+    /// runs the shipped loop, which is what every other case uses.
+    pub project_loop: Option<&'a str>,
 }
 
 /// Start `ah review` once, for real, against the mocked provider.
@@ -427,23 +422,21 @@ pub fn spawn_review_command(options: &ReviewRunOptions<'_>) -> Result<RunningRev
         !options.reviewers.is_empty(),
         "a review run needs at least one reviewer"
     );
-    let run_dir = match options.run_dir {
-        Some(named) => {
-            anyhow::ensure!(
-                named.file_name().map(|name| name == options.run_dir_name).unwrap_or(false),
-                "run_dir {} must end in run_dir_name {} — that component IS the run id",
-                named.display(),
-                options.run_dir_name
-            );
-            named.to_path_buf()
-        }
-        None => output_root.path().join(options.run_dir_name),
-    };
+    let run_dir = output_root.path().join(options.run_dir_name);
     let report_file = run_dir.join(format!("ah-review-{}.json", options.reviewers[0]));
     let ledger = caller_home.path().join("daemon.sqlite");
     let reviewers = options.reviewers.join(",");
     let jobs = options.jobs.max(1).to_string();
     let mut command = Command::new(ah_binary_path());
+    if let Some(source) = options.project_loop {
+        // Outside the reviewed tree, and named on the command line: the
+        // operator's own overlay, which runs without further consent.
+        let overlay = output_root.path().join("ah-lib-overlay");
+        fs::create_dir_all(overlay.join("loops")).context("create the loop overlay")?;
+        fs::write(overlay.join("loops/review-fan-out.mjs"), source)
+            .context("write the project loop")?;
+        command.arg("--ah-lib-overlay").arg(&overlay);
+    }
     command
         .current_dir(repo.path())
         .args([
@@ -483,6 +476,10 @@ pub fn spawn_review_command(options: &ReviewRunOptions<'_>) -> Result<RunningRev
         }
     }
     apply_mock_provider_env(&mut command, proxy.root_url(), agent_home.path());
+    // A daemon of the run's own, in its fenced home: it launches the
+    // reviewers, with the environment this command gives it.
+    let daemon = OwnedDaemon::new(caller_home.path());
+    daemon.daemon().configure(&mut command, &ah_binary_path());
 
     // stdout/stderr go to FILES rather than pipes.
     //
@@ -510,6 +507,7 @@ pub fn spawn_review_command(options: &ReviewRunOptions<'_>) -> Result<RunningRev
     })?;
 
     Ok(RunningReview {
+        daemon,
         child,
         stdout_path,
         stderr_path,
@@ -546,6 +544,7 @@ pub fn spawn_review_command(options: &ReviewRunOptions<'_>) -> Result<RunningRev
 /// misses it has found something, and the sampling is recorded so it can say
 /// what.
 pub struct RunningReview {
+    daemon: OwnedDaemon,
     child: Child,
     stdout_path: PathBuf,
     stderr_path: PathBuf,
@@ -583,7 +582,9 @@ impl RunningReview {
             stderr: fs::read(&self.stderr_path).unwrap_or_default(),
         };
         let log = write_test_log(&self.test_name, &self.scenario, &output)?;
+        keep_daemon_log(&self.daemon, &log);
         Ok(ReviewCommandResult {
+            daemon: self.daemon,
             repo: self.repo,
             caller_home: self.caller_home,
             _agent_home: self.agent_home,
@@ -686,7 +687,7 @@ pub fn assert_llm_traffic_was_mocked(result: &ReviewCommandResult) -> Result<()>
 /// model call.
 ///
 /// Everything except the agent binary is real: the launcher, the recorder, the
-/// private recording daemon, the workspace provider, the schema gate and its
+/// run's own daemon (which launches every reviewer as a session the loop spawned through the orchestration SDK), the workspace provider, the schema gate and its
 /// nudge budget, the collection, the coordinator merge, the teardown, the
 /// session registrar and the notification queue.
 pub struct ScriptedReviewOptions<'a> {
@@ -772,6 +773,8 @@ pub struct ReportSample {
 
 /// The aftermath of a [`run_scripted_review`].
 pub struct ScriptedReviewResult {
+    /// The run's own daemon, which launched its reviewers.
+    pub daemon: OwnedDaemon,
     /// The repository the review ran over.
     pub repo: TempDir,
     _agent_home: TempDir,
@@ -913,6 +916,11 @@ pub fn run_scripted_review(options: &ScriptedReviewOptions<'_>) -> Result<Script
         command.env(key, agent_home.path());
     }
 
+    // A daemon of the run's own, in its fenced home: it launches the
+    // reviewers, with the environment this command gives it.
+    let daemon = OwnedDaemon::new(caller_home.path());
+    daemon.daemon().configure(&mut command, &ah_binary_path());
+
     // Files rather than pipes, for the reason `spawn_review_command` gives: a
     // review run prints well past a pipe's buffer.
     let stdout_path = output_root.path().join("ah-review.stdout");
@@ -959,9 +967,11 @@ pub fn run_scripted_review(options: &ScriptedReviewOptions<'_>) -> Result<Script
         stderr: fs::read(&stderr_path).unwrap_or_default(),
     };
     let log = write_test_log(options.test_name, options.behavior, &output)?;
+    keep_daemon_log(&daemon, &log);
     let reports_dir = reports_dir_for(caller_home.path());
 
     Ok(ScriptedReviewResult {
+        daemon,
         repo,
         _agent_home: agent_home,
         _output_root: output_root,

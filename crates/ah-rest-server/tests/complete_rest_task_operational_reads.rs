@@ -431,6 +431,7 @@ fn task_request(workspace: &Path, budget_total: Option<f64>) -> CreateTaskReques
         parent_session_id: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     }
 }
 

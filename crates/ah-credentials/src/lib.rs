@@ -13,7 +13,9 @@
 pub mod claude;
 pub mod config;
 pub mod crypto;
+pub mod email_imap_source;
 pub mod email_link;
+pub mod enrollment;
 pub mod error;
 pub mod health;
 pub mod kind;
@@ -37,10 +39,18 @@ pub use crypto::{
     KdfParams, KeyCache, decrypt_credential_data, derive_key_from_passphrase,
     encrypt_credential_data, generate_salt, rotate_account_key,
 };
+pub use email_imap_source::{
+    ImapInboundSource, MailboxError, RawInboundMessage, RawMailboxReader, parse_inbound_email,
+};
 pub use email_link::{
     EmailLinkAuditEvent, EmailLinkAuditSink, EmailLinkAuthenticator, EmailLinkError,
     InboundAddress, InboundEmail, InboundEmailSource, PendingLinkRequest, PendingLinkStore,
     RecordingEmailLinkAudit, RecordingInboundSource, ResolvedLink,
+};
+pub use enrollment::{
+    EnrollFactor, EnrollPurpose, EnrolledFactor, EnrollmentInputs, EnrollmentIntent,
+    EnrollmentOutcome, LoginDriverMinter, PasskeyInputs, PasskeyRegistrar, PasskeyRegistration,
+    SetupTokenMinter, perform_enrollment,
 };
 pub use error::{Error, Result};
 pub use health::{

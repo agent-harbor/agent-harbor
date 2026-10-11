@@ -9,7 +9,7 @@
  * These types are scoped to the current tenant's data only.
  * Unlike admin types, portal types don't include cross-tenant operations.
  *
- * @see /crates/ah-admin-api/src/models.rs for the canonical type definitions
+ * @see /platform/crates/ah-admin-api/src/models.rs for the canonical type definitions
  */
 
 // =============================================================================

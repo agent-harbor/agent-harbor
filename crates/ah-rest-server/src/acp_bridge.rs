@@ -1460,6 +1460,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         };
 
         let session_ids = store.create_session(&request).await.unwrap();

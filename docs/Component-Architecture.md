@@ -204,9 +204,11 @@ impl — see §4.9):
 Workflow commands (composite agent workflows):
 
 - `ah code` — launch a coding/implementation agent (`src/code.rs`).
-- `ah review` — automated code review: argument parsing, dispatch and the
-  `ah review step` machinery in `src/review/`; the loop itself is the ah-lib
-  workflow `ah-lib/loops/review-fan-out.ts`.
+- `ah review` — automated code review: argument parsing, the daemon-backed
+  dispatch, the run's record, and the public `merge` / `cleanup` /
+  `cleanup-orphans` / `milestone` commands in `src/review/`; the loop itself is
+  the ah-lib workflow `ah-lib/loops/review-fan-out.ts`, which launches every
+  reviewer as an orchestration-SDK session.
 - `ah implement` — implement milestones from a plan file
   (`src/implement.rs`).
 

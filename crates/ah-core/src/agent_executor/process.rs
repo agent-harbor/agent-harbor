@@ -131,6 +131,7 @@ impl AgentProcessHandle {
             run(
                 args,
                 Vec::new(),
+                Vec::new(),
                 cancel,
                 #[cfg(test)]
                 TestPhase::default(),
@@ -181,9 +182,14 @@ impl Future for AgentProcessHandle {
 /// Own both read futures structurally: no capture JoinHandle can detach on
 /// cancellation. On Windows the underlying read can outlive a dropped future,
 /// so the process guard also closes all contained writers if unwinding occurs.
+///
+/// `env_remove` names inherited variables the child must NOT see; they are
+/// removed before `env` is applied, so a variable named in both is set to the
+/// value `env` gives it.
 pub(super) async fn run(
     args: Vec<String>,
     env: Vec<(String, String)>,
+    env_remove: Vec<String>,
     cancel: CancellationToken,
     #[cfg(test)] phase: TestPhase,
 ) -> AgentProcessOutcome {
@@ -191,7 +197,11 @@ pub(super) async fn run(
         return AgentProcessOutcome::failure(None, "cancelled before spawn");
     }
     let mut command = Command::new(&args[0]);
-    command.args(&args[1..]).envs(env).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command.args(&args[1..]);
+    for name in &env_remove {
+        command.env_remove(name);
+    }
+    command.envs(env).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut process = match Process::spawn(command).await {
         Ok(process) => process,
         Err(error) => return AgentProcessOutcome::failure(None, error.to_string()),
@@ -447,11 +457,12 @@ impl Process {
 /// name; `EPERM` there means "nobody left", exactly like `ESRCH`.
 #[cfg(unix)]
 fn group_signal_found_no_live_member(errno: Option<i32>) -> bool {
-    match errno {
-        Some(libc::ESRCH) => true,
-        Some(libc::EPERM) => cfg!(target_vendor = "apple"),
-        _ => false,
-    }
+    // Written as a boolean rather than a `match`: with the `cfg!` folded to a
+    // literal, every arm yields a bool and clippy's `match_like_matches_macro`
+    // fails the `-D warnings` gate, while a `matches!` cannot carry the
+    // platform condition on one arm. The two cases stay separate so the EPERM
+    // rationale above still reads against the code it explains.
+    errno == Some(libc::ESRCH) || (cfg!(target_vendor = "apple") && errno == Some(libc::EPERM))
 }
 
 #[cfg(unix)]
@@ -513,6 +524,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `env_remove` takes inherited variables away from the launched process
+    /// (the daemon's environment is the operator's), while a variable the
+    /// launch sets explicitly is still set even when it is also named.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_agent_process_env_remove_hides_inherited_variables() -> anyhow::Result<()> {
+        let mut log = TestLog::new("env-remove")?;
+        let dir = tempfile::tempdir()?;
+        let out = dir.path().join("env.txt");
+        let script = format!(
+            "printf '%s|%s|%s' \"${{HOME:-}}\" \"${{KEEP:-}}\" \"${{PATH:+path}}\" > '{}'",
+            out.display()
+        );
+        let outcome = run(
+            vec!["sh".to_string(), "-c".to_string(), script],
+            vec![("KEEP".to_string(), "kept".to_string())],
+            vec!["HOME".to_string(), "KEEP".to_string()],
+            CancellationToken::new(),
+            TestPhase::default(),
+        )
+        .await;
+        writeln!(log.file, "outcome={outcome:?}")?;
+        assert!(outcome.success, "{outcome:?}");
+        let seen = std::fs::read_to_string(&out)?;
+        writeln!(log.file, "seen={seen}")?;
+        assert_eq!(seen, "|kept|path");
+        log.succeeded = true;
+        Ok(())
     }
 
     #[tokio::test]

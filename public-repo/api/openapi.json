@@ -3430,6 +3430,17 @@
               }
             ]
           },
+          "sub_session_launch": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SubSessionLaunchEnvelope",
+                "description": "How every sub-session this task's loop spawns is launched — the\noperator's launcher flags, declared once by whoever created the task.\n\nThe orchestration SDK lets a loop say WHAT work to do and, through\n`agent`, which agent does it; it deliberately lets it name no sandbox,\nno home, no account. Those come from the task's envelope, which is what\nkeeps a prompt-injected Manager from widening its own launch. A workflow\ntask (`ah exec`, `ah review`) has no session of its own for a sub-session\nto inherit them from, so they are declared here instead. See\n[`SubSessionLaunchEnvelope`]."
+              }
+            ]
+          },
           "sudo": {
             "oneOf": [
               {
@@ -3681,6 +3692,20 @@
           "branch",
           "patch"
         ]
+      },
+      "DerivedMockup": {
+        "type": "object",
+        "description": "The derived-mockup marker: present exactly when an attachment is a mockup\nderived from the user's own product, and inseparable from the disclaimer\nevery surface shows with it.\n\nOn the wire it is `{\"disclaimer\": \"<DERIVED_MOCKUP_DISCLAIMER>\"}`. There is\nno way to spell the marker without the disclaimer: `\"derived\": true`,\n`\"derived\": {}` and a disclaimer with any other text all fail to\ndeserialize, and unknown fields are refused.",
+        "required": [
+          "disclaimer"
+        ],
+        "properties": {
+          "disclaimer": {
+            "$ref": "#/components/schemas/MockupDisclaimer",
+            "description": "The disclaimer shown with the mockup ([`DERIVED_MOCKUP_DISCLAIMER`])."
+          }
+        },
+        "additionalProperties": false
       },
       "DevcontainerInfo": {
         "type": "object",
@@ -4463,6 +4488,49 @@
           }
         }
       },
+      "ExplorationState": {
+        "type": "string",
+        "description": "What became of one candidate answer's exploration.",
+        "enum": [
+          "queued",
+          "exploring",
+          "kept",
+          "pruned"
+        ]
+      },
+      "ExploredAnswer": {
+        "type": "object",
+        "description": "One candidate answer under exploration.",
+        "required": [
+          "answer",
+          "state"
+        ],
+        "properties": {
+          "answer": {
+            "type": "string",
+            "description": "The candidate answer: the id of one of the request's options."
+          },
+          "continuationId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "On a `kept` answer: the session that continues this direction's\nresearch under the narrowed brief the answer produced, in the workspace\nthe exploring session held. Absent when the kept direction was still\nqueued and its first session started on the narrowed brief directly."
+          },
+          "sessionId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session exploring it. Absent while queued, and for a queued answer\npruned before it ever got a session."
+          },
+          "state": {
+            "$ref": "#/components/schemas/ExplorationState",
+            "description": "What became of the exploration."
+          }
+        },
+        "additionalProperties": false
+      },
       "ExtraCredentialInfo": {
         "type": "object",
         "description": "A single credential an Extra requires, summarized for `ExtraInfo`.",
@@ -5030,7 +5098,7 @@
       },
       "FeedbackAttachment": {
         "type": "object",
-        "description": "Rich feedback attachment metadata.",
+        "description": "Rich feedback attachment metadata.\n\nA mockup derived from the user's own product always travels with its\ndisclaimer (`derived`); a `disclaimer` outside `derived` is refused; and an\nattachment that names a `sourceCapture` is derived by definition, so it\ncarries the marker even when its author omitted it\n(`specs/Agent-Feedback.md` § \"Derived mockups\").",
         "required": [
           "type",
           "src"
@@ -5042,6 +5110,17 @@
               "null"
             ],
             "description": "Optional caption for display."
+          },
+          "derived": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DerivedMockup",
+                "description": "Marks this attachment as a mockup *derived from the user's own\nproduct* (Design-First Product Development M4), together with the\ndisclaimer every surface must show with it.\n\nThe marker and the disclaimer are one value: [`DerivedMockup`] cannot\nexist without its disclaimer text, so a derived attachment cannot be\nserialized without it, and a payload carrying one without the other\nfails to deserialize. An attachment with a `sourceCapture` is derived\nby definition: it is given this marker when it is read and when it is\nwritten, whether or not its author set it."
+              }
+            ]
           },
           "height": {
             "type": [
@@ -5141,6 +5220,10 @@
             },
             "description": "What the request needs from a surface (see [`feedback_surface_needs`])."
           },
+          "outcomeUnknown": {
+            "type": "boolean",
+            "description": "`true` when whether the message reached the channel is unknown: its\nsend was interrupted, or the channel answered with a temporary\nfailure (a timeout, a 5xx) that does not say whether it posted the\nmessage first. Such a delivery is `failed` and is not sent again, but\nunlike a delivery that definitely failed, withdrawing the request\nposts a withdrawal notice for it (and the flag stays once that\ndelivery is `retracted`). Omitted when `false`."
+          },
           "platformMessageId": {
             "type": [
               "string",
@@ -5165,6 +5248,12 @@
                 "description": "How the retraction removed the delivery."
               }
             ]
+          },
+          "retractionAttempts": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many attempts to retract this delivery failed for a reason that\nmay pass (the channel was unreachable). While the request is\nwithdrawn and the delivery not yet `retracted`, the server keeps\nretrying with a growing delay, up to a limit, after which `error`\nsays it gave up. Omitted when zero.",
+            "minimum": 0
           },
           "state": {
             "$ref": "#/components/schemas/FeedbackDeliveryState",
@@ -5305,6 +5394,17 @@
             "$ref": "#/components/schemas/FeedbackChannelDelivery",
             "description": "The delivery on this channel."
           },
+          "derived": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DerivedMockup",
+                "description": "Present when the request shows a mockup derived from the user's own\nproduct (Design-First M4): a surface that lists the request — the\ntray, which cannot show the mockup itself — shows this disclaimer with\nit, so the user meets the mockup already knowing what it is."
+              }
+            ]
+          },
           "feedbackId": {
             "type": "string",
             "description": "Feedback request id."
@@ -5364,6 +5464,30 @@
           "retracted",
           "failed"
         ]
+      },
+      "FeedbackExploration": {
+        "type": "object",
+        "description": "The speculation a feedback request carries: every candidate answer under\nexploration and the session exploring each.",
+        "required": [
+          "maxConcurrent",
+          "answers"
+        ],
+        "properties": {
+          "answers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExploredAnswer"
+            },
+            "description": "The candidate answers, in the order the explorer took them up."
+          },
+          "maxConcurrent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The bound on concurrent speculative sessions in force: at most this many\nanswers are `exploring` at once, and the excess is `queued`.",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
       },
       "FeedbackFilterQuery": {
         "type": "object",
@@ -5571,6 +5695,17 @@
               "null"
             ],
             "description": "Optional expiration timestamp (ISO 8601 format)"
+          },
+          "exploration": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FeedbackExploration",
+                "description": "The speculative exploration of this request's candidate answers: which\nanswers are being researched while the user thinks, which session\nexplores each, and what the answer did to them\n(`specs/Agent-Feedback.md` § \"Speculative exploration\"). Recorded on\nthe request so it stays readable after the sessions it names exit."
+              }
+            ]
           },
           "id": {
             "type": "string",
@@ -7313,6 +7448,13 @@
           "allow",
           "deny-with-allowlist",
           "deny"
+        ]
+      },
+      "MockupDisclaimer": {
+        "type": "string",
+        "description": "The disclaimer a derived mockup carries: that it is a mockup rather than a rendering of the real product, and that differences are artifacts of the mockup rather than proposed changes. Exactly this text.",
+        "enum": [
+          "This is a visual mockup, not a rendering of your actual product. Differences from your real screens are artifacts of the mockup, not proposed changes."
         ]
       },
       "ModalityTokenUsage": {
@@ -14297,6 +14439,168 @@
             "description": "Enable request/response logging for debugging.\n\nWhen enabled, full LLM request/response payloads are logged.\nThis is useful for debugging but may generate large log volumes."
           }
         }
+      },
+      "SubSessionLaunchEnvelope": {
+        "type": "object",
+        "description": "The launcher flags every sub-session of a task runs with, as the task's\ncreator declared them (`CreateTaskRequest::sub_session_launch`).\n\nTyped rather than a list of raw arguments, because the server is the one\nthat turns it into a command line and it must be able to say no: every field\nmaps to exactly one launcher flag the direct agent launchers (`ah claude`,\n`ah codex`, …) document, and nothing else can be smuggled through. The\norchestration SDK cannot reach it — a spawn names at most a [`Self::slots`]\nkey, an assignment the creator made, never a credential or a flag.\n\n`ah review` is the first creator: its reviewers used to be launched by the\nCLI with exactly these flags, and now the daemon launches them, so the flags\ntravel to the daemon instead (`crates/ah-cli/src/review/dispatch.rs`).",
+        "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--account`, for a sub-session that names no slot or one without an\naccount of its own."
+          },
+          "allowContainers": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`--allow-containers`."
+          },
+          "allowKvm": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`--allow-kvm`."
+          },
+          "allowNetwork": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`--allow-network`."
+          },
+          "allowVms": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`--allow-vms`."
+          },
+          "homeIsolation": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--home-isolation` (`isolated` or `host`)."
+          },
+          "launcherFlags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Flags the agent's own launcher entry carries (`--cloud`,\n`--no-auto-update`); only those two are accepted."
+          },
+          "sandbox": {
+            "type": "boolean",
+            "description": "Whether the launcher sandbox is on. `false` launches with\n`--no-sandbox`, which is also what a sub-session without an envelope\ngets."
+          },
+          "sandboxType": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--sandbox-type`, when not the launcher's `local` default."
+          },
+          "slots": {
+            "type": "object",
+            "description": "Per-sub-session assignments, keyed by the slot name a spawn names\n(`launchSlot`). A spawn that names a slot the envelope does not declare\nis refused.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/SubSessionLaunchSlot"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "startingPoint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--starting-point`."
+          },
+          "supervisor": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SubSessionSupervisor",
+                "description": "The session supervising this task's sub-sessions — the agent that ran\nthe command — and the daemon database holding its notification queue.\n\nA sub-session's launcher hands it on as the supervisor channel\n(`AH_SUPERVISOR_SESSION_ID` / `AH_SUPERVISOR_DAEMON_DB_PATH`,\n`specs/Agent-Notification-Channel.md` § \"Whose queue a producer\npublishes to\"), so a finding a sub-session confirms mid-run reaches the\nagent waiting on the command rather than the sub-session's own recording\nid. Declared by the command, because only the command's process still\nsees the supervisor: the daemon that launches the sub-session was started\nby whoever started it first."
+              }
+            ]
+          },
+          "vmGuestOs": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--vm-guest-os`."
+          },
+          "vmName": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--vm-name`."
+          },
+          "vmOrchestrator": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--vm-orchestrator`."
+          },
+          "web": {
+            "type": "boolean",
+            "description": "`--web`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SubSessionLaunchSlot": {
+        "type": "object",
+        "description": "One slot of a [`SubSessionLaunchEnvelope`].",
+        "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`--account` for the sub-session in this slot."
+          },
+          "collectOutputFiles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`--collect-output-file`, workspace-relative, for a sub-session whose\nsandbox runs remotely and hands files back."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SubSessionSupervisor": {
+        "type": "object",
+        "description": "The supervisor channel of a [`SubSessionLaunchEnvelope`].",
+        "required": [
+          "sessionId"
+        ],
+        "properties": {
+          "database": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The daemon database holding its queue, absolute; absent when the\ncommand could not resolve one (the sub-session falls back to its own)."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The supervising session's id."
+          }
+        },
+        "additionalProperties": false
       },
       "SubmitSuggestionRequest": {
         "type": "object",

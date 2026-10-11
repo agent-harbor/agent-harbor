@@ -4,11 +4,18 @@
 //! Cryptographic operations for credential encryption.
 //!
 //! Envelope format (JSON):
-//! - `version`: u8 (currently 1)
-//! - `cipher`: string ("AES-256-GCM")
+//! - `version`: u8 — `2` (current): committing AEAD via `ah-vault-crypto`;
+//!   `1` (legacy, still readable): raw AES-256-GCM.
+//! - `cipher`: string — `"XChaCha20-Poly1305"` (v2) or `"AES-256-GCM"` (v1).
 //! - `kdf`: { algorithm: "argon2id", phc: string, salt: base64, memory_kib, iterations, parallelism }
-//! - `nonce`: base64-encoded 96-bit nonce
-//! - `ciphertext`: base64-encoded AES-GCM payload (AAD unused)
+//! - `nonce`: base64 96-bit nonce (v1 only; empty for v2 — the nonce is embedded
+//!   in the sealed blob).
+//! - `ciphertext`: base64 — the committing-AEAD sealed blob (v2, nonce+commitment
+//!   embedded) or the raw AES-GCM payload (v1).
+//!
+//! M22: v2 seals with the audited `ah-vault-crypto` committing AEAD (HKDF
+//! commitment tag), defending against partitioning-oracle / invisible-salamander
+//! key-substitution that plain AES-GCM allows. v1 envelopes remain decryptable.
 //!
 //! Defaults (aligned with spec hardening guidance): Argon2id with 64 MiB memory,
 //! 3 iterations, 1 lane, and a 15-minute session key cache TTL. Tunables are
@@ -33,6 +40,13 @@ use std::{
     time::{Duration, Instant},
 };
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use ah_vault_crypto::{SymmetricKey, aead};
+
+/// Domain-separation AAD for M22 v2 (committing-AEAD) credential envelopes.
+/// (Binding the per-credential identity — account/agent/kind — as AAD is a
+/// follow-on that requires threading those values through the seal/open API.)
+const CRED_AAD: &[u8] = b"AH/credentials/v2";
 
 pub const KEY_LENGTH: usize = 32; // AES-256
 pub const NONCE_LENGTH: usize = 12; // Recommended size for AES-GCM
@@ -135,17 +149,18 @@ pub fn encrypt_credential_data(
     let params = kdf_params.unwrap_or_default();
     let key = derive_key_from_passphrase(passphrase, &params)?;
 
-    let cipher = Aes256Gcm::new_from_slice(key.as_ref())
-        .map_err(|e| Error::Encryption(format!("Invalid key material: {}", e)))?;
-
-    let mut nonce_bytes = [0u8; NONCE_LENGTH];
-    OsRng.fill_bytes(&mut nonce_bytes);
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    // M22: seal with the audited committing AEAD (XChaCha20-Poly1305 + HKDF
+    // commitment tag) from ah-vault-crypto instead of raw AES-GCM. The commitment
+    // defends against partitioning-oracle / "invisible salamander" key-substitution
+    // that non-committing AEADs allow. The nonce + commitment are embedded in the
+    // sealed blob, so the envelope's `nonce` field is empty for v2.
+    let mut key_arr = [0u8; KEY_LENGTH];
+    key_arr.copy_from_slice(key.as_ref());
+    let sym = SymmetricKey::from_bytes(key_arr);
 
     let plaintext = Zeroizing::new(serde_json::to_vec(data)?);
-    let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_ref())
-        .map_err(|e| Error::Encryption(format!("Encryption failed: {}", e)))?;
+    let sealed = aead::seal(aead::DEFAULT_ALG, &sym, plaintext.as_ref(), CRED_AAD)
+        .map_err(|e| Error::Encryption(format!("AEAD seal failed: {}", e)))?;
 
     let salt_string = SaltString::encode_b64(&params.salt)
         .map_err(|e| Error::Encryption(format!("Failed to encode salt as PHC salt: {}", e)))?;
@@ -163,8 +178,8 @@ pub fn encrypt_credential_data(
     .to_string();
 
     let envelope = EncryptedEnvelope {
-        version: 1,
-        cipher: "AES-256-GCM".to_string(),
+        version: 2,
+        cipher: "XChaCha20-Poly1305".to_string(),
         kdf: KdfMetadata {
             algorithm: "argon2id".to_string(),
             phc: phc_string,
@@ -173,8 +188,8 @@ pub fn encrypt_credential_data(
             iterations: params.iterations,
             parallelism: params.parallelism,
         },
-        nonce: STANDARD.encode(nonce_bytes),
-        ciphertext: STANDARD.encode(ciphertext),
+        nonce: String::new(),
+        ciphertext: STANDARD.encode(&sealed),
     };
 
     Ok(serde_json::to_vec(&envelope)?)
@@ -183,13 +198,6 @@ pub fn encrypt_credential_data(
 /// Decrypt a previously encrypted envelope with the provided passphrase.
 pub fn decrypt_credential_data(encrypted_data: &[u8], passphrase: &str) -> Result<Value> {
     let envelope: EncryptedEnvelope = serde_json::from_slice(encrypted_data)?;
-
-    if envelope.cipher.to_uppercase() != "AES-256-GCM" {
-        return Err(Error::Encryption(format!(
-            "Unsupported cipher: {}",
-            envelope.cipher
-        )));
-    }
 
     if envelope.kdf.algorithm.to_lowercase() != "argon2id" {
         return Err(Error::Encryption(format!(
@@ -212,24 +220,53 @@ pub fn decrypt_credential_data(encrypted_data: &[u8], passphrase: &str) -> Resul
     };
 
     let key = derive_key_from_passphrase(passphrase, &params)?;
-    let cipher = Aes256Gcm::new_from_slice(key.as_ref())
-        .map_err(|e| Error::Encryption(format!("Invalid key material: {}", e)))?;
-
-    let nonce_bytes = STANDARD
-        .decode(envelope.nonce.as_bytes())
-        .map_err(|e| Error::Encryption(format!("Failed to decode nonce: {}", e)))?;
-    if nonce_bytes.len() != NONCE_LENGTH {
-        return Err(Error::Encryption("Invalid nonce length".to_string()));
-    }
-    let nonce = Nonce::from_slice(&nonce_bytes);
-
     let ciphertext = STANDARD
         .decode(envelope.ciphertext.as_bytes())
         .map_err(|e| Error::Encryption(format!("Failed to decode ciphertext: {}", e)))?;
 
-    let plaintext = cipher
-        .decrypt(nonce, ciphertext.as_ref())
-        .map_err(|e| Error::Encryption(format!("Decryption failed: {}", e)))?;
+    let plaintext = match envelope.version {
+        // M22 v2: committing AEAD (XChaCha20-Poly1305) via ah-vault-crypto.
+        2 => {
+            if envelope.cipher != "XChaCha20-Poly1305" {
+                return Err(Error::Encryption(format!(
+                    "Unsupported cipher for v2 envelope: {}",
+                    envelope.cipher
+                )));
+            }
+            let mut key_arr = [0u8; KEY_LENGTH];
+            key_arr.copy_from_slice(key.as_ref());
+            let sym = SymmetricKey::from_bytes(key_arr);
+            aead::open(&sym, &ciphertext, CRED_AAD)
+                .map_err(|e| Error::Encryption(format!("AEAD open failed: {}", e)))?
+        }
+        // v1: legacy AES-256-GCM (read-compat for pre-M22 credentials).
+        1 => {
+            if envelope.cipher.to_uppercase() != "AES-256-GCM" {
+                return Err(Error::Encryption(format!(
+                    "Unsupported cipher for v1 envelope: {}",
+                    envelope.cipher
+                )));
+            }
+            let cipher = Aes256Gcm::new_from_slice(key.as_ref())
+                .map_err(|e| Error::Encryption(format!("Invalid key material: {}", e)))?;
+            let nonce_bytes = STANDARD
+                .decode(envelope.nonce.as_bytes())
+                .map_err(|e| Error::Encryption(format!("Failed to decode nonce: {}", e)))?;
+            if nonce_bytes.len() != NONCE_LENGTH {
+                return Err(Error::Encryption("Invalid nonce length".to_string()));
+            }
+            let nonce = Nonce::from_slice(&nonce_bytes);
+            cipher
+                .decrypt(nonce, ciphertext.as_ref())
+                .map_err(|e| Error::Encryption(format!("Decryption failed: {}", e)))?
+        }
+        v => {
+            return Err(Error::Encryption(format!(
+                "Unsupported envelope version: {}",
+                v
+            )));
+        }
+    };
 
     Ok(serde_json::from_slice(&plaintext)?)
 }

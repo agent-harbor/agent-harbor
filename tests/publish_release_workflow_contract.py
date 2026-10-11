@@ -89,6 +89,9 @@ APP_TOKEN_INPUTS = {
 
 LINUX_RUN = "111"
 WINDOWS_RUN = "222"
+# A separate macOS run (macos_run_id); unset, the macOS pair comes from LINUX_RUN.
+MACOS_RUN = "333"
+MACOS_ARTIFACTS = {"macos-cli-tarball", "macos-dmg"}
 # What the two Cloudflare R2 upload steps read: `r2_only` downloads exactly
 # this, because it runs both of them.
 R2_ARTIFACTS = [
@@ -158,6 +161,7 @@ EXPECTED_RELEASES = [
 VALID_INPUTS = {
     "TAG": "v0.6.1",
     "RUN_ID": "35569817305",
+    "MACOS_RUN_ID": "",
     "WINDOWS_RUN_ID": "35542793315",
     "PUBLIC_REPO": "agent-harbor/agent-harbor-public",
 }
@@ -178,6 +182,9 @@ INVALID_INPUTS = [
     {"RUN_ID": "123abc"},
     {"RUN_ID": "$(id)"},
     {"WINDOWS_RUN_ID": "-1"},
+    {"MACOS_RUN_ID": "0"},
+    {"MACOS_RUN_ID": "1 2"},
+    {"MACOS_RUN_ID": "$(touch pwned)"},
     {"WINDOWS_RUN_ID": "1 2"},
     {"PUBLIC_REPO": ""},
     {"PUBLIC_REPO": "agent-harbor"},
@@ -452,6 +459,11 @@ def check_validation_step(text: str) -> None:
                 cwd,
             )
 
+        result = attempt({"MACOS_RUN_ID": "35569817306"})
+        require(
+            result.returncode == 0,
+            f"{VALIDATE_STEP}: rejected a numeric macos_run_id: {result.stdout}{result.stderr}",
+        )
         for tag in VALID_TAGS:
             result = attempt({"TAG": tag})
             require(
@@ -480,7 +492,10 @@ def check_download_step(text: str) -> None:
     script = step_named(steps_of(load(text)), DOWNLOAD_STEP)["run"]
 
     def attempt(
-        r2_only: str, missing: str = "", allow_missing_arm64: str = "false"
+        r2_only: str,
+        missing: str = "",
+        allow_missing_arm64: str = "false",
+        macos_run: str = "",
     ) -> tuple[int, list[tuple[str, str]], str]:
         with tempfile.TemporaryDirectory(prefix="publish-release-download-") as tmp:
             cwd = Path(tmp)
@@ -501,6 +516,7 @@ def check_download_step(text: str) -> None:
                     "R2_ONLY": r2_only,
                     "ALLOW_MISSING_ARM64": allow_missing_arm64,
                     "RUN_ID": LINUX_RUN,
+                    "MACOS_RUN_ID": macos_run,
                     "WINDOWS_RUN_ID": WINDOWS_RUN,
                 },
                 cwd,
@@ -538,6 +554,19 @@ def check_download_step(text: str) -> None:
         )
         for name in missing.split():
             require(name in out, f"{DOWNLOAD_STEP}: missing {name} was not reported")
+
+    # macos_run_id moves the macOS pair, and only it, to its own run.
+    for r2_only, expected in (("false", FULL_ARTIFACTS), ("true", R2_ARTIFACTS)):
+        moved = [
+            (MACOS_RUN if name in MACOS_ARTIFACTS else run, name) for run, name in expected
+        ]
+        status, calls, out = attempt(r2_only, macos_run=MACOS_RUN)
+        require(status == 0, f"{DOWNLOAD_STEP} (r2_only={r2_only}, macos_run_id) failed: {out}")
+        require(
+            sorted(calls) == sorted(moved),
+            f"{DOWNLOAD_STEP} (r2_only={r2_only}, macos_run_id) downloads "
+            f"{sorted(calls)}, expected exactly {sorted(moved)}",
+        )
 
     # allow_missing_arm64 leaves out absent arm64 artifacts, and says so.
     for r2_only, expected, missing in (
@@ -603,6 +632,7 @@ class Scenario:
             "dry_run": str(self.dry_run).lower(),
             "r2_only": str(self.r2_only).lower(),
             "allow_missing_arm64": str(self.allow_missing_arm64).lower(),
+            "macos_run_id": "",
         }
 
 
@@ -1070,6 +1100,15 @@ def mutation_suite(text: str) -> int:
             check_download_step,
         ),
         "download-drops-expected-artifact": mutate("            macos-dmg\n", ""),
+        "download-macos-from-linux-run": mutate(
+            'echo "${MACOS_RUN_ID:-${RUN_ID}}"', 'echo "${RUN_ID}"'
+        ),
+        "download-everything-from-macos-run": mutate(
+            '              *) echo "${RUN_ID}" ;;', '              *) echo "${MACOS_RUN_ID:-${RUN_ID}}" ;;'
+        ),
+        "validation-accepts-any-macos-run": mutate(
+            '"${MACOS_RUN_ID}" =~ ${run_id_re}', '"${MACOS_RUN_ID}" =~ .*'
+        ),
         "download-windows-from-linux-run": mutate(
             'download "${WINDOWS_RUN_ID}" "${name}"', 'download "${RUN_ID}" "${name}"'
         ),

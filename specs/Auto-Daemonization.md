@@ -637,13 +637,13 @@ Three policies exist and two are selected:
   would silently turn that code into "the work was started".
 - **Explicit only** (`auto` keeps the foreground) — the six per-agent launchers.
   Clause 1 cannot be used for them, because **Agent Harbor launches agents by
-  invoking those commands** inside a shell it has marked `IN_AGENT_SHELL`:
-  `ah review` builds each reviewer's command line with
-  `build_launcher_args_with_account` and gives it `IN_AGENT_SHELL=review`. An
-  `ah claude` that detached on that signal would detach every reviewer of every
-  review, out from under the recorder that owns its lifetime. Detaching one of
-  these is therefore `--detach`, `AH_DETACH_AGENTS`, or
-  `agents.detach = "always"`.
+  invoking those commands**: the daemon's executor runs `ah <agent>` for every
+  session it starts — each reviewer of an `ah review` run among them — in the
+  daemon's own environment, which carries `IN_AGENT_SHELL` whenever the daemon
+  was started from an agent's shell. An `ah claude` that detached on that
+  signal would detach those agents out from under the executor that owns their
+  lifetime. Detaching one of these is therefore `--detach`,
+  `AH_DETACH_AGENTS`, or `agents.detach = "always"`.
 - **Both clauses**, the generic definition, is implemented and selected by no
   command, because each of the twelve exits with something a scripted caller
   reads. It exists so that a command whose exit code genuinely carries no

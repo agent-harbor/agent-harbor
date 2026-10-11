@@ -360,6 +360,26 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 8] = [
     ("policy_decision_log", "SELECT, INSERT"),
 ];
 
+/// `task_operations`: the durable operations of a task (Graph-Workflows.md,
+/// "Shared operation API"). `TaskOperationStore` (the REST operation
+/// handlers) inserts an operation exclusively, reads and lists a task's
+/// operations, and advances one by compare-and-swap on its revision, each
+/// statement in the owning org's signed tenant transaction. Nothing hosted
+/// deletes an operation (rows go with their task through the `task_id`
+/// foreign key's cascade), so the request role gets no DELETE; the text key
+/// has no sequence.
+///
+/// Unlike the class R relations above, one worker has a consumer: the
+/// operation orphan sweep, which runs on the product background login
+/// (`ah_session_delivery_worker`) across organizations. It gets SELECT and
+/// nothing else, through the one named policy
+/// [`ah_local_db::HOSTED_SWEEP_POLICY`] whose predicate
+/// ([`ah_local_db::HOSTED_SWEEP_POLICY_PREDICATE`]) admits only operations
+/// past `pending` — the only ones the sweep acts on. The platform worker it
+/// inherits from gets nothing. The real-hosted boot check
+/// (`validate_real_hosted_task_operations_posture`) asserts the same.
+const TASK_OPERATIONS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
+
 /// Product genesis tenant relations that no hosted serving path reads or
 /// writes, so no serving principal gets any authority on them. Each takes the
 /// forced tenant floor (the signed-org `ah_tenant_isolation` policy and the
@@ -1673,6 +1693,32 @@ async fn converge_session_delivery_policy(
                     .execute(transaction.as_mut())
                     .await?;
                 }
+
+                // Task operations: request traffic owns them in signed org
+                // transactions; the orphan sweep reads settled operations on
+                // the background login, SELECT only, through one named policy.
+                // See `TASK_OPERATIONS_REQUEST_PRIVILEGES`.
+                let task_operations = format!("{schema}.\"task_operations\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &task_operations,
+                    "org_id",
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "CREATE POLICY {sweep_policy} ON {task_operations} \
+                       FOR SELECT TO {delivery_worker} USING ({sweep_predicate}); \
+                     GRANT {TASK_OPERATIONS_REQUEST_PRIVILEGES} ON TABLE {task_operations} \
+                       TO {request}; \
+                     GRANT SELECT ON TABLE {task_operations} TO {delivery_worker}; \
+                     GRANT SELECT ON TABLE {task_operations} TO {maintenance}",
+                    sweep_policy = ah_local_db::HOSTED_SWEEP_POLICY,
+                    sweep_predicate = ah_local_db::HOSTED_SWEEP_POLICY_PREDICATE,
+                ))
+                .execute(transaction.as_mut())
+                .await?;
 
                 // Suggestion approval audit is part of the acknowledged
                 // operation's atomic finalization. `audit_events` predates the

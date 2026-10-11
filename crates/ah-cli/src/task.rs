@@ -11,8 +11,8 @@ use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
 use ah_core::starting_point_selector::encode_starting_point_mode_selector;
 use ah_core::task_manager::StartingPoint;
 use ah_core::{
-    AgentTasks, DatabaseManager, EditorError, PushHandler, PushOptions, TaskLaunchParams,
-    TaskLaunchResult, TaskManager as CoreTaskManager, devshell_names, parse_push_to_remote_flag,
+    DatabaseManager, EditorError, PushHandler, PushOptions, TaskLaunchParams, TaskLaunchResult,
+    TaskManager as CoreTaskManager, devshell_names, parse_push_to_remote_flag,
 };
 use ah_domain_types::starting_point::StartingPointMode;
 #[allow(unused_imports)]
@@ -28,7 +28,7 @@ use ah_rest_api_contract::{
     OutputFlavorConfig, OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
     TaskExecutorRequest,
 };
-use ah_rest_client::{AuthConfig, RestClient};
+use ah_rest_client::RestClient;
 use ah_rest_mock_client::MockRestClient;
 use ah_tui_multiplexer::{
     MultiplexerChoice, SessionLauncher, build_multiplexer, create_task_manager_no_recording,
@@ -424,6 +424,21 @@ pub enum TaskExecutionRoute {
     Server { base_url: Option<String> },
 }
 
+/// Which interactive editor collects the task prompt when no prompt flag is given.
+///
+/// This selects *only* the interactive fallback. `--prompt`/`--prompt-file`
+/// (and the voice inputs) still win, and `--non-interactive` still refuses to
+/// open any editor at all.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum)]
+#[value(rename_all = "kebab-case")]
+pub enum PromptEditor {
+    /// Launch `$EDITOR` on a temporary file.
+    #[default]
+    External,
+    /// Render the prompt editor inline, below the shell prompt.
+    Inline,
+}
+
 /// Arguments for creating a new task
 #[derive(Args)]
 pub struct TaskCreateArgs {
@@ -438,6 +453,15 @@ pub struct TaskCreateArgs {
     /// Read the task prompt from FILE
     #[arg(long = "prompt-file", value_name = "FILE")]
     pub prompt_file: Option<PathBuf>,
+
+    /// Which editor to use when no prompt flag is given.
+    ///
+    /// `external` launches `$EDITOR` (the long-standing behavior). `inline`
+    /// renders the dashboard's prompt editor in place below the shell prompt,
+    /// like `git commit`, keeping scrollback intact and offering the same
+    /// `@`/`/`/`~`/`` ` `` completions.
+    #[arg(long = "prompt-editor", value_enum, default_value = "external")]
+    pub prompt_editor: PromptEditor,
 
     /// Record voice, transcribe + correct, and use as task prompt
     #[arg(long)]
@@ -769,6 +793,7 @@ impl Default for TaskCreateArgs {
             branch: None,
             prompt: None,
             prompt_file: None,
+            prompt_editor: PromptEditor::default(),
             voice_input: false,
             voice_prompt_file: None,
             voice_required_leader: None,
@@ -1163,6 +1188,7 @@ impl TaskCreateArgs {
             origin: Some(ah_rest_api_contract::ChannelOrigin::surface(
                 ah_rest_api_contract::builtin_channel::CLI,
             )),
+            sub_session_launch: None,
         }
     }
 
@@ -1181,8 +1207,18 @@ impl TaskCreateArgs {
             Some(url) => url.to_string(),
             None => self.local_rest_base_url().await?,
         };
-        let client = RestClient::from_url(&base_url, AuthConfig::default())
-            .with_context(|| format!("Failed to create REST client for {base_url}"))?;
+        // The caller's credential, NOT `AuthConfig::default()`. With the
+        // default this call presented no Authorization header at all, so
+        // `--api-key`, `--bearer-token` and the `AH_API_KEY` fallback were
+        // silently discarded and any server requiring authentication refused
+        // the task — which is every non-loopback server, because
+        // `ah server start` will not expose an unauthenticated REST listener
+        // off loopback.
+        let client = RestClient::from_url(
+            &base_url,
+            crate::rest_cli::resolve_auth(&self.schedule_rest),
+        )
+        .with_context(|| format!("Failed to create REST client for {base_url}"))?;
         client
             .create_task(request)
             .await
@@ -1451,7 +1487,15 @@ impl TaskCreateArgs {
                     );
                     std::process::exit(10);
                 }
-                self.get_editor_content(repo.root(), &resolved_config.json)?
+                match self.prompt_editor {
+                    PromptEditor::Inline => {
+                        self.get_inline_editor_content(repo.root(), &resolved_config.json)
+                            .await?
+                    }
+                    PromptEditor::External => {
+                        self.get_editor_content(repo.root(), &resolved_config.json)?
+                    }
+                }
             };
 
             // Validate task content after stripping comments/template
@@ -2805,6 +2849,78 @@ impl TaskCreateArgs {
             Ok(content) => Ok(content),
             Err(EditorError::EmptyTaskPrompt) => anyhow::bail!("Aborted: empty task prompt."),
             Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Get content using the inline (non-alternate-screen) editor.
+    ///
+    /// This renders the same `tui_textarea` + `InlineAutocomplete` pair the
+    /// dashboard's task-entry card uses, but inside a `Viewport::Inline`, so it
+    /// draws in place below the shell prompt and leaves scrollback intact.
+    ///
+    /// Two differences from the `$EDITOR` path, both intentional:
+    ///
+    /// - The guidance text is printed above the viewport as plain lines rather
+    ///   than injected into the buffer as comments. There is nothing to strip,
+    ///   so the caller's `process_prompt` pass is a no-op over it. A configured
+    ///   `task-template` is still seeded as editable content, and comment lines
+    ///   inside a template are still stripped downstream.
+    /// - Aborting returns an empty string, which the caller already treats as
+    ///   "Aborted: empty task prompt." — the same outcome as saving an empty
+    ///   buffer in `$EDITOR`.
+    async fn get_inline_editor_content(
+        &self,
+        repo_root: &Path,
+        resolved_config: &serde_json::Value,
+    ) -> Result<String> {
+        use ah_tui::inline_prompt::{
+            InlinePromptOutcome, InlinePromptRequest, read_task_prompt_inline,
+        };
+
+        let template_content = resolved_config
+            .get("task-template")
+            .and_then(|v| v.as_str())
+            .map(|path| repo_root.join(path))
+            .map(std::fs::read_to_string)
+            .transpose()
+            .context("Failed to read task-template file")?;
+
+        // Reuse the user's TUI config so the inline editor is themed like the
+        // dashboard. A missing or malformed `tui` section is not fatal.
+        let tui_config = resolved_config
+            .get("tui")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<ah_tui::tui_config::TuiConfig>(v).ok());
+
+        let request = InlinePromptRequest::new(repo_root)
+            .with_header(vec![
+                "Describe the task for the agent.".to_string(),
+                "Ctrl+D submits, Ctrl+C aborts, an empty prompt aborts.".to_string(),
+            ])
+            .with_initial(template_content)
+            .with_tui_config(tui_config);
+
+        // `read_task_prompt_inline` drives raw-mode terminal input and blocks,
+        // so it must not run on a runtime worker: moving it to a blocking thread
+        // also keeps the runtime free to service the background workspace file
+        // indexing that `@` completion starts.
+        let outcome = tokio::task::spawn_blocking(move || read_task_prompt_inline(request))
+            .await
+            .context("Inline prompt editor task panicked")?;
+
+        match outcome {
+            Ok(InlinePromptOutcome::Submitted(content)) => Ok(content),
+            Ok(InlinePromptOutcome::Aborted) => Ok(String::new()),
+            Err(err) => {
+                // An inline viewport needs the terminal to answer a DSR
+                // cursor-position query (ESC[6n) so ratatui knows which row to
+                // carve the viewport out of. Terminals that do not reply — some
+                // CI pseudo-terminals, dumb terminals, odd remote shells — make
+                // inline rendering impossible. Degrade to `$EDITOR` instead of
+                // failing the command outright.
+                tracing::warn!("Inline prompt editor unavailable ({err}); falling back to $EDITOR");
+                self.get_editor_content(repo_root, resolved_config)
+            }
         }
     }
 
@@ -4342,6 +4458,7 @@ fi
             branch: None,
             prompt: None,
             prompt_file: None,
+            prompt_editor: PromptEditor::default(),
             voice_input: false,
             voice_prompt_file: None,
             voice_required_leader: None,
@@ -5992,6 +6109,7 @@ Ensure MFA is enforced
             branch: Some("test-branch".to_string()),
             prompt: Some("test task".to_string()),
             prompt_file: None,
+            prompt_editor: PromptEditor::default(),
             devshell: None,
             push_to_remote: Some("no".to_string()),
             non_interactive: false,
@@ -6153,6 +6271,7 @@ Ensure MFA is enforced
             branch: Some("test-branch".to_string()),
             prompt: Some("test task".to_string()),
             prompt_file: None,
+            prompt_editor: PromptEditor::default(),
             devshell: None,
             push_to_remote: Some("no".to_string()),
             non_interactive: false,

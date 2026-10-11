@@ -90,6 +90,80 @@ BEHAVIOR:
 NOTES:
 
 - The exact dynamic sources (e.g., listing branches or workspaces) are described in the relevant sections of this spec (see Branch autocompletion under Tasks).
+- `ah shell-completion complete` completes **the `ah` command line**. It is not the surface editors use to complete _prompt text_; that is `ah autocomplete`, below.
+
+### ah autocomplete
+
+```text
+ah autocomplete (--line <LINE> [--cursor <N>] | --trigger <slash|tilde|at> --needle <TEXT>)
+                [--cwd <DIR>] [--limit <N>] [--json]
+
+DESCRIPTION
+  Complete a prompt-text trigger token. This is the completion surface the
+  editor integrations call so that they offer the same vocabulary as the TUI
+  dashboard's prompt textarea instead of inventing their own.
+
+OPTIONS
+  --line <LINE>                 Prompt line to tokenize
+  --cursor <N>                  Cursor position within --line, in bytes. Defaults to the end of --line
+  --trigger <slash|tilde|at>    Trigger symbol, when the caller has already tokenized the line
+  --needle <TEXT>               Text typed after the trigger symbol, excluding the symbol
+  --cwd <DIR>                   Directory to resolve workspace files against. Defaults to the current directory
+  --limit <N>                   Maximum candidates to return (default 25)
+  --json                        Emit the full response as JSON (global flag)
+```
+
+BEHAVIOR:
+
+- **Triggers.** `/` and `~` complete filesystem paths; `@` completes VCS-tracked workspace files. These MUST match `Trigger::Slash`, `Trigger::Tilde` and `Trigger::At` in the TUI dashboard's inline autocomplete. The backtick command palette is deliberately NOT offered: it is a dashboard-only surface.
+- **Token rules.** A trigger is recognized only at a token start — the start of the cursor's row, or immediately after whitespace, `"` or `'`. A trigger character in the middle of a token stays literal, so `src/lib.rs` and `user@example.com` do not open a menu. The needle runs from just after the trigger to the cursor and may itself contain `/` or `.`.
+- **Empty needles.** `/` and `~` return candidates for an empty needle; `@` requires at least one character. This matches the dashboard.
+- `//` returns no candidates: it is an invalid token in the dashboard's UX, and completing it to the filesystem root would be a different answer from the one the dashboard gives.
+- **`replacement` includes the trigger character.** A client replaces the whole token, trigger included — the same contract the dashboard's selection commit has. Directory candidates end with `/` so a client can keep the menu open and descend.
+- Path candidates come from the same `ah_core::autocomplete::complete_filesystem_paths` the REST autocomplete endpoint uses: case-insensitive prefix match on the final path segment, directories first.
+- `@` candidates are fuzzy-matched with the dashboard's nucleo configuration (`CaseMatching::Ignore`, `Normalization::Smart`, `AtomKind::Fuzzy`) and the dashboard's basename bonus, so a basename match outranks an incidental path match.
+- Outside a repository, `@` returns no candidates rather than failing.
+- With no active trigger the command succeeds and reports `"trigger": null` with an empty `items` list, so a client may call it on every keystroke.
+
+OUTPUT:
+
+With `--json`:
+
+```json
+{
+  "trigger": "at",
+  "needle": "editor.rs",
+  "tokenStart": 12,
+  "tokenEnd": 22,
+  "items": [
+    {
+      "label": "crates/ah-core/src/editor.rs",
+      "replacement": "@crates/ah-core/src/editor.rs",
+      "kind": "workspace-file",
+      "score": 276
+    }
+  ]
+}
+```
+
+- `tokenStart` and `tokenEnd` are byte offsets into `--line` delimiting the span a candidate replaces. They are `null` in the `--trigger`/`--needle` form, where the caller already knows the span.
+- `kind` is `file`, `directory` or `workspace-file`.
+
+Without `--json`, one `replacement` per line, so a client with no JSON parser (notably a Vim 9 `omnifunc`) can still consume it.
+
+EXAMPLES:
+
+```bash
+# What the editor integrations run
+ah autocomplete --json --line 'please read @editor.rs' --cursor 22
+
+# Pre-tokenized form
+ah autocomplete --json --trigger slash --needle 'etc/ho'
+```
+
+NOTES:
+
+- Editor integrations pass `$AH_PROMPT_WORKSPACE` as the working directory, because the prompt scratch file itself lives in the temp directory. See [Editor scratch-file contract](task.md#editor-scratch-file-contract).
 
 ### ah acp
 

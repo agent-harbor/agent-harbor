@@ -325,6 +325,80 @@ impl<'a> TaskStore<'a> {
         origin.map(|text| serde_json::from_str(&text)).transpose().map_err(Into::into)
     }
 
+    /// Record the launch envelope a task's sub-sessions run with
+    /// (`CreateTaskRequest.subSessionLaunch`, as JSON).
+    ///
+    /// Written once, right after the task row, by the create-task handler that
+    /// validated it. The executor reads it back ([`Self::sub_session_launch`])
+    /// every time it launches a session of the task, so the envelope survives a
+    /// daemon restart. Returns an error when no task of this tenant has `id`.
+    pub async fn set_sub_session_launch(
+        &self,
+        id: &TaskId,
+        envelope: &serde_json::Value,
+    ) -> crate::Result<()> {
+        let envelope_json = serde_json::to_string(envelope)?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE tasks SET sub_session_launch = {json_expression} \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?"
+            ),
+        );
+        let affected = sqlx::query(&sql)
+            .bind(&envelope_json)
+            .bind(&id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Err(crate::Error::generic(format!(
+                "Cannot record the sub-session launch envelope of task {}: no such task",
+                id.0
+            )));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// The launch envelope recorded by [`Self::set_sub_session_launch`].
+    /// `None` when the task does not exist or declared no envelope.
+    pub async fn sub_session_launch(
+        &self,
+        id: &TaskId,
+    ) -> crate::Result<Option<serde_json::Value>> {
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let projection = if is_postgres {
+            "CAST(sub_session_launch AS TEXT)"
+        } else {
+            "sub_session_launch"
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {projection} AS sub_session_launch FROM tasks \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(&id.0)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let envelope: Option<String> = row.try_get(0)?;
+        envelope.map(|text| serde_json::from_str(&text)).transpose().map_err(Into::into)
+    }
+
     /// Create a new task and return the created record.
     ///
     /// The task is automatically assigned to the tenant from the TenantContext.
@@ -3188,6 +3262,10 @@ pub struct FeedbackRequestRecord {
     /// hand-off and relayed here for delivery on the task's origin channel.
     /// `None` for every request raised on this server.
     pub relayed_from: Option<serde_json::Value>,
+    /// The JSON `FeedbackExploration`: the candidate answers being explored
+    /// speculatively while the request is pending, the session exploring each,
+    /// and what the answer did to them. `None` when nothing is explored.
+    pub exploration: Option<serde_json::Value>,
 }
 
 impl FeedbackRequestRecord {
@@ -3273,6 +3351,122 @@ pub struct FeedbackRequestFilter {
     pub offset: Option<i64>,
 }
 
+/// Which state a feedback request's channel delivery must be in for a
+/// conditional delivery write to apply (`feedback_requests.delivery_state`).
+///
+/// Delivery on the origin channel is a small state machine -- `pending` (not
+/// attempted), `in_flight` (claimed until a lease, the send may have begun),
+/// `done` (the outcome is recorded) -- so that a request whose server died
+/// before delivering it is found and delivered by a sweep, and so that two
+/// deliverers (the creating handler and a sweep, or two sweeps) can never both
+/// send it. Every transition is a compare-and-set on this precondition.
+///
+/// `in_flight` covers every side effect on the channel, not only the first
+/// send: a request withdrawn while its delivery may be on a third-party
+/// channel stays (or is put back) `in_flight` until its retraction is
+/// recorded, so the retraction is claimed, survives a crash and is finished
+/// by whoever settles the claim (see
+/// [`FeedbackRequestStore::record_channel_delivery`] and
+/// [`FeedbackRequestStore::withdraw_with_channel_delivery`]).
+///
+/// `delivery_lease_until` on a `pending` row is a retry time: a sweep that
+/// could not plan the delivery (the channel store was unreachable) defers it
+/// ([`FeedbackRequestStore::defer_channel_delivery`]) and the backlog skips
+/// it until then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedbackDeliveryPrecondition {
+    /// Nothing was attempted (`pending`) and the request is still pending.
+    Unclaimed,
+    /// The caller holds this claim: `in_flight` with exactly this lease, as
+    /// returned by [`FeedbackRequestStore::claim_channel_delivery`].
+    Claimed(String),
+    /// A claim whose lease expired in database time: its deliverer stopped
+    /// (or hung) somewhere between claiming and recording the outcome.
+    ClaimExpired,
+}
+
+/// The lease an owed retraction is armed with when no deliverer holds it: the
+/// epoch, already expired, so the next [`FeedbackDeliveryPrecondition::ClaimExpired`]
+/// claim takes it. The same convention as the
+/// `20261010000002_feedback_delivery_state` backfill of interrupted sends.
+const OWED_RETRACTION_LEASE: &str = "1970-01-01T00:00:00.000Z";
+
+/// Where a settled channel delivery goes next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliverySettlement {
+    /// Final: `done`.
+    Done,
+    /// `done`, written only while the request is not withdrawn.
+    DoneUnlessWithdrawn,
+    /// `done`, unless the request was withdrawn meanwhile; then the
+    /// delivery that just reached the channel is owed a retraction and stays
+    /// `in_flight` under the same lease.
+    RetractIfWithdrawn,
+}
+
+/// Whether a recorded `FeedbackChannelDelivery` may be on the channel right
+/// now and so needs retracting when its request is withdrawn: it was
+/// delivered (`"state": "delivered"`), or its send was interrupted with an
+/// unknown outcome (`"state": "failed"` with `"outcomeUnknown": true`), which
+/// a withdrawal notice retracts. Read from the JSON, as the store records it,
+/// so no caller can forget to say so. [`owed_retraction_sql`] is the same
+/// predicate in SQL.
+fn channel_delivery_owes_retraction(delivery: &serde_json::Value) -> bool {
+    match delivery.get("state").and_then(serde_json::Value::as_str) {
+        Some("delivered") => true,
+        Some("failed") => {
+            delivery.get("outcomeUnknown").and_then(serde_json::Value::as_bool) == Some(true)
+        }
+        _ => false,
+    }
+}
+
+/// [`channel_delivery_owes_retraction`] as a SQL predicate on the
+/// `channel_delivery` column of `feedback_requests` (JSONB on PostgreSQL,
+/// JSON text on SQLite, where `json_extract` reads a JSON `true` as `1`).
+fn owed_retraction_sql(is_postgres: bool) -> &'static str {
+    if is_postgres {
+        "(channel_delivery ->> 'state' = 'delivered' \
+          OR (channel_delivery ->> 'state' = 'failed' \
+              AND channel_delivery ->> 'outcomeUnknown' = 'true'))"
+    } else {
+        "(json_extract(channel_delivery, '$.state') = 'delivered' \
+          OR (json_extract(channel_delivery, '$.state') = 'failed' \
+              AND json_extract(channel_delivery, '$.outcomeUnknown') = 1))"
+    }
+}
+
+/// What a withdrawal records about the request's channel delivery (see
+/// [`FeedbackRequestStore::withdraw_with_channel_delivery`] and
+/// [`FeedbackRequestStore::withdraw_with_retraction_retry`]).
+#[derive(Debug, Clone, Copy)]
+enum WithdrawalDelivery<'a> {
+    /// The caller retracted nothing; a delivery that may be on the channel
+    /// is re-armed as an owed retraction.
+    Unretracted,
+    /// The delivery as the caller's retraction left it; final.
+    Settled(&'a serde_json::Value),
+    /// The caller's retraction failed transiently; recorded, and retried by
+    /// a sweep after `retry_after_secs`.
+    RetryRetraction {
+        delivery: &'a serde_json::Value,
+        retry_after_secs: i64,
+    },
+}
+
+/// A request whose delivery a sweep must finish, across every tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedbackDeliveryBacklogItem {
+    /// The tenant the request belongs to.
+    pub org_id: String,
+    /// The request.
+    pub id: FeedbackRequestId,
+    /// `true` for an expired `in_flight` claim -- an interrupted delivery whose
+    /// outcome is unknown, or, on a withdrawn request, a retraction still
+    /// owed -- `false` for a request never attempted.
+    pub interrupted: bool,
+}
+
 // =============================================================================
 // Feedback Request Store
 // =============================================================================
@@ -3330,12 +3524,13 @@ impl<'a> FeedbackRequestStore<'a> {
              responder_user_id, delivery_operation_id, \
              CAST(origin AS TEXT) AS origin, \
              CAST(channel_delivery AS TEXT) AS channel_delivery, \
-             CAST(relayed_from AS TEXT) AS relayed_from"
+             CAST(relayed_from AS TEXT) AS relayed_from, \
+             CAST(exploration AS TEXT) AS exploration"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
-             origin, channel_delivery, relayed_from"
+             origin, channel_delivery, relayed_from, exploration"
         }
     }
 
@@ -3491,12 +3686,12 @@ impl<'a> FeedbackRequestStore<'a> {
                 org_id, task_id, feedback_type, question, options,
                 attachments, context, session_id, content_dir, timeout,
                 status, created_at, updated_at, expires_at,
-                origin, origin_channel, relayed_from, relay_key
+                origin, origin_channel, relayed_from, relay_key, delivery_state
             )
             VALUES ({org_expression}, ?, ?, ?, {json_expression}, {json_expression},
                     {json_expression}, ?, ?, ?, 'pending', {timestamp_expression},
                     {timestamp_expression}, {timestamp_expression},
-                    {json_expression}, ?, {json_expression}, ?)
+                    {json_expression}, ?, {json_expression}, ?, 'pending')
             RETURNING {projection},
                       NULL AS delivery_operation_state
             "#,
@@ -3871,11 +4066,408 @@ impl<'a> FeedbackRequestStore<'a> {
         Ok(record)
     }
 
-    /// Withdraw a feedback request (set status to withdrawn).
-    pub async fn withdraw(&self, id: FeedbackRequestId) -> crate::Result<FeedbackRequestRecord> {
+    /// The SQL condition a [`FeedbackDeliveryPrecondition`] stands for, and
+    /// the claim lease it binds (for `Claimed`). `now` is database time.
+    fn delivery_precondition_sql(
+        precondition: &FeedbackDeliveryPrecondition,
+    ) -> (&'static str, Option<&str>) {
+        match precondition {
+            FeedbackDeliveryPrecondition::Unclaimed => {
+                ("delivery_state = 'pending' AND status = 'pending'", None)
+            }
+            FeedbackDeliveryPrecondition::Claimed(lease) => (
+                "delivery_state = 'in_flight' AND delivery_lease_until = ?",
+                Some(lease.as_str()),
+            ),
+            FeedbackDeliveryPrecondition::ClaimExpired => (
+                "delivery_state = 'in_flight' AND delivery_lease_until < ?",
+                None,
+            ),
+        }
+    }
+
+    /// Claim the request's channel delivery for `lease_secs` of database time,
+    /// moving it to `in_flight`. `from` is [`FeedbackDeliveryPrecondition::Unclaimed`]
+    /// for a first attempt, or [`FeedbackDeliveryPrecondition::ClaimExpired`]
+    /// to take over an interrupted one.
+    ///
+    /// Returns the claim's lease -- the token [`Self::record_channel_delivery`]
+    /// needs -- or `None` when the precondition no longer holds: another
+    /// deliverer claimed or finished it first, or the request is no longer
+    /// pending. A caller that gets `None` must not send.
+    pub async fn claim_channel_delivery(
+        &self,
+        id: FeedbackRequestId,
+        from: &FeedbackDeliveryPrecondition,
+        lease_secs: i64,
+    ) -> crate::Result<Option<String>> {
+        if matches!(from, FeedbackDeliveryPrecondition::Claimed(_)) {
+            return Err(crate::Error::generic(
+                "a held feedback delivery claim cannot be claimed again",
+            ));
+        }
         let mut tx = self.begin_operation().await?;
         let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
         let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let lease = crate::db_time::db_now_plus_conn(tx.as_mut(), lease_secs).await?;
+        let (condition, _) = Self::delivery_precondition_sql(from);
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests \
+                 SET delivery_state = 'in_flight', delivery_lease_until = ? \
+                 WHERE id = ? AND org_id = {org_expression} AND {condition}"
+            ),
+        );
+        let mut query =
+            sqlx::query(&sql).bind(&lease).bind(id.0).bind(self.tenant.org_id().as_str());
+        if matches!(from, FeedbackDeliveryPrecondition::ClaimExpired) {
+            query = query.bind(&now);
+        }
+        let affected = query.execute(tx.as_mut()).await?.rows_affected();
+        tx.commit().await?;
+        Ok((affected == 1).then_some(lease))
+    }
+
+    /// Record the outcome of delivering the request on its origin channel (the
+    /// JSON `FeedbackChannelDelivery`) and mark the delivery `done` -- only if
+    /// `from` still holds.
+    ///
+    /// A delivery that reached the channel (`"state": "delivered"`) on a
+    /// request that was withdrawn while it was being sent is not `done`: the
+    /// withdrawal could not retract a message that did not exist yet, so the
+    /// retraction is now owed. The row stays `in_flight` under the same lease,
+    /// so the caller -- still the claim's holder -- retracts it and records
+    /// that with [`Self::record_channel_retraction`]; if the caller dies first,
+    /// the lease expires and a recovery sweep finds the withdrawn request
+    /// with a live delivery and retracts it. The returned record's status
+    /// tells the caller which case it is in.
+    ///
+    /// Returns the updated record, or `None` when the precondition no longer
+    /// holds (another deliverer recorded first, or the caller's claim was
+    /// taken over after its lease expired); nothing is written then.
+    pub async fn record_channel_delivery(
+        &self,
+        id: FeedbackRequestId,
+        from: &FeedbackDeliveryPrecondition,
+        delivery: &serde_json::Value,
+    ) -> crate::Result<Option<FeedbackRequestRecord>> {
+        let next_state = if channel_delivery_owes_retraction(delivery) {
+            DeliverySettlement::RetractIfWithdrawn
+        } else {
+            DeliverySettlement::Done
+        };
+        self.settle_channel_delivery(id, from, Some(delivery), next_state).await
+    }
+
+    /// Record the retraction of a withdrawn request's delivery (the JSON
+    /// `FeedbackChannelDelivery` as it now stands, or `None` to leave the
+    /// recorded one as it is) and mark the delivery `done`, only while the
+    /// caller holds the claim `lease`. Unlike [`Self::record_channel_delivery`]
+    /// this never re-arms: it records a final outcome -- the retraction, or a
+    /// failure that will repeat (the delivery says so). A failure that may
+    /// pass is recorded with [`Self::retry_channel_retraction`] instead.
+    pub async fn record_channel_retraction(
+        &self,
+        id: FeedbackRequestId,
+        lease: &str,
+        delivery: Option<&serde_json::Value>,
+    ) -> crate::Result<Option<FeedbackRequestRecord>> {
+        self.settle_channel_delivery(
+            id,
+            &FeedbackDeliveryPrecondition::Claimed(lease.to_string()),
+            delivery,
+            DeliverySettlement::Done,
+        )
+        .await
+    }
+
+    /// [`Self::record_channel_delivery`] for an outcome that is final only
+    /// while the request is not withdrawn: the interrupted send a recovery
+    /// sweep records as failed (or as written to a surface) without knowing
+    /// whether it reached the channel. Returns `None`, writing nothing, when
+    /// `from` no longer holds *or* the request was withdrawn meanwhile -- a
+    /// withdrawn request's interrupted send is an owed retraction, which the
+    /// caller must finish instead of closing it as a failure. A request
+    /// answered or expired meanwhile is recorded: nothing is owed for it, and
+    /// leaving its expired claim behind would put it in every later backlog.
+    pub async fn record_channel_delivery_unless_withdrawn(
+        &self,
+        id: FeedbackRequestId,
+        from: &FeedbackDeliveryPrecondition,
+        delivery: &serde_json::Value,
+    ) -> crate::Result<Option<FeedbackRequestRecord>> {
+        self.settle_channel_delivery(
+            id,
+            from,
+            Some(delivery),
+            DeliverySettlement::DoneUnlessWithdrawn,
+        )
+        .await
+    }
+
+    async fn settle_channel_delivery(
+        &self,
+        id: FeedbackRequestId,
+        from: &FeedbackDeliveryPrecondition,
+        delivery: Option<&serde_json::Value>,
+        settlement: DeliverySettlement,
+    ) -> crate::Result<Option<FeedbackRequestRecord>> {
+        let delivery_json = delivery.map(serde_json::to_string).transpose()?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let (condition, lease) = Self::delivery_precondition_sql(from);
+        let delivery_assignment = if delivery_json.is_some() {
+            format!("channel_delivery = {json_expression}, ")
+        } else {
+            String::new()
+        };
+        let status_condition = match settlement {
+            DeliverySettlement::DoneUnlessWithdrawn => " AND status <> 'withdrawn'",
+            DeliverySettlement::Done | DeliverySettlement::RetractIfWithdrawn => "",
+        };
+        // SET expressions read the row as it was before the update, so the
+        // lease kept for an owed retraction is the one `from` matched.
+        let state_assignment = match settlement {
+            DeliverySettlement::Done | DeliverySettlement::DoneUnlessWithdrawn => {
+                "delivery_state = 'done', delivery_lease_until = NULL"
+            }
+            DeliverySettlement::RetractIfWithdrawn => {
+                "delivery_state = CASE WHEN status = 'withdrawn' THEN 'in_flight' ELSE 'done' END, \
+                 delivery_lease_until = CASE WHEN status = 'withdrawn' \
+                     THEN delivery_lease_until ELSE NULL END"
+            }
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests \
+                 SET {delivery_assignment}{state_assignment} \
+                 WHERE id = ? AND org_id = {org_expression} AND {condition}{status_condition}"
+            ),
+        );
+        let mut query = sqlx::query(&sql);
+        if let Some(delivery_json) = &delivery_json {
+            query = query.bind(delivery_json);
+        }
+        query = query.bind(id.0).bind(self.tenant.org_id().as_str());
+        match from {
+            FeedbackDeliveryPrecondition::Unclaimed => {}
+            FeedbackDeliveryPrecondition::Claimed(_) => query = query.bind(lease),
+            FeedbackDeliveryPrecondition::ClaimExpired => query = query.bind(&now),
+        }
+        let affected = query.execute(tx.as_mut()).await?.rows_affected();
+        if affected != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Delivered feedback request disappeared"))?;
+        tx.commit().await?;
+        Ok(Some(record))
+    }
+
+    /// Put off the next attempt at the request's channel delivery for
+    /// `delay_secs` of database time, because the attempt could not even be
+    /// planned (reading the tenant's channels failed transiently) -- only if
+    /// `from` still holds. Nothing is recorded on the request: the outcome is
+    /// still unknown, and a recovery sweep tries again once the delay has
+    /// passed ([`Self::list_delivery_backlog`] skips it until then), so a
+    /// store outage is retried at that pace rather than on every pass.
+    ///
+    /// From [`FeedbackDeliveryPrecondition::Unclaimed`] the row stays
+    /// `pending` with a retry time; from `ClaimExpired` or a held
+    /// `Claimed` lease it stays `in_flight` with a lease nobody holds that
+    /// expires at the retry time (the claim is released). Returns whether
+    /// the deferral was written.
+    pub async fn defer_channel_delivery(
+        &self,
+        id: FeedbackRequestId,
+        from: &FeedbackDeliveryPrecondition,
+        delay_secs: i64,
+    ) -> crate::Result<bool> {
+        Ok(self.postpone_channel_delivery(id, from, None, delay_secs).await?.is_some())
+    }
+
+    /// Record that an attempt to retract a withdrawn request's delivery
+    /// failed for a reason that may pass (the channel was unreachable), and
+    /// schedule the next attempt `delay_secs` of database time from now --
+    /// only while the caller holds the claim `lease`. `delivery` is the
+    /// `FeedbackChannelDelivery` as it now stands (still owing its
+    /// retraction, with the error and the attempt count).
+    ///
+    /// The row stays `in_flight` with a lease nobody holds that expires at
+    /// the retry time, so the retraction stays owed and a recovery sweep
+    /// takes it over then ([`Self::list_delivery_backlog`]); unlike
+    /// [`Self::record_channel_retraction`] nothing is final. Returns the
+    /// updated record, or `None` when the claim was lost (nothing written).
+    pub async fn retry_channel_retraction(
+        &self,
+        id: FeedbackRequestId,
+        lease: &str,
+        delivery: &serde_json::Value,
+        delay_secs: i64,
+    ) -> crate::Result<Option<FeedbackRequestRecord>> {
+        self.postpone_channel_delivery(
+            id,
+            &FeedbackDeliveryPrecondition::Claimed(lease.to_string()),
+            Some(delivery),
+            delay_secs,
+        )
+        .await
+    }
+
+    /// Move the delivery's `delivery_lease_until` to `delay_secs` of database
+    /// time from now, keeping its state, and (with `delivery`) replace the
+    /// recorded `FeedbackChannelDelivery` -- only if `from` still holds.
+    /// The shared write behind [`Self::defer_channel_delivery`] and
+    /// [`Self::retry_channel_retraction`].
+    async fn postpone_channel_delivery(
+        &self,
+        id: FeedbackRequestId,
+        from: &FeedbackDeliveryPrecondition,
+        delivery: Option<&serde_json::Value>,
+        delay_secs: i64,
+    ) -> crate::Result<Option<FeedbackRequestRecord>> {
+        let delivery_json = delivery.map(serde_json::to_string).transpose()?;
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let now = crate::db_time::db_now_conn(tx.as_mut()).await?;
+        let retry_at = crate::db_time::db_now_plus_conn(tx.as_mut(), delay_secs).await?;
+        let (condition, lease) = Self::delivery_precondition_sql(from);
+        let delivery_assignment = if delivery_json.is_some() {
+            format!(", channel_delivery = {json_expression}")
+        } else {
+            String::new()
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET delivery_lease_until = ?{delivery_assignment} \
+                 WHERE id = ? AND org_id = {org_expression} AND {condition}"
+            ),
+        );
+        let mut query = sqlx::query(&sql).bind(&retry_at);
+        if let Some(delivery_json) = &delivery_json {
+            query = query.bind(delivery_json);
+        }
+        query = query.bind(id.0).bind(self.tenant.org_id().as_str());
+        match from {
+            FeedbackDeliveryPrecondition::Unclaimed => {}
+            FeedbackDeliveryPrecondition::Claimed(_) => query = query.bind(lease),
+            FeedbackDeliveryPrecondition::ClaimExpired => query = query.bind(&now),
+        }
+        let affected = query.execute(tx.as_mut()).await?.rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        }
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Postponed feedback request disappeared"))?;
+        tx.commit().await?;
+        Ok(Some(record))
+    }
+
+    /// The requests, across every tenant, whose channel delivery a sweep must
+    /// finish: pending requests never attempted and created before
+    /// `unclaimed_older_than_secs` ago (younger ones belong to the handler that
+    /// is creating them) whose retry time, if a sweep deferred them, has
+    /// passed; and claims whose lease has expired -- interrupted sends, and
+    /// retractions owed by withdrawn requests. Oldest first, at most `limit`.
+    ///
+    /// Cross-tenant by nature, hence the [`crate::SystemContext`]: run it on
+    /// the background-worker pool, and act on each item through a store scoped
+    /// to its `org_id`.
+    pub async fn list_delivery_backlog(
+        pool: &AnyPool,
+        _system: &crate::SystemContext,
+        unclaimed_older_than_secs: i64,
+        limit: i64,
+    ) -> crate::Result<Vec<FeedbackDeliveryBacklogItem>> {
+        let mut conn = pool.acquire().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(conn.as_mut());
+        let now = crate::db_time::db_now_conn(conn.as_mut()).await?;
+        let created_before =
+            crate::db_time::db_now_plus_conn(conn.as_mut(), -unclaimed_older_than_secs).await?;
+        let (id_projection, org_projection, timestamp_expression) = if is_postgres {
+            (
+                "CAST(id AS BIGINT)",
+                "CAST(org_id AS TEXT)",
+                "CAST(? AS TIMESTAMPTZ)",
+            )
+        } else {
+            ("id", "org_id", "?")
+        };
+        let sql = portable_conn(
+            conn.as_mut(),
+            &format!(
+                "SELECT {id_projection} AS id, {org_projection} AS org_id, delivery_state \
+                 FROM feedback_requests \
+                 WHERE (delivery_state = 'pending' AND status = 'pending' \
+                        AND origin IS NOT NULL AND created_at < {timestamp_expression} \
+                        AND (delivery_lease_until IS NULL OR delivery_lease_until < ?)) \
+                    OR (delivery_state = 'in_flight' AND delivery_lease_until < ?) \
+                 ORDER BY id LIMIT ?"
+            ),
+        );
+        let rows = sqlx::query(&sql)
+            .bind(&created_before)
+            .bind(&now)
+            .bind(&now)
+            .bind(limit)
+            .fetch_all(conn.as_mut())
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let state: String = row.try_get(2)?;
+                Ok(FeedbackDeliveryBacklogItem {
+                    id: FeedbackRequestId(row.try_get(0)?),
+                    org_id: row.try_get(1)?,
+                    interrupted: state == "in_flight",
+                })
+            })
+            .collect()
+    }
+
+    /// Record the speculative exploration of this request's candidate answers
+    /// (the JSON `FeedbackExploration`), replacing the earlier record.
+    ///
+    /// `expected` is the record the caller validated the new one against
+    /// (`None` when there was none). The write is conditional on it still
+    /// being the stored record, so two explorers updating concurrently cannot
+    /// silently overwrite each other's decisions: the loser gets `Ok(None)`,
+    /// writes nothing, and re-reads. The successor rules themselves (pruning
+    /// is final, answers are only added) are the caller's, because they are
+    /// part of the wire contract rather than of storage.
+    pub async fn set_exploration(
+        &self,
+        id: FeedbackRequestId,
+        expected: Option<&serde_json::Value>,
+        exploration: &serde_json::Value,
+    ) -> crate::Result<Option<FeedbackRequestRecord>> {
+        let exploration_json = serde_json::to_string(exploration)?;
+        let mut tx = self.begin_operation().await?;
+        let current = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic(format!("No feedback request {id}")))?;
+        if current.exploration.as_ref() != expected {
+            let _ = tx.rollback().await;
+            return Ok(None);
+        }
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
         let timestamp_expression = if is_postgres {
             "CAST(? AS TIMESTAMPTZ)"
         } else {
@@ -3885,14 +4477,163 @@ impl<'a> FeedbackRequestStore<'a> {
         let sql = portable_conn(
             tx.as_mut(),
             &format!(
-                "UPDATE feedback_requests SET status = 'withdrawn', \
+                "UPDATE feedback_requests SET exploration = {json_expression}, \
                  updated_at = {timestamp_expression} \
+                 WHERE id = ? AND org_id = {org_expression}"
+            ),
+        );
+        let affected = sqlx::query(&sql)
+            .bind(&exploration_json)
+            .bind(&now)
+            .bind(id.0)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        if affected != 1 {
+            let _ = tx.rollback().await;
+            return Err(crate::Error::generic(format!(
+                "Cannot record the exploration of feedback request {id}: no such request"
+            )));
+        }
+        let record = self
+            .get_on(tx.as_mut(), id)
+            .await?
+            .ok_or_else(|| crate::Error::generic("Explored feedback request disappeared"))?;
+        tx.commit().await?;
+        Ok(Some(record))
+    }
+
+    /// Withdraw a feedback request (set status to withdrawn).
+    pub async fn withdraw(&self, id: FeedbackRequestId) -> crate::Result<FeedbackRequestRecord> {
+        self.withdraw_with_channel_delivery(id, None).await
+    }
+
+    /// Withdraw a feedback request and, in the same write, record what became
+    /// of its channel delivery (the JSON `FeedbackChannelDelivery`, normally
+    /// its retraction). `None` leaves the recorded delivery as it is.
+    ///
+    /// One write rather than [`Self::withdraw`] followed by
+    /// [`Self::set_channel_delivery`], so no reader can see the request
+    /// withdrawn while its delivery still claims to be live on the channel,
+    /// and an interruption between the two cannot leave it that way.
+    ///
+    /// With `None` the caller retracted nothing -- because it saw no live
+    /// delivery, or could not reach the channel's configuration -- and the
+    /// write keeps the retraction obligation durable in every interleaving:
+    ///
+    /// - a delivery still `in_flight` (a send claimed and not yet recorded)
+    ///   stays so: its holder finds the request withdrawn when it records the
+    ///   outcome and retracts ([`Self::record_channel_delivery`]), or, if the
+    ///   holder died, the sweep does once the lease expires;
+    /// - a delivery recorded live (`done` with `"state": "delivered"`) -- the
+    ///   caller read the row before the send was recorded, or chose not to
+    ///   retract now -- is put back `in_flight` with an already-expired lease,
+    ///   so the caller (or, failing that, the next sweep) claims it with
+    ///   [`FeedbackDeliveryPrecondition::ClaimExpired`] and retracts it.
+    ///
+    /// "Recorded live" includes a send whose outcome is unknown
+    /// (`"state": "failed"` with `"outcomeUnknown": true`): the question may
+    /// be on the channel, and its retraction is a withdrawal notice.
+    pub async fn withdraw_with_channel_delivery(
+        &self,
+        id: FeedbackRequestId,
+        delivery: Option<&serde_json::Value>,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        match delivery {
+            Some(delivery) => self.withdraw_recording(id, WithdrawalDelivery::Settled(delivery)),
+            None => self.withdraw_recording(id, WithdrawalDelivery::Unretracted),
+        }
+        .await
+    }
+
+    /// Withdraw a feedback request whose retraction the caller attempted and
+    /// which failed for a reason that may pass (the channel was unreachable),
+    /// in one write: the request becomes withdrawn, `delivery` (the
+    /// `FeedbackChannelDelivery` still owing its retraction, with the error
+    /// and attempt count) is recorded, and the delivery is put `in_flight`
+    /// with a lease nobody holds that expires `retry_after_secs` of database
+    /// time from now, when a recovery sweep takes the retraction over (see
+    /// [`Self::retry_channel_retraction`]). Fails as
+    /// [`Self::withdraw_with_channel_delivery`] does when the request can no
+    /// longer be withdrawn.
+    pub async fn withdraw_with_retraction_retry(
+        &self,
+        id: FeedbackRequestId,
+        delivery: &serde_json::Value,
+        retry_after_secs: i64,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        self.withdraw_recording(
+            id,
+            WithdrawalDelivery::RetryRetraction {
+                delivery,
+                retry_after_secs,
+            },
+        )
+        .await
+    }
+
+    async fn withdraw_recording(
+        &self,
+        id: FeedbackRequestId,
+        delivery: WithdrawalDelivery<'_>,
+    ) -> crate::Result<FeedbackRequestRecord> {
+        let delivery_json = match delivery {
+            WithdrawalDelivery::Unretracted => None,
+            WithdrawalDelivery::Settled(delivery)
+            | WithdrawalDelivery::RetryRetraction { delivery, .. } => {
+                Some(serde_json::to_string(delivery)?)
+            }
+        };
+        let mut tx = self.begin_operation().await?;
+        let is_postgres = crate::db_time::conn_is_postgres(tx.as_mut());
+        let org_expression = if is_postgres { "CAST(? AS UUID)" } else { "?" };
+        let timestamp_expression = if is_postgres {
+            "CAST(? AS TIMESTAMPTZ)"
+        } else {
+            "?"
+        };
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let json_expression = if is_postgres { "CAST(? AS JSONB)" } else { "?" };
+        let retry_at = match delivery {
+            WithdrawalDelivery::RetryRetraction {
+                retry_after_secs, ..
+            } => Some(crate::db_time::db_now_plus_conn(tx.as_mut(), retry_after_secs).await?),
+            WithdrawalDelivery::Unretracted | WithdrawalDelivery::Settled(_) => None,
+        };
+        let delivery_assignment = match delivery {
+            WithdrawalDelivery::Settled(_) => format!(", channel_delivery = {json_expression}"),
+            WithdrawalDelivery::RetryRetraction { .. } => format!(
+                ", channel_delivery = {json_expression}, delivery_state = 'in_flight', \
+                   delivery_lease_until = ?"
+            ),
+            WithdrawalDelivery::Unretracted => {
+                let owed = owed_retraction_sql(is_postgres);
+                format!(
+                    ", delivery_state = CASE WHEN delivery_state = 'done' AND {owed} \
+                         THEN 'in_flight' ELSE delivery_state END, \
+                       delivery_lease_until = CASE WHEN delivery_state = 'done' AND {owed} \
+                         THEN '{OWED_RETRACTION_LEASE}' ELSE delivery_lease_until END"
+                )
+            }
+        };
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE feedback_requests SET status = 'withdrawn', \
+                 updated_at = {timestamp_expression}{delivery_assignment} \
                  WHERE id = ? AND org_id = {org_expression} AND status = 'pending' \
                    AND delivery_operation_id IS NULL"
             ),
         );
-        let affected = sqlx::query(&sql)
-            .bind(&now)
+        let mut query = sqlx::query(&sql).bind(&now);
+        if let Some(delivery_json) = &delivery_json {
+            query = query.bind(delivery_json);
+        }
+        if let Some(retry_at) = &retry_at {
+            query = query.bind(retry_at);
+        }
+        let affected = query
             .bind(id.0)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
@@ -4013,7 +4754,7 @@ impl<'a> FeedbackRequestStore<'a> {
     /// session_id, content_dir, timeout, status, response, response_comment,
     /// created_at, updated_at, expires_at, responder_user_id,
     /// delivery_operation_id, origin, channel_delivery, relayed_from,
-    /// delivery_operation_state
+    /// exploration, delivery_operation_state
     fn map_row(row: &sqlx::any::AnyRow) -> crate::Result<FeedbackRequestRecord> {
         let feedback_type_str: String = row.try_get(2)?;
         let options_str: Option<String> = row.try_get(4)?;
@@ -4024,6 +4765,7 @@ impl<'a> FeedbackRequestStore<'a> {
         let origin_str: Option<String> = row.try_get(18)?;
         let channel_delivery_str: Option<String> = row.try_get(19)?;
         let relayed_from_str: Option<String> = row.try_get(20)?;
+        let exploration_str: Option<String> = row.try_get(21)?;
 
         Ok(FeedbackRequestRecord {
             id: FeedbackRequestId(row.try_get(0)?),
@@ -4048,7 +4790,8 @@ impl<'a> FeedbackRequestStore<'a> {
             origin: origin_str.and_then(|s| serde_json::from_str(&s).ok()),
             channel_delivery: channel_delivery_str.and_then(|s| serde_json::from_str(&s).ok()),
             relayed_from: relayed_from_str.and_then(|s| serde_json::from_str(&s).ok()),
-            delivery_operation_state: row.try_get(21)?,
+            exploration: exploration_str.and_then(|s| serde_json::from_str(&s).ok()),
+            delivery_operation_state: row.try_get(22)?,
         })
     }
 }
@@ -7027,6 +7770,694 @@ mod tests {
         assert!(withdrawn.is_terminal());
     }
 
+    /// Withdrawing a request and recording what became of its channel
+    /// delivery is one write: the withdrawn record already carries the
+    /// retraction, and a refused withdrawal records nothing.
+    #[tokio::test]
+    async fn test_feedback_request_withdraw_records_its_retraction_in_the_same_write() {
+        let db = setup_test_db().await;
+        insert_test_task(&db, "test-task").await;
+        let tenant_ctx = TenantContext::default();
+        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let feedback = feedback_store
+            .create(&CreateFeedbackRequestParams {
+                task_id: "test-task".to_string(),
+                feedback_type: FeedbackType::Question,
+                question: "Keep the guest checkout?".to_string(),
+                options: None,
+                attachments: None,
+                context: None,
+                session_id: None,
+                content_dir: None,
+                timeout: None,
+                expires_at: None,
+                origin: None,
+            })
+            .await
+            .unwrap();
+        let delivered = serde_json::json!({ "channel": "telegram", "state": "delivered" });
+        feedback_store.set_channel_delivery(feedback.id, &delivered).await.unwrap();
+
+        let retracted = serde_json::json!({
+            "channel": "telegram",
+            "state": "retracted",
+            "retraction": "deleted"
+        });
+        let withdrawn = feedback_store
+            .withdraw_with_channel_delivery(feedback.id, Some(&retracted))
+            .await
+            .unwrap();
+        assert_eq!(withdrawn.status, FeedbackStatus::Withdrawn);
+        assert_eq!(withdrawn.channel_delivery.as_ref(), Some(&retracted));
+
+        // Already withdrawn: refused, and the recorded delivery is untouched.
+        let again = serde_json::json!({ "channel": "telegram", "state": "delivered" });
+        assert!(
+            feedback_store
+                .withdraw_with_channel_delivery(feedback.id, Some(&again))
+                .await
+                .is_err()
+        );
+        let stored = feedback_store.get(feedback.id).await.unwrap().unwrap();
+        assert_eq!(stored.channel_delivery.as_ref(), Some(&retracted));
+    }
+
+    /// A request's channel delivery is claimed once and recorded once: a
+    /// second claim, a record without the claim's lease, and a take-over of a
+    /// claim whose lease has not expired are all refused, and only an expired
+    /// claim can be taken over or settled by a recovery sweep, which lists
+    /// exactly the requests whose delivery is unfinished.
+    #[tokio::test]
+    async fn test_feedback_channel_delivery_is_claimed_and_recorded_once() {
+        let db = setup_test_db().await;
+        insert_test_task(&db, "test-task").await;
+        let tenant_ctx = TenantContext::default();
+        let store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let params = |question: &str| CreateFeedbackRequestParams {
+            task_id: "test-task".to_string(),
+            feedback_type: FeedbackType::Question,
+            question: question.to_string(),
+            options: None,
+            attachments: None,
+            context: None,
+            session_id: None,
+            content_dir: None,
+            timeout: None,
+            expires_at: None,
+            origin: Some(serde_json::json!({ "channel": "telegram" })),
+        };
+        let system = crate::SystemContext::new(crate::SystemPrivilege);
+        let backlog = |grace: i64| {
+            FeedbackRequestStore::list_delivery_backlog(db.pool(), &system, grace, 100)
+        };
+        let feedback = store.create(&params("Keep the guest checkout?")).await.unwrap();
+
+        // A fresh request is in the backlog once it is older than the grace.
+        assert!(
+            backlog(3_600).await.unwrap().is_empty(),
+            "too young to sweep"
+        );
+        assert_eq!(
+            backlog(-1).await.unwrap(),
+            vec![FeedbackDeliveryBacklogItem {
+                org_id: tenant_ctx.org_id().as_str().to_string(),
+                id: feedback.id,
+                interrupted: false,
+            }]
+        );
+
+        let unclaimed = FeedbackDeliveryPrecondition::Unclaimed;
+        let lease = store
+            .claim_channel_delivery(feedback.id, &unclaimed, 600)
+            .await
+            .unwrap()
+            .expect("the first claim wins");
+        assert_eq!(
+            store.claim_channel_delivery(feedback.id, &unclaimed, 600).await.unwrap(),
+            None,
+            "a claimed delivery cannot be claimed again"
+        );
+        assert_eq!(
+            store
+                .claim_channel_delivery(
+                    feedback.id,
+                    &FeedbackDeliveryPrecondition::ClaimExpired,
+                    600
+                )
+                .await
+                .unwrap(),
+            None,
+            "a live claim cannot be taken over"
+        );
+        assert!(
+            backlog(-1).await.unwrap().is_empty(),
+            "a live claim is not swept"
+        );
+
+        let delivered = serde_json::json!({ "channel": "telegram", "state": "delivered" });
+        let stale = FeedbackDeliveryPrecondition::Claimed("1970-01-01T00:00:00.000Z".to_string());
+        assert!(
+            store
+                .record_channel_delivery(feedback.id, &stale, &delivered)
+                .await
+                .unwrap()
+                .is_none(),
+            "only the claim's holder records the outcome"
+        );
+        assert!(
+            store
+                .record_channel_delivery(feedback.id, &unclaimed, &delivered)
+                .await
+                .unwrap()
+                .is_none(),
+            "a claimed delivery is not recorded as unclaimed"
+        );
+        let recorded = store
+            .record_channel_delivery(
+                feedback.id,
+                &FeedbackDeliveryPrecondition::Claimed(lease.clone()),
+                &delivered,
+            )
+            .await
+            .unwrap()
+            .expect("the holder records");
+        assert_eq!(recorded.channel_delivery.as_ref(), Some(&delivered));
+        assert!(
+            store
+                .record_channel_delivery(
+                    feedback.id,
+                    &FeedbackDeliveryPrecondition::Claimed(lease),
+                    &delivered
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "a recorded delivery is final"
+        );
+        assert!(backlog(-1).await.unwrap().is_empty());
+
+        // A claim whose lease expired is an interrupted delivery: swept as
+        // such, and settled once.
+        let interrupted = store.create(&params("Drop the coupon field?")).await.unwrap();
+        store
+            .claim_channel_delivery(interrupted.id, &unclaimed, -1)
+            .await
+            .unwrap()
+            .expect("claimed");
+        assert_eq!(
+            backlog(3_600).await.unwrap(),
+            vec![FeedbackDeliveryBacklogItem {
+                org_id: tenant_ctx.org_id().as_str().to_string(),
+                id: interrupted.id,
+                interrupted: true,
+            }]
+        );
+        let failed = serde_json::json!({ "channel": "telegram", "state": "failed" });
+        let expired = FeedbackDeliveryPrecondition::ClaimExpired;
+        assert!(
+            store
+                .record_channel_delivery(interrupted.id, &expired, &failed)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            store
+                .record_channel_delivery(interrupted.id, &expired, &failed)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(backlog(-1).await.unwrap().is_empty());
+    }
+
+    /// The delivery state of request `id`: `(delivery_state, delivery_lease_until)`.
+    async fn feedback_delivery_state(
+        db: &Database,
+        id: FeedbackRequestId,
+    ) -> (String, Option<String>) {
+        let mut conn = db.pool().acquire().await.unwrap();
+        let sql = portable_conn(
+            conn.as_mut(),
+            "SELECT delivery_state, delivery_lease_until FROM feedback_requests WHERE id = ?",
+        );
+        let row = sqlx::query(&sql).bind(id.0).fetch_one(conn.as_mut()).await.unwrap();
+        (row.try_get(0).unwrap(), row.try_get(1).unwrap())
+    }
+
+    /// The migrated PostgreSQL database `just test-rust-package` provides
+    /// (`scripts/with-ephemeral-postgres.sh`). A missing or non-PostgreSQL
+    /// `DATABASE_URL` fails the test instead of passing it vacuously.
+    async fn package_postgres() -> Database {
+        let url = std::env::var("DATABASE_URL")
+            .expect("just test-rust-package must provide an ephemeral PostgreSQL DATABASE_URL");
+        assert!(
+            url.starts_with("postgres://") || url.starts_with("postgresql://"),
+            "package test DATABASE_URL must target PostgreSQL"
+        );
+        Database::open_postgres(&url, &crate::connection::PostgresConfig::default())
+            .await
+            .unwrap_or_else(|error| panic!("open migrated PostgreSQL database: {error}"))
+    }
+
+    /// A Telegram-originated question on `task_id`.
+    fn telegram_feedback_params(task_id: &str, question: &str) -> CreateFeedbackRequestParams {
+        CreateFeedbackRequestParams {
+            task_id: task_id.to_string(),
+            feedback_type: FeedbackType::Question,
+            question: question.to_string(),
+            options: None,
+            attachments: None,
+            context: None,
+            session_id: None,
+            content_dir: None,
+            timeout: None,
+            expires_at: None,
+            origin: Some(serde_json::json!({ "channel": "telegram" })),
+        }
+    }
+
+    /// The delivery backlog restricted to `ids`. The cross-tenant backlog of a
+    /// shared PostgreSQL database also holds other tests' rows.
+    async fn backlog_among(
+        db: &Database,
+        unclaimed_older_than_secs: i64,
+        ids: &[FeedbackRequestId],
+    ) -> Vec<FeedbackDeliveryBacklogItem> {
+        let system = crate::SystemContext::new(crate::SystemPrivilege);
+        FeedbackRequestStore::list_delivery_backlog(
+            db.pool(),
+            &system,
+            unclaimed_older_than_secs,
+            10_000,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|item| ids.contains(&item.id))
+        .collect()
+    }
+
+    /// A withdrawal never drops the retraction a delivery on the channel
+    /// needs, whatever it interleaves with: a withdrawal while the send is
+    /// claimed leaves the claim to its holder, whose recorded delivery stays
+    /// owed (`in_flight`, same lease) until it records the retraction; a
+    /// holder that dies leaves it to the sweep once the lease expires; a
+    /// withdrawal that read the row before the send was recorded re-arms the
+    /// recorded delivery for retraction -- a delivered one, and one whose
+    /// outcome is unknown, but not one that definitely failed; a sweep cannot
+    /// close a withdrawn request's interrupted send as a plain failure, but
+    /// does close an answered one's; and a retraction that failed transiently
+    /// stays owed until its retry time. Fails if any of these leaves a
+    /// withdrawn request's message on the channel with nothing that will take
+    /// it back, or leaves a row in every later backlog.
+    async fn withdrawal_keeps_the_retraction_owed(db: &Database, task_id: &str) {
+        let tenant_ctx = TenantContext::default();
+        let store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let params = |question: &str| telegram_feedback_params(task_id, question);
+        let mut ids = Vec::new();
+        let interrupted_item = |id| FeedbackDeliveryBacklogItem {
+            org_id: tenant_ctx.org_id().as_str().to_string(),
+            id,
+            interrupted: true,
+        };
+        let unclaimed = FeedbackDeliveryPrecondition::Unclaimed;
+        let expired = FeedbackDeliveryPrecondition::ClaimExpired;
+        let delivered = serde_json::json!({
+            "channel": "telegram", "state": "delivered", "platformMessageId": "7001"
+        });
+        let retracted = serde_json::json!({
+            "channel": "telegram", "state": "retracted", "retraction": "deleted"
+        });
+        let failed = serde_json::json!({ "channel": "telegram", "state": "failed" });
+        let uncertain = serde_json::json!({
+            "channel": "telegram", "state": "failed", "outcomeUnknown": true
+        });
+
+        // 1. Withdrawn while the holder sends: the holder records, retraction owed.
+        let in_flight = store.create(&params("Withdrawn mid-send?")).await.unwrap();
+        ids.push(in_flight.id);
+        let lease = store
+            .claim_channel_delivery(in_flight.id, &unclaimed, 600)
+            .await
+            .unwrap()
+            .expect("claimed");
+        let withdrawn = store.withdraw_with_channel_delivery(in_flight.id, None).await.unwrap();
+        assert_eq!(withdrawn.status, FeedbackStatus::Withdrawn);
+        assert_eq!(
+            feedback_delivery_state(db, in_flight.id).await,
+            ("in_flight".to_string(), Some(lease.clone())),
+            "the withdrawal leaves the claim to the holder sending it"
+        );
+        assert_eq!(
+            store.claim_channel_delivery(in_flight.id, &expired, 600).await.unwrap(),
+            None,
+            "nobody takes a live send's claim, the withdrawal included"
+        );
+        let recorded = store
+            .record_channel_delivery(
+                in_flight.id,
+                &FeedbackDeliveryPrecondition::Claimed(lease.clone()),
+                &delivered,
+            )
+            .await
+            .unwrap()
+            .expect("the holder records its delivery");
+        assert_eq!(recorded.status, FeedbackStatus::Withdrawn);
+        assert_eq!(recorded.channel_delivery.as_ref(), Some(&delivered));
+        assert_eq!(
+            feedback_delivery_state(db, in_flight.id).await,
+            ("in_flight".to_string(), Some(lease.clone())),
+            "a live delivery on a withdrawn request stays claimed: its retraction is owed"
+        );
+        let settled = store
+            .record_channel_retraction(in_flight.id, &lease, Some(&retracted))
+            .await
+            .unwrap()
+            .expect("the holder records the retraction");
+        assert_eq!(settled.channel_delivery.as_ref(), Some(&retracted));
+        assert_eq!(
+            feedback_delivery_state(db, in_flight.id).await,
+            ("done".to_string(), None)
+        );
+        assert!(
+            store
+                .record_channel_retraction(in_flight.id, &lease, Some(&retracted))
+                .await
+                .unwrap()
+                .is_none(),
+            "a recorded retraction is final"
+        );
+
+        // 2. The holder dies after recording: the expired claim is swept.
+        let orphaned = store.create(&params("Holder died?")).await.unwrap();
+        ids.push(orphaned.id);
+        let short = store
+            .claim_channel_delivery(orphaned.id, &unclaimed, -1)
+            .await
+            .unwrap()
+            .expect("claimed");
+        store.withdraw_with_channel_delivery(orphaned.id, None).await.unwrap();
+        store
+            .record_channel_delivery(
+                orphaned.id,
+                &FeedbackDeliveryPrecondition::Claimed(short),
+                &delivered,
+            )
+            .await
+            .unwrap()
+            .expect("recorded");
+        assert_eq!(
+            backlog_among(db, 3_600, &ids).await,
+            vec![interrupted_item(orphaned.id)]
+        );
+        let takeover = store
+            .claim_channel_delivery(orphaned.id, &expired, 600)
+            .await
+            .unwrap()
+            .expect("the sweep takes the owed retraction over");
+        store
+            .record_channel_retraction(orphaned.id, &takeover, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(backlog_among(db, 3_600, &ids).await.is_empty());
+
+        // 3. The withdrawal read the row before the send was recorded: a
+        //    delivered message and a send of unknown outcome are re-armed, a
+        //    definite failure is not.
+        for (question, outcome, owed) in [
+            ("Stale read?", &delivered, true),
+            ("Stale read, unknown outcome?", &uncertain, true),
+            ("Stale read, definite failure?", &failed, false),
+        ] {
+            let stale = store.create(&params(question)).await.unwrap();
+            ids.push(stale.id);
+            let lease = store
+                .claim_channel_delivery(stale.id, &unclaimed, 600)
+                .await
+                .unwrap()
+                .expect("claimed");
+            store
+                .record_channel_delivery(
+                    stale.id,
+                    &FeedbackDeliveryPrecondition::Claimed(lease),
+                    outcome,
+                )
+                .await
+                .unwrap()
+                .expect("recorded while pending");
+            assert_eq!(feedback_delivery_state(db, stale.id).await.0, "done");
+            store.withdraw_with_channel_delivery(stale.id, None).await.unwrap();
+            if !owed {
+                assert_eq!(
+                    feedback_delivery_state(db, stale.id).await,
+                    ("done".to_string(), None),
+                    "{question}: a delivery that never reached the channel owes nothing"
+                );
+                assert!(
+                    backlog_among(db, 3_600, &ids).await.is_empty(),
+                    "{question}"
+                );
+                continue;
+            }
+            assert_eq!(
+                feedback_delivery_state(db, stale.id).await,
+                (
+                    "in_flight".to_string(),
+                    Some(OWED_RETRACTION_LEASE.to_string())
+                ),
+                "{question}: a delivery the withdrawal did not retract is re-armed, already expired"
+            );
+            assert_eq!(
+                backlog_among(db, 3_600, &ids).await,
+                vec![interrupted_item(stale.id)],
+                "{question}"
+            );
+            let lease = store
+                .claim_channel_delivery(stale.id, &expired, 600)
+                .await
+                .unwrap()
+                .expect("claimable at once");
+            store
+                .record_channel_retraction(stale.id, &lease, Some(&retracted))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        // 4. A sweep cannot close a withdrawn request's interrupted send ...
+        let raced = store.create(&params("Raced by the sweep?")).await.unwrap();
+        ids.push(raced.id);
+        store.claim_channel_delivery(raced.id, &unclaimed, -1).await.unwrap().unwrap();
+        store.withdraw_with_channel_delivery(raced.id, None).await.unwrap();
+        assert!(
+            store
+                .record_channel_delivery_unless_withdrawn(raced.id, &expired, &uncertain)
+                .await
+                .unwrap()
+                .is_none(),
+            "an interrupted send on a withdrawn request is not closed as a failure"
+        );
+        assert_eq!(
+            backlog_among(db, 3_600, &ids).await,
+            vec![interrupted_item(raced.id)]
+        );
+        let lease = store.claim_channel_delivery(raced.id, &expired, 600).await.unwrap().unwrap();
+        store.record_channel_retraction(raced.id, &lease, None).await.unwrap().unwrap();
+
+        // ... but does close an answered request's, which owes nothing; left
+        //     behind, its expired claim would be in every later backlog.
+        let answered = store.create(&params("Answered meanwhile?")).await.unwrap();
+        ids.push(answered.id);
+        store
+            .claim_channel_delivery(answered.id, &unclaimed, -1)
+            .await
+            .unwrap()
+            .unwrap();
+        store.respond(answered.id, serde_json::json!("yes"), None, None).await.unwrap();
+        store
+            .record_channel_delivery_unless_withdrawn(answered.id, &expired, &uncertain)
+            .await
+            .unwrap()
+            .expect("an answered request's interrupted send is recorded");
+        assert_eq!(
+            feedback_delivery_state(db, answered.id).await,
+            ("done".to_string(), None)
+        );
+        assert!(backlog_among(db, 3_600, &ids).await.is_empty());
+
+        // 5. A retraction that failed transiently stays owed until its retry
+        //    time -- from the withdrawal itself and from a claim alike.
+        let mut failing = delivered.clone();
+        failing["error"] = serde_json::json!("retraction failed (attempt 1; it is retried)");
+        failing["retractionAttempts"] = serde_json::json!(1);
+        let unreachable = store.create(&params("Telegram down at withdrawal?")).await.unwrap();
+        ids.push(unreachable.id);
+        let lease = store
+            .claim_channel_delivery(unreachable.id, &unclaimed, 600)
+            .await
+            .unwrap()
+            .unwrap();
+        store
+            .record_channel_delivery(
+                unreachable.id,
+                &FeedbackDeliveryPrecondition::Claimed(lease),
+                &delivered,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let withdrawn = store
+            .withdraw_with_retraction_retry(unreachable.id, &failing, 3_600)
+            .await
+            .unwrap();
+        assert_eq!(withdrawn.status, FeedbackStatus::Withdrawn);
+        assert_eq!(withdrawn.channel_delivery.as_ref(), Some(&failing));
+        let (state, retry_at) = feedback_delivery_state(db, unreachable.id).await;
+        assert_eq!(state, "in_flight", "the failed retraction stays owed");
+        assert!(
+            backlog_among(db, 3_600, &ids).await.is_empty(),
+            "until its retry time"
+        );
+        assert_eq!(
+            store.claim_channel_delivery(unreachable.id, &expired, 600).await.unwrap(),
+            None,
+            "nobody retries it early"
+        );
+        // The retry time passes; the sweep claims it and fails again.
+        assert!(
+            store
+                .defer_channel_delivery(
+                    unreachable.id,
+                    &FeedbackDeliveryPrecondition::Claimed(retry_at.expect("a retry time")),
+                    -1,
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            backlog_among(db, 3_600, &ids).await,
+            vec![interrupted_item(unreachable.id)]
+        );
+        let lease = store
+            .claim_channel_delivery(unreachable.id, &expired, 600)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut failing_again = failing.clone();
+        failing_again["retractionAttempts"] = serde_json::json!(2);
+        assert!(
+            store
+                .retry_channel_retraction(unreachable.id, "not-the-lease", &failing_again, 120)
+                .await
+                .unwrap()
+                .is_none(),
+            "only the claim's holder schedules the retry"
+        );
+        let retrying = store
+            .retry_channel_retraction(unreachable.id, &lease, &failing_again, 120)
+            .await
+            .unwrap()
+            .expect("the holder schedules the retry");
+        assert_eq!(retrying.channel_delivery.as_ref(), Some(&failing_again));
+        let (state, retry_at) = feedback_delivery_state(db, unreachable.id).await;
+        assert_eq!(state, "in_flight");
+        assert_ne!(
+            retry_at.as_deref(),
+            Some(lease.as_str()),
+            "the claim is released"
+        );
+        assert!(backlog_among(db, 3_600, &ids).await.is_empty());
+        assert!(
+            store
+                .record_channel_retraction(unreachable.id, &lease, Some(&retracted))
+                .await
+                .unwrap()
+                .is_none(),
+            "a released claim records nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_withdrawal_during_an_in_flight_send_keeps_the_retraction_owed() {
+        let db = setup_test_db().await;
+        insert_test_task(&db, "test-task").await;
+        withdrawal_keeps_the_retraction_owed(&db, "test-task").await;
+    }
+
+    /// [`withdrawal_keeps_the_retraction_owed`] on PostgreSQL, whose SQL
+    /// differs: the owed-retraction predicate reads the JSONB delivery with
+    /// `->>`, and the timestamps are database time rendered as text.
+    #[tokio::test]
+    async fn test_a_withdrawal_during_an_in_flight_send_keeps_the_retraction_owed_on_postgres() {
+        let db = package_postgres().await;
+        let task_id = format!("owed-retraction-{}", uuid::Uuid::new_v4());
+        insert_test_task(&db, &task_id).await;
+        withdrawal_keeps_the_retraction_owed(&db, &task_id).await;
+        db.close().await;
+    }
+
+    /// A delivery a sweep could not plan is deferred, not settled: it keeps
+    /// its state, nothing is recorded on it, and the backlog skips it until
+    /// its retry time -- from `pending` and from an expired claim alike --
+    /// so an unreachable channel store is retried at that pace, not on every
+    /// pass. Fails if a deferral records an outcome or leaves the row in the
+    /// next pass's backlog.
+    async fn deferred_delivery_waits_for_its_retry_time(db: &Database, task_id: &str) {
+        let tenant_ctx = TenantContext::default();
+        let store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let params = telegram_feedback_params(task_id, "Deferred?");
+        let unclaimed = FeedbackDeliveryPrecondition::Unclaimed;
+        let expired = FeedbackDeliveryPrecondition::ClaimExpired;
+
+        let pending = store.create(&params).await.unwrap();
+        let ids = [pending.id];
+        assert_eq!(backlog_among(db, -1, &ids).await.len(), 1);
+        assert!(store.defer_channel_delivery(pending.id, &unclaimed, 3_600).await.unwrap());
+        assert!(
+            backlog_among(db, -1, &ids).await.is_empty(),
+            "deferred until its retry time"
+        );
+        let (state, _) = feedback_delivery_state(db, pending.id).await;
+        assert_eq!(state, "pending");
+        assert!(store.get(pending.id).await.unwrap().unwrap().channel_delivery.is_none());
+        // Its retry time passes: back in the backlog, and claimable.
+        assert!(store.defer_channel_delivery(pending.id, &unclaimed, -1).await.unwrap());
+        assert_eq!(backlog_among(db, -1, &ids).await.len(), 1);
+        assert!(
+            store
+                .claim_channel_delivery(pending.id, &unclaimed, 600)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            !store.defer_channel_delivery(pending.id, &unclaimed, 3_600).await.unwrap(),
+            "a claimed delivery is not deferred as unclaimed"
+        );
+
+        let interrupted = store.create(&params).await.unwrap();
+        let ids = [interrupted.id];
+        store
+            .claim_channel_delivery(interrupted.id, &unclaimed, -1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(backlog_among(db, -1, &ids).await.len(), 1);
+        assert!(store.defer_channel_delivery(interrupted.id, &expired, 3_600).await.unwrap());
+        assert!(
+            backlog_among(db, -1, &ids).await.is_empty(),
+            "a deferred interrupted send waits too"
+        );
+        assert_eq!(
+            feedback_delivery_state(db, interrupted.id).await.0,
+            "in_flight"
+        );
+        assert_eq!(
+            store.claim_channel_delivery(interrupted.id, &expired, 600).await.unwrap(),
+            None,
+            "nor can it be taken over before its retry time"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_deferred_feedback_delivery_waits_for_its_retry_time() {
+        let db = setup_test_db().await;
+        insert_test_task(&db, "test-task").await;
+        deferred_delivery_waits_for_its_retry_time(&db, "test-task").await;
+    }
+
+    /// [`deferred_delivery_waits_for_its_retry_time`] on PostgreSQL.
+    #[tokio::test]
+    async fn test_a_deferred_feedback_delivery_waits_for_its_retry_time_on_postgres() {
+        let db = package_postgres().await;
+        let task_id = format!("deferred-delivery-{}", uuid::Uuid::new_v4());
+        insert_test_task(&db, &task_id).await;
+        deferred_delivery_waits_for_its_retry_time(&db, &task_id).await;
+        db.close().await;
+    }
+
     #[tokio::test]
     async fn test_feedback_request_list_by_task() {
         let db = setup_test_db().await;
@@ -7310,6 +8741,7 @@ mod tests {
             origin: None,
             channel_delivery: None,
             relayed_from: None,
+            exploration: None,
         };
 
         assert!(!record.is_terminal());

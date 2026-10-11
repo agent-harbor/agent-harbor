@@ -21,6 +21,7 @@ pub mod agent_launchers;
 pub mod ask;
 pub mod ask_engine;
 pub mod auto_answer;
+pub mod autocomplete;
 pub mod branch;
 pub mod branch_context;
 pub mod browser;
@@ -99,6 +100,7 @@ pub mod session_fork;
 pub mod session_join;
 pub mod session_progress;
 pub mod session_report;
+pub mod session_watch;
 pub mod show_execution;
 pub mod snapshot_cmd;
 pub mod spec;
@@ -365,6 +367,12 @@ pub enum Commands {
     /// Install or print shell completions for the ah CLI
     #[command(name = "shell-completion")]
     ShellCompletion(completions::ShellCompletionArgs),
+    /// Complete `/`, `~` and `@` prompt triggers for thin editor clients
+    ///
+    /// This is the completion surface the Emacs and Vim task-prompt modes call,
+    /// so that they offer the same vocabulary as the TUI dashboard's prompt
+    /// textarea instead of inventing their own.
+    Autocomplete(autocomplete::AutocompleteArgs),
     /// Repository management commands
     Repo(repo::RepoArgs),
     /// REST AgentHarborFS snapshot commands
@@ -733,6 +741,7 @@ impl Cli {
             Some(Commands::Daemon(_)) => {}
             Some(Commands::Webui(_)) => {}
             Some(Commands::ShellCompletion(_)) => {}
+            Some(Commands::Autocomplete(_)) => {}
             Some(Commands::Repo(_)) => {}
             Some(Commands::Snapshot(_)) => {}
             Some(Commands::Branch(_)) => {}

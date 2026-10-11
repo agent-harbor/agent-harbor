@@ -21,8 +21,7 @@
 //!     `Uuid::new_v4()` — correctly, because a session needs its own id — and
 //!     the supervisor's id was simply lost;
 //!   * `agent::start::INTERNAL_ENV_VARS` scrubs `AH_HOME` and
-//!     `AH_DAEMON_DB_PATH` before the third-party agent is spawned, and
-//!     `ah review` repoints both at the run's own `daemon.sqlite` first, so the
+//!     `AH_DAEMON_DB_PATH` before the third-party agent is spawned, so the
 //!     child cannot find the supervisor's ledger either.
 //!
 //! Two independent reasons, either sufficient
@@ -54,11 +53,12 @@
 //!     `recording_infrastructure_env_vars_for_session` stops carrying the pair,
 //!     because in a review the coordinator has already exported it and the
 //!     agent would inherit it anyway;
-//!   * the reviewer cells are the only ones that fail if `review/machinery.rs`'s reviewer
-//!     environment stops carrying it, because the launcher inside the reviewer
-//!     would then re-derive the database from an `AH_DAEMON_DB_PATH` that has
-//!     already been repointed at the run's own file — the right session, named
-//!     in a ledger no supervisor monitor has open, which is the same silence.
+//!   * the reviewer cells are the only ones that fail if `ah review` stops
+//!     declaring the channel in its launch envelope (`supervisor`), or the
+//!     daemon stops handing it to the reviewers it launches: the reviewer's
+//!     launcher is started by the DAEMON, whose own environment names whoever
+//!     started it first, so without the declaration the channel would name
+//!     the reviewer's own recording id — the same silence.
 //!
 //! *The sandbox posture* decides whether a path can be carried at all. The
 //! `--no-sandbox` cells travel by the pair; the sandboxed cells cannot, because
@@ -127,9 +127,16 @@ fn ah_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_ah"))
 }
 
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
+use private_daemon::PrivateDaemon;
+
 /// A supervisor with a live session row and a migrated ledger, a workspace, and
 /// a stand-in agent that confirms an issue when it is launched.
 struct Supervised {
+    /// The daemon `ah review` is a workflow task on, fenced inside the
+    /// fixture, so a review cell neither adopts nor replaces the suite's.
+    daemon: PrivateDaemon,
     root: tempfile::TempDir,
     ah_home: PathBuf,
     database: PathBuf,
@@ -198,6 +205,7 @@ impl Supervised {
 
         let log = root.path().join(format!("{name}.log"));
         Self {
+            daemon: PrivateDaemon::new(ah_home.clone()),
             agent_env: root.path().join("agent-environment.txt"),
             confirm_stdout: root.path().join("confirm.stdout"),
             confirm_stderr: root.path().join("confirm.stderr"),
@@ -1028,16 +1036,14 @@ async fn a_sandboxed_sub_session_retracts_through_the_append_only_endpoint() {
 /// where an `ah review` fan-out puts every one of its sub-sessions and
 /// `ReviewCommon::no_sandbox` defaults to `false`. Reaching an endpoint from
 /// there composes three things the direct launch does not have at once: the
-/// coordinator's own export of the supervisor channel, `AH_DAEMON_DB_PATH`
-/// already repointed at the run's **private** `daemon.sqlite`, and the sandbox
-/// arm binding an endpoint out of what survived both. So both directions are
-/// asserted, as in the unsandboxed reviewer cell: one confirmation in the
-/// supervisor's stream and **none** in the run's own ledger.
+/// run declaring the supervisor channel in its launch envelope, the DAEMON
+/// launching the reviewer with it (its own environment names whoever started
+/// it), and the sandbox arm binding an endpoint out of what survived both.
 ///
 /// `--jobs 1` with the default working copy keeps the reviewer in-place, so the
 /// workspace the endpoint is scoped to is the repository under review. That is
-/// not a convenience of the fixture: it is what `ReviewExecution::
-/// uses_prepared_workspaces` resolves for a single-reviewer run.
+/// not a convenience of the fixture: it is what the loop's
+/// `resolveReviewExecution` resolves for a single-reviewer run.
 ///
 /// @tag notifications
 /// @tag agent-notification-channel
@@ -1056,6 +1062,7 @@ async fn a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_end
     ));
 
     let mut review = fixture.supervising_command(true);
+    fixture.daemon.configure(&mut review);
     // No `--no-sandbox`, unlike the cell below. Everything else is identical.
     review
         .args([
@@ -1120,19 +1127,7 @@ async fn a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_end
         "a reviewer is a sub-session with a recording id of its own\n{}",
         fixture.diagnostics()
     );
-    let run_database = run_dir
-        .join("recording-daemon")
-        .join("review-recording-daemon")
-        .join("daemon.sqlite");
-    assert!(
-        run_database.exists(),
-        "the run's private daemon database must exist, or there is no second database for \
-         this cell to be about: {}\n{}",
-        run_database.display(),
-        fixture.diagnostics()
-    );
-
-    // THE CONCLUSION, in both directions.
+    // THE CONCLUSION.
     let (status, stdout, stderr) = fixture.confirmation();
     assert_eq!(
         status,
@@ -1151,15 +1146,16 @@ async fn a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_end
         "through the endpoint rather than by opening a ledger: {stdout:?}\n{}",
         fixture.diagnostics()
     );
-
-    let in_the_runs_own_ledger = confirmations_anywhere_in(&run_database).await;
-    fixture.record(format!(
-        "run-local confirmations: {in_the_runs_own_ledger:?}"
-    ));
+    // The other direction: nothing addressed anywhere else in the ledger the
+    // run's daemon shares with the supervisor — in particular not to the
+    // reviewer's own recording id, which no monitor reads. (Before the review
+    // became a task on the daemon this was the run's private database; the
+    // endpoint must still be scoped to the supervisor's queue and no other.)
+    let everywhere = confirmations_anywhere_in(&fixture.database).await.unwrap_or_default();
+    fixture.record(format!("ledger confirmations: {everywhere:?}"));
     assert!(
-        in_the_runs_own_ledger.unwrap_or_default().is_empty(),
-        "nothing may be appended to the run's own daemon database: the endpoint is scoped to \
-         the supervisor's ledger and to no other\n{}",
+        everywhere.iter().all(|(session, _)| session == SUPERVISOR),
+        "every confirmation must be addressed to the supervisor: {everywhere:?}\n{}",
         fixture.diagnostics()
     );
 
@@ -1168,31 +1164,33 @@ async fn a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_end
     assert_one_confirmation(&delivered, own_session, &fixture);
 }
 
-/// A reviewer that `ah review` launched reaches the agent that launched the run,
-/// across the run's own private daemon database.
+/// A reviewer the run's daemon launched reaches the agent that launched the run.
 ///
-/// ## Why the database is the whole point of this second cell
+/// ## Why the channel is the whole point of this second cell
 ///
-/// `review_recording_daemon_reviewer_env` repoints a reviewer's `AH_HOME` and
-/// `AH_DAEMON_DB_PATH` at the run's own `daemon.sqlite` — deliberately, because
-/// the run owns a private recording daemon. `Database::default_daemon_path`
-/// honours `AH_DAEMON_DB_PATH` first, so naming the right recipient is not
-/// enough: the event has to be appended to the file the supervisor's reader
-/// opens. This cell asserts both directions — one confirmation in the
-/// supervisor's stream, and **none** in the run's own ledger — because "it
-/// published" and "it published somewhere readable" are different facts and the
-/// filed defect satisfied the first.
+/// The reviewer is a session the DAEMON launches, for the loop, through the
+/// orchestration SDK. Its launcher is started with the daemon's environment —
+/// which names whoever started the daemon first, not the agent waiting on this
+/// run — and the launcher then overwrites `AH_SESSION_ID` with the reviewer's
+/// own recording id and scrubs `AH_HOME` / `AH_DAEMON_DB_PATH` before the agent
+/// runs. So naming the right recipient, in the right ledger, depends entirely on
+/// the run declaring its supervisor in the launch envelope and the daemon
+/// handing it on: this cell asserts the channel arrived (naming the supervisor
+/// and its ledger) AND that the confirmation reached the supervisor's monitor,
+/// because "it published" and "it published somewhere readable" are different
+/// facts and the filed defect satisfied the first.
 ///
 /// The reviewer here is the production fan-out: a real `ah review changes`
-/// launching a real `ah claude --non-interactive` under a real recorder, with
-/// the stand-in agent writing the structured report the run waits for.
+/// whose loop spawns the reviewer through the SDK, launched by a real daemon as
+/// a real `ah claude --non-interactive` under a real recorder, with the
+/// stand-in agent writing the structured report the run waits for.
 ///
 /// @tag notifications
 /// @tag agent-notification-channel
 /// @tag review
 /// @tag e2e
 #[tokio::test]
-async fn a_reviewer_reaches_its_supervisor_across_the_runs_own_daemon_database() {
+async fn a_reviewer_the_runs_daemon_launched_reaches_its_supervisor() {
     let fixture = Supervised::new("a-reviewer-reaches-its-supervisor").await;
     let run_dir = fixture.repo.join("target").join("ah-review").join("m6-supervisor");
     std::fs::create_dir_all(&run_dir).expect("create the run directory");
@@ -1206,6 +1204,7 @@ async fn a_reviewer_reaches_its_supervisor_across_the_runs_own_daemon_database()
     ));
 
     let mut review = fixture.supervising_command(true);
+    fixture.daemon.configure(&mut review);
     review
         .args([
             "review",
@@ -1237,8 +1236,9 @@ async fn a_reviewer_reaches_its_supervisor_across_the_runs_own_daemon_database()
         fixture.diagnostics()
     );
 
-    // THE PREMISE: the reviewer ran with a session of its own, and the run has a
-    // daemon database that is not the supervisor's.
+    // THE PREMISE: the reviewer ran with a session of its own, and was handed
+    // the supervisor channel — naming the supervisor and the ledger its queue
+    // is in — rather than finding it in an ambient variable.
     let environment = fixture.agent_environment();
     let own_session = environment
         .get("AH_SESSION_ID")
@@ -1249,23 +1249,20 @@ async fn a_reviewer_reaches_its_supervisor_across_the_runs_own_daemon_database()
         "a reviewer is a sub-session with a recording id of its own\n{}",
         fixture.diagnostics()
     );
-    let run_database = run_dir
-        .join("recording-daemon")
-        .join("review-recording-daemon")
-        .join("daemon.sqlite");
-    assert!(
-        run_database.exists(),
-        "the run's private daemon database must exist, or there is no second database for \
-         this cell to be about: {}\n{}",
-        run_database.display(),
+    assert_eq!(
+        environment.get("AH_SUPERVISOR_SESSION_ID").map(String::as_str),
+        Some(SUPERVISOR),
+        "the reviewer must be handed the supervisor channel\n{}",
         fixture.diagnostics()
     );
-    assert_ne!(
-        run_database, fixture.database,
-        "and it must not be the supervisor's"
+    assert_eq!(
+        environment.get("AH_SUPERVISOR_DAEMON_DB_PATH").map(PathBuf::from),
+        Some(fixture.database.clone()),
+        "and the ledger its queue is in\n{}",
+        fixture.diagnostics()
     );
 
-    // THE CONCLUSION, in both directions.
+    // THE CONCLUSION.
     let (status, stdout, stderr) = fixture.confirmation();
     assert_eq!(
         status,
@@ -1279,16 +1276,13 @@ async fn a_reviewer_reaches_its_supervisor_across_the_runs_own_daemon_database()
         "and name the supervisor as the queue it published to: {stdout:?}\n{}",
         fixture.diagnostics()
     );
-
-    let in_the_runs_own_ledger = confirmations_anywhere_in(&run_database).await;
-    fixture.record(format!(
-        "run-local confirmations: {in_the_runs_own_ledger:?}"
-    ));
+    // Nothing addressed anywhere else in the ledger — in particular not to the
+    // reviewer's own recording id, which no monitor reads.
+    let everywhere = confirmations_anywhere_in(&fixture.database).await.unwrap_or_default();
+    fixture.record(format!("ledger confirmations: {everywhere:?}"));
     assert!(
-        in_the_runs_own_ledger.unwrap_or_default().is_empty(),
-        "nothing may be appended to the run's own daemon database: an event there is \
-         addressed correctly into a file no supervisor monitor has open, which is the \
-         silence this cell exists to catch\n{}",
+        everywhere.iter().all(|(session, _)| session == SUPERVISOR),
+        "every confirmation must be addressed to the supervisor: {everywhere:?}\n{}",
         fixture.diagnostics()
     );
 

@@ -2824,6 +2824,11 @@ pub async fn create_session(
 ) -> ServerResult<Json<CreateSessionResponse>> {
     use ah_local_db::models::{SessionRecord, SessionStore as DbSessionStore};
 
+    // The server's own launch/workspace record is not a caller's to write —
+    // the same refusal `POST /api/v1/tasks` and the SDK spawn make.
+    crate::sub_session_workspace::refuse_server_owned_launch_labels(&request.labels)
+        .map_err(ServerError::BadRequest)?;
+
     // Validate prompt is not empty
     if request.prompt.trim().is_empty() {
         return Err(ServerError::BadRequest(
@@ -3706,7 +3711,9 @@ async fn resolve_branch_envelope(
     // its parent's `sdk.result` would look like it had already reported, and one
     // that inherited its parent's `sdk.outputSchema` would be held to a shape
     // nobody asked this session for.
-    let mut labels = parent.session.task.labels.clone();
+    // `ah.workspace.*` (the PARENT's workspace and its cleanup token) is
+    // dropped here too — `crate::sub_session_workspace::inherited_by_branch`.
+    let mut labels = crate::sub_session_workspace::inherited_by_branch(&parent.session.task.labels);
     labels.retain(|key, _| {
         !crate::output_schema::is_server_owned_label(key)
             && key != crate::output_schema::OUTPUT_SCHEMA_LABEL
@@ -3926,10 +3933,15 @@ async fn create_session_branch_from_request(
     // The ENVELOPE decides these two, and only for a branch admitted as work.
     // A human timeline fork continues the timeline it forked — its parent's
     // labels and its parent's agent — which is what forking a timeline means.
-    let child_labels = envelope
-        .as_ref()
-        .map(|envelope| envelope.labels.clone())
-        .unwrap_or_else(|| parent.session.task.labels.clone());
+    //
+    // Neither inherits the parent's `ah.workspace.*`: the child works in its
+    // own materialised copy, and the parent's record — path, provisioning
+    // state, cleanup token — would make the child advertise (and release) the
+    // parent's tree. See `crate::sub_session_workspace::inherited_by_branch`.
+    let child_labels =
+        envelope.as_ref().map(|envelope| envelope.labels.clone()).unwrap_or_else(|| {
+            crate::sub_session_workspace::inherited_by_branch(&parent.session.task.labels)
+        });
     let child_agent = envelope
         .as_ref()
         .map(|envelope| envelope.agent.clone())
@@ -6974,12 +6986,26 @@ pub async fn delete_session(
 
     // Force-cancel the task if it's running. A cancel failure that is_db_unavailable
     // classifies as a Postgres outage falls back to the emergency safety path
-    // (Durable-Execution-State-and-HA M8b §4); other cancel failures are
-    // best-effort here and do not block the delete.
+    // (Durable-Execution-State-and-HA M8b §4). Any other cancel failure fails
+    // the delete BEFORE the session is deleted: the cancellation is what stops
+    // the agent and releases the session's workspace, and a delete that
+    // succeeded anyway would report a session gone whose agent may still run
+    // or whose workspace is still held — with no row left to retry the
+    // release from. The caller sees the failure and the session stays
+    // addressable, so `DELETE` can be retried.
     if let Some(controller) = state.task_controller.as_ref() {
         if let Err(e) = controller.cancel_task(&session_id).await {
             if is_db_unavailable(&e) {
                 maybe_safety_fallback_stop(&state, &session_id, &e, "cancel session").await?;
+            } else {
+                warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "cancelling the session failed; it is not deleted"
+                );
+                return Err(ServerError::Internal(format!(
+                    "failed to cancel session '{session_id}'; it was not deleted: {e:#}"
+                )));
             }
         }
     }

@@ -197,7 +197,7 @@
       status: passing
 
     - test_name: verify_shared_binary_cache_round_trip
-      description: A realization published from this workstation is substituted by locked identity on a second machine with no local build. Automated as M8's cache-substitution CI check (=ci_cache_substitution_executes_nothing=) rather than a two-machine rehearsal; see M8.
+      description: A realization published from this workstation is substituted by locked identity on a second machine with no local build. Automated as M8's cache-substitution CI check (=ci_cache_substitution_executes_nothing=, the `cache-substitution-windows` job) rather than a two-machine rehearsal; pending that job's first green run; see M8.
       status: pending
 
 *** Implementation Details
@@ -2142,8 +2142,11 @@
           only its Windows one is pinned; and the WiX payload is
           architecture-neutral but its slice qualifies itself =x86_64= and
           nothing has run it on an arm64 Windows host.
-    - [ ] *Automate the round trip as a CI check: a build of what the
-          shared cache already holds executes nothing.* Proposed
+    - [-] *Automate the round trip as a CI check: a build of what the
+          shared cache already holds executes nothing.* **Landed
+          2026-10-10, not yet run** (see "Landed" below): it runs only on
+          the promotion pull request, and it needs two repository secrets
+          and a published reprobuild v0.2.10 first. Proposed
           2026-10-08 as the automated form of M0's
           =verify_shared_binary_cache_round_trip= and of the clean-machine
           rehearsal below. A two-machine rehearsal is too heavy to run
@@ -2176,13 +2179,125 @@
           fingerprint, =portable-restore-failed=, …), so a reader can tell
           "not published yet" from "two hosts disagree on a key".
 
-          *Open decision: who repopulates.* Self-healing needs a publisher
-          to run at the new key. Either the CI job publishes what it had
-          to build (it needs the cache publishing key, and it then
-          publishes from an untrusted context), or the designated
-          publishing workstation builds the same revision, and CI waits
-          for it. The first heals in one run, the second keeps
-          publication on trusted hosts. Not decided.
+          *Decided 2026-10-10: CI publishes what it built.* Self-healing
+          needs a publisher to run at the new key, and the CI job that
+          missed is it: it publishes the records and outputs it had to
+          build, so the next run passes. That heals in one run, at the
+          cost of giving CI the cache publishing key and publishing from
+          CI rather than only from the designated workstation. The
+          alternative, waiting for the trusted workstation to build the
+          same revision, was rejected. Consequences for the
+          implementation: the job runs with the publishing key as a
+          secret, publication happens after the check has recorded its
+          verdict (a run that had to build still FAILS; it heals the
+          NEXT run), and the check's failure output says that it
+          published, so a re-run is the expected next step.
+
+          *Landed 2026-10-10.* Two pieces, both in this repository.
+
+          The verdict is =scripts/check_cache_substitution.py= (=just
+          check-cache-substitution <report>=). It reads the report =repro
+          build --measure=trace --write-report= already writes rather than
+          a format of its own, so it needs no engine release, and it lives
+          here because the triage rule it prints is this milestone's. PASS
+          iff every build action is served (=launched=false=, status
+          =asCacheHit= or =asUpToDate=). On a failure it lists each
+          executed action with its lookup event (=portable-miss
+          weak=<hex>=, =portable-record-refused=,
+          =portable-restore-failed=, =portable-lookup-failed=,
+          =portable-unresolved=, or none when an upstream miss kept it
+          from being looked up), whether its result was shareable at all,
+          and whether this run published it, then quotes the triage rule
+          above. The recipe's provider compile is reported and not judged:
+          it plans the build, and its cache entry is keyed on absolute
+          paths, so a fresh runner always compiles it. Its tests
+          (=just test-check-cache-substitution=, also a prek hook) replay
+          four real builds of gemini-cli, trimmed to the fields the verdict
+          reads: three in one store, and the clean-store rehearsal below.
+
+          The job is =cache-substitution-windows= in
+          =.github/workflows/ci.yml=, so it runs where the rest of CI does:
+          on the promotion pull request into =dev=. It runs on
+          =[self-hosted, windows, x64]= and never through the runner-mode
+          switch, because =repro-cache= resolves to a NetBird address only
+          the fleet reaches, and a portable record is scoped to the
+          platform that built it. Store and action cache are fresh
+          directories under the runner's temp. A preflight fails the job,
+          naming the runner, when it has no =caches.conf= or no endpoint
+          answers, so an unenrolled runner is never reported as a key
+          problem. The engine is a PINNED release (v0.2.10, checksum
+          verified), installed ahead of the runner's own =repro=: the
+          runners install reprobuild's =dev= tip at bootstrap, and two
+          engines would derive two sets of keys. v0.2.7 is the first tag
+          whose portable roots name the recipe's repository and whose
+          =node_package= stops gemini-cli's bundle naming the checkout;
+          v0.2.7 to v0.2.9 never published (their all-or-nothing release
+          failed on Linux and macOS), so v0.2.10 is the first that can.
+          The package is
+          =reprobuild-packages= at a pinned revision (=dev= at 9d9176b),
+          cloned with no =../reprobuild= beside it, so the engine and the
+          libraries the recipe compiles against come from the one release.
+
+          *How "publish after the verdict" is met.* The engine publishes
+          a record the moment the action that produced it finishes, and it
+          never republishes an action it later serves from its local memo
+          plane, so there is no separate publish pass to run after a
+          verdict: a second build would serve everything locally and
+          publish nothing. What the decision needs is that publication
+          cannot change the verdict, and it cannot: the verdict is read
+          from what LAUNCHED. So the one build publishes inline, the
+          verdict step records PASS or FAIL with what was published, and
+          only the job's last step enforces it.
+
+          *The one failure that inline publication does not heal, found
+          by running it.* Three consecutive gemini-cli builds in one store
+          on this workstation, 2026-10-10. First: 4 of 6 actions executed.
+          =node-build= was refused by the action cache for
+          =unblessed-entropy= (node reads the OS RNG at startup), so it
+          left no record and published nothing, and the three actions
+          after it re-ran and were published. Second:
+          =determinism-probe-verified= admitted =node-build= (identical
+          inputs, byte-identical outputs) and published it. Third: all six
+          served, nothing launched, about 50 s. The probe admits only on a
+          LATER build in the SAME store, which a clean runner's single
+          build never is. So when the verdict reports such a candidate,
+          the job builds a second time after the verdict, and that build
+          publishes what the probe admits. The verdict names this case
+          (=ineligible=) and does not promise that a re-run heals it.
+
+          *Rehearsed locally against a clean store, and it is red today.*
+          Same engine (the workstation's reprobuild build), same host, same
+          =reprobuild-packages= revision, but a fresh clone at another path
+          with an empty store and action cache and no publishing key: the
+          job's situation minus the second machine. 6 of 6 actions
+          executed, 44 min. The verdict names why, in order. =npm-fetch=
+          and =npm-vendor= RESOLVED remotely under the same strong keys the
+          workstation published, so their keys agree across checkouts.
+          =node-build= MISSED at the very weak fingerprint the workstation
+          published under (=2ba74f91...=), so the record exists and this
+          checkout derives a different strong key. That is the
+          "hosts disagree" case, here between two checkouts on one host.
+          The three actions after it observed one or two more inputs than
+          on the workstation and computed different strong keys. Because
+          =node-build= had to run, =npm-fetch='s source tree had to be
+          restored, and the cache holds only its record ("no outputs
+          published for this record"): a release-scope cache publishes the
+          bytes of public outputs only. So =npm-fetch= ran, =npm-vendor=
+          was dropped after it, and everything executed. The first CI runs
+          are therefore expected to stay red on =node-build= until that
+          disagreement is found. That is the check doing its job, not a
+          failure that a re-run heals. The report is the fourth fixture
+          (=clean-checkout.json=).
+
+          *Secrets.* =REPRO_PUBLISH_KEY= (the =ecdsa-p256:<64 hex>= private
+          scalar) and =REPRO_PUBLISH_CERT= (its 130-hex public key) are
+          repository secrets, the names reprobuild's own CI uses. They must
+          be an enrolled producer. The CI publisher whose public half is
+          =infra/services/repro-binary-cache/ci-publisher-pubkey.txt= already
+          is, both on the allowed-signer list and in the fleet's trusted
+          keys. Without the secrets the job still judges, but clears the
+          runner's own identity, publishes nothing, and says that a re-run
+          will not heal.
 
     - [-] A clean-machine rehearsal: a host with only =repro= installed
           reaches a working Agent Harbor dev env by substitution alone.
@@ -2253,8 +2368,12 @@
       status: pending
 
     - test_name: ci_cache_substitution_executes_nothing
-      description: On a CI runner with an empty store and action cache, activating the dev env and building a from-source package that the shared cache already holds executes no local build action. A failure is expected to self-heal once the cache is repopulated; see the deliverable.
+      description: On a CI runner with an empty store and action cache, activating the dev env and building a from-source package that the shared cache already holds executes no local build action. A failure is expected to self-heal once the cache is repopulated; see the deliverable. Implemented as the `cache-substitution-windows` job in .github/workflows/ci.yml; pending its first green run on a promotion pull request.
       status: pending
+
+    - test_name: bash -c "python3 -m unittest scripts/test_check_cache_substitution.py"
+      description: The cache-substitution verdict passes a report whose every build action was served, and on a failure names each executed action with its portable-cache reason and whether the run published it, including four real gemini-cli builds (in one store - entropy refusal, probe admission, all served - and a fresh clone with an empty store).
+      status: passing
 
 *** Implementation Details
     - Three emitters produce a =TarballProvisioningDef= and only two were
@@ -2281,8 +2400,40 @@
     - ../reprobuild/libs/repro_tool_profiles/src/repro_tool_profiles.nim
     - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/postgresql.nim
     - ../reprobuild/libs/repro_dsl_stdlib/src/repro_dsl_stdlib/packages/clang.nim
+    - .github/workflows/ci.yml — the `cache-substitution-windows` job
+    - scripts/check_cache_substitution.py — the verdict it enforces
 
 *** Outstanding Tasks
+    - [ ] Turn the cache-substitution job green. Three things outside this
+          repository's code: add the =REPRO_PUBLISH_KEY= and
+          =REPRO_PUBLISH_CERT= repository secrets (an enrolled producer;
+          see the deliverable); publish reprobuild v0.2.10 (its release run
+          was in progress on 2026-10-10, and v0.2.7 to v0.2.9 failed to
+          publish), or bump =CACHE_CHECK_REPRO_VERSION= to the first
+          release that does; then run it on a promotion pull request. The
+          first run is expected to fail and publish. The next can pass only
+          once the =node-build= key disagreement below is fixed, because the
+          local rehearsal reproduced it without a second machine.
+    - [ ] Find why a second checkout derives a different strong key for
+          gemini-cli's =node-build= (same weak fingerprint, record
+          published) and why the actions after it observe one or two more
+          inputs. Reproduce with the local rehearsal described in the
+          deliverable: a fresh clone at another path, an empty
+          =REPRO_STORE_ROOT= and =REPROBUILD_ACTION_CACHE_ROOT=, and
+          =REPRO_PORTABLE_CACHE=1=. Then decide whether a partial miss
+          should still be survivable: with a release-scope cache an
+          intermediate action's record is served but its bytes are not
+          published, so one miss downstream re-executes everything above
+          it. The options are publishing intermediate outputs from CI
+          (=REPRO_BINARY_CACHE_SCOPE=intermediate=, a policy change for a
+          shared cache) or accepting it.
+    - [ ] Make gemini-cli's =node-build= cacheable on a FIRST build. It is
+          refused for =unblessed-entropy= because node reads the OS RNG at
+          startup, so a single build never records it; the job works
+          around that with a second build for the determinism probe. A
+          blessing for node's startup entropy in
+          =repro_core/entropy_blessings= (if it cannot reach the bundle)
+          would remove the second build.
     - [X] Share one realized Rust distribution between rustc, cargo, clippy
           and rustfmt instead of realizing four copies of the same archive.
           **Done, and measured on the real distribution.**

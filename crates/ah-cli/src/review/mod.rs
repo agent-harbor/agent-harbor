@@ -16,24 +16,33 @@
 //! (`specs/CLI/review.md` § "THE LOOP IS AN AH-LIB WORKFLOW", and
 //! [`CommandLineAhLib`] for why a repository cannot substitute it unasked).
 //!
-//! What remains in Rust is the command surface and the machinery a loop cannot
-//! reach any other way:
+//! The loop is an orchestration-SDK consumer, like `ah implement`'s: every
+//! reviewer is a session the daemon launches (`sdk.spawnSession` with a
+//! `workspace` and the launch slot of the operator's launch envelope), nudged
+//! by continuing that session, and watched with `ah session watch` /
+//! `ah session logs`. What remains in Rust is the command surface and the
+//! machinery a loop reaches through public commands:
 //!
-//! - [`dispatch`] — normalising the flags, the foreground/detached decision,
-//!   and the hand-off to the workflow engine;
-//! - [`step`] — `ah review step <op>`, one mechanical step per invocation, the
-//!   surface the loop drives (`review-isolation.ts` already drove
-//!   `ah review merge` and `ah review cleanup` the same way);
-//! - [`machinery`] — the private recording daemon, credential projection,
-//!   workspace preparation, prompt rendering through `AhLib`, the launcher and
-//!   its process-group handling, the report and fix-artifact gates, the
-//!   coordinator merge with its `--loop smart` resolver and submodule guard,
-//!   the teardown and orphan sweep, and the run's session rows and report;
-//! - `merge`, `cleanup`, `cleanup-orphans` and `milestone`, whose contracts
-//!   are unchanged.
+//! - [`dispatch`] — normalising the flags, the trust decision for a project
+//!   loop, the foreground/detached decision, the launch envelope, and the
+//!   hand-off to the workflow engine as a daemon-backed task
+//!   (`ExecArgs::for_workflow`); a dry run alone runs daemonless;
+//! - `run` — the run's record: its session rows (`<run>.<reviewer>` children,
+//!   under which the loop parents each reviewer's session), its report, its
+//!   slow notification, and the private channel through which the loop reports
+//!   progress and verdicts (`RunChannel`);
+//! - [`merge`] and [`conflict`] — `ah review merge`: the coordinator merge,
+//!   the completion policy, the submodule publication guard, and the
+//!   `--loop smart` resolver, itself an SDK session (`resolver`);
+//! - [`cleanup`] — `ah review cleanup` and `cleanup-orphans`: the teardown and
+//!   the orphan sweep;
+//! - [`invocation`], [`subject`], [`record`] — shared argument resolution, the
+//!   reviewed subject, and the run's progress record;
+//! - `milestone` — `ah review milestone`.
 //!
-//! `crates/ah-cli/tests/review_is_a_workflow.rs` guards that the loop body
-//! does not come back.
+//! `crates/ah-cli/tests/review_is_a_workflow.rs` guards that neither the loop
+//! body nor a side channel around the SDK (such as the former
+//! `ah review step`) comes back.
 
 #![allow(clippy::disallowed_methods)] // CLI command intentionally prints to stdout
 
@@ -47,22 +56,36 @@ use clap::{Args, Subcommand, ValueEnum};
 use crate::agent::start::HomeIsolationMode;
 use crate::implement::LoopMode;
 
+pub mod cleanup;
 pub mod conflict;
 mod dispatch;
-pub mod machinery;
-mod step;
+pub mod invocation;
+pub mod merge;
+mod milestone;
+pub mod record;
+mod resolver;
+mod run;
+pub mod subject;
+#[cfg(test)]
+mod test_support;
 
-pub use dispatch::{LoopExit, TRUST_PROJECT_LOOP_ENV};
-pub(crate) use machinery::ReviewSubjectKind;
-pub use machinery::{
-    CoordinatorBranchMode, IN_AGENT_SHELL_ENV, ReviewDisposition, ReviewMergeBranch,
-    ReviewMergeOutcome, ReviewNudgeAttempt, ReviewPhase, ReviewPhaseState, ReviewRunLifetime,
-    ReviewRunProgress, ReviewTeardownDecision, ReviewWorkspaceCleanupTarget,
-    ReviewerBranchToCollect, ReviewerSubSession, cleanup_review_run_resources,
-    merge_review_branches, review_conflict_side, review_merge_failure_message,
-    review_phase_description, review_run_lifetime, review_run_owned_steps,
-    review_run_owner_marker_path, review_teardown_decision, write_review_run_owner_marker_for,
+pub use cleanup::{
+    ReviewRunLifetime, ReviewTeardownDecision, ReviewWorkspaceCleanupTarget,
+    ReviewerBranchToCollect, ReviewerSessionControl, ReviewerSessions, ReviewerSessionsNotStopped,
+    ReviewerSubSession, cleanup_review_run_resources, review_run_lifetime,
+    review_teardown_decision, stop_reviewer_sessions,
 };
+pub use dispatch::{LoopExit, TRUST_PROJECT_LOOP_ENV};
+pub use invocation::IN_AGENT_SHELL_ENV;
+pub use merge::{
+    CoordinatorBranchMode, ReviewMergeBranch, ReviewMergeOutcome, merge_review_branches,
+    review_conflict_side, review_merge_failure_message,
+};
+pub use record::{
+    ReviewDisposition, ReviewNudgeAttempt, ReviewPhase, ReviewPhaseState, ReviewRunProgress,
+    review_phase_description,
+};
+pub(crate) use subject::ReviewSubjectKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ReviewMergePolicy {
@@ -155,18 +178,6 @@ pub enum ReviewCommand {
     /// unchanged. This lets the agentic outer loop stay to just implement →
     /// review without a separate close step.
     Milestone(ReviewMilestoneArgs),
-    /// Plumbing for the ah-lib review loop: one mechanical step of a run.
-    ///
-    /// `ah review changes|codebase` is run by an ah-lib loop
-    /// (`ah-lib/loops/review-fan-out.ts`); this is the surface that loop drives
-    /// for the steps that need Agent Harbor's own machinery — the private
-    /// recording daemon, credential projection, workspace preparation, the
-    /// launcher, the report gates, the coordinator merge, the teardown and the
-    /// run's session and report. Every invocation does exactly one step and
-    /// decides nothing about the next one. Hidden from `--help` because it is a
-    /// contract with the loop, not a command a person types.
-    #[command(hide = true)]
-    Step(step::ReviewStepArgs),
 }
 
 /// Review a milestone's changes and close it on pass.
@@ -238,6 +249,61 @@ pub struct ReviewMergeArgs {
     /// Review run directory containing `parallel-reviewers.json`.
     #[arg(value_name = "RUN_DIR")]
     pub run_dir: PathBuf,
+
+    /// Who settles a conflict between two reviewers' fixes.
+    ///
+    /// `rigid` (the default for this command) stops and hands the conflict to
+    /// you. `smart`/`agentic` launch a resolver agent in the coordinator
+    /// worktree, verify what it produced, and land it — only under a review
+    /// run's workflow task, whose daemon launches the resolver as one of its
+    /// sessions; `ah review changes|codebase` passes its own `--loop` here.
+    #[arg(long = "loop", value_enum, default_value = "rigid")]
+    pub loop_mode: LoopMode,
+
+    /// The command that proves a `--loop smart` resolution is safe to land
+    /// (see `ah review codebase --resolution-check`).
+    #[arg(long = "resolution-check", value_name = "COMMAND")]
+    pub resolution_check: Option<String>,
+
+    /// The agent a `--loop smart` resolver runs.
+    #[arg(long, env = "AH_AGENT", hide_env = true, default_value = "claude")]
+    pub agent: AgentSoftware,
+
+    /// The model a `--loop smart` resolver runs.
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// How long a `--loop smart` resolver session may run (`90s`, `45m`, `2h`,
+    /// or seconds) before it is cancelled and the conflict is handed to you as
+    /// `--loop rigid` would. Default: one hour.
+    #[arg(
+        long = "resolver-timeout",
+        value_name = "DURATION",
+        env = "AH_REVIEW_RESOLVER_TIMEOUT",
+        hide_env = true,
+        value_parser = resolver::parse_resolver_timeout
+    )]
+    pub resolver_timeout: Option<std::time::Duration>,
+
+    /// `on-pass` lands the coordinator branch on the invoking branch after a
+    /// successful merge (see `ah review codebase --merge-policy`).
+    #[arg(long = "merge-policy", value_enum, default_value_t = ReviewMergePolicy::Manual)]
+    pub merge_policy: ReviewMergePolicy,
+
+    /// `on-pass` pushes the invoking branch after `--merge-policy on-pass`
+    /// lands something.
+    #[arg(long = "push-policy", value_enum, default_value_t = ReviewPushPolicy::Never)]
+    pub push_policy: ReviewPushPolicy,
+
+    /// The invoking branch's HEAD when the review started, so a push after a
+    /// no-branch remote patch hand-off knows whether anything moved.
+    #[arg(long = "start-head", value_name = "COMMIT")]
+    pub start_head: Option<String>,
+
+    /// Print the outcome as one JSON object on the last line of stdout — what
+    /// the review loop reads — instead of failing on a conflict.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Sweep abandoned reviewer worktrees and branches from previous review runs.
@@ -609,17 +675,12 @@ pub struct CommandLineAhLib {
 }
 
 impl ReviewArgs {
-    /// Whether this is `ah review step`, the review loop's plumbing.
-    #[must_use]
-    pub fn is_step(&self) -> bool {
-        matches!(self.command, ReviewCommand::Step(_))
-    }
-
     /// Run the parsed `ah review` command.
     ///
     /// `changes` and `codebase` are dispatched to the ah-lib loop; `merge`,
     /// `cleanup`, `cleanup-orphans` and `milestone` are self-contained commands
-    /// with contracts of their own; `step` is the loop's plumbing.
+    /// with contracts of their own, `merge` and `cleanup` being also how the
+    /// loop reaches the coordinator merge and the teardown.
     ///
     /// `command_line` is what the operator named with `--ah-lib` /
     /// `--ah-lib-overlay` on this command line; see [`CommandLineAhLib`].
@@ -630,11 +691,12 @@ impl ReviewArgs {
         command_line: &CommandLineAhLib,
     ) -> anyhow::Result<()> {
         match self.command {
-            ReviewCommand::Cleanup(args) => machinery::cleanup_review_run(args).await,
-            ReviewCommand::CleanupOrphans(args) => machinery::cleanup_review_orphans(args).await,
-            ReviewCommand::Merge(args) => machinery::merge_review_run(args).await,
-            ReviewCommand::Milestone(args) => machinery::review_milestone(args).await,
-            ReviewCommand::Step(args) => step::run(args, ah_lib).await,
+            ReviewCommand::Cleanup(args) => cleanup::cleanup_review_run(args, config).await,
+            ReviewCommand::CleanupOrphans(args) => {
+                cleanup::cleanup_review_orphans(args, config).await
+            }
+            ReviewCommand::Merge(args) => merge::merge_review_run(args, ah_lib).await,
+            ReviewCommand::Milestone(args) => milestone::review_milestone(args).await,
             ReviewCommand::Changes(args) => {
                 dispatch::run(
                     dispatch::ReviewRequest {

@@ -8,7 +8,8 @@
 //! in `ah-lib/tests/review-fan-out.test.ts` (`resolveReviewExecution` — the
 //! review loop decides concurrency since M2 of
 //! `milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org`, with
-//! the agent's cap reported by `ah review step begin`); the cells here
+//! the agent's cap handed to the loop in the run plan by `ah review`'s
+//! dispatcher); the cells here
 //! drive the actual `ah` binary in dry-run mode and assert that the
 //! concurrency value printed to stdout matches the cap (or the override).
 //!

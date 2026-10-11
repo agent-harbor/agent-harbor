@@ -1,0 +1,32 @@
+{
+  "channel": "tray",
+  "items": [
+    {
+      "feedbackId": "FEEDBACK_ID",
+      "taskId": "TASK_ID",
+      "type": "question",
+      "question": "Is this the change you want on the settings screen?",
+      "status": "pending",
+      "delivery": {
+        "channel": "tray",
+        "mode": "announcement",
+        "needs": [
+          "attachments",
+          "annotation",
+          "inline_reply"
+        ],
+        "unmet": [
+          "attachments",
+          "annotation",
+          "inline_reply"
+        ],
+        "link": "http://ah.test/tasks/TASK_ID?feedback=FEEDBACK_ID",
+        "state": "delivered",
+        "deliveredAt": "<deliveredAt>"
+      },
+      "derived": {
+        "disclaimer": "This is a visual mockup, not a rendering of your actual product. Differences from your real screens are artifacts of the mockup, not proposed changes."
+      }
+    }
+  ]
+}

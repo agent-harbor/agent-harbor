@@ -5,8 +5,10 @@
  * The `/review` router: `ah review changes|codebase` on the workflow engine.
  *
  * `crates/ah-cli/src/review/dispatch.rs` hands every `ah review changes` and
- * `ah review codebase` here as `ah exec review <mode> --repo-root=… <flags>`,
- * the way `ah implement` hands its campaigns to `workflows/implement.ts`. This
+ * `ah review codebase` here as `ah exec review <mode> --repo-root=… <flags>`
+ * on a daemon-backed workflow task, the way `ah implement` hands its campaigns
+ * to `workflows/implement.ts`; the loop launches every reviewer as a session
+ * of that task through the orchestration SDK. This
  * router hands the terminal to the shipped review fan-out,
  * `ah-lib/loops/review-fan-out.ts`, which runs a project's own
  * `loops/review-fan-out.mjs` in its place when the dispatcher named one with
@@ -21,7 +23,8 @@
  * no argument — a multi-line `--focus` — can split the directive line either.
  *
  * The flags are not parsed here: they are the invocation's own, already
- * validated by the CLI, and the loop forwards them to every step it runs.
+ * validated by the CLI, and the loop reads the ones it decides on; the
+ * launcher flags reach every reviewer through the task's launch envelope.
  */
 
 import { reviewRouterDirective } from '../loops/review-fan-out.js';

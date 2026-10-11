@@ -84,14 +84,59 @@ const SDK_CAPABILITIES: &[&str] = &[
     // Windows build would land on Linux. A client that checks for this string
     // learns the difference; there is no other way to.
     "placement.requirements",
+    // Graph-Workflows GW1: durable operations keyed by stable caller keys.
+    // Which operation KINDS this server executes, and which contract versions
+    // it reads, are reported under `contracts` — a capability string says a
+    // route exists, the contract says what may be sent to it.
+    "startOperation",
+    "readOperation",
+    "listOperations",
+    "waitOperation",
+    "operationEvents",
+    "cancelOperation",
+    "resumeOperation",
 ];
+
+/// Capabilities only `{manager, supervisor}` may call
+/// (`Task-Orchestration-SDK.md` §"Authentication and scope").
+///
+/// `GET /sdk` OMITS them for every other role so a well-behaved wrapper never
+/// offers them. The omission is a convenience, not the boundary: the handlers
+/// enforce the gate on the wire regardless of what discovery said.
+const ROLE_GATED_CAPABILITIES: &[&str] = &[
+    "spawnSession",
+    "channels.notify",
+    "writeLoopState",
+    "putGraph",
+    "startOperation",
+    "cancelOperation",
+    "resumeOperation",
+];
+
+/// The roles the gated capabilities are open to.
+const ORCHESTRATING_ROLES: &[&str] = &["manager", "supervisor"];
+
+/// The capability list one caller may use: everything, minus the gated
+/// capabilities when the caller's role is not orchestrating.
+fn capabilities_for_role(role: &str) -> Vec<&'static str> {
+    let orchestrating = ORCHESTRATING_ROLES.contains(&role);
+    SDK_CAPABILITIES
+        .iter()
+        .copied()
+        .filter(|capability| orchestrating || !ROLE_GATED_CAPABILITIES.contains(capability))
+        .collect()
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SdkCapabilitiesResponse {
     version: &'static str,
     task_id: String,
-    capabilities: &'static [&'static str],
+    capabilities: Vec<&'static str>,
+    /// The wire contracts this server speaks and the operation kinds it can
+    /// execute — what a client negotiates against before sending a request
+    /// (`Graph-Workflows.md` §"Shared operation API").
+    contracts: ah_rest_api_contract::workflow::SdkContracts,
     limits: SdkLimits,
 }
 
@@ -107,6 +152,10 @@ pub struct SdkLimits {
     memory_total_bytes: u64,
     graph_nodes: usize,
     graph_depth: usize,
+    /// The most durable operations one task may hold.
+    operations: usize,
+    /// The longest one `waitOperation` call holds the request open.
+    operation_wait_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -185,9 +234,140 @@ pub struct SpawnSubSessionRequest {
     /// `o3` would be an escalation. An unknown tier is refused.
     #[serde(default)]
     pub(crate) tier: Option<String>,
+    /// How this session's workspace is isolated from its siblings'.
+    ///
+    /// Absent, the session inherits the working-copy mode of the task's first
+    /// session, which for a task that has none (an `ah exec` workflow run) is
+    /// in place. A loop that runs siblings which must not see each other's
+    /// edits — speculative research exploring answers that exclude one
+    /// another — says so here, and each sibling then holds a workspace of its
+    /// own, which the daemon releases when the session is stopped or
+    /// cancelled. `inherit` continues the session named by
+    /// [`Self::continues_from`] in the workspace it holds; see
+    /// [`SubSessionWorkingCopy::Inherit`]. Mutually exclusive with
+    /// [`Self::workspace`], whose tree outlives the session.
+    #[serde(default)]
+    pub(crate) working_copy: Option<SubSessionWorkingCopy>,
+    /// Where this session works, when not in the task's own workspace
+    /// (`crate::sub_session_workspace`).
+    #[serde(default)]
+    pub(crate) workspace: Option<crate::sub_session_workspace::SubSessionWorkspaceRequest>,
+    /// The slot of the task's launch envelope this session takes — the account
+    /// the task's creator assigned to it. Refused when the envelope declares no
+    /// such slot, and when the task declared no envelope at all.
+    #[serde(default)]
+    pub(crate) launch_slot: Option<String>,
+    /// Labels only the SERVER may set, applied after the caller's labels have
+    /// had every server-owned key stripped.
+    ///
+    /// Never read from the wire (`serde(skip)`): a spawner that could write a
+    /// server-owned label could plant, for example, the `sdk.operation` label a
+    /// recovering operation adopts by (`crate::task_operations`). Internal
+    /// callers — the operation dispatcher — set it directly.
+    #[serde(skip)]
+    pub(crate) server_labels: HashMap<String, String>,
+}
+
+/// The server-owned label naming the session whose workspace a continuation
+/// inherited (`workingCopy: "inherit"`).
+///
+/// Written only by the server, and stripped from a spawner's labels like the
+/// other server-owned ones: it is what refuses a second continuation into the
+/// same workspace, so a spawner that could write or omit it could defeat that.
+pub(crate) const INHERITED_WORKSPACE_LABEL: &str = "sdk.inheritedWorkspaceFrom";
+
+/// The working-copy modes a sub-session may request.
+///
+/// The spellings are the CLI's `--working-copy` values; [`Self::snapshot_provider`]
+/// maps each onto the session-row value the executor provisions from
+/// (`crate::executor::cli_working_copy_mode` maps it back for `ah branch create`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum SubSessionWorkingCopy {
+    /// Share the task's workspace.
+    InPlace,
+    /// An isolated copy from the best available snapshot provider.
+    Isolated,
+    /// A git worktree of the task's repository.
+    Worktree,
+    /// A copy-on-write overlay of the task's workspace.
+    CowOverlay,
+    /// Run in the workspace the session named by `continuesFrom` holds, and
+    /// take over holding it.
+    ///
+    /// A one-turn session's work ends with its turn, and its workspace stays
+    /// held until a lifecycle action releases it. Continuing that work — the
+    /// research an answer kept, driven on with a narrowed brief — needs the
+    /// next session to start where the last one's files are, not from a fresh
+    /// copy of the task. The predecessor must belong to the same task and have
+    /// ended its turn (two live agents in one working tree is the interference
+    /// isolation exists to prevent); the daemon then hands the workspace's
+    /// release over to the continuation, so cancelling the continuation
+    /// releases it and cancelling the predecessor no longer does.
+    Inherit,
+}
+
+impl SubSessionWorkingCopy {
+    /// The `workspace.snapshot_provider` value the executor provisions from.
+    pub(crate) fn snapshot_provider(self) -> &'static str {
+        match self {
+            Self::InPlace => "in_place",
+            Self::Isolated => "isolated",
+            Self::Worktree => "git_worktree",
+            Self::CowOverlay => "cow_overlay",
+            // The executor provisions nothing for an inherited workspace: it
+            // is already there, held by the predecessor until it is handed
+            // over.
+            Self::Inherit => "in_place",
+        }
+    }
 }
 
 impl SpawnSubSessionRequest {
+    /// The request a durable `session` operation dispatches
+    /// (`handlers::operations`).
+    ///
+    /// Built here because the fields are private to this module, and because
+    /// what an operation may NOT set is part of the envelope: no agent is named
+    /// (the tier or the task's own agent decides), no caller label survives
+    /// (`labels` is empty), and the operation's identity rides only in
+    /// `server_labels`, which nothing on the wire can write.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_operation(
+        role: String,
+        prompt: String,
+        parent_session_ids: Vec<String>,
+        metadata: Value,
+        timeout_minutes: Option<u64>,
+        output_schema: Option<Value>,
+        output_repair_attempts: Option<u32>,
+        requires: Vec<RequiredFeature>,
+        tier: Option<String>,
+        server_labels: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            role,
+            prompt,
+            agent: None,
+            parent_session_ids,
+            continues_from: None,
+            prompt_prefix: None,
+            labels: HashMap::new(),
+            metadata,
+            timeout_minutes,
+            output_schema,
+            output_repair_attempts,
+            requires,
+            tier,
+            // An operation works in the task's own workspace and takes no
+            // launch slot, like a graph node: both are a loop's choices.
+            working_copy: None,
+            workspace: None,
+            launch_slot: None,
+            server_labels,
+        }
+    }
+
     /// The prompt the spawned session actually receives.
     ///
     /// The WHOLE of what [`Self::prompt_prefix`] does, which is why it is one
@@ -327,13 +507,18 @@ pub async fn discover_sdk(
 ) -> ServerResult<Json<SdkCapabilitiesResponse>> {
     Ok(Json(SdkCapabilitiesResponse {
         version: SDK_VERSION,
+        capabilities: capabilities_for_role(&sdk.role),
         task_id: sdk.task_id,
-        capabilities: SDK_CAPABILITIES,
+        contracts: ah_rest_api_contract::workflow::sdk_contracts(
+            crate::handlers::operations::EXECUTABLE_KINDS,
+        ),
         limits: SdkLimits {
             memory_per_file_bytes: MEMORY_FILE_LIMIT_BYTES,
             memory_total_bytes: MEMORY_WORKSPACE_LIMIT_BYTES,
             graph_nodes: crate::task_graph::MAX_GRAPH_NODES,
             graph_depth: crate::task_graph::MAX_GRAPH_DEPTH,
+            operations: crate::task_operations::MAX_OPERATIONS_PER_TASK,
+            operation_wait_ms: crate::task_operations::MAX_WAIT_MILLIS,
         },
     }))
 }
@@ -591,6 +776,22 @@ pub(crate) async fn create_sub_session(
             "sub-session prompt cannot be empty".to_string(),
         ));
     }
+    // `workingCopy` and `workspace` are two different answers to "where does
+    // this session work", with different owners of the tree: a `workingCopy`
+    // workspace is held by the daemon and released when the session is stopped
+    // or cancelled (or handed over by `inherit`), a `workspace` one outlives the
+    // session and is released by the loop with the cleanup token on the
+    // session record. A request naming both would leave it ambiguous which of
+    // those lifecycles the tree follows, so it is refused rather than one
+    // silently winning.
+    if request.working_copy.is_some() && request.workspace.is_some() {
+        return Err(ServerError::BadRequest(
+            "workingCopy and workspace are mutually exclusive: workingCopy asks for a workspace \
+             the daemon holds and releases with the session, workspace for one the loop \
+             releases with its cleanup token; name one"
+                .to_string(),
+        ));
+    }
     let task = task_record(&state, &tenant_ctx, &task_id).await?;
     let owning_team = task_team_scope(&state, &tenant_ctx, &task_id).await?;
     require_tenant_parent_sessions(
@@ -627,14 +828,64 @@ pub(crate) async fn create_sub_session(
             .await?;
     let existing = &admitted.existing;
 
+    // A continuation that inherits its predecessor's workspace. Resolved
+    // against the task's own sessions, so a session of another task can never
+    // hand its working tree over.
+    let inherited = match request.working_copy {
+        Some(SubSessionWorkingCopy::Inherit) => {
+            let predecessor_id = request.continues_from.as_deref().ok_or_else(|| {
+                ServerError::BadRequest(
+                    "workingCopy \"inherit\" continues the workspace of the session named by \
+                     continuesFrom; name the session to continue"
+                        .to_string(),
+                )
+            })?;
+            let predecessor =
+                existing.iter().find(|session| session.id == predecessor_id).ok_or_else(|| {
+                    ServerError::BadRequest(format!(
+                        "continuesFrom '{predecessor_id}' is not a session of task {task_id}; \
+                         only a session of the same task can hand over its workspace"
+                    ))
+                })?;
+            // A workspace is handed over once. A second continuation of the
+            // same predecessor would be a second agent in the tree the first
+            // continuation is working in (and cancelling the first would
+            // delete it from under the second); the work goes on by
+            // continuing the session that holds the workspace now.
+            if let Some(holder) = existing.iter().find(|session| {
+                session.task.labels.get(INHERITED_WORKSPACE_LABEL).map(String::as_str)
+                    == Some(predecessor_id)
+            }) {
+                return Err(ServerError::Conflict(format!(
+                    "session '{predecessor_id}''s workspace was already inherited by session \
+                     '{}', which holds it now; continue that session instead",
+                    holder.id
+                )));
+            }
+            if !predecessor.status.is_terminal() {
+                return Err(ServerError::Conflict(format!(
+                    "session '{predecessor_id}' is still {}; its workspace can be inherited once \
+                     its turn has ended, because two live agents in one working tree is the \
+                     interference isolation exists to prevent",
+                    predecessor.status
+                )));
+            }
+            Some((predecessor_id.to_string(), predecessor.workspace.clone()))
+        }
+        _ => None,
+    };
+
     let template = existing.first();
     let session_id = uuid::Uuid::new_v4().to_string();
     let now = chrono::Utc::now();
-    let workspace_path = task
-        .workspace_path
-        .clone()
-        .or_else(|| template.map(|session| session.workspace.mount_path.clone()))
-        .unwrap_or_else(|| ".".to_string());
+    let workspace_path = match inherited.as_ref() {
+        Some((_, workspace)) => workspace.mount_path.clone(),
+        None => task
+            .workspace_path
+            .clone()
+            .or_else(|| template.map(|session| session.workspace.mount_path.clone()))
+            .unwrap_or_else(|| ".".to_string()),
+    };
 
     // A declared schema is compiled HERE, where the caller declared it. A schema
     // nobody can evaluate must not become the sub-session's problem to discover
@@ -651,12 +902,96 @@ pub(crate) async fn create_sub_session(
         ));
     }
 
+    // A spawner that names `ah.launch.*` or `ah.workspace.*` is trying to choose
+    // its own launcher flags or name a workspace the server never provisioned:
+    // refused, with the same answer every session-creating route gives.
+    crate::sub_session_workspace::refuse_server_owned_launch_labels(&request.labels)
+        .map_err(ServerError::BadRequest)?;
     let mut labels = request.labels.clone();
-    // Strip the labels the SERVER owns. A spawner that could pre-write its
-    // child's `sdk.result` would be manufacturing the child's verdict, which is
-    // exactly what a declared shape exists to prevent.
-    labels.retain(|key, _| !crate::output_schema::is_server_owned_label(key));
+    // Strip the result labels the SERVER owns, and the inherited-workspace
+    // record. A spawner that could pre-write its child's `sdk.result` would be
+    // manufacturing the child's verdict, which is exactly what a declared shape
+    // exists to prevent; one that could write or omit
+    // `sdk.inheritedWorkspaceFrom` could defeat the once-only hand-over.
+    labels.retain(|key, _| {
+        !crate::output_schema::is_server_owned_label(key) && key != INHERITED_WORKSPACE_LABEL
+    });
+    // Then the labels only the server sets (an operation's identity), which
+    // no caller could have written: they arrive through `server_labels`.
+    labels.extend(request.server_labels.clone());
+
+    // The launch slot this session takes. Checked here against the envelope
+    // stored on the task row, so a bad slot is the request's own refusal; the
+    // executor renders the launch itself from that same stored envelope when
+    // it starts the session (`crate::sub_session_workspace::launch_plan`) —
+    // and applies the envelope's task-wide flags to every session of the task,
+    // slot or not.
+    if let Some(slot) = request.launch_slot.as_deref() {
+        let envelope = crate::sub_session_workspace::stored_launch_envelope(
+            state.db.as_ref(),
+            &tenant_ctx,
+            &task_id,
+        )
+        .await
+        .map_err(ServerError::Internal)?
+        .ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "launchSlot {slot:?} names a slot, but this task declared no launch envelope"
+            ))
+        })?;
+        envelope.launcher_args(Some(slot)).map_err(ServerError::BadRequest)?;
+        labels.insert(
+            crate::sub_session_workspace::LAUNCH_SLOT_LABEL.to_string(),
+            slot.to_string(),
+        );
+    }
+
+    // Where this session works. Resolved before the row exists, so a refused
+    // workspace costs nothing.
+    let resolved_workspace = match request.workspace.as_ref() {
+        None => None,
+        Some(crate::sub_session_workspace::SubSessionWorkspaceRequest::Provision(provision)) => {
+            Some(
+                crate::sub_session_workspace::resolve_provision(provision, &workspace_path)
+                    .map_err(ServerError::BadRequest)?,
+            )
+        }
+        Some(crate::sub_session_workspace::SubSessionWorkspaceRequest::SameAs(same_as)) => {
+            // Membership FIRST, from this task's own session list, and nothing
+            // else is looked up: a session of another task — or of another
+            // tenant — gets exactly the answer a session that does not exist
+            // gets, so `sameAs` cannot be used to probe for session ids.
+            let Some(other) = existing.iter().find(|session| session.id == same_as.same_as) else {
+                return Err(ServerError::BadRequest(format!(
+                    "workspace.sameAs names {:?}, which is not a sub-session of this task",
+                    same_as.same_as
+                )));
+            };
+            Some(
+                crate::sub_session_workspace::resolve_same_as(
+                    same_as,
+                    true,
+                    &other.workspace.mount_path,
+                    &other.task.labels,
+                )
+                .map_err(ServerError::BadRequest)?,
+            )
+        }
+        Some(crate::sub_session_workspace::SubSessionWorkspaceRequest::Path(requested)) => Some(
+            crate::sub_session_workspace::resolve_path(requested, &workspace_path)
+                .map_err(ServerError::BadRequest)?,
+        ),
+    };
+    if let Some(resolved) = resolved_workspace.as_ref() {
+        labels.extend(resolved.labels.clone());
+    }
     labels.insert("sdk.role".to_string(), request.role.clone());
+    if let Some((predecessor_id, _)) = inherited.as_ref() {
+        labels.insert(
+            INHERITED_WORKSPACE_LABEL.to_string(),
+            predecessor_id.clone(),
+        );
+    }
     if let Some(timeout_minutes) = request.timeout_minutes {
         labels.insert(
             "sdk.timeoutMinutes".to_string(),
@@ -770,13 +1105,23 @@ pub(crate) async fn create_sub_session(
         agent,
         runtime: template.map(|session| session.runtime.clone()).unwrap_or_else(default_runtime),
         workspace: WorkspaceInfo {
-            snapshot_provider: template
-                .map(|session| session.workspace.snapshot_provider.clone())
-                .unwrap_or_else(|| "in_place".to_string()),
-            snapshot_preference: template
-                .map(|session| session.workspace.snapshot_preference.clone())
-                .unwrap_or_default(),
-            mount_path: workspace_path.clone(),
+            snapshot_provider: match (resolved_workspace.as_ref(), request.working_copy) {
+                (Some(resolved), _) => resolved.snapshot_provider.clone(),
+                (None, Some(mode)) => mode.snapshot_provider().to_string(),
+                (None, None) => template
+                    .map(|session| session.workspace.snapshot_provider.clone())
+                    .unwrap_or_else(|| "in_place".to_string()),
+            },
+            snapshot_preference: match resolved_workspace.as_ref() {
+                Some(resolved) => resolved.snapshot_preference.clone(),
+                None => template
+                    .map(|session| session.workspace.snapshot_preference.clone())
+                    .unwrap_or_default(),
+            },
+            mount_path: resolved_workspace
+                .as_ref()
+                .map(|resolved| resolved.mount_path.clone())
+                .unwrap_or_else(|| workspace_path.clone()),
             host: template.and_then(|session| session.workspace.host.clone()),
             devcontainer_details: template
                 .and_then(|session| session.workspace.devcontainer_details.clone()),
@@ -838,7 +1183,31 @@ pub(crate) async fn create_sub_session(
         observed_timeline: None,
         fleet_assignment: None,
     };
-    state
+
+    // Hand the inherited workspace's release over to the continuation BEFORE
+    // the continuation exists, so the workspace is held by exactly one session
+    // at a time: the one working in it. Without the hand-over, cancelling the
+    // predecessor would delete the tree from under its continuation; done
+    // after the row is inserted, a refused hand-over would leave a launched
+    // continuation sharing a tree with another one. The controller refuses a
+    // second hand-over of the same workspace, which also closes the window
+    // two concurrent `inherit` spawns have between the label check above and
+    // here.
+    let handed_over = match (inherited.as_ref(), state.task_controller.as_ref()) {
+        (Some((predecessor_id, _)), Some(controller)) => controller
+            .transfer_workspace(predecessor_id, &session_id)
+            .await
+            .map_err(|err| match err.downcast::<crate::dependencies::WorkspaceTransferRefused>() {
+                Ok(refused) => ServerError::Conflict(refused.0),
+                Err(err) => ServerError::Internal(format!(
+                    "failed to hand session '{predecessor_id}''s workspace to its continuation: \
+                     {err}"
+                )),
+            })?,
+        _ => false,
+    };
+
+    if let Err(err) = state
         .session_store
         .insert_session_for_team(
             internal,
@@ -847,7 +1216,27 @@ pub(crate) async fn create_sub_session(
             owning_team.as_ref(),
         )
         .await
-        .map_err(|err| ServerError::Internal(format!("failed to create sub-session: {err}")))?;
+    {
+        // The continuation was never created: give the workspace back, so the
+        // predecessor still releases it.
+        if let (true, Some((predecessor_id, _)), Some(controller)) = (
+            handed_over,
+            inherited.as_ref(),
+            state.task_controller.as_ref(),
+        ) {
+            if let Err(revert) = controller.transfer_workspace(&session_id, predecessor_id).await {
+                tracing::error!(
+                    predecessor = %predecessor_id,
+                    continuation = %session_id,
+                    error = %revert,
+                    "could not hand a workspace back after its continuation failed to be created"
+                );
+            }
+        }
+        return Err(ServerError::Internal(format!(
+            "failed to create sub-session: {err}"
+        )));
+    }
 
     for parent_session_id in &request.parent_session_ids {
         state
@@ -1315,34 +1704,29 @@ async fn advance_graph(
     // through `task_budget_snapshot_for` — O(N + K·N) event-log loads for one
     // `advance_graph` pass. The per-admission re-read is load-bearing and stays;
     // the N inside each of them is not.
-    let observed_ids: Vec<String> = sessions.iter().map(|session| session.id.clone()).collect();
-    let mut observed_events = state
-        .session_store
-        .get_session_events_batch(&observed_ids)
+    let observed = observe_task_sessions(state, &sessions)
         .await
-        .unwrap_or_default();
-    let mut observed = HashMap::new();
-    for session in &sessions {
-        let mut status = session.status.clone();
-        if let Some(events) = observed_events.remove(&session.id) {
-            if let Some(latest) = crate::handlers::tasks::latest_session_status(&events) {
-                status = latest;
-            }
-        }
-        let result = if matches!(status, SessionStatus::Failed | SessionStatus::Cancelled) {
-            None
-        } else {
-            session
-                .task
-                .labels
-                .get(crate::output_schema::RESULT_LABEL)
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        };
-        observed.insert(
-            session.id.clone(),
-            crate::task_graph::ObservedSession { status, result },
-        );
-    }
+        .into_iter()
+        .map(|(session_id, execution)| {
+            // A failed or cancelled session supplies no result to the graph,
+            // whatever it recorded before it ended.
+            let result = if matches!(
+                execution.status,
+                SessionStatus::Failed | SessionStatus::Cancelled
+            ) {
+                None
+            } else {
+                execution.result
+            };
+            (
+                session_id,
+                crate::task_graph::ObservedSession {
+                    status: execution.status,
+                    result,
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
 
     // Loop: starting a node can complete nothing, but a node whose funding is
     // refused becomes `deferred` immediately, and its dependents have to see
@@ -1387,6 +1771,12 @@ async fn advance_graph(
                 // disagree with that one, in the direction that places work.
                 requires: admission.requires.clone(),
                 tier: admission.tier.clone(),
+                // A graph node works in the task's own workspace and takes no
+                // launch slot: both are a loop's choices, not a plan's.
+                working_copy: None,
+                workspace: None,
+                launch_slot: None,
+                server_labels: HashMap::new(),
             };
             match create_sub_session(state, tenant_ctx, task_id, request).await {
                 Ok(info) => {
@@ -1447,6 +1837,47 @@ async fn advance_graph(
     }
 
     Ok(before != serde_json::to_value(&*document).ok())
+}
+
+/// What every session of a task has got to, read with ONE batched event-log
+/// query.
+///
+/// Shared by the graph scheduler and the operation API so both read a
+/// session's status the same way: the latest status EVENT wins over the stored
+/// record, because the event log is what an executor writes and the record can
+/// lag it. A batch that cannot be read degrades to the stored statuses rather
+/// than failing the caller — the same reading `advance_graph` always had.
+pub(crate) async fn observe_task_sessions(
+    state: &AppState,
+    sessions: &[Session],
+) -> HashMap<String, crate::task_operations::ObservedExecution> {
+    let observed_ids: Vec<String> = sessions.iter().map(|session| session.id.clone()).collect();
+    let mut observed_events = state
+        .session_store
+        .get_session_events_batch(&observed_ids)
+        .await
+        .unwrap_or_default();
+    let mut observed = HashMap::with_capacity(sessions.len());
+    for session in sessions {
+        let mut status = session.status.clone();
+        if let Some(events) = observed_events.remove(&session.id) {
+            if let Some(latest) = crate::handlers::tasks::latest_session_status(&events) {
+                status = latest;
+            }
+        }
+        let labels = &session.task.labels;
+        observed.insert(
+            session.id.clone(),
+            crate::task_operations::ObservedExecution {
+                status,
+                result: labels
+                    .get(crate::output_schema::RESULT_LABEL)
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok()),
+                failure_reason: labels.get(crate::output_schema::FAILURE_REASON_LABEL).cloned(),
+            },
+        );
+    }
+    observed
 }
 
 /// `GET /api/v1/tasks/{id}/graph` — the plan, where it has got to, and the gate.
@@ -2348,7 +2779,7 @@ async fn task_team_scope(
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))
 }
 
-fn ensure_sdk_task(sdk: &SdkAuthContext, task_id: &str) -> ServerResult<()> {
+pub(crate) fn ensure_sdk_task(sdk: &SdkAuthContext, task_id: &str) -> ServerResult<()> {
     if sdk.task_id == task_id {
         Ok(())
     } else {
@@ -2382,7 +2813,7 @@ fn ensure_sdk_role(sdk: &SdkAuthContext, allowed: &[&str], capability: &str) -> 
     }
 }
 
-async fn task_record(
+pub(crate) async fn task_record(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
@@ -2394,7 +2825,10 @@ async fn task_record(
         .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))
 }
 
-fn task_workspace(task: &ah_local_db::TaskRecord, task_id: &str) -> ServerResult<PathBuf> {
+pub(crate) fn task_workspace(
+    task: &ah_local_db::TaskRecord,
+    task_id: &str,
+) -> ServerResult<PathBuf> {
     let Some(workspace) = task.workspace_path.as_ref() else {
         return Err(ServerError::BadRequest(format!(
             "Task {task_id} has no workspace path configured"
@@ -2403,7 +2837,7 @@ fn task_workspace(task: &ah_local_db::TaskRecord, task_id: &str) -> ServerResult
     Ok(PathBuf::from(workspace))
 }
 
-async fn task_sessions(
+pub(crate) async fn task_sessions(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
@@ -2817,7 +3251,7 @@ async fn read_loop_state_file(path: &FsPath) -> ServerResult<(Value, String)> {
 
 /// Atomically replace `path` with `bytes` (temp file + rename). The multi-step
 /// blocking fs work runs on a blocking thread so the async worker is not stalled.
-async fn write_atomic(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) async fn write_atomic(path: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
     let path = path.to_path_buf();
     let bytes = bytes.to_vec();
     tokio::task::spawn_blocking(move || write_atomic_blocking(&path, &bytes))
@@ -3334,6 +3768,10 @@ mod tests {
             output_repair_attempts: None,
             requires: Vec::new(),
             tier: None,
+            working_copy: None,
+            workspace: None,
+            launch_slot: None,
+            server_labels: HashMap::new(),
         };
 
         let error = spawn_sub_session(
@@ -3448,6 +3886,10 @@ mod tests {
             output_repair_attempts: None,
             requires: Vec::new(),
             tier: None,
+            working_copy: None,
+            workspace: None,
+            launch_slot: None,
+            server_labels: HashMap::new(),
         }
     }
 
@@ -3619,6 +4061,392 @@ mod tests {
         );
     }
 
+    /// A task whose workspace is a real git repository, for the sub-session
+    /// workspace cases: `{ path }` is accepted only for a worktree of it.
+    async fn workspace_fixture(
+        task_id: &str,
+    ) -> (AppState, TenantContext, tempfile::TempDir, PathBuf) {
+        let (state, tenant) = structured_result_fixture(&format!("{task_id}-unused")).await;
+        let root = tempfile::tempdir().expect("tempdir");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        let git = |dir: &FsPath, args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "seed",
+            ],
+        );
+        TaskStore::for_database(state.db.as_ref(), &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(task_id.to_string())),
+                prompt: "a task whose reviewers each want a tree of their own".to_string(),
+                workspace_path: Some(repo.to_string_lossy().into_owned()),
+                created_by_user_id: None,
+            })
+            .await
+            .unwrap();
+        (state, tenant, root, repo)
+    }
+
+    async fn spawn(
+        state: &AppState,
+        tenant: &TenantContext,
+        task_id: &str,
+        request: SpawnSubSessionRequest,
+    ) -> ServerResult<TaskSessionInfo> {
+        spawn_sub_session(
+            Extension(tenant.clone()),
+            Extension(sdk_context(task_id, tenant, "manager")),
+            State(state.clone()),
+            Path(task_id.to_string()),
+            Json(request),
+        )
+        .await
+        .map(|(_, Json(info))| info)
+    }
+
+    /// A sub-session may ask the daemon for a workspace of its own: the session
+    /// record names the mode the executor provisions with and the branch its
+    /// checkout starts on, and says the workspace is still being provisioned —
+    /// the executor writes where it is once it exists.
+    #[tokio::test]
+    async fn a_sub_session_can_ask_for_a_workspace_of_its_own() {
+        let task_id = "sdk-sub-session-own-workspace";
+        let (state, tenant, _root, repo) = workspace_fixture(task_id).await;
+        let mut request = spawn_request(None, "review in a worktree");
+        request.workspace = Some(
+            serde_json::from_value(serde_json::json!({
+                "workingCopy": "worktree",
+                "branch": "ah-review-security-run1",
+            }))
+            .expect("a workspace request"),
+        );
+        let child = spawn(&state, &tenant, task_id, request).await.expect("spawn");
+        assert_eq!(
+            child
+                .labels
+                .get(crate::sub_session_workspace::WORKSPACE_STATE_LABEL)
+                .map(String::as_str),
+            Some("provisioning")
+        );
+        assert_eq!(
+            child
+                .labels
+                .get(crate::sub_session_workspace::WORKSPACE_REQUESTED_BRANCH_LABEL)
+                .map(String::as_str),
+            Some("ah-review-security-run1")
+        );
+        let record = state
+            .session_store
+            .get_session(&child.id)
+            .await
+            .expect("read the session")
+            .expect("the session exists");
+        assert_eq!(record.session.workspace.snapshot_provider, "git_worktree");
+        assert_eq!(
+            record.session.workspace.mount_path,
+            repo.to_string_lossy(),
+            "the executor provisions FROM the task's workspace"
+        );
+    }
+
+    /// `workingCopy` and `workspace` are refused together.
+    ///
+    /// They give the tree different owners — the daemon releases a
+    /// `workingCopy` workspace with its session, the loop releases a
+    /// `workspace` one with its cleanup token — so a request naming both is
+    /// ambiguous about which lifecycle applies, and no session row is written.
+    #[tokio::test]
+    async fn working_copy_and_workspace_are_mutually_exclusive() {
+        let task_id = "sdk-sub-session-working-copy-and-workspace";
+        let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
+        let mut request = spawn_request(None, "review in two kinds of tree at once");
+        request.working_copy = Some(SubSessionWorkingCopy::Worktree);
+        request.workspace = Some(
+            serde_json::from_value(serde_json::json!({ "workingCopy": "worktree" }))
+                .expect("a workspace request"),
+        );
+        match spawn(&state, &tenant, task_id, request).await {
+            Err(ServerError::BadRequest(message)) => assert!(
+                message.contains("mutually exclusive"),
+                "the refusal names the conflict: {message}"
+            ),
+            other => panic!("workingCopy with workspace must be a 400, got {other:?}"),
+        }
+        let sessions = task_sessions(&state, &tenant, task_id).await.expect("read sessions");
+        assert!(sessions.is_empty(), "a refused spawn writes no session row");
+    }
+
+    /// The workspace a sub-session may name directly is a worktree of the
+    /// task's own repository — and nothing else. A task-scoped token must not
+    /// be able to start an agent anywhere on the host.
+    #[tokio::test]
+    async fn a_named_workspace_must_be_a_worktree_of_the_tasks_repository() {
+        let task_id = "sdk-sub-session-named-workspace";
+        let (state, tenant, root, repo) = workspace_fixture(task_id).await;
+        let worktree = root.path().join("coordinator");
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["worktree", "add", "-q", "-b", "ah-review/run1"])
+            .arg(&worktree)
+            .output()
+            .expect("add a worktree");
+        assert!(output.status.success(), "{output:?}");
+
+        let mut request = spawn_request(None, "resolve the conflict");
+        request.workspace = Some(
+            serde_json::from_value(serde_json::json!({ "path": worktree }))
+                .expect("a path request"),
+        );
+        let child = spawn(&state, &tenant, task_id, request).await.expect("a worktree is accepted");
+        let record = state.session_store.get_session(&child.id).await.unwrap().unwrap();
+        assert_eq!(
+            PathBuf::from(&record.session.workspace.mount_path),
+            std::fs::canonicalize(&worktree).unwrap()
+        );
+        assert_eq!(record.session.workspace.snapshot_provider, "in_place");
+
+        let inside = worktree.join("src");
+        std::fs::create_dir_all(&inside).expect("a directory inside the worktree");
+        // Elsewhere on the host, the main checkout, and a subdirectory of the
+        // very worktree that is accepted.
+        for elsewhere in [
+            root.path().to_path_buf(),
+            std::env::temp_dir(),
+            repo.clone(),
+            inside,
+        ] {
+            let mut request = spawn_request(None, "resolve the conflict");
+            request.workspace = Some(
+                serde_json::from_value(serde_json::json!({ "path": elsewhere }))
+                    .expect("a path request"),
+            );
+            assert!(
+                matches!(
+                    spawn(&state, &tenant, task_id, request).await,
+                    Err(ServerError::BadRequest(_))
+                ),
+                "{} must be refused",
+                elsewhere.display()
+            );
+        }
+    }
+
+    /// A continuation may work in a sibling's tree only once the sibling has
+    /// one, and only a sibling of the same task.
+    #[tokio::test]
+    async fn a_continuation_works_only_in_a_ready_sibling_tree() {
+        let task_id = "sdk-sub-session-same-as";
+        let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
+        let mut first = spawn_request(None, "review");
+        first.workspace = Some(
+            serde_json::from_value(serde_json::json!({ "workingCopy": "worktree" }))
+                .expect("a workspace request"),
+        );
+        let first = spawn(&state, &tenant, task_id, first).await.expect("spawn");
+        let mut nudge = spawn_request(None, "fix your report");
+        nudge.workspace = Some(
+            serde_json::from_value(serde_json::json!({ "sameAs": first.id }))
+                .expect("a sameAs request"),
+        );
+        assert!(
+            matches!(
+                spawn(&state, &tenant, task_id, nudge).await,
+                Err(ServerError::BadRequest(_))
+            ),
+            "a sibling still being provisioned has no tree to share"
+        );
+    }
+
+    /// `sameAs` answers a session of ANOTHER task exactly as it answers an id
+    /// that does not exist: membership is checked before anything about the
+    /// named session is looked up, so the field cannot be used to probe which
+    /// session ids exist.
+    #[tokio::test]
+    async fn same_as_does_not_reveal_whether_a_foreign_session_exists() {
+        let task_id = "sdk-sub-session-same-as-oracle";
+        let other_task = "sdk-sub-session-same-as-oracle-other";
+        let (state, tenant, _root, repo) = workspace_fixture(task_id).await;
+        TaskStore::for_database(state.db.as_ref(), &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(other_task.to_string())),
+                prompt: "another task".to_string(),
+                workspace_path: Some(repo.to_string_lossy().into_owned()),
+                created_by_user_id: None,
+            })
+            .await
+            .unwrap();
+        let foreign = spawn(
+            &state,
+            &tenant,
+            other_task,
+            spawn_request(None, "elsewhere"),
+        )
+        .await
+        .expect("a session of another task");
+        let refusal = |name: &str| {
+            let mut nudge = spawn_request(None, "fix your report");
+            nudge.workspace = Some(
+                serde_json::from_value(serde_json::json!({ "sameAs": name }))
+                    .expect("a sameAs request"),
+            );
+            nudge
+        };
+        let message = |outcome: ServerResult<TaskSessionInfo>, name: &str| match outcome {
+            Err(ServerError::BadRequest(message)) => message.replace(name, "<id>"),
+            other => panic!("sameAs {name} must be a 400, got {other:?}"),
+        };
+        let foreign_answer = message(
+            spawn(&state, &tenant, task_id, refusal(&foreign.id)).await,
+            &foreign.id,
+        );
+        let missing = "00000000-0000-0000-0000-000000000000";
+        let missing_answer = message(
+            spawn(&state, &tenant, task_id, refusal(missing)).await,
+            missing,
+        );
+        assert_eq!(foreign_answer, missing_answer);
+    }
+
+    /// The launcher flags a sub-session runs with come from the envelope stored
+    /// on its TASK row, rendered by the executor at launch — a spawn records
+    /// only the slot it named, cannot name a slot the envelope does not
+    /// declare, and is refused outright if it tries to write a launch or
+    /// workspace label itself. A spawn that names no slot still gets every
+    /// task-wide flag: the envelope applies to every sub-session of the task.
+    #[tokio::test]
+    async fn launch_flags_come_from_the_tasks_envelope_never_the_spawn() {
+        let task_id = "sdk-sub-session-launch-envelope";
+        let (state, tenant, _root, _repo) = workspace_fixture(task_id).await;
+
+        // No envelope: naming a slot is refused.
+        let mut request = spawn_request(None, "review");
+        request.launch_slot = Some("security".to_string());
+        assert!(matches!(
+            spawn(&state, &tenant, task_id, request).await,
+            Err(ServerError::BadRequest(_))
+        ));
+
+        let envelope: ah_rest_api_contract::SubSessionLaunchEnvelope =
+            serde_json::from_value(serde_json::json!({
+                "sandbox": true,
+                "allowNetwork": true,
+                "homeIsolation": "isolated",
+                "account": "default-account",
+                "slots": { "security": { "account": "work" } },
+            }))
+            .expect("an envelope");
+        TaskStore::for_database(state.db.as_ref(), &tenant)
+            .set_sub_session_launch(
+                &TaskId(task_id.to_string()),
+                &serde_json::to_value(&envelope).expect("encode"),
+            )
+            .await
+            .expect("store the envelope on the task row");
+        let stored = crate::sub_session_workspace::stored_launch_envelope(
+            state.db.as_ref(),
+            &tenant,
+            task_id,
+        )
+        .await
+        .expect("read back")
+        .expect("the task declared one");
+        assert_eq!(stored, envelope);
+
+        // A spawner trying to choose its own flags or its own workspace.
+        for (key, value) in [
+            ("ah.launch.args", r#"["--no-sandbox"]"#),
+            ("ah.launch.env", r#"[["PATH","/evil"]]"#),
+            (crate::sub_session_workspace::LAUNCH_SLOT_LABEL, "security"),
+            (crate::sub_session_workspace::WORKSPACE_PATH_LABEL, "/"),
+            (
+                crate::sub_session_workspace::WORKSPACE_REQUESTED_BRANCH_LABEL,
+                "--upload-pack=x",
+            ),
+        ] {
+            let mut request = spawn_request(None, "review");
+            request.labels.insert(key.to_string(), value.to_string());
+            assert!(
+                matches!(
+                    spawn(&state, &tenant, task_id, request).await,
+                    Err(ServerError::BadRequest(_))
+                ),
+                "a spawn writing {key} must be refused"
+            );
+        }
+
+        let mut request = spawn_request(None, "review");
+        request.launch_slot = Some("security".to_string());
+        let child = spawn(&state, &tenant, task_id, request).await.expect("spawn");
+        assert_eq!(
+            child
+                .labels
+                .get(crate::sub_session_workspace::LAUNCH_SLOT_LABEL)
+                .map(String::as_str),
+            Some("security")
+        );
+        assert!(
+            !child
+                .labels
+                .keys()
+                .any(|key| key.starts_with("ah.launch.") && key != "ah.launch.slot"),
+            "no launcher flag is stored on the session: {:?}",
+            child.labels
+        );
+        let plan = crate::sub_session_workspace::launch_plan(Some(&stored), &child.labels)
+            .expect("a declared slot")
+            .expect("a plan");
+        assert_eq!(
+            plan.args,
+            vec![
+                "--home-isolation",
+                "isolated",
+                "--account",
+                "work",
+                "__enable_sandbox",
+                "--allow-network",
+                "true",
+            ]
+        );
+
+        let mut request = spawn_request(None, "review");
+        request.launch_slot = Some("not-a-slot".to_string());
+        assert!(matches!(
+            spawn(&state, &tenant, task_id, request).await,
+            Err(ServerError::BadRequest(_))
+        ));
+
+        // No slot: the envelope's own account AND its sandbox — never the
+        // launcher defaults.
+        let child = spawn(&state, &tenant, task_id, spawn_request(None, "review"))
+            .await
+            .expect("spawn");
+        let plan = crate::sub_session_workspace::launch_plan(Some(&stored), &child.labels)
+            .expect("no slot")
+            .expect("a plan");
+        assert!(plan.args.windows(2).any(|pair| pair == ["--account", "default-account"]));
+        assert!(plan.args.iter().any(|arg| arg == "__enable_sandbox"));
+    }
+
     /// A schema nobody can evaluate is refused where the CALLER declared it.
     #[tokio::test]
     async fn a_sub_session_cannot_declare_an_uncompilable_schema() {
@@ -3764,6 +4592,190 @@ mod tests {
         // that trusts the response is not told a different story from the one
         // a supervising agent reads out of the ledger.
         assert_eq!(grandchild.parent_session_ids, vec![child.id.clone()]);
+    }
+
+    /// A sub-session may ask for a workspace of its own, and a continuation may
+    /// inherit the workspace its predecessor holds — but only once that
+    /// predecessor's turn has ended, and only from the same task.
+    ///
+    /// The accepted path: a speculative explorer spawned `worktree` is recorded
+    /// with that provider; once its turn has ended (and the executor has given
+    /// it a mount), a continuation spawned `inherit` from it runs at that mount
+    /// with nothing new to provision. Refusals, each the accepted request plus
+    /// one change: no `continuesFrom` (400), a predecessor still running (409),
+    /// a predecessor whose workspace a continuation already inherited (409),
+    /// and a predecessor of another task (400). A spawner cannot forge the
+    /// server-owned label that records the inheritance. Read back from the
+    /// durable row, not from the handler's response.
+    ///
+    /// @tag fanout
+    /// @tag ah-rest-server
+    /// @spec specs/Task-Orchestration-SDK.md
+    #[tokio::test]
+    async fn a_continuation_inherits_its_predecessors_workspace_only_after_its_turn() {
+        let task_id = "sdk-inherit-workspace";
+        let (state, tenant) = structured_result_fixture(task_id).await;
+        let spawn = |prompt: &str, mode: SubSessionWorkingCopy, from: Option<&str>| {
+            let mut request = spawn_request(None, prompt);
+            request.working_copy = Some(mode);
+            request.continues_from = from.map(str::to_string);
+            request
+        };
+        let call = |state: AppState, tenant: TenantContext, task: &str, request| {
+            let task = task.to_string();
+            async move {
+                spawn_sub_session(
+                    Extension(tenant.clone()),
+                    Extension(sdk_context(&task, &tenant, "manager")),
+                    State(state),
+                    Path(task),
+                    Json(request),
+                )
+                .await
+                .map(|(_, Json(info))| info)
+            }
+        };
+        let row = |state: AppState, id: String| async move {
+            state.session_store.get_session(&id).await.unwrap().expect("a durable row")
+        };
+
+        let explorer = call(
+            state.clone(),
+            tenant.clone(),
+            task_id,
+            spawn("explore a direction", SubSessionWorkingCopy::Worktree, None),
+        )
+        .await
+        .expect("spawn the explorer");
+        assert_eq!(
+            row(state.clone(), explorer.id.clone())
+                .await
+                .session
+                .workspace
+                .snapshot_provider,
+            "git_worktree"
+        );
+
+        // Still running: two live agents in one tree is refused.
+        let running = call(
+            state.clone(),
+            tenant.clone(),
+            task_id,
+            spawn(
+                "narrowed",
+                SubSessionWorkingCopy::Inherit,
+                Some(&explorer.id),
+            ),
+        )
+        .await
+        .expect_err("a running predecessor's workspace cannot be inherited");
+        assert!(matches!(running, ServerError::Conflict(_)), "{running:?}");
+
+        // The turn ends, holding the worktree the executor gave it.
+        let mut ended = row(state.clone(), explorer.id.clone()).await;
+        ended.session.status = SessionStatus::Completed;
+        ended.session.workspace.mount_path = "/tmp/ah-test-worktree-explorer".to_string();
+        state.session_store.update_session(&explorer.id, &ended).await.unwrap();
+
+        let unnamed = call(
+            state.clone(),
+            tenant.clone(),
+            task_id,
+            spawn("narrowed", SubSessionWorkingCopy::Inherit, None),
+        )
+        .await
+        .expect_err("inherit names no predecessor");
+        assert!(matches!(unnamed, ServerError::BadRequest(_)), "{unnamed:?}");
+
+        let continuation = call(
+            state.clone(),
+            tenant.clone(),
+            task_id,
+            spawn(
+                "narrowed",
+                SubSessionWorkingCopy::Inherit,
+                Some(&explorer.id),
+            ),
+        )
+        .await
+        .expect("continue the ended explorer in its workspace");
+        let continued = row(state.clone(), continuation.id.clone()).await.session;
+        assert_eq!(
+            continued.workspace.mount_path,
+            "/tmp/ah-test-worktree-explorer"
+        );
+        assert_eq!(continued.workspace.snapshot_provider, "in_place");
+        assert_eq!(
+            continued.continues_from.as_deref(),
+            Some(explorer.id.as_str())
+        );
+        assert_eq!(
+            continued.task.labels.get(INHERITED_WORKSPACE_LABEL).map(String::as_str),
+            Some(explorer.id.as_str()),
+            "the continuation records whose workspace it holds"
+        );
+
+        // The workspace is handed over once: a second continuation of the same
+        // explorer would be a second agent in the tree the first one works in.
+        let twice = call(
+            state.clone(),
+            tenant.clone(),
+            task_id,
+            spawn(
+                "narrowed again",
+                SubSessionWorkingCopy::Inherit,
+                Some(&explorer.id),
+            ),
+        )
+        .await
+        .expect_err("a workspace already inherited cannot be inherited again");
+        assert!(matches!(twice, ServerError::Conflict(_)), "{twice:?}");
+
+        // A spawner cannot write the label itself, which would let a session
+        // pose as the holder of another's workspace.
+        let mut forged = spawn("forged", SubSessionWorkingCopy::Worktree, None);
+        forged.labels.insert(
+            INHERITED_WORKSPACE_LABEL.to_string(),
+            "someone-else".to_string(),
+        );
+        let forged = call(state.clone(), tenant.clone(), task_id, forged)
+            .await
+            .expect("spawn with a forged label");
+        assert_eq!(
+            row(state.clone(), forged.id.clone())
+                .await
+                .session
+                .task
+                .labels
+                .get(INHERITED_WORKSPACE_LABEL),
+            None,
+            "a spawner-supplied inheritance label is stripped"
+        );
+
+        // A session of another task never hands its tree over.
+        let other_task = "sdk-inherit-other-task";
+        TaskStore::for_database(state.db.as_ref(), &tenant)
+            .create(&CreateTaskParams {
+                id: Some(TaskId(other_task.to_string())),
+                prompt: "another task".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await
+            .unwrap();
+        let foreign = call(
+            state.clone(),
+            tenant.clone(),
+            other_task,
+            spawn(
+                "narrowed",
+                SubSessionWorkingCopy::Inherit,
+                Some(&explorer.id),
+            ),
+        )
+        .await
+        .expect_err("a session of another task is not inherited");
+        assert!(matches!(foreign, ServerError::BadRequest(_)), "{foreign:?}");
     }
 
     /// The field the handler concatenates onto the prompt is named and

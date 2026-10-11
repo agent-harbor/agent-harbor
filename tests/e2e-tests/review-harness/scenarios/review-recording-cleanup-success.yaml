@@ -1,8 +1,8 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# The mocked PROVIDER for `review_shutdown_removes_projected_credentials_but_
-# keeps_recording_artifacts`. The REAL `claude` binary runs; only the upstream
+# The mocked PROVIDER for `review_artifacts_carry_no_credentials_but_keep_
+# recordings`. The REAL `claude` binary runs; only the upstream
 # LLM is simulated, per the policy at
 # `milestones/ah-workflow-commands.milestones.org` ("no test may reach a real
 # cloud LLM service ... Everything below that seam is the real thing: the real
@@ -36,12 +36,12 @@
 # ## What this does NOT prove
 #
 # It does NOT arm the fix-without-commit or hallucination guards. Those are
-# structurally unreachable on this command's path: an in-place run's plans carry
-# `base_commit: None` (`build_direct_plans`, `crates/ah-cli/src/review/step.rs`),
-# and both guards return `Ok(())` when `base_commit` is `None` regardless of what
-# `fixes_applied` holds. Arming them needs `base_commit: Some(..)`, which only
-# the prepared-workspaces path supplies (`build_prepared_plans`) — a different
-# invocation, and a different test.
+# structurally unreachable on this command's path: an in-place reviewer has no
+# base commit (`ah-lib/loops/review-fan-out.ts`), and both gates pass when there
+# is none regardless of what `fixes_applied` holds
+# (`ah-lib/loops/review-gates.ts`). Arming them needs a base commit, which only
+# a reviewer in a workspace of its own has — a different invocation, and a
+# different test.
 # Guard coverage lives in `review_gate_cells.rs`. Do not read the non-empty
 # `fixes_applied` below as guard coverage; it is agent-path coverage.
 #
@@ -58,7 +58,7 @@ server:
     # Two anchors rather than one: the first is unique to the security
     # reviewer's own role file (`ah-lib/review-agents/Security-Reviewer.md:26`),
     # the second is emitted by the review command itself
-    # (`dynamic_prompt_context`, `crates/ah-cli/src/review/machinery.rs`). Together they cannot match a
+    # (`dynamicPromptContext`, `ah-lib/loops/review-prompts.ts`). Together they cannot match a
     # different reviewer or a different command.
     security_reviewer:
       promptContains:

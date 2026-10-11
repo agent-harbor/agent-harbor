@@ -1816,6 +1816,7 @@ pub fn run_capture_pass(
                     None => format!("Captured screen: {id}"),
                 }),
                 source_capture: None,
+                derived: None,
             },
             source_capture: SourceCapture {
                 screen: id.clone(),
@@ -2817,6 +2818,7 @@ mod tests {
                     height: Some(settings.height),
                     caption: Some("Proposed settings".to_string()),
                     source_capture: Some(settings.source_capture.clone()),
+                    derived: None,
                 },
             ]),
             context: None,

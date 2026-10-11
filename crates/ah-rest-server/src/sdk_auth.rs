@@ -430,6 +430,13 @@ fn authorize_task_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerErro
         // without noticing what it means; a method allowlist is a thing they
         // have to widen deliberately, and a test goes red when they do.
         "/budget" => allow_method(method, &[Method::GET]),
+        // Durable operations (Graph-Workflows GW1). Methods are allowlisted
+        // here; the `{manager, supervisor}` gate on create/cancel/resume lives
+        // in `handlers::operations`, which sees the claims this function does
+        // not. Reading, listing, waiting and events stay open to every session
+        // of the task, as `readGraph` is.
+        "/operations" => allow_method(method, &[Method::GET, Method::POST]),
+        tail if tail.starts_with("/operations/") => authorize_operation_tail(method, tail),
         "/milestones" => allow_method(method, &[Method::GET]),
         "/milestones/append" => allow_method(method, &[Method::POST]),
         tail if tail == "/context-files" || tail.starts_with("/context-files/") => allow_method(
@@ -444,6 +451,23 @@ fn authorize_task_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerErro
         tail if tail.starts_with("/memory/") => {
             allow_method(method, &[Method::GET, Method::PUT, Method::POST])
         }
+        _ => Err(sdk_forbidden()),
+    }
+}
+
+/// `/operations/{operationId}[/action]`. The id itself is validated by the
+/// handler (an id that is not one `operation_id` could produce is a `404`, and
+/// is never used to build a storage path); here only the shape and the method
+/// are checked, so `/operations/x/y/z` cannot reach anything.
+fn authorize_operation_tail(method: &Method, tail: &str) -> Result<(), ServerError> {
+    let rest = tail.strip_prefix("/operations/").unwrap_or_default();
+    let (id, action) = split_first_segment(rest);
+    if id.is_empty() {
+        return Err(sdk_forbidden());
+    }
+    match action {
+        "" | "/wait" | "/events" => allow_method(method, &[Method::GET]),
+        "/cancel" | "/resume" => allow_method(method, &[Method::POST]),
         _ => Err(sdk_forbidden()),
     }
 }
@@ -670,6 +694,27 @@ mod tests {
         }
         // Nor by a path shape that would skip the task-id comparison.
         assert!(authorize_unscoped_sdk_path(&Method::PUT, "/tasks/t-1/budget").is_none());
+    }
+
+    #[test]
+    fn operation_routes_allow_exactly_their_methods() {
+        let id = "/operations/op_0123456789abcdef0123456789abcdef";
+        assert!(authorize_task_sdk_tail(&Method::POST, "/operations").is_ok());
+        assert!(authorize_task_sdk_tail(&Method::GET, "/operations").is_ok());
+        assert!(authorize_task_sdk_tail(&Method::DELETE, "/operations").is_err());
+        assert!(authorize_task_sdk_tail(&Method::GET, id).is_ok());
+        assert!(authorize_task_sdk_tail(&Method::PUT, id).is_err());
+        for action in ["/wait", "/events"] {
+            assert!(authorize_task_sdk_tail(&Method::GET, &format!("{id}{action}")).is_ok());
+            assert!(authorize_task_sdk_tail(&Method::POST, &format!("{id}{action}")).is_err());
+        }
+        for action in ["/cancel", "/resume"] {
+            assert!(authorize_task_sdk_tail(&Method::POST, &format!("{id}{action}")).is_ok());
+            assert!(authorize_task_sdk_tail(&Method::GET, &format!("{id}{action}")).is_err());
+        }
+        assert!(authorize_task_sdk_tail(&Method::GET, &format!("{id}/wait/more")).is_err());
+        assert!(authorize_task_sdk_tail(&Method::POST, &format!("{id}/delete")).is_err());
+        assert!(authorize_task_sdk_tail(&Method::GET, "/operations/").is_err());
     }
 
     #[test]

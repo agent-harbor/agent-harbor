@@ -109,19 +109,21 @@ import {
   renderWorkflowTemplate,
   requireNamedAgent,
   runSession,
-  runSessionsConcurrently,
   type ParsedArgs,
 } from './utils.js';
 import { guidanceSection, runAh } from './refinement.js';
 import {
   awaitBranchedReviewers,
+  awaitReviewerSession,
   cleanupReviewRound,
   collectReviewerBranches,
   landCoordinatorBranch,
+  launchReviewerSession,
   mergeReviewerBranches,
   prepareReviewRound,
   resolveReviewExecution,
   reviewerWorkspaceBriefing,
+  runBounded,
   type PreparedReviewRound,
 } from './review-isolation.js';
 
@@ -504,13 +506,16 @@ interface ReviewRoundContext {
  * 5. If isolated, collect every reviewer's fix branch, merge them, and land the
  *    result.
  *
- * Which endpoint creates a reviewer is the whole of the isolation. `spawnSession`
- * cannot vary the workspace — `handlers/sdk.rs` resolves every sub-session's to
- * `task.workspace_path` — so it is the right call for a reviewer that is
- * SUPPOSED to be in the campaign's checkout and the wrong one for a reviewer
- * that is not. `branchSession` materialises the round's snapshot into a child
- * workspace and records it on the child session, so the process starts there.
- * See `./review-isolation.ts`.
+ * Every reviewer, in either layout, is launched by the ONE reviewer launch
+ * `ah review` uses too (`launchReviewerSession` in `./review-isolation.ts`),
+ * and the isolation it is given is where its process starts: `in-place` spawns
+ * it in the campaign's checkout; `branch` branches it off the round's ONE
+ * snapshot (`sdk.branchSession`), which materialises that snapshot into a child
+ * workspace and records it on the child session. (`spawnSession` can place a
+ * reviewer in a workspace of its own too — `workspace: { workingCopy }`, which
+ * `ah review` uses — but the daemon provisions each such workspace on its own;
+ * only a snapshot branch pins every reviewer of a round to ONE recorded
+ * snapshot, which is what makes the round N reviews of one tree.)
  *
  * Returns the paragraph the supervisor is shown about step 5, because the
  * supervisor's `CONTINUE`/`COMPLETE` call is about a tree, and whether the
@@ -532,6 +537,13 @@ async function runReviewRound(
   // the round's label and is therefore known in advance — see
   // `reviewerWorkspaceBriefing` for why naming the workspace would be a step
   // backwards rather than a convenience.
+  // One shape for a reviewer's session record, whichever isolation it runs in.
+  const reviewerMetadata = (i: number): Record<string, unknown> => ({
+    milestoneId: milestone.id,
+    phase: 'review',
+    iteration: round.iteration,
+    reviewer: i + 1,
+  });
   const renderPrompts = (isolated: boolean): string[] =>
     round.reviewPaths.map((outPath, i) =>
       renderReviewHarness(
@@ -559,6 +571,7 @@ async function runReviewRound(
       label,
       reportFiles: round.reviewPaths.map(p => path.resolve(p)),
       prompts: renderPrompts(true),
+      metadata: round.reviewPaths.map((_, i) => reviewerMetadata(i)),
     });
   }
 
@@ -594,26 +607,28 @@ async function runReviewRound(
     }
     await awaitBranchedReviewers(prepared, ctx.sessionTimeoutMs);
   } else {
-    await runSessionsConcurrently(
-      renderPrompts(false).map((prompt, i) => ({
-        label: `review ${milestone.id} (${i + 1}/${ctx.reviewerCount})`,
-        request: {
-          role: 'reviewer' as const,
+    // The same reviewer launch `ah review` uses (`review-isolation.ts`): a
+    // session the daemon starts in the campaign's checkout, `concurrency` at a
+    // time. A reviewer session that failed fails the round, as it always has.
+    const outcomes = await runBounded(renderPrompts(false), concurrency, async (prompt, i) => {
+      console.log(`  -> review ${milestone.id} (${i + 1}/${ctx.reviewerCount})`);
+      const session = await launchReviewerSession(
+        {
+          reviewer: `reviewer-${i + 1}`,
           agent: ctx.agent,
           // ONE contract: the Shared Review Harness protocol and schema, plus
           // the milestone lens as its role section. See `renderReviewHarness`.
           prompt,
-          metadata: {
-            milestoneId: milestone.id,
-            phase: 'review',
-            iteration: round.iteration,
-            reviewer: i + 1,
-          },
+          metadata: reviewerMetadata(i),
         },
-      })),
-      concurrency,
-      ctx.sessionTimeoutMs,
-    );
+        { kind: 'in-place' },
+        ctx.workspace,
+      );
+      console.log(`     session ${session.sessionId}`);
+      return awaitReviewerSession(session, ctx.sessionTimeoutMs);
+    });
+    const failed = outcomes.find(outcome => !outcome.ok);
+    if (failed && !failed.ok) throw new Error(failed.error);
   }
 
   const counted = summarizeReviewRound(round.reviewPaths.map(p => path.resolve(p)));

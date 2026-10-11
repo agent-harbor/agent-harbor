@@ -10,7 +10,7 @@
  * All methods return Promises that resolve to typed responses or throw
  * errors with structured error information.
  *
- * @see /crates/ah-admin-api/src/lib.rs for the backend API implementation
+ * @see /platform/crates/ah-admin-api/src/lib.rs for the backend API implementation
  */
 
 import type {

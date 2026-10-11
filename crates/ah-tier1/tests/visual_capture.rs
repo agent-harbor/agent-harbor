@@ -7,30 +7,9 @@ use std::{
     process::Command,
 };
 
-use ah_tier1::{DEFAULT_WINDOW_HEIGHT, DEFAULT_WINDOW_WIDTH};
+use ah_tier1::{DEFAULT_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, MIN_WINDOW_HEIGHT, VISUAL_CAPTURE_SLUGS};
 
-const CAPTURE_SLUGS: &[&str] = &[
-    "coding-empty",
-    "coding-filled",
-    "coding-error",
-    "coding-loading",
-    "coding-success",
-    "coding-daemon-failure",
-    "coding-long-prompt",
-    "coding-agent-focus",
-    "coding-advanced",
-    "chat-empty",
-    "chat-filled",
-    "chat-launch-ready",
-    "chat-validation",
-    "chat-loading",
-    "chat-draft-ready",
-    "chat-partial-fanout",
-    "chat-service-focus",
-    "chat-mode-switch-draft",
-    "chat-unsupported-capability",
-    "chat-unavailable",
-];
+const THEMES: &[&str] = &["dark", "light"];
 
 #[test]
 fn capture_visuals_writes_complete_nonblank_png_matrix() {
@@ -52,16 +31,27 @@ fn capture_visuals_writes_complete_nonblank_png_matrix() {
         .unwrap_or_else(|_| panic_with_log("capture output directory missing", &log_path))
         .map(|entry| entry.expect("capture dir entry").path())
         .collect::<Vec<_>>();
-    assert_eq!(files.len(), CAPTURE_SLUGS.len(), "unexpected capture count");
+    assert_eq!(
+        files.len(),
+        VISUAL_CAPTURE_SLUGS.len() * THEMES.len(),
+        "unexpected capture count"
+    );
 
-    for slug in CAPTURE_SLUGS {
-        let path = find_capture(&files, slug).unwrap_or_else(|| {
-            panic!(
-                "missing capture for slug {slug}; log={}",
-                log_path.display()
-            )
-        });
-        assert_png_is_expected_size_and_nonblank(&path);
+    for slug in VISUAL_CAPTURE_SLUGS {
+        let mut corner_pixels = Vec::new();
+        for theme in THEMES {
+            let path = find_capture(&files, slug, theme).unwrap_or_else(|| {
+                panic!(
+                    "missing {theme} capture for slug {slug}; log={}",
+                    log_path.display()
+                )
+            });
+            corner_pixels.push(assert_png_is_expected_size_and_nonblank(&path));
+        }
+        assert_ne!(
+            corner_pixels[0], corner_pixels[1],
+            "dark and light captures of {slug} share the same surface color"
+        );
     }
 }
 
@@ -77,22 +67,22 @@ fn capture_command(repo_root: &Path, binary: &Path, output_dir: &Path) -> Comman
     command
 }
 
-fn find_capture(files: &[PathBuf], slug: &str) -> Option<PathBuf> {
-    let needle = format!(
-        "slint-{slug}-{}x{}",
-        DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT
-    );
+fn find_capture(files: &[PathBuf], slug: &str, theme: &str) -> Option<PathBuf> {
+    let prefix = format!("slint-{slug}-{DEFAULT_WINDOW_WIDTH}x");
+    let suffix = format!("-{theme}.png");
     files
         .iter()
         .find(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&needle) && name.ends_with("-dark.png"))
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(&suffix))
         })
         .cloned()
 }
 
-fn assert_png_is_expected_size_and_nonblank(path: &Path) {
+/// Check size and content, and return a pixel from inside the composer
+/// surface so the caller can compare themes.
+fn assert_png_is_expected_size_and_nonblank(path: &Path) -> image::Rgba<u8> {
     let bytes = fs::read(path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
     let image = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
         .unwrap_or_else(|err| panic!("decode {}: {err}", path.display()));
@@ -102,10 +92,10 @@ fn assert_png_is_expected_size_and_nonblank(path: &Path) {
         "width for {}",
         path.display()
     );
-    assert_eq!(
+    assert!(
+        (MIN_WINDOW_HEIGHT..=MAX_WINDOW_HEIGHT).contains(&image.height()),
+        "height {} for {}",
         image.height(),
-        DEFAULT_WINDOW_HEIGHT,
-        "height for {}",
         path.display()
     );
 
@@ -116,6 +106,7 @@ fn assert_png_is_expected_size_and_nonblank(path: &Path) {
         "capture has no visible variation: {}",
         path.display()
     );
+    *rgba.get_pixel(DEFAULT_WINDOW_WIDTH - 24, image.height() - 6)
 }
 
 fn write_command_log(path: &Path, stdout: &[u8], stderr: &[u8]) {

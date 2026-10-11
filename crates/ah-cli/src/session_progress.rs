@@ -87,8 +87,7 @@ pub const ENV_SESSION_ID: &str = "AH_SESSION_ID";
 /// (`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`).
 ///
 /// It is exported by the component that displaces the child's inheritance —
-/// `agent_launchers::recording_infrastructure_env_vars_for_session` and
-/// `review/machinery.rs`'s reviewer environment — through
+/// `agent_launchers::recording_infrastructure_env_vars_for_session` — through
 /// [`supervisor_channel_env_for_children`], and **never** by a person.
 pub const ENV_SUPERVISOR_SESSION_ID: &str = "AH_SUPERVISOR_SESSION_ID";
 
@@ -442,13 +441,12 @@ pub fn supervisor_channel_from_env() -> Option<SupervisorChannel> {
 /// The supervisor-channel variables to export into a child whose own
 /// [`ENV_SESSION_ID`] or daemon database this process is about to replace.
 ///
-/// Two production sites call this and nothing else should: the direct
+/// One production site calls this and nothing else should: the direct
 /// launcher's recorded re-exec
 /// (`agent_launchers::recording_infrastructure_env_vars_for_session`, which
-/// overwrites `AH_SESSION_ID` with a recording id of its own) and `ah review`'s
-/// reviewer environment (`review/machinery.rs`, which repoints `AH_HOME` and
-/// `AH_DAEMON_DB_PATH` at the run's private `daemon.sqlite`). Either break alone
-/// is enough to lose the supervisor, so each exports the pair.
+/// overwrites `AH_SESSION_ID` with a recording id of its own). That break alone
+/// is enough to lose the supervisor, so it exports the pair. (`ah review`'s
+/// reviewers are daemon sessions, launched through the same launcher.)
 ///
 /// ## An existing channel is forwarded, not re-derived — and why that way round
 ///

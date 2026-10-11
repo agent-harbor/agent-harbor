@@ -90,7 +90,7 @@ fn drive_fake_claude(
 }
 
 /// Compute `git diff --name-only <base>..HEAD` for the workspace, mirroring
-/// what `validate_workspace_changed_paths_for_fixes` would do.
+/// what `validateWorkspaceChangedPathsForFixes` (`ah-lib/loops/review-gates.ts`) would do.
 fn diff_names(cwd: &Path, base: &str) -> Result<Vec<String>> {
     let out = Command::new("git")
         .arg("-C")
@@ -149,7 +149,7 @@ fn success_cell_commits_and_report_matches_diff() -> Result<()> {
 
 /// Missing-commit cell: shim writes a file but does NOT commit, then claims
 /// a fix. The diff (base..HEAD) is empty, but the worktree dirties.
-/// `validate_workspace_has_commit_for_fixes` checks `git log <base>..HEAD`
+/// `validateWorkspaceHasCommitForFixes` (`ah-lib/loops/review-gates.ts`) checks `git log <base>..HEAD`
 /// which is empty here, so the gate must reject.
 #[test]
 fn missing_commit_cell_leaves_head_untouched_despite_fix_claim() -> Result<()> {
@@ -237,7 +237,7 @@ fn shim_rejects_unknown_behavior() -> Result<()> {
 }
 
 /// Sanity: the shim's report passes JSON schema parse on success. Mirrors
-/// the schema-conformance check `read_review_report` performs in
+/// the schema-conformance check `readReviewReport` (`ah-lib/loops/review-gates.ts`) performs in
 /// production.
 #[test]
 fn success_report_parses_as_review_schema() -> Result<()> {
@@ -807,11 +807,16 @@ fn test_the_default_in_place_shape_reports_its_retries_too() -> Result<()> {
     let hint = &views.hint;
     let stdout = String::from_utf8_lossy(&result.output.stdout);
 
-    // THE PREMISE, part one: this really was the in-place path. The launcher
-    // line names the caller's own checkout as the reviewer's `--cwd`, which the
-    // prepared path never does — it names a provider-allocated worktree.
+    // THE PREMISE, part one: this really was the in-place path. The loop
+    // names the tree each reviewer's session runs in, and only the in-place
+    // shape names the caller's own checkout — an isolated reviewer's session
+    // runs in a workspace the daemon provisioned.
+    let in_place_line = format!(" in {}", result.repo.path().display());
     anyhow::ensure!(
-        stdout.contains(&format!("--cwd {}", result.repo.path().display())),
+        stdout.lines().any(|line| {
+            line.trim_start().starts_with(&format!("{M7_REVIEWER}: session "))
+                && line.trim_end().ends_with(&in_place_line)
+        }),
         "this cell is about the shape that runs in the caller's checkout; the launcher ran \
          somewhere else, so it took the prepared path and the cell is not about the default \
          after all.\n{stdout}\n{hint}"

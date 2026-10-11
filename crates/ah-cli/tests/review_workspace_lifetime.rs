@@ -24,8 +24,9 @@
 //!
 //! The rule is about *when* a release is allowed, not about what a provider
 //! does. `ah review cleanup` releases a workspace by running
-//! `ah agent workspace cleanup --cleanup-token …` through the run's private `ah`
-//! executable, so replacing that executable with a recorder makes the log of
+//! `ah agent workspace cleanup --cleanup-token …` through `ah` itself, and a
+//! debug build lets a test name a recorder in its place
+//! (`ah_cli::review::cleanup::WORKSPACE_RELEASER_TEST_ENV`), so the recorder makes the log of
 //! what would have been destroyed the ground truth — no ZFS, no daemon, no
 //! agent. The workspaces are `git clone --no-hardlinks` copies for the same
 //! reason as in `review_branch_collection.rs`: a separate object store is what a
@@ -36,10 +37,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use ah_cli::detach::{owner_marker_path, write_owner_marker_for};
 use ah_cli::review::{
     ReviewRunLifetime, ReviewTeardownDecision, ReviewerBranchToCollect, ReviewerSubSession,
-    review_run_lifetime, review_run_owner_marker_path, review_teardown_decision,
-    write_review_run_owner_marker_for,
+    review_run_lifetime, review_teardown_decision,
 };
 use tempfile::TempDir;
 
@@ -182,12 +183,13 @@ struct FixtureReviewer {
 /// Returns the recorder's log path.
 fn review_run_dir(root: &Path, caller: &Path, reviewers: &[FixtureReviewer]) -> (PathBuf, PathBuf) {
     let run_dir = caller.join("target").join("ah-review").join("lifetime-guard");
-    std::fs::create_dir_all(run_dir.join("recording-daemon")).expect("create run dir");
+    std::fs::create_dir_all(&run_dir).expect("create run dir");
 
-    // Every workspace release goes through the run's private `ah`, so a recorder
-    // in its place is the ground truth about what was destroyed.
+    // Every workspace release goes through the releasing `ah`, so a recorder in
+    // its place (`WORKSPACE_RELEASER_TEST_ENV`, see `run_ah_review`) is the
+    // ground truth about what was destroyed.
     let invocations = root.join("workspace-cleanup-invocations.log");
-    let fake_ah = run_dir.join("recording-daemon").join("ah");
+    let fake_ah = root.join("workspace-releaser");
     std::fs::write(
         &fake_ah,
         format!(
@@ -252,6 +254,33 @@ impl CleanupOutput {
     }
 }
 
+/// A live process that owns a fixture run: neither this test process nor —
+/// since this test process is the parent of every `ah` it runs — an ancestor
+/// of the `ah` that reads the marker. Killed and reaped on drop.
+struct LiveOwner(std::process::Child);
+
+impl LiveOwner {
+    fn spawn() -> Self {
+        Self(
+            Command::new("sleep")
+                .arg("120")
+                .spawn()
+                .expect("spawn a stand-in for the owning `ah review` process"),
+        )
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for LiveOwner {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn run_review_cleanup(root: &Path, caller: &Path, run_dir: &Path, log: &Path) -> CleanupOutput {
     run_ah_review(root, caller, &["review", "cleanup"], &[run_dir], log)
 }
@@ -263,14 +292,30 @@ fn run_ah_review(
     paths: &[&Path],
     log: &Path,
 ) -> CleanupOutput {
+    run_ah_review_with_env(root, caller, subcommand, paths, log, &[])
+}
+
+fn run_ah_review_with_env(
+    root: &Path,
+    caller: &Path,
+    subcommand: &[&str],
+    paths: &[&Path],
+    log: &Path,
+    env: &[(&str, &str)],
+) -> CleanupOutput {
     let home = root.join("home");
     std::fs::create_dir_all(&home).expect("create a private HOME");
     let output = Command::new(ah_bin())
         .current_dir(caller)
         .args(subcommand)
         .args(paths)
+        .envs(env.iter().copied())
         .env("HOME", &home)
         .env("AH_HOME", &home)
+        .env(
+            ah_cli::review::cleanup::WORKSPACE_RELEASER_TEST_ENV,
+            root.join("workspace-releaser"),
+        )
         .output()
         .unwrap_or_else(|error| panic!("failed to run ah {subcommand:?}: {error}"));
     CleanupOutput {
@@ -346,9 +391,11 @@ fn no_workspace_is_released_while_a_peer_reviewer_is_still_running() {
             },
         ],
     );
-    // The run is still going: its owner marker names a live process. The test
-    // harness itself is one, and is not the `ah` child that will read it.
-    write_review_run_owner_marker_for(&run_dir, std::process::id(), None)
+    // The run is still going: its owner marker names a live process that is
+    // neither the `ah` child that will read it nor one of that child's
+    // ancestors (a run's own process tree may tear the run down).
+    let owner = LiveOwner::spawn();
+    write_owner_marker_for(&run_dir, owner.pid(), None)
         .expect("claim the run directory for a live owner");
 
     let cleanup = run_review_cleanup(root.path(), &caller, &run_dir, &log);
@@ -439,7 +486,7 @@ fn every_workspace_is_released_once_the_run_is_finished() {
     // killed before it got there leaves one naming a process that is gone —
     // which reads the same way, on purpose.
     assert!(
-        !review_run_owner_marker_path(&run_dir).exists(),
+        !owner_marker_path(&run_dir).exists(),
         "a finished run's directory must have no live owner marker"
     );
 
@@ -496,7 +543,8 @@ fn a_recycled_owner_pid_does_not_strand_a_finished_runs_workspaces() {
     );
     // A live pid, but not the process that wrote the marker: start time 1 is
     // before any process on a running machine.
-    write_review_run_owner_marker_for(&run_dir, std::process::id(), Some(1))
+    let owner = LiveOwner::spawn();
+    write_owner_marker_for(&run_dir, owner.pid(), Some(1))
         .expect("write a recycled-pid owner marker");
 
     let cleanup = run_review_cleanup(root.path(), &caller, &run_dir, &log);
@@ -575,7 +623,7 @@ fn an_interrupted_run_still_releases_except_where_the_invariant_preserves() {
     // what makes the run finished; a missing status file must not be allowed to
     // mean "still going" forever.
     assert!(
-        !review_run_owner_marker_path(&run_dir).exists(),
+        !owner_marker_path(&run_dir).exists(),
         "an interrupted run whose process is gone must not look live"
     );
 
@@ -677,8 +725,7 @@ fn the_lifetime_rule_and_the_content_invariant_are_independent() {
         .arg("60")
         .spawn()
         .expect("spawn a stand-in for the owning `ah review` process");
-    write_review_run_owner_marker_for(&live, owner.id(), None)
-        .expect("claim the live run directory");
+    write_owner_marker_for(&live, owner.id(), None).expect("claim the live run directory");
     let sub_sessions = vec![
         ReviewerSubSession {
             reviewer: "security-secrets".to_string(),
@@ -776,7 +823,8 @@ fn cleanup_orphans_leaves_a_live_run_and_its_collected_branches_alone() {
             },
         ],
     );
-    write_review_run_owner_marker_for(&run_dir, std::process::id(), None)
+    let owner = LiveOwner::spawn();
+    write_owner_marker_for(&run_dir, owner.pid(), None)
         .expect("claim the run directory for a live owner");
     let sweep_root = run_dir.parent().expect("the review root").to_path_buf();
 
@@ -812,5 +860,199 @@ fn cleanup_orphans_leaves_a_live_run_and_its_collected_branches_alone() {
     assert!(
         workspace.join(".git").exists() && going.join(".git").exists(),
         "both workspaces must still be on disk"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A reviewer is a daemon session, and outlives a killed run
+// ---------------------------------------------------------------------------
+
+/// A daemon stand-in serving the two session routes the release path uses:
+/// `GET /api/v1/sessions/{id}` reads `running` until the session is cancelled,
+/// and `DELETE /api/v1/sessions/{id}` cancels it. Each cancel is appended to
+/// `log` — the releaser's log — so the log's order is the order things
+/// happened in. Returns the base URL; the server lives as long as the test.
+fn fake_daemon(log: PathBuf) -> String {
+    use axum::Router;
+    use axum::extract::{Path as UrlPath, State};
+    use axum::routing::get;
+    use std::sync::{Arc, Mutex};
+
+    let cancelled = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (address_tx, address_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async move {
+            let app = Router::new()
+                .route(
+                    "/api/v1/sessions/:id",
+                    get(
+                        |State((cancelled, _)): State<(Arc<Mutex<Vec<String>>>, PathBuf)>,
+                         UrlPath(id): UrlPath<String>| async move {
+                            let status = if cancelled.lock().expect("lock").contains(&id) {
+                                "cancelled"
+                            } else {
+                                "running"
+                            };
+                            axum::Json(serde_json::json!({ "id": id, "status": status }))
+                        },
+                    )
+                    .delete(
+                        |State((cancelled, log)): State<(Arc<Mutex<Vec<String>>>, PathBuf)>,
+                         UrlPath(id): UrlPath<String>| async move {
+                            use std::io::Write as _;
+                            let mut file = std::fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&log)
+                                .expect("open the log");
+                            writeln!(file, "session cancel {id}").expect("log the cancel");
+                            cancelled.lock().expect("lock").push(id);
+                            axum::http::StatusCode::NO_CONTENT
+                        },
+                    ),
+                )
+                .with_state((cancelled, log));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            address_tx.send(listener.local_addr().expect("address")).expect("send");
+            axum::serve(listener, app).await.expect("serve");
+        });
+    });
+    let address = address_rx.recv().expect("the fake daemon's address");
+    format!("http://{address}")
+}
+
+/// Write a session id into each manifest entry, as the review loop records it.
+fn record_session_ids(run_dir: &Path, ids: &[&str]) {
+    let manifest = run_dir.join("parallel-reviewers.json");
+    let mut entries: Vec<serde_json::Value> =
+        serde_json::from_str(&std::fs::read_to_string(&manifest).expect("read the manifest"))
+            .expect("parse the manifest");
+    for (entry, id) in entries.iter_mut().zip(ids) {
+        entry["sessionId"] = serde_json::json!(id);
+    }
+    std::fs::write(
+        &manifest,
+        serde_json::to_string_pretty(&entries).expect("encode"),
+    )
+    .expect("write the manifest");
+}
+
+/// The run's owner was SIGKILLed: no live owner marker, so the run reads
+/// finished — but the reviewer was a daemon session, which the kill did not
+/// stop. `ah review cleanup` must cancel the session through the daemon, and
+/// see it terminal, BEFORE it releases the workspace.
+#[test]
+fn a_killed_runs_live_reviewer_session_is_stopped_before_its_workspace_is_released() {
+    let root = TempDir::new().expect("tempdir");
+    let caller = caller_repo(root.path());
+    let branch = "ah-review-security-secrets-5e55a0aa";
+    let workspace = reviewer_workspace(root.path(), &caller, "security-secrets", branch);
+    let (run_dir, log) = review_run_dir(
+        root.path(),
+        &caller,
+        &[FixtureReviewer {
+            reviewer: "security-secrets".to_string(),
+            workspace,
+            branch: branch.to_string(),
+            token: "zfs:cow-v2:10:snapshot::clone-secrets".to_string(),
+            // A killed run never recorded the reviewer's exit.
+            stopped: false,
+            manifest_names_status_file: true,
+        }],
+    );
+    record_session_ids(&run_dir, &["s-live-reviewer"]);
+    let daemon = fake_daemon(log.clone());
+
+    let cleanup = run_ah_review_with_env(
+        root.path(),
+        &caller,
+        &["review", "cleanup"],
+        &[&run_dir],
+        &log,
+        &[("AH_API_BASE_URL", &daemon)],
+    );
+
+    assert!(cleanup.success, "{}", cleanup.all());
+    let lines: Vec<&str> = cleanup.released.lines().collect();
+    let cancel = lines
+        .iter()
+        .position(|line| *line == "session cancel s-live-reviewer")
+        .unwrap_or_else(|| {
+            panic!(
+                "the live session was never cancelled: {lines:?}\n{}",
+                cleanup.all()
+            )
+        });
+    let release =
+        lines.iter().position(|line| line.contains("clone-secrets")).unwrap_or_else(|| {
+            panic!(
+                "the workspace was never released: {lines:?}\n{}",
+                cleanup.all()
+            )
+        });
+    assert!(
+        cancel < release,
+        "the workspace was released before its reviewer's session was stopped: {lines:?}"
+    );
+}
+
+/// When the daemon cannot say whether a reviewer is still running, its
+/// workspace is kept and the cleanup fails naming the session — never a
+/// release under what may be a live agent.
+#[test]
+fn a_reviewer_whose_session_cannot_be_confirmed_stopped_keeps_its_workspace() {
+    let root = TempDir::new().expect("tempdir");
+    let caller = caller_repo(root.path());
+    let branch = "ah-review-security-injection-0dd5e551";
+    let workspace = reviewer_workspace(root.path(), &caller, "security-injection", branch);
+    let (run_dir, log) = review_run_dir(
+        root.path(),
+        &caller,
+        &[FixtureReviewer {
+            reviewer: "security-injection".to_string(),
+            workspace: workspace.clone(),
+            branch: branch.to_string(),
+            token: "zfs:cow-v2:10:snapshot::clone-injection".to_string(),
+            stopped: false,
+            manifest_names_status_file: true,
+        }],
+    );
+    record_session_ids(&run_dir, &["s-unknown-state"]);
+    // A port nothing listens on: the daemon is configured and unreachable.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let unreachable = format!("http://{}", closed.local_addr().expect("address"));
+    drop(closed);
+
+    let cleanup = run_ah_review_with_env(
+        root.path(),
+        &caller,
+        &["review", "cleanup"],
+        &[&run_dir],
+        &log,
+        &[("AH_API_BASE_URL", &unreachable)],
+    );
+
+    assert!(
+        !cleanup.success,
+        "the refusal must fail the cleanup:\n{}",
+        cleanup.all()
+    );
+    assert!(
+        cleanup.all().contains("s-unknown-state"),
+        "the refusal must name the session:\n{}",
+        cleanup.all()
+    );
+    assert!(
+        cleanup.released.is_empty(),
+        "a workspace was released under a reviewer that may still be running: {:?}",
+        cleanup.released
+    );
+    assert!(
+        workspace.join(".git").exists(),
+        "the workspace must still be on disk"
     );
 }

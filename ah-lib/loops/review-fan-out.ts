@@ -9,9 +9,12 @@
  * lost the branch-collection step this side had, and a reviewer's security fix
  * was destroyed as a result. M2 of
  * `milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org`
- * deleted the Rust loop body; this is the only one, and the decisions it shares
- * with the milestone review round (concurrency, collection, the manifest, the
- * archive) are made once, in `review-isolation.ts`.
+ * made this the only loop body, and made it an SDK CONSUMER like every other
+ * ah-lib loop: `ah review` runs as a workflow task on the daemon
+ * (`crates/ah-cli/src/review/dispatch.rs`, `ExecArgs::for_workflow`), and every
+ * reviewer is a session the daemon launches through the orchestration SDK —
+ * the same launcher, recorder and workspace provisioning `ah implement`'s
+ * milestone reviewers get, through the same functions in `review-isolation.ts`.
  *
  * ## What this loop decides
  *
@@ -35,13 +38,24 @@
  *
  * ## What it composes
  *
- * The machinery is `ah review step <op>` (`review-steps.ts`): the private
- * recording daemon, credential projection, workspace preparation, prompt
- * rendering through ah-lib (so `.ah/ah-lib-overlay` prompts work exactly as
- * they always did), the launcher and its process groups, the report and
- * fix-artifact gates, the coordinator merge and its resolver, the teardown,
- * and the run's session rows and report. Each step does one thing and decides
- * nothing about the next.
+ * | concern                               | where                                             |
+ * |---------------------------------------|---------------------------------------------------|
+ * | launch a reviewer, provision its tree | `sdk.spawnSession` (`launchReviewerSession`)      |
+ * | wait for it, stop it                  | `waitForSession`, `sdk.cancelSession`             |
+ * | nudge it in the same tree             | `sdk.spawnSession` `continuesFrom` + `sameAs`     |
+ * | what it is told                       | `review-prompts.ts` (the Shared Review Harness)   |
+ * | the schema and fix-artifact gates     | `review-gates.ts`                                 |
+ * | concurrency, collection, manifest     | `review-isolation.ts`                             |
+ * | the coordinator merge and its resolver| `ah review merge --json`                          |
+ * | the teardown                          | `ah review cleanup`                               |
+ * | watching reviewers in panes           | `ah session watch`                                |
+ * | the run's session rows and report     | the dispatcher, from {@link RunEvents}            |
+ *
+ * The run's identity (its session, its reviewers' rows, its report and its
+ * `session.finished`) is the dispatcher's: it registered the run before handing
+ * it over and it settles it when this loop exits, from the events this loop
+ * appends to a file only the two of them can reach. The loop never writes a
+ * session row itself and never launches a process that is an agent.
  *
  * ## Overriding it
  *
@@ -62,30 +76,50 @@
  *   });
  * ```
  *
- * — or ignore it and drive `ah review step` itself. A prompt overlay can change
- * what reviewers are told; this is how a project changes how the fan-out
- * behaves (`ah-lib/tests/review-fan-out-override.test.ts`).
+ * A prompt overlay can change what reviewers are told; this is how a project
+ * changes how the fan-out behaves (`ah-lib/tests/review-fan-out-override.test.ts`).
  */
 
-import { spawnSync } from 'child_process';
+import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import * as fs from 'fs';
+import * as path from 'path';
 import { pathToFileURL } from 'url';
+import { sdk } from '@agent-harbor/sdk';
+import { ahBinary } from './ask.js';
 import {
   archiveReviewReports,
+  awaitReviewerSession,
   collectBranches,
   collectionFailureDetail,
+  continueReviewerSession,
+  launchReviewerSession,
   resolveReviewExecution,
+  runBounded,
+  writeOwnerOnlyFile,
   writeRunManifest,
   type ReviewExecution,
+  type ReviewerAgent,
+  type ReviewerIsolation,
+  type ReviewerLaunch,
+  type ReviewerSession,
 } from './review-isolation.js';
 import {
-  ReviewStepError,
-  runStep,
-  tryStep,
-  type ReviewStepContext,
-  type StepResult,
-} from './review-steps.js';
-import { quoteArg } from '@agent-harbor/workflow-sdk';
+  appendRemotePatchHandoffInstructions,
+  composeReviewerPrompt,
+  dynamicPromptContext,
+  reviewProjectInstructions,
+  reviewScopeLabel,
+  type ReviewSubject,
+} from './review-prompts.js';
+import {
+  REVIEWER_NUDGE_BUDGET,
+  acceptReviewerReport,
+  checkReviewerReport,
+  isPassingReport,
+  prepareReviewerNudge,
+  readReviewReport,
+  type GatePlan,
+} from './review-gates.js';
 
 // ---------------------------------------------------------------------------
 // The invocation
@@ -101,14 +135,22 @@ export interface ReviewInvocation {
   ahLibOverlay?: string;
   /** `--target=…`, `--path=…`. */
   subjectFlags: string[];
-  /** Every other flag of the invocation, forwarded to each step. */
+  /** Every other flag of the invocation. */
   commonFlags: string[];
-  /** A project's own loop, when the router found one. */
+  /** A project's own loop, when the dispatcher allowed one. */
   projectLoop?: string;
+  /** The dispatcher's run plan ({@link ReviewRunPlan}). */
+  runPlan?: string;
 }
 
-/** Flags that belong to the hand-off itself and are never forwarded to a step. */
-const HAND_OFF_FLAGS = new Set(['repo-root', 'ah-lib-base', 'ah-lib-overlay', 'project-loop']);
+/** Flags that belong to the hand-off itself rather than to the invocation. */
+const HAND_OFF_FLAGS = new Set([
+  'repo-root',
+  'ah-lib-base',
+  'ah-lib-overlay',
+  'project-loop',
+  'run-plan',
+]);
 const SUBJECT_FLAGS = new Set(['target', 'path']);
 
 function flagName(arg: string): string | undefined {
@@ -152,6 +194,7 @@ export function parseReviewInvocation(argv: string[]): ReviewInvocation {
       if (name === 'ah-lib-base') invocation.ahLibBase = value;
       if (name === 'ah-lib-overlay') invocation.ahLibOverlay = value;
       if (name === 'project-loop') invocation.projectLoop = value;
+      if (name === 'run-plan') invocation.runPlan = value;
       continue;
     }
     if (SUBJECT_FLAGS.has(name)) {
@@ -177,6 +220,14 @@ export function commonFlag(flags: string[], name: string): string | undefined {
   return found;
 }
 
+/** Every value of a repeated `--name=…` among `flags`, in order. */
+export function commonFlagValues(flags: string[], name: string): string[] {
+  return flags
+    .filter(arg => flagName(arg) === name)
+    .map(arg => flagValue(arg))
+    .filter((value): value is string => value !== undefined);
+}
+
 /** Whether the bare flag `--name` is among `flags`. */
 export function commonBool(flags: string[], name: string): boolean {
   return flags.some(arg => arg === `--${name}`);
@@ -188,15 +239,123 @@ export function withCommonFlag(flags: string[], name: string, value: string): st
 }
 
 // ---------------------------------------------------------------------------
-// Policy: the decisions a project is most likely to want to change
+// The run plan the dispatcher hands over
 // ---------------------------------------------------------------------------
 
-/** What `begin` reported about the agent's launcher. */
+/** What the dispatcher reported about the agent's launcher. */
 export interface LauncherFacts {
   subcommand: string;
   /** The launcher's default concurrency cap for isolated reviews, if any. */
   maxDefaultConcurrent: number | null;
 }
+
+/**
+ * What the dispatcher resolved before handing the run over, read once from a
+ * file in a directory only it and this loop can reach.
+ *
+ * Everything here is either the operator's invocation resolved (the reviewers,
+ * the subject, the agent, the launch the daemon will run) or the run's
+ * identity (its id, its directory, the rows its reviewers' sessions are
+ * recorded under). None of it is a decision about how the fan-out behaves:
+ * those are this loop's.
+ */
+export interface ReviewRunPlan {
+  runId: string;
+  runDir: string;
+  repoRoot: string;
+  reviewers: string[];
+  subject: ReviewSubject;
+  /** What every reviewer session runs: the operator's `--agent` and `--model`. */
+  agent: ReviewerAgent;
+  launcher: LauncherFacts;
+  /**
+   * The command line the daemon's executor will run for each reviewer, minus
+   * its prompt — what a dry run prints, from the same launch envelope the
+   * executor applies.
+   */
+  launchDisplay: Record<string, string>;
+  /** Reviewers run in a VM or devcontainer sandbox and hand fixes back as patches. */
+  remoteSandbox: boolean;
+  /** Whether a human is watching a terminal that can hold reviewer panes. */
+  usesMultiplexer: boolean;
+  /** Where in-place prompts are written (`--prompt-dir`, or `<run-dir>/prompts`). */
+  promptDir: string;
+  /** The session row each reviewer's sessions are recorded under; absent in a dry run. */
+  reviewerSessions?: Record<string, string>;
+  /** The run's event file ({@link RunEvents}); absent in a dry run. */
+  eventsFile?: string | null;
+}
+
+/** Read the run plan the dispatcher wrote. */
+export function readRunPlan(file: string | undefined): ReviewRunPlan {
+  if (!file) {
+    throw new Error(
+      'the review loop was handed no run plan (`--run-plan`); it is started by ' +
+        '`ah review changes|codebase`, not directly',
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (err) {
+    throw new Error(`could not read the review run plan ${file}: ${errorText(err)}`);
+  }
+  const plan = parsed as ReviewRunPlan;
+  if (
+    typeof plan?.runId !== 'string' ||
+    typeof plan.runDir !== 'string' ||
+    !Array.isArray(plan.reviewers) ||
+    typeof plan.subject !== 'object'
+  ) {
+    throw new Error(`the review run plan ${file} is not a run plan`);
+  }
+  return plan;
+}
+
+// ---------------------------------------------------------------------------
+// Events the dispatcher settles the run from
+// ---------------------------------------------------------------------------
+
+/**
+ * The run's account of itself, for the dispatcher that registered it.
+ *
+ * One JSON object per line, appended to a file in the private directory the
+ * dispatcher created (never the run directory, which reviewers can write). The
+ * dispatcher tails it while the loop runs — the live phase and retry counts on
+ * the report, each reviewer's row as its work ends — and settles the run from
+ * its last `finished` or `settled` line when the loop exits. A loop that exits
+ * without either is a run that failed, and is settled as one.
+ */
+export class RunEvents {
+  constructor(private readonly file: string | null | undefined) {}
+
+  emit(event: Record<string, unknown>): void {
+    if (!this.file) return;
+    try {
+      fs.appendFileSync(this.file, `${JSON.stringify(event)}\n`, { mode: 0o600 });
+    } catch (err) {
+      // The run is not failed over its bookkeeping: the dispatcher settles a
+      // run it heard nothing from as failed, which is the safe direction.
+      console.warn(`warning: could not record a review run event: ${errorText(err)}`);
+    }
+  }
+
+  progress(phases: Record<string, string>, attempts: AttemptRecord[]): void {
+    this.emit({ event: 'progress', phases, attempts });
+  }
+
+  reviewer(
+    reviewer: string,
+    state: 'running' | 'work-ended' | 'finished',
+    detail: Record<string, unknown> = {},
+  ): void {
+    this.emit({ event: 'reviewer', reviewer, state, ...detail });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Policy: the decisions a project is most likely to want to change
+// ---------------------------------------------------------------------------
 
 /** The fan-out decisions, as functions a project loop can replace one at a time. */
 export interface ReviewFanOutPolicy {
@@ -231,8 +390,7 @@ export interface KeepReasons {
   postCompletionFailed: boolean;
 }
 
-/** The schema gate's nudge budget (`REVIEWER_NUDGE_BUDGET`): an initial check and three retries. */
-export const REVIEWER_NUDGE_BUDGET = 3;
+export { REVIEWER_NUDGE_BUDGET };
 
 /** `ah review`'s own decisions, as they have always been. */
 export const defaultReviewFanOutPolicy: ReviewFanOutPolicy = {
@@ -252,7 +410,7 @@ export const defaultReviewFanOutPolicy: ReviewFanOutPolicy = {
   },
   keepWorkspaces(invocation, failures) {
     // When the merge hit a conflict (or any merge failure) the reviewer
-    // branches and worktrees are what a hand resolution needs; a failed
+    // branches and workspaces are what a hand resolution needs; a failed
     // collection leaves a workspace holding the only copy of a fix; a failed
     // completion step leaves work a human has to land.
     return (
@@ -263,6 +421,26 @@ export const defaultReviewFanOutPolicy: ReviewFanOutPolicy = {
     );
   },
 };
+
+/** What each `--loop` mode does at the reviewer-conflict decision point, for the banner. */
+export function reviewLoopSummary(mode: string): string {
+  switch (mode) {
+    case 'rigid':
+      return 'a conflict between reviewers stops the run and is handed to you';
+    case 'smart':
+      return (
+        'a conflict between reviewers is resolved by an agent, verified, and landed; ' +
+        'an unverifiable resolution falls back to rigid'
+      );
+    case 'agentic':
+      return (
+        'as smart for the reviewer-conflict decision point; the session-driven review loop ' +
+        'is not implemented yet'
+      );
+    default:
+      return 'not available for ah review';
+  }
+}
 
 // ---------------------------------------------------------------------------
 // The run record the loop keeps: phases and retry counts
@@ -283,7 +461,7 @@ type PhaseState = 'pending' | 'succeeded' | 'failed';
  * Where each phase stands. A phase starts pending and the run is not finished
  * while any phase is — so a phase this loop forgot to resolve leaves the run
  * open rather than terminal by omission. The teardown's own phase
- * (`disposition`) is resolved by `finish` from what the teardown did.
+ * (`disposition`) is resolved by the dispatcher from what the teardown did.
  */
 export class PhaseLedger {
   private readonly states = new Map<ReviewPhaseName, PhaseState>(
@@ -337,48 +515,130 @@ export class AttemptLedger {
 }
 
 // ---------------------------------------------------------------------------
-// Plans, as `prepare` hands them over
+// One reviewer's plan
 // ---------------------------------------------------------------------------
 
-/** One reviewer's plan (`ParallelReviewerRun`): carried in memory, passed back on stdin. */
+/** One reviewer of a run: what it is told, where it reports, and once launched, where it works. */
 export interface ReviewerPlan {
   reviewer: string;
-  workspace: {
-    execPath: string;
-    cleanupToken: string | null;
-    workingCopy: string;
-    provider: string;
-    taskBranch: string | null;
-    baseCommit: string | null;
-  };
+  /** The prompt its session is launched with. */
+  prompt: string;
+  /** The prompt as archived in the run directory (and the nudge prompts' sibling). */
   promptFile: string;
-  archivedPromptFile: string;
-  outputFile: string;
+  /**
+   * Where the reviewer writes its report, relative to the tree it works in when
+   * that tree is its own (it does not exist until the daemon provisions it),
+   * absolute otherwise.
+   */
+  reportPath: string;
+  /** Where the run keeps the report once the workspace is gone. */
   archivedOutputFile: string;
-  remotePatchFile: string | null;
+  /** Where the reviewer hands a fix back as a patch (VM/devcontainer reviewers). */
+  remotePatchPath: string | null;
+  /** The reviewer's exit status, as `ah review cleanup`'s lifetime rule reads it. */
   statusFile: string;
-  credentialProjection: string | null;
-  [key: string]: unknown;
+  /** Where the reviewer's console goes when it is not the terminal. */
+  consoleLog: string;
+  /** The caller's HEAD the fix gates diff against; `null` for the direct shape. */
+  baseCommit: string | null;
+  /** Set once the daemon has started the reviewer's session. */
+  session?: ReviewerSession;
+  /** The verdict, once the reviewer has been judged. */
+  verdict?: 'succeeded' | 'failed' | 'cancelled';
 }
 
-/** The run manifest for `plans` (credential projections deliberately omitted). */
-export function manifestEntries(plans: ReviewerPlan[], loopMode: string) {
-  return plans.map(plan => ({
+/** The absolute report path once the reviewer's tree is known. */
+export function outputFileOf(plan: ReviewerPlan): string {
+  if (path.isAbsolute(plan.reportPath)) return plan.reportPath;
+  if (!plan.session) {
+    throw new Error(`${plan.reviewer}'s report has no tree to resolve against yet`);
+  }
+  return path.join(plan.session.execPath, plan.reportPath);
+}
+
+function remotePatchFileOf(plan: ReviewerPlan): string | null {
+  if (!plan.remotePatchPath) return null;
+  if (path.isAbsolute(plan.remotePatchPath)) return plan.remotePatchPath;
+  return plan.session ? path.join(plan.session.execPath, plan.remotePatchPath) : null;
+}
+
+function gatePlanOf(plan: ReviewerPlan): GatePlan {
+  return {
     reviewer: plan.reviewer,
-    workspace: plan.workspace.execPath,
-    cleanupToken: plan.workspace.cleanupToken ?? null,
-    workingCopy: plan.workspace.workingCopy ?? null,
-    provider: plan.workspace.provider ?? null,
-    taskBranch: plan.workspace.taskBranch ?? null,
-    baseCommit: plan.workspace.baseCommit ?? null,
+    outputFile: outputFileOf(plan),
     promptFile: plan.promptFile,
-    promptArchiveFile: plan.archivedPromptFile,
-    reportFile: plan.outputFile,
-    reportArchiveFile: plan.archivedOutputFile,
-    remotePatchFile: plan.remotePatchFile ?? null,
-    statusFile: plan.statusFile,
-    loopMode,
-  }));
+    execPath: plan.session?.execPath ?? '',
+    baseCommit: plan.baseCommit,
+    remotePatchFile: remotePatchFileOf(plan),
+  };
+}
+
+/** The run manifest for `plans` (credential projections and cleanup secrets aside). */
+export function manifestEntries(plans: ReviewerPlan[], loopMode: string) {
+  return plans
+    .filter(plan => plan.session)
+    .map(plan => {
+      const session = plan.session!;
+      return {
+        reviewer: plan.reviewer,
+        sessionId: session.sessionId,
+        workspace: session.execPath,
+        cleanupToken: session.cleanupToken ?? null,
+        workingCopy: session.workingCopy ?? null,
+        provider: session.provider ?? null,
+        taskBranch: session.taskBranch ?? null,
+        baseCommit: session.baseCommit ?? plan.baseCommit ?? null,
+        promptFile: plan.promptFile,
+        promptArchiveFile: plan.promptFile,
+        reportFile: outputFileOf(plan),
+        reportArchiveFile: plan.archivedOutputFile,
+        remotePatchFile: remotePatchFileOf(plan),
+        statusFile: plan.statusFile,
+        verdict: plan.verdict ?? null,
+        loopMode,
+      };
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Following a reviewer's console
+// ---------------------------------------------------------------------------
+
+/**
+ * Stream a reviewer session's console while it runs: to the terminal for a
+ * reviewer that has it to itself, to a log file beside its status file when
+ * several run at once, or not at all when they are laid out in panes.
+ *
+ * The session runs headless under the daemon; what a human sees is the
+ * daemon's record of it, through `ah session logs -f` — the same command an
+ * operator would type, so this adds no channel of its own.
+ */
+function followConsole(
+  sessionId: string,
+  target: 'inherit' | { logFile: string } | 'none',
+): ChildProcess | undefined {
+  if (target === 'none') return undefined;
+  let stdio: Array<'ignore' | 'inherit' | number>;
+  let fd: number | undefined;
+  if (target === 'inherit') {
+    stdio = ['ignore', 'inherit', 'inherit'];
+  } else {
+    fd = fs.openSync(target.logFile, 'a', 0o600);
+    stdio = ['ignore', fd, fd];
+  }
+  try {
+    const child = spawn(ahBinary(), ['session', 'logs', '--follow', sessionId], { stdio });
+    child.on('error', () => undefined);
+    return child;
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+function stopFollowing(child: ChildProcess | undefined): void {
+  if (child && child.exitCode === null) child.kill('SIGTERM');
 }
 
 // ---------------------------------------------------------------------------
@@ -388,51 +648,84 @@ export function manifestEntries(plans: ReviewerPlan[], loopMode: string) {
 /** How a reviewer's run ended, from the loop's point of view. */
 type ReviewerResult = { ok: true } | { ok: false; error: string };
 
-/** The steps a run composes, bound to its invocation. */
-export interface RunSteps {
-  run(op: string, flags?: string[], input?: unknown): Promise<StepResult>;
-  try(op: string, flags?: string[], input?: unknown): Promise<StepResult>;
-}
-
-function stepsFor(context: ReviewStepContext): RunSteps {
-  return {
-    run: (op, flags = [], input) => runStep(context, op, flags, input),
-    try: (op, flags = [], input) => tryStep(context, op, flags, input),
-  };
+/** Everything one reviewer's handling needs from the run. */
+interface ReviewerRunContext {
+  plan: ReviewRunPlan;
+  policy: ReviewFanOutPolicy;
+  ledger: AttemptLedger;
+  events: RunEvents;
+  /** `direct` (the caller's checkout, sequential) or `prepared`. */
+  shape: 'direct' | 'prepared';
+  isolation: ReviewerIsolation;
+  /** Sessions still running, so an interrupt can stop them. */
+  live: Set<string>;
+  /** Lay a launched reviewer out in a pane, when its console goes to one. */
+  openPane?: (session: ReviewerSession) => void;
+  /**
+   * Rewrite the run manifest from the plans, whenever a reviewer's session
+   * changes — launched, or replaced by a nudge's continuation — so that
+   * `ah review cleanup` after a crash finds, and stops, the session that is
+   * actually running in each workspace before it releases the workspace.
+   */
+  recordManifest?: () => void;
 }
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function launchFor(ctx: ReviewerRunContext, plan: ReviewerPlan, prompt: string): ReviewerLaunch {
+  return {
+    reviewer: plan.reviewer,
+    prompt,
+    agent: ctx.plan.agent,
+    metadata: { reviewer: plan.reviewer, reviewRun: ctx.plan.runId },
+    ...(ctx.plan.reviewerSessions?.[plan.reviewer]
+      ? { parent: ctx.plan.reviewerSessions[plan.reviewer] }
+      : {}),
+    launchSlot: plan.reviewer,
+    branch: reviewerBranch(ctx.plan.runId, plan.reviewer),
+  };
+}
+
 /**
- * The schema gate for one reviewer: read and judge its report, and nudge it
- * with the validation errors until it produces one that passes or the budget
- * is spent.
- *
- * The decision is this loop's; the check (`check`) and the nudge (`nudge`) are
- * steps. Returns the validation error the budget ran out on, or nothing.
+ * The branch an isolated reviewer's checkout starts on — `ah-review-<reviewer>-…`,
+ * the prefix `ah review cleanup-orphans` sweeps and the conformance suite's
+ * "no per-reviewer branch survives" checks.
+ */
+export function reviewerBranch(runId: string, reviewer: string): string {
+  const suffix = runId.replace(/[^A-Za-z0-9]/g, '').slice(0, 8) || 'run';
+  return `ah-review-${reviewer}-${suffix}`;
+}
+
+/**
+ * The schema gate for one reviewer: read and judge its report (`check`), and
+ * nudge it with the validation errors until it produces one that passes or the
+ * budget is spent. Returns the validation error the budget ran out on, or
+ * nothing. The decision is this loop's; the check and the nudge are handed in,
+ * so a project loop (or a test) can run the same decision over its own.
  */
 export async function runSchemaGate(
-  steps: RunSteps,
-  plan: ReviewerPlan,
+  reviewer: string,
   budget: number,
   ledger: AttemptLedger,
+  check: () => { valid: true } | { valid: false; error: string },
+  nudge: (attempt: number, errors: string) => Promise<void>,
 ): Promise<string | undefined> {
   let nudgesSent = 0;
   let lastError = '';
   for (let attempt = 0; attempt <= budget; attempt++) {
-    ledger.record(plan.reviewer, attempt + 1, nudgesSent, budget);
-    const check = await steps.run('check', [], { plan });
-    if (check.valid === true) return undefined;
-    lastError = String(check.error ?? 'the report failed validation');
+    ledger.record(reviewer, attempt + 1, nudgesSent, budget);
+    const checked = check();
+    if (checked.valid) return undefined;
+    lastError = checked.error;
     if (attempt === budget) break;
     // Counted before the delivery is awaited: a nudge that was attempted and
     // failed to arrive is still budget spent.
     nudgesSent += 1;
-    ledger.record(plan.reviewer, attempt + 1, nudgesSent, budget);
+    ledger.record(reviewer, attempt + 1, nudgesSent, budget);
     try {
-      await steps.run('nudge', [], { plan, attempt: nudgesSent, errors: lastError });
+      await nudge(nudgesSent, lastError);
     } catch (err) {
       throw new Error(
         `failed to deliver schema-validation nudge to reviewer session (attempt ${attempt + 1}): ` +
@@ -440,87 +733,175 @@ export async function runSchemaGate(
       );
     }
   }
-  ledger.record(plan.reviewer, budget + 1, nudgesSent, budget);
+  ledger.record(reviewer, budget + 1, nudgesSent, budget);
   return lastError;
 }
 
-/** Everything one reviewer's handling needs from the run. */
-interface ReviewerRunContext {
-  steps: RunSteps;
-  policy: ReviewFanOutPolicy;
-  ledger: AttemptLedger;
-  /** `direct` (the caller's checkout, sequential) or `prepared`. */
-  shape: 'direct' | 'prepared';
+function writeStatusFile(plan: ReviewerPlan, code: number): void {
+  try {
+    writeOwnerOnlyFile(plan.statusFile, `${code}\n`);
+  } catch (err) {
+    console.warn(`warning: could not record ${plan.reviewer}'s exit status: ${errorText(err)}`);
+  }
 }
 
 /**
- * Gate and accept a reviewer whose agent has exited: the schema gate, then the
- * final gate on its report and fix artifacts.
+ * Launch one reviewer through the SDK, wait for it, then gate and accept it.
+ *
+ * `consoleTarget` is where its console is followed. The session is recorded as
+ * live from the moment it is spawned, so an interrupt can stop it.
  */
-async function gateAndAccept(
-  ctx: ReviewerRunContext,
-  plan: ReviewerPlan,
-  skipGate: boolean,
-): Promise<ReviewerResult> {
-  if (!skipGate) {
-    const exhausted = await runSchemaGate(ctx.steps, plan, ctx.policy.nudgeBudget, ctx.ledger);
-    if (exhausted !== undefined) {
-      const where = ctx.shape === 'prepared' ? ` at ${plan.outputFile}` : '';
-      return {
-        ok: false,
-        error:
-          `${plan.reviewer} reviewer exhausted nudge budget (${ctx.policy.nudgeBudget} retries) ` +
-          `without producing a valid report${where}: ${exhausted}`,
-      };
-    }
-  }
-  const accepted = await ctx.steps.try('accept', [`--shape=${ctx.shape}`], { plan });
-  if (!accepted.ok) return { ok: false, error: String(accepted.error) };
-  if (accepted.passing !== true) {
-    return {
-      ok: false,
-      error:
-        `${plan.reviewer} reviewer failed: ${Number(accepted.blockingIssues ?? 0)} blocking ` +
-        `issue(s), report ${plan.outputFile}`,
-    };
-  }
-  return { ok: true };
-}
-
-/** Launch one reviewer, then gate and accept it. */
 async function runOneReviewer(
   ctx: ReviewerRunContext,
   plan: ReviewerPlan,
-  console_: 'inherit' | 'log-file',
+  consoleTarget: 'inherit' | 'log-file' | 'pane',
 ): Promise<ReviewerResult> {
+  console.log(`\n--- ${plan.reviewer} reviewer ---`);
+  console.log(ctx.plan.launchDisplay[plan.reviewer] ?? `ah ${ctx.plan.launcher.subcommand}`);
+  let session: ReviewerSession;
   try {
-    const launch = await ctx.steps.try('launch', [`--console=${console_}`], { plan });
-    if (!launch.ok) return { ok: false, error: String(launch.error) };
+    session = await launchReviewerSession(
+      launchFor(ctx, plan, plan.prompt),
+      ctx.isolation,
+      ctx.plan.repoRoot,
+    );
+  } catch (err) {
+    writeStatusFile(plan, 1);
+    return { ok: false, error: errorText(err) };
+  }
+  plan.session = session;
+  ctx.recordManifest?.();
+  ctx.events.reviewer(plan.reviewer, 'running', {
+    sessionId: session.sessionId,
+    workspace: session.execPath,
+    consoleLog: plan.consoleLog,
+  });
+  console.log(`  ${plan.reviewer}: session ${session.sessionId} in ${session.execPath}`);
+  if (consoleTarget === 'pane') ctx.openPane?.(session);
+
+  const runSession = async (current: ReviewerSession) => {
+    ctx.live.add(current.sessionId);
+    const follower = followConsole(
+      current.sessionId,
+      consoleTarget === 'log-file'
+        ? { logFile: plan.consoleLog }
+        : consoleTarget === 'inherit'
+          ? 'inherit'
+          : 'none',
+    );
+    try {
+      return await awaitReviewerSession(current);
+    } finally {
+      stopFollowing(follower);
+      ctx.live.delete(current.sessionId);
+    }
+  };
+
+  try {
+    const ended = await runSession(session);
     let skipGate = false;
-    if (launch.success !== true) {
-      // A remote reviewer whose session an operator stopped may still have
-      // handed back a report; it is validated, never nudged.
-      const stoppedWithReport =
-        ctx.shape === 'prepared' &&
-        launch.sessionTerminated === true &&
-        launch.reportExists === true;
+    if (!ended.ok) {
+      // A reviewer an operator stopped may still have handed back a report;
+      // it is validated, never nudged.
+      const stoppedWithReport = ended.stopped && fs.existsSync(outputFileOf(plan));
       if (!stoppedWithReport) {
+        // A reviewer stopped before it reported never reached a verdict: it
+        // records no exit status, which is what reads as `cancelled` rather
+        // than `failed` (a failure for work that never finished is the stale
+        // information the run's report exists to remove).
+        if (!ended.stopped) writeStatusFile(plan, 1);
         return {
           ok: false,
-          error: `${plan.reviewer} reviewer exited with status ${String(launch.displayCode)}`,
+          error: `${plan.reviewer} reviewer exited with status ${ended.status}`,
         };
       }
       console.warn(
-        `warning: ${plan.reviewer}'s remote launcher exited ${String(launch.displayCode)} after ` +
-          `its session was stopped; validating the collected report without nudging`,
+        `warning: ${plan.reviewer}'s session was stopped (${ended.status}); validating the ` +
+          'collected report without nudging',
       );
       skipGate = true;
     }
-    if (launch.sessionTerminated === true) skipGate = true;
-    return await gateAndAccept(ctx, plan, skipGate);
+    writeStatusFile(plan, 0);
+    if (!skipGate) {
+      let current = session;
+      const exhausted = await runSchemaGate(
+        plan.reviewer,
+        ctx.policy.nudgeBudget,
+        ctx.ledger,
+        () => checkReviewerReport(gatePlanOf(plan)),
+        async (attempt, errors) => {
+          const nudge = prepareReviewerNudge(gatePlanOf(plan), attempt, errors);
+          console.log(`\n--- ${plan.reviewer} reviewer follow-up (attempt ${attempt}) ---`);
+          current = await continueReviewerSession(current, launchFor(ctx, plan, nudge.prompt));
+          // The continuation is a new session in the same tree: the manifest
+          // must name IT, or a cleanup after a crash would stop the finished
+          // predecessor and release the tree under the live follow-up.
+          plan.session = current;
+          ctx.recordManifest?.();
+          const followUp = await runSession(current);
+          if (!followUp.ok) {
+            throw new Error(
+              `${plan.reviewer} reviewer follow-up exited with status ${followUp.status}`,
+            );
+          }
+        },
+      );
+      ctx.events.progress({}, ctx.ledger.snapshot());
+      if (exhausted !== undefined) {
+        const where = ctx.shape === 'prepared' ? ` at ${outputFileOf(plan)}` : '';
+        return {
+          ok: false,
+          error:
+            `${plan.reviewer} reviewer exhausted nudge budget (${ctx.policy.nudgeBudget} retries) ` +
+            `without producing a valid report${where}: ${exhausted}`,
+        };
+      }
+    }
+    const report = acceptReviewerReport(gatePlanOf(plan), ctx.shape === 'prepared');
+    if (!isPassingReport(report)) {
+      const blocking = Array.isArray(report.blocking_issues) ? report.blocking_issues.length : 0;
+      return {
+        ok: false,
+        error:
+          `${plan.reviewer} reviewer failed: ${blocking} blocking issue(s), report ` +
+          outputFileOf(plan),
+      };
+    }
+    return { ok: true };
   } catch (err) {
     return { ok: false, error: errorText(err) };
   }
+}
+
+/**
+ * The verdict for one reviewer, from structured facts only — whether its
+ * session ran to an exit, and its report's `verdict` / `blocking_issues` —
+ * never from its prose. A reviewer that never ran is `cancelled`.
+ */
+function verdictOf(plan: ReviewerPlan): {
+  id: string;
+  outcome: 'succeeded' | 'failed' | 'cancelled';
+  narrative: string | null;
+} {
+  let narrative: string | null = null;
+  let passing = false;
+  if (plan.session) {
+    try {
+      const report = readReviewReport(outputFileOf(plan));
+      passing = isPassingReport(report);
+      const summary = (report as { summary?: unknown }).summary;
+      narrative = typeof summary === 'string' && summary.trim() ? summary.trim() : null;
+    } catch {
+      // No readable report: the reviewer failed, and has no words of its own.
+    }
+  }
+  const exited = fs.existsSync(plan.statusFile)
+    ? fs.readFileSync(plan.statusFile, 'utf8').trim()
+    : undefined;
+  const outcome =
+    exited === undefined ? 'cancelled' : exited === '0' && passing ? 'succeeded' : 'failed';
+  plan.verdict = outcome;
+  return { id: plan.reviewer, outcome, narrative };
 }
 
 // ---------------------------------------------------------------------------
@@ -538,23 +919,28 @@ export class ReviewInterrupted extends Error {
 /**
  * Listen for the terminal's interrupt and termination signals while `work`
  * runs, so the loop survives them and goes on to collect, archive and tear
- * down what its reviewers left. The steps running reviewers receive the same
- * signal and stop their reviewers' process groups themselves.
+ * down what its reviewers left. The reviewers are daemon sessions, so an
+ * interrupt reaches them through the SDK: every live session is cancelled.
  *
  * With `raceInterrupt`, an interrupt ends the phase at once with
  * {@link ReviewInterrupted}, which is what the concurrent shapes do; without
- * it the phase is left to finish (each reviewer's launch reports its own
- * interruption), which is what the sequential shapes do.
+ * it the phase is left to finish (each cancelled reviewer reports its own
+ * end), which is what the sequential shapes do.
  */
-async function withInterrupts<T>(raceInterrupt: boolean, work: () => Promise<T>): Promise<T> {
+async function withInterrupts<T>(
+  live: Set<string>,
+  raceInterrupt: boolean,
+  work: () => Promise<T>,
+): Promise<T> {
   let onSignal: ((signal: NodeJS.Signals) => void) | undefined;
   const interrupted = new Promise<never>((_resolve, reject) => {
-    onSignal = (signal: NodeJS.Signals) => reject(new ReviewInterrupted(signal));
+    onSignal = (signal: NodeJS.Signals) => {
+      for (const sessionId of live) void sdk.cancelSession(sessionId).catch(() => undefined);
+      reject(new ReviewInterrupted(signal));
+    };
   });
   // Never left unhandled when no interrupt comes.
   interrupted.catch(() => undefined);
-  // One listener per signal, each naming its own: the name is what the run's
-  // error reports, and a listener must not depend on being told it.
   const listeners = (['SIGINT', 'SIGTERM', 'SIGHUP'] as NodeJS.Signals[]).map(
     signal => [signal, () => onSignal?.(signal)] as const,
   );
@@ -570,19 +956,6 @@ async function withInterrupts<T>(raceInterrupt: boolean, work: () => Promise<T>)
 // The run
 // ---------------------------------------------------------------------------
 
-/** What `begin` established. */
-interface BegunRun {
-  runId: string;
-  runDir: string;
-  repoRoot: string;
-  reviewers: string[];
-  scopeLabel: string;
-  summary: string;
-  launcher: LauncherFacts;
-  usesMultiplexer: boolean;
-  slow: { thresholdMs: number; pollMs: number };
-}
-
 /** Options a project loop passes to {@link runReviewFanOut}. */
 export interface ReviewFanOutOptions {
   /** Replace any of the fan-out decisions. */
@@ -592,12 +965,154 @@ export interface ReviewFanOutOptions {
 /** State the run accumulates and every phase reads. */
 interface RunState {
   invocation: ReviewInvocation;
-  begun: BegunRun;
+  plan: ReviewRunPlan;
   policy: ReviewFanOutPolicy;
-  steps: RunSteps;
   ledger: AttemptLedger;
+  events: RunEvents;
   execution: ReviewExecution;
-  dryRun: boolean;
+}
+
+/**
+ * How a run's reviewers are laid out: `direct` — one at a time in the caller's
+ * own checkout, nothing prepared — or `prepared`, each in a workspace of its own
+ * (or several deliberately sharing the checkout), with a manifest, collection,
+ * merge and teardown. The execution decides it.
+ */
+export function planShape(execution: ReviewExecution): 'direct' | 'prepared' {
+  return execution.concurrency > 1 || execution.isolated ? 'prepared' : 'direct';
+}
+
+function printBanner(state: RunState, loopMode: string): void {
+  const { plan, execution, invocation } = state;
+  console.log(`Review scope: ${reviewScopeLabel(plan.subject.kind)}`);
+  console.log(`Review target:\n${plan.subject.summary}\n`);
+  console.log(
+    `Running ${plan.reviewers.length} reviewer(s) with concurrency ${execution.concurrency} ` +
+      `via ah ${plan.launcher.subcommand}: ${plan.reviewers.join(', ')}`,
+  );
+  console.log(
+    `Completion policy: merge=${commonFlag(invocation.commonFlags, 'merge-policy') ?? 'manual'}, ` +
+      `push=${commonFlag(invocation.commonFlags, 'push-policy') ?? 'never'}`,
+  );
+  // Printed next to the completion policy and never merged into it: they are
+  // different decisions (who resolves a conflict between reviewers, versus
+  // whether the coordinator branch lands).
+  console.log(`Loop mode: ${loopMode} (${reviewLoopSummary(loopMode)})`);
+  if (execution.sharedCheckout) {
+    console.warn(
+      `warning: --jobs ${execution.concurrency} with --working-copy in-place: reviewers share ` +
+        'one checkout and can race on files and tests. This is a deliberate shared-checkout ' +
+        'mode, not the default.',
+    );
+  }
+}
+
+/** The prompt-rendering inputs every reviewer of the run shares. */
+function sharedPromptContext(state: RunState): { dynamic: string; project?: string } {
+  const flags = state.invocation.commonFlags;
+  const dynamic = dynamicPromptContext(state.plan.subject, {
+    paths: state.invocation.subjectFlags
+      .filter(arg => flagName(arg) === 'path')
+      .map(arg => flagValue(arg) ?? ''),
+    focus: commonFlagValues(flags, 'focus'),
+    mergePolicy: commonFlag(flags, 'merge-policy') ?? 'manual',
+    pushPolicy: commonFlag(flags, 'push-policy') ?? 'never',
+  });
+  const project = reviewProjectInstructions();
+  return project ? { dynamic, project } : { dynamic };
+}
+
+function gitHead(repo: string): string | undefined {
+  const head = spawnSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
+  if (head.status !== 0) return undefined;
+  const value = (head.stdout ?? '').trim();
+  return value ? value : undefined;
+}
+
+/**
+ * Every reviewer's plan: its prompt, where it reports, where its prompt is
+ * archived. Prompts are rendered BEFORE any workspace exists, and can be: an
+ * isolated reviewer is told a report path relative to the tree it will wake
+ * up in, which the daemon provisions when its session starts.
+ */
+function buildPlans(state: RunState, shape: 'direct' | 'prepared'): ReviewerPlan[] {
+  const { plan, execution } = state;
+  const shared = sharedPromptContext(state);
+  const archiveDir = shape === 'prepared' ? path.join(plan.runDir, 'prompts') : plan.promptDir;
+  const reportsDir = path.join(plan.runDir, 'reports');
+  fs.mkdirSync(archiveDir, { recursive: true });
+  if (shape === 'prepared') fs.mkdirSync(reportsDir, { recursive: true });
+  const baseCommit = shape === 'prepared' ? (gitHead(plan.repoRoot) ?? null) : null;
+  return plan.reviewers.map(reviewer => {
+    const reportName = `ah-review-${reviewer}.json`;
+    // An isolated reviewer reports inside its own tree (the only place its
+    // sandbox lets it write), at a path its prompt names relative to that tree.
+    const reportPath = execution.isolated
+      ? path.join('target', 'ah-review', plan.runId, reportName)
+      : path.join(plan.runDir, reportName);
+    const promptReportPath =
+      !execution.isolated && reportPath.startsWith(plan.repoRoot + path.sep)
+        ? path.relative(plan.repoRoot, reportPath)
+        : reportPath;
+    let prompt = composeReviewerPrompt({
+      reviewer,
+      outputFileForPrompt: shape === 'prepared' ? promptReportPath : reportPath,
+      dynamicContext: shared.dynamic,
+      ...(shared.project ? { projectContext: shared.project } : {}),
+    });
+    let remotePatchPath: string | null = null;
+    if (plan.remoteSandbox && shape === 'prepared') {
+      remotePatchPath = path.join(
+        execution.isolated ? path.join('target', 'ah-review', plan.runId) : plan.runDir,
+        `ah-review-${reviewer}.patch`,
+      );
+      if (baseCommit)
+        prompt = appendRemotePatchHandoffInstructions(prompt, baseCommit, remotePatchPath);
+    }
+    const promptFile = path.join(archiveDir, `${reviewer}.prompt.md`);
+    writeOwnerOnlyFile(promptFile, prompt);
+    const statusFile = path.join(plan.runDir, `ah-review-${reviewer}.status`);
+    return {
+      reviewer,
+      prompt,
+      promptFile,
+      reportPath,
+      archivedOutputFile:
+        shape === 'prepared'
+          ? path.join(reportsDir, reportName)
+          : path.join(plan.runDir, reportName),
+      remotePatchPath,
+      statusFile,
+      consoleLog: statusFile.replace(/\.status$/, '.log'),
+      baseCommit,
+    };
+  });
+}
+
+function printPrompts(plans: ReviewerPlan[]): void {
+  for (const plan of plans) {
+    console.log(`\n--- BEGIN ${plan.reviewer} PROMPT ---\n`);
+    console.log(plan.prompt);
+    console.log(`\n--- END ${plan.reviewer} PROMPT ---\n`);
+  }
+}
+
+/** Print the run a dry run would take, launching nothing. */
+function printDryRun(state: RunState, plans: ReviewerPlan[], shape: 'direct' | 'prepared'): void {
+  const { plan, execution } = state;
+  console.log('\n--- Dry Run ---');
+  for (const reviewer of plans) {
+    if (shape === 'prepared' && execution.isolated) {
+      console.log(
+        `${reviewer.reviewer} workspace: provisioned by the daemon when its session starts ` +
+          `(--working-copy ${execution.workingCopy}) on ${reviewerBranch(plan.runId, reviewer.reviewer)}`,
+      );
+    }
+    const display = plan.launchDisplay[reviewer.reviewer] ?? `ah ${plan.launcher.subcommand}`;
+    console.log(`${reviewer.reviewer}: ${display} --prompt-file ${reviewer.promptFile}`);
+    console.log(`  prompt: ${reviewer.promptFile}`);
+    console.log(`  report: ${reviewer.reportPath}`);
+  }
 }
 
 /**
@@ -610,96 +1125,51 @@ export async function runReviewFanOut(
 ): Promise<number> {
   const invocation = parseReviewInvocation(argv);
   const policy: ReviewFanOutPolicy = { ...defaultReviewFanOutPolicy, ...(options.policy ?? {}) };
-  const context: ReviewStepContext = {
-    mode: invocation.mode,
-    subjectFlags: invocation.subjectFlags,
-    commonFlags: invocation.commonFlags,
-    ahLibBase: invocation.ahLibBase,
-    ahLibOverlay: invocation.ahLibOverlay,
-  };
-  const baseSteps = stepsFor(context);
   const dryRun = commonBool(invocation.commonFlags, 'dry-run');
-
-  let begin: StepResult;
+  let plan: ReviewRunPlan;
   try {
-    begin = await baseSteps.run('begin');
+    plan = readRunPlan(invocation.runPlan);
   } catch (err) {
     console.error(`Error: ${errorText(err)}`);
     return 1;
   }
-  if (begin.empty === true) {
-    console.log('No changes to review.');
-    return 0;
+  const events = new RunEvents(dryRun ? null : plan.eventsFile);
+  let execution: ReviewExecution;
+  try {
+    execution = policy.resolveExecution(invocation, plan.reviewers, plan.launcher);
+  } catch (err) {
+    events.emit({ event: 'settled', failed: true, attempts: [] });
+    console.error(`Error: ${errorText(err)}`);
+    return 1;
   }
-  const begun = begin as unknown as BegunRun;
-  const runFlags = [`--run-dir=${begun.runDir}`];
-  const steps: RunSteps = {
-    run: (op, flags = [], input) => baseSteps.run(op, [...runFlags, ...flags], input),
-    try: (op, flags = [], input) => baseSteps.try(op, [...runFlags, ...flags], input),
-  };
-  const execution = policy.resolveExecution(invocation, begun.reviewers, begun.launcher);
   const state: RunState = {
     invocation,
-    begun,
+    plan,
     policy,
-    steps,
     ledger: new AttemptLedger(),
+    events,
     execution,
-    dryRun,
   };
-  const startedAt = Date.now();
+  const loopMode = policy.conflictLoopMode(invocation);
+  const shape = planShape(execution);
+  printBanner(state, loopMode);
 
-  let daemonPid: number | undefined;
-  let finished = false;
   let failure: string | undefined;
   try {
-    const start = await steps.run('start', [`--active-reviewers=${execution.concurrency}`], {
-      reviewers: begun.reviewers,
-      scopeLabel: begun.scopeLabel,
-      summary: begun.summary,
-    });
-    if (typeof start.daemonPid === 'number') daemonPid = start.daemonPid;
+    const plans = buildPlans(state, shape);
+    if (commonBool(invocation.commonFlags, 'print-prompts')) printPrompts(plans);
     if (dryRun) {
-      // The plan a dry run prints is the plan this run would take: the shape
-      // is this loop's decision, handed to the step rather than re-derived.
-      await steps.run(
-        'dry-run',
-        [`--active-reviewers=${execution.concurrency}`, `--shape=${planShape(execution)}`],
-        { reviewers: begun.reviewers },
-      );
-    } else if (planShape(execution) === 'prepared') {
-      const outcome = await runPrepared(state);
-      finished = outcome.finished;
-      failure = outcome.failure;
+      printDryRun(state, plans, shape);
+      return 0;
+    }
+    if (shape === 'prepared') {
+      failure = await runPrepared(state, plans, loopMode);
     } else {
-      failure = await runDirect(state);
+      failure = await runDirect(state, plans);
     }
   } catch (err) {
     failure = errorText(err);
-  }
-
-  // The private recording daemon goes last of the run's own resources: every
-  // reviewer recorded into it. A teardown that fails turns a success into a
-  // failure and is added to a failure, never hidden by it.
-  if (daemonPid !== undefined) {
-    const stopped = await steps.try('daemon-stop', [`--daemon-pid=${daemonPid}`]);
-    if (!stopped.ok) {
-      failure =
-        failure === undefined
-          ? `review completed but private recording-daemon cleanup failed: ${stopped.error}`
-          : `${failure}: private recording-daemon cleanup also failed: ${stopped.error}`;
-    }
-  }
-
-  // A run that never reached its own reporting step — an in-place run, or one
-  // that failed during setup — is settled here, so a detached caller waiting
-  // on `session.finished` is never left waiting forever.
-  if (!finished && !dryRun) {
-    await steps.try('settle', [`--elapsed-ms=${Date.now() - startedAt}`], {
-      failed: failure !== undefined,
-      reviewers: begun.reviewers,
-      attempts: state.ledger.snapshot(),
-    });
+    events.emit({ event: 'settled', failed: true, attempts: state.ledger.snapshot() });
   }
 
   if (failure !== undefined) {
@@ -710,106 +1180,59 @@ export async function runReviewFanOut(
 }
 
 /**
- * How a run's reviewers are laid out: `direct` — one at a time in the caller's
- * own checkout, nothing prepared — or `prepared`, each in a workspace of its own
- * (or several deliberately sharing the checkout), with a manifest, collection,
- * merge and teardown. The execution decides it; every step that cares is told.
+ * `ah review`'s default shape: reviewers one at a time in the caller's own
+ * checkout, each seeing the previous one's fixes. Nothing is prepared, so
+ * nothing is collected, merged or torn down; each reviewer's row reaches its
+ * outcome as its work ends, and the run is settled with a bare outcome.
  */
-export function planShape(execution: ReviewExecution): 'direct' | 'prepared' {
-  return execution.concurrency > 1 || execution.isolated ? 'prepared' : 'direct';
+async function runDirect(state: RunState, plans: ReviewerPlan[]): Promise<string | undefined> {
+  const { events, ledger } = state;
+  const ctx: ReviewerRunContext = {
+    plan: state.plan,
+    policy: state.policy,
+    ledger,
+    events,
+    shape: 'direct',
+    isolation: { kind: 'in-place' },
+    live: new Set(),
+  };
+  const error = await withInterrupts(ctx.live, false, async () => {
+    for (const [index, plan] of plans.entries()) {
+      const result = await runOneReviewer(ctx, plan, 'inherit');
+      events.reviewer(plan.reviewer, 'finished', { outcome: result.ok ? 'succeeded' : 'failed' });
+      if (!result.ok) {
+        // A reviewer that never ran because an earlier one failed is
+        // `cancelled` — true, and terminal — rather than left `running`.
+        for (const next of plans.slice(index + 1)) {
+          events.reviewer(next.reviewer, 'finished', { outcome: 'cancelled' });
+        }
+        return result.error;
+      }
+    }
+    console.log('All review agents completed with pass verdicts.');
+    return undefined;
+  });
+  events.emit({ event: 'settled', failed: error !== undefined, attempts: ledger.snapshot() });
+  return error;
 }
 
 /**
- * `ah review`'s default shape: reviewers one at a time in the caller's own
- * checkout, each seeing the previous one's fixes. Nothing is prepared, so
- * nothing is collected, merged or torn down; each reviewer's session row
- * reaches its outcome as its work ends.
+ * Lay a launched reviewer out in a multiplexer pane following its daemon
+ * session, when a human is watching (`ah session watch`, which adds the pane to
+ * the run's window). A failure to open one costs nothing but the view: the
+ * reviewer is running regardless.
  */
-async function runDirect(state: RunState): Promise<string | undefined> {
-  const { steps, begun, policy, ledger } = state;
-  const prepared = await steps.run('prepare', ['--shape=direct'], { reviewers: begun.reviewers });
-  const plans = prepared.plans as ReviewerPlan[];
-  try {
-    return await withInterrupts(false, async () => {
-      for (const [index, plan] of plans.entries()) {
-        const result = await runOneReviewer(
-          { steps, policy, ledger, shape: 'direct' },
-          plan,
-          'inherit',
-        );
-        await steps.try('session', [], {
-          event: 'finished',
-          reviewers: [plan.reviewer],
-          outcome: result.ok ? 'succeeded' : 'failed',
-        });
-        if (!result.ok) {
-          // A reviewer that never ran because an earlier one failed is
-          // `cancelled` — true, and terminal — rather than left `running`.
-          const skipped = plans.slice(index + 1).map(next => next.reviewer);
-          if (skipped.length > 0) {
-            await steps.try('session', [], {
-              event: 'finished',
-              reviewers: skipped,
-              outcome: 'cancelled',
-            });
-          }
-          return result.error;
-        }
-      }
-      console.log('All review agents completed with pass verdicts.');
-      return undefined;
-    });
-  } finally {
-    await releaseProjections(steps, plans);
-  }
-}
-
-async function releaseProjections(steps: RunSteps, plans: ReviewerPlan[]): Promise<void> {
-  const projections = plans
-    .map(plan => plan.credentialProjection)
-    .filter((root): root is string => typeof root === 'string' && root.length > 0);
-  if (projections.length === 0) return;
-  const released = await steps.try('release', [], { projections });
-  if (!released.ok) {
-    console.warn(`warning: could not release reviewer credential projections: ${released.error}`);
-  }
-}
-
-/** Run `work` while publishing `session.slow` once the threshold has passed. */
-async function withSlowDetector<T>(state: RunState, work: () => Promise<T>): Promise<T> {
-  const { thresholdMs, pollMs } = state.begun.slow;
-  const started = Date.now();
-  let busy = false;
-  const timer = setInterval(
-    () => {
-      const elapsed = Date.now() - started;
-      if (busy || elapsed < thresholdMs) return;
-      busy = true;
-      void state.steps.try('slow', [`--elapsed-ms=${elapsed}`]).finally(() => {
-        busy = false;
-      });
-    },
-    Math.max(100, pollMs),
-  );
-  timer.unref();
-  try {
-    return await work();
-  } finally {
-    clearInterval(timer);
-  }
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function readStatusCode(file: string): number | 'unreadable' | undefined {
-  if (!fs.existsSync(file)) return undefined;
-  try {
-    const parsed = Number.parseInt(fs.readFileSync(file, 'utf8').trim(), 10);
-    return Number.isNaN(parsed) ? 1 : parsed;
-  } catch {
-    return 'unreadable';
+function openPane(state: RunState, session: ReviewerSession): void {
+  const args = ['session', 'watch', `--title=ah-review-${state.plan.runId}`];
+  const multiplexer = commonFlag(state.invocation.commonFlags, 'multiplexer');
+  if (multiplexer) args.push(`--multiplexer=${multiplexer}`);
+  args.push(session.sessionId);
+  const watched = spawnSync(ahBinary(), args, { stdio: ['ignore', 'inherit', 'inherit'] });
+  if (watched.status !== 0) {
+    console.warn(
+      `warning: could not open a pane for ${session.reviewer}; it is running regardless ` +
+        `(\`ah session attach ${session.sessionId}\`)`,
+    );
   }
 }
 
@@ -817,174 +1240,197 @@ function readStatusCode(file: string): number | 'unreadable' | undefined {
  * The reviewer phase of a prepared run, in whichever layout the execution
  * calls for. Returns the phase's error, if it failed.
  */
-async function reviewerPhase(state: RunState, plans: ReviewerPlan[]): Promise<string | undefined> {
-  const { steps, policy, ledger, execution, begun } = state;
-  const ctx: ReviewerRunContext = { steps, policy, ledger, shape: 'prepared' };
-  const workEnded = (reviewer: string) =>
-    steps.try('session', [], { event: 'work-ended', reviewers: [reviewer] });
+async function reviewerPhase(
+  state: RunState,
+  ctx: ReviewerRunContext,
+  plans: ReviewerPlan[],
+  onLaunched: () => void,
+): Promise<string | undefined> {
+  const { execution, plan: runPlan, events } = state;
+  const workEnded = (plan: ReviewerPlan) => {
+    onLaunched();
+    events.reviewer(plan.reviewer, 'work-ended');
+  };
 
   if (execution.concurrency <= 1) {
     // One at a time, streaming to the terminal. The first failure stops the
     // phase: the remaining reviewers never start, and are settled as such.
     for (const plan of plans) {
       const result = await runOneReviewer(ctx, plan, 'inherit');
-      await workEnded(plan.reviewer);
+      workEnded(plan);
       if (!result.ok) return result.error;
     }
     return undefined;
   }
 
+  // Several at once. Each reviewer's console goes to a log beside its status
+  // file — several on one stdout interleave into an unreadable transcript —
+  // unless a human is watching, in which case they are laid out in panes.
   const failures: string[] = [];
-  const chunks: ReviewerPlan[][] = [];
-  for (let i = 0; i < plans.length; i += execution.concurrency) {
-    chunks.push(plans.slice(i, i + execution.concurrency));
-  }
-
-  if (!begun.usesMultiplexer) {
-    // Several at once as direct children, each with its own log beside its
-    // status file: several on one stdout interleave into an unreadable
-    // transcript, and a supervising agent wants the run's own output short.
-    // Every reviewer in a chunk is awaited even if an earlier one failed.
-    for (const chunk of chunks) {
-      await Promise.all(
-        chunk.map(async plan => {
-          console.log(`  ${plan.reviewer} -> ${plan.statusFile.replace(/\.status$/, '.log')}`);
-          const result = await runOneReviewer(ctx, plan, 'log-file');
-          await workEnded(plan.reviewer);
-          if (!result.ok) failures.push(`${plan.reviewer}: ${result.error}`);
-        }),
-      );
-    }
-    return failures.length > 0 ? failures.join('\n') : undefined;
-  }
-
-  // Multiplexer panes, one window per chunk. A pane writes its reviewer's
-  // status file when the agent exits; the schema gate then runs here, with any
-  // nudge relaunched in this terminal.
-  for (const chunk of chunks) {
-    const panes = await steps.try('panes', [], { plans: chunk, repoRoot: begun.repoRoot });
-    if (!panes.ok) {
-      failures.push(String(panes.error));
-      continue;
-    }
-    const pending = new Set(chunk.map(plan => plan.reviewer));
-    while (pending.size > 0) {
-      for (const plan of chunk) {
-        if (!pending.has(plan.reviewer)) continue;
-        const status = readStatusCode(plan.statusFile);
-        if (status === undefined) continue;
-        pending.delete(plan.reviewer);
-        await workEnded(plan.reviewer);
-        if (status === 'unreadable') {
-          failures.push(
-            `${plan.reviewer} reviewer status could not be read from ${plan.statusFile}`,
-          );
-          continue;
-        }
-        if (status !== 0) {
-          failures.push(
-            `${plan.reviewer} reviewer exited with status ${status} (workspace ` +
-              `${plan.workspace.execPath}, status ${plan.statusFile})`,
-          );
-          continue;
-        }
-        let result: ReviewerResult;
-        try {
-          result = await gateAndAccept(ctx, plan, false);
-        } catch (err) {
-          result = {
-            ok: false,
-            error: `${plan.reviewer} reviewer gate driver failed: ${errorText(err)}`,
-          };
-        }
-        if (!result.ok) failures.push(result.error);
-      }
-      if (pending.size > 0) await sleep(2000);
-    }
-  }
+  const panes = runPlan.usesMultiplexer;
+  const paneCtx: ReviewerRunContext = panes
+    ? { ...ctx, openPane: session => openPane(state, session) }
+    : ctx;
+  await runBounded(plans, execution.concurrency, async plan => {
+    if (!panes) console.log(`  ${plan.reviewer} -> ${plan.consoleLog}`);
+    const result = await runOneReviewer(paneCtx, plan, panes ? 'pane' : 'log-file');
+    workEnded(plan);
+    if (!result.ok) failures.push(`${plan.reviewer}: ${result.error}`);
+  });
   return failures.length > 0 ? failures.join('\n') : undefined;
 }
 
-function gitHead(repo: string): string | undefined {
-  const head = spawnSync('git', ['-C', repo, 'rev-parse', 'HEAD'], { encoding: 'utf8' });
-  if (head.status !== 0) return undefined;
-  const value = (head.stdout ?? '').trim();
-  return value ? value : undefined;
+/** What `ah review merge --json` reports. */
+interface MergeReport {
+  ok: boolean;
+  error?: string;
+  outcome?: { kind: string; resolutions?: string[] };
+  failureMessage?: string | null;
 }
 
 /**
- * A run whose reviewers each have a prepared workspace (or that deliberately
- * share the caller's checkout several at a time): plans, a manifest, the
- * reviewer phase, collection, the coordinator merge and completion policy,
- * the archive, the teardown and the run's terminal state — in that order,
- * because each one's inputs are the previous one's outputs and the teardown
- * destroys what every earlier phase reads.
+ * The coordinator merge — and, when the reviewers passed, the completion
+ * policy — through the command that owns merging.
+ *
+ * The manifest is rewritten from this loop's memory first, so what the merge
+ * reads is what the loop knows rather than whatever a reviewer may have left
+ * in the run directory.
  */
-async function runPrepared(state: RunState): Promise<{ finished: boolean; failure?: string }> {
-  const { steps, begun, policy, ledger, invocation, execution } = state;
-  let plans: ReviewerPlan[];
-  try {
-    // This process owns the workspaces: a session-owned clone lives as long
-    // as its owner does, and the step that prepares it exits at once.
-    const prepared = await steps.run(
-      'prepare',
-      ['--shape=prepared', `--owner-pid=${process.pid}`],
-      {
-        reviewers: begun.reviewers,
-      },
-    );
-    plans = prepared.plans as ReviewerPlan[];
-  } catch (err) {
-    // `prepare` released whatever it had prepared before failing: no reviewer
-    // has run in it.
-    return { finished: false, failure: errorText(err) };
+function runMerge(
+  state: RunState,
+  plans: ReviewerPlan[],
+  loopMode: string,
+  complete: boolean,
+  startHead: string | undefined,
+): MergeReport {
+  const flags = state.invocation.commonFlags;
+  writeRunManifest(state.plan.runDir, manifestEntries(plans, loopMode));
+  const args = ['review', 'merge', state.plan.runDir, '--json', `--loop=${loopMode}`];
+  const check = commonFlag(flags, 'resolution-check');
+  if (check) args.push(`--resolution-check=${check}`);
+  if (complete) {
+    args.push(`--merge-policy=${commonFlag(flags, 'merge-policy') ?? 'manual'}`);
+    args.push(`--push-policy=${commonFlag(flags, 'push-policy') ?? 'never'}`);
+    if (startHead) args.push(`--start-head=${startHead}`);
   }
-  const reviewStarted = Date.now();
-  const loopMode = policy.conflictLoopMode(invocation);
-  const phases = new PhaseLedger();
-  const announce = () =>
-    steps.try('progress', [], { phases: phases.toJSON(), attempts: ledger.snapshot() });
-
-  // Setup: the manifest `ah review merge` / `cleanup` read, and the run
-  // directory claimed for this process before the first reviewer starts.
-  let runError: string | undefined;
-  try {
-    writeRunManifest(begun.runDir, manifestEntries(plans, loopMode));
-    await steps.run('setup', [`--owner-pid=${process.pid}`], { plans });
-  } catch (err) {
-    runError = errorText(err);
-  }
-  const startHead = gitHead(begun.repoRoot);
-  await announce();
-
-  let interrupted = false;
-  if (runError === undefined) {
+  const merged = spawnSync(ahBinary(), args, {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'inherit'],
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  const stdout = merged.stdout ?? '';
+  const start = stdout.lastIndexOf('\n{');
+  const json = start >= 0 ? stdout.slice(start + 1) : stdout.trim().startsWith('{') ? stdout : '';
+  const prose = start >= 0 ? stdout.slice(0, start) : json ? '' : stdout;
+  if (prose.trim()) process.stdout.write(prose.endsWith('\n') ? prose : `${prose}\n`);
+  if (json) {
     try {
-      runError = await withSlowDetector(state, () =>
-        withInterrupts(execution.concurrency > 1, () => reviewerPhase(state, plans)),
-      );
-    } catch (err) {
-      interrupted = err instanceof ReviewInterrupted;
-      runError = errorText(err);
+      return JSON.parse(json) as MergeReport;
+    } catch {
+      // Fall through to the exit status.
     }
   }
+  return {
+    ok: false,
+    error: merged.error
+      ? `failed to run \`ah review merge\`: ${merged.error.message}`
+      : `\`ah review merge\` exited ${merged.status} without reporting an outcome`,
+  };
+}
+
+/** The teardown, through the command that owns it. */
+function runTeardown(state: RunState, plans: ReviewerPlan[], loopMode: string): string | undefined {
+  writeRunManifest(state.plan.runDir, manifestEntries(plans, loopMode));
+  const cleaned = spawnSync(ahBinary(), ['review', 'cleanup', state.plan.runDir], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'inherit', 'pipe'],
+  });
+  if (cleaned.status === 0) return undefined;
+  const why = cleaned.error ? cleaned.error.message : (cleaned.stderr ?? '').trim();
+  if (cleaned.stderr) process.stderr.write(cleaned.stderr);
+  return `review workspace teardown failed: ${why || `exit ${cleaned.status}`}`;
+}
+
+/**
+ * A run whose reviewers each work in a tree of their own (or deliberately
+ * share the caller's checkout several at a time): the reviewer phase,
+ * collection, the coordinator merge and completion policy, the archive, the
+ * teardown and the run's account of itself — in that order, because each
+ * one's inputs are the previous one's outputs and the teardown destroys what
+ * every earlier phase reads.
+ */
+async function runPrepared(
+  state: RunState,
+  plans: ReviewerPlan[],
+  loopMode: string,
+): Promise<string | undefined> {
+  const { plan: runPlan, policy, ledger, invocation, execution, events } = state;
+  const reviewStarted = Date.now();
+  const phases = new PhaseLedger();
+  const announce = () => events.progress(phases.toJSON(), ledger.snapshot());
+  const isolation: ReviewerIsolation = execution.isolated
+    ? {
+        kind: 'workspace',
+        workingCopy: execution.workingCopy,
+        ...(commonFlag(invocation.commonFlags, 'fs-snapshots') &&
+        commonFlag(invocation.commonFlags, 'fs-snapshots') !== 'auto'
+          ? { fsSnapshots: commonFlag(invocation.commonFlags, 'fs-snapshots') }
+          : {}),
+      }
+    : { kind: 'in-place' };
+  const ctx: ReviewerRunContext = {
+    plan: runPlan,
+    policy,
+    ledger,
+    events,
+    shape: 'prepared',
+    isolation,
+    live: new Set(),
+  };
+  // The manifest `ah review merge` and `cleanup` read, kept current as each
+  // reviewer's workspace comes into being — so a run that dies part-way still
+  // names everything it allocated.
+  const recordManifest = () => {
+    try {
+      writeRunManifest(runPlan.runDir, manifestEntries(plans, loopMode));
+    } catch (err) {
+      console.warn(`warning: could not write the run manifest: ${errorText(err)}`);
+    }
+  };
+  recordManifest();
+  ctx.recordManifest = recordManifest;
+  const startHead = gitHead(runPlan.repoRoot);
+  announce();
+
+  let runError: string | undefined;
+  let interrupted = false;
+  try {
+    runError = await withInterrupts(ctx.live, execution.concurrency > 1, () =>
+      reviewerPhase(state, ctx, plans, recordManifest),
+    );
+  } catch (err) {
+    interrupted = err instanceof ReviewInterrupted;
+    runError = errorText(err);
+  }
+  recordManifest();
   phases.resolve('reviewers', runError !== undefined);
-  await announce();
+  announce();
 
   // Collection FIRST, before the merge (which needs the branches) and before
   // any teardown (which would destroy the only copy). It runs even when the
   // reviewer phase failed or was interrupted: commits made before the failure
   // are exactly the work a user wants after diagnosing it.
+  const launched = plans.filter(plan => plan.session);
   const collection = collectBranches(
-    begun.repoRoot,
-    plans.map(plan => ({
+    runPlan.repoRoot,
+    launched.map(plan => ({
       reviewer: plan.reviewer,
-      execPath: plan.workspace.execPath,
-      taskBranch: plan.workspace.taskBranch,
+      execPath: plan.session!.execPath,
+      taskBranch: plan.session!.taskBranch,
     })),
   );
   phases.resolve('collection', collection.failures.length > 0);
-  await announce();
+  announce();
   for (const lost of collection.failures) {
     // The path is the only thing that makes the commits recoverable by hand,
     // and it stops being valid the moment the workspace is released.
@@ -993,34 +1439,28 @@ async function runPrepared(state: RunState): Promise<{ finished: boolean; failur
     );
   }
 
-  // The coordinator merge, settling a conflict between reviewers by the run's
-  // `--loop` mode. It runs even when a reviewer failed — a sibling's fix is
-  // still worth landing — but not after an interrupt.
-  let merge: StepResult;
-  if (interrupted) {
-    merge = { ok: true, outcome: { kind: 'nothingToMerge' } };
-  } else {
-    merge = await tryMerge(state, plans, loopMode);
-  }
-  const outcome = merge.ok
-    ? (merge.outcome as { kind: string; resolutions?: string[] })
-    : undefined;
-  const mergeFailed = !merge.ok || outcome?.kind === 'conflict';
+  // Every verdict, and every reviewer's own words, out of its workspace
+  // BEFORE anything is torn down — the merge's resolver reads them too.
+  const verdicts = plans.map(verdictOf);
 
-  let postCompletionError: string | undefined;
-  if (runError === undefined) {
-    const completed = await steps.try('complete', [], {
-      repoRoot: begun.repoRoot,
-      merge: merge.ok ? merge.outcome : null,
-      mergeError: merge.ok ? null : merge.error,
-      originalHead: merge.ok ? (merge.originalHead ?? null) : null,
-      startHead: startHead ?? null,
-    });
-    if (!completed.ok) postCompletionError = String(completed.error);
-  }
+  // The coordinator merge, settling a conflict between reviewers by the run's
+  // conflict mode, and — when every reviewer passed — the completion policy.
+  // It runs even when a reviewer failed (a sibling's fix is still worth
+  // landing), but not after an interrupt.
+  const merge: MergeReport = interrupted
+    ? { ok: true, outcome: { kind: 'nothingToMerge' } }
+    : runMerge(state, plans, loopMode, runError === undefined, startHead);
+  const outcome = merge.ok ? merge.outcome : undefined;
+  const mergeFailed = !merge.ok || outcome?.kind === 'conflict';
+  // `ah review merge` reports a completion that failed after a successful
+  // merge as `completionError`; it is the post-completion phase's failure.
+  const postCompletionError =
+    merge.ok && typeof (merge as { completionError?: unknown }).completionError === 'string'
+      ? ((merge as { completionError?: string }).completionError as string)
+      : undefined;
   phases.resolve('merge', mergeFailed);
   phases.resolve('post-completion', postCompletionError !== undefined);
-  await announce();
+  announce();
 
   const keep = policy.keepWorkspaces(invocation, {
     collectionFailed: collection.failures.length > 0,
@@ -1028,19 +1468,11 @@ async function runPrepared(state: RunState): Promise<{ finished: boolean; failur
     postCompletionFailed: postCompletionError !== undefined,
   });
 
-  // Every verdict, and every reviewer's own words, out of its workspace
-  // BEFORE the teardown destroys it.
-  const harvested = await steps.try('harvest', [], { plans });
-  const verdicts = (harvested.ok ? harvested.verdicts : []) as Array<{
-    id: string;
-    outcome: string;
-    narrative: string | null;
-  }>;
   const failedVerdicts = verdicts.filter(verdict => verdict.outcome === 'failed').length;
   const cancelledVerdicts = verdicts.filter(verdict => verdict.outcome === 'cancelled').length;
   // The reviewer phase failing for a reason no verdict carries — a nudge that
-  // could not be delivered, a multiplexer that would not open, an interrupt —
-  // earns the phase a step of its own in the run's outcome.
+  // could not be delivered, a workspace that could not be provisioned, an
+  // interrupt — earns the phase a step of its own in the run's outcome.
   const unexplainedReviewerFailure =
     runError !== undefined && failedVerdicts === 0 && cancelledVerdicts === 0;
   const loopResolution =
@@ -1051,45 +1483,37 @@ async function runPrepared(state: RunState): Promise<{ finished: boolean; failur
   let archiveError: string | undefined;
   try {
     archiveReviewReports(
-      plans.map(plan => ({
-        outputFile: plan.outputFile,
+      launched.map(plan => ({
+        outputFile: outputFileOf(plan),
         archivedOutputFile: plan.archivedOutputFile,
-        execPath: plan.workspace.execPath,
-        taskBranch: plan.workspace.taskBranch,
-        baseCommit: plan.workspace.baseCommit,
+        execPath: plan.session!.execPath,
+        taskBranch: plan.session!.taskBranch,
+        baseCommit: plan.session!.baseCommit ?? plan.baseCommit,
       })),
     );
   } catch (err) {
     archiveError = errorText(err);
   }
   phases.resolve('archive', archiveError !== undefined);
-  await announce();
+  announce();
 
-  // The run's own teardown. Nothing can relaunch a reviewer after this, so
-  // their credential projections go too.
-  const teardown = await steps.try('teardown', keep ? ['--keep'] : [], {
-    plans,
-    repoRoot: begun.repoRoot,
+  // The run's own teardown. Every reviewer session has ended, so nothing can
+  // still be writing to a workspace.
+  const teardownError = keep ? undefined : runTeardown(state, plans, loopMode);
+
+  events.emit({
+    event: 'finished',
+    reviewers: plans.map(plan => plan.reviewer),
+    workspaces: Object.fromEntries(launched.map(plan => [plan.reviewer, plan.session!.execPath])),
+    verdicts,
+    phases: phases.toJSON(),
+    unexplainedReviewerFailure,
+    childrenReleased: teardownError === undefined || keep,
+    keep,
+    attempts: ledger.snapshot(),
+    loopResolution: loopResolution ?? null,
+    elapsedMs: Date.now() - reviewStarted,
   });
-  await releaseProjections(steps, plans);
-
-  const workspaces = Object.fromEntries(
-    plans.map(plan => [plan.reviewer, plan.workspace.execPath]),
-  );
-  await steps.try(
-    'finish',
-    [...(keep ? ['--keep'] : []), `--elapsed-ms=${Date.now() - reviewStarted}`],
-    {
-      reviewers: plans.map(plan => plan.reviewer),
-      workspaces,
-      verdicts,
-      phases: phases.toJSON(),
-      unexplainedReviewerFailure,
-      childrenReleased: teardown.ok || keep,
-      attempts: ledger.snapshot(),
-      loopResolution: loopResolution ?? null,
-    },
-  );
 
   // The run's error: the first of these that happened, the rest as warnings.
   // A failed collection comes before the merge because it is the CAUSE of the
@@ -1098,45 +1522,20 @@ async function runPrepared(state: RunState): Promise<{ finished: boolean; failur
   const errors: string[] = [];
   if (runError !== undefined) errors.push(runError);
   const lostWork = collectionFailureDetail(collection);
-  if (lostWork) errors.push(`reviewer work was not collected into ${begun.repoRoot}: ${lostWork}`);
+  if (lostWork)
+    errors.push(`reviewer work was not collected into ${runPlan.repoRoot}: ${lostWork}`);
   if (!merge.ok) {
     errors.push(`coordinator merge into ah-review/<run-id> failed: ${merge.error}`);
-  } else if (typeof merge.failureMessage === 'string') {
+  } else if (typeof merge.failureMessage === 'string' && merge.failureMessage) {
     errors.push(merge.failureMessage);
   }
   if (archiveError !== undefined) errors.push(archiveError);
   if (postCompletionError !== undefined) errors.push(postCompletionError);
-  if (!teardown.ok) errors.push(String(teardown.error));
+  if (teardownError !== undefined) errors.push(teardownError);
   for (const secondary of errors.slice(1)) console.warn(`warning: ${secondary}`);
-  if (errors.length > 0) return { finished: true, failure: errors[0] };
+  if (errors.length > 0) return errors[0];
   console.log('All prepared review agents completed with pass verdicts.');
-  return { finished: true };
-}
-
-/** The coordinator merge, with the conflict loop mode the policy chose. */
-async function tryMerge(
-  state: RunState,
-  plans: ReviewerPlan[],
-  loopMode: string,
-): Promise<StepResult> {
-  const { invocation, begun, steps } = state;
-  if (loopMode === (commonFlag(invocation.commonFlags, 'loop') ?? 'smart')) {
-    return steps.try('merge', [], { plans, repoRoot: begun.repoRoot });
-  }
-  // A policy that settles conflicts differently from what the operator typed
-  // runs the merge step with its own `--loop`; clap refuses a repeated flag,
-  // so the invocation's is replaced rather than appended to.
-  const context: ReviewStepContext = {
-    mode: invocation.mode,
-    subjectFlags: invocation.subjectFlags,
-    commonFlags: withCommonFlag(invocation.commonFlags, 'loop', loopMode),
-    ahLibBase: invocation.ahLibBase,
-    ahLibOverlay: invocation.ahLibOverlay,
-  };
-  return tryStep(context, 'merge', [`--run-dir=${begun.runDir}`], {
-    plans,
-    repoRoot: begun.repoRoot,
-  });
+  return undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -1209,18 +1608,23 @@ export const reviewLoopLibrary = {
   runReviewFanOut,
   defaultReviewFanOutPolicy,
   parseReviewInvocation,
+  readRunPlan,
   commonFlag,
+  commonFlagValues,
   commonBool,
   withCommonFlag,
   runSchemaGate,
   manifestEntries,
   planShape,
+  reviewerBranch,
   resolveReviewExecution,
+  launchReviewerSession,
+  continueReviewerSession,
+  awaitReviewerSession,
+  runBounded,
   collectBranches,
   archiveReviewReports,
   writeRunManifest,
-  runStep,
-  tryStep,
   REVIEWER_NUDGE_BUDGET,
 };
 
@@ -1278,8 +1682,7 @@ if (invokedAsScript()) {
   main(process.argv.slice(2)).then(
     status => process.exit(status),
     err => {
-      if (err instanceof ReviewStepError) console.error(`Error: ${err.message}`);
-      else console.error('Error in review fan-out loop:', errorText(err));
+      console.error('Error in review fan-out loop:', errorText(err));
       process.exit(1);
     },
   );

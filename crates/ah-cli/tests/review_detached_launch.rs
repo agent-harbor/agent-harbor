@@ -44,14 +44,15 @@
 //!
 //! ## No agent, no LLM, no snapshot provider
 //!
-//! The end-to-end cells make the run fail during **setup**, by making the
-//! run's private `recording-daemon` directory impossible to create (a plain
-//! file sits where it has to go). That is one member of a real class of setup
-//! failures — a permission, a full disk, a stale path — and it is the class
-//! whose handling detachment changes, because it happens before the run has
-//! anything to report. It also stops the run before it copies the `ah` binary
-//! into the run directory or starts a recording daemon, which is what keeps
-//! these cells cheap.
+//! The end-to-end cells make the run fail during **setup**: the loop the
+//! run is handed — a project loop in an overlay the operator named, so trusted
+//! — dies before it launches anyone. That is one member of a real class of
+//! setup failures — a loop that cannot start, a missing ah-lib, an engine
+//! error — and it is the class whose handling detachment changes, because it
+//! happens after the run has registered itself and before it has anything to
+//! report. It also stops the run before any reviewer is launched, which is
+//! what keeps these cells cheap. Each cell's run gets a daemon of its own
+//! (`common/private_daemon.rs`), started before the run registers itself.
 //!
 //! **What that leaves uncovered**, stated plainly: no cell here drives a
 //! detached run that reaches its *reviewers*. Whether a fully successful
@@ -88,14 +89,22 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+#[path = "common/private_daemon.rs"]
+mod private_daemon;
+use private_daemon::PrivateDaemon;
+
+/// What the fixture's dying loop says, so a cell can tell its failure from any
+/// other — and tell which process printed it.
+const LOOP_DEATH: &str = "the-review-loop-died-before-launching-a-reviewer";
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use ah_cli::detach::owner_marker_path;
 use ah_cli::detach::{
     DETACHED_LOG_NAME, DetachedRunOutcome, DetachedRunRequest, launch_detached_run,
     owner_marker_names_a_live_process, process_start_time, write_owner_marker_for,
 };
-use ah_cli::review::review_run_owner_marker_path;
 use tempfile::TempDir;
 
 /// The organization the end-to-end cells act inside: the default tenant, which
@@ -214,7 +223,7 @@ async fn the_launcher_returns_while_the_run_is_still_going() {
 
     // The claim: the marker names the child, which is the process that now owns
     // every resource this run will allocate.
-    let marker = review_run_owner_marker_path(&run_dir);
+    let marker = owner_marker_path(&run_dir);
     let recorded = std::fs::read_to_string(&marker).expect("the run directory must be claimed");
     let pid: u32 = recorded
         .split_whitespace()
@@ -256,7 +265,7 @@ async fn an_external_cleanup_still_refuses_a_detached_runs_workspaces() {
     let released_log = root.path().join("workspace-cleanup-invocations.log");
     let workspace = root.path().join("workspaces").join("security");
     std::fs::create_dir_all(&workspace).expect("create the reviewer workspace");
-    write_recorder_run_dir(&run_dir, &caller, &workspace, &released_log);
+    let releaser = write_recorder_run_dir(&run_dir, &caller, &workspace, &released_log);
 
     let (program, argv) = shell("exec sleep 30");
     let outcome = launch_detached_run(DetachedRunRequest {
@@ -283,6 +292,10 @@ async fn an_external_cleanup_still_refuses_a_detached_runs_workspaces() {
         .arg(&run_dir)
         .env("HOME", &home)
         .env("AH_HOME", &home)
+        .env(
+            ah_cli::review::cleanup::WORKSPACE_RELEASER_TEST_ENV,
+            &releaser,
+        )
         .output()
         .expect("run ah review cleanup");
     let combined = format!(
@@ -319,6 +332,10 @@ async fn an_external_cleanup_still_refuses_a_detached_runs_workspaces() {
         .arg(&run_dir)
         .env("HOME", &home)
         .env("AH_HOME", &home)
+        .env(
+            ah_cli::review::cleanup::WORKSPACE_RELEASER_TEST_ENV,
+            &releaser,
+        )
         .output()
         .expect("run ah review cleanup again");
     let combined = format!(
@@ -376,7 +393,7 @@ async fn a_child_that_cannot_start_is_reported_as_a_failed_run() {
         }
     }
     assert!(
-        !review_run_owner_marker_path(&run_dir).exists(),
+        !owner_marker_path(&run_dir).exists(),
         "a run that never started must not leave a claim on its directory"
     );
 }
@@ -460,16 +477,26 @@ async fn the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id()
         Some("failed"),
         "it failed during setup, so that is what its report must say: {report}"
     );
-    let log = std::fs::read_to_string(fixture.run_dir.join(DETACHED_LOG_NAME))
-        .expect("the detached run's log");
+    // The child settles the run (its report, above) and THEN exits with its
+    // error, so the diagnosis lands in the log a moment after the report says
+    // `finished`: waited for, not raced.
+    let log_path = fixture.run_dir.join(DETACHED_LOG_NAME);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let log = loop {
+        let log = std::fs::read_to_string(&log_path).expect("the detached run's log");
+        if log.contains(LOOP_DEATH) || Instant::now() > deadline {
+            break log;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     assert!(
-        log.contains("recording-daemon"),
+        log.contains(LOOP_DEATH),
         "the child's own diagnosis has to land in its log, or a detached setup \
          failure is unexplainable: {log}"
     );
     // The launcher must NOT have run the review itself.
     assert!(
-        !combined.contains("recording-daemon"),
+        !combined.contains(LOOP_DEATH),
         "the setup failure belongs to the child, not to this process:\n{combined}"
     );
 
@@ -636,7 +663,7 @@ async fn no_detach_holds_the_foreground_inside_an_agent_shell() {
         "a foreground run writes no detached log:\n{combined}"
     );
     assert!(
-        combined.contains("recording-daemon"),
+        combined.contains(LOOP_DEATH),
         "the run happened HERE, so its setup failure is on this process's own \
          streams — which is what blocking means:\n{combined}"
     );
@@ -669,7 +696,7 @@ async fn a_caller_outside_an_agent_shell_keeps_the_foreground() {
         "and no detached log was written:\n{combined}"
     );
     assert!(
-        combined.contains("recording-daemon"),
+        combined.contains(LOOP_DEATH),
         "and the review ran here, reporting its own failure:\n{combined}"
     );
 }
@@ -729,7 +756,7 @@ async fn test_review_auto_does_not_detach_on_a_pipe() {
         "and it prints the line every detached launch prints:\n{combined}"
     );
     assert!(
-        combined.contains("recording-daemon"),
+        combined.contains(LOOP_DEATH),
         "the run happened HERE, so its setup failure is on this process's own streams:\n{combined}"
     );
     assert!(
@@ -825,7 +852,7 @@ async fn test_a_detached_child_survives_its_launcher_and_is_not_orphaned() {
     );
 
     // The marker records BOTH halves, and the second is the one at risk.
-    let recorded = std::fs::read_to_string(review_run_owner_marker_path(&run_dir))
+    let recorded = std::fs::read_to_string(owner_marker_path(&run_dir))
         .expect("the run directory must be claimed");
     let mut fields = recorded.split_whitespace();
     let pid: u32 = fields
@@ -973,12 +1000,12 @@ async fn a_handoff_that_fails_settles_the_children_it_had_already_registered() {
 // Fixtures
 // ---------------------------------------------------------------------------
 
-/// A run directory shaped like a live run's, with the run's private `ah`
-/// replaced by a recorder so a refused or permitted cleanup is observable
-/// without a provider.
-fn write_recorder_run_dir(run_dir: &Path, caller: &Path, workspace: &Path, log: &Path) {
-    std::fs::create_dir_all(run_dir.join("recording-daemon")).expect("create the run dir");
-    let fake_ah = run_dir.join("recording-daemon").join("ah");
+/// A run directory shaped like a live run's, and a recorder to stand in for
+/// the releasing `ah` (`WORKSPACE_RELEASER_TEST_ENV`) so a refused or permitted
+/// cleanup is observable without a provider. Returns the recorder.
+fn write_recorder_run_dir(run_dir: &Path, caller: &Path, workspace: &Path, log: &Path) -> PathBuf {
+    std::fs::create_dir_all(run_dir).expect("create the run dir");
+    let fake_ah = log.with_file_name("workspace-releaser");
     std::fs::write(
         &fake_ah,
         format!("#!/bin/sh\necho \"$@\" >> {}\nexit 0\n", log.display()),
@@ -1004,6 +1031,7 @@ fn write_recorder_run_dir(run_dir: &Path, caller: &Path, workspace: &Path, log: 
         serde_json::to_string_pretty(&manifest).expect("encode the manifest"),
     )
     .expect("write the manifest");
+    fake_ah
 }
 
 /// The pid the launcher printed, out of its own stdout.
@@ -1058,12 +1086,13 @@ fn wait_for_exit(pid: u32) {
     assert!(reaped == pid as libc::pid_t, "could not reap {pid}");
 }
 
-/// An isolated `AH_HOME`, a caller repository, and a run directory whose
-/// private recording-daemon directory **cannot be created**, so the run fails
-/// during setup — before it copies the `ah` binary into the run directory or
-/// starts a daemon. See the module docs for why that is the right forced
-/// failure.
+/// An isolated `AH_HOME` with a daemon of its own, a caller repository, and a
+/// review loop that **dies before launching anyone**, so the run fails during
+/// setup — after it registered itself. See the module docs for why that is the
+/// right forced failure.
 struct E2eFixture {
+    daemon: PrivateDaemon,
+    overlay: PathBuf,
     root: TempDir,
     caller: PathBuf,
     ah_home: PathBuf,
@@ -1086,13 +1115,21 @@ impl E2eFixture {
 
         let run_dir = caller.join("target").join("ah-review").join("detached-e2e");
         std::fs::create_dir_all(&run_dir).expect("create the run dir");
-        // A plain FILE where the run's private recording-daemon directory has to
-        // go. `prepare_review_recording_ah_binary`'s `create_dir_all` refuses,
-        // which is the setup failure these cells are built on.
-        std::fs::write(run_dir.join("recording-daemon"), b"not a directory\n")
-            .expect("poison the recording-daemon path");
+        // The run's own daemon, fenced, so the run neither adopts nor replaces
+        // the suite's.
+        let daemon = PrivateDaemon::new(&ah_home);
+        // The loop that dies: the setup failure these cells are built on.
+        let overlay = root.path().join("overlay");
+        std::fs::create_dir_all(overlay.join("loops")).expect("create the loop overlay");
+        std::fs::write(
+            overlay.join("loops/review-fan-out.mjs"),
+            format!("export default function () {{ throw new Error({LOOP_DEATH:?}); }}\n"),
+        )
+        .expect("write the dying loop");
 
         Self {
+            daemon,
+            overlay,
             root,
             caller,
             ah_home,
@@ -1163,6 +1200,7 @@ impl E2eFixture {
             .arg("--config")
             .arg(&self.config)
             .args(args);
+        self.daemon.configure(&mut command);
         command.output().expect("run ah")
     }
 
@@ -1196,6 +1234,8 @@ impl E2eFixture {
             .env_remove("AH_DETACH_AGENTS")
             .arg("--config")
             .arg(&self.config)
+            .arg("--ah-lib-overlay")
+            .arg(&self.overlay)
             .args([
                 "review",
                 "changes",
@@ -1217,6 +1257,7 @@ impl E2eFixture {
         } else {
             command.env_remove("IN_AGENT_SHELL");
         }
+        self.daemon.configure(&mut command);
         command.output().expect("run ah review changes")
     }
 
@@ -1314,7 +1355,7 @@ impl E2eFixture {
     /// once.
     ///
     /// The child finishes its stored report BEFORE it publishes
-    /// (`ah review step settle` writes the report, then attaches), so a
+    /// (`ReviewRun::settle_from` writes the report, then attaches), so a
     /// terminal report is not evidence that the event has
     /// landed yet. Polling is what keeps this a claim about the event being
     /// published at all rather than a race against the writer — the same

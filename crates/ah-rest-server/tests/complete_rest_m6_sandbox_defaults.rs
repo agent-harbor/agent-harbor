@@ -362,6 +362,7 @@ fn sample_task_request(prompt: &str, sandbox: SandboxConfig) -> CreateTaskReques
         parent_session_id: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     }
 }
 

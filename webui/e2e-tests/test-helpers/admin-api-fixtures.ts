@@ -4,7 +4,7 @@
  */
 
 /**
- * Fixture handles for the admin/portal backend (`crates/ah-admin-api`).
+ * Fixture handles for the admin/portal backend (`platform/crates/ah-admin-api`).
  *
  * start-servers.sh boots that backend against a throwaway database, seeds it
  * through the real admin REST API (see seed-admin-api.mjs), and exports the

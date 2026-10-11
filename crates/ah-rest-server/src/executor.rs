@@ -626,11 +626,26 @@ enum LaunchLayer4BuildOutcome {
 /// without one would be recorded as `rest_api`, which is false); the feedback
 /// the remote agent raises is still delivered by THIS server, which mirrors it
 /// (`crate::feedback_relay`), because only this server has the user's channels.
+///
+/// Refused for a session launched under its task's launch envelope: the
+/// envelope (sandbox, accounts, supervisor) is this daemon's record on the
+/// task row, the remote executor has no copy of it, and delegating would launch
+/// the session there with the launcher defaults. The server-owned
+/// `ah.launch.*` / `ah.workspace.*` labels describe THIS daemon's launch and
+/// workspace and are not forwarded (the target would refuse them anyway).
 fn remote_rest_create_task_request_for_session(
     session: &Session,
     target_workspace_identity: &str,
     origin: Option<ah_rest_api_contract::ChannelOrigin>,
+    under_launch_envelope: bool,
 ) -> Result<CreateTaskRequest> {
+    if under_launch_envelope {
+        anyhow::bail!(
+            "session {} runs under its task's launch envelope, which a remote executor cannot \
+             apply; refusing to delegate it rather than launch it there with the launcher defaults",
+            session.id
+        );
+    }
     let mut agent = session.agent.clone();
     agent.count = 1;
     let output = OutputConfig {
@@ -679,7 +694,13 @@ fn remote_rest_create_task_request_for_session(
         task_executor: None,
         extras: None,
         manager: None,
-        labels: session.task.labels.clone(),
+        labels: session
+            .task
+            .labels
+            .iter()
+            .filter(|(key, _)| !crate::sub_session_workspace::is_server_owned_launch_label(key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
         webhooks: Vec::new(),
         fleet: None,
         from_snapshot: None,
@@ -690,6 +711,7 @@ fn remote_rest_create_task_request_for_session(
         parent_session_id: None,
         requires: Vec::new(),
         origin,
+        sub_session_launch: None,
     })
 }
 
@@ -893,6 +915,167 @@ fn sandbox_extra_cli_args_for_session(session: &Session) -> Vec<String> {
         sandbox_config,
     ));
     args
+}
+
+/// The largest prompt the executor passes as an argv element. Linux refuses a
+/// single argument over `MAX_ARG_STRLEN` (32 pages, 128 KiB); half of that
+/// leaves room for the multi-byte expansion of a prompt's encoding on any
+/// platform and keeps every prompt under every platform's limit.
+const PROMPT_ARGV_LIMIT_BYTES: usize = 64 * 1024;
+
+/// What a launch adds because its session's task declared a launch envelope.
+///
+/// THE one rendering of a launch plan onto a process, shared by a session's
+/// first launch (`start_task_inner`) and its relaunch after a dormant
+/// continuation (`resumed_launch_inputs`), so the two cannot drift apart.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct EnvelopeLaunch {
+    /// Launcher flags (the plan's, `__enable_sandbox` sentinel included). They
+    /// belong to the launcher, so they go before any `--` that hands the rest
+    /// of the command line to the native agent.
+    args: Vec<String>,
+    /// Inherited variables the launched process must not see.
+    env_remove: Vec<String>,
+}
+
+/// Apply `plan` to a launch of `agent_cli` (`AgentSoftware::cli_arg`): its
+/// supervisor environment is added to `env_vars`, and every inherited
+/// credential variable that agent's CLI does not read is scrubbed
+/// ([`llm_credentials::unrelated_credential_env_vars`]). The daemon's
+/// environment is whatever started it — for a daemon a CLI auto-started, the
+/// operator's whole shell, `GITHUB_TOKEN` and every provider key included —
+/// and a reviewer `ah review` launched itself used to have the unrelated ones
+/// removed. A variable the launch sets explicitly is still set: removal
+/// happens before `env_vars` is applied (`AgentExecutor::spawn_agent_process_with_env_scrubbed`).
+///
+/// No plan (the task declared no envelope): nothing is added or removed.
+fn envelope_launch(
+    plan: Option<&crate::sub_session_workspace::SubSessionLaunchPlan>,
+    agent_cli: &str,
+    env_vars: &mut Vec<(String, String)>,
+) -> EnvelopeLaunch {
+    let Some(plan) = plan else {
+        return EnvelopeLaunch::default();
+    };
+    env_vars.extend(plan.env.iter().cloned());
+    EnvelopeLaunch {
+        args: plan.args.clone(),
+        env_remove: llm_credentials::unrelated_credential_env_vars(agent_cli)
+            .into_iter()
+            .filter(|name| !env_vars.iter().any(|(key, _)| key == name))
+            .map(str::to_string)
+            .collect(),
+    }
+}
+
+/// Everything a dormant-session relaunch hands the agent executor.
+#[derive(Debug)]
+struct ResumedLaunchInputs {
+    agent_type: String,
+    env_vars: Vec<(String, String)>,
+    env_remove: Vec<String>,
+    extra_cli_args: Vec<String>,
+}
+
+/// The name of the prompt file [`large_prompt_file`] writes in a session's
+/// private socket directory; removed again when the session ends
+/// ([`TaskExecutor::cleanup_session_socket`]).
+const LARGE_PROMPT_FILE_NAME: &str = "prompt.md";
+
+/// Make `dir` an owner-only directory this process can trust, or refuse.
+///
+/// The session's child socket directory has a PREDICTABLE name under `/tmp`
+/// (`ah-rest-<pid>-<session>`), so another local user could create it first —
+/// or plant a symlink there — and receive the session's sockets and its prompt
+/// file. A fresh directory is created `0700`; one that already exists is
+/// accepted only if it is a real directory (not a symlink), owned by this
+/// process's effective user, with no group or other permission bits.
+#[cfg(unix)]
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("create {}", dir.display()));
+        }
+    }
+    let metadata = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("inspect the existing {}", dir.display()))?;
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    if !metadata.file_type().is_dir() {
+        anyhow::bail!(
+            "refusing to use {}: it exists and is not a directory (a symlink or file planted \
+             at a predictable path)",
+            dir.display()
+        );
+    }
+    if metadata.uid() != euid {
+        anyhow::bail!(
+            "refusing to use {}: it is owned by uid {}, not by this daemon (uid {euid})",
+            dir.display(),
+            metadata.uid()
+        );
+    }
+    if metadata.mode() & 0o077 != 0 {
+        anyhow::bail!(
+            "refusing to use {}: its mode {:o} gives access beyond its owner",
+            dir.display(),
+            metadata.mode() & 0o777
+        );
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))
+}
+
+/// Write a prompt too large for argv to an owner-only file in the session's
+/// private socket directory, for the launcher's `--prompt-file`.
+///
+/// Only for direct launchers (`ah claude`, `ah codex`, …), which all accept
+/// `--prompt-file` and prefer it to a positional prompt; any other agent type
+/// keeps the positional prompt it has always had.
+///
+/// The directory is checked with [`ensure_private_dir`]; the file is created
+/// fresh (`O_EXCL`, never following a symlink) with mode `0600`, after
+/// removing any copy a previous launch of the same session left — safe,
+/// because nobody else can write in a directory that check accepted.
+fn large_prompt_file(
+    direct_launcher: bool,
+    socket_dir: &Path,
+    prompt: &str,
+) -> Result<Option<PathBuf>> {
+    if prompt.len() <= PROMPT_ARGV_LIMIT_BYTES || !direct_launcher {
+        return Ok(None);
+    }
+    ensure_private_dir(socket_dir)
+        .with_context(|| format!("prepare {} for the prompt file", socket_dir.display()))?;
+    let path = socket_dir.join(LARGE_PROMPT_FILE_NAME);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("remove the stale prompt file {}", path.display()));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = options
+        .open(&path)
+        .with_context(|| format!("create the prompt file {}", path.display()))?;
+    std::io::Write::write_all(&mut file, prompt.as_bytes())
+        .with_context(|| format!("write the prompt file {}", path.display()))?;
+    Ok(Some(path))
 }
 
 fn ensure_fs_snapshots_arg(extra_cli_args: &mut Vec<String>, provider: &str) {
@@ -1473,6 +1656,12 @@ pub struct TaskExecutor {
     /// Cleanup ownership returned by local workspace provisioning, retained
     /// until an explicit stop/cancel releases the task's isolated workspace.
     provisioned_workspace_cleanups: Arc<Mutex<HashMap<String, ProvisionedWorkspaceCleanup>>>,
+    /// Sessions whose provisioned workspace was handed over to a continuation
+    /// ([`Self::transfer_provisioned_workspace`]). A workspace is handed over
+    /// once: a second continuation of the same predecessor would be a second
+    /// agent in a tree the first continuation is working in. Only touched
+    /// while holding [`Self::provisioned_workspace_cleanups`].
+    handed_over_workspaces: Arc<Mutex<HashSet<String>>>,
     max_concurrent_tasks: usize,
     /// The starting point provider for workspace provisioning and snapshot management.
     /// This replaces the old SnapshotCache and provides a unified API for creating,
@@ -1671,6 +1860,7 @@ impl TaskExecutor {
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
             resuming_tasks: Arc::new(std::sync::Mutex::new(HashSet::new())),
             provisioned_workspace_cleanups: Arc::new(Mutex::new(HashMap::new())),
+            handed_over_workspaces: Arc::new(Mutex::new(HashSet::new())),
             max_concurrent_tasks: 5, // Default max concurrent tasks
             starting_point_provider,
             launch_layer4_build_service: None,
@@ -1837,6 +2027,7 @@ impl TaskExecutor {
             running_tasks: Arc::clone(&self.running_tasks),
             resuming_tasks: Arc::clone(&self.resuming_tasks),
             provisioned_workspace_cleanups: Arc::clone(&self.provisioned_workspace_cleanups),
+            handed_over_workspaces: Arc::clone(&self.handed_over_workspaces),
             max_concurrent_tasks: self.max_concurrent_tasks,
             starting_point_provider: Arc::clone(&self.starting_point_provider),
             launch_layer4_build_service: self.launch_layer4_build_service.clone(),
@@ -2159,6 +2350,11 @@ impl TaskExecutor {
             #[cfg(unix)]
             let _ = std::fs::remove_file(&_path);
         }
+        // A prompt too large for argv was written next to the session's child
+        // sockets (`large_prompt_file`); it quotes whatever the prompt quoted
+        // (a review's whole diff), so it does not outlive the session.
+        let _ =
+            std::fs::remove_file(rest_child_socket_dir(session_id).join(LARGE_PROMPT_FILE_NAME));
     }
 
     /// Reserve one complete resume recipe before any filesystem allocation.
@@ -2721,6 +2917,52 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// The agent, environment and command line a dormant-session relaunch
+    /// runs with.
+    ///
+    /// A relaunch is a launch: a session of a task that declared a launch
+    /// envelope gets the envelope's flags for its slot and the credential
+    /// scrub exactly as its first launch did (`task_launch_context` and
+    /// `envelope_launch`, the functions `start_task_inner` uses), and is
+    /// refused the same way — an unreadable envelope, or a slot the envelope
+    /// does not declare, is an error, never a relaunch with the defaults. The
+    /// envelope's launcher flags go before the `--` that hands the rest of the
+    /// command line to the native agent.
+    async fn resumed_launch_inputs(
+        &self,
+        session_id: &str,
+        launch_config: &ah_core::AgentLaunchConfig,
+    ) -> anyhow::Result<ResumedLaunchInputs> {
+        let agent_type = resumed_agent_cli_name(&launch_config.agent_type)?.to_string();
+        let session = self.session_store.get_session(session_id).await?.with_context(|| {
+            format!("refusing to relaunch session {session_id}: it has no session record")
+        })?;
+        let launch_context =
+            self.task_launch_context(&session.session).await.with_context(|| {
+                format!("refusing to relaunch session {session_id} other than as its task declared")
+            })?;
+
+        let mut env_vars = self.agent_env_overrides.clone();
+        env_vars.retain(|(key, _)| key != "HOME");
+        env_vars.extend(launch_config.env_vars.clone());
+        env_vars.retain(|(key, _)| key != "HOME");
+        env_vars.push((
+            "HOME".to_string(),
+            launch_config.workspace_path.to_string_lossy().into_owned(),
+        ));
+        env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
+
+        let envelope = envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
+        let mut extra_cli_args = envelope.args;
+        extra_cli_args.extend(resumed_agent_cli_args(launch_config));
+        Ok(ResumedLaunchInputs {
+            agent_type,
+            env_vars,
+            env_remove: envelope.env_remove,
+            extra_cli_args,
+        })
+    }
+
     /// Launch the fresh process prepared by the dormant-session continuation
     /// machinery and retain its process task in the production executor. The
     /// workspace was already restored durably, so the inner launcher must run
@@ -2730,7 +2972,15 @@ impl TaskExecutor {
         session_id: &str,
         launch_config: &ah_core::AgentLaunchConfig,
     ) -> anyhow::Result<()> {
-        let agent_type = resumed_agent_cli_name(&launch_config.agent_type)?;
+        // Resolved before anything is allocated: a relaunch the session's task
+        // would not allow (its envelope unreadable, its slot undeclared) costs
+        // nothing.
+        let ResumedLaunchInputs {
+            agent_type,
+            env_vars,
+            env_remove,
+            extra_cli_args,
+        } = self.resumed_launch_inputs(session_id, launch_config).await?;
         self.ensure_task_manager_listener().await?;
         // Admission and handoff are one critical section. Without this lock two
         // concurrent resume requests can both pass the duplicate check, launch
@@ -2745,21 +2995,11 @@ impl TaskExecutor {
             .await
             .insert(session_id.to_string(), session_socket_path.clone());
 
-        let mut env_vars = self.agent_env_overrides.clone();
-        env_vars.retain(|(key, _)| key != "HOME");
-        env_vars.extend(launch_config.env_vars.clone());
-        env_vars.retain(|(key, _)| key != "HOME");
-        env_vars.push((
-            "HOME".to_string(),
-            launch_config.workspace_path.to_string_lossy().into_owned(),
-        ));
-        env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
-
         let handle = match self
             .agent_executor
-            .spawn_agent_process_with_env(
+            .spawn_agent_process_with_env_scrubbed(
                 session_id,
-                agent_type,
+                &agent_type,
                 "",
                 "",
                 WorkingCopyMode::InPlace,
@@ -2768,7 +3008,8 @@ impl TaskExecutor {
                 Some(self.task_manager_socket_path.clone()),
                 Some(session_socket_path),
                 env_vars,
-                resumed_agent_cli_args(launch_config),
+                env_remove,
+                extra_cli_args,
                 true,
             )
             .await
@@ -3198,6 +3439,58 @@ impl TaskExecutor {
         }
     }
 
+    /// Read what `session`'s task contributes to its launch: the plan its
+    /// stored launch envelope renders (`tasks.sub_session_launch`, read on
+    /// every launch so it survives a daemon restart) and the task workspace.
+    ///
+    /// Every failure is a refusal to launch, never "no envelope": a session
+    /// that should run sandboxed must not start unsandboxed because a read
+    /// failed.
+    async fn task_launch_context(&self, session: &Session) -> Result<TaskLaunchContext> {
+        let tenant = tenant_context_for_launch(session)?;
+        let record = DbSessionStore::for_database(self.db.as_ref(), &tenant)
+            .get(&session.id)
+            .await
+            .with_context(|| format!("read session {}'s task", session.id))?;
+        // The durable row is the authority once it exists. Until it does, the
+        // store's cache binding is: a session is published to the cache — from
+        // which `process_queued_tasks` claims it — BEFORE its row is written
+        // (`DatabaseSessionStore::cached_task_binding`). Reading only the row
+        // in that window found "no task", and so no launch envelope: a session
+        // naming a slot was refused at random ("its task has no launch
+        // envelope"), and one naming none would have launched with the
+        // launcher defaults while its task declared otherwise.
+        let task_id = match record.and_then(|record| record.task_id) {
+            Some(task_id) => Some(task_id),
+            None => self.session_store.cached_task_binding(&session.id).await,
+        };
+        let Some(task_id) = task_id else {
+            return Ok(TaskLaunchContext {
+                plan: crate::sub_session_workspace::launch_plan(None, &session.task.labels)
+                    .map_err(anyhow::Error::msg)?,
+                task_workspace: None,
+            });
+        };
+        let task = TaskStore::for_database(self.db.as_ref(), &tenant)
+            .get(&TaskId(task_id.clone()))
+            .await
+            .with_context(|| format!("read task {task_id}"))?;
+        let envelope = crate::sub_session_workspace::stored_launch_envelope(
+            self.db.as_ref(),
+            &tenant,
+            &task_id,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        let plan =
+            crate::sub_session_workspace::launch_plan(envelope.as_ref(), &session.task.labels)
+                .map_err(anyhow::Error::msg)?;
+        Ok(TaskLaunchContext {
+            plan,
+            task_workspace: task.and_then(|task| task.workspace_path),
+        })
+    }
+
     async fn start_task_inner(&self, session_id: &str) -> Result<()> {
         // Get the session
         let Some(mut internal_session) = self.session_store.get_session(session_id).await? else {
@@ -3222,6 +3515,29 @@ impl TaskExecutor {
         let needs_async_provisioning = !working_copy_mode_str.is_empty()
             && working_copy_mode_str != "in_place"
             && working_copy_mode_str != "in-place";
+
+        // What the session's TASK decides about its launch — above all the
+        // launch envelope, applied to every session of a task that declared
+        // one. Read before any workspace is provisioned, so a session that
+        // cannot be launched as its task declared costs nothing.
+        let launch_context = match self.task_launch_context(&internal_session.session).await {
+            Ok(context) => context,
+            Err(error) => {
+                let error = error.context(format!(
+                    "refusing to launch session {session_id} other than as its task declared"
+                ));
+                error!("{error:#}");
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
 
         // Emit workspace provisioning event for async provisioning modes.
         // This allows clients to track provisioning progress via SSE.
@@ -3257,6 +3573,7 @@ impl TaskExecutor {
                         needs_async_provisioning,
                         target_rest_url,
                         target_workspace_identity,
+                        launch_context.plan.is_some(),
                     )
                     .await?;
                     return Ok(());
@@ -3266,6 +3583,18 @@ impl TaskExecutor {
                         "Workspace provisioning failed for task {}: {}",
                         session_id, e
                     );
+                    // A sub-session that asked for a workspace of its own learns
+                    // why it did not get one from its own record.
+                    if internal_session
+                        .session
+                        .task
+                        .labels
+                        .contains_key(crate::sub_session_workspace::WORKSPACE_STATE_LABEL)
+                    {
+                        internal_session.session.task.labels.extend(
+                            crate::sub_session_workspace::failed_labels(&format!("{e:#}")),
+                        );
+                    }
                     self.fail_task_start_after_workspace_error(
                         session_id,
                         &mut internal_session,
@@ -3278,7 +3607,18 @@ impl TaskExecutor {
                 }
             };
 
-        if let Some(cleanup) = provisioned_cleanup {
+        // A workspace a SUB-SESSION asked for (`crate::sub_session_workspace`)
+        // outlives the session: the loop that asked for it collects the work
+        // committed there after the agent has stopped — including after it was
+        // stopped or cancelled — and releases it with the cleanup token the
+        // session record carries. Registering it here would let a stop or a
+        // cancel destroy the only copy of that work before it was collected.
+        let requested_by_spawner = internal_session
+            .session
+            .task
+            .labels
+            .contains_key(crate::sub_session_workspace::WORKSPACE_STATE_LABEL);
+        if let Some(cleanup) = provisioned_cleanup.filter(|_| !requested_by_spawner) {
             self.provisioned_workspace_cleanups
                 .lock()
                 .await
@@ -3349,6 +3689,27 @@ impl TaskExecutor {
                 .await;
         }
 
+        // A session spawned into a named worktree (`{ path }`) is checked again
+        // now, right before its agent starts: the directory may have been
+        // removed — or replaced by something else — since the spawn was
+        // accepted.
+        if let Err(reason) = crate::sub_session_workspace::revalidate_requested_path(
+            &internal_session.session.task.labels,
+            &internal_session.session.workspace.mount_path,
+            launch_context.task_workspace.as_deref(),
+        ) {
+            let error = anyhow::anyhow!("refusing to launch session {session_id}: {reason}");
+            self.fail_task_start_after_workspace_error(
+                session_id,
+                &mut internal_session,
+                &working_copy_mode_str,
+                false,
+                &error,
+            )
+            .await?;
+            return Err(error);
+        }
+
         // Transition to running and start the process
         internal_session.session.status = SessionStatus::Running;
         internal_session.session.started_at = Some(chrono::Utc::now());
@@ -3389,8 +3750,16 @@ impl TaskExecutor {
         // ACP agents or agents with direct launcher commands (ah codex, ah claude, etc.)
         // have sandbox enabled by default and use --no-sandbox to disable.
         let mut extra_cli_args = sandbox_extra_cli_args_for_session(&internal_session.session);
-
         let mut env_vars = self.agent_env_overrides.clone();
+        // The task's launch envelope, rendered from the copy stored on the task
+        // row (`crate::sub_session_workspace`): its launcher flags, its
+        // supervisor channel, and the credential scrub (`envelope_launch`).
+        let envelope = envelope_launch(
+            launch_context.plan.as_ref(),
+            internal_session.session.agent.agent.software.cli_arg(),
+            &mut env_vars,
+        );
+        extra_cli_args.extend(envelope.args.iter().cloned());
 
         // Tell the launcher's task-event forwarder to stream structured
         // `SessionEvent`s directly to our `task_manager_socket_path` instead of
@@ -3412,15 +3781,14 @@ impl TaskExecutor {
         // it before the terminal command starts. Give the child a short,
         // per-session base; the explicit task-manager/session sockets above
         // remain the REST server integration points.
+        //
+        // The directory's name is predictable, so it must be one this daemon
+        // created (or owns, owner-only): a directory another user planted there
+        // would receive the session's sockets — and its prompt file.
         let child_socket_dir = rest_child_socket_dir(session_id);
-        if let Err(err) = std::fs::create_dir_all(&child_socket_dir) {
-            warn!(
-                session_id = %session_id,
-                socket_dir = %child_socket_dir.display(),
-                error = %err,
-                "Failed to create short child socket directory; spawned agent will still receive it"
-            );
-        }
+        ensure_private_dir(&child_socket_dir).with_context(|| {
+            format!("prepare the private child socket directory for session {session_id}")
+        })?;
         env_vars.push((
             "AH_SOCKET_DIR".to_string(),
             child_socket_dir.to_string_lossy().to_string(),
@@ -3724,13 +4092,34 @@ impl TaskExecutor {
                 .await?;
         }
 
+        // A prompt too large to be one argv element travels as a file. Linux
+        // refuses any single argument over `MAX_ARG_STRLEN` (128 KiB) with
+        // `E2BIG`, and a review of a large diff is exactly such a prompt — `ah
+        // review` always handed its reviewers a `--prompt-file` for that reason,
+        // and now that the daemon launches them the daemon does the same.
+        let direct_launcher = internal_session.session.agent.acp_stdio_launch_command.is_none()
+            && internal_session.session.agent.agent.software.has_direct_launcher();
+        let launch_prompt =
+            match large_prompt_file(direct_launcher, &child_socket_dir, &task_prompt)? {
+                Some(prompt_file) => {
+                    extra_cli_args.push("--prompt-file".to_string());
+                    extra_cli_args.push(prompt_file.to_string_lossy().into_owned());
+                    String::new()
+                }
+                None => task_prompt.clone(),
+            };
+
+        // A session launched under its task's launch envelope gets its OWN
+        // agent's credentials and no others (`envelope_launch`).
+        let env_remove = envelope.env_remove;
+
         let handle = self
             .agent_executor
-            .spawn_agent_process_with_env(
+            .spawn_agent_process_with_env_scrubbed(
                 session_id,
                 &agent_type,
                 &launch_model, // Use the model from agent config, normalized for OpenCode REST providers
-                &task_prompt,
+                &launch_prompt,
                 working_copy_mode, // Use configured working copy mode
                 Some(&std::path::PathBuf::from(
                     &internal_session.session.workspace.mount_path,
@@ -3739,6 +4128,7 @@ impl TaskExecutor {
                 Some(tm_socket),
                 Some(session_socket_path),
                 env_vars,
+                env_remove,
                 extra_cli_args, // Pass sandbox and ACP configuration as CLI args
                 true,           // headless: REST API execution has no terminal
             )
@@ -3770,6 +4160,7 @@ impl TaskExecutor {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_remote_rest_task(
         &self,
         session_id: &str,
@@ -3778,6 +4169,7 @@ impl TaskExecutor {
         needs_async_provisioning: bool,
         target_rest_url: String,
         target_workspace_identity: String,
+        under_launch_envelope: bool,
     ) -> Result<()> {
         let origin = match self.source_task_origin(session_id).await {
             Ok(origin) => origin,
@@ -3803,6 +4195,7 @@ impl TaskExecutor {
             &internal_session.session,
             &target_workspace_identity,
             origin,
+            under_launch_envelope,
         ) {
             Ok(request) => request,
             Err(error) => {
@@ -5014,6 +5407,14 @@ impl TaskExecutor {
         if let Some(starting_point) = selected_filesystem_selector.as_deref() {
             cmd.arg("--from-snapshot").arg(starting_point);
         }
+        // A sub-session that named the branch its checkout starts on
+        // (`crate::sub_session_workspace`); validated when it was spawned.
+        if let Some(branch) =
+            crate::sub_session_workspace::requested_branch_from_labels(&session.task.labels)
+                .map_err(anyhow::Error::msg)?
+        {
+            cmd.arg("--task-id").arg(branch);
+        }
 
         debug!("Executing workspace prepare: {:?}", cmd);
 
@@ -5045,6 +5446,18 @@ impl TaskExecutor {
             workspace_output.working_copy,
             workspace_output.provider
         );
+
+        // A sub-session that asked for a workspace of its own reads where it is
+        // — and how to release it — off its own record, before the agent starts.
+        if session
+            .task
+            .labels
+            .contains_key(crate::sub_session_workspace::WORKSPACE_STATE_LABEL)
+        {
+            session.task.labels.extend(crate::sub_session_workspace::provisioned_labels(
+                &workspace_output,
+            ));
+        }
 
         let mut cleanup = ProvisionedWorkspaceCleanup::from_output(&workspace_output);
         if let Some(cleanup) = cleanup.as_mut() {
@@ -5414,6 +5827,51 @@ impl TaskExecutor {
             workspace = %cleanup.exec_path.display(),
             "Released provisioned task workspace"
         );
+        Ok(true)
+    }
+
+    /// Move the release of the workspace `from` holds to `to`.
+    ///
+    /// The workspace itself does not move: `to` was created to run in it
+    /// (`workingCopy: "inherit"`). Only the cleanup token changes hands, so the
+    /// workspace is released by the lifecycle of the session working in it.
+    ///
+    /// `Ok(false)` when `from` holds no provisioned workspace and never handed
+    /// one over (a session in the task's shared workspace). Refused with
+    /// [`crate::dependencies::WorkspaceTransferRefused`] when `from` already
+    /// handed its workspace to another continuation, which is working in it,
+    /// or when `to` already holds one, which would otherwise be leaked. Handing
+    /// a workspace back to the session it came from (undoing a hand-over whose
+    /// continuation was never created) is allowed.
+    pub async fn transfer_provisioned_workspace(&self, from: &str, to: &str) -> Result<bool> {
+        let mut cleanups = self.provisioned_workspace_cleanups.lock().await;
+        let mut handed_over = self.handed_over_workspaces.lock().await;
+        if cleanups.contains_key(to) {
+            return Err(crate::dependencies::WorkspaceTransferRefused(format!(
+                "session '{to}' already holds a provisioned workspace; it cannot also inherit \
+                 session '{from}''s"
+            ))
+            .into());
+        }
+        if handed_over.contains(from) {
+            return Err(crate::dependencies::WorkspaceTransferRefused(format!(
+                "session '{from}' already handed its workspace over to a continuation, which is \
+                 working in it; continue that session instead"
+            ))
+            .into());
+        }
+        let Some(cleanup) = cleanups.remove(from) else {
+            return Ok(false);
+        };
+        info!(
+            from_session = %from,
+            to_session = %to,
+            workspace = %cleanup.exec_path.display(),
+            "Handed a provisioned workspace over to the session continuing in it"
+        );
+        cleanups.insert(to.to_string(), cleanup);
+        handed_over.insert(from.to_string());
+        handed_over.remove(to);
         Ok(true)
     }
 
@@ -8107,6 +8565,17 @@ fn detached_process_belongs_to_session(pid: libc::pid_t, session_id: &str) -> bo
     environment.split(|byte| *byte == 0).any(|entry| entry == wanted.as_bytes())
 }
 
+/// What a session's TASK contributes to its launch
+/// (`crate::sub_session_workspace`).
+#[derive(Debug, Default)]
+struct TaskLaunchContext {
+    /// The launch the task's stored launch envelope renders for this session;
+    /// `None` when the task declared no envelope.
+    plan: Option<crate::sub_session_workspace::SubSessionLaunchPlan>,
+    /// The task's workspace, for the launch-time `{ path }` re-check.
+    task_workspace: Option<String>,
+}
+
 fn tenant_context_for_launch(session: &Session) -> Result<TenantContext> {
     match session.org_id.as_deref() {
         Some(org_id) => Ok(TenantContext::new(
@@ -8893,6 +9362,82 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// A provisioned workspace is handed over to exactly one continuation.
+    ///
+    /// The release token moves from the explorer to its continuation; a second
+    /// continuation of the same explorer is refused (it would be a second agent
+    /// in the tree the first one works in, and cancelling the first would
+    /// delete it from under the second), as is a hand-over to a session that
+    /// already holds a workspace of its own. Handing the workspace back — the
+    /// undo when the continuation's row could not be created — restores the
+    /// explorer as the holder, which may then hand it over again. A session
+    /// that never held a workspace has nothing to hand over.
+    ///
+    /// @tag fanout
+    /// @tag ah-rest-server
+    /// @spec specs/Task-Orchestration-SDK.md
+    #[tokio::test]
+    async fn a_provisioned_workspace_is_handed_over_to_one_continuation() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(db, store, None);
+        let cleanup = |path: &str| ProvisionedWorkspaceCleanup {
+            exec_path: PathBuf::from(path),
+            cleanup_token: format!("token-{path}"),
+            provider: "git_worktree".to_string(),
+            workspace_cache_home: None,
+        };
+        {
+            let mut cleanups = executor.provisioned_workspace_cleanups.lock().await;
+            cleanups.insert("explorer".to_string(), cleanup("/wt/explorer"));
+            cleanups.insert("other".to_string(), cleanup("/wt/other"));
+        }
+        let holder = |executor: &TaskExecutor, path: &'static str| {
+            let cleanups = Arc::clone(&executor.provisioned_workspace_cleanups);
+            async move {
+                cleanups
+                    .lock()
+                    .await
+                    .iter()
+                    .filter(|(_, cleanup)| cleanup.exec_path == Path::new(path))
+                    .map(|(session, _)| session.clone())
+                    .collect::<Vec<_>>()
+            }
+        };
+
+        assert!(executor.transfer_provisioned_workspace("explorer", "first").await?);
+        assert_eq!(holder(&executor, "/wt/explorer").await, vec!["first"]);
+
+        let second = executor
+            .transfer_provisioned_workspace("explorer", "second")
+            .await
+            .expect_err("a workspace already handed over cannot be inherited again");
+        assert!(
+            second.is::<crate::dependencies::WorkspaceTransferRefused>(),
+            "{second:#}"
+        );
+        assert_eq!(holder(&executor, "/wt/explorer").await, vec!["first"]);
+
+        let occupied = executor
+            .transfer_provisioned_workspace("first", "other")
+            .await
+            .expect_err("a session holding a workspace cannot take another");
+        assert!(
+            occupied.is::<crate::dependencies::WorkspaceTransferRefused>(),
+            "{occupied:#}"
+        );
+
+        // Undo: the continuation was never created, so the explorer holds its
+        // workspace again and may hand it over once more.
+        assert!(executor.transfer_provisioned_workspace("first", "explorer").await?);
+        assert_eq!(holder(&executor, "/wt/explorer").await, vec!["explorer"]);
+        assert!(executor.transfer_provisioned_workspace("explorer", "retry").await?);
+        assert_eq!(holder(&executor, "/wt/explorer").await, vec!["retry"]);
+
+        assert!(!executor.transfer_provisioned_workspace("in-place", "next").await?);
+        Ok(())
     }
 
     #[tokio::test]
@@ -9876,6 +10421,149 @@ mod tests {
         Ok(())
     }
 
+    /// A prompt too large for one argv element reaches a direct launcher as an
+    /// owner-only `--prompt-file`; a small one, or one for an agent type without
+    /// a direct launcher, stays the positional prompt it always was. A second
+    /// launch of the same session replaces the file rather than appending to
+    /// or following whatever is there.
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_too_large_for_argv_travels_as_a_private_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("tempdir");
+        let dir = root.path().join("ah-rest-sock");
+        let small = "review this";
+        assert_eq!(large_prompt_file(true, &dir, small).expect("small"), None);
+        let large = "x".repeat(PROMPT_ARGV_LIMIT_BYTES + 1);
+        assert_eq!(large_prompt_file(false, &dir, &large).expect("acp"), None);
+        let file = large_prompt_file(true, &dir, &large)
+            .expect("written")
+            .expect("a large prompt goes to a file");
+        assert_eq!(std::fs::read_to_string(&file).expect("read back"), large);
+        let mode = std::fs::metadata(&file).expect("metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a prompt quotes the reviewed tree: owner-only");
+        let dir_mode = std::fs::metadata(&dir).expect("dir").permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "the directory is created owner-only");
+
+        // A relaunch: the old file — even one swapped for a symlink — is
+        // replaced, never written through.
+        let elsewhere = root.path().join("elsewhere.txt");
+        std::fs::write(&elsewhere, "untouched").expect("target");
+        std::fs::remove_file(&file).expect("remove");
+        std::os::unix::fs::symlink(&elsewhere, &file).expect("plant a symlink");
+        let again = "y".repeat(PROMPT_ARGV_LIMIT_BYTES + 1);
+        let file = large_prompt_file(true, &dir, &again).expect("rewritten").expect("a file");
+        assert_eq!(std::fs::read_to_string(&file).expect("read back"), again);
+        assert_eq!(
+            std::fs::read_to_string(&elsewhere).expect("target"),
+            "untouched"
+        );
+        assert!(!std::fs::symlink_metadata(&file).expect("meta").file_type().is_symlink());
+    }
+
+    /// The session's child socket directory has a predictable name under
+    /// `/tmp`. A directory planted there by someone else — a symlink, or one
+    /// readable or writable beyond its owner — is refused, never used.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_socket_directory_is_refused() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().expect("tempdir");
+
+        let fresh = root.path().join("fresh");
+        ensure_private_dir(&fresh).expect("a fresh directory is created");
+        assert_eq!(
+            std::fs::metadata(&fresh).expect("meta").permissions().mode() & 0o777,
+            0o700
+        );
+        ensure_private_dir(&fresh).expect("our own owner-only directory is reused");
+
+        let open = root.path().join("open");
+        std::fs::create_dir(&open).expect("dir");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        assert!(
+            ensure_private_dir(&open).is_err(),
+            "a world-writable dir is refused"
+        );
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+        assert!(
+            ensure_private_dir(&open).is_err(),
+            "a group-readable dir is refused"
+        );
+
+        let target = root.path().join("attacker");
+        std::fs::create_dir(&target).expect("dir");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        assert!(ensure_private_dir(&link).is_err(), "a symlink is refused");
+
+        let file = root.path().join("file");
+        std::fs::write(&file, "").expect("file");
+        assert!(ensure_private_dir(&file).is_err(), "a file is refused");
+        assert!(
+            large_prompt_file(true, &link, &"x".repeat(PROMPT_ARGV_LIMIT_BYTES + 1)).is_err(),
+            "no prompt is written into a planted directory"
+        );
+        assert_eq!(std::fs::read_dir(&target).expect("read").count(), 0);
+    }
+
+    /// A reviewer launched under its task's launch envelope sees its own
+    /// agent's credentials and none of the operator's others — the guarantee
+    /// `ah review` gave each reviewer it launched itself, kept now that the
+    /// daemon launches them. Checked on a real child process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_envelope_launch_scrubs_credentials_unrelated_to_its_agent() {
+        let mut log =
+            crate::sub_session_workspace::tests::TestLog::new("envelope-credential-scrub");
+        let mut configured = vec![("XAI_API_KEY".to_string(), "configured-override".to_string())];
+        let plan = crate::sub_session_workspace::SubSessionLaunchPlan {
+            args: vec!["__enable_sandbox".to_string()],
+            env: Vec::new(),
+        };
+        assert_eq!(
+            envelope_launch(None, AgentSoftware::Gemini.cli_arg(), &mut configured),
+            EnvelopeLaunch::default(),
+            "no envelope, no scrub"
+        );
+        let scrub = envelope_launch(
+            Some(&plan),
+            AgentSoftware::Gemini.cli_arg(),
+            &mut configured,
+        )
+        .env_remove;
+        log.record(format!("scrub list: {scrub:?}"));
+        assert!(!scrub.iter().any(|name| name == "GEMINI_API_KEY" || name == "GOOGLE_API_KEY"));
+        assert!(
+            !scrub.iter().any(|name| name == "XAI_API_KEY"),
+            "an explicit setting wins"
+        );
+
+        let mut command = tokio::process::Command::new("sh");
+        command.args([
+            "-c",
+            "printf '%s\\n%s\\n%s\\n%s\\n%s\\n%s\\n' \"${GEMINI_API_KEY:-}\" \"${GOOGLE_API_KEY:-}\" \
+             \"${OPENAI_API_KEY:-}\" \"${GITHUB_TOKEN:-}\" \"${ANTHROPIC_API_KEY:-}\" \"${PATH:+path}\"",
+        ]);
+        command.env("GEMINI_API_KEY", "gemini-selected");
+        command.env("GOOGLE_API_KEY", "google-selected");
+        command.env("OPENAI_API_KEY", "openai-unrelated");
+        command.env("GITHUB_TOKEN", "github-unrelated");
+        command.env("ANTHROPIC_API_KEY", "anthropic-unrelated");
+        for name in &scrub {
+            command.env_remove(name);
+        }
+        let output = command.output().await.expect("run child");
+        let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+        log.record(format!("child saw: {stdout:?}"));
+        assert!(output.status.success());
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            ["gemini-selected", "google-selected", "", "", "", "path"]
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
@@ -10421,6 +11109,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -10547,6 +11236,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -10736,6 +11426,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -10933,6 +11624,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -11042,6 +11734,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
         let cleanup_launcher = RecordingCleanupImageLauncher::new();
@@ -11583,6 +12276,308 @@ mod tests {
         Ok(())
     }
 
+    /// The launch envelope a task declared is read off the TASK ROW every time
+    /// one of its sessions launches, so a daemon restart cannot turn
+    /// "sandbox on" into the launcher defaults — and it applies to every
+    /// session of the task, slot or not. A session whose slot its task cannot
+    /// honour is refused rather than launched with defaults.
+    #[tokio::test]
+    async fn a_tasks_stored_launch_envelope_governs_every_session_across_a_restart()
+    -> anyhow::Result<()> {
+        let mut log =
+            crate::sub_session_workspace::tests::TestLog::new("stored-launch-envelope-restart");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let tenant = TenantContext::default();
+        let tasks = TaskStore::for_database(db.as_ref(), &tenant);
+        let enveloped = TaskId("enveloped-task".to_string());
+        let plain = TaskId("plain-task".to_string());
+        for id in [&enveloped, &plain] {
+            tasks
+                .create(&ah_local_db::CreateTaskParams {
+                    id: Some(id.clone()),
+                    prompt: "a workflow task".to_string(),
+                    workspace_path: Some("/repo".to_string()),
+                    created_by_user_id: None,
+                })
+                .await?;
+        }
+        tasks
+            .set_sub_session_launch(
+                &enveloped,
+                &serde_json::json!({
+                    "sandbox": true,
+                    "homeIsolation": "isolated",
+                    "slots": { "security": { "account": "work" } },
+                    "supervisor": { "sessionId": "ses_parent" },
+                }),
+            )
+            .await?;
+
+        // Sessions of each task: no slot, a declared slot, an undeclared slot.
+        let template = store.create_session(&make_request()).await?.pop().expect("template");
+        let template = store.get_session(&template).await?.expect("template session");
+        let session_in = |task: &TaskId, slot: Option<&str>| {
+            let mut internal = template.clone();
+            internal.session.id = uuid::Uuid::new_v4().to_string();
+            if let Some(slot) = slot {
+                internal.session.task.labels.insert(
+                    crate::sub_session_workspace::LAUNCH_SLOT_LABEL.to_string(),
+                    slot.to_string(),
+                );
+            }
+            (internal, task.0.clone())
+        };
+        let cases = [
+            session_in(&enveloped, None),
+            session_in(&enveloped, Some("security")),
+            session_in(&enveloped, Some("undeclared")),
+            session_in(&plain, None),
+            session_in(&plain, Some("security")),
+        ];
+        for (internal, task_id) in &cases {
+            store.insert_session(internal.clone(), Some(task_id.clone()), None).await?;
+        }
+
+        // A restarted daemon: a fresh store and executor over the same database.
+        let restarted_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let restarted = TaskExecutor::new(Arc::clone(&db), restarted_store, None);
+        let mut outcomes = Vec::new();
+        for (internal, _) in &cases {
+            let outcome = restarted.task_launch_context(&internal.session).await;
+            log.record(format!("{:?} -> {outcome:?}", internal.session.task.labels));
+            outcomes.push(outcome);
+        }
+        let plan = |index: usize| {
+            outcomes[index]
+                .as_ref()
+                .expect("a launchable session")
+                .plan
+                .clone()
+                .expect("an enveloped session has a plan")
+        };
+        let no_slot = plan(0);
+        assert!(no_slot.args.iter().any(|arg| arg == "__enable_sandbox"));
+        assert!(no_slot.args.windows(2).any(|pair| pair == ["--home-isolation", "isolated"]));
+        assert_eq!(
+            no_slot.env,
+            vec![(
+                "AH_SUPERVISOR_SESSION_ID".to_string(),
+                "ses_parent".to_string()
+            )]
+        );
+        let slotted = plan(1);
+        assert!(slotted.args.windows(2).any(|pair| pair == ["--account", "work"]));
+        assert!(slotted.args.iter().any(|arg| arg == "__enable_sandbox"));
+        assert!(outcomes[2].is_err(), "an undeclared slot is refused");
+        let plain_context = outcomes[3].as_ref().expect("a plain session launches");
+        assert!(plain_context.plan.is_none());
+        assert_eq!(plain_context.task_workspace.as_deref(), Some("/repo"));
+        assert!(
+            outcomes[4].is_err(),
+            "a slot whose task has no envelope is refused, not launched with defaults"
+        );
+        Ok(())
+    }
+
+    /// A session the executor claims in the create window — published to the
+    /// store's cache, its durable row not yet written, which is the order
+    /// `insert_session_for_team` publishes them in — still launches under its
+    /// task's envelope.
+    ///
+    /// Reading the task only off the row found none in that window, so a
+    /// reviewer naming its launch slot was refused at random with "the session
+    /// names launch slot …, but its task has no launch envelope" (seen as an
+    /// intermittent `review-conformance` failure: "architecture's session …
+    /// ended (failed) before its workspace was ready"), and a session naming no
+    /// slot would have launched with the launcher defaults.
+    #[tokio::test]
+    async fn a_session_claimed_before_its_row_is_written_launches_under_its_tasks_envelope()
+    -> anyhow::Result<()> {
+        let mut log =
+            crate::sub_session_workspace::tests::TestLog::new("launch-envelope-create-window");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let tenant = TenantContext::default();
+        let tasks = TaskStore::for_database(db.as_ref(), &tenant);
+        let task = TaskId("create-window-task".to_string());
+        tasks
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(task.clone()),
+                prompt: "a workflow task".to_string(),
+                workspace_path: Some("/repo".to_string()),
+                created_by_user_id: None,
+            })
+            .await?;
+        tasks
+            .set_sub_session_launch(
+                &task,
+                &serde_json::json!({
+                    "sandbox": true,
+                    "slots": { "architecture": { "account": "work" } },
+                }),
+            )
+            .await?;
+
+        let template = store.create_session(&make_request()).await?.pop().expect("template");
+        let template = store.get_session(&template).await?.expect("template session");
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        for slot in [Some("architecture"), None] {
+            let mut internal = template.clone();
+            internal.session.id = uuid::Uuid::new_v4().to_string();
+            if let Some(slot) = slot {
+                internal.session.task.labels.insert(
+                    crate::sub_session_workspace::LAUNCH_SLOT_LABEL.to_string(),
+                    slot.to_string(),
+                );
+            }
+            // The cache half of the create, and not the row: exactly what the
+            // executor's poll can observe between the two.
+            store.cache_persisted_session(internal.clone(), Some(task.0.clone())).await?;
+            assert!(
+                DbSessionStore::for_database(db.as_ref(), &tenant)
+                    .get(&internal.session.id)
+                    .await?
+                    .is_none(),
+                "the fixture must model the window in which the row does not exist yet"
+            );
+
+            let outcome = executor.task_launch_context(&internal.session).await;
+            log.record(format!("slot {slot:?} -> {outcome:?}"));
+            let context = outcome.unwrap_or_else(|error| {
+                panic!(
+                    "a session of an enveloped task, slot {slot:?}, was refused in the create \
+                     window: {error:#}"
+                )
+            });
+            let plan = context.plan.unwrap_or_else(|| {
+                panic!("slot {slot:?}: the task's envelope was not applied (launcher defaults)")
+            });
+            assert!(
+                plan.args.iter().any(|arg| arg == "__enable_sandbox"),
+                "slot {slot:?}: the task's sandbox was not applied: {:?}",
+                plan.args
+            );
+            if slot.is_some() {
+                assert!(
+                    plan.args.windows(2).any(|pair| pair == ["--account", "work"]),
+                    "the declared slot's account was not applied: {:?}",
+                    plan.args
+                );
+            }
+            assert_eq!(context.task_workspace.as_deref(), Some("/repo"));
+        }
+        Ok(())
+    }
+
+    /// A dormant-session relaunch is a launch: a session of a task with a
+    /// stored launch envelope is relaunched with the envelope's flags for its
+    /// slot (before the `--` that hands the rest to the native agent), its
+    /// supervisor channel, and the credential scrub — exactly as its first
+    /// launch — and an envelope the task no longer has, or a slot it does not
+    /// declare, refuses the relaunch instead of falling back to the defaults.
+    #[tokio::test]
+    async fn a_resumed_session_relaunches_under_its_tasks_stored_launch_envelope()
+    -> anyhow::Result<()> {
+        let mut log = crate::sub_session_workspace::tests::TestLog::new("resumed-launch-envelope");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let tenant = TenantContext::default();
+        let tasks = TaskStore::for_database(db.as_ref(), &tenant);
+        let enveloped = TaskId("resumed-enveloped-task".to_string());
+        let plain = TaskId("resumed-plain-task".to_string());
+        for id in [&enveloped, &plain] {
+            tasks
+                .create(&ah_local_db::CreateTaskParams {
+                    id: Some(id.clone()),
+                    prompt: "a workflow task".to_string(),
+                    workspace_path: Some("/repo".to_string()),
+                    created_by_user_id: None,
+                })
+                .await?;
+        }
+        tasks
+            .set_sub_session_launch(
+                &enveloped,
+                &serde_json::json!({
+                    "sandbox": true,
+                    "homeIsolation": "isolated",
+                    "slots": { "security": { "account": "work" } },
+                    "supervisor": { "sessionId": "ses_parent" },
+                }),
+            )
+            .await?;
+        let template = store.create_session(&make_request()).await?.pop().expect("template");
+        let template = store.get_session(&template).await?.expect("template session");
+        let insert = async |task: &TaskId, slot: Option<&str>| -> anyhow::Result<String> {
+            let mut internal = template.clone();
+            internal.session.id = uuid::Uuid::new_v4().to_string();
+            if let Some(slot) = slot {
+                internal.session.task.labels.insert(
+                    crate::sub_session_workspace::LAUNCH_SLOT_LABEL.to_string(),
+                    slot.to_string(),
+                );
+            }
+            let id = internal.session.id.clone();
+            store.insert_session(internal, Some(task.0.clone()), None).await?;
+            Ok(id)
+        };
+        let reviewer = insert(&enveloped, Some("security")).await?;
+        let undeclared = insert(&enveloped, Some("undeclared")).await?;
+        let orphaned_slot = insert(&plain, Some("security")).await?;
+        let plain_session = insert(&plain, None).await?;
+
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        let config = ah_core::AgentLaunchConfig::new_for_fork(
+            AgentType::Gemini,
+            "/workspace/resumed".into(),
+            "/workspace/resumed/.gemini/session.json".into(),
+        );
+
+        let inputs = executor.resumed_launch_inputs(&reviewer, &config).await?;
+        log.record(format!("{inputs:?}"));
+        assert_eq!(inputs.agent_type, "gemini");
+        let separator = inputs
+            .extra_cli_args
+            .iter()
+            .position(|arg| arg == "--")
+            .expect("the native arguments follow a `--`");
+        let launcher = &inputs.extra_cli_args[..separator];
+        assert!(
+            launcher.iter().any(|arg| arg == "__enable_sandbox"),
+            "{launcher:?}"
+        );
+        assert!(launcher.windows(2).any(|pair| pair == ["--home-isolation", "isolated"]));
+        assert!(launcher.windows(2).any(|pair| pair == ["--account", "work"]));
+        assert!(inputs.env_vars.contains(&(
+            "AH_SUPERVISOR_SESSION_ID".to_string(),
+            "ses_parent".to_string()
+        )));
+        for unrelated in ["OPENAI_API_KEY", "GITHUB_TOKEN", "ANTHROPIC_API_KEY"] {
+            assert!(
+                inputs.env_remove.iter().any(|name| name == unrelated),
+                "a relaunched gemini session must not see {unrelated}: {:?}",
+                inputs.env_remove
+            );
+        }
+        assert!(!inputs.env_remove.iter().any(|name| name == "GEMINI_API_KEY"));
+
+        for refused in [&undeclared, &orphaned_slot] {
+            let outcome = executor.resumed_launch_inputs(refused, &config).await;
+            log.record(format!("{refused} -> {outcome:?}"));
+            assert!(
+                outcome.is_err(),
+                "a relaunch the task cannot honour is refused"
+            );
+        }
+
+        // No envelope: the relaunch is exactly what it always was.
+        let inputs = executor.resumed_launch_inputs(&plain_session, &config).await?;
+        assert_eq!(inputs.extra_cli_args, resumed_agent_cli_args(&config));
+        assert!(inputs.env_remove.is_empty());
+        Ok(())
+    }
+
     fn make_request() -> CreateTaskRequest {
         CreateTaskRequest {
             budget: None,
@@ -11636,6 +12631,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         }
     }
 
@@ -14742,6 +15738,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         };
 
         // Create a session (mimicking what the REST handler does).
@@ -14952,6 +15949,7 @@ mod tests {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         }
     }
 
@@ -16284,7 +17282,45 @@ mod tests {
             &server_default_session,
             &target_workspace_identity,
             None,
+            false,
         )?;
+        // This daemon's own launch/workspace record never crosses the hop, and
+        // a session under its task's launch envelope is not delegated at all:
+        // the target has no copy of the envelope and would launch it with the
+        // launcher defaults.
+        let mut enveloped = internal.session.clone();
+        enveloped.task.labels.insert(
+            crate::sub_session_workspace::LAUNCH_SLOT_LABEL.to_string(),
+            "security".to_string(),
+        );
+        enveloped.task.labels.insert(
+            crate::sub_session_workspace::WORKSPACE_CLEANUP_TOKEN_LABEL.to_string(),
+            "token".to_string(),
+        );
+        let forwarded = remote_rest_create_task_request_for_session(
+            &enveloped,
+            &target_workspace_identity,
+            None,
+            false,
+        )?;
+        assert!(
+            !forwarded
+                .labels
+                .keys()
+                .any(|key| crate::sub_session_workspace::is_server_owned_launch_label(key)),
+            "server-owned labels must not be forwarded: {:?}",
+            forwarded.labels
+        );
+        assert!(
+            remote_rest_create_task_request_for_session(
+                &enveloped,
+                &target_workspace_identity,
+                None,
+                true
+            )
+            .is_err(),
+            "a session under a launch envelope must not be delegated"
+        );
         assert!(
             server_default_delegation.llm_provider.is_none(),
             "server-owned placeholder provenance must not cross a public REST hop; the target server injects its own operator default"

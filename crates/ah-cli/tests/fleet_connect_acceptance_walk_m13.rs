@@ -434,7 +434,15 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
     // Asserted against the data the tray renders from rather than the tray
     // itself: M8 covers the rendering, and driving a GUI here would test the
     // toolkit, not the composition.
-    let a_fleet = host_a.run_ah(&["executor", "list", "--json"], &mut log)?;
+    // Against the PLATFORM server, not host A's own daemon. The harness clears
+    // `AH_REST_BASE_URL` from the user host, so an unqualified `executor list`
+    // queries the per-user daemon on loopback — a different process with its
+    // own empty host registry — and reports an empty fleet while the platform
+    // has both machines. Same trap as the task step above.
+    let a_fleet = host_a.run_ah(
+        &["executor", "list", "--json", "--remote-server", &server_url],
+        &mut log,
+    )?;
     step!(
         log,
         "A's fleet view reports both machines",
@@ -483,12 +491,32 @@ async fn e2e_fleet_connect_acceptance_walk() -> Result<()> {
         logout.stderr
     );
 
-    let remaining = wait_for_gateway_count(&db, 1, FLEET_TIMEOUT, &log).await?;
+    // "Removed from the fleet" means the gateway is RELEASED, not that the row
+    // is deleted. `executor_gateways` keeps a row per known executor and
+    // `owner_node` is the membership signal — M2's logout test polls exactly
+    // this (`SELECT owner_node ... WHERE executor_id = ?`, waiting for NULL).
+    // Asserting the row count drops instead waits forever: this walk did, for
+    // 180 seconds, against a server that had already done the right thing.
+    let deadline = std::time::Instant::now() + FLEET_TIMEOUT;
+    let mut released = false;
+    while std::time::Instant::now() < deadline {
+        let rows = harness::all_gateways(&db).await?;
+        if rows
+            .iter()
+            .find(|g| g.executor_id == before)
+            .is_none_or(|row| row.owner_node.is_none())
+        {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let remaining = harness::all_gateways(&db).await?;
     step!(
         log,
         "B leaves the fleet on logout",
-        !remaining.iter().any(|g| g.executor_id == before),
-        "signing out must remove the machine, but its gateway remains: {remaining:?}"
+        released,
+        "signing out must release the machine's gateway, but it is still owned: {remaining:?}"
     );
 
     // ---------------------------------------------------------------------

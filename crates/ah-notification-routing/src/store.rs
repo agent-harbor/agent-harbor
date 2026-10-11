@@ -195,13 +195,25 @@ const MIGRATION_STATE_SQL: &str = r#"
         )
 "#;
 
-const MIGRATION_LOCK_SQL: &str = r#"
+/// Whether the migration lock table exists — probed before the migration
+/// transaction opens. See [`NotificationStore::run_migrations`].
+const MIGRATION_LOCK_TABLE_EXISTS_SQL: &str = "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+     WHERE type = 'table' AND name = 'ah_notification_migration_lock')";
+
+/// The table the migration lock row lives in. Run inside the migration
+/// transaction only when the table is absent, where it is a write.
+const MIGRATION_LOCK_TABLE_SQL: &str = r#"
     CREATE TABLE IF NOT EXISTS ah_notification_migration_lock (
         id INTEGER PRIMARY KEY CHECK (id = 1)
-    );
+    )
+"#;
+
+/// The migration transaction's first statement: a write, so the transaction
+/// takes SQLite's writer lock before it has read anything.
+const MIGRATION_LOCK_SQL: &str = r#"
     INSERT INTO ah_notification_migration_lock (id)
     VALUES (1)
-    ON CONFLICT(id) DO UPDATE SET id = excluded.id;
+    ON CONFLICT(id) DO UPDATE SET id = excluded.id
 "#;
 
 const NOTIFICATION_COLUMNS: &[&str] = &[
@@ -547,10 +559,36 @@ impl NotificationStore {
     pub async fn run_migrations(&self) -> Result<(), StoreError> {
         use sqlx::Executor;
 
+        // The lock table is created INSIDE the transaction only when it does
+        // not exist yet. It must not otherwise be the transaction's first
+        // statement: on a database where the table already exists — every
+        // database after its first open, and in particular the daemon's own
+        // ledger, which CLI producers open while the daemon writes to it —
+        // `CREATE TABLE IF NOT EXISTS` only READS the schema, so the
+        // transaction would begin with a read snapshot and have to promote it
+        // for the `INSERT` below. SQLite refuses that promotion immediately
+        // while another connection holds the writer lock (or has committed
+        // since the snapshot), WITHOUT consulting the busy handler
+        // (<https://www.sqlite.org/isolation.html>): a producer opening its
+        // store under a busy daemon failed with "database is locked" well
+        // inside its busy timeout, and published nothing. Where the table is
+        // absent the `CREATE` is itself a write, so either way the
+        // transaction's first statement takes the writer lock through the busy
+        // handler. (The probe runs outside the transaction and writes nothing,
+        // so a refused migration still leaves the database untouched.)
+        let lock_table_exists: bool = sqlx::query_scalar(MIGRATION_LOCK_TABLE_EXISTS_SQL)
+            .fetch_one(&self.pool)
+            .await?;
+
         let mut tx = self.pool.begin().await?;
-        // Take the SQLite write reservation before inspecting the schema. A
+        if !lock_table_exists {
+            tx.execute(MIGRATION_LOCK_TABLE_SQL).await?;
+        }
+        // Take the SQLite write reservation before inspecting the schema: the
+        // transaction's first statement is a write, so it acquires the writer
+        // lock through the busy handler, before any read snapshot exists. A
         // deferred transaction that reads first would let concurrent server
-        // startups both observe the empty state; the loser would then fail
+        // startups both observe the empty state, and the loser would fail
         // immediately when upgrading its read lock instead of honoring the
         // configured busy timeout. Keeping this write inside an ordinary SQLx
         // transaction also preserves cancellation-safe rollback.

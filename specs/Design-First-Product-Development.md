@@ -46,7 +46,15 @@ after the pipeline and names one tool:
 Early _milestones_ is late. By then Phase 1 research has run, the catalog has been
 refined, and the user has prioritized it in Phase 4 — all of it conditioned on an
 untested premise. This specification moves the first mockup ahead of Phase 4 and
-runs it concurrently with Phase 1.
+runs it concurrently with Phase 1, and Long-Horizon-Task-Execution's phase
+ordering is amended to match (§ "Research & Feature Discovery" → "The first
+mockup"). The Storybook mockups of later milestones stay where they were: they
+are the second stage below, not the first. `ah exec design-first` runs the
+amended order: one research session per Phase 1 facet and the first-mockup
+session are launched together, the mockup is put to the user the moment it
+exists, Phase 4 prioritization is asked only after it, and the Phase 5 plan is
+refused unless it stands up the durable design workspace whose first stories
+are the agreed mockup.
 
 It also separates two things that passage conflates: the medium for asking early
 questions, and the place long-term design work lives.
@@ -106,6 +114,42 @@ The consequence that matters is about _research_, not about documents:
 
 - **An answer reshapes the remaining research.** A reply that rules out a whole
   direction should cancel the sessions exploring it, not merely be recorded.
+
+### How a speculation runs
+
+The question is an `options` feedback request whose options are the candidate
+answers; `ah exec speculate` raises one (`--question` with an `--answer
+<id>=<label>` per candidate) or explores one already pending (`--feedback <id>`).
+
+1. **The speculation is recorded on the request.** The request carries the set
+   of candidate answers under exploration and the session exploring each
+   ([Agent-Feedback.md](Agent-Feedback.md) § "Speculative exploration"),
+   written before the first branch launches and after every change. It is a
+   fact a reader GETs, not something implicit in which sessions happen to be
+   running — which would be unreadable the moment one of them exits.
+2. **Each candidate answer is researched in a workspace of its own.** Branches
+   explore answers that exclude one another, so they must not see each other's
+   edits; each sub-session asks for its own working copy (`--working-copy`,
+   isolated by default), which the daemon provisions and holds.
+3. **Speculation is bounded.** Branches are cheap, not free: each holds a
+   workspace until it is pruned or kept. At most `--max-concurrent` candidate
+   answers (default 4, at most 64) hold a branch at once; the excess is queued,
+   recorded as `queued`, and launched only if the answer keeps it.
+4. **The answer prunes.** Every session exploring an excluded answer is
+   cancelled through the daemon, which stops its agent and releases its
+   workspace — a branch whose turn has already ended still holds its workspace
+   until then, so it is cancelled too. A queued excluded answer is never
+   launched. A cancellation the daemon refuses is a failure, and the record is
+   not written to claim the branch pruned.
+5. **The answer re-aims what survives.** A kept direction's research is driven
+   on with a narrowed brief naming what the user chose, what they ruled out,
+   and their comment. A speculative session is one agent turn, so the narrowed
+   brief is the next turn of the same work: a continuation of the kept session
+   (`continuesFrom`) that runs in the workspace that session holds
+   (`workingCopy: "inherit"`) once its turn has ended, and takes over holding
+   it. A kept answer that was still queued starts on the narrowed brief
+   directly. The record names each continuation (`continuationId`).
+6. **A withdrawn or expired question prunes everything.**
 
 The feature map itself is a **living document**, so when it first lands does not
 matter. It may be created downstream of the feedback or created earlier and edited
@@ -169,6 +213,20 @@ mockup, not a precise rendering of the existing product**, and that differences
 from the real screens are artifacts of the mockup rather than proposed changes.
 This is a requirement of the artifact, not a courtesy: without it the feedback the
 user gives is about the wrong thing.
+
+So it is enforced on the artifact rather than requested of its author
+([Agent-Feedback.md](Agent-Feedback.md) § "Derived mockups"). A derived mockup's
+attachment is marked `derived`, and the marker's only content is the disclaimer,
+whose text the contract fixes — it states both halves, and no request can carry
+a version that drops one. A mockup that names the capture it was built from
+(`sourceCapture`) is derived by definition and carries the marker whether or not
+the agent set it. The marker without its disclaimer is refused when the request
+is created, and refused again by the shared renderer every surface draws through,
+so neither the server nor any one surface is the last line of defence. The
+disclaimer is shown, impossible to miss, wherever the request appears: on the mockup in
+the WebUI and the Agent Harbor app, under the question in the editor
+extensions' feedback banner, on the tray's menu and in its notification, and in
+the message a chat channel receives.
 
 ## Delivery, and why it must be sophisticated
 
@@ -248,6 +306,18 @@ Already specified and built out:
   variant comparison ([Agent-Feedback.md](Agent-Feedback.md) § "Annotations").
 - Channel symmetry and capability modelling, the launcher and tray included
   ([Communication-Channels.md](Communication-Channels.md) § "Channel Symmetry").
+- The disclaimer as an enforced property of a derived mockup: one field pair on
+  the wire, implied by `sourceCapture`, refused at creation and at render, and
+  shown on every surface ([Agent-Feedback.md](Agent-Feedback.md) § "Derived
+  mockups").
+- Speculative research that explores every candidate answer and prunes on
+  reply: the exploration recorded on the request, a workspace per branch,
+  the concurrency bound with the excess queued, pruning by cancellation through
+  the daemon, and kept directions continued under the narrowed brief (§ "How a
+  speculation runs"; `ah exec speculate`).
+- The first mockup concurrent with Phase 1 and ahead of Phase 4, with the later
+  Storybook mockups kept ([Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)
+  § "The first mockup"; `ah exec design-first`).
 - Component-isolation workspaces as a choice among equivalents
   (`ah-lib/guides/Visual-Design-Iteration.md` § "Component Isolation for Visual
   Testing"), and mockups in later milestones
@@ -255,14 +325,8 @@ Already specified and built out:
 - The tray icon, and channel capability reporting via `capabilities()`
   ([Communication-Channels.md](Communication-Channels.md)).
 
-Not specified anywhere, and therefore the work this design still requires:
-
-1. **The disclaimer as an enforced property** of a derived mockup rather than a
-   habit of whoever wrote it.
-2. **Speculative research that prunes.** Nothing expresses "explore all four
-   answers now and cancel three when the user replies".
-
-The delivery plan for the whole design, including what has landed, is
+Nothing this design requires remains unspecified. The delivery plan, and the
+record of how each piece landed, is
 `milestones/2026-10-01-design-first-product-development.milestones.org`.
 
 ## Cross-references

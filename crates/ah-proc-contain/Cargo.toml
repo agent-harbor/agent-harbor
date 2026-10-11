@@ -58,3 +58,8 @@ windows-sys = { version = "0.60", features = [
   "Win32_System_Threading",
   "Win32_UI_Shell",
 ] }
+
+# Windows tests commit memory into a contained process (`VirtualAllocEx`) to
+# prove the Job memory limit is enforced; the feature is test-only.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.60", features = ["Win32_System_Memory"] }

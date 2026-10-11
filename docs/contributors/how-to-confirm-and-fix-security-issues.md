@@ -174,12 +174,12 @@ records reviewer workspaces, cleanup tokens, report locations, and status files.
 
 ## Monitor Review Sessions
 
-`ah review` launches direct foreground agents through the same path as
-`ah codex`, `ah claude`, and the other agent commands. Foreground launchers
-auto-start the local daemon when needed and stream durable session events to it.
-`ah session` commands use an explicitly configured remote REST target when
-present. Without one, they discover or auto-start the local daemon before
-inspecting sessions.
+`ah review` runs as a workflow task on the local daemon (starting it when
+needed), and every reviewer is a session of that task: the daemon launches it
+through the same `ah codex`, `ah claude`, … launcher an operator would type, and
+records its events durably. `ah session` commands use an explicitly configured
+remote REST target when present. Without one, they discover or auto-start the
+local daemon before inspecting sessions.
 
 Use the CLI to verify that review sessions are visible outside the multiplexer:
 

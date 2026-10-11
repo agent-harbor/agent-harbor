@@ -347,11 +347,26 @@ impl TelegramChannel {
 }
 
 /// Map a Bot API failure onto the channel error vocabulary.
+///
+/// A transport failure (including a response that is not the Bot API's JSON,
+/// which is what a gateway in front of it returns when it is down), an HTTP
+/// 5xx and HTTP 429 (flood control, "retry after") are
+/// [`ChannelError::Unavailable`]: the same call may succeed later. Any other
+/// Bot API refusal -- a 400 such as "message to delete not found" or "message
+/// can't be deleted", a 403 from a chat that blocked the bot -- repeats on
+/// every attempt. See <https://core.telegram.org/bots/api#making-requests>
+/// and <https://core.telegram.org/bots/faq#my-bot-is-hitting-limits-how-do-i-avoid-this>.
 fn telegram_error_to_channel_error(operation: &str, error: TelegramApiError) -> ChannelError {
     match error {
         TelegramApiError::Http(err) => {
-            ChannelError::DeliveryFailed(format!("Telegram HTTP ({operation}): {err}"))
+            ChannelError::Unavailable(format!("Telegram HTTP ({operation}): {err}"))
         }
+        TelegramApiError::BotApi {
+            status,
+            description,
+        } if status == 429 || (500..=599).contains(&status) => ChannelError::Unavailable(format!(
+            "Telegram API returned {status} ({operation}): {description}"
+        )),
         TelegramApiError::BotApi {
             status,
             description,
@@ -483,6 +498,38 @@ mod tests {
 
     fn telegram(chat_id: &str) -> TelegramChannel {
         TelegramChannel::from_api(Arc::new(MockTelegramApiClient::new()), chat_id.to_string())
+    }
+
+    /// A retraction that failed because Telegram was briefly unreachable is
+    /// retried by the feedback recovery sweep; one Telegram refused for good
+    /// is not. Fails if a 5xx, a flood-control 429 or a transport error is
+    /// classified as final, or a 400/403 as worth retrying.
+    #[test]
+    fn telegram_outages_are_transient_and_refusals_are_not() {
+        let bot_api = |status| TelegramApiError::BotApi {
+            status,
+            description: "test".to_string(),
+        };
+        for transient in [
+            TelegramApiError::Http("connection reset".to_string()),
+            bot_api(429),
+            bot_api(500),
+            bot_api(502),
+            bot_api(503),
+        ] {
+            let error = telegram_error_to_channel_error("delete", transient);
+            assert!(error.is_transient(), "{error}");
+        }
+        for permanent in [
+            bot_api(400),
+            bot_api(403),
+            bot_api(0),
+            TelegramApiError::Invalid("bad base url".to_string()),
+            TelegramApiError::Conflict("other poller".to_string()),
+        ] {
+            let error = telegram_error_to_channel_error("delete", permanent);
+            assert!(!error.is_transient(), "{error}");
+        }
     }
 
     #[test]

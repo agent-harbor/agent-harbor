@@ -802,45 +802,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ah-admin-api"
-version = "0.6.5"
-dependencies = [
- "ah-domain-types",
- "ah-local-db",
- "ah-migrate",
- "ah-platform-api",
- "anyhow",
- "argon2",
- "async-trait",
- "axum 0.7.9",
- "base64 0.22.1",
- "chrono",
- "clap",
- "hex",
- "http 1.4.2",
- "http-body-util",
- "hyper 1.10.1",
- "lazy_static",
- "rand 0.8.6",
- "regex",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "sqlx",
- "tempfile",
- "thiserror 1.0.69",
- "tokio",
- "tower",
- "tracing",
- "tracing-subscriber",
- "url",
- "utoipa 4.2.3",
- "utoipa-swagger-ui 7.1.0",
- "uuid",
- "validator 0.20.0",
-]
-
-[[package]]
 name = "ah-agents"
 version = "0.6.5"
 dependencies = [
@@ -1552,7 +1513,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml 0.8.2",
- "utoipa 5.5.0",
+ "utoipa",
 ]
 
 [[package]]
@@ -1715,6 +1676,7 @@ dependencies = [
  "fs2",
  "jsonschema 0.17.1",
  "libc",
+ "mail-parser",
  "password-hash",
  "rand 0.8.6",
  "regex",
@@ -1853,7 +1815,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "utoipa 5.5.0",
+ "utoipa",
  "validator 0.18.1",
 ]
 
@@ -2221,7 +2183,7 @@ dependencies = [
 
 [[package]]
 name = "ah-hosted-catalog"
-version = "0.6.4"
+version = "0.6.5"
 dependencies = [
  "thiserror 1.0.69",
 ]
@@ -2717,6 +2679,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-plugin-host"
+version = "0.6.5"
+dependencies = [
+ "ah-proc-contain",
+ "blake3",
+ "libc",
+ "serde",
+ "serde_json",
+ "sysinfo",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "toml 0.8.2",
+ "tracing",
+ "windows-sys 0.60.2",
+]
+
+[[package]]
 name = "ah-plugin-protocol"
 version = "0.6.5"
 dependencies = [
@@ -2943,10 +2924,11 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 1.0.69",
  "tokio",
  "url",
- "utoipa 5.5.0",
+ "utoipa",
  "uuid",
  "validator 0.18.1",
 ]
@@ -3144,8 +3126,8 @@ dependencies = [
  "ureq 2.12.1",
  "url",
  "urlencoding",
- "utoipa 5.5.0",
- "utoipa-swagger-ui 9.0.2",
+ "utoipa",
+ "utoipa-swagger-ui",
  "uuid",
  "validator 0.20.0",
  "which 6.0.3",
@@ -16876,6 +16858,7 @@ checksum = "f467a64a49620e41807016dc1d519ba0ebb9d1322f734853059f93b8c3f3d2bd"
 dependencies = [
  "const-field-offset",
  "i-slint-backend-selector",
+ "i-slint-backend-winit",
  "i-slint-core",
  "i-slint-core-macros",
  "num-traits",
@@ -19360,18 +19343,6 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "utoipa"
-version = "4.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5afb1a60e207dca502682537fefcfd9921e71d0b83e9576060f09abc6efab23"
-dependencies = [
- "indexmap 2.14.0",
- "serde",
- "serde_json",
- "utoipa-gen 4.3.1",
-]
-
-[[package]]
-name = "utoipa"
 version = "5.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8bde15df68e80b16c7d16b9616e80770ad158988daa56a27dccd1e55558b0160"
@@ -19379,21 +19350,7 @@ dependencies = [
  "indexmap 2.14.0",
  "serde",
  "serde_json",
- "utoipa-gen 5.5.0",
-]
-
-[[package]]
-name = "utoipa-gen"
-version = "4.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20c24e8ab68ff9ee746aad22d39b5535601e6416d1b0feeabf78be986a5c4392"
-dependencies = [
- "proc-macro-error",
- "proc-macro2",
- "quote",
- "regex",
- "syn 2.0.117",
- "uuid",
+ "utoipa-gen",
 ]
 
 [[package]]
@@ -19411,24 +19368,6 @@ dependencies = [
 
 [[package]]
 name = "utoipa-swagger-ui"
-version = "7.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "943e0ff606c6d57d410fd5663a4d7c074ab2c5f14ab903b9514565e59fa1189e"
-dependencies = [
- "axum 0.7.9",
- "mime_guess",
- "regex",
- "reqwest 0.12.28",
- "rust-embed",
- "serde",
- "serde_json",
- "url",
- "utoipa 4.2.3",
- "zip 1.1.4",
-]
-
-[[package]]
-name = "utoipa-swagger-ui"
 version = "9.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d047458f1b5b65237c2f6dc6db136945667f40a7668627b3490b9513a3d43a55"
@@ -19441,9 +19380,9 @@ dependencies = [
  "serde",
  "serde_json",
  "url",
- "utoipa 5.5.0",
+ "utoipa",
  "utoipa-swagger-ui-vendored",
- "zip 3.0.0",
+ "zip",
 ]
 
 [[package]]
@@ -21611,22 +21550,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
-]
-
-[[package]]
-name = "zip"
-version = "1.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cc23c04387f4da0374be4533ad1208cbb091d5c11d070dfef13676ad6497164"
-dependencies = [
- "arbitrary",
- "crc32fast",
- "crossbeam-utils",
- "displaydoc",
- "flate2",
- "indexmap 2.14.0",
- "num_enum",
- "thiserror 1.0.69",
 ]
 
 [[package]]

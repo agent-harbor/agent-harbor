@@ -11,6 +11,8 @@
 //! - GET /api/v1/tasks/{id}/feedback/{fid} - Get feedback request details
 //! - POST /api/v1/tasks/{id}/feedback/{fid}/respond - Submit response
 //! - DELETE /api/v1/tasks/{id}/feedback/{fid} - Withdraw request
+//! - PUT /api/v1/tasks/{id}/feedback/{fid}/exploration - Record the speculative
+//!   exploration of the request's candidate answers
 //! - GET /api/v1/tasks/{id}/feedback/{fid}/content - List feedback content
 //! - GET/PUT/DELETE /api/v1/tasks/{id}/feedback/{fid}/content/*path - Manage feedback content
 //! - GET /api/v1/feedback-client.js - Serve custom-form iframe helper
@@ -32,9 +34,9 @@ use ah_rest_api_contract::{
     CreateFeedbackRequest, CreateFeedbackResponse, FeedbackAttachment, FeedbackContentFile,
     FeedbackContentListResponse, FeedbackContentPutResponse, FeedbackDeliveryFeed,
     FeedbackDeliveryFeedItem, FeedbackDeliveryFeedQuery, FeedbackDeliveryState,
-    FeedbackFilterQuery, FeedbackLinks, FeedbackListResponse, FeedbackResponse, FeedbackType,
-    RespondToFeedbackRequest, RespondToFeedbackResponse, SessionEvent, SessionLogLevel,
-    WithdrawFeedbackResponse,
+    FeedbackExploration, FeedbackFilterQuery, FeedbackLinks, FeedbackListResponse,
+    FeedbackResponse, FeedbackType, RespondToFeedbackRequest, RespondToFeedbackResponse,
+    SessionEvent, SessionLogLevel, WithdrawFeedbackResponse,
 };
 use axum::{
     Extension, Json,
@@ -137,7 +139,7 @@ pub(crate) fn contract_to_db_feedback_type(
 }
 
 /// Convert db FeedbackType to contract FeedbackType
-fn db_to_contract_feedback_type(
+pub(crate) fn db_to_contract_feedback_type(
     ft: &ah_local_db::FeedbackType,
 ) -> ah_rest_api_contract::FeedbackType {
     match ft {
@@ -225,7 +227,21 @@ fn record_to_response(record: &FeedbackRequestRecord) -> FeedbackResponse {
         links,
         origin: crate::feedback_channels::recorded_origin(record),
         delivery: crate::feedback_channels::recorded_delivery(record),
+        exploration: recorded_exploration(record),
     }
+}
+
+/// The exploration stored on a request, read back as the wire type.
+///
+/// Every stored record was validated against the contract when it was
+/// written, so a row that no longer parses is a stored defect, not a client
+/// error; it is reported as absent rather than failing the whole read, the
+/// same way the other JSON columns of this row are read.
+fn recorded_exploration(record: &FeedbackRequestRecord) -> Option<FeedbackExploration> {
+    record
+        .exploration
+        .as_ref()
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
 }
 
 /// Parse a feedback ID string into a FeedbackRequestId.
@@ -1280,13 +1296,12 @@ pub async fn withdraw_feedback(
         )));
     }
 
-    let record = store.withdraw(fid).await?;
     // A stale announcement sends the user to a request that no longer exists:
-    // take it off whichever channel carried it.
-    let record = crate::feedback_channels::retract(
+    // take it off whichever channel carried it, recorded with the withdrawal.
+    let record = crate::feedback_channels::withdraw(
         &crate::feedback_channels::FeedbackDeliveryContext::from_state(&state),
         &tenant_ctx,
-        record,
+        existing,
     )
     .await?;
 
@@ -1296,6 +1311,118 @@ pub async fn withdraw_feedback(
         status: db_to_contract_status(&record.status),
         message: Some("Feedback request withdrawn successfully".to_string()),
     }))
+}
+
+/// Record the speculative exploration of a request's candidate answers.
+///
+/// PUT /api/v1/tasks/{id}/feedback/{fid}/exploration
+///
+/// The body is the whole [`FeedbackExploration`], which replaces the stored
+/// one. Every write is checked before anything is stored
+/// (`specs/Agent-Feedback.md` § "Speculative exploration"):
+///
+/// - against the request (`400`): only an `options` request is explorable,
+///   every explored answer is one of its options, and the record agrees with
+///   the request's lifecycle — nothing is `kept` while pending, an answered
+///   request keeps exactly the directions its response chose and prunes the
+///   rest, a withdrawn or expired one prunes everything;
+/// - against the stored record (`409`): answers are only ever added, pruning
+///   is final, and an answer keeps the session it was given; a concurrent
+///   update that changed the stored record in between is also `409`;
+/// - against the task (`400`): every session the record newly names belongs
+///   to this request's task in this tenant. A session already recorded is not
+///   re-checked once it is pruned, because cancelling it deleted its row —
+///   which is why the record exists.
+pub async fn put_feedback_exploration(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((task_id, feedback_id)): Path<(String, String)>,
+    Json(exploration): Json<FeedbackExploration>,
+) -> ServerResult<Json<FeedbackResponse>> {
+    let fid = parse_feedback_id(&feedback_id)?;
+    let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
+    let existing = store
+        .get(fid)
+        .await?
+        .ok_or_else(|| ServerError::FeedbackNotFound(feedback_id.clone()))?;
+    if existing.task_id != task_id {
+        return Err(ServerError::FeedbackNotFound(feedback_id));
+    }
+
+    let options = parse_record_options(&existing);
+    exploration
+        .validate_for_request(
+            db_to_contract_feedback_type(&existing.feedback_type),
+            options.as_deref(),
+            db_to_contract_status(&existing.status),
+            existing.response.as_ref(),
+        )
+        .map_err(ServerError::BadRequest)?;
+
+    let previous = match existing.exploration.as_ref() {
+        Some(value) => Some(serde_json::from_value::<FeedbackExploration>(value.clone()).map_err(
+            |error| {
+                ServerError::Internal(format!(
+                    "the stored exploration of feedback request {feedback_id} is unreadable: {error}"
+                ))
+            },
+        )?),
+        None => None,
+    };
+    if let Some(previous) = previous.as_ref() {
+        exploration.validate_successor_of(previous).map_err(ServerError::Conflict)?;
+    }
+
+    let to_verify = exploration.sessions_to_verify(previous.as_ref());
+    if !to_verify.is_empty() {
+        let task_sessions = task_session_ids(&state, &tenant_ctx, &task_id).await?;
+        if let Some(stranger) = to_verify.iter().find(|session| !task_sessions.contains(**session))
+        {
+            return Err(ServerError::BadRequest(format!(
+                "session '{stranger}' is not a session of task {task_id}; an exploration may only \
+                 name the task's own sessions"
+            )));
+        }
+    }
+
+    let value = serde_json::to_value(&exploration)
+        .map_err(|e| ServerError::Internal(format!("Failed to serialize exploration: {e}")))?;
+    let record = store
+        .set_exploration(fid, existing.exploration.as_ref(), &value)
+        .await?
+        .ok_or_else(|| {
+            ServerError::Conflict(format!(
+                "the exploration of feedback request {feedback_id} changed while this update was \
+                 being made; re-read it and apply the decision again"
+            ))
+        })?;
+    Ok(Json(record_to_response(&record)))
+}
+
+/// The ids of every session of `task_id` the tenant can see.
+async fn task_session_ids(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<std::collections::HashSet<String>> {
+    let sessions = state
+        .session_store
+        .list_sessions_for_tenant(
+            &ah_rest_api_contract::FilterQuery {
+                task_id: Some(task_id.to_string()),
+                // The whole list: membership must not depend on which page a
+                // session happens to sort onto.
+                per_page: Some(0),
+                ..ah_rest_api_contract::FilterQuery::default()
+            },
+            tenant_ctx.org_id().as_ref(),
+            false,
+        )
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!("failed to list the task's sessions: {err}"))
+        })?;
+    Ok(sessions.into_iter().map(|session| session.id).collect())
 }
 
 /// Default and maximum page sizes of a surface feed.
@@ -1354,6 +1481,7 @@ pub async fn list_feedback_deliveries(
                 question: record.question.clone(),
                 status: db_to_contract_status(&record.status),
                 delivery,
+                derived: crate::feedback_channels::recorded_derived_mockup(record),
             })
         })
         .collect();
@@ -1778,5 +1906,204 @@ mod tests {
         }
         let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant);
         assert!(store.list_by_task("no-such-task").await.expect("list").is_empty());
+    }
+
+    /// POST `body` to the feedback-creation route of a router that holds only
+    /// [`create_feedback_for_task`], exactly as the server mounts it, and
+    /// return the status and body. Going through the router rather than
+    /// calling the function keeps the handler's own request extraction in the
+    /// path, which is where a malformed body is refused.
+    async fn post_feedback(
+        state: &AppState,
+        tenant: &TenantContext,
+        task_id: &str,
+        body: serde_json::Value,
+    ) -> (axum::http::StatusCode, String) {
+        use tower::ServiceExt as _;
+        let router = axum::Router::new()
+            .route(
+                "/api/v1/tasks/:id/feedback",
+                axum::routing::post(create_feedback_for_task),
+            )
+            .layer(Extension(tenant.clone()))
+            .with_state(state.clone());
+        let response = router
+            .oneshot(
+                axum::http::Request::post(format!("/api/v1/tasks/{task_id}/feedback"))
+                    .header(axum::http::header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(body.to_string()))
+                    .expect("request"),
+            )
+            .await
+            .expect("router answers");
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.expect("body");
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// The handler rejects a feedback request whose attachment is marked
+    /// derived and carries no disclaimer, using the accepted case's
+    /// scaffolding plus that one field.
+    ///
+    /// The accepted request offers a mockup marked derived with its
+    /// disclaimer; it is created, stored, and read back and listed on the
+    /// tray's feed with the disclaimer. Each refused request is that same
+    /// body with one change to the marker -- the disclaimer removed, the
+    /// marker reduced to `true`, the disclaimer reworded so it drops a half,
+    /// or the disclaimer set beside the marker instead of in it -- and each
+    /// is refused at creation with the refusal naming the disclaimer, and
+    /// leaves no request behind. The forgetful case is covered too: a mockup
+    /// that names its source capture but no marker is accepted and stored
+    /// derived, disclaimer included. Fails if the check is advisory at
+    /// creation, which leaves every renderer to be the last line of defence.
+    ///
+    /// @tag agent-question
+    /// @tag ah-rest-server
+    /// @spec specs/Design-First-Product-Development.md
+    /// @spec specs/Agent-Feedback.md
+    #[tokio::test]
+    async fn test_creating_a_derived_request_without_the_disclaimer_is_refused() {
+        use ah_rest_api_contract::DERIVED_MOCKUP_DISCLAIMER;
+        use axum::http::StatusCode;
+
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-feedback-derived-refused-{}.log",
+            std::process::id()
+        ));
+        let mut log = String::new();
+        let (state, tenant) = origin_fixture().await;
+        const TASK: &str = "task-from-launcher";
+
+        let body = |mockup: serde_json::Value| {
+            serde_json::json!({
+                "type": "question",
+                "question": "Is this the change you want on the settings screen?",
+                "attachments": [mockup]
+            })
+        };
+        let mockup = |patch: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "id": "mockup-settings",
+                "type": "image",
+                "src": "assets/mockup-settings.png",
+                "width": 968,
+                "height": 644,
+                "derived": { "disclaimer": DERIVED_MOCKUP_DISCLAIMER }
+            });
+            for (key, field) in patch.as_object().expect("patch") {
+                if field.is_null() {
+                    value.as_object_mut().expect("object").remove(key);
+                } else {
+                    value[key] = field.clone();
+                }
+            }
+            value
+        };
+        let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant);
+
+        // The accepted case.
+        let (status, text) =
+            post_feedback(&state, &tenant, TASK, body(mockup(serde_json::json!({})))).await;
+        log.push_str(&format!("accepted: {status} {text}\n"));
+        std::fs::write(&log_path, &log).expect("write log");
+        assert_eq!(status, StatusCode::OK, "log: {}", log_path.display());
+        let created: CreateFeedbackResponse = serde_json::from_str(&text).expect("created");
+        let Json(read_back) = get_feedback(
+            Extension(tenant.clone()),
+            State(state.clone()),
+            Path((TASK.to_string(), created.id.clone())),
+        )
+        .await
+        .expect("read back");
+        let stored = read_back.attachments.as_deref().expect("attachments");
+        assert_eq!(
+            stored[0].derived.map(|derived| derived.disclaimer()),
+            Some(DERIVED_MOCKUP_DISCLAIMER),
+            "log: {}",
+            log_path.display()
+        );
+        let Json(launcher_feed) = list_feedback_deliveries(
+            Extension(tenant.clone()),
+            State(state.clone()),
+            Query(FeedbackDeliveryFeedQuery {
+                channel: Some(builtin_channel::LAUNCHER.to_string()),
+                limit: None,
+            }),
+        )
+        .await
+        .expect("feed");
+        assert_eq!(
+            launcher_feed.items[0].derived.map(|derived| derived.disclaimer()),
+            Some(DERIVED_MOCKUP_DISCLAIMER),
+            "the feed lists the request with its disclaimer; log: {}",
+            log_path.display()
+        );
+        let before = store.list_by_task(TASK).await.expect("list").len();
+
+        // The same scaffolding, one field changed: refused, nothing written.
+        let reworded = "This is a visual mockup, not a rendering of your actual product.";
+        for (label, patch) in [
+            ("disclaimer removed", serde_json::json!({ "derived": {} })),
+            (
+                "marker as a boolean",
+                serde_json::json!({ "derived": true }),
+            ),
+            (
+                "disclaimer reworded",
+                serde_json::json!({ "derived": { "disclaimer": reworded } }),
+            ),
+            (
+                "disclaimer without the marker",
+                serde_json::json!({ "derived": null, "disclaimer": DERIVED_MOCKUP_DISCLAIMER }),
+            ),
+        ] {
+            let (status, text) = post_feedback(&state, &tenant, TASK, body(mockup(patch))).await;
+            log.push_str(&format!("{label}: {status} {text}\n"));
+            std::fs::write(&log_path, &log).expect("write log");
+            assert!(
+                status.is_client_error(),
+                "{label}: a derived mockup without its disclaimer must be refused, got {status}; log: {}",
+                log_path.display()
+            );
+            assert!(
+                text.contains("disclaimer"),
+                "{label}: the refusal names the disclaimer; log: {}",
+                log_path.display()
+            );
+        }
+        assert_eq!(
+            store.list_by_task(TASK).await.expect("list").len(),
+            before,
+            "a refused request writes nothing; log: {}",
+            log_path.display()
+        );
+
+        // A well-meaning agent that names the source capture and forgets the
+        // marker is covered: the capture link implies it.
+        let (status, text) = post_feedback(
+            &state,
+            &tenant,
+            TASK,
+            body(mockup(serde_json::json!({
+                "derived": null,
+                "sourceCapture": { "screen": "fixture-settings", "src": "assets/captures/fixture-settings.png" }
+            }))),
+        )
+        .await;
+        log.push_str(&format!("capture without marker: {status} {text}\n"));
+        std::fs::write(&log_path, &log).expect("write log");
+        assert_eq!(status, StatusCode::OK, "log: {}", log_path.display());
+        let implied: CreateFeedbackResponse = serde_json::from_str(&text).expect("created");
+        let row = store
+            .get(parse_feedback_id(&implied.id).expect("id"))
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            row.attachments.as_ref().expect("stored attachments")[0]["derived"]["disclaimer"],
+            DERIVED_MOCKUP_DISCLAIMER,
+            "the stored row carries the implied marker; log: {}",
+            log_path.display()
+        );
     }
 }

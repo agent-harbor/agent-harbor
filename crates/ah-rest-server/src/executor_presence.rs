@@ -1492,6 +1492,45 @@ fn compute_reap_actions(sessions: &[SessionEntry]) -> Vec<SessionAction> {
         .collect()
 }
 
+/// Test seam: one of the registry's tables held write-locked, so a test can
+/// stop a reader exactly where it waits for that table and change the table
+/// before letting it continue. Dropping it releases the lock.
+#[cfg(test)]
+pub(crate) struct TableLockForTest<'a, V> {
+    table: tokio::sync::RwLockWriteGuard<'a, Bindings<V>>,
+}
+
+#[cfg(test)]
+impl<V> TableLockForTest<'_, V> {
+    /// Drop the entry the unscoped lookup of `executor_id` resolves to, as
+    /// [`ExecutorPresenceRegistry::forget`] /
+    /// [`ExecutorPresenceRegistry::forget_connection`] would.
+    pub(crate) fn forget(&mut self, executor_id: &str) {
+        if let Some(binding) = self.table.resolve(executor_id, &PresenceScope::Unscoped) {
+            self.table.remove(&binding);
+        }
+    }
+}
+
+#[cfg(test)]
+impl ExecutorPresenceRegistry {
+    /// Hold the presence-row table write-locked (see [`TableLockForTest`]).
+    pub(crate) async fn lock_rows_for_test(&self) -> TableLockForTest<'_, ExecutorRecord> {
+        TableLockForTest {
+            table: self.rows.write().await,
+        }
+    }
+
+    /// Hold the connection table write-locked (see [`TableLockForTest`]).
+    pub(crate) async fn lock_connections_for_test(
+        &self,
+    ) -> TableLockForTest<'_, quinn::Connection> {
+        TableLockForTest {
+            table: self.connections.write().await,
+        }
+    }
+}
+
 // =============================================================================
 // Tests — pure transition function
 // =============================================================================

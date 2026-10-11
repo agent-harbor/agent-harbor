@@ -9,7 +9,7 @@
  * These types mirror the Rust backend models defined in ah-admin-api/src/models.rs.
  * They are used for type-safe API communication and component props.
  *
- * @see /crates/ah-admin-api/src/models.rs for the canonical type definitions
+ * @see /platform/crates/ah-admin-api/src/models.rs for the canonical type definitions
  */
 
 // =============================================================================

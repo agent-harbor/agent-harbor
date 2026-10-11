@@ -34,6 +34,7 @@ import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show }
 import { render } from 'solid-js/web';
 
 import { createAgentHarborWebviewBridge, type SidebarPersistedState } from './api-bridge.js';
+import { FeedbackBanner } from './feedback-banner.js';
 import { createShareTaskRequest } from './share-task.js';
 import './styles.css';
 
@@ -1672,15 +1673,7 @@ function App() {
               data-feedback-id={replyInputVm().banner?.feedbackId ?? ''}
             >
               <Show when={replyInputVm().banner}>
-                {banner => (
-                  <div class="ah-feedback-banner" data-testid="feedback-banner">
-                    <div>
-                      <p>{banner().title}</p>
-                      <strong data-testid="feedback-question">{banner().question}</strong>
-                    </div>
-                    <span data-testid="feedback-id">{banner().feedbackId}</span>
-                  </div>
-                )}
+                {banner => <FeedbackBanner banner={banner()} />}
               </Show>
 
               <Show when={replyError() !== undefined}>

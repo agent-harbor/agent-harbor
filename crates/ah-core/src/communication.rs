@@ -381,6 +381,22 @@ pub enum ChannelError {
     /// incoming webhook cannot delete a message it posted).
     #[error("Unsupported by channel: {0}")]
     Unsupported(String),
+    /// The channel could not be reached, or answered with a failure it
+    /// documents as temporary (a network error, an HTTP 5xx, a rate limit, an
+    /// SMTP 4xx reply). The same operation may succeed if it is tried again
+    /// later; every other variant is expected to fail the same way again.
+    #[error("Channel temporarily unavailable: {0}")]
+    Unavailable(String),
+}
+
+impl ChannelError {
+    /// Whether a later attempt at the same operation may succeed
+    /// ([`ChannelError::Unavailable`]). A caller that retries -- the recovery
+    /// sweep retrying a feedback retraction -- retries only these, and
+    /// records every other error as final.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
 }
 
 /// A message to be sent through a communication channel.
@@ -451,6 +467,20 @@ pub trait CommunicationChannel: Send + Sync {
             platform_message_id: None,
             conversation: message.conversation.clone(),
         })
+    }
+
+    /// Whether [`send_tracked`](Self::send_tracked) delivers a message at
+    /// most once per [`ChannelMessage::id`], so that sending it again after
+    /// an interrupted attempt whose outcome is unknown cannot post it twice.
+    ///
+    /// The default is `false`, and no built-in transport overrides it:
+    /// Telegram's `sendMessage`, Slack's `chat.postMessage`, incoming webhooks
+    /// and SMTP take no idempotency key. A caller that cannot tell whether an
+    /// interrupted send reached the platform must therefore choose between
+    /// at-most-once and at-least-once itself
+    /// (`specs/Communication-Channels.md` § "Delivery survives a restart").
+    fn idempotent_sends(&self) -> bool {
+        false
     }
 
     /// Remove a previously delivered message from the channel.
@@ -718,6 +748,14 @@ impl ChannelRouter {
         message: &ChannelMessage,
     ) -> Result<ChannelReceipt, ChannelError> {
         self.connected_channel(channel_type)?.send_tracked(message)
+    }
+
+    /// Whether the connected channel of `channel_type` sends idempotently
+    /// ([`CommunicationChannel::idempotent_sends`]). `false` when no such
+    /// channel is connected.
+    pub fn sends_idempotently(&self, channel_type: &str) -> bool {
+        self.connected_channel(channel_type)
+            .is_ok_and(|channel| channel.idempotent_sends())
     }
 
     /// Retract a delivery from the connected channel of `channel_type`.
@@ -1102,6 +1140,23 @@ mod tests {
 
         let err = ChannelError::Other("unknown".to_string());
         assert_eq!(err.to_string(), "Channel error: unknown");
+
+        let err = ChannelError::Unavailable("502".to_string());
+        assert_eq!(err.to_string(), "Channel temporarily unavailable: 502");
+    }
+
+    #[test]
+    fn only_an_unavailable_channel_is_worth_retrying() {
+        assert!(ChannelError::Unavailable("timeout".to_string()).is_transient());
+        for permanent in [
+            ChannelError::NotConnected("slack".to_string()),
+            ChannelError::DeliveryFailed("400".to_string()),
+            ChannelError::ConfigError("token".to_string()),
+            ChannelError::Other("id".to_string()),
+            ChannelError::Unsupported("delete".to_string()),
+        ] {
+            assert!(!permanent.is_transient(), "{permanent}");
+        }
     }
 
     #[test]

@@ -110,6 +110,9 @@ jobs:
       - name: Verify the Windows WebUI release check
         run: just test-assert-webui-ps1
 
+      - name: Verify the release shell carries the package extractors
+        run: just test-release-shell-tools
+
       - name: Verify private submodule checkouts
         run: just test-private-submodule-checkout-contract
 
@@ -345,6 +348,14 @@ jobs:
       # platforms before broader workspace failures can prevent its execution.
       - name: Run complete Extras package tests
         run: just test-rust-package-focused ah-extensions --locked --retries 0
+
+      # Plugin Framework X10: `ah-plugin-host`'s integration tests are outside
+      # the --lib unit shard below, so the complete package runs here on both
+      # required Unix platforms. Its namespace tests (foreign /proc, hidepid) need
+      # unprivileged user namespaces, which these runners are not known to
+      # allow; they run in `sandbox-isolation`, whose prerequisites verify them.
+      - name: Run complete plugin-host package tests
+        run: just test-plugin-host --locked --retries 0
 
       # GOSTI2/AH1 gate: GostiOrchestrator (local subprocess + `vm-harness
       # serve`) against the Nix-pinned gosti binary on its deterministic mock
@@ -606,6 +617,15 @@ jobs:
       - name: Provide and check sandbox prerequisites
         run: scripts/check-sandbox-isolation-prereqs.sh --provision
 
+      # Plugin Framework X10: `ah-plugin-host`'s namespace tests (foreign
+      # /proc, RR4-1's `hidepid` /proc, and RR5-2's escapee hidden from the
+      # reaper) build user + PID + mount namespaces with `unshare`. They need the unprivileged namespaces the step above
+      # verified, and fail rather than skip without them (the `test` job runs
+      # the rest of the package). This run is not pinned to a delegated
+      # cgroup, so it does not guarantee `LinuxCgroup` coverage.
+      - name: Run plugin-host namespace tests (foreign /proc, hidepid)
+        run: just test-plugin-host-namespaces --locked --retries 0
+
       - name: Run Linux sandbox isolation suites
         run: just test-sandbox-isolation
 
@@ -669,7 +689,7 @@ jobs:
   # path-filtered workflows do not.
   #
   # One job per suite rather than one job running `just test-typescript`: the
-  # five are independent, and the two slow ones (ah-lib's scripted-provider
+  # suites are independent, and the two slow ones (ah-lib's scripted-provider
   # loops, milestones-file's 450 KB real-plan parses) dominate a serial run.
   # A matrix also names the failing suite in the check list instead of burying
   # it in a combined log.
@@ -703,6 +723,8 @@ jobs:
             target: test-embed
           - name: workflow-sdk
             target: test-workflow-sdk
+          - name: vscode-extension
+            target: test-vscode-extension
 
     steps:
       - uses: actions/checkout@v5
@@ -1456,6 +1478,305 @@ jobs:
             target/agentharborfs-winfsp-host.ci.log.err
           if-no-files-found: ignore
           include-hidden-files: true
+
+  # --------------------------------------------------------------------------
+  # Cache substitution: a build of what the shared cache already holds
+  # executes nothing. The automated form of the shared-binary-cache round trip
+  # (milestones/Reprobuild-Dev-Environment.milestones.org, M8, verification
+  # `ci_cache_substitution_executes_nothing`; M0's
+  # `verify_shared_binary_cache_round_trip` points at it).
+  #
+  # The runner is the second machine and its store starts empty: activate the
+  # dev env, build one from-source package with the portable memo plane on
+  # (`REPRO_PORTABLE_CACHE=1`), and pass iff the build report shows no launched
+  # action (`scripts/check_cache_substitution.py`, via `just
+  # check-cache-substitution`). A failure names every action that executed and
+  # the portable trace's reason for it.
+  #
+  # EXPECTED FAILURES. When a key changes -- a recipe edit, a pin or toolchain
+  # bump, an engine identity fix -- the cache holds nothing under the new key
+  # until a build publishes it, so the first run after such a change fails here.
+  # This job is that publisher (M8, "Decided 2026-10-10: CI publishes what it
+  # built"): with the publishing key configured, the build publishes each
+  # record as soon as the action that produced it finishes, so the NEXT run
+  # finds it. Publication cannot change this run's verdict, which is read from
+  # what launched: a run that had to build still fails, and its output says
+  # what it published so a re-run is the expected next step. An action the
+  # engine refused to cache for unblessed entropy publishes nothing on a first
+  # build; after the verdict, a second build in the same store lets the
+  # determinism probe admit and publish it. A failure is a defect only when it
+  # repeats on a run whose inputs already have a published build (M8,
+  # "Expected failures, and why they self-heal").
+  #
+  # SECRETS. `REPRO_PUBLISH_KEY` (the `ecdsa-p256:<64 hex>` private scalar) and
+  # `REPRO_PUBLISH_CERT` (its 130-hex public key) -- the same names reprobuild's
+  # own CI uses. The key must be an ENROLLED producer: its public half on the
+  # cache's allowed-signer list and in the fleet's trusted keys
+  # (infra/services/repro-binary-cache/secrets/README.md, "Enrolling a
+  # producer"); the CI publisher whose public half is
+  # infra/services/repro-binary-cache/ci-publisher-pubkey.txt already is.
+  # Without them the check still runs and still judges, but publishes nothing,
+  # so its failures do not heal by re-running.
+  # --------------------------------------------------------------------------
+  cache-substitution-windows:
+    name: Cache substitution | windows-x64
+    # Self-hosted, and deliberately NOT through `choose-windows-runner`: the
+    # shared cache is reachable only from the fleet (repro-cache resolves to a
+    # NetBird address; the Windows guests reach it through the host's
+    # listener), and every portable record is scoped to its build platform, so
+    # only a Windows runner can be served what a Windows publisher built.
+    runs-on: [self-hosted, windows, x64]
+    timeout-minutes: 120
+
+    env:
+      # The engine that computes the keys. Pinned rather than taken from the
+      # runner's PATH: the runners install reprobuild's `dev` tip at bootstrap,
+      # so two runners (or one runner before and after a re-bootstrap) would
+      # derive different keys and fail this check for no reason in the code
+      # under test. v0.2.7 is the first tag whose portable roots include the
+      # recipe's repository; v0.2.7-v0.2.9 were never published, and this
+      # must name a PUBLISHED release.
+      CACHE_CHECK_REPRO_VERSION: v0.2.10
+      # The package built from the empty store, and the catalog revision it is
+      # built at. gemini-cli is the proven case (Cache-Scope P3.4c served all six
+      # of its actions on a second checkout). Bumping either moves keys: expect
+      # one failing, publishing run after the bump.
+      CACHE_CHECK_PACKAGES_REPO: metacraft-labs/reprobuild-packages
+      CACHE_CHECK_PACKAGES_REV: 9d9176bff5c5aee175efcaa5d667c9ed7b9b8043
+      CACHE_CHECK_TARGET: packages/source/gemini-cli
+      REPRO_PORTABLE_CACHE: '1'
+      REPRO_DAEMON: 'off'
+
+    steps:
+      # The dev env compiles `repro.nim`; see `commitlint` for the token.
+      - *private-submodules-token
+      - *private-submodules-checkout
+
+      # Everything below reads and writes only this directory, so the store and
+      # the action cache start empty however long the runner has lived. It must
+      # be exported before setup-dev-env, which keeps a caller's REPRO_STORE_ROOT.
+      - name: Start from an empty store and action cache
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP "cache-substitution-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path (Join-Path $root 'store'), (Join-Path $root 'action-cache') | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "CACHE_CHECK_ROOT=$root"
+          Add-Content -Path $env:GITHUB_ENV -Value "REPRO_STORE_ROOT=$(Join-Path $root 'store')"
+          Add-Content -Path $env:GITHUB_ENV -Value "REPROBUILD_ACTION_CACHE_ROOT=$(Join-Path $root 'action-cache')"
+          Write-Host "store: $(Join-Path $root 'store')"
+          Write-Host "action cache: $(Join-Path $root 'action-cache')"
+
+      # Substitution trusts only the producers a caches.conf names, and the
+      # runner's bootstrap provides that file (REPRO_CACHES_CONFIG) and the
+      # endpoint this host can reach. Without it every lookup would miss and
+      # the verdict would blame keys for what is an unenrolled runner.
+      - name: Check the runner trusts and reaches the shared cache
+        shell: pwsh
+        run: |
+          # The client's precedence: REPRO_CACHES_CONFIG alone when set, else
+          # the system file and then the user file.
+          $files = if ($env:REPRO_CACHES_CONFIG) { @($env:REPRO_CACHES_CONFIG) } else {
+            @((Join-Path $env:ProgramData 'repro\caches.conf'), (Join-Path $HOME '.config\repro\caches.conf'))
+          }
+          $candidates = @($files | Where-Object { Test-Path -LiteralPath $_ })
+          if (-not $candidates) {
+            Write-Host "::error::Runner '$env:RUNNER_NAME' has no reprobuild caches.conf (REPRO_CACHES_CONFIG, %ProgramData%\repro\caches.conf or ~/.config/repro/caches.conf), so it trusts no cache. It is not enrolled in the shared binary cache; this check cannot run here."
+            exit 1
+          }
+          $urls = @(foreach ($file in $candidates) {
+            Select-String -LiteralPath $file -Pattern '^\s*url\s*=\s*"?([^"\s]+)"?' | ForEach-Object { $_.Matches[0].Groups[1].Value }
+          }) | Select-Object -Unique
+          Write-Host "caches.conf: $($candidates -join ', ')"
+          Write-Host "endpoints: $($urls -join ', ')"
+          Write-Host "publish endpoint: $(if ($env:REPRO_BINARY_CACHE_URL) { $env:REPRO_BINARY_CACHE_URL } else { "(first endpoint)" })"
+          $reached = $false
+          foreach ($url in $urls) {
+            try {
+              Invoke-WebRequest -Uri "$($url.TrimEnd('/'))/cache-info" -TimeoutSec 20 -UseBasicParsing | Out-Null
+              Write-Host "reachable: $url"
+              $reached = $true
+            } catch {
+              Write-Host "::warning::$url/cache-info did not answer: $($_.Exception.Message)"
+            }
+          }
+          if (-not $reached) {
+            Write-Host "::error::No configured cache endpoint answers from runner '$env:RUNNER_NAME'. Every lookup would miss; this is the runner's network, not a key."
+            exit 1
+          }
+
+      # The publishing identity comes from repository secrets and from nowhere
+      # else: a runner's own bootstrap identity is cleared, so whether this run
+      # publishes is decided here and stated by the verdict. Fork pull requests
+      # get no secrets and run the check without publishing.
+      - name: Configure the publishing key
+        shell: pwsh
+        env:
+          REPRO_PUBLISH_KEY: ${{ secrets.REPRO_PUBLISH_KEY }}
+          REPRO_PUBLISH_CERT: ${{ secrets.REPRO_PUBLISH_CERT }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:REPRO_PUBLISH_KEY) -or [string]::IsNullOrEmpty($env:REPRO_PUBLISH_CERT)) {
+            Add-Content -Path $env:GITHUB_ENV -Value 'REPRO_BINARY_CACHE_KEY_PATH='
+            Add-Content -Path $env:GITHUB_ENV -Value 'REPRO_BINARY_CACHE_CERT_PATH='
+            Add-Content -Path $env:GITHUB_ENV -Value 'CACHE_CHECK_PUBLISHER=absent'
+            Write-Host "::warning::REPRO_PUBLISH_KEY / REPRO_PUBLISH_CERT are not set for this repository (or this is a fork pull request): the check runs, but publishes nothing, so a failure will not heal by re-running."
+            exit 0
+          }
+          $keyPath = Join-Path $env:CACHE_CHECK_ROOT 'publisher.key'
+          $certPath = Join-Path $env:CACHE_CHECK_ROOT 'publisher.cert'
+          # Byte-exact: no BOM, no added newline.
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($keyPath, $env:REPRO_PUBLISH_KEY.Trim(), $utf8NoBom)
+          [System.IO.File]::WriteAllText($certPath, $env:REPRO_PUBLISH_CERT.Trim(), $utf8NoBom)
+          Add-Content -Path $env:GITHUB_ENV -Value "REPRO_BINARY_CACHE_KEY_PATH=$keyPath"
+          Add-Content -Path $env:GITHUB_ENV -Value "REPRO_BINARY_CACHE_CERT_PATH=$certPath"
+          Add-Content -Path $env:GITHUB_ENV -Value 'CACHE_CHECK_PUBLISHER=configured'
+          $producer = $env:REPRO_PUBLISH_CERT.Trim()
+          Write-Host "publishing ENABLED as producer $($producer.Substring(0, [Math]::Min(16, $producer.Length)))..."
+
+      # Installed ahead of setup-dev-env, which then finds `repro` on PATH and
+      # reuses it. The archive carries the libraries it was built from
+      # (share/repro/source), and nothing below points the engine anywhere
+      # else, so the engine and the code it compiles are one revision.
+      - name: Install the pinned repro release
+        shell: pwsh
+        run: |
+          $tag = $env:CACHE_CHECK_REPRO_VERSION
+          $version = $tag.TrimStart('v')
+          $asset = "reprobuild-$version-windows-x86_64.zip"
+          $base = "https://github.com/metacraft-labs/reprobuild/releases/download/$tag"
+          $dir = Join-Path $env:CACHE_CHECK_ROOT 'repro-release'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          try {
+            Invoke-WebRequest -Uri "$base/SHA256SUMS" -OutFile (Join-Path $dir 'SHA256SUMS') -UseBasicParsing
+            Invoke-WebRequest -Uri "$base/$asset" -OutFile (Join-Path $dir $asset) -UseBasicParsing
+          } catch {
+            Write-Host "::error::Cannot download $asset from reprobuild release $tag ($($_.Exception.Message)). CACHE_CHECK_REPRO_VERSION must name a PUBLISHED release at or after v0.2.7 (portable roots that include the recipe's repository)."
+            exit 1
+          }
+          $line = Get-Content (Join-Path $dir 'SHA256SUMS') | Where-Object { $_ -match "\s\*?$([regex]::Escape($asset))$" } | Select-Object -First 1
+          if (-not $line) { Write-Host "::error::SHA256SUMS of $tag does not list $asset."; exit 1 }
+          $expected = ($line -split '\s+')[0].ToLowerInvariant()
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $dir $asset)).Hash.ToLowerInvariant()
+          if ($expected -ne $actual) { Write-Host "::error::$asset checksum mismatch: expected $expected, got $actual."; exit 1 }
+          Expand-Archive -LiteralPath (Join-Path $dir $asset) -DestinationPath $dir -Force
+          $prefix = Join-Path $dir "reprobuild-$version-windows-x86_64"
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+          Add-Content -Path $env:GITHUB_ENV -Value "CACHE_CHECK_REPRO_SOURCE=$(Join-Path $prefix 'share\repro\source')"
+          & (Join-Path $prefix 'bin\repro.exe') --version
+
+      - name: Set up the Reprobuild dev environment
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@dev
+        with:
+          env-flavor: reprobuild
+          gh-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Activation realizes every `uses:` entry of repro.nim into the empty
+      # store, which on a clean store means substituting it from the shared
+      # cache; the listing says where each tool came from.
+      - name: Activate the dev env from the empty store
+        shell: bash
+        run: dev-exec just dev-env-tools
+
+      - name: Build the package from the empty store
+        id: build
+        shell: pwsh
+        run: |
+          $packages = Join-Path $env:CACHE_CHECK_ROOT 'reprobuild-packages'
+          git clone --quiet --no-checkout "https://github.com/$($env:CACHE_CHECK_PACKAGES_REPO).git" $packages
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          git -C $packages checkout --quiet --detach $env:CACHE_CHECK_PACKAGES_REV
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $report = Join-Path $env:CACHE_CHECK_ROOT 'build-report.json'
+          Add-Content -Path $env:GITHUB_ENV -Value "CACHE_CHECK_REPORT=$($report -replace '\\', '/')"
+          # The catalog's config.nims finds reprobuild's libraries through
+          # REPROBUILD_SRC; point it at the release's own copy (no `../reprobuild`
+          # sits beside this checkout).
+          $env:REPROBUILD_SRC = $env:CACHE_CHECK_REPRO_SOURCE
+          Push-Location $packages
+          repro build $env:CACHE_CHECK_TARGET --daemon=off --tool-provisioning=tarball --measure=trace "--write-report=$report"
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) {
+            Write-Host "::warning::repro build exited $code. The verdict below says whether it got far enough to be judged."
+          }
+          exit 0
+
+      # The verdict is recorded here (log, job summary, step outputs) and only
+      # enforced by the last step, so the publication below still runs after a
+      # failing verdict without being able to change it.
+      - name: Judge the build report
+        id: verdict
+        shell: bash
+        run: |
+          set +e
+          dev-exec just check-cache-substitution "$CACHE_CHECK_REPORT" "$CACHE_CHECK_PUBLISHER" \
+            "${GITHUB_STEP_SUMMARY//\\//}" "${GITHUB_OUTPUT//\\//}"
+          echo "checker exited $?"
+          exit 0
+
+      # The one failure the first build's own publication cannot heal: an action
+      # refused for unblessed entropy (node launches read the OS RNG) publishes
+      # nothing, and the determinism probe admits it only when a SECOND build in
+      # the same store reproduces its outputs byte for byte. So build again,
+      # here, after the verdict: what the probe admits is published, and the
+      # next run is served. (Observed on gemini-cli's `node-build`.)
+      - name: Build again so the determinism probe can admit and publish
+        if: steps.verdict.outputs.verdict == 'fail' && steps.verdict.outputs.probe-candidates != '0' && env.CACHE_CHECK_PUBLISHER == 'configured'
+        shell: pwsh
+        run: |
+          $report = Join-Path $env:CACHE_CHECK_ROOT 'publish-report.json'
+          Add-Content -Path $env:GITHUB_ENV -Value "CACHE_CHECK_PUBLISH_REPORT=$($report -replace '\\', '/')"
+          $env:REPROBUILD_SRC = $env:CACHE_CHECK_REPRO_SOURCE
+          Push-Location (Join-Path $env:CACHE_CHECK_ROOT 'reprobuild-packages')
+          # The same command as the first build.
+          repro build $env:CACHE_CHECK_TARGET --daemon=off --tool-provisioning=tarball --measure=trace "--write-report=$report"
+          $code = $LASTEXITCODE
+          Pop-Location
+          if (-not (Test-Path -LiteralPath $report)) {
+            Write-Host "::warning::The second build (exit $code) wrote no report; nothing more was published."
+            exit 0
+          }
+          $trace = (Get-Content -Raw -LiteralPath $report | ConvertFrom-Json).trace
+          $lines = @($trace | Where-Object { $_.event -like 'determinism-probe-*' -or $_.event -like 'portable-memo-publish*' } |
+            ForEach-Object { "$($_.actionId): $($_.event) $($_.detail)" })
+          $lines | ForEach-Object { Write-Host $_ }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "`n#### Second build (publication only; the verdict above stands)`n"
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ('```text' + "`n" + ($lines -join "`n") + "`n" + '```')
+          exit 0
+
+      # The full reports (every action's evidence and trace) are what a re-run
+      # is compared against: the same action missing at the same weak
+      # fingerprint after a run that published it means the hosts disagree on a
+      # key.
+      - name: Upload the build reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cache-substitution-windows-x64-${{ github.run_attempt }}
+          path: |
+            ${{ env.CACHE_CHECK_REPORT }}
+            ${{ env.CACHE_CHECK_PUBLISH_REPORT }}
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Enforce the verdict
+        if: steps.verdict.outputs.verdict != 'pass'
+        shell: bash
+        run: |
+          echo "::error title=Cache substitution::verdict '${VERDICT:-missing}' -- see the 'Judge the build report' step and the job summary. A first failure after a key change is expected and heals on re-run when this job published (milestones/Reprobuild-Dev-Environment.milestones.org, M8, \"Expected failures, and why they self-heal\")."
+          exit 1
+        env:
+          VERDICT: ${{ steps.verdict.outputs.verdict }}
+
+      - name: Remove the throwaway store
+        if: always()
+        shell: pwsh
+        run: |
+          if ($env:CACHE_CHECK_ROOT -and (Test-Path -LiteralPath $env:CACHE_CHECK_ROOT)) {
+            try { Remove-Item -LiteralPath $env:CACHE_CHECK_ROOT -Recurse -Force -ErrorAction Stop }
+            catch { Write-Host "::warning::Could not remove $($env:CACHE_CHECK_ROOT): $($_.Exception.Message)" }
+          }
 
   # Build Linux packages once, then test across multiple distros
   # This provides continuous validation of the packaging infrastructure

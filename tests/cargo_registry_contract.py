@@ -64,7 +64,7 @@ SQLX_CORE_SOURCE = (
 # 228b8d33 -- the pre-166 revision, kept from the original OT8 control.
 # 166dbaa9 -- the revision this repin replaces. It still carries the
 #             `Pool::close()` late-return defect that
-#             crates/ah-admin-api/tests/pool_close_pg.rs reproduces against a
+#             platform/crates/ah-admin-api/tests/pool_close_pg.rs reproduces against a
 #             real PostgreSQL, so restoring it is a correctness regression and
 #             must never satisfy this contract.
 OLD_SQLX_CORE_REVS = (

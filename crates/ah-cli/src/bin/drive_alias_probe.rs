@@ -239,6 +239,21 @@
 //!   `<path>`), `MKDIR` (`CreateDirectoryW`), `CREATE_NEW` (`CreateFileW`
 //!   `CREATE_NEW`) and `NT_CREATE` (`NtCreateFile` `FILE_CREATE`). A Win32
 //!   failure is `ERR:<code>`, an NT one `ERR:<NTSTATUS hex>`.
+//! * `batch <subcommand> <args>… [; <subcommand> <args>…]…` — run each
+//!   `;`-separated call in turn in this one process, as if each had been
+//!   its own invocation, and print what each prints. The exit status is the
+//!   first non-zero one a call returns (0 when none does); every call runs
+//!   regardless. A test that makes dozens of single-operation calls in a
+//!   row makes them here: a process start inside a sandbox costs far more
+//!   than the operations (on a loaded host, 1–5 s each; see
+//!   `Local-Sandboxing-on-Windows.md` § 22, "Evidence a stopped test
+//!   leaves"). Only calls that keep nothing for a later call belong in one
+//!   batch — the single-operation subcommands (`read`, `write`, `list`,
+//!   `delete`, `rename`, `rmdir`, `mkdir`, `open`, `missing`,
+//!   `rmdir-disposition`) close every handle they open before they return,
+//!   and the shim keeps no per-path state between calls. `batch` does not
+//!   nest, and a call that must observe what *another* process left belongs
+//!   in a separate invocation.
 
 #[cfg(not(target_os = "windows"))]
 fn main() -> std::process::ExitCode {
@@ -8288,10 +8303,49 @@ mod win {
         }
     }
 
+    /// The separator between the calls of a `batch`.
+    const BATCH_SEPARATOR: &str = ";";
+
+    /// Split the arguments of `batch` into its calls, at each
+    /// [`BATCH_SEPARATOR`]; empty calls (two separators in a row, a leading
+    /// or trailing one) are dropped.
+    pub(super) fn batch_calls(args: &[String]) -> Vec<&[String]> {
+        args.split(|a| a == BATCH_SEPARATOR).filter(|call| !call.is_empty()).collect()
+    }
+
+    /// `batch`: run each call of [`batch_calls`] through [`run`] in this
+    /// process. Every call runs; the result is the first failing call's exit
+    /// status, or success.
+    fn batch(program: &str, args: &[String]) -> std::process::ExitCode {
+        let mut status = std::process::ExitCode::SUCCESS;
+        let mut failed = false;
+        for call in batch_calls(args) {
+            if call[0] == "batch" {
+                eprintln!("drive_alias_probe batch: a batch does not nest");
+                return std::process::ExitCode::from(2);
+            }
+            let mut argv = Vec::with_capacity(call.len() + 1);
+            argv.push(program.to_string());
+            argv.extend(call.iter().cloned());
+            let code = run(&argv);
+            if !failed && code != std::process::ExitCode::SUCCESS {
+                status = code;
+                failed = true;
+            }
+        }
+        status
+    }
+
     pub(super) fn main() -> std::process::ExitCode {
         let args: Vec<String> = std::env::args().collect();
+        run(&args)
+    }
+
+    /// One invocation: `args[0]` is the program, `args[1]` the subcommand.
+    fn run(args: &[String]) -> std::process::ExitCode {
         let arg = |i: usize| args.get(i).cloned().unwrap_or_default();
         match arg(1).as_str() {
+            "batch" => batch(&arg(0), args.get(2..).unwrap_or_default()),
             "guard" => match alias_guard_version() {
                 Some(v) => {
                     println!("ALIAS_GUARD=present version={v}");
@@ -8589,5 +8643,43 @@ mod win {
                 std::process::ExitCode::from(2)
             }
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod tests {
+    use super::win::batch_calls;
+
+    fn words(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_string).collect()
+    }
+
+    /// Each `;`-separated call of a `batch` is one invocation's arguments,
+    /// in order, its subcommand first.
+    #[test]
+    fn a_batch_is_split_into_its_calls_at_each_separator() {
+        let args = words("rmdir K1 a ; list K2 b ; open K3 c CREATE_NEW");
+        let calls = batch_calls(&args);
+        assert_eq!(
+            calls,
+            vec![
+                &words("rmdir K1 a")[..],
+                &words("list K2 b")[..],
+                &words("open K3 c CREATE_NEW")[..],
+            ]
+        );
+    }
+
+    /// A leading, trailing or doubled separator makes no empty call, so a
+    /// script that builds the list with a separator after every call runs
+    /// exactly its calls.
+    #[test]
+    fn empty_calls_are_dropped() {
+        let args = words("; read K1 a ; ; delete K2 b ;");
+        assert_eq!(
+            batch_calls(&args),
+            vec![&words("read K1 a")[..], &words("delete K2 b")[..]]
+        );
+        assert!(batch_calls(&[]).is_empty());
     }
 }

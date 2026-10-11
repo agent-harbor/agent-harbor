@@ -5,28 +5,35 @@
 //!
 //! This is what `ah implement`'s `run_via_engine` is for `ah implement`: the
 //! flags are normalised into one argument vector and the run is handed to the
-//! workflow engine as `ah exec review`, whose router
+//! workflow engine as a daemon-backed workflow task
+//! (`ExecArgs::for_workflow("review")`), whose router
 //! (`ah-lib/workflows/review.ts`) hands the terminal to the shipped
-//! `ah-lib/dist/loops/review-fan-out.js`, which runs the project's own
-//! `loops/review-fan-out.mjs` in its place when this dispatcher allowed one
-//! (`--project-loop`, see "Whose code runs" below).
+//! `ah-lib/dist/loops/review-fan-out.js` — or to the project's own
+//! `loops/review-fan-out.mjs` when this dispatcher allowed one
+//! (`--project-loop`, see "Whose code runs" below). The loop is an SDK
+//! consumer: every reviewer is a session the daemon launches, in a workspace
+//! the daemon provisions, exactly as `ah implement`'s reviewers are.
 //!
-//! Two things happen here rather than in the loop, and both are about *which
-//! process runs the loop*, not about what the loop does:
+//! What happens here rather than in the loop is what a loop cannot be trusted
+//! with, or cannot do before it exists:
 //!
-//! - **Foreground or detached.** The decision is the shared resolver's
+//! - **Refusals that cost nothing** — unknown reviewers, `--jobs 0`, execution
+//!   selectors the sandbox would drop, a completion policy the working copy
+//!   cannot honour, `--loop program`, an empty changeset — before a run
+//!   directory, a session or a daemon exists.
+//! - **The launch envelope.** The operator's launcher flags — the sandbox and
+//!   its allowances, home isolation, web access, the starting point, and the
+//!   account each reviewer is assigned — are declared on the workflow task
+//!   ([`launch_envelope`]); the daemon applies them to every reviewer and the
+//!   loop cannot widen them.
+//! - **The run's identity** ([`super::run::ReviewRun`]): its session, its
+//!   reviewers' rows, its report and its `session.finished`, registered before
+//!   the loop starts and settled when it exits.
+//! - **Foreground or detached**, by the shared resolver
 //!   (`crate::detach::detach_requested` with
-//!   `crate::common_agent_flags::DETACH_REVIEW`). A detached launch must print
-//!   an id that already resolves, so before it hands off it runs the loop's
-//!   own first step in-process — [`super::step::begin_run`], the same function
-//!   `ah review step begin` runs — which validates the invocation and
-//!   registers the run's session and its reviewers; the detached child then
-//!   re-runs the whole invocation, loop included, pinned to that run
-//!   directory, exactly as the Rust loop body's own re-exec did.
-//! - **No daemon.** The loop drives `ah review step`, `ah branch` and `git`;
-//!   it never reaches the orchestration SDK, so the engine runs it without
-//!   opening a workflow task (`ExecArgs::without_daemon`). A review run's
-//!   identity is its run directory and the session row it registers itself.
+//!   `crate::common_agent_flags::DETACH_REVIEW`). A detached launch registers
+//!   the run so the id it prints resolves, then re-runs this dispatch in a
+//!   detached child pinned to that run directory.
 //!
 //! Every flag `ah review` accepts reaches the loop — [`forward_common_flags`]
 //! is round-trip tested against the clap definition, so a flag added to
@@ -65,16 +72,23 @@ use std::time::Duration;
 
 use ah_lib_loader::AhLib;
 use ah_notification_routing::{FinishedRun, RunStep, TerminalOutcome, spawn_announcement};
+use ah_rest_api_contract::{SubSessionLaunchEnvelope, SubSessionLaunchSlot, SubSessionSupervisor};
+use anyhow::Context as _;
 use clap::ValueEnum;
+use serde_json::json;
 
-use super::machinery::{
-    git_repo_root, home_isolation_arg, review_ah_lib_for_repo, review_artifact_coordinate_paths,
-    review_artifact_coordinates, starting_point_arg,
+use super::conflict::validate_review_loop_mode;
+use super::invocation::{
+    home_isolation_arg, launcher_for_agent, resolve_per_reviewer_accounts, resolve_reviewers,
+    review_ah_lib_for_repo, review_artifact_coordinate_paths, review_artifact_coordinates,
+    review_launcher_sandbox_type, review_run_dir, review_uses_multiplexer, starting_point_arg,
+    uses_remote_review_sandbox, validate_review_configuration, validate_reviewers,
 };
+use super::run::{ReviewRun, RunChannel};
+use super::subject::{ReviewSubject, git_repo_root, review_subject};
 use super::{ReviewCommonArgs, ReviewSubjectKind};
-use crate::run_sessions::RunSessions;
-use crate::session_progress::ProgressChannel;
-use crate::session_report::{finish_report_with_loop, reports_dir, start_report};
+use crate::session_progress::{ProgressChannel, slow_threshold_for};
+use crate::session_report::{finish_report_with_loop, reports_dir};
 
 /// The workflow `ah exec` runs for `ah review changes|codebase`.
 pub(crate) const REVIEW_WORKFLOW: &str = "review";
@@ -167,13 +181,26 @@ impl std::fmt::Display for LoopExit {
 
 impl std::error::Error for LoopExit {}
 
-/// Run `request` through the ah-lib loop, in this process or a detached child.
-pub(crate) async fn run(
-    request: ReviewRequest,
+/// What the invocation resolved to before anything exists: the reviewers, the
+/// subject, and the launcher facts the loop's policy reads.
+struct Resolved {
+    repo_root: PathBuf,
+    review_ah_lib: AhLib,
+    project_loop: Option<PathBuf>,
+    reviewers: Vec<String>,
+    subject: ReviewSubject,
+}
+
+/// Refuse everything that can be refused for nothing, and resolve the rest.
+///
+/// Every refusal here precedes the run directory, the run's session, the
+/// daemon and any reviewer — a refused configuration must cost nothing.
+/// `Ok(None)` is a `changes` review with nothing to review.
+fn resolve(
+    request: &ReviewRequest,
     ah_lib: &AhLib,
-    config: &crate::config::Config,
     command_line: &super::CommandLineAhLib,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<Resolved>> {
     let repo_root = git_repo_root()?;
     // `.ah/ah-lib-overlay` is the project convention prompts already honour
     // (`specs/CLI/review.md` § "PROMPT TEMPLATE AND PROJECT INSTRUCTION RULES").
@@ -186,34 +213,175 @@ pub(crate) async fn run(
         command_line.overlay.is_some(),
         project_loop_consent_granted(),
     )?;
+    let common = &request.common;
+    let reviewers = resolve_reviewers(common);
+    validate_reviewers(&reviewers)?;
+    validate_review_configuration(common)?;
+    validate_review_loop_mode(common.loop_mode)?;
+    launcher_for_agent(common.agent)?;
+    let subject = review_subject(request.mode, request.target.as_deref(), &request.paths)?;
+    if subject.is_empty_changeset() {
+        return Ok(None);
+    }
+    Ok(Some(Resolved {
+        repo_root,
+        review_ah_lib,
+        project_loop,
+        reviewers,
+        subject,
+    }))
+}
 
-    if !request.common.dry_run
+/// Run `request` through the ah-lib loop, in this process or a detached child.
+pub(crate) async fn run(
+    request: ReviewRequest,
+    ah_lib: &AhLib,
+    config: &crate::config::Config,
+    command_line: &super::CommandLineAhLib,
+) -> anyhow::Result<()> {
+    let Some(resolved) = resolve(&request, ah_lib, command_line)? else {
+        println!("No changes to review.");
+        return Ok(());
+    };
+    let common = &request.common;
+    if !common.dry_run
         && crate::detach::detach_requested(
             &crate::common_agent_flags::DETACH_REVIEW,
-            request.common.detach,
-            Some(&repo_root),
+            common.detach,
+            Some(&resolved.repo_root),
         )
     {
-        return launch_detached(&request).await;
+        return launch_detached(&request, &resolved, config).await;
     }
+
+    let run_dir = review_run_dir(common, &resolved.repo_root);
+    std::fs::create_dir_all(&run_dir)
+        .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
+    let run_id = super::invocation::review_run_id(&run_dir).to_string();
+    let envelope = launch_envelope(request.mode, common, &resolved.reviewers, &run_id).await?;
+    let channel = RunChannel::new()?;
 
     let args = engine_args(
         &request,
-        &repo_root,
-        &review_ah_lib,
-        project_loop.as_deref(),
+        &resolved.repo_root,
+        &resolved.review_ah_lib,
+        resolved.project_loop.as_deref(),
+        &channel.plan_file(),
     );
     // The loop's own scripts come from the operator's `--ah-lib`, the packaged
     // ah-lib, or this build's checkout — never from a configuration file's
     // `[ah-lib] path` or the reviewed tree (module docs, "Whose code runs").
     let script_ah_lib = AhLib::new(command_line.base.clone(), None);
-    let outcome = crate::exec_cmd::ExecArgs::without_daemon(REVIEW_WORKFLOW, args)
+
+    if common.dry_run {
+        // A dry run prints the plan, launches nothing and registers nothing,
+        // so it needs no daemon — the same exemption `ah implement --dry-run`
+        // has.
+        write_run_plan(
+            &channel, &request, &resolved, &run_dir, &run_id, &envelope, None,
+        )?;
+        let outcome = crate::exec_cmd::ExecArgs::without_daemon(REVIEW_WORKFLOW, args)
+            .without_repository_scripts()
+            .run(&resolved.repo_root, config, &script_ah_lib)
+            .await;
+        return loop_exit(outcome);
+    }
+
+    // The run's identity exists before the loop does, so the id printed below
+    // resolves from the moment it is printed and a loop that dies still leaves
+    // a settled run — registered only once the daemon it will be a task on is
+    // up (`start_the_runs_daemon`).
+    start_the_runs_daemon(config).await?;
+    let run = std::sync::Arc::new(
+        ReviewRun::begin(
+            &run_dir,
+            &resolved.subject.summary,
+            &resolved.repo_root,
+            common.agent,
+            &resolved.reviewers,
+            value_name(&common.loop_mode).as_str(),
+        )
+        .await,
+    );
+    write_run_plan(
+        &channel,
+        &request,
+        &resolved,
+        &run_dir,
+        &run_id,
+        &envelope,
+        Some(run.as_ref()),
+    )?;
+
+    // What a supervising reader is told, per
+    // `specs/Agent-Notification-Channel.md` § "What the start command says":
+    // the id, the one command that turns the run into an answer, and —
+    // conditionally — the notification.
+    println!(
+        "{}",
+        spawn_announcement(
+            "review",
+            &run_id,
+            &format!("{} reviewer(s)", resolved.reviewers.len()),
+            &review_artifact_coordinates(&run_dir, 1),
+            common.verbose,
+        )
+    );
+    println!();
+
+    // The run belongs to this process until it settles it: `ah review cleanup`
+    // and the orphan sweep leave a live run's workspaces alone, and the loop —
+    // this process's descendant — may tear them down itself.
+    if let Err(error) = crate::detach::write_owner_marker_for_process(&run_dir, std::process::id())
+    {
+        tracing::warn!("could not claim the review run directory: {error:#}");
+    }
+    let threshold = slow_threshold_for(
+        "review",
+        Some(&resolved.repo_root),
+        common.slow_threshold.as_deref(),
+    );
+    let (done, done_rx) = tokio::sync::oneshot::channel();
+    let follower = {
+        let run = std::sync::Arc::clone(&run);
+        let events = channel.events_file();
+        tokio::spawn(async move { run.follow(&events, threshold, done_rx).await })
+    };
+    let outcome = crate::exec_cmd::ExecArgs::for_workflow(REVIEW_WORKFLOW, args)
+        .with_sub_session_launch(envelope)
+        .with_daemon_from_this_build()
         .without_repository_scripts()
-        .run(&repo_root, config, &script_ah_lib)
+        .run(&resolved.repo_root, config, &script_ah_lib)
         .await;
+    let _ = done.send(());
+    let events = follower.await.unwrap_or_default();
+    run.settle_from(&events).await;
+    loop_exit(outcome)
+}
+
+/// Start the daemon the run will be a task on — from this build, whatever an
+/// ambient `AH_BIN` names — BEFORE the run registers its session rows.
+///
+/// A daemon's startup sweep marks every `running` row it finds `stopped`, on
+/// the reasoning that a fresh daemon owns no live session
+/// (`rest_cli::ensure_local_daemon_started`). A run that registered first and
+/// let the engine start the daemon afterwards had its own row and every
+/// reviewer's swept to `stopped` the moment the hand-off began, and a
+/// supervising agent polling the fan-out saw a finished run with nothing done.
+/// A run aimed at a remote server starts nothing here.
+async fn start_the_runs_daemon(config: &crate::config::Config) -> anyhow::Result<()> {
+    crate::rest_cli::RestTargetArgs::default()
+        .client_or_start_local_daemon_from_this_build(config)
+        .await
+        .map(|_| ())
+}
+
+/// The command's result once the loop has exited: the loop's own status when it
+/// reported its own failure (it printed the run's error already), the engine's
+/// error otherwise.
+fn loop_exit(outcome: anyhow::Result<()>) -> anyhow::Result<()> {
     match outcome {
         Err(error) => match error.downcast_ref::<crate::exec_cmd::WorkflowScriptFailed>() {
-            // The loop printed its own error; carry its status out unchanged.
             Some(failed) if failed.is_handed_off_loop() => Err(LoopExit {
                 code: failed.code.unwrap_or(1),
             }
@@ -224,20 +392,233 @@ pub(crate) async fn run(
     }
 }
 
+/// The launch envelope every reviewer session runs with — the operator's
+/// launcher flags, declared on the workflow task so the daemon applies them
+/// (`ah_rest_api_contract::SubSessionLaunchEnvelope`).
+///
+/// Each reviewer is a slot named after it, carrying the account
+/// `--account`/`--accounts-strategy` assigned it (the per-reviewer fan-out
+/// across accounts) and, for a VM or devcontainer reviewer, the files its
+/// launcher hands back. The loop names a reviewer's slot when it spawns it; it
+/// can name no other flag.
+pub(crate) async fn launch_envelope(
+    mode: ReviewSubjectKind,
+    common: &ReviewCommonArgs,
+    reviewers: &[String],
+    run_id: &str,
+) -> anyhow::Result<SubSessionLaunchEnvelope> {
+    let accounts =
+        resolve_per_reviewer_accounts(mode, common, reviewers, chrono::Utc::now()).await?;
+    launch_envelope_with_accounts(common, reviewers, &accounts, run_id)
+}
+
+/// [`launch_envelope`] once each reviewer's account is known (`accounts[i]` is
+/// `reviewers[i]`'s): everything about the envelope that is not reading the
+/// operator's credential registry.
+fn launch_envelope_with_accounts(
+    common: &ReviewCommonArgs,
+    reviewers: &[String],
+    accounts: &[Option<String>],
+    run_id: &str,
+) -> anyhow::Result<SubSessionLaunchEnvelope> {
+    let launcher = launcher_for_agent(common.agent)?;
+    let remote = uses_remote_review_sandbox(common);
+    let slots = reviewers
+        .iter()
+        .enumerate()
+        .map(|(index, reviewer)| {
+            let mut collect_output_files = Vec::new();
+            if remote {
+                // Where the loop tells a remote reviewer to write its report
+                // and patch, relative to the checkout it is launched in
+                // (`ah-lib/loops/review-fan-out.ts`, `buildPlans`).
+                let dir = format!("target/ah-review/{run_id}");
+                collect_output_files.push(format!("{dir}/ah-review-{reviewer}.json"));
+                collect_output_files.push(format!("{dir}/ah-review-{reviewer}.patch"));
+            }
+            (
+                reviewer.clone(),
+                SubSessionLaunchSlot {
+                    account: accounts.get(index).cloned().flatten(),
+                    collect_output_files,
+                },
+            )
+        })
+        .collect();
+    let sandbox_type = review_launcher_sandbox_type(common);
+    let envelope = SubSessionLaunchEnvelope {
+        sandbox: !common.no_sandbox,
+        sandbox_type: (!common.no_sandbox && sandbox_type != "local")
+            .then(|| sandbox_type.to_string()),
+        allow_network: super::invocation::effective_review_allow_network(common),
+        allow_containers: common.allow_containers,
+        allow_vms: common.allow_vms,
+        allow_kvm: common.allow_kvm,
+        vm_orchestrator: (common.vm_orchestrator != "auto").then(|| common.vm_orchestrator.clone()),
+        vm_guest_os: (common.vm_guest_os != "auto").then(|| common.vm_guest_os.clone()),
+        vm_name: common.vm_name.clone(),
+        starting_point: common.starting_point.as_ref().map(starting_point_arg),
+        home_isolation: Some(home_isolation_arg(common.home_isolation).to_string()),
+        web: common.web,
+        launcher_flags: launcher.extra_args.iter().map(|flag| (*flag).to_string()).collect(),
+        account: common.account.clone(),
+        slots,
+        supervisor: review_supervisor(),
+    };
+    envelope
+        .validate()
+        .map_err(|error| anyhow::anyhow!("the review's launch envelope is invalid: {error}"))?;
+    Ok(envelope)
+}
+
+/// The agent supervising this run, as every reviewer's launcher must hand it
+/// on: the supervisor channel this process would give a child it launched
+/// itself (`session_progress::supervisor_channel_env_for_children`). Resolved
+/// here because the daemon that launches the reviewers cannot see it — it was
+/// started by whoever started it first. A channel the envelope would refuse is
+/// dropped with a warning rather than failing the run: a reviewer that cannot
+/// reach its supervisor still reviews, and says so when it tries.
+fn review_supervisor() -> Option<SubSessionSupervisor> {
+    let channel = crate::session_progress::supervisor_channel_env_for_children();
+    let session_id = channel
+        .iter()
+        .find(|(key, _)| key == crate::session_progress::ENV_SUPERVISOR_SESSION_ID)
+        .map(|(_, value)| value.clone())?;
+    let database = channel
+        .iter()
+        .find(|(key, _)| key == crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH)
+        .map(|(_, value)| value.clone());
+    let supervisor = SubSessionSupervisor {
+        session_id,
+        database,
+    };
+    let probe = SubSessionLaunchEnvelope {
+        supervisor: Some(supervisor.clone()),
+        ..SubSessionLaunchEnvelope::default()
+    };
+    match probe.validate() {
+        Ok(()) => Some(supervisor),
+        Err(error) => {
+            tracing::warn!("the reviewers will not be told who supervises this run: {error}");
+            None
+        }
+    }
+}
+
+/// The command line the daemon will run for `reviewer`, minus its prompt — the
+/// one a dry run prints. Rendered from the same envelope the daemon applies
+/// (`SubSessionLaunchEnvelope::launcher_args`), with the executor's sandbox
+/// sentinel spelled the way an operator would read it.
+fn launch_display(
+    common: &ReviewCommonArgs,
+    envelope: &SubSessionLaunchEnvelope,
+    reviewer: &str,
+) -> anyhow::Result<String> {
+    let launcher = launcher_for_agent(common.agent)?;
+    let mut args = vec![
+        "ah".to_string(),
+        launcher.subcommand.to_string(),
+        "--non-interactive".to_string(),
+    ];
+    if common.no_sandbox {
+        args.push("--no-sandbox".to_string());
+    }
+    if let Some(model) = &common.model {
+        args.extend(["--model".to_string(), model.clone()]);
+    }
+    let rendered = envelope
+        .launcher_args(Some(reviewer))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    args.extend(rendered.into_iter().filter(|arg| arg != "__enable_sandbox"));
+    Ok(args
+        .iter()
+        .map(|arg| super::invocation::display_arg(arg))
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+/// The agent every reviewer session runs, as the SDK names one: the operator's
+/// `--agent`, with `--model` when one was given.
+fn reviewer_agent(common: &ReviewCommonArgs) -> serde_json::Value {
+    let software = value_name(&super::invocation::effective_review_launcher_agent(
+        common.agent,
+    ));
+    match &common.model {
+        Some(model) => json!({ "agent": software, "model": model }),
+        None => json!(software),
+    }
+}
+
+/// Write the run plan the loop reads once (`ReviewRunPlan` in
+/// `ah-lib/loops/review-fan-out.ts`).
+fn write_run_plan(
+    channel: &RunChannel,
+    request: &ReviewRequest,
+    resolved: &Resolved,
+    run_dir: &Path,
+    run_id: &str,
+    envelope: &SubSessionLaunchEnvelope,
+    run: Option<&ReviewRun>,
+) -> anyhow::Result<()> {
+    let common = &request.common;
+    let launcher = launcher_for_agent(common.agent)?;
+    let mut launch_display_map = serde_json::Map::new();
+    for reviewer in &resolved.reviewers {
+        launch_display_map.insert(
+            reviewer.clone(),
+            json!(launch_display(common, envelope, reviewer)?),
+        );
+    }
+    let reviewer_sessions: serde_json::Map<String, serde_json::Value> = match run {
+        Some(run) => resolved
+            .reviewers
+            .iter()
+            .map(|reviewer| (reviewer.clone(), json!(run.reviewer_session_id(reviewer))))
+            .collect(),
+        None => serde_json::Map::new(),
+    };
+    let prompt_dir = common.prompt_dir.clone().unwrap_or_else(|| run_dir.join("prompts"));
+    let plan = json!({
+        "runId": run_id,
+        "runDir": run_dir,
+        "repoRoot": resolved.repo_root,
+        "reviewers": resolved.reviewers,
+        "subject": {
+            "kind": request.mode.as_str(),
+            "summary": resolved.subject.summary,
+            "fileList": resolved.subject.file_list,
+            "diff": resolved.subject.diff,
+        },
+        "agent": reviewer_agent(common),
+        "launcher": {
+            "subcommand": launcher.subcommand,
+            "maxDefaultConcurrent": launcher.max_default_concurrent,
+        },
+        "launchDisplay": launch_display_map,
+        "remoteSandbox": uses_remote_review_sandbox(common),
+        "usesMultiplexer": review_uses_multiplexer(std::io::IsTerminal::is_terminal(&std::io::stdout())),
+        "promptDir": prompt_dir,
+        "reviewerSessions": reviewer_sessions,
+        "eventsFile": run.map(|_| channel.events_file()),
+    });
+    let rendered = serde_json::to_vec_pretty(&plan).context("serialize the review run plan")?;
+    super::invocation::write_owner_only_file(&channel.plan_file(), rendered)
+        .context("write the review run plan")
+}
+
 /// The `ah exec review` argument vector for `request`.
 ///
 /// `<mode> --repo-root=<root> [--ah-lib-base=…] [--ah-lib-overlay=…]
-/// [--project-loop=…] [--target=…] [--path=…]… <every ReviewCommonArgs flag>`.
-/// The loop forwards the tail to every `ah review step` it runs, so each step
-/// sees exactly the invocation the operator typed; the ah-lib roots travel
-/// because a step is a fresh `ah` process that would otherwise resolve prompts
-/// without the operator's `--ah-lib` / `--ah-lib-overlay`. `--project-loop` is
-/// present only when [`project_review_loop`] allowed one.
+/// [--project-loop=…] --run-plan=<file> [--target=…] [--path=…]… <every
+/// ReviewCommonArgs flag>`. The ah-lib roots travel because the loop resolves
+/// prompts through the operator's `--ah-lib` / `--ah-lib-overlay`.
+/// `--project-loop` is present only when [`project_review_loop`] allowed one.
 pub(crate) fn engine_args(
     request: &ReviewRequest,
     repo_root: &Path,
     ah_lib: &AhLib,
     project_loop: Option<&Path>,
+    run_plan: &Path,
 ) -> Vec<String> {
     let mut args = vec![
         request.mode.as_str().to_string(),
@@ -252,6 +633,7 @@ pub(crate) fn engine_args(
     if let Some(project_loop) = project_loop {
         args.push(format!("--project-loop={}", project_loop.display()));
     }
+    args.push(format!("--run-plan={}", run_plan.display()));
     args.extend(subject_flags(request));
     args.extend(forward_common_flags(&request.common));
     args
@@ -405,40 +787,34 @@ pub(crate) fn forward_common_flags(common: &ReviewCommonArgs) -> Vec<String> {
 /// Spawn the run in a detached child and print its coordinates.
 ///
 /// Everything this does before returning is what makes the id it prints
-/// usable: the session is registered and its reviewers with it (by
-/// [`super::step::begin_run`], the loop's own first step), the stored report
-/// already answers `ah session report <id>`, and the run directory is claimed
-/// for the child so no sweeper can release its workspaces. See `crate::detach`
-/// for the owner/lifetime argument.
-async fn launch_detached(request: &ReviewRequest) -> anyhow::Result<()> {
-    let begun = super::step::begin_run(request).await?;
-    let Some(begun) = begun else {
-        println!("No changes to review.");
-        return Ok(());
-    };
-    let run_dir = begun.run_dir.as_path();
-    let run_id = begun.run_id.as_str();
-    let run_sessions = begun.sessions.as_ref();
-
-    // Written before the child is spawned, so the command the announcement is
-    // about to advertise answers immediately rather than for the first time an
-    // hour later — and, if the child dies on its first instruction, answers at
-    // all.
+/// usable: the session is registered and its reviewers with it, the stored
+/// report already answers `ah session report <id>` ([`ReviewRun::begin`]), and
+/// the run directory is claimed for the child so no sweeper can release its
+/// workspaces. The child re-runs this dispatch pinned to the same run
+/// directory. See `crate::detach` for the owner/lifetime argument.
+async fn launch_detached(
+    request: &ReviewRequest,
+    resolved: &Resolved,
+    config: &crate::config::Config,
+) -> anyhow::Result<()> {
+    let common = &request.common;
+    let run_dir = review_run_dir(common, &resolved.repo_root);
+    std::fs::create_dir_all(&run_dir)
+        .with_context(|| format!("failed to create review output dir {}", run_dir.display()))?;
+    start_the_runs_daemon(config).await?;
+    let run = ReviewRun::begin(
+        &run_dir,
+        &resolved.subject.summary,
+        &resolved.repo_root,
+        common.agent,
+        &resolved.reviewers,
+        value_name(&common.loop_mode).as_str(),
+    )
+    .await;
+    let run_dir = run.run_dir.as_path();
+    let run_id = run.run_id.as_str();
+    let run_sessions = run.sessions.as_ref();
     let artifacts = review_artifact_coordinate_paths(run_dir);
-    if let Err(error) = reports_dir().and_then(|dir| {
-        start_report(
-            &dir,
-            run_id,
-            "review",
-            "reviewers",
-            &begun.reviewers,
-            &std::collections::BTreeMap::new(),
-            &artifacts,
-        )
-        .map(|_| ())
-    }) {
-        tracing::warn!("could not start the detached run's session report: {error:#}");
-    }
 
     // Settling this run, used by every path below that does not hand it to a
     // live child. ONE implementation, because there are two such paths — a
@@ -465,7 +841,8 @@ async fn launch_detached(request: &ReviewRequest) -> anyhow::Result<()> {
                 tracing::warn!("could not finish the failed detached run's report: {error:#}");
             }
             if let Some(channel) =
-                ProgressChannel::attach(run_sessions.map(RunSessions::run_id)).await
+                ProgressChannel::attach(run_sessions.map(crate::run_sessions::RunSessions::run_id))
+                    .await
             {
                 channel.publish_finished(&finished).await;
             }
@@ -505,7 +882,7 @@ async fn launch_detached(request: &ReviewRequest) -> anyhow::Result<()> {
                 spawn_announcement(
                     "review",
                     run_id,
-                    &format!("{} reviewer(s)", begun.reviewers.len()),
+                    &format!("{} reviewer(s)", run.reviewers.len()),
                     &review_artifact_coordinates(run_dir, 1),
                     request.common.verbose,
                 )
@@ -708,13 +1085,15 @@ mod tests {
             common: reparse(&[]).expect("a bare invocation parses"),
         };
         let lib = AhLib::new(None, None);
-        let without = engine_args(&request, Path::new("/repo"), &lib, None);
+        let plan = Path::new("/private/plan.json");
+        let without = engine_args(&request, Path::new("/repo"), &lib, None, plan);
         assert!(!without.iter().any(|arg| arg.starts_with("--project-loop")));
         let with = engine_args(
             &request,
             Path::new("/repo"),
             &lib,
             Some(Path::new("/overlay/loops/review-fan-out.mjs")),
+            plan,
         );
         assert!(with.contains(&"--project-loop=/overlay/loops/review-fan-out.mjs".to_string()));
     }
@@ -727,5 +1106,246 @@ mod tests {
         let reparsed =
             reparse(&forward_common_flags(&parsed)).expect("the forwarded defaults parse");
         assert_eq!(format!("{parsed:?}"), format!("{reparsed:?}"));
+    }
+
+    // -----------------------------------------------------------------------
+    // The launch envelope: what every reviewer session is launched with
+    // -----------------------------------------------------------------------
+    //
+    // Ports of the launcher-argument cells that pinned `ah review`'s own
+    // reviewer command line before the daemon launched reviewers. The flags
+    // now travel as a `SubSessionLaunchEnvelope`, and its `launcher_args` is
+    // the one rendering both the daemon's executor and `--dry-run` use, so the
+    // cells assert that rendering — exactly, as the originals did.
+
+    fn envelope_for(
+        argv: &[&str],
+        reviewers: &[&str],
+        accounts: &[Option<&str>],
+    ) -> SubSessionLaunchEnvelope {
+        let argv: Vec<String> = argv.iter().map(|arg| (*arg).to_string()).collect();
+        let common = reparse(&argv).expect("the invocation parses");
+        let reviewers: Vec<String> = reviewers.iter().map(|r| (*r).to_string()).collect();
+        let accounts: Vec<Option<String>> =
+            accounts.iter().map(|account| account.map(str::to_string)).collect();
+        launch_envelope_with_accounts(&common, &reviewers, &accounts, "run-1")
+            .expect("the envelope builds")
+    }
+
+    fn rendered(envelope: &SubSessionLaunchEnvelope, slot: &str) -> Vec<String> {
+        envelope.launcher_args(Some(slot)).expect("the slot renders")
+    }
+
+    fn strings(args: &[&str]) -> Vec<String> {
+        args.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    /// Reviewers verify fixes against the network (crates, docs), so a
+    /// sandboxed reviewer gets `--allow-network true` unless the operator said
+    /// otherwise; an unsandboxed one has nothing to allow.
+    #[test]
+    fn launch_envelope_allows_network_by_default_for_review_agents() {
+        let envelope = envelope_for(&["--agent=claude"], &["security"], &[None]);
+        assert_eq!(
+            rendered(&envelope, "security"),
+            strings(&[
+                "--home-isolation",
+                "isolated",
+                "__enable_sandbox",
+                "--allow-network",
+                "true",
+            ])
+        );
+        let unsandboxed = envelope_for(&["--agent=claude", "--no-sandbox"], &["security"], &[None]);
+        assert_eq!(
+            rendered(&unsandboxed, "security"),
+            strings(&["--home-isolation", "isolated"])
+        );
+    }
+
+    #[test]
+    fn launch_envelope_preserves_explicit_network_deny_for_review_agents() {
+        let envelope = envelope_for(
+            &["--agent=claude", "--allow-network=false"],
+            &["security"],
+            &[None],
+        );
+        assert_eq!(
+            rendered(&envelope, "security"),
+            strings(&[
+                "--home-isolation",
+                "isolated",
+                "__enable_sandbox",
+                "--allow-network",
+                "false",
+            ])
+        );
+    }
+
+    /// Every execution-target control reaches the reviewer's launcher, and a
+    /// remote (devcontainer) reviewer is told which files to hand back.
+    #[test]
+    fn launch_envelope_forwards_remote_sandbox_controls() {
+        let envelope = envelope_for(
+            &[
+                "--agent=claude",
+                "--sandbox-type=devcontainer",
+                "--allow-network=true",
+                "--allow-containers=false",
+                "--allow-vms=true",
+                "--allow-kvm=false",
+                "--vm-orchestrator=devcontainer",
+                "--vm-guest-os=linux",
+                "--vm-name=ah-linux-nixos-24.11-agent-harbor",
+                "--starting-point=clean",
+            ],
+            &["security"],
+            &[None],
+        );
+        assert_eq!(
+            rendered(&envelope, "security"),
+            strings(&[
+                "--home-isolation",
+                "isolated",
+                "__enable_sandbox",
+                "--sandbox-type",
+                "devcontainer",
+                "--allow-network",
+                "true",
+                "--allow-containers",
+                "false",
+                "--allow-vms",
+                "true",
+                "--allow-kvm",
+                "false",
+                "--vm-orchestrator",
+                "devcontainer",
+                "--vm-guest-os",
+                "linux",
+                "--vm-name",
+                "ah-linux-nixos-24.11-agent-harbor",
+                "--starting-point",
+                "clean",
+                "--collect-output-file",
+                "target/ah-review/run-1/ah-review-security.json",
+                "--collect-output-file",
+                "target/ah-review/run-1/ah-review-security.patch",
+            ])
+        );
+    }
+
+    /// No `--account`, and no account assigned to the reviewer: the launch
+    /// carries no `--account` at all, leaving the choice to the launcher's own
+    /// resolution. An account assigned to one reviewer reaches that reviewer
+    /// alone.
+    #[test]
+    fn launch_envelope_with_no_account_anywhere_omits_the_flag() {
+        let envelope = envelope_for(
+            &["--agent=claude"],
+            &["security", "idioms"],
+            &[None, Some("work-2")],
+        );
+        assert_eq!(
+            rendered(&envelope, "security"),
+            strings(&[
+                "--home-isolation",
+                "isolated",
+                "__enable_sandbox",
+                "--allow-network",
+                "true",
+            ]),
+            "no account anywhere → no --account flag"
+        );
+        assert_eq!(
+            rendered(&envelope, "idioms"),
+            strings(&[
+                "--home-isolation",
+                "isolated",
+                "--account",
+                "work-2",
+                "__enable_sandbox",
+                "--allow-network",
+                "true",
+            ])
+        );
+    }
+
+    /// A remote reviewer's report and patch are collected from its guest, per
+    /// reviewer, workspace-relative; a local reviewer collects nothing.
+    #[test]
+    fn launch_envelope_forwards_collected_output_files() {
+        let envelope = envelope_for(
+            &[
+                "--agent=claude",
+                "--sandbox-type=remote-vm",
+                "--vm-orchestrator=qemu",
+            ],
+            &["security", "idioms"],
+            &[None, None],
+        );
+        for reviewer in ["security", "idioms"] {
+            assert_eq!(
+                rendered(&envelope, reviewer),
+                strings(&[
+                    "--home-isolation",
+                    "isolated",
+                    "__enable_sandbox",
+                    "--sandbox-type",
+                    "vm",
+                    "--allow-network",
+                    "true",
+                    "--vm-orchestrator",
+                    "qemu",
+                    "--collect-output-file",
+                    &format!("target/ah-review/run-1/ah-review-{reviewer}.json"),
+                    "--collect-output-file",
+                    &format!("target/ah-review/run-1/ah-review-{reviewer}.patch"),
+                ]),
+                "{reviewer}"
+            );
+        }
+        let local = envelope_for(&["--agent=claude"], &["security"], &[None]);
+        assert!(
+            !rendered(&local, "security").iter().any(|arg| arg == "--collect-output-file"),
+            "a local reviewer has nothing to collect"
+        );
+    }
+
+    /// Grok reviewers run the direct `ah grok` launcher, with the operator's
+    /// model and account: `--account` pins every reviewer (no registry read),
+    /// and the dry-run line is the daemon's launch.
+    #[tokio::test]
+    async fn launch_envelope_uses_direct_grok_for_review_agents() {
+        let common = reparse(&strings(&[
+            "--agent=grok",
+            "--model=grok-composer-2.5-fast",
+            "--account=grok-work",
+        ]))
+        .expect("the invocation parses");
+        let reviewers = strings(&["security"]);
+        let envelope = launch_envelope(ReviewSubjectKind::Codebase, &common, &reviewers, "run-1")
+            .await
+            .expect("the envelope builds");
+        assert_eq!(
+            rendered(&envelope, "security"),
+            strings(&[
+                "--home-isolation",
+                "isolated",
+                "--account",
+                "grok-work",
+                "__enable_sandbox",
+                "--allow-network",
+                "true",
+            ])
+        );
+        assert_eq!(
+            launch_display(&common, &envelope, "security").expect("display"),
+            "ah grok --non-interactive --model grok-composer-2.5-fast --home-isolation isolated \
+             --account grok-work --allow-network true"
+        );
+        assert_eq!(
+            reviewer_agent(&common),
+            json!({ "agent": "grok", "model": "grok-composer-2.5-fast" })
+        );
     }
 }

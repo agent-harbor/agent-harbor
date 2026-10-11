@@ -950,7 +950,7 @@
 
     - test_name: review_agent_grok_cli_selection
       description: ah review command parsing, launcher argv, and credential preservation support Grok
-      status: passed — =just test-rust-package ah-cli -E '"test(/review_changes_cli_accepts_grok_agent|launcher_args_use_direct_grok_for_review_agents|review_shell_env_prelude_preserves_grok_credentials/)"'=; 3 passed, 0 failed, 0 ignored.
+      status: passed — =just test-rust-package ah-cli -E '"test(/review_changes_cli_accepts_grok_agent|launch_envelope_uses_direct_grok_for_review_agents/)"'=; 2 passed, 0 failed, 0 ignored. Reviewers are daemon sessions now, so the launcher-argv cell is =launch_envelope_uses_direct_grok_for_review_agents= (=crates/ah-cli/src/review/dispatch.rs=, the port of the retired =launcher_args_use_direct_grok_for_review_agents=), and credential preservation is the daemon launch path's: =a_scrubbed_launch_keeps_only_the_agents_own_credentials= (=crates/ah-agents/src/llm_credentials.rs=, the preserved set per agent, Grok included) and =an_envelope_launch_scrubs_credentials_unrelated_to_its_agent= (=crates/ah-rest-server/src/executor.rs=, the daemon launch path that applies it).
 
     - test_name: matrix_agents_are_the_documented_set
       description: Permission-question matrices document Grok as non-applicable while keeping Codex/Claude/OpenCode set assertions strict

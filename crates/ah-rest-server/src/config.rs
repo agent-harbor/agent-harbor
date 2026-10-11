@@ -746,6 +746,37 @@ pub struct ServerConfig {
     /// Skipped by serde (it never appears in TOML).
     #[doc(hidden)]
     pub hosted_pg_names: Option<ah_platform_api::schema::PgNames>,
+
+    /// How long a replica's claim on an operation dispatch attempt is
+    /// honoured (`specs/Graph-Workflows.md` §"Shared operation API").
+    ///
+    /// A replica claims the attempt, durably, before it creates the attempt's
+    /// session. While the claim is live no other replica starts that attempt;
+    /// once it lapses, the replica that stopped or stalled holding it is
+    /// presumed gone and another one finishes the dispatch — adopting the
+    /// session by its operation labels if it exists, creating it otherwise.
+    /// It must comfortably exceed the time one session admission takes.
+    pub operation_dispatch_lease: std::time::Duration,
+
+    /// How often each replica sweeps for orphaned operation sessions
+    /// (`specs/Graph-Workflows.md` §"Shared operation API").
+    ///
+    /// A session started for an operation that is not the operation's
+    /// execution — its replica lost the race to record it, and may have
+    /// stopped before it could stop the session itself — is stopped by
+    /// whichever replica sweeps next, once at startup and then on this
+    /// interval ([`crate::handlers::operations::sweep_orphaned_sessions`]).
+    /// Every read of the operation sweeps it too, so this bounds how long an
+    /// orphan of an operation nobody reads can run.
+    pub operation_orphan_sweep_interval: std::time::Duration,
+
+    /// Test-support seam into the operation dispatch's in-doubt windows
+    /// ([`crate::task_operations::OperationDispatchProbe`]). `None` outside
+    /// the tests of those races.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub operation_dispatch_probe:
+        Option<std::sync::Arc<dyn crate::task_operations::OperationDispatchProbe>>,
 }
 
 impl ServerConfig {
@@ -943,9 +974,23 @@ impl Default for ServerConfig {
             matrix_max_concurrent_syncs: crate::matrix_inbound::DEFAULT_MATRIX_MAX_CONCURRENT_SYNCS,
             // Production leaves the hosted PG names unset (→ PgNames::production).
             hosted_pg_names: None,
+            operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
+            operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
+            #[cfg(feature = "test-support")]
+            operation_dispatch_probe: None,
         }
     }
 }
+
+/// Default value for [`ServerConfig::operation_dispatch_lease`].
+pub const DEFAULT_OPERATION_DISPATCH_LEASE: std::time::Duration =
+    std::time::Duration::from_secs(120);
+
+/// Default value for [`ServerConfig::operation_orphan_sweep_interval`]: well
+/// inside the dispatch lease, so an orphan left by a replica that stopped is
+/// stopped long before a human would wonder why two sessions ran.
+pub const DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(15);
 
 /// Default value for [`ServerConfig::max_branded_bots_per_tenant`].
 pub const DEFAULT_MAX_BRANDED_BOTS_PER_TENANT: u32 = 5;

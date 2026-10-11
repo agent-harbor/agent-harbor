@@ -1914,7 +1914,7 @@ impl AccessPointArgs {
             // No shared in-process peer needs the CA in this mode —
             // pass `None` so the REST stack keeps its existing
             // fresh-CA-per-process default.
-            let config = self.unified_server_config_for_daemon_mode(None, None, None).await?;
+            let config = self.unified_server_config_for_daemon_mode(None, None, None, None).await?;
             return crate::daemon::runtime::run_unified_server(config).await;
         }
 
@@ -2006,6 +2006,14 @@ impl AccessPointArgs {
             let shared_executor_router =
                 std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new());
 
+            // One assignment host registry, shared between the REST stack and
+            // the fleet accept loop — same reason as the two above. A connected
+            // executor has to become visible to the code resolving
+            // `fleet.requiredHosts`; two instances would register it where
+            // nothing reads, which is the defect this closes.
+            let shared_host_registry =
+                std::sync::Arc::new(ah_rest_server::fleet_assignment::DynamicHostRegistry::new());
+
             // Load fleet configuration if provided
             let fleet_config = self.load_fleet_config()?;
             let fleet_name = self.fleet_name.clone().unwrap_or_else(|| "default".to_string());
@@ -2055,6 +2063,7 @@ impl AccessPointArgs {
                     Some(shared_svid_issuer.clone()),
                     Some(shared_executor_presence.clone()),
                     Some(shared_executor_router.clone()),
+                    Some(shared_host_registry.clone()),
                 )
                 .await?;
             let pid_file_path = unified_config.pid_file_path.clone();
@@ -2072,6 +2081,7 @@ impl AccessPointArgs {
                 server_tls,
                 database.clone(),
                 Some(shared_executor_router.clone()),
+                Some(shared_host_registry.clone()),
                 pid_file_path,
             );
 
@@ -2153,6 +2163,9 @@ impl AccessPointArgs {
         shared_executor_router: Option<
             std::sync::Arc<ah_rest_server::executor_routing::StaticExecutorRouter>,
         >,
+        shared_host_registry: Option<
+            std::sync::Arc<ah_rest_server::fleet_assignment::DynamicHostRegistry>,
+        >,
     ) -> Result<crate::daemon::runtime::UnifiedServerConfig> {
         use crate::daemon::{resolve_control_socket_path, resolve_pid_file_path};
 
@@ -2210,6 +2223,7 @@ impl AccessPointArgs {
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
+            host_registry: shared_host_registry,
             executor_session_router: shared_executor_router,
         })
     }
@@ -2230,6 +2244,9 @@ impl AccessPointArgs {
         >,
         shared_executor_router: Option<
             std::sync::Arc<ah_rest_server::executor_routing::StaticExecutorRouter>,
+        >,
+        shared_host_registry: Option<
+            std::sync::Arc<ah_rest_server::fleet_assignment::DynamicHostRegistry>,
         >,
     ) -> Result<crate::daemon::runtime::UnifiedServerConfig> {
         use crate::daemon::{resolve_control_socket_path, resolve_pid_file_path};
@@ -2290,6 +2307,7 @@ impl AccessPointArgs {
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
+            host_registry: shared_host_registry,
             executor_session_router: shared_executor_router,
         })
     }
@@ -2321,6 +2339,10 @@ impl AccessPointArgs {
         );
         let shared_executor_router =
             std::sync::Arc::new(ah_rest_server::executor_routing::StaticExecutorRouter::new());
+        // Shared with the REST stack so a connected executor becomes an
+        // assignable host (see the same construction in the non-daemon path).
+        let shared_host_registry =
+            std::sync::Arc::new(ah_rest_server::fleet_assignment::DynamicHostRegistry::new());
 
         let fleet_config = self.load_fleet_config()?;
         let fleet_name = self.fleet_name.clone().unwrap_or_else(|| "default".to_string());
@@ -2353,6 +2375,7 @@ impl AccessPointArgs {
                 Some(shared_svid_issuer.clone()),
                 Some(shared_executor_presence.clone()),
                 Some(shared_executor_router.clone()),
+                Some(shared_host_registry.clone()),
             )
             .await?;
         let pid_file_path = unified_config.pid_file_path.clone();
@@ -2368,6 +2391,7 @@ impl AccessPointArgs {
             server_tls,
             database,
             Some(shared_executor_router),
+            Some(shared_host_registry),
             pid_file_path,
         );
 
@@ -2498,6 +2522,12 @@ impl AccessPointArgs {
         // routes. `None` is accepted (legacy callers) but production
         // wiring always passes `Some` for SC9-era environments.
         executor_router: Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
+        // The fleet-assignment host registry. An executor that has claimed its
+        // gateway is a machine a task can be placed on, and until it is registered
+        // here `fleet.required_hosts` cannot name it: assignment reads this
+        // registry and nothing else. `None` is accepted for callers with no REST
+        // stack (tests, legacy wiring).
+        host_registry: Option<Arc<ah_rest_server::fleet_assignment::DynamicHostRegistry>>,
         pid_file_path: PathBuf,
     ) -> Result<()> {
         // Log the fleet inventory on startup
@@ -2579,6 +2609,7 @@ impl AccessPointArgs {
             let expected_tenant_id = org_id.clone();
             let db_for_conn = database.clone();
             let router_for_conn = executor_router.clone();
+            let hosts_for_conn = host_registry.clone();
 
             tokio::spawn(async move {
                 match connecting.await {
@@ -2597,6 +2628,7 @@ impl AccessPointArgs {
                             &expected_tenant_id,
                             db_for_conn,
                             router_for_conn,
+                            hosts_for_conn,
                         )
                         .await
                         {
@@ -3790,6 +3822,13 @@ async fn authoritative_executor_tenant(
 /// unless it matches the cert-derived `vm_id`, defeating cross-executor
 /// impersonation (a holder of any valid SVID claiming a victim's
 /// executor_id). The tenant is validated as an additional guard.
+// Eight parameters, one over clippy's threshold. The eighth is the
+// fleet-assignment host registry, which has to be the same instance the REST
+// stack reads or a connected executor registers where nothing looks — the
+// defect this function now closes. Bundling the four optional REST handles
+// into a struct would be the tidier shape and is worth doing, but not in the
+// change that makes placement work.
+#[allow(clippy::too_many_arguments)]
 pub async fn handle_executor_connection(
     connection: quinn::Connection,
     registry: ExecutorRegistry,
@@ -3805,6 +3844,10 @@ pub async fn handle_executor_connection(
     // launch endpoint instead of pulling against a torn-down QUIC
     // connection.
     executor_router: Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
+    // The fleet-assignment host registry. A connected executor holding its
+    // gateway is a machine a task can be placed on, and assignment reads this
+    // registry and nothing else. `None` for callers with no REST stack.
+    host_registry: Option<Arc<ah_rest_server::fleet_assignment::DynamicHostRegistry>>,
 ) -> Result<()> {
     let remote_addr = connection.remote_address();
 
@@ -4066,6 +4109,53 @@ pub async fn handle_executor_connection(
 
     // Add executor to registry
     registry.add(executor).await;
+
+    // And make it placeable. Fleet assignment resolves
+    // `fleet.required_hosts` against the REST host registry, so an executor
+    // that is enrolled, connected and holding its gateway was still invisible
+    // to placement until this call — which is why naming a real machine failed
+    // with "host not available in registry" while fictional seeded hosts
+    // resolved fine. The OS comes from the `Hello` labels the executor
+    // advertises; an executor too old to send one is registered without a
+    // usable OS rather than guessed at, so an OS-shaped fleet request will not
+    // match it.
+    if let Some(hosts) = host_registry.as_ref() {
+        // `OperatingSystem` has no string parser, and the label is whatever the
+        // executor's `std::env::consts::OS` reported, so the mapping is spelled
+        // out. An unrecognized value is NOT guessed at: a wrong OS would place
+        // Linux work on a macOS machine, which is worse than refusing to place
+        // it at all.
+        let os = hello_data.labels.get("os").map(String::as_str).and_then(|label| match label {
+            "linux" => Some(ah_domain_types::OperatingSystem::Linux),
+            "macos" => Some(ah_domain_types::OperatingSystem::Macos),
+            "windows" => Some(ah_domain_types::OperatingSystem::Windows),
+            _ => None,
+        });
+        match os {
+            Some(os) => {
+                let mut host =
+                    ah_rest_server::fleet_assignment::AvailableHost::new(executor_id.clone(), os);
+                host.org_id = Some(authoritative_tenant_id.clone());
+                hosts.register(host);
+                // INFO, not debug: "this machine became placeable" is a fleet
+                // membership event an operator needs in a default-level log,
+                // and its absence is the symptom when a task cannot be placed.
+                info!(
+                    executor_id = %executor_id,
+                    os = ?os,
+                    "registered executor as an assignable fleet host"
+                );
+            }
+            None => {
+                warn!(
+                    executor_id = %executor_id,
+                    advertised = ?hello_data.labels.get("os"),
+                    "executor advertised no recognizable OS label; it will not be \
+                     placeable by OS-shaped fleet requirements"
+                );
+            }
+        }
+    }
 
     let executor_count = registry.count().await;
     debug!(
@@ -4402,6 +4492,13 @@ pub async fn handle_executor_connection(
     registry
         .remove_if_connection_matches(&executor_id, &authoritative_tenant_id, &connection)
         .await;
+
+    // A disconnected executor is not a placement target. Leaving it registered
+    // would let assignment pick a machine whose QUIC connection is gone, which
+    // is the failure the seeded mock hosts produced in a different way.
+    if let Some(hosts) = host_registry.as_ref() {
+        hosts.unregister(&executor_id);
+    }
 
     // SC3 / LR4: drop the row from the REST presence registry too so
     // a stale `Available` entry doesn't survive the QUIC tear-down.

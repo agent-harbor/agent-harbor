@@ -823,6 +823,32 @@ fn misspelled_budget_field_in(body: &[u8]) -> Option<String> {
 // Task Endpoints
 // =============================================================================
 
+/// Validate a task's sub-session launch envelope before anything is created.
+///
+/// The envelope turns into launcher flags on the HOST that executes the
+/// sub-sessions — `--home-isolation host`, `--account`, the sandbox switch — so
+/// it is the same kind of decision as an ACP launch command: the operator's,
+/// on their own machine. A multi-tenant deployment refuses it from a tenant for
+/// the same reason it refuses tenant-supplied launch commands
+/// ([`reject_tenant_supplied_acp_launch_commands`]); everywhere else a
+/// malformed envelope is refused rather than half-applied.
+fn validate_sub_session_launch(
+    request: &CreateTaskRequest,
+    deployment_mode: DeploymentMode,
+) -> ServerResult<()> {
+    let Some(envelope) = request.sub_session_launch.as_ref() else {
+        return Ok(());
+    };
+    if deployment_mode == DeploymentMode::MultiTenant {
+        return Err(ServerError::BadRequest(
+            "subSessionLaunch is an operator launch decision and is not accepted from a tenant \
+             of a multi-tenant deployment"
+                .to_string(),
+        ));
+    }
+    envelope.validate().map_err(ServerError::BadRequest)
+}
+
 /// Create a new task and spawn session(s)
 ///
 /// POST /api/v1/tasks
@@ -886,6 +912,7 @@ pub async fn create_task(
         ServerError::BadRequest(format!("Invalid request body: {e}"))
     })?;
     reject_tenant_supplied_acp_launch_commands(&request, state.config.deployment_mode)?;
+    validate_sub_session_launch(&request, state.config.deployment_mode)?;
 
     // Debug: log agent details for E2E test debugging
     for (i, agent) in request.agents.iter().enumerate() {
@@ -992,6 +1019,12 @@ pub async fn create_task(
     // warning: admission cannot tell "uncapped" from "the ceiling you asked for
     // was dropped", so every other guard stayed sound and none of them fired.
     crate::budget::refuse_unknown_agent_harbor_labels(&request.labels)
+        .map_err(ServerError::BadRequest)?;
+    // `ah.launch.*` / `ah.workspace.*` are the server's own record of a
+    // sub-session's launch and workspace; a create-task label map that named
+    // one would reach every session this task creates, past the envelope
+    // validation below and past the multi-tenant refusal of launch decisions.
+    crate::sub_session_workspace::refuse_server_owned_launch_labels(&request.labels)
         .map_err(ServerError::BadRequest)?;
     // The channel this task arrived on (`specs/Communication-Channels.md`
     // § "Channel Symmetry"). Validated before any side effect; recorded on the
@@ -1290,6 +1323,23 @@ pub async fn create_task(
     })?;
     crate::feedback_channels::record_task_origin(&state, &tenant_ctx, &task_id, &task_origin)
         .await?;
+    // The launcher flags every sub-session of this task runs with, stored on
+    // the task row: the executor renders each sub-session's launch from THIS
+    // copy, so a Manager's spawn may select from what the task's creator
+    // declared but never widen it, and a daemon restart cannot drop it (which
+    // would launch the task's remaining sub-sessions with the launcher
+    // defaults — sandbox off — while the task declared it on).
+    if let Some(envelope) = request.sub_session_launch.as_ref() {
+        let value = serde_json::to_value(envelope).map_err(|error| {
+            ServerError::Internal(format!("failed to encode the launch envelope: {error}"))
+        })?;
+        TaskStore::for_database(state.db.as_ref(), &tenant_ctx)
+            .set_sub_session_launch(&TaskId(task_id.clone()), &value)
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!("failed to record the launch envelope: {error}"))
+            })?;
+    }
 
     // Register task-associated context files (the new typed listing,
     // distinct from the prompt-context `contextFiles` field). The

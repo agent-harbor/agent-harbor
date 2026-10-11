@@ -209,7 +209,7 @@
               cp -a ${rustWorkspaceFilesetSource} "$out"
               chmod -R u+w "$out"
               mkdir -p "$out/platform/crates"
-              for crate in ah-platform-api ah-auth ah-vault-sync ah-billing ah-platform-access-point; do
+              for crate in ah-platform-api ah-auth ah-vault-sync ah-billing ah-platform-access-point ah-admin-api; do
                 if [ -d "${inputs.platform}/crates/$crate" ]; then
                   cp -a "${inputs.platform}/crates/$crate" "$out/platform/crates/$crate"
                 else
@@ -228,6 +228,31 @@
                   --replace-fail '  "crates/ah-rest-server",' \
                   '  "crates/ah-rest-server",
         "platform/crates/ah-platform-access-point",'
+              fi
+
+              # Same treatment for the commercial admin/tenant-portal control
+              # plane, which moved to the platform workspace in phase 3 of the
+              # parent -> platform dependency inversion. `ah-admin-api` ships a
+              # NixOS module, a Docker image and the WebUI e2e server launcher,
+              # all of which resolve `pkgs.ah-admin-api` / the `ah-admin-api`
+              # binary name — unchanged by the move. Only the crate that carries
+              # it moved, so the generated-only member below is what keeps
+              # `cargoBuildFlags = [ "-p" "ah-admin-api" ]` resolvable from this
+              # product-workspace root.
+              #
+              # Guarded on the overlay actually having happened: `inputs.platform`
+              # is pinned to the submodule's `dev` branch, so until this crate is
+              # promoted there the loop above prints its skip note and this
+              # substitution must not add a member path that does not exist —
+              # cargo refuses the whole workspace for a missing member, which
+              # would break every derivation sharing this source, not just this
+              # one.
+              if [ -d "$out/platform/crates/ah-admin-api" ] \
+                && ! grep -Fq '"platform/crates/ah-admin-api"' "$out/Cargo.toml"; then
+                substituteInPlace "$out/Cargo.toml" \
+                  --replace-fail '  "crates/ah-rest-server",' \
+                  '  "crates/ah-rest-server",
+        "platform/crates/ah-admin-api",'
               fi
 
               # Overlay the WebUI CSR bundle at the exact path rust-embed reads
@@ -1535,9 +1560,41 @@
       # ==========================================================================
       # M14: Admin Dashboard Backend API
       # ==========================================================================
-      # Build ah-admin-api binary from the workspace.
+      # Builds the `ah-admin-api` binary from the platform crate that is
+      # overlaid into the workspace at platform/crates/ah-admin-api (see
+      # rustWorkspaceSource above) — the same seam `ah-billing` and
+      # `ah-platform-access-point` use. The crate moved there in phase 3 of the
+      # parent -> platform dependency inversion; the package attribute, the
+      # binary name, `mainProgram` and the Docker image below are all unchanged,
+      # so the NixOS module and every deployment check resolve the same thing.
       # This is the Admin Dashboard Backend API for managing tenants, quotas,
       # API keys, usage statistics, and audit logs in multi-tenant deployments.
+      #
+      # ── KNOWN BLOCKER, measured, not an oversight ────────────────────────────
+      # `cargoLock = workspaceCargoLock` vendors exactly the crates the PRODUCT
+      # lock names, and `ah-admin-api` is the first overlaid platform crate that
+      # needs registry dependencies the product lock no longer carries. When the
+      # crate left `crates/`, `Cargo.lock` lost `utoipa`, `utoipa-gen`,
+      # `utoipa-swagger-ui` and `zip` with it (measured: the parent lock's
+      # removed-package set is exactly those four plus `ah-admin-api`), because
+      # no remaining `crates/*` member uses them. They are in
+      # `platform/Cargo.lock` instead. So this derivation cannot build offline
+      # as written; `ah-platform-access-point` and `ah-migrate-hosted` share this
+      # structure only because neither introduced a dependency the product lock
+      # was missing.
+      #
+      # It is NOT fixed here because it cannot be verified here: `inputs.platform`
+      # is `github:agent-harbor/platform?ref=dev` and this crate is on `agents`,
+      # so every `nix build` of it fails before reaching the vendor directory.
+      # The order is: land the submodule on `dev` -> bump `flake.lock` -> then
+      # switch this derivation to vendor from the commercial lock
+      # (`import ./workspace-cargo-lock.nix { lockFile = "${inputs.platform}/Cargo.lock"; … }`)
+      # and build through the commercial manifest, and verify that the install
+      # hook still finds the binary (cargo's target directory follows the
+      # manifest, which is the part that needs a real run rather than a reading).
+      # Hand-adding the four crates back to the product lock is NOT the fix: they
+      # have no product-workspace consumer, so the next lock refresh drops them
+      # again.
       # ==========================================================================
       ah-admin-api-binary = workspaceRustPlatform.buildRustPackage rec {
         pname = "ah-admin-api";

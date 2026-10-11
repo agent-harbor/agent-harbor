@@ -94,6 +94,22 @@ impl XpcControlService {
             Request::DirClose(_) => todo!("DirClose not implemented for XPC control"),
             Request::Readlink(_) => todo!("Readlink not implemented for XPC control"),
             Request::PathOp(_) => todo!("PathOp not implemented for XPC control"),
+            // A by-name stat is a filesystem data-path query, served by the
+            // daemon (`stat_by_name_response`), not by this control service.
+            // Refused rather than `todo!()`: the surrounding arms panic on
+            // requests they do not serve, and a panic here takes down the XPC
+            // service on input it should simply decline — `SnapshotExport` and
+            // `BranchBind` above already decline this way.
+            //
+            // This arm's absence is why `agentharborfs-fskit-host` stopped
+            // compiling: `Request::StatByName` was added to the proto and every
+            // other backend updated, but FSKit is macOS-only and so is this
+            // crate, so a Linux-only check never saw the non-exhaustive match.
+            Request::StatByName((_, _)) => Ok(Response::error(
+                "StatByName is a data-path query and is not served by the FSKit host control service".into(),
+                Some(libc::ENOTSUP as u32),
+            )
+            .as_ssz_bytes()),
             Request::InterposeSetGet(_) => todo!("InterposeSetGet not implemented for XPC control"),
             Request::WatchRegisterFSEventsPort(_) => {
                 todo!("WatchRegisterFSEventsPort not implemented for XPC control")

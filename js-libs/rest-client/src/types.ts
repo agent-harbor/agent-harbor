@@ -2471,6 +2471,34 @@ export interface FeedbackAttachment {
    * § "Captured screens".
    */
   sourceCapture?: SourceCapture;
+  /**
+   * Marks a mockup derived from the user's own product, inseparably from the
+   * disclaimer every surface shows with it. The server refuses the marker
+   * without its exact disclaimer, refuses a `disclaimer` outside it, and adds
+   * it to any attachment that names a `sourceCapture` (such an attachment is
+   * derived by definition). See specs/Agent-Feedback.md § "Derived mockups".
+   */
+  derived?: DerivedMockup;
+}
+
+/**
+ * The disclaimer a mockup derived from the user's own product carries, and
+ * every surface shows with it: both that it is a mockup rather than a
+ * rendering of the real product, and that differences are artifacts of the
+ * mockup rather than proposed changes. The contract fixes the text; this is
+ * the TypeScript mirror of `DERIVED_MOCKUP_DISCLAIMER` in
+ * `crates/ah-rest-api-contract/src/types.rs`, checked against the published
+ * OpenAPI document (`MockupDisclaimer`).
+ */
+export const DERIVED_MOCKUP_DISCLAIMER =
+  'This is a visual mockup, not a rendering of your actual product. Differences from your real screens are artifacts of the mockup, not proposed changes.' as const;
+
+/**
+ * The derived-mockup marker. It has no spelling without its disclaimer:
+ * `derived: true`, `derived: {}` and any other disclaimer text are refused.
+ */
+export interface DerivedMockup {
+  disclaimer: typeof DERIVED_MOCKUP_DISCLAIMER;
 }
 
 /**
@@ -5120,6 +5148,14 @@ export interface FeedbackChannelDelivery {
   retractedAt?: string;
   retraction?: 'deleted' | 'notice' | 'feed';
   error?: string;
+  /**
+   * On a `failed` delivery: the send was interrupted or met a temporary
+   * channel failure, so the message may still have reached the channel.
+   * Withdrawing the request posts a withdrawal notice for it.
+   */
+  outcomeUnknown?: boolean;
+  /** Retraction attempts that failed transiently and are being retried. */
+  retractionAttempts?: number;
 }
 
 /** One entry of a surface's feed (`GET /api/v1/feedback-deliveries`). */
@@ -5130,6 +5166,11 @@ export interface FeedbackDeliveryFeedItem {
   question: string;
   status: FeedbackStatus;
   delivery: FeedbackChannelDelivery;
+  /**
+   * Present when the request shows a mockup derived from the user's own
+   * product: a surface that lists the request shows this disclaimer with it.
+   */
+  derived?: DerivedMockup;
 }
 
 /** `GET /api/v1/feedback-deliveries?channel=` response. */
@@ -5183,6 +5224,44 @@ export interface FeedbackResponseItem {
   origin?: ChannelOrigin;
   /** How the request was delivered on its origin channel */
   delivery?: FeedbackChannelDelivery;
+  /**
+   * The speculative exploration of the request's candidate answers: which
+   * answers are being researched while the user thinks, the session exploring
+   * each, and what the answer did to them (`specs/Agent-Feedback.md`
+   * § "Speculative exploration").
+   */
+  exploration?: FeedbackExploration;
+}
+
+/** What became of one candidate answer's speculative exploration. */
+export type ExplorationState = 'queued' | 'exploring' | 'kept' | 'pruned';
+
+/** One candidate answer under exploration. */
+export interface ExploredAnswer {
+  /** The id of one of the request's options. */
+  answer: string;
+  /** The session exploring it; absent while queued. */
+  sessionId?: string;
+  /** What became of the exploration. */
+  state: ExplorationState;
+  /**
+   * On a kept answer: the session continuing its research under the narrowed
+   * brief, in the workspace the explorer held.
+   */
+  continuationId?: string;
+}
+
+/**
+ * The speculation a feedback request carries, recorded on the request so it
+ * stays readable after the sessions it names exit.
+ *
+ * Written with `PUT /api/v1/tasks/{id}/feedback/{fid}/exploration`.
+ */
+export interface FeedbackExploration {
+  /** At most this many answers are `exploring` at once; the excess is `queued`. */
+  maxConcurrent: number;
+  /** The candidate answers, in the order the explorer took them up. */
+  answers: ExploredAnswer[];
 }
 
 /**

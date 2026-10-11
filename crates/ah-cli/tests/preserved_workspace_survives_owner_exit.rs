@@ -50,7 +50,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use ah_cli::review::{
-    ReviewRunLifetime, ReviewWorkspaceCleanupTarget, cleanup_review_run_resources,
+    ReviewRunLifetime, ReviewWorkspaceCleanupTarget, ReviewerSessions, cleanup_review_run_resources,
 };
 use ah_fs_snapshots::reconciler::{
     ZfsOwnerLeaseDecision, decide_zfs_intent_lease, zfs_intent_is_persistent,
@@ -502,15 +502,19 @@ async fn keep_workspaces_is_honoured_past_process_exit() {
     cleanup_review_run_resources(
         &[ReviewWorkspaceCleanupTarget {
             reviewer: "reviewer-1".to_string(),
+            session_id: None,
             exec_path: workspace.path().to_path_buf(),
             cleanup_token: Some(token),
             task_branch: None,
             base_commit: None,
             status_file: None,
+            report_file: None,
+            verdict: None,
         }],
         repo_root.path(),
         run_dir.path(),
         &ReviewRunLifetime::Finished,
+        &ReviewerSessions::NoDaemon,
         true,
         false,
     )
@@ -566,15 +570,19 @@ async fn a_refused_teardown_preserves_the_workspace_past_process_exit() {
     let error = cleanup_review_run_resources(
         &[ReviewWorkspaceCleanupTarget {
             reviewer: "reviewer-1".to_string(),
+            session_id: None,
             exec_path: workspace.clone(),
             cleanup_token: Some(token),
             task_branch: Some("ah-review-reviewer-1".to_string()),
             base_commit: None,
             status_file: None,
+            report_file: None,
+            verdict: None,
         }],
         &repo_root,
         run_dir.path(),
         &ReviewRunLifetime::Finished,
+        &ReviewerSessions::NoDaemon,
         false,
         false,
     )

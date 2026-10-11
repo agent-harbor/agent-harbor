@@ -25,7 +25,7 @@ Neovim is the primary target — the implementation language is Lua, the UI uses
 - Reimplementing Fugitive / Gitsigns / Neogit for AgentHarborFS — the plugin integrates with whichever of those the user has installed. [status:proposed]
 - A non-modal UI. The side panel respects Neovim's modal model: it has a normal mode, an insert mode for the reply input, etc. [status:proposed]
 - Authenticating to remote Agent Harbor clusters in the MVP. [status:proposed]
-- Full feature parity with Neovim under Vim 9. The Vim 9 build covers the read path (timeline display, task selection, file reveal) and omits the write path features (reply input, voice, task entry) that depend on Neovim-only primitives. [status:proposed]
+- Full feature parity with Neovim under Vim 9. The Vim 9 build covers the read path (timeline display, task selection, file reveal) and omits the write path features (reply input, voice, task entry) that depend on Neovim-only primitives. The one write-path exception is the "External-Editor Task Prompt Mode" below, which needs only `system()` and `json_decode()`. [status:proposed]
 
 ## Related Documents
 
@@ -162,6 +162,75 @@ Voice input modes (click-to-talk, hold-to-talk, always-on) are exposed via `:Age
 - Agents field accepts `+` / `-` to add/remove instances of a model under cursor.
 - The _Repository_ field defaults to the result of `vim.fs.find('.git', { upward = true, path = vim.fn.expand('%:p:h') })` resolved through the daemon's repo lookup.
 
+## External-Editor Task Prompt Mode [status:implemented]
+
+A second, independent entry path: the user runs `ah task create` (or `ah plan`)
+in a terminal with no `--prompt`, and `ah` launches `$EDITOR` on a scratch file.
+Unlike `:AgentHarborNew` above, Vim here is a _sub-process of `ah`_ and the
+prompt is plain text in a file, not a REST payload.
+
+`ftdetect/agent-harbor-task-prompt.vim` maps that file to the
+`agent-harbor-task-prompt` filetype, matching the
+[Editor scratch-file contract](../CLI/task.md#editor-scratch-file-contract):
+
+```text
+<tmp>/agent-harbor/ah-task-prompt-<pid>-<nonce>.ahtask
+<tmp>/agent-harbor/ah-plan-prompt-<pid>-<nonce>.ahplan
+```
+
+The autocmd patterns pair the basename prefix with the extension
+(`ah-task-prompt-*.ahtask`, `ah-plan-prompt-*.ahplan`), so a user's own
+`notes.ahtask` is left alone. The patterns contain no `/` and therefore match
+the file-name tail, which is deliberate: the temp directory varies per platform,
+which is exactly why the contract puts the recognizable part in the basename.
+
+### Completions
+
+The mode offers completion on the same trigger symbols as the TUI dashboard's
+prompt textarea — `/` and `~` for filesystem paths, `@` for workspace files —
+and it does **not** compute the candidates itself. Both the `omnifunc` and the
+auto-trigger shell out to
+[`ah autocomplete --json`](../CLI/completion.md#ah-autocomplete), which is the
+single authority for both the token rules (where a trigger counts, and what span
+a candidate replaces) and the candidate vocabulary.
+
+- `omnifunc` (`<C-x><C-o>`) returns `tokenStart` from `ah` as its `findstart`
+  byte column, so the trigger character is part of the replaced span. It returns
+  `-3` (cancel, leave the text alone) when no trigger is active or `ah` is
+  unreachable.
+- Under Neovim the ftplugin also auto-triggers on `TextChangedI`, asynchronously
+  via `vim.system` so a repository scan never blocks typing. The request is
+  discarded if the cursor moved or insert mode was left while it was in flight,
+  and it is skipped entirely while a popup is already open — `complete()`
+  narrows the open popup as the user types further. Set
+  `vim.g.agent_harbor_task_prompt_autotrigger = false` to require an explicit
+  `<C-Space>`.
+- Completion items set `equal = 1` so Vim does not re-filter them: `ah` has
+  already matched and ranked, and Vim's own prefix filtering would throw away
+  every fuzzy hit (`@edi` matches `crates/ah-core/src/editor.rs`).
+- `ah` runs with `cwd` set to `AH_PROMPT_WORKSPACE`. The buffer's own directory
+  is the temp directory and would resolve `@` against the wrong tree.
+- The backtick command palette is deliberately not offered: it is a
+  dashboard-only surface.
+
+### Keys
+
+| Key                           | Effect                                                      |
+| ----------------------------- | ----------------------------------------------------------- |
+| `<C-x><C-o>` / i\_`<C-Space>` | Complete the trigger token at the cursor.                   |
+| `<C-s>` (normal)              | Save and hand control back to `ah`.                         |
+| `<leader>ak` (normal)         | Empty the buffer, save, and exit — `ah`'s documented abort. |
+
+`commentstring` is `# %s`, matching the hint block `ah` writes and strips.
+
+### Vim 9
+
+Unlike the task-entry float, this mode **is** available under Vim 9: it needs
+only `system()` and `json_decode()`. Vim 9 gets the synchronous `omnifunc` path
+with no auto-trigger, implemented in `autoload/agent_harbor.vim`.
+`ftplugin/agent-harbor-task-prompt.vim` bails out under Neovim so the Lua
+ftplugin owns the buffer there.
+
 ## Architecture
 
 ```
@@ -205,6 +274,7 @@ ide-plugins/vim/
 ├── lua/agent-harbor/timeline.lua          ; activity card rendering
 ├── lua/agent-harbor/accordion.lua         ; active-tasks fold section
 ├── lua/agent-harbor/task-entry.lua        ; new-task floating window
+├── lua/agent-harbor/task-prompt.lua      ; $EDITOR task/plan prompt completion
 ├── lua/agent-harbor/reply.lua             ; reply input floating window
 ├── lua/agent-harbor/workspace.lua         ; re-rooting, buffer refresh
 ├── lua/agent-harbor/branchfs.lua          ; BranchFS BufRead/BufWrite handlers + explorer
@@ -217,6 +287,9 @@ ide-plugins/vim/
 ├── plugin/agent-harbor.lua                ; commands and default keymaps
 ├── ftplugin/agent-harbor.lua              ; panel buffer ftplugin
 ├── ftplugin/agent-harbor-reply.lua        ; reply composition buffer ftplugin
+├── ftdetect/agent-harbor-task-prompt.vim ; $EDITOR prompt scratch-file detection
+├── ftplugin/agent-harbor-task-prompt.lua ; $EDITOR prompt buffer ftplugin (Neovim)
+├── ftplugin/agent-harbor-task-prompt.vim ; $EDITOR prompt buffer ftplugin (Vim 9)
 │
 ├── viewmodel-src/                         ; TypeScript source for Vim-specific ViewModels (Vitest-tested)
 ├── lua-generated/                         ; Lua tables emitted by ide-plugins/shared/codegen
@@ -638,14 +711,14 @@ cp -R /path/to/agent-harbor/ide-plugins/nvim \
 
 ## Risks
 
-| Risk                                                                               | Likelihood    | Impact | Mitigation                                                        |
-| ---------------------------------------------------------------------------------- | ------------- | ------ | ----------------------------------------------------------------- |
-| `vim.system` semantics change between Neovim minor versions.                       | Low           | Medium | Pin a min `0.10`; CI against `stable` and `nightly`.              |
-| SSE via `curl` subprocess is flaky on Windows.                                     | Medium        | Medium | Test on Windows in CI; fall back to long-polling if needed.       |
-| Re-rooting trashes a buffer with unsaved changes.                                  | Medium        | High   | Default `'prompt'`; never silently `:edit!` modified buffers.     |
-| Each major git plugin has a different "refresh me" API.                            | High          | Low    | Use per-plugin autocmd bridges; default no-op when plugin absent. |
-| `vim.ui.select` ergonomics differ across pickers (`telescope`, `fzf-lua`, native). | Medium        | Low    | Use the user's configured picker; document expected behaviour.    |
-| Vim 9 popup buffer limitations break the task-entry UX.                            | Confirmed gap | Medium | Document Vim 9 as read-mostly; full write path is Neovim-only.    |
+| Risk                                                                               | Likelihood    | Impact | Mitigation                                                                                                                                                                      |
+| ---------------------------------------------------------------------------------- | ------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `vim.system` semantics change between Neovim minor versions.                       | Low           | Medium | Pin a min `0.10`; CI against `stable` and `nightly`.                                                                                                                            |
+| SSE via `curl` subprocess is flaky on Windows.                                     | Medium        | Medium | Test on Windows in CI; fall back to long-polling if needed.                                                                                                                     |
+| Re-rooting trashes a buffer with unsaved changes.                                  | Medium        | High   | Default `'prompt'`; never silently `:edit!` modified buffers.                                                                                                                   |
+| Each major git plugin has a different "refresh me" API.                            | High          | Low    | Use per-plugin autocmd bridges; default no-op when plugin absent.                                                                                                               |
+| `vim.ui.select` ergonomics differ across pickers (`telescope`, `fzf-lua`, native). | Medium        | Low    | Use the user's configured picker; document expected behaviour.                                                                                                                  |
+| Vim 9 popup buffer limitations break the task-entry UX.                            | Confirmed gap | Medium | Document Vim 9 as read-mostly; full write path is Neovim-only. The `$EDITOR` task-prompt mode is the exception: it needs only `system()` and `json_decode()`, so Vim 9 gets it. |
 
 ## Open Questions
 

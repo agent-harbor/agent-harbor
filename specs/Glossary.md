@@ -454,6 +454,59 @@ agentic` sits inside.
 - **Definition**: A storage optimization where filesystem snapshots share unchanged data with their parent. Only modified blocks/files are physically copied. Enables cheap, fast snapshots.
 - **Notes**: Implementation varies by platform: APFS clones on macOS, btrfs/ZFS snapshots on Linux, or file-level CoW via AgentHarborFS.
 
+## Credential Vault & Crypto
+
+Canonical source: `Platform-Login-and-Credential-Sync.md` §"Key hierarchy" / "AEAD
+and key commitment" / "Two-Secret Key Derivation".
+
+### Envelope encryption
+- **Definition**: The core design: each secret is sealed under its own per-secret
+  **DEK**; keys only ever *wrap* other keys, never the (large) content. Makes
+  sharing and rotation cheap (re-wrap a DEK, not re-encrypt content).
+
+### Root Unlock Key (RUK)
+- **Definition**: Never leaves the device, never sent to the server. Produced by
+  whichever unlock path is configured (passphrase + Secret Key, OS keystore, TPM,
+  or passkey PRF). Its only job is to unwrap the UMK.
+
+### User Master Key (UMK)
+- **Definition**: A random 256-bit key. Stored server-side only as ciphertext,
+  wrapped once per enrolled device / unlock path / recovery key. Encrypts the
+  user's personal secrets and is the root of the user's identity.
+- **Code**: `crates/ah-vault/src/umk.rs`.
+
+### Data Encryption Key (DEK)
+- **Definition**: A fresh random 256-bit key per credential object. The credential
+  ciphertext is sealed under its DEK; the DEK is wrapped under the UMK (personal
+  secret) or under a **Team Key** (shared secret).
+- **Code**: `crates/ah-vault-crypto/src/envelope.rs`.
+
+### Team Key
+- **Definition**: Per-team KEK under which a shared secret's DEK is wrapped, so a
+  team member unwraps it without the owner's UMK. Wrapped to each member's X25519
+  public key; rotated (epoch-bumped) on member removal.
+
+### Two-Secret Key Derivation (2SKD)
+- **Definition**: The passphrase is stretched with **Argon2id** (≥ 64 MiB, ≥ 3
+  iterations, parallelism 1), then combined (HKDF + XOR) with a high-entropy,
+  client-generated **Secret Key** (≈ 128 bits, shown once in an "Emergency Kit").
+  The server never sees the Secret Key, so even a full server breach cannot mount
+  an offline guessing attack against the passphrase alone.
+- **Code**: `crates/ah-vault-crypto/src/kdf.rs`.
+
+### Commitment tag
+- **Definition**: ChaCha20-Poly1305 / AES-GCM are **not** key-committing — an
+  attacker who controls keys can craft one ciphertext that decrypts validly under
+  two keys ("invisible salamanders" / partitioning-oracle). Every sealed object
+  carries an explicit **HKDF-SHA-256-derived commitment tag** bound to the DEK,
+  verified on decrypt.
+- **Code**: `crates/ah-vault-crypto/src/aead.rs`.
+
+### AEAD (XChaCha20-Poly1305)
+- **Definition**: The default authenticated cipher: 256-bit keys, a 192-bit random
+  nonce (removes AES-GCM's 96-bit nonce-reuse footgun), constant-time without
+  AES-NI. `aes-256-gcm` is supported where AES-NI is guaranteed.
+
 ## Organizations, Teams & Tenancy
 
 See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.

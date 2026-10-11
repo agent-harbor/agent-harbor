@@ -1080,9 +1080,11 @@ Third-party agents differ in their CLI flags and protocol support for system ins
 # Global default delivery mode across all roles: "auto" | "lite" | "full" | "assembly"
 system-prompt-mode = "auto"
 
-# Global default templates (support file paths, ah-lib://, or ah-db:// URIs)
-lite-prompt = "ah-lib://AH-lite-system-prompt.md"
-full-prompt = "ah-lib://AH-full-system-prompt.md"
+# Optional fallback role prompt for every role whose [prompts.roles.<role>]
+# table sets no key for that tier (file paths, ah-lib://, or ah-db:// URIs).
+# Unset, each role uses its built-in ah-lib/roles/<role>/<tier>-prompt.md.
+# lite-prompt = "/etc/ah/house-style-lite.md"
+# full-prompt = "/etc/ah/house-style-full.md"
 
 # Per-role prompt and mode overrides:
 [prompts.roles.supervisor]
@@ -1111,6 +1113,17 @@ lite-prompt = "ah-lib://roles/research/lite-prompt.md"
 system-prompt-mode = "lite"
 lite-prompt = "ah-lib://roles/planning/lite-prompt.md"
 ```
+
+`prompts.lite-prompt` and `prompts.full-prompt` are **role-prompt** fallbacks,
+resolved per tier as `prompts.roles.<role>.<tier>-prompt`, then
+`prompts.<tier>-prompt`, then the built-in role prompt
+(`crates/ah-cli/src/role_prompt.rs::resolve_role`). They are not the Agent
+Harbor base prompt: setting one replaces the role prompt of every role that
+does not override it, so pointing it at `AH-lite-system-prompt.md` would
+replace every role prompt with the base text. No launch path loads
+`AH-lite-system-prompt.md` or `AH-full-system-prompt.md` today; the base-prompt
+keys that will are planned in
+[Planned Changes: Enabled Practices](#planned-changes-enabled-practices).
 
 #### Shared Fragments In Role Prompts
 
@@ -1157,6 +1170,15 @@ not:
   purpose of there being a lite tier at all, so the lite form is bounded in its
   own right and asserted to stay a fraction of the full one
   (`ah-lib/tests/role-prompt-capabilities.test.ts`).
+
+A shared fragment is not an Extension's planned `[[prompt_fragments]]` part
+([Extensions → `[[prompt_fragments]]`](Extensions.md#prompt_fragments)). An
+include marker is a static, unconditional textual include inside an `ah-lib`
+prompt asset, expanded when that asset is loaded. A `[[prompt_fragments]]`
+entry is appended after the assets are loaded, and only for sessions whose
+resolved Extension set contains its Extension. Fragment text containing a
+marker is refused rather than expanded, which keeps the include mechanism one
+pass.
 
 #### Roles and Responsibilities
 
@@ -2225,10 +2247,25 @@ repository-class = "product"
 publish-landing-branch-on-start = true
 ```
 
-☐ Add exclusive-slot, `requires` and `conflicts` checks to Extension enablement
+☐ Add exclusive-slot, `depends_on` and `conflicts` checks to Extension enablement
 resolution, reported as configuration errors before launch and explained with
 the origins of every enablement key involved. Built-in Extensions contribute
 their default enablement as the lowest-precedence value of their `enabled` key.
+
+☐ Add the mandatory **base-prompt** layer as two keys of their own,
+`prompts.base-lite-prompt` (default `ah-lib://AH-lite-system-prompt.md`) and
+`prompts.base-full-prompt` (default `ah-lib://AH-full-system-prompt.md`). They
+are file-reference values with no per-role form: every role's assembled prompt
+starts with the base prompt of the delivery tier, followed by the role prompt,
+which still resolves through `prompts.roles.<role>.<tier>-prompt`, then
+`prompts.<tier>-prompt`, then the built-in. The base is not folded into
+`prompts.lite-prompt` and `prompts.full-prompt`, because those keys already
+replace the role prompt. The base keys are overridable and pinnable like any
+other key, and an override is recorded with its origin in the session's prompt
+snapshot. No Extension can set them, and a base prompt that resolves to a
+missing or empty asset refuses the launch, as an empty role prompt does today.
+`<!-- ah-lib:include … -->` markers are expanded in base prompts by the same
+one-pass rule as in role prompts.
 
 The practice model, its extension points and the standard set are defined in
 [Enabled Practices](Enabled-Practices.md) and
@@ -2267,9 +2304,12 @@ workspace values override it without pins. Its `Scope::trust_tier` is untrusted,
 like Repo scope, until a source revision is enrolled; the enrolled revision is
 configured. Keep repository config distinct, preserve pins/security policy, and
 migrate legacy DB workspace values explicitly. This change also wires the DB
-workspace scope into production (today no path selects it, and the client's
-`load_config` injects no DB layers). Add versioned `[execution-profiles]` using
-this resolver for every task-launch source. See
+workspace scope into session configuration (today the server's session paths —
+Extensions consumption at task creation, plugin tenancy and
+`resolve_session_org_context` — select only the DB org layer, only the
+Extensions defaults endpoint selects the team, workspace and repository layers,
+and the client's `load_config` injects no DB layers). Add versioned
+`[execution-profiles]` using this resolver for every task-launch source. See
 [Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence) and
 [Execution Profiles](Execution-Profiles.md).
 

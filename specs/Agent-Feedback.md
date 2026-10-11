@@ -129,6 +129,17 @@ interface MediaAttachment {
    *  capture it was built from (see "Captured screens"). Only an `image` or
    *  `url` attachment may carry one, and never naming itself. */
   sourceCapture?: SourceCapture;
+
+  /** Marks a mockup derived from the user's own product, inseparably from
+   *  the disclaimer every surface shows with it (see "Derived mockups").
+   *  Implied by `sourceCapture`. */
+  derived?: DerivedMockup;
+}
+
+/** The derived-mockup marker. There is no spelling of it without its
+ *  disclaimer, and the disclaimer has exactly one allowed text. */
+interface DerivedMockup {
+  disclaimer: 'This is a visual mockup, not a rendering of your actual product. Differences from your real screens are artifacts of the mockup, not proposed changes.';
 }
 
 /** A captured screen, as the capture manifest names it. */
@@ -148,6 +159,75 @@ available width, and switches to a horizontal carousel with prev/next
 controls otherwise. Sizing hints (`width` / `height`) make the choice
 deterministic. Two 600 px wide screenshots show side-by-side on a desktop;
 a single 1200 px panoramic mockup forces the carousel.
+
+### Derived mockups
+
+A mockup derived from the user's own product looks almost right, so every
+place it approximates reads as a defect or as a redesign nobody asked for, and
+the feedback the user gives is about the wrong thing
+([Design-First-Product-Development.md](Design-First-Product-Development.md)
+§ "The disclaimer is mandatory"). Such an attachment is therefore **marked
+derived**, and the disclaimer is part of the attachment rather than a habit of
+whoever wrote the request:
+
+```json
+{
+  "id": "mockup-settings",
+  "type": "image",
+  "src": "assets/mockup-settings.png",
+  "derived": {
+    "disclaimer": "This is a visual mockup, not a rendering of your actual product. Differences from your real screens are artifacts of the mockup, not proposed changes."
+  }
+}
+```
+
+**One field pair on the wire.** The marker is `derived`, and its only content
+is the disclaimer. The text is fixed by the contract
+(`DERIVED_MOCKUP_DISCLAIMER` in `crates/ah-rest-api-contract` and in
+`@agent-harbor/rest-client`; the OpenAPI schema `MockupDisclaimer` allows that
+one value), so every derived mockup states both halves — that it is a mockup
+rather than a rendering of the real product, and that differences are mockup
+artifacts rather than proposed changes. The marker cannot be written without
+the disclaimer, and a payload with one but not the other does not deserialize:
+`"derived": true`, `"derived": {}`, an empty or reworded disclaimer, a field
+beside it, and a `disclaimer` outside `derived` are all refused.
+
+**`sourceCapture` implies it.** An attachment that names the capture it was
+built from (see "Captured screens") is derived by definition. The server reads
+and writes such an attachment with the marker whether or not the agent set it,
+and every renderer treats it as derived too, so an agent that names the
+capture and forgets the marker is still covered. A derived mockup built from
+something other than a capture — a screenshot the user supplied, the agent's
+knowledge of the product — must set `derived` itself.
+
+**Refused at creation.** `POST .../feedback` rejects a request whose
+attachment, its own or an option's, carries the marker without its exact
+disclaimer (a `422` naming the disclaimer, from the request body's
+deserialization), and stores nothing.
+
+**Refused at render.** Every surface presents attachments through the shared
+viewmodel (`webui/shared/src/viewmodel/mockup-disclaimer-vm.ts`), which
+re-checks the marker independently of the server: a derived attachment is
+handed to a renderer only together with its disclaimer, in a frozen
+presentation, and one whose marker lost its disclaimer is refused — the
+surface shows the refusal in place of the request, never the mockup bare.
+
+**Shown on every surface.**
+
+- _WebUI and the Agent Harbor app_ — a note (`role="note"`) in the mockup's
+  own figure, above the mockup, stating both halves.
+- _Editor extensions_ — the VS Code sidebar's feedback banner states both
+  halves under the question of a request that shows a derived mockup.
+- _Tray_ — the tray cannot show the mockup, but it is what the user glances at
+  first: the feed (`GET /api/v1/feedback-deliveries`) lists such a request with
+  `derived`, and the tray marks its menu row `[Mockup]` with both halves on the
+  rows beneath it, and puts the disclaimer in the notification, right after
+  the question. A feed whose marker arrived without its disclaimer is refused.
+- _Third-party channels_ — the announcement or message carries the disclaimer
+  under the question.
+
+Agents are told to mark derived mockups (the Design-First skill); the
+enforcement above does not depend on their doing so.
 
 ## Annotations
 
@@ -406,7 +486,8 @@ in the order first reached, with:
 - `attachment` — the capture as a `MediaAttachment` (`id: "capture-{screen}"`),
   usable on a request as it stands;
 - `sourceCapture` — the `{ screen, src }` pair a mockup derived from this screen
-  carries.
+  carries. Naming it makes the mockup derived (see "Derived mockups"): it is
+  shown with the mockup disclaimer on every surface.
 
 **Provenance.** A mockup built from a capture names it in its attachment's
 `sourceCapture`. Request creation validates the pair (`400` for an empty screen,
@@ -609,6 +690,12 @@ request (`delivery`). An annotated request on a channel without a drawing
 surface is therefore announced with a link, not shown as a picture the user
 cannot mark. See
 [Communication-Channels.md §Channel Symmetry](Communication-Channels.md#channel-symmetry).
+Delivery is durable: a request whose server stopped before delivering it is
+delivered by a recovery sweep once the server is back, and a send interrupted
+with an unknown outcome is never repeated on a channel that cannot recognise
+the repeat (it is recorded `failed`, the request still answerable at its link)
+— see
+[Communication-Channels.md §Delivery survives a restart](Communication-Channels.md#delivery-survives-a-restart).
 
 Error / timeout branches:
 
@@ -620,9 +707,86 @@ Error / timeout branches:
   the delivery from the channel that carried it — the platform message is
   deleted where possible, a withdrawal notice is posted where not, and an
   Agent Harbor surface's feed marks it retracted — so no announcement is left
-  pointing at a request that no longer exists.
+  pointing at a request that no longer exists. This holds when the request is
+  withdrawn while its delivery is still being sent: the sender retracts the
+  message once it lands, and a crash on either side leaves the retraction to
+  the recovery sweep. A retraction the channel could not take right now (it
+  was unreachable) is retried with a growing delay, and a delivery whose
+  outcome was never known is retracted by a withdrawal notice
+  ([Communication-Channels.md §Withdrawal retracts the delivery](Communication-Channels.md#withdrawal-retracts-the-delivery)).
 - The user can dismiss the iframe (`ah.feedback.cancel`) without
   submitting. The request stays `pending` and can be answered later.
+
+## Speculative exploration
+
+While a request is pending, the agent may research every answer it might
+receive and let the answer prune that research
+([Design-First-Product-Development.md](Design-First-Product-Development.md)
+§ "Speculative research, pruned by answers"). The speculation is **recorded on
+the request**, not left implicit in which sessions happen to be running: the
+moment one of those sessions exits, "which directions were being explored, and
+by whom" would otherwise be unanswerable — and pruning cancels sessions, whose
+rows the daemon then deletes.
+
+```typescript
+interface FeedbackExploration {
+  /** At most this many answers are `exploring` at once; the excess is `queued`. */
+  maxConcurrent: number; // 1..64
+  /** The candidate answers, in the order the explorer took them up. */
+  answers: ExploredAnswer[];
+}
+
+interface ExploredAnswer {
+  /** The id of one of the request's options. */
+  answer: string;
+  /** The session exploring it. Absent while queued. */
+  sessionId?: string;
+  state: 'queued' | 'exploring' | 'kept' | 'pruned';
+  /** On a kept answer: the session continuing its research under the
+   *  narrowed brief, in the workspace the explorer held. */
+  continuationId?: string;
+}
+```
+
+The record is returned as `exploration` on the request (`GET .../feedback/{fid}`
+and the list), and written whole with:
+
+```
+PUT /api/v1/tasks/{taskId}/feedback/{feedbackId}/exploration
+Content-Type: application/json
+
+FeedbackExploration
+
+→ 200 FeedbackResponse   (the request, carrying the stored exploration)
+```
+
+Only an `options` request can be explored: its options are the candidate
+answers, which is what makes "the answer excludes this direction" decidable.
+Every write is checked before it is stored:
+
+- **Against the request** (`400`). Every explored answer is one of the request's
+  options, answer and session ids are distinct, an `exploring` or `kept` answer
+  names its session and a `queued` one has none, a `continuationId` appears only
+  on a `kept` answer, and no more answers are `exploring` than `maxConcurrent`
+  allows. The record agrees with the request's lifecycle: while it is
+  **pending** nothing is `kept`; once it is **answered**, every answer is `kept`
+  or `pruned`, and an answer is `kept` exactly when the response's
+  `selectedOptions` chose it; once it is **withdrawn** or **expired**, every
+  answer is `pruned`.
+- **Against the stored record** (`409`). Answers are only ever added, pruning is
+  final, and an answer keeps the session (and the continuation) it was given. A
+  write whose stored record changed since the writer read it is also `409`.
+- **Against the task** (`400`). Every session the record newly names belongs to
+  the request's task in the caller's tenant. A session the stored record already
+  named is not re-checked once it is pruned, because cancelling it deleted its
+  row — which is why the record exists.
+
+The record is stored in `feedback_requests.exploration`; the TaskOrchestrationSDK
+writes it with `feedback.explore(feedbackId, exploration)`. `ah exec speculate`
+(`ah-lib/loops/speculative-research.ts`) is the loop that maintains it: it
+records the speculation before the first branch launches and after every
+change, cancels the excluded sessions when the answer arrives (releasing their
+workspaces), and records the continuation that carries each kept direction on.
 
 ## Status enum
 
@@ -905,6 +1069,10 @@ durable audit trail; the database row is the index.
 A subsequent agent session that reads the milestone file sees the full
 history; the supervisor can quote it in its prompt; the WebUI can render
 it as a timeline.
+
+A request's speculative exploration (see "Speculative exploration") is part of
+the database row and is returned with the request, so it outlives the sessions
+it names.
 
 ## Cross-references
 

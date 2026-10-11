@@ -1130,6 +1130,50 @@ impl AgentExecutor {
         extra_cli_args: Vec<String>,
         headless: bool,
     ) -> Result<AgentProcessHandle> {
+        self.spawn_agent_process_with_env_scrubbed(
+            session_id,
+            agent_type,
+            model,
+            prompt,
+            working_copy_mode,
+            cwd,
+            snapshot_id,
+            task_manager_socket_path,
+            session_socket_path,
+            env_vars,
+            Vec::new(),
+            extra_cli_args,
+            headless,
+        )
+        .await
+    }
+
+    /// [`Self::spawn_agent_process_with_env`], additionally REMOVING the
+    /// inherited variables named in `env_remove` from the spawned process's
+    /// environment (and so from every process it starts).
+    ///
+    /// The daemon's own environment is whatever its starter had — for a daemon
+    /// a CLI auto-started, the operator's whole shell, every credential in it.
+    /// A launch that must not hand an agent credentials unrelated to it names
+    /// them here (`ah_agents::llm_credentials::unrelated_credential_env_vars`).
+    /// A variable named in both lists is set to the value `env_vars` gives it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_agent_process_with_env_scrubbed(
+        &self,
+        session_id: &str,
+        agent_type: &str,
+        model: &str,
+        prompt: &str,
+        working_copy_mode: WorkingCopyMode,
+        cwd: Option<&Path>,
+        snapshot_id: Option<String>,
+        task_manager_socket_path: Option<std::path::PathBuf>,
+        session_socket_path: Option<std::path::PathBuf>,
+        env_vars: Vec<(String, String)>,
+        env_remove: Vec<String>,
+        extra_cli_args: Vec<String>,
+        headless: bool,
+    ) -> Result<AgentProcessHandle> {
         let session_id = session_id.to_string();
         let agent_type = agent_type.to_string();
         let model = model.to_string();
@@ -1232,6 +1276,7 @@ impl AgentExecutor {
             process::run(
                 command_args,
                 env_vars,
+                env_remove,
                 cancel,
                 #[cfg(test)]
                 worker_phase,

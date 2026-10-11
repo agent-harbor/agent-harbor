@@ -107,3 +107,30 @@ here — and no code change. Targets without their own directory fall back to
 
 `design/targets/<target>/guardrails.md` and `finalization.md` take no variables; they are
 included verbatim as `{{GUARDRAILS}}` and `{{FINALIZATION}}`.
+
+## Speculative research (`ah exec speculate`)
+
+One session per candidate answer of a pending `options` question, pruned by the
+reply; see [`specs/Design-First-Product-Development.md`](../../specs/Design-First-Product-Development.md)
+§ "How a speculation runs".
+
+| Template                  | Variables                                                                             |
+| ------------------------- | ------------------------------------------------------------------------------------- |
+| `speculation/explore.md`  | `QUESTION`, `BRIEF`, `DIRECTION`, `DIRECTION_LABEL`, `OTHER_DIRECTIONS`, `NOTES_PATH` |
+| `speculation/narrowed.md` | `QUESTION`, `CHOSEN`, `EXCLUDED`, `COMMENT`, `DIRECTION_LABEL`, `NOTES_PATH`          |
+
+`narrowed.md` is the narrowed brief a kept direction is continued with; its heading
+("Re-aimed by the user's answer") is what tells it apart from the speculative brief.
+
+## Design-first research (`ah exec design-first`)
+
+Phase 1 research and the first mockup concurrently, Phase 4 after the mockup
+question, and a Phase 5 plan that keeps the durable design workspace; see
+[`specs/Long-Horizon-Task-Execution.md`](../../specs/Long-Horizon-Task-Execution.md)
+§ "The first mockup: concurrent with Phase 1, ahead of Phase 4".
+
+| Template                         | Variables                                                                                                       |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `design-first/research-facet.md` | `PROJECT_DESCRIPTION`, `FACET`, `FACET_QUESTION`, `OUTPUT_PATH`                                                 |
+| `design-first/mockup.md`         | `PROJECT_DESCRIPTION`, `MOCKUP_PATH`, `WIDTH`, `HEIGHT`                                                         |
+| `design-first/plan.md`           | `PROJECT_DESCRIPTION`, `MOCKUP_PATH`, `MOCKUP_VERDICT`, `PRIORITIZED_FEATURES`, `OTHER_FEATURES`, `OUTPUT_PATH` |

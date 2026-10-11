@@ -9664,6 +9664,22 @@ fn drive_alias_results(stdout: &str) -> std::collections::BTreeMap<String, Strin
         .collect()
 }
 
+/// A bash command that runs `calls` in order in ONE `drive_alias_probe`
+/// process (its `batch` subcommand), with the probe in the shell variable
+/// `P`. Each call is its subcommand and arguments, every word already quoted
+/// for bash. It prints what the calls would print as separate invocations.
+///
+/// A test whose cells are single operations runs them this way rather than
+/// one process per call: every process start costs an MSYS fork and an exec,
+/// and on a loaded host each start took 1–5 s, so a test of ~300 starts ran
+/// out of its nextest budget (`Local-Sandboxing-on-Windows.md` § 22,
+/// "Evidence a stopped test leaves"). A call that must observe what another
+/// process did goes in a separate batch.
+fn probe_batch_command(calls: &[Vec<String>]) -> String {
+    let calls: Vec<String> = calls.iter().map(|words| words.join(" ")).collect();
+    format!("\"$P\" batch {}; ", calls.join(" ';' "))
+}
+
 /// The text between `### <start>` and the next `### ` marker.
 fn drive_alias_section(stdout: &str, start: &str) -> String {
     let stdout = stdout.replace("\r\n", "\n");
@@ -13169,14 +13185,16 @@ fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
         ("list", "AGAIN_LIST_RD", "", &[]),
     ];
     /// The MSYS2 part, run in `rd`.
+    /// A listing is `$(ls -A <dir>)` unquoted: the shell joins its lines with
+    /// spaces, with no formatting process of its own.
     const MSYS: &str = "rm m2/one.txt m2/two.txt; rmdir m2; echo MSYS_RMDIR=$?; \
-        echo MSYS_LS_PARENT=$(ls -A . | tr '\\n' ' '); \
+        echo MSYS_LS_PARENT=$(ls -A .); \
         ls -a m2 >/dev/null 2>&1; echo MSYS_LS_REMOVED=$?; \
         test -d m2; echo MSYS_TEST_D=$?; \
         [ -e m2 ]; echo MSYS_TEST_E=$?; \
         rmdir m2 2>/dev/null; echo MSYS_RMDIR_AGAIN=$?; \
         mkdir m2; echo MSYS_MKDIR_AGAIN=$?; \
-        echo MSYS_LS_AGAIN=$(ls -A m2 | tr '\\n' ' '); \
+        echo MSYS_LS_AGAIN=$(ls -A m2); \
         rm mf.txt; [ -e mf.txt ]; echo MSYS_FILE_TEST_E=$?; \
         cat mf.txt >/dev/null 2>&1; echo MSYS_FILE_CAT=$?; \
         rm -r tree; echo MSYS_RM_R=$?; \
@@ -13220,7 +13238,7 @@ fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
             };
             bash_single_quote(&path.to_string_lossy())
         };
-        let call = |sub: &str, key: &str, rel: &str, extra: &[&str]| -> String {
+        let call = |sub: &str, key: &str, rel: &str, extra: &[&str]| -> Vec<String> {
             let mut words = vec![sub.to_string(), key.to_string(), at(rel)];
             words.extend(extra.iter().map(|e| {
                 if e.starts_with('@') {
@@ -13229,37 +13247,41 @@ fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
                     bash_single_quote(e)
                 }
             }));
-            format!("\"$P\" {}; ", words.join(" "))
+            words
         };
-        let mut calls = String::new();
+        // The removals, in one process.
+        let mut removals = Vec::new();
         for dir in LOWER_DIRS {
             let key = dir.to_uppercase();
-            calls += &call(
+            removals.push(call(
                 "delete",
                 &format!("S_DEL_{key}"),
                 &format!(r"{dir}\x.txt"),
                 &[],
-            );
-            calls += &call("rmdir", &format!("S_RM_{key}"), dir, &[]);
+            ));
+            removals.push(call("rmdir", &format!("S_RM_{key}"), dir, &[]));
         }
         for file in LOWER_FILES {
             let key = file.to_uppercase();
-            calls += &call(
+            removals.push(call(
                 "delete",
                 &format!("S_DEL_{key}"),
                 &format!("{file}.txt"),
                 &[],
-            );
+            ));
         }
-        calls += &call("mkdir", "S_MK_SD", "sd", &[]);
-        calls += &call("write", "S_W_SD", r"sd\y.txt", &["Y"]);
-        calls += &call("delete", "S_DEL_SD", r"sd\y.txt", &[]);
-        calls += &call("rmdir", "S_RM_SD", "sd", &[]);
-        for (sub, key, rel, extra) in STEPS {
-            calls += &call(sub, key, rel, extra);
-        }
+        removals.push(call("mkdir", "S_MK_SD", "sd", &[]));
+        removals.push(call("write", "S_W_SD", r"sd\y.txt", &["Y"]));
+        removals.push(call("delete", "S_DEL_SD", r"sd\y.txt", &[]));
+        removals.push(call("rmdir", "S_RM_SD", "sd", &[]));
+        // The calls on the removed names, in another: none of them can be
+        // answered from anything the removing process holds.
+        let after: Vec<Vec<String>> =
+            STEPS.iter().map(|(sub, key, rel, extra)| call(sub, key, rel, extra)).collect();
         format!(
-            "P={probe}; {calls}cd {rd} && {{ {MSYS}}}; echo REMOVED_PROBE_DONE",
+            "P={probe}; {removals}{after}cd {rd} && {{ {MSYS}}}; echo REMOVED_PROBE_DONE",
+            removals = probe_batch_command(&removals),
+            after = probe_batch_command(&after),
             probe = bash_single_quote(&path_for_bash(probe)),
             rd = bash_single_quote(&path_for_bash(rd)),
         )
@@ -13492,12 +13514,14 @@ fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
         ("list", "LIST_RD", "", &[]),
     ];
     /// The MSYS2 part, run in `rd`.
+    /// A listing is `$(ls -A <dir>)` unquoted: the shell joins its lines with
+    /// spaces, with no formatting process of its own.
     const MSYS: &str = "mv m1 m2; echo MSYS_MV=$?; \
-        echo MSYS_LS_M2=$(ls -A m2 | tr '\\n' ' '); \
-        echo MSYS_LS_M2_D=$(ls -A m2/d | tr '\\n' ' '); \
+        echo MSYS_LS_M2=$(ls -A m2); \
+        echo MSYS_LS_M2_D=$(ls -A m2/d); \
         ls m1 >/dev/null 2>&1; echo MSYS_LS_M1=$?; \
         mkdir m1; echo MSYS_MKDIR=$?; \
-        echo MSYS_LS_M1_AGAIN=$(ls -A m1 | tr '\\n' ' '); \
+        echo MSYS_LS_M1_AGAIN=$(ls -A m1); \
         cat m1/x.txt >/dev/null 2>&1; echo MSYS_CAT_M1=$?; ";
 
     /// The files of the tree every run starts from, relative to `rd`.
@@ -13545,20 +13569,26 @@ fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
             };
             bash_single_quote(&path.to_string_lossy())
         };
-        let mut calls = String::new();
-        for (sub, key, rel, extra) in STEPS {
-            let mut words = vec![sub.to_string(), key.to_string(), at(rel)];
-            words.extend(extra.iter().map(|e| {
-                if e.starts_with('@') {
-                    at(e)
-                } else {
-                    bash_single_quote(e)
-                }
-            }));
-            calls += &format!("\"$P\" {}; ", words.join(" "));
-        }
+        // Every probe call in one process: each is a single operation that
+        // closes what it opens, and the branch state each one reads is the
+        // daemon's, not the process's (`probe_batch_command`).
+        let calls: Vec<Vec<String>> = STEPS
+            .iter()
+            .map(|(sub, key, rel, extra)| {
+                let mut words = vec![sub.to_string(), key.to_string(), at(rel)];
+                words.extend(extra.iter().map(|e| {
+                    if e.starts_with('@') {
+                        at(e)
+                    } else {
+                        bash_single_quote(e)
+                    }
+                }));
+                words
+            })
+            .collect();
         format!(
             "P={probe}; {calls}cd {rd} && {{ {MSYS}}}; echo TAKEN_PROBE_DONE",
+            calls = probe_batch_command(&calls),
             probe = bash_single_quote(&path_for_bash(probe)),
             rd = bash_single_quote(&path_for_bash(rd)),
         )

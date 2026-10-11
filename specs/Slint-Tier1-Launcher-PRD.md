@@ -68,9 +68,10 @@ separate transcription or routing implementation.
 - Let the user send a voice message to the Manager Agent without opening the
   full WebUI, while preserving the same audio processing semantics as
   `ah task --voice-input` and `ah task --voice-prompt-file`.
-- Reuse WebUI visual language: dark terminal-inspired surfaces, compact density,
-  semantic status colors, subtle borders, and polished developer-tool
-  typography.
+- Keep the surface minimal: a single composer whose secondary choices are
+  reachable from the keyboard and prompt sigils instead of always-visible
+  lists. Share the WebUI's compact density, subtle borders and polished
+  developer-tool typography.
 - Keep the launcher resident and event-driven so hidden idle CPU stays near zero
   and hotkey-to-visible remains within the M12 performance budget.
 - Build the UI through testable view-models and Slint components so remaining
@@ -103,10 +104,10 @@ Each mode has a direct shortcut and can also be reached from the other mode afte
 the window opens. The concrete default keybindings are implementation
 configuration, but acceptance requires two independent invocations:
 
-| Entry mode      | Required landing state                                      | Primary action                     |
-| --------------- | ----------------------------------------------------------- | ---------------------------------- |
-| Coding task     | Prompt focused, coding selectors visible                    | Launch Agent Harbor coding task    |
-| Web chat prompt | Prompt focused, web chat selectors and fanout state visible | Submit prompt to selected services |
+| Entry mode      | Required landing state                                        | Primary action                     |
+| --------------- | ------------------------------------------------------------- | ---------------------------------- |
+| Coding task     | Prompt focused, effective agent selection in the toolbar      | Launch Agent Harbor coding task    |
+| Web chat prompt | Prompt focused, effective services and profile in the toolbar | Submit prompt to selected services |
 
 Mode switching must preserve the current prompt text. Selectors are mode-local:
 switching from coding to web chat must not leak agent/repo choices into service
@@ -176,18 +177,35 @@ It routes user speech to the Manager Agent through the existing voice pipeline.
 
 ## Shared Launcher Shell
 
-The window is a compact native launcher, not a dashboard:
+The window is a compact composer, not a dashboard. Its layout follows the
+convergent design of current LLM chat and agent composers: one prompt box,
+a slim toolbar, and everything else on demand.
 
-- Default starting size follows M12's current 800x600 target unless platform
-  constraints require a documented adjustment.
-- Prompt input is the dominant element.
-- Selectors sit close to the prompt and use stable dimensions so chips,
-  validation states, hover states, and loading states do not resize the window.
-- A small status/footer row exposes submission state, shortcut hints, and daemon
-  or service availability.
+- The window is 640 logical pixels wide, without a title bar, with rounded corners. Its
+  height follows the content: an empty composer is about 110 px tall, and it
+  grows with the prompt (which scrolls after about 200 px), autocomplete
+  results, mention chips, status, and open panels.
+- From top to bottom: the prompt; autocomplete results while a sigil token is
+  being typed; chips for the mentions the launcher understood; an
+  active-capture row while audio or screen capture is live; one status row
+  for errors, notices, and progress; the toolbar; the open panel.
+- The toolbar holds the Task/Chat switch, chips that show the current
+  context and open a picker, an options button, a hold-to-talk microphone
+  button, and the send button. In Task mode the chips are the workspace whose
+  manager receives the prompt and the manager's model; in Chat mode they are
+  the selected services and the browser profile.
+- The window can be moved by dragging any empty part of it, as in Spotlight.
+  It opens centered near the top of the monitor the first time and keeps the
+  user's position on later shows while the process is resident.
+- Long-tail settings live in panels that open below the toolbar inside the
+  window: the options panel (repository, branch, default agents, execution,
+  working copy, delivery, timeout, recording, and sandbox switches), and
+  pickers drilled into from it. Lists are never permanently expanded.
+- Controls that the underlying command path does not support are hidden or
+  shown disabled with a short reason, rather than explained in banners.
 - The shell dismisses on Esc, focus loss where platform-appropriate, or repeated
   hotkey activation, while preserving draft text as long as the process remains
-  resident.
+  resident. A successful launch clears the draft.
 - The shell must not include dashboard monitoring chrome, marketing content,
   hero typography, or nested card layouts.
 
@@ -197,16 +215,58 @@ Both modes use one prompt input component and one prompt view-model contract:
 
 - Multi-line text area with placeholder text, selection, paste, undo/redo,
   long-prompt scrolling, and predictable focus.
-- `Shift+Enter` inserts a newline. `Enter` submits only when the active mode and
-  current focus state match Agent Harbor task-entry conventions.
+- `Shift+Enter` inserts a newline. `Enter` accepts the highlighted
+  autocomplete row when one is shown, and otherwise submits.
 - Empty prompts, whitespace-only prompts, too-long prompts, unavailable launch
   targets, daemon failures, and adapter failures render explicit validation
-  states and do not silently dismiss the window.
+  states and do not silently dismiss the window. Failures that may succeed
+  unchanged (daemon and launch failures) offer Retry; validation failures do
+  not.
 - Draft text survives mode switching and launcher hide/show while the process is
   resident.
-- Autocomplete affordances may add mode-specific chips or popups without
-  shifting the prompt layout.
 - Loading and disabled states are visually intentional and keyboard reachable.
+
+## Prompt Sigils
+
+Launch options can be chosen without leaving the prompt. Sigil tokens open an
+autocomplete list inline in the composer, and a token the launcher understands
+is shown as a chip under the prompt. The prompt stays plain text, as on the TUI
+and WebUI task-entry surfaces; chips are a reading of the text, not separate
+state, so editing or deleting the token changes the chip.
+
+| Mode | Sigil | Completes                                               | Inserted text                              | Effect                                                                                                       |
+| ---- | ----- | ------------------------------------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| Task | `@`   | Agents, repositories in the workspace, repository files | `@codex`, `@agent-harbor`, `@path/to/file` | Agents and repository override the toolbar and options for this task; files stay in the prompt as references |
+| Task | `/`   | Workflows                                               | `/test-rust`                               | Stays in the prompt; expanded by the workflow system                                                         |
+| Chat | `@`   | Web chat services                                       | `@claude`                                  | Overrides the selected services for this message                                                             |
+| Chat | `/`   | Capabilities: `/research`, `/think`, `/stream`          | `/research`                                | Turns the capability on for this message                                                                     |
+
+- One `@` covers agents, repositories, and files, because existing surfaces
+  already use `@` for files. Agents and repositories rank above files: there
+  are few of them, so `@c` reaches an agent before a file path. A token
+  resolves to an agent or repository only when it exactly matches one of its
+  names (`@claude`, `@claude-code`, `@agent-harbor`); anything else is a file
+  reference.
+- The same text means different things per mode: `@claude` is the Claude Code
+  agent in Task mode and the Claude service in Chat mode. Switching modes
+  re-reads the prompt.
+- `@agent*N` runs N copies of an agent (1 to 9). In the autocomplete list,
+  Left/Right change the count of the highlighted agent before it is inserted.
+- Agent, repository, service, and capability tokens are launch options, so they
+  are removed from the text sent to agents or services. File and workflow
+  tokens are kept.
+- Tab or Enter accepts the highlighted row and adds a space after it, so the
+  next word can follow immediately. Up/Down move the highlight and Esc closes
+  the list. A token that already names a completion closes the list, so Enter
+  submits.
+- The services chip in Chat mode shows the effective services; when they come
+  from prompt mentions, its text uses the accent color. In Task mode the
+  effective agents are visible as mention chips and in the options panel.
+- The chip's remove button deletes the token from the prompt.
+
+These sigils are specific to the launcher. The TUI uses `/` for filesystem
+paths (see [Task-Entry-TUI-PRD.md](Task-Entry-TUI-PRD.md)); aligning `/` across
+surfaces is tracked separately.
 
 ## Coding Task Mode
 
@@ -216,20 +276,21 @@ optimizing for quick launch from the user's current context.
 
 ### Required Selectors
 
-- **Repository selector**: fuzzy searchable; shows repo name, local path or
-  remote identity, availability, and validation state.
-- **Branch/base selector**: tied to the selected repo; supports current branch,
-  recent branches, and validation feedback.
-- **Agent multi-selector**: supports selecting multiple agents, visible counts,
-  provider/version labels, fuzzy filtering, keyboard navigation, and disabled
-  unavailable agents.
-- **Workflow selector**: supports slash workflow selection when M12e workflow
-  autocomplete is in scope.
-- **File/context references**: supports `@` file references and attached context
-  chips when M12e file autocomplete is in scope.
-- **Advanced launch options**: exposes execution strategy, limits, sandboxing,
-  delivery/review behavior, and other launch-time options as they become
-  available in M12f and the underlying daemon RPC.
+These choices must be reachable from the keyboard. They live in the toolbar,
+the options panel, or prompt sigils, not in permanently expanded lists.
+
+- **Agents**: toolbar chip and agents picker (default selection with counts),
+  or `@agent` / `@agent*N` mentions for one task. Rows show provider and the
+  `@` alias; unavailable agents are disabled.
+- **Repository and branch**: options panel pickers, or an `@repository`
+  mention. A mentioned repository launches from its first branch unless it is
+  the selected repository.
+- **Workflows**: `/workflow` autocomplete.
+- **File/context references**: `@file` autocomplete; references stay in the
+  prompt.
+- **Advanced launch options**: execution strategy, working copy, delivery,
+  timeout, recording, web search, network, and containers in the options
+  panel, as they become available in M12f and the underlying daemon RPC.
 
 ### Coding Launch Behavior
 
@@ -250,6 +311,10 @@ chat-adapter infrastructure. It is optimized for fanout: the user should see
 which services and accounts will receive the prompt before submission.
 
 ### Required Selectors
+
+These live in the toolbar (services and profile chips), the services panel
+(services plus capability switches), the chat options panel (profile,
+timeout, result handling), or `@service` and `/capability` sigils.
 
 - **Service multi-selector**: supports selecting one or more services. The
   initial service set must reflect what the implementation exposes, with the
@@ -304,24 +369,29 @@ This model keeps the UI honest as chat adapters and coding launch options grow.
 The launcher inherits the WebUI design language through the design system and
 the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Brief.md):
 
-- Dark, terminal-inspired, content-first surface.
-- Compact density suitable for a launcher.
-- Near-invisible borders and separators.
-- Semantic color mapping: emerald for ready/running, amber for blocked or
-  unavailable, cyan for feedback, red for errors, blue for progress, violet for
-  research, green for file/context edits, purple for thinking/pro modes.
-- Stable typography hierarchy across both modes.
+- Neutral surfaces with a single accent color. The accent marks focus, the
+  highlighted row, understood mentions, and enabled switches. Red is reserved
+  for errors and amber for warnings and sign-in needs; no other status colors.
+- On macOS the card is translucent over a window-server blur of what is
+  behind it, like Spotlight. Other platforms draw it opaque until their blur
+  is wired (Windows acrylic, KDE blur).
+- Dark and light themes that follow the system appearance;
+  `AH_TIER1_THEME=dark|light` pins one.
+- Compact density suitable for a launcher; near-invisible borders and
+  separators.
+- Stable typography hierarchy across both modes; the system UI font.
 - No nested cards and no decorative gradients/orbs.
 - Token-driven colors, spacing, radii, and type decisions adapted to Slint.
 
 ## Keyboard and Accessibility Requirements
 
 - Opening either shortcut focuses the prompt.
-- Tab/Shift+Tab move through selectors and action buttons in a stable order.
-- Arrow keys navigate selector lists and selected chips without trapping focus.
-- Esc closes popups first, then dismisses the launcher.
-- Enter activates the focused selector item or submits when the prompt/action
-  state says submission is valid.
+- Tab/Shift+Tab move through toolbar controls in a stable order.
+- `Cmd+,` (`Ctrl+,` elsewhere) opens the options panel. In a panel, Up/Down
+  move, Enter/Space activate, Left/Right adjust steppers, counts and switches,
+  and Right opens a nested picker. Backspace goes back from a picker.
+- Esc closes autocomplete first, then a nested picker, then the panel, then
+  dismisses the launcher.
 - All controls have accessible names and state descriptions in the Slint
   accessibility tree where the platform backend supports them.
 - Focus rings must be visible in keyboard navigation and subdued for pointer
@@ -342,6 +412,21 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
 - Config paths and writes must respect the user's Nix-managed environment:
   source-controlled dotfiles are edited through their source repo, not by
   writing directly into read-only symlinks under `~/.config`.
+
+### Not Yet Wired
+
+The composer shows these controls in their final place; the backing behavior
+is still missing and is marked with `TODO` comments in `crates/ah-tier1`:
+
+- **Workspace picker** lists only the workspace the launcher started in.
+  Enumerating workspaces and routing task prompts to the chosen workspace's
+  manager depends on [Workspaces.md](Workspaces.md) and
+  [Manager-Agent.md](Manager-Agent.md).
+- **Manager model** is selectable but not sent with the launch: the
+  `[manager]` section of [Configuration.md](Configuration.md) has no model key,
+  and the list of models should come from the manager harness.
+- **Error details** button: the detail view behind the concise status message
+  is not specified yet.
 
 ## M12 Implementation Alignment
 

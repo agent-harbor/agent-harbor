@@ -366,6 +366,8 @@ async fn spawn_access_point_handler_with_router(
             &expected_tenant_id,
             Some(database),
             router,
+            // Feature advertisement, not placement: no assignable host.
+            None,
         )
         .await
     });

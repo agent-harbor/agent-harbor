@@ -762,3 +762,69 @@ async fn test_trust_label_round_trips_and_defaults_to_external() {
     );
     assert_eq!(entries[0].severity, EventSeverity::Info);
 }
+
+/// A retraction waits for another writer to finish rather than failing at once
+/// with `SQLITE_BUSY`.
+///
+/// The queue lives in the daemon's own ledger, which the daemon writes to
+/// constantly, while CLI producers (`ah review`'s `session.finished`, which
+/// retracts a standing `session.slow`) write to it from another process.
+/// `retract` used to open its transaction with a SELECT and then UPDATE: the
+/// read snapshot then had to be promoted to a writer, which SQLite refuses
+/// immediately — without the busy handler — while another connection holds
+/// the writer lock (<https://www.sqlite.org/isolation.html>). The writer here
+/// touches an unrelated table, as the daemon would.
+///
+/// @tag notifications
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_a_retraction_waits_for_a_concurrent_writer() {
+    let mut log = TestLog::new("agent-queue-retraction-under-writer");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+    let slow = harness
+        .queue
+        .append(
+            ORG,
+            SESSION,
+            event(SLOW, "running 20m").with_correlation_id("ses_01JD8Z/slow-busy"),
+        )
+        .await
+        .expect("append slow");
+    sqlx::query("CREATE TABLE daemon_owned (id INTEGER PRIMARY KEY, value TEXT)")
+        .execute(harness.store.pool())
+        .await
+        .expect("create a table standing in for the daemon's own");
+
+    // Another process's writer, on a pool of its own over the same file.
+    let other = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite:{}", harness.database_path().display()))
+        .await
+        .expect("open the other writer's pool");
+    let mut blocker = other.acquire().await.expect("acquire the blocking connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut *blocker)
+        .await
+        .expect("take the SQLite write lock");
+    sqlx::query("INSERT INTO daemon_owned (value) VALUES ('in flight')")
+        .execute(&mut *blocker)
+        .await
+        .expect("stage the other writer's write");
+    log.record("held the write lock with an unrelated uncommitted write");
+
+    let queue = harness.queue.clone();
+    let retracting = tokio::spawn(async move { queue.retract(ORG, SESSION, slow.id).await });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    sqlx::query("COMMIT")
+        .execute(&mut *blocker)
+        .await
+        .expect("release the write lock");
+    drop(blocker);
+
+    let retraction = retracting.await.expect("retraction task panicked").unwrap_or_else(|error| {
+        panic!("a retraction must wait for a concurrent writer, not fail: {error}")
+    });
+    assert!(retraction.superseded.retracted, "the entry was retracted");
+    assert_eq!(retraction.superseded.id, slow.id);
+    log.record("the retraction waited for the writer and applied");
+}

@@ -110,10 +110,7 @@ pub fn render_credentials_screen(
             lines.push(Line::from(""));
         }
     }
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }),
-        chunks[1],
-    );
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), chunks[1]);
 
     render_footer(frame, chunks[2], theme);
 }
@@ -156,7 +153,10 @@ fn render_credential_card(
     // Reset-recommended banner (only when a reactive fault was observed).
     if cred.reset.recommended {
         lines.push(Line::from(vec![
-            Span::styled("    ⚠ Reset recommended  ", Style::default().fg(theme.primary).bold()),
+            Span::styled(
+                "    ⚠ Reset recommended  ",
+                Style::default().fg(theme.primary).bold(),
+            ),
             Span::styled(cred.reset.reason.clone(), Style::default().fg(theme.muted)),
         ]));
     }
@@ -168,7 +168,10 @@ fn render_credential_card(
             format!("{}: ", cred.recommendation.label),
             Style::default().fg(theme.accent).bold(),
         ),
-        Span::styled(cred.recommendation.reason.clone(), Style::default().fg(theme.muted)),
+        Span::styled(
+            cred.recommendation.reason.clone(),
+            Style::default().fg(theme.muted),
+        ),
     ]));
 
     // Matrix header row.
@@ -213,7 +216,10 @@ fn render_executor_row(
             fit(&row.urgency.label, COL_URGENCY),
             Style::default().fg(urgency_color),
         ),
-        Span::styled(fit(&row.health_label, COL_HEALTH), Style::default().fg(theme.muted)),
+        Span::styled(
+            fit(&row.health_label, COL_HEALTH),
+            Style::default().fg(theme.muted),
+        ),
         Span::styled(
             fit(&row.expires_label, COL_EXPIRES),
             Style::default().fg(expiry_color),

@@ -5,10 +5,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2 and M3 are complete. Start M4: a derived mockup marked as such cannot be shown without its disclaimer -- one field pair on the wire, refused at creation and at render, shown on the WebUI, tray and editor surfaces. M3's `sourceCapture` on an attachment is the natural marker of a derived mockup and its contract and server validation are the place to start. M4's disclaimer must also reach the tray's announcement path (specs/Communication-Channels.md § "Channel Symmetry"). M5 stays last.
-  :last_updated: 2026-10-09
-  :current_milestone: M4
-  :executive_summary: M1 done -- structured annotations and anchored comments over images and rendered HTML, attributed per candidate. M2 done -- every feedback request records the channel its task arrived on and is delivered there, served in full or announced with a link according to modelled channel capabilities (annotation included), from local and remote sessions alike, and retracted on withdrawal. M3 done -- `ah desktop capture-pass` walks a running application through planned routes and stores one capture per distinct screen with every route that reached it, in the feedback content directory layout, refusing unusable displays and blank frames; a mockup names its source capture and every annotation on it carries that link back. M4 next.
+  :next_steps: The campaign is complete: M1 through M5 have landed and every verification entry passes. Nothing is outstanding in this plan.
+  :last_updated: 2026-10-10
+  :current_milestone: M5
+  :executive_summary: M1 done -- structured annotations and anchored comments over images and rendered HTML, attributed per candidate. M2 done -- every feedback request records the channel its task arrived on and is delivered there, served in full or announced with a link according to modelled channel capabilities (annotation included), from local and remote sessions alike, and retracted on withdrawal. M3 done -- `ah desktop capture-pass` walks a running application through planned routes and stores one capture per distinct screen with every route that reached it, in the feedback content directory layout, refusing unusable displays and blank frames; a mockup names its source capture and every annotation on it carries that link back. M4 done -- a mockup derived from the user's own product is marked =derived= with its contract-fixed disclaimer as one field pair (implied by =sourceCapture=), refused at creation and at render when the pair is broken, and shown on the WebUI, the tray (menu and notification), the VS Code banner and chat announcements. M5 done -- a pending options request records the answers under exploration and the session exploring each (=exploration=, server-validated and persisted, readable after the sessions exit); =ah exec speculate= researches each answer in its own daemon-provisioned workspace under a configurable bound with the excess queued, and the answer cancels the excluded sessions through the daemon (releasing their worktrees) and continues each kept one under a narrowed brief in the workspace it held; Long-Horizon's phase order now runs the first mockup concurrently with Phase 1 and ahead of Phase 4, keeping the Storybook milestones (=ah exec design-first=). Campaign complete.
   :END:
 
 * Introduction
@@ -103,15 +103,44 @@
     =aarch64-apple-darwin= from Linux (=cargo clippy --target
     aarch64-apple-darwin -p ah-cli=, with and without the test profile), and
     CI's =aarch64-darwin= Rust shard compiles them on every pull request.
-  - *M4's "editor extensions" surface is covered only transitively.*
-    =ide-plugins/vscode= has its own runner, for which no entry was added; the
-    editor is reached through the shared viewmodel and the M1 =postMessage= parity
-    test. A per-plugin entry is a missing helper worth adding when M4 is
-    implemented.
-  - *M5's phase-ordering test assumes an artifact that may not exist.*
-    =tests/unified-e2e/tests/plan_implement_e2e.rs= may need a mockup-producing
-    scenario added under =tests/unified-e2e/scenarios/= before it can assert that
-    a mockup precedes Phase 4.
+  - *M4's "editor extensions" surface was covered only transitively.*
+    Resolved by adding the per-plugin runner entry. The VS Code sidebar's
+    feedback banner was extracted into its own component
+    (=ide-plugins/vscode/src/webview/feedback-banner.tsx=, the one the webview
+    mounts), the extension's vitest config compiles Solid for the server so
+    the component renders to HTML without an editor, and
+    =unit_vscode_feedback_banner_shows_the_derived_mockup_disclaimer= renders
+    it from the shared =ReplyInputVM= through the built
+    =@agent-harbor/webui-shared= the extension bundles. The suite is a =just=
+    target (=just test-vscode-extension=), part of =just test-typescript= and
+    a leg of CI's TypeScript matrix. =test_every_surface_shows_the_disclaimer=
+    additionally renders the same component from source beside the WebUI's
+    feedback component and the tray's menu.
+  - *M5's phase-ordering test assumed an artifact that did not exist.* Resolved
+    by building both the campaign and the scenario. Nothing ran the research
+    phases as one campaign, so there was no order to observe: =ah exec
+    design-first= (=ah-lib/loops/rigid/design-first.ts=) now runs Phase 1
+    research and the first mockup together, raises the mockup question the
+    moment the mockup exists, asks Phase 4 only after it, and refuses a Phase 5
+    plan without the durable design workspace. The mockup-producing scenario is
+    =tests/unified-e2e/scenarios/design-first-mockup.yaml=, served by the LLM
+    API Proxy to a real Claude through the loop-mode harness
+    (=LoopModeTest::with_scenario_path=, so the unified suite reuses that
+    harness's private daemon and hermetic fence rather than re-deriving them).
+    =test_the_first_mockup_runs_before_the_phase_it_used_to_follow= answers
+    both questions over REST and reads the order off the substrate: the
+    concurrency off the order in which the mocked provider received the
+    research and mockup agents' requests (a monotonic sequence), the question
+    order off the requests' millisecond =createdAt=, and the session count off
+    the daemon's rows. Session start/end stamps were tried first and rejected:
+    a session's =ended_at= is written when the executor reaps it, measurably
+    after the loop saw the turn end, so the old order (mockup after research)
+    still produced a mockup start earlier than research's recorded end. With
+    the request sequence the old order fails -- verified by mutating the loop
+    to await research first (research requests 0-5, mockup requests 6-10). The
+    recorder's second-resolution event stamps, which had floored every recorded
+    session's =started_at= to the whole second, are fixed independently
+    (=recorder_events_are_stamped_in_milliseconds=).
 
 * Milestones
 
@@ -375,6 +404,96 @@
       status: passing 2026-10-09
       file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
 
+    - test_name: test_a_request_left_undelivered_by_a_stopped_server_is_delivered_once_after_restart
+      description: A server stops after committing four requests and before delivering them (a Telegram request never sent, a tray request never fed, a relay copy never sent, and a Telegram send claimed and interrupted). After a restart the recovery sweep sends the first and third to the chat once each and puts the second on the tray's feed once; the interrupted one is not sent again and is recorded failed with the reason, still pending at its link; racing sweeps and a later pass deliver nothing twice. Fails without the recovery sweep, which leaves every request undelivered for good
+      status: passing 2026-10-10
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_feedback_channel_delivery_is_claimed_and_recorded_once
+      description: The delivery state machine's compare-and-set transitions -- a second claim, a record without the claim's lease, a take-over of a live claim and a second settlement of an expired one are all refused, and the cross-tenant backlog lists exactly the unfinished deliveries. Fails if two deliverers can both claim a send, which is how a request reaches a chat twice
+      status: passing 2026-10-10
+      file: crates/ah-local-db/src/models.rs
+
+    - test_name: feedback_delivery_recovery_runs_real_hosted_as_the_restricted_worker
+      description: The real hosted server boots over a forced-RLS PostgreSQL database holding, in two organizations, requests a crash left undelivered (a tray and a WebUI request never delivered, a Telegram send claimed and interrupted) plus one already settled. Its recovery sweep, running as the session delivery worker login (no row-security bypass, no signed organization context), delivers the two surface requests with links into their own organization's task, records the interrupted send failed (outcome unknown) without re-sending it, and leaves the settled request untouched. It also settles two retractions a withdrawal left owed (a recorded Telegram message and a send of unknown outcome, neither retractable there because Telegram is not connected) as final failures with the reason, and leaves a deferred delivery and a retraction scheduled again alone until their retry times. Fails if the sweep is not started real-hosted or if the worker login lacks the authority it needs there, which leaves a hosted request undelivered for good. Runs under =just test-hosted-serving-split-pg=
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/hosted_rls_boot.rs
+
+    - test_name: test_a_request_withdrawn_while_its_send_is_in_flight_is_retracted_from_the_chat
+      description: A Telegram request is withdrawn over HTTP while its sendMessage is held in flight by the fake Bot API (the delivery claimed, no message yet to delete). When Telegram answers, the send's holder finds the request withdrawn and deletes the message it just posted -- one sendMessage, one deleteMessage for that message, the delivery retracted/deleted. Fails if the holder records its delivery without noticing the withdrawal, which leaves the question in the chat for good
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_a_retraction_owed_by_a_withdrawal_survives_a_crash_and_a_stale_read
+      description: Three Telegram requests withdrawn mid-send -- one whose holder recorded the delivered message and died before retracting, one whose holder died inside the platform call, and one whose withdrawal read the request before the send was recorded. The sweep deletes the first message by its id and posts a withdrawal notice for the second (no message id, unknown outcome), re-sending neither question; the stale withdrawal deletes the third itself; a later sweep finds nothing. Fails if a crash or a stale read drops the retraction obligation
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_a_channel_store_blip_defers_delivery_instead_of_failing_it
+      description: With Telegram connected, the channel store's reads fail with a pool timeout. The creator records nothing and leaves the request pending; the sweep defers (nothing recorded, nothing sent) whether the channel list or the channel's secret was unreadable, skips the item on the next pass, and delivers it once after the retry time; a withdrawal during the blip still withdraws and the sweep deletes the message later. An undecryptable secret is recorded failed, channel not available. Fails if a transient store error is recorded as a permanent delivery failure
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_a_withdrawal_during_an_in_flight_send_keeps_the_retraction_owed
+      description: The store keeps a withdrawal's retraction obligation in every interleaving -- a withdrawal leaves a live send's claim to its holder, a live delivery recorded on a withdrawn request stays in_flight under the same lease until the retraction is recorded, an expired holder is swept, a stale withdrawal re-arms a delivery recorded meanwhile (delivered, or failed with an unknown outcome, but not a definite failure), a sweep cannot close a withdrawn request's interrupted send as a failure but does close an answered one's, and a retraction that failed transiently stays owed until its retry time and is rescheduled only by its claim's holder. Fails if any of these marks a withdrawn request's live delivery done, or leaves an answered request's expired claim in every later backlog
+      status: passing 2026-10-11
+      file: crates/ah-local-db/src/models.rs
+
+    - test_name: test_a_withdrawal_during_an_in_flight_send_keeps_the_retraction_owed_on_postgres
+      description: The same interleavings on the ephemeral PostgreSQL =just test-rust-package= provides, where the owed-retraction predicate reads the JSONB delivery with =->>= and the lease is database time rendered as text. Fails if the PostgreSQL variants of the conditional writes drop the obligation; panics instead of skipping without PostgreSQL
+      status: passing 2026-10-11
+      file: crates/ah-local-db/src/models.rs
+
+    - test_name: test_a_deferred_feedback_delivery_waits_for_its_retry_time
+      description: A delivery deferred because the channel store could not be read keeps its state, records nothing, and leaves the backlog until its retry time, from pending and from an expired claim alike. Fails if a deferral settles the delivery or leaves it in the next pass's backlog, which retries an outage on every pass
+      status: passing 2026-10-11
+      file: crates/ah-local-db/src/models.rs
+
+    - test_name: test_a_deferred_feedback_delivery_waits_for_its_retry_time_on_postgres
+      description: The deferral on PostgreSQL. Fails if the PostgreSQL backlog query or deferral write ignores the retry time; panics instead of skipping without PostgreSQL
+      status: passing 2026-10-11
+      file: crates/ah-local-db/src/models.rs
+
+    - test_name: feedback_delivery_store_uses_signed_request_role_transactions
+      description: The delivery state machine through the non-owner request login under forced RLS, in signed organization transactions -- a stale withdrawal re-arms a delivered message and a send of unknown outcome but not a definite failure, a withdrawal whose retraction failed transiently records it and leaves it owed with a retry time, an interrupted send on a withdrawn request is not closed, a deferral keeps the row pending with a retry time -- while another organization's signed transaction can neither withdraw, claim, reschedule, defer nor read any of it. Fails if the new PostgreSQL statements are refused under row security or reach across tenants
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/draft_store_request_role_pg.rs
+
+    - test_name: unreachable_databases_are_transient_and_bad_data_is_not
+      description: Channel store errors are classified by cause -- pool timeouts, closed pools, I/O and protocol errors, and database errors whose code says they may pass (PostgreSQL SQLSTATE classes 08/40/53/57/58, SQLite BUSY/LOCKED) are transient; decryption failures, missing keys, row-not-found and refused statements (a row-security permission denial, a constraint) are not. Fails if delivery cannot tell a database blip from a channel that cannot be used, or retries a refusal forever
+      status: passing 2026-10-11
+      file: crates/ah-bot-manager/src/error.rs
+
+    - test_name: real_database_errors_are_classified_by_cause
+      description: Errors from a real database -- a closed pool met while the tenant data-key manager loads the tenant's key keeps its database cause and is transient; a constraint SQLite refuses is not. Fails if a data-key load error caused by a database blip is reworded into a permanent key error
+      status: passing 2026-10-11
+      file: crates/ah-bot-manager/src/error.rs
+
+    - test_name: test_a_retraction_that_fails_transiently_is_retried_until_it_succeeds
+      description: A Telegram request is withdrawn while deleteMessage answers 502. The withdrawal succeeds and records the attempt; the deletion stays owed with a retry time a minute ahead, untouched by a sweep before then; the next attempt (another 502) doubles the delay; the third deletes the message. A deletion refused with "message to delete not found" is recorded once and never retried, and one a single attempt short of the limit is given up on its next 502. Fails if a transient retraction failure is recorded as final, retried before its retry time, or if a permanent one is retried
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_a_withdrawal_after_an_uncertain_delivery_posts_a_notice
+      description: Three Telegram deliveries end failed -- an interrupted send the sweep settled at most once, a sendMessage Telegram answered with 502, and one it refused with 400. Withdrawing them posts a withdrawal notice in the conversation for the first two (outcome unknown, retracted by notice) and nothing for the refused one, which stays failed. Fails if a withdrawal treats a delivery that may be in the chat as a definite failure
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: telegram_outages_are_transient_and_refusals_are_not
+      description: Bot API failures are classified -- transport errors, 5xx and 429 are ChannelError::Unavailable, 400/403 refusals and local errors are not. Fails if a Telegram outage makes a retraction final, or a refusal is retried
+      status: passing 2026-10-11
+      file: crates/ah-core/src/telegram_channel.rs
+
+    - test_name: only_an_unavailable_channel_is_worth_retrying
+      description: ChannelError::is_transient holds for Unavailable and for no other variant. Fails if a caller would retry an error that repeats
+      status: passing 2026-10-11
+      file: crates/ah-core/src/communication.rs
+
+    - test_name: retraction_retries_back_off_up_to_an_hour
+      description: The delay before retrying a transiently failed retraction starts at a minute, doubles per failure, is capped at an hour, and the attempt limit falls inside Telegram's 48-hour deletion window. Fails if the delay does not grow or grows without bound
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/src/feedback_channels.rs
+
     - test_name: test_the_tray_announces_an_annotated_request_instead_of_flattening_it
       description: An annotated request delivered to the tray is announced with a link to a surface that can serve it, and the tray's feed shows both the announcement and its retraction. Fails if the lightweight surface degrades the request silently, which is the failure the symmetry rule exists to prevent
       status: passing 2026-10-09
@@ -501,23 +620,157 @@
     =migration_checksums.sha384=. =public-repo/api/openapi.json= was
     regenerated (new channel schemas and the =origin= / =delivery= fields).
 
+    Delivery survives a restart. The request row is committed before it is
+    delivered, so a server that stopped in between used to leave it pending
+    with no delivery and nothing that would ever deliver it. Delivery is now a
+    durable state machine on the row (=feedback_requests.delivery_state=:
+    =pending= → =in_flight= → =done=, with =delivery_lease_until= in database
+    time as the claim's lease and token). Delivering to an Agent Harbor
+    surface is one conditional write; a third-party send is claimed before it
+    starts, and only the claim's holder records the outcome
+    (=FeedbackRequestStore::claim_channel_delivery= /
+    =record_channel_delivery=). =feedback_channels::recover_undelivered=,
+    started after bind and every 30 s on every deployment
+    (=spawn_delivery_recovery=; real-hosted it runs as the session delivery
+    worker login, whose existing SELECT+UPDATE =ah_session_delivery_worker=
+    policy on =feedback_requests= is all it needs, proven under forced RLS by
+    =hosted_rls_boot::feedback_delivery_recovery_runs_real_hosted_as_the_restricted_worker=),
+    lists the unfinished deliveries across tenants (=list_delivery_backlog=)
+    and finishes each through a store scoped to its organization (on the
+    worker database, which cannot sign an organization context, the
+    pool-backed store whose statements carry the =org_id= predicate --
+    =FeedbackDeliveryContext::feedback_store=; the hand-off relay on the same
+    database delivers through it too, which it could not do real-hosted
+    before): a request never
+    attempted (older than a 30 s grace) is delivered exactly as its creator
+    would have; a claim whose 10 min lease expired is an interrupted send of
+    unknown outcome, re-sent under the same idempotency key
+    (=ah-feedback:<id>:<channel>= as the message id) only on a channel whose
+    sends are idempotent (=CommunicationChannel::idempotent_sends=, which no
+    built-in transport claims), and otherwise recorded =failed= with the
+    reason and never sent twice -- at most once, documented in
+    =specs/Communication-Channels.md= § "Delivery survives a restart". The
+    handler, the relay and the sweep all deliver through the same path, so a
+    relay copy left undelivered is recovered too. Migration
+    =20261010000002_feedback_delivery_state= (SQLite and PostgreSQL) adds the
+    two columns and a partial index; the SQLite one reclassifies existing rows
+    (a surface request with no delivery becomes =pending=, a third-party one an
+    expired claim), the PostgreSQL one cannot read rows under forced RLS and
+    leaves them =done=.
+
+    Withdrawal during an in-flight send. A request withdrawn while its
+    third-party send was claimed and unanswered used to end up in the chat
+    for good: the withdrawal saw no recorded delivery and retracted nothing,
+    and the send's holder then recorded =delivered= (the claim's
+    compare-and-set ignores the request's status) on a request nothing
+    revisits. The retraction obligation now lives on the delivery state
+    machine, not in the withdrawing call, with no new schema:
+    =in_flight= covers every third-party side effect, including an owed
+    retraction. =record_channel_delivery= of a live delivery
+    (="state": "delivered"=, read from the JSON so no caller can forget) on a
+    withdrawn request keeps the row =in_flight= under the same lease; the
+    holder (=deliver_planned=) sees the withdrawn status and retracts at once
+    (=settle_owed_retraction=, recorded with =record_channel_retraction=, which
+    never re-arms). A holder that dies before or after recording leaves an
+    expired claim on a withdrawn request, which the sweep treats as an owed
+    retraction, never an interrupted send to re-deliver: a recorded message is
+    deleted by id, an unrecorded send of unknown outcome gets a withdrawal
+    notice (no id to delete). =withdraw_with_channel_delivery(None)= --
+    the caller retracted nothing -- re-arms a delivery recorded live in the
+    meantime (=done= + delivered → =in_flight= with an epoch lease, the same
+    convention as the migration's backfill), and =feedback_channels::withdraw=
+    then claims and settles it itself (=complete_owed_retraction=). The sweep
+    records an interrupted send's uncertain outcome only while the request is
+    not withdrawn (=record_channel_delivery_unless_withdrawn=), so a withdrawal
+    racing it is not closed as a plain failure; an answered or expired request
+    is recorded (a first draft required =status = 'pending'=, which left an
+    answered request's expired claim in every later backlog). The question
+    stays at most once; the retraction is at least once (a duplicate
+    =deleteMessage= is harmless).
+
+    Uncertain outcomes and retraction retries (review follow-ups, no new
+    schema: both live in the delivery JSON, =FeedbackChannelDelivery=).
+    A delivery whose send may or may not have reached the channel -- an
+    interrupted send the sweep settles at most once, or a send the channel
+    answered with a temporary failure (a timeout, a 5xx) -- is recorded
+    =failed= with =outcomeUnknown: true=. The owed-retraction predicate
+    (=channel_delivery_owes_retraction= / =owed_retraction_sql=, in Rust and
+    in SQL for both backends) covers it, so a later withdrawal -- direct, stale
+    or racing -- posts a withdrawal notice for it, as for an unrecorded send.
+    =ChannelError::Unavailable= (=is_transient=) classifies channel failures
+    that may pass: Telegram transport errors, 5xx and 429; Slack webhook
+    transport errors, 5xx and 429; SMTP 4xx and connection failures. A
+    retraction that fails that way is no longer final: it counts in
+    =retractionAttempts=, and the withdrawal
+    (=withdraw_with_retraction_retry=) or the claim's holder
+    (=retry_channel_retraction=) records the attempt and leaves the
+    retraction owed with a retry time -- 60 s, doubling per failure, capped at
+    an hour (=retraction_retry_delay_secs=) -- until the twelfth failure, about
+    six hours in, makes it final (=FEEDBACK_RETRACTION_MAX_ATTEMPTS=, inside
+    Telegram's 48-hour deletion window). A refusal that repeats (Telegram
+    400 "message to delete not found") is final at once. Store errors are
+    classified by cause: =sqlx= transport, pool and protocol failures, and
+    database errors whose code says they may pass (PostgreSQL SQLSTATE
+    classes 08/40/53/57/58, SQLite BUSY/LOCKED/IOERR) are transient; a refused
+    statement (a row-security permission denial, a constraint) is not, so it
+    is not retried forever. =BotManagerError::TenantDataKey= is raised only
+    for what the key data says (no key, a key that cannot re-wrap); a
+    database blip while loading the key reaches callers as =Sqlx= / =Db= and is
+    classified as such (=real_database_errors_are_classified_by_cause=). The
+    PostgreSQL statements are proven by the =_on_postgres= store tests, under
+    forced RLS through the signed request login
+    (=feedback_delivery_store_uses_signed_request_role_transactions=) and as
+    the restricted delivery worker (the hosted recovery test).
+
+    Channel store blips. =build_tenant_channel_router_from_store= turned any
+    channel store error into a CLI-only router (and skipped a row whose secret
+    could not be read), so a database blip was recorded as a permanent
+    "channel not available" failure. =dependencies::load_tenant_channel_router=
+    now returns the listing error and reports rows unreadable for a transient
+    reason (=ChannelStoreError::is_transient= / =BotManagerError::is_transient=:
+    connection, pool, I/O and server errors, not decode, decryption or config
+    errors); the old helper keeps its fallback for its other callers. Feedback
+    delivery maps a transient failure for the tenant's list or the origin
+    channel's row to =ChannelStoreUnavailable=: the creating handler records
+    nothing (the sweep delivers after the grace period), the sweep defers the
+    item with =defer_channel_delivery= (=delivery_lease_until= becomes a retry
+    time 60 s ahead, =FEEDBACK_DELIVERY_RETRY_SECS=; =list_delivery_backlog=
+    skips a =pending= row until then, and an =in_flight= one's lease is simply
+    pushed out), and a withdrawal withdraws and leaves the retraction owed.
+    No hot loop: each affected request is attempted once a minute, and the
+    sweep itself still sleeps 30 s between passes. A permanent store problem
+    (an undecryptable secret) still records =failed=. The regression tests
+    force the interleavings from outside the server -- a =wiremock= responder
+    that holds the first =sendMessage= until the test has withdrawn, a
+    =ChannelStore= wrapper that fails chosen reads -- so no test hook exists
+    in production code.
+
 *** Key Source Files
     - crates/ah-core/src/communication.rs - capability fields, =unmet=/=serves=, built-in channel set, =LauncherChannel=/=TrayChannel=/=RestApiChannel=, =send_tracked=/=retract=, router delivery and retraction, the two model tests
-    - crates/ah-core/src/telegram_channel.rs - tracked sends and =deleteMessage= retraction
+    - crates/ah-core/src/telegram_channel.rs - tracked sends, =deleteMessage= retraction, Bot API failures classified transient or final
     - crates/ah-bot-manager/src/telegram_api.rs - =TelegramApiClient::delete_message= (real and mock)
     - crates/ah-rest-api-contract/src/channels.rs - =ChannelOrigin=, =ChannelCapability=, =feedback_surface_needs=, =FeedbackChannelDelivery=, feed types
     - crates/ah-rest-api-contract/src/types.rs - =origin= on task and feedback requests, =origin= / =delivery= on feedback responses
-    - crates/ah-rest-server/src/feedback_channels.rs - origin recording and resolution, delivery, retraction, links
+    - crates/ah-rest-server/src/feedback_channels.rs - origin recording and resolution, claimed delivery, the recovery sweep, retraction (including retractions owed by a withdrawal during an in-flight send), channel store blips deferred, links
+    - crates/ah-rest-server/src/dependencies.rs - =load_tenant_channel_router=: the tenant router without the CLI-only fallback, reporting transiently unreadable channels
+    - crates/ah-bot-manager/src/error.rs - =BotManagerError::is_transient=, classified by cause (and =ChannelStoreError::is_transient= in =store.rs=)
+    - crates/ah-core/src/slack_channel.rs - Slack webhook failures classified transient or final
+    - crates/ah-core/src/email_channel.rs - SMTP failures classified transient or final
+    - crates/ah-rest-server/tests/draft_store_request_role_pg.rs - the delivery state machine under forced RLS through the signed request login
     - crates/ah-rest-server/src/handlers/feedback.rs - origin at creation, delivery, retraction on withdrawal, the surface feed endpoint, executor-aware content, the origin-recording test
     - crates/ah-rest-server/src/handlers/tasks.rs - records the task origin
+    - crates/ah-rest-server/src/server.rs - starts the feedback delivery recovery after bind, on every deployment
+    - crates/ah-rest-server/tests/hosted_rls_boot.rs - the recovery sweep on the real hosted server, under forced RLS as the delivery worker
     - crates/ah-rest-server/src/feedback_relay.rs - the hand-off feedback relay: mirroring, settling, remote error mapping
     - crates/ah-rest-server/src/executor.rs - origin on the hand-off request, the relay pass in the hand-off monitor, the dispatcher's feedback calls
     - crates/ah-local-db/migrations/20261009000002_feedback_relay.up.sql - =relayed_from= / =relay_key= (SQLite)
     - crates/ah-local-db/migrations/postgres/20261009000002_feedback_relay.up.sql - =relayed_from= / =relay_key= (PostgreSQL)
+    - crates/ah-local-db/migrations/20261010000002_feedback_delivery_state.up.sql - the delivery state machine's columns and backfill (SQLite)
+    - crates/ah-local-db/migrations/postgres/20261010000002_feedback_delivery_state.up.sql - the delivery state machine's columns (PostgreSQL)
     - crates/ah-cli/src/task.rs - CLI-written task rows record the CLI origin (=record_cli_task_origin=)
     - crates/ah-cli/src/run_sessions.rs - review and run sessions record the CLI origin through =record_cli_task_origin=
     - crates/ah-rest-server/tests/feedback_channel_symmetry.rs - symmetry, annotation, launcher, remote executor and withdrawal tests
-    - crates/ah-local-db/src/models.rs - =TaskStore::set_origin=/=origin=, origin and delivery columns on feedback requests
+    - crates/ah-local-db/src/models.rs - =TaskStore::set_origin=/=origin=, origin and delivery columns on feedback requests, the delivery claim and backlog
     - crates/ah-local-db/migrations/20261009000001_feedback_channel_symmetry.up.sql - schema (SQLite)
     - crates/ah-local-db/migrations/postgres/20261009000001_feedback_channel_symmetry.up.sql - schema (PostgreSQL)
     - electron-app/src/main/tray-activity.ts - tray feed parsing, entries, change detection, menu section
@@ -755,7 +1008,7 @@
 
 ** M4: A derived mockup cannot be shown without its disclaimer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: small
    :END:
 
@@ -770,15 +1023,15 @@
     carefully.
 
 *** Deliverables
-    - [ ] A mockup attachment is marked as *derived*, and a derived attachment
+    - [x] A mockup attachment is marked as *derived*, and a derived attachment
       renders an unmissable disclaimer in every surface that can show it — WebUI,
       tray popup and editor extensions
-    - [ ] The disclaimer states both halves: that this is a mockup rather than a
+    - [x] The disclaimer states both halves: that this is a mockup rather than a
       rendering of the real product, and that differences are mockup artifacts
       rather than proposed changes
-    - [ ] A derived attachment presented without the disclaimer is a *failure*, not
+    - [x] A derived attachment presented without the disclaimer is a *failure*, not
       a lint warning: the renderer refuses or the request is rejected at creation
-    - [ ] The guidance for agents says to mark it, and the enforcement does not
+    - [x] The guidance for agents says to mark it, and the enforcement does not
       depend on their doing so
 
 *** Verification
@@ -792,37 +1045,151 @@
 
     - test_name: test_the_derived_marker_and_its_disclaimer_are_one_field_pair_on_the_wire
       description: A derived attachment cannot be serialized without its disclaimer text, and a payload carrying one without the other fails to deserialize. Fails if the marker is a loose boolean a renderer may ignore
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
 
     - test_name: test_creating_a_derived_request_without_the_disclaimer_is_refused
       description: The handler rejects a feedback request whose attachment is marked derived and carries no disclaimer, using the accepted case's scaffolding plus that one field. Fails if the check is advisory at creation, which leaves every renderer to be the last line of defence
-      status: pending
+      status: passing 2026-10-09
       file: crates/ah-rest-server/src/handlers/feedback.rs
 
     - test_name: test_a_derived_attachment_cannot_render_without_its_disclaimer
       description: Attempting to present a derived mockup with the disclaimer suppressed fails. Fails if the disclaimer is advisory, since the whole point is that a well-meaning agent forgetting it corrupts the feedback
-      status: pending
+      status: passing 2026-10-09
       file: webui/shared/src/viewmodel/mockup-disclaimer-vm.test.ts
 
     - test_name: test_every_surface_shows_the_disclaimer
       description: WebUI, tray popup and editor rendering all display it for the same attachment. Fails if the lightweight surface omits it, which is where a user is most likely to glance and misread
-      status: pending
+      status: passing 2026-10-09
       file: webui/shared/src/viewmodel/mockup-disclaimer-vm.test.ts
 
     - test_name: test_the_browser_surface_shows_the_disclaimer_and_states_both_halves
       description: A derived mockup rendered in a real browser shows the disclaimer, and its text says both that this is a mockup and that differences are artifacts rather than proposed changes. Fails if the viewmodel carries the text and the page does not show it
-      status: pending
+      status: passing 2026-10-09
       file: webui/e2e-tests/tests/complete-rest-m17-custom-form-feedback.spec.ts
 
     - test_name: test_the_tray_popup_shows_the_disclaimer_on_a_derived_mockup
       description: The tray's own rendering of a derived attachment carries the disclaimer. Fails if the surface a user glances at fastest is the one that omits it
-      status: pending
+      status: passing 2026-10-09
       file: electron-app/src/main/__tests__/tray-activity.test.ts
+
+*** Implementation Details
+    The marker is one value on the wire: an attachment carries
+    =derived: { disclaimer }=, and =DerivedMockup='s only field is
+    =MockupDisclaimer=, which serializes as =DERIVED_MOCKUP_DISCLAIMER= and
+    deserializes from exactly that string. The contract fixes the text (both
+    halves: a mockup, not a rendering of the real product; differences are
+    mockup artifacts, not proposed changes) rather than letting each agent
+    write one, because a free-text disclaimer cannot be checked for its
+    halves. The OpenAPI schema =MockupDisclaimer= is a string whose only
+    allowed value is that text, and the TypeScript mirror
+    (=DERIVED_MOCKUP_DISCLAIMER= in =@agent-harbor/rest-client=, typed as the
+    literal) is asserted against the published document. A refused text names
+    the exact text to send.
+
+    Cross-field rules live in =FeedbackAttachmentWire=, the private wire shape
+    every attachment is read and written through (=serde(try_from, into)=):
+    a =disclaimer= outside =derived= is refused rather than ignored, and an
+    attachment that names a =sourceCapture= is derived by definition, so it
+    is given the marker when read and when written whether or not its author
+    set it. That decision is the answer to "a well-meaning agent forgets the
+    marker": a capture-derived mockup cannot be shown bare. A mockup derived
+    from anything else (a user's screenshot, the agent's knowledge of the
+    product) must set =derived= itself; the skill says so. =derived= is
+    allowed on any attachment type (a video walkthrough of a mockup is
+    derived too); =sourceCapture= stays image/url-only as in M3.
+
+    Creation: =POST .../feedback= rejects a malformed marker at its own body
+    extraction (=422=, naming the disclaimer) and writes nothing. The
+    handler test drives the handler through a router holding only it, with
+    the accepted body and four one-field variations. Delivery: a request
+    whose attachments (its own or an option's) are derived carries the
+    disclaimer under the question in a third-party channel's message
+    (=delivery_text=), and its surface-feed item carries =derived=
+    (=FeedbackDeliveryFeedItem.derived=, read from the stored row by
+    =recorded_derived_mockup=). The supporting server test
+    =a_derived_mockup_is_announced_with_its_disclaimer_on_every_channel=
+    asserts both over HTTP (Telegram on =wiremock=) and records the tray's
+    feed for the Electron tests in
+    =tests/fixtures/feedback-channels/tray-derived-feed.json=
+    (=AH_UPDATE_FIXTURES=1= regenerates it).
+
+    Render: =webui/shared/src/viewmodel/mockup-disclaimer-vm.ts= re-checks
+    every marker independently of the server. =presentFeedbackAttachment=
+    returns a frozen presentation that carries the disclaimer with a derived
+    attachment and throws =MockupDisclaimerError= for every broken spelling;
+    =requestMockupDisclaimer= refuses a whole request if any attachment is
+    broken; =readDerivedMarker= reads the marker on a feed item;
+    =assertMockupDisclaimerShown= is the gate a surface runs over the text it
+    rendered.
+
+    Surfaces: the WebUI (and the Agent Harbor app, which hosts it) shows a
+    =role="note"= banner with both halves in the mockup's own figure, above
+    the mockup, and shows a refusal instead of the request when the marker is
+    broken. The VS Code banner (=FeedbackBanner=, fed by =ReplyInputVM=, whose
+    banner gained =mockupDisclaimer= and =refusal=) shows both halves under
+    the question, or the refusal in place of the question with replies
+    disabled. The tray marks the menu row =[Mockup]= and puts both halves on
+    the rows beneath it, never ellipsized, and the notification
+    (=feedbackNotification=, now shared by the tray and launcher feeds) states
+    the disclaimer right after the question; both run the render gate, and a
+    feed whose marker lost its disclaimer is refused. =electron-app= gained
+    =@agent-harbor/webui-shared= as a dev dependency (bundled into the main
+    process), and its =build=, =build:dev= and =type-check= scripts build the
+    shared libraries first, as the VS Code extension's already did.
+
+    Tests drive real rendering code: the webui-shared tests render the WebUI's
+    =FeedbackResponse= and the editor's =FeedbackBanner= to HTML (the package's
+    new =vitest.config.ts= keeps Solid's SSR compile and aliases the package
+    and the REST client to source) and run the tray's own functions on the
+    server-recorded feed; the browser test runs the real REST server and the
+    WebUI in Chromium, with one explicitly marked mockup and one that only
+    names its capture.
+
+    The editor-extension limitation is resolved as described under "Known
+    testing limitations" (=just test-vscode-extension=, in
+    =just test-typescript= and CI's TypeScript matrix). The OpenAPI bundle was
+    regenerated (=DerivedMockup=, =MockupDisclaimer=, =derived= on
+    attachments and feed items).
+
+*** Key Source Files
+    - crates/ah-rest-api-contract/src/types.rs - =DERIVED_MOCKUP_DISCLAIMER=, =MockupDisclaimer=, =DerivedMockup=, =derived= on attachments, =FeedbackAttachmentWire= (loose-disclaimer refusal, =sourceCapture= implication), =feedback_derived_mockup=
+    - crates/ah-rest-api-contract/src/channels.rs - =derived= on =FeedbackDeliveryFeedItem=
+    - crates/ah-rest-api-contract/src/lib.rs - the two schemas in the published OpenAPI document
+    - crates/ah-rest-api-contract/tests/feedback_m17_contract.rs - the one-field-pair contract test
+    - crates/ah-rest-server/src/handlers/feedback.rs - =derived= on the surface feed; the creation refusal test
+    - crates/ah-rest-server/src/feedback_channels.rs - the disclaimer in third-party delivery text; =recorded_derived_mockup=
+    - crates/ah-rest-server/tests/feedback_channel_symmetry.rs - the disclaimer on the tray feed and in a chat announcement; records the derived tray feed
+    - tests/fixtures/feedback-channels/tray-derived-feed.json - the tray feed for a derived mockup, shared by the Rust, webui-shared and Electron tests
+    - public-repo/api/openapi.json - regenerated public contract
+    - js-libs/rest-client/src/types.ts - TypeScript =DERIVED_MOCKUP_DISCLAIMER=, =DerivedMockup=, =derived= fields
+    - js-libs/rest-client/src/index.ts - exports of the disclaimer and the marker type
+    - webui/shared/src/viewmodel/mockup-disclaimer-vm.ts - the shared presenter, request check, marker reader and render gate
+    - webui/shared/src/viewmodel/mockup-disclaimer-vm.test.ts - the render-refusal and every-surface tests
+    - webui/shared/src/viewmodel/reply-input-vm.ts - =mockupDisclaimer= and =refusal= on the reply banner
+    - webui/shared/vitest.config.ts - source aliases for tests that drive other surfaces' rendering code
+    - webui/app/src/components/task-details/FeedbackResponse.tsx - the WebUI's disclaimer note and refusal
+    - webui/e2e-tests/tests/complete-rest-m17-custom-form-feedback.spec.ts - the browser disclaimer test
+    - ide-plugins/vscode/src/webview/feedback-banner.tsx - the editor's feedback banner with the disclaimer
+    - ide-plugins/vscode/src/webview/feedback-banner.test.ts - the editor's own runner entry
+    - ide-plugins/vscode/src/webview/index.tsx - mounts =FeedbackBanner=
+    - ide-plugins/vscode/vitest.config.ts - Solid SSR compile for webview component tests
+    - electron-app/src/main/tray-activity.ts - =derived= parsing, the =[Mockup]= rows, =feedbackNotification=
+    - electron-app/src/main/index.ts - tray and launcher notifications through =feedbackNotification=
+    - electron-app/src/main/__tests__/tray-activity.test.ts - the tray disclaimer test
+    - electron-app/package.json - =@agent-harbor/webui-shared= dependency and =build:libs=
+    - Justfile - =test-vscode-extension=, in =test-typescript=
+    - .github/workflows/ci.yml - the =vscode-extension= leg of the TypeScript matrix
+    - specs/Agent-Feedback.md - § "Derived mockups"
+    - specs/Design-First-Product-Development.md - the enforced disclaimer; what remains
+    - specs/Communication-Channels.md - the disclaimer on announcements and the tray
+    - specs/REST-Service/API.md - =derived= on attachments and feed items, the =422=
+    - ah-lib/skills/Design-First-Product-Development.md - "Always mark a derived mockup"
+    - ah-lib/skills/Desktop-Automation.md - naming a =sourceCapture= marks the mockup derived (mirrored in specs/Computer-Use/Skills/Desktop-Automation.md)
 
 ** M5: Research that explores every possible answer and prunes on reply
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :complexity: large
    :END:
 
@@ -838,16 +1205,16 @@
     work already done, not the serialized delay that asking-then-researching incurs.
 
 *** Deliverables
-    - [ ] A pending feedback request can carry the set of answers being explored, so
+    - [x] A pending feedback request can carry the set of answers being explored, so
       the speculation is recorded rather than implicit in which sessions happen to
       be running
-    - [ ] An arriving answer *cancels* the sessions exploring the excluded branches,
+    - [x] An arriving answer *cancels* the sessions exploring the excluded branches,
       releasing their workspaces — not merely annotates a catalog
-    - [ ] Surviving research is re-aimed by the answer, so a reply that rules out a
+    - [x] Surviving research is re-aimed by the answer, so a reply that rules out a
       direction narrows what remains rather than only deleting work
-    - [ ] A bound on speculation, because branches are cheap and not free: a limit
+    - [x] A bound on speculation, because branches are cheap and not free: a limit
       on concurrent speculative sessions, with the excess queued
-    - [ ] Long-Horizon-Task-Execution's phase ordering is amended so the first
+    - [x] Long-Horizon-Task-Execution's phase ordering is amended so the first
       mockup runs concurrently with Phase 1 research and ahead of Phase 4, without
       removing the Storybook mockups later milestones produce
 
@@ -862,36 +1229,238 @@
 
     - test_name: test_a_pending_request_carries_the_set_of_answers_being_explored
       description: A pending feedback request records which candidate answers are under exploration and which session is exploring each. Fails if the speculation is implicit in which sessions happen to be running, which is unreadable the moment one of them exits
-      status: pending
+      status: passing 2026-10-10
       file: crates/ah-rest-api-contract/tests/feedback_m17_contract.rs
 
     - test_name: test_an_answer_cancels_the_branches_it_excludes
       description: Four speculative sessions, one answer, and the three excluded sessions are cancelled with their workspaces released. Fails if rejected speculation keeps running or keeps its branch, which turns cheap exploration into an accumulating cost
-      status: pending
+      status: passing 2026-10-10
       file: ah-lib/tests/speculative-research.test.ts
 
     - test_name: test_an_excluded_direction_stops_consuming_resources
       description: After an answer rules out a direction, no session continues researching it and no branch for it remains held. Fails if exclusion is recorded without being acted on, which is the difference between pruning and annotating
-      status: pending
+      status: passing 2026-10-10
       file: ah-lib/tests/speculative-research.test.ts
 
     - test_name: test_surviving_research_is_re_aimed_by_the_answer
       description: A reply that rules out one direction narrows the prompt the surviving sessions are driven with rather than leaving them on their original brief. Fails if an answer only deletes work, which spends the user's thinking time without buying anything for the branches that remain
-      status: pending
+      status: passing 2026-10-10
       file: ah-lib/tests/speculative-research.test.ts
 
     - test_name: test_speculation_respects_a_concurrency_bound
       description: More candidate answers than the configured bound queues the excess rather than launching all of them. Fails if "isolation is cheap" is read as "isolation is free"
-      status: pending
+      status: passing 2026-10-10
       file: ah-lib/tests/speculative-research.test.ts
 
     - test_name: test_a_real_fan_out_prunes_to_the_answered_direction_and_releases_the_rest
       description: A real campaign speculating across three directions, answered mid-run, leaves one direction's session alive and no workspace held for the other two, read off the daemon rather than off the loop's own bookkeeping. Fails if pruning holds in the loop body and not in the substrate that owns the resources
-      status: pending
+      status: passing 2026-10-10
       file: tests/e2e-tests/loop-modes/tests/speculative_research.rs
 
     - test_name: test_the_first_mockup_runs_before_the_phase_it_used_to_follow
       description: A driven campaign produces its first mockup concurrently with Phase 1 research and ahead of Phase 4, and the later Storybook mockups still appear. Fails if amending the phase ordering either leaves the mockup last or drops the mockups later phases produce
-      status: pending
+      status: passing 2026-10-10
       file: tests/unified-e2e/tests/plan_implement_e2e.rs
 
+*** Implementation Details
+    The speculation is a field of the request, not a property of the sessions.
+    =FeedbackExploration= (=crates/ah-rest-api-contract/src/speculation.rs=) is
+    =maxConcurrent= plus one =ExploredAnswer= per candidate: the option id, the
+    exploring =sessionId=, a =state= (=queued=, =exploring=, =kept=, =pruned=)
+    and, on a kept answer, the =continuationId= that carries it on. It is
+    returned as =exploration= on every read of the request and written whole
+    with =PUT /api/v1/tasks/{id}/feedback/{fid}/exploration=
+    (=handlers::feedback::put_feedback_exploration=, SDK
+    =feedback.explore=), which stores it in =feedback_requests.exploration=
+    (migration =20261009000004_feedback_exploration=, SQLite and PostgreSQL,
+    pinned in =migration_checksums.sha384=). Every write is checked: only an
+    =options= request is explorable and every answer is one of its options;
+    ids are distinct, =exploring=/=kept= name their session and =queued= does
+    not, and no more answers are =exploring= than the bound (=400=); the record
+    agrees with the request's lifecycle -- nothing kept while pending, an
+    answered request keeps exactly what =selectedOptions= chose and prunes the
+    rest, a withdrawn or expired one prunes everything (=400=); answers are
+    only added, pruning is final and an answer keeps its session (=409=); and
+    every newly named session belongs to the task (=400=). A session already
+    recorded is not re-checked once pruned, because cancelling it deleted its
+    row -- which is why the record exists. The write is conditional on the
+    record it was validated against (=FeedbackRequestStore::set_exploration=),
+    so concurrent explorers cannot overwrite each other.
+
+    The loop is =ah exec speculate= (=ah-lib/workflows/speculate.ts= routing
+    to =ah-lib/loops/rigid/speculate.ts=; the decisions are in
+    =ah-lib/loops/speculative-research.ts=). It raises the =options= question
+    (=--question=, one =--answer id=label= per candidate) or explores a pending
+    one (=--feedback=), records every answer as =queued=, launches up to
+    =--max-concurrent= (default 4, at most 64) as =research= sub-sessions, each
+    in its own workspace (=--working-copy=, =isolated= by default), and records
+    after every launch. The bound counts branches HELD, not agents running: a
+    branch whose turn has ended still holds its workspace until it is pruned
+    or kept, so the excess stays =queued= until the answer and is launched only
+    if kept. The loop then polls the request (no stream held per branch).
+
+    On the answer it prunes first: every excluded session is cancelled with
+    =DELETE /sessions/{id}=, which stops the agent and runs the executor's
+    workspace cleanup even for a session whose turn already ended; a 404 is
+    "already gone"; a refused cancellation fails the run and is NOT recorded
+    as pruned. A queued excluded answer is never launched. Re-aiming follows.
+    The one-turn sessions the executor launches cannot take a follow-up
+    prompt: live delivery has no consumer in a non-interactive launch, and the
+    dormant-resume recipe forks the workspace through a provider (a git
+    worktree's provider cannot branch it), so the narrowed brief is the next
+    turn of the same work instead. Once the kept session's turn has ended, the
+    loop spawns a continuation (=continuesFrom=) with
+    =workingCopy: "inherit"= and the narrowed brief
+    (=workflows/speculation/narrowed.md=: what was chosen, what was ruled out, the
+    user's comment). =inherit= is new on =POST /tasks/{id}/sub-sessions=
+    (=SubSessionWorkingCopy::Inherit=): the predecessor must be a session of
+    the same task (=400=) whose turn has ended (=409=), the continuation runs
+    at its mount path with nothing provisioned, and the executor hands the
+    workspace's cleanup over (=TaskController::transfer_workspace=,
+    =TaskExecutor::transfer_provisioned_workspace=), so the workspace is
+    released by the lifecycle of the session working in it. A kept answer that
+    was still queued starts on the narrowed brief directly. The session
+    resource can report a turn over (its terminal frame arrived) before the
+    executor has reaped the process and written the row =inherit= is judged
+    against; the server rightly refuses that window with =409=, and the loop
+    retries the continuation until the row catches up (bounded at two
+    minutes). That window was measured: the real end-to-end run hit it.
+    The settled record is written once, kept and pruned together, as the
+    server requires.
+
+    =workingCopy= (=in-place=, =isolated=, =worktree=, =cow-overlay=,
+    =inherit=) is new on sub-session spawn; before it, every =ah exec=
+    sub-session ran in place in the task workspace and there was nothing to
+    release.
+
+    Defects found and fixed on the way, each with its regression test: the JS
+    SDK parsed every non-204 success as JSON, so =cancelSession= threw
+    "Unexpected end of JSON input" on the empty =200= =DELETE /sessions/{id}=
+    returns -- after the daemon had already cancelled (=js-libs/sdk/tests/sdk.test.ts=,
+    "cancelSession accepts the empty 200 ..."); and the mocked provider's
+    =${prompt_between:...}= could not read Claude Code's environment section,
+    which current Claude sends as a =role: "system"= message rather than in
+    the top-level =system= field, so a scenario could not follow a session
+    into the worktree the daemon provisioned for it
+    (=a_prompt_between_placeholder_reads_a_system_role_message_last=, which
+    searches such messages last so no existing capture changes).
+
+    The phase ordering: =specs/Long-Horizon-Task-Execution.md= § "The first
+    mockup: concurrent with Phase 1, ahead of Phase 4" amends the order and
+    keeps the Phase 5 Storybook milestone; =ah exec design-first=
+    (=ah-lib/loops/rigid/design-first.ts=) runs it -- facet research sessions
+    and the first-mockup session launched together, the mockup question
+    (=options= =as-shown= / =rethink=, the HTML as a =url= attachment) raised
+    the moment the mockup exists, Phase 4 prioritization raised only after it,
+    a rejected premise stopping before planning, and a Phase 5 plan refused
+    unless a milestone stands up Storybook, the IsoNim editor or an equivalent
+    component-isolation workspace. =ah-lib/tests/design-first-campaign.test.ts=
+    pins the order at the SDK seam; the unified end-to-end test pins it at the
+    daemon (see "Known testing limitations").
+
+    A workspace is handed over once. A second =inherit= from the same
+    predecessor is =409=: the first continuation holds the workspace and may be
+    working in it, and cancelling it would delete the tree from under a second
+    one. The server records the hand-over in the server-owned label
+    =sdk.inheritedWorkspaceFrom= (stripped from a spawner's labels, so it cannot
+    be forged or omitted), and the executor refuses a second hand-over of the
+    same workspace under its cleanup lock, which closes the window two
+    concurrent spawns have between the label check and the hand-over. The
+    hand-over happens before the continuation's row is inserted and is undone
+    if the insert fails, so a refused hand-over never leaves a launched
+    continuation behind. Inheritance is confined to the sessions of the same
+    task in the caller's tenant (=a_continuation_inherits_its_predecessors_workspace_only_after_its_turn=,
+    =a_provisioned_workspace_is_handed_over_to_one_continuation=). The =409=
+    retry the loop runs while the daemon reaps a kept explorer is bounded at
+    two minutes deliberately: the window is the time between the terminal
+    frame and the reaper's row write (sub-second when measured), and a
+    predecessor the executor has not reaped after two minutes is a stuck
+    daemon, which fails the run loudly with =ReaimRefusedError= after the
+    pruning is recorded rather than waiting forever.
+
+    The end-to-end speculation test runs the real =ah exec speculate= with real
+    Claude sessions in real git worktrees and reads the outcome off the daemon
+    (the task's session ledger, each session's row and recorded mount path),
+    off the repository's own =git worktree list= and off the kernel's process
+    table (=/proc/*/cwd=), never off the loop's output. The answer arrives
+    while the two excluded explorers are still mid-turn -- each has written its
+    findings and is running a command in its worktree -- so pruning has to stop
+    live research, not only release the workspace of a finished turn. After
+    the answer each excluded session is gone from the task's ledger, the daemon
+    reports it =cancelled= (a dormant view rebuilt from its recording) or not at
+    all, no process is left in its worktree, and the worktree is gone. Each
+    half was mutated: skipping the executor's workspace cleanup fails with "the
+    excluded solo session's worktree ... is still held" while the loop still
+    reports the branch pruned, and skipping the agent's termination fails with
+    the excluded session still =running= / =live=. The ah-lib tests were
+    mutated the same way (no cancel, no re-aim, bound ignored, a queued
+    excluded answer launched late) and each fails the test that names it.
+
+    Two daemon defects that undermined pruning were fixed on the way, each
+    with its regression test. =DELETE /sessions/{id}= treated any non-outage
+    cancellation failure as best-effort and deleted the session anyway,
+    answering =200= for a session whose workspace could still be held and
+    removing the only row a retry could release it from; it now fails with
+    =500= and keeps the session
+    (=e2e_complete_rest_m2_delete_session_keeps_a_session_whose_cancel_failed=),
+    which is what makes the loop's "a refused cancellation is not recorded as
+    pruned" reachable. And a lifecycle write the executor made after a delete,
+    from a copy read before it, put the deleted session back into the session
+    store's cache, where =GET /sessions/{id}= served it -- typically as
+    =completed= -- and the listing showed it again; deleted sessions are now
+    tombstoned in =DatabaseSessionStore= so a late update is dropped
+    (=database_store_late_update_does_not_resurrect_a_deleted_session=). A
+    session whose turn had already completed before it was pruned is still
+    reported =completed= by its dormant view: that is its verdict, and pruning
+    released its workspace without changing how its work ended.
+
+*** Key Source Files
+    - crates/ah-rest-api-contract/src/speculation.rs - =FeedbackExploration=, =ExploredAnswer=, =ExplorationState=, shape/lifecycle/successor validation, =sessions_to_verify=, =selected_answers=
+    - crates/ah-rest-api-contract/src/types.rs - =exploration= on =FeedbackResponse=
+    - crates/ah-rest-api-contract/src/lib.rs - the speculation schemas in the published OpenAPI document
+    - crates/ah-rest-api-contract/tests/feedback_m17_contract.rs - the exploration contract test
+    - crates/ah-local-db/src/models.rs - =FeedbackRequestRecord::exploration=, =FeedbackRequestStore::set_exploration=
+    - crates/ah-local-db/migrations/20261009000004_feedback_exploration.up.sql - =feedback_requests.exploration= (SQLite)
+    - crates/ah-local-db/migrations/postgres/20261009000004_feedback_exploration.up.sql - =feedback_requests.exploration= (PostgreSQL)
+    - crates/ah-local-db/tests/fixtures/migration_checksums.sha384 - the new migrations pinned
+    - crates/ah-rest-server/src/handlers/feedback.rs - =put_feedback_exploration=, =exploration= on reads
+    - crates/ah-rest-server/src/server.rs - the exploration route
+    - crates/ah-rest-server/src/handlers/sdk.rs - =workingCopy= on sub-session spawn, =SubSessionWorkingCopy::Inherit=, =INHERITED_WORKSPACE_LABEL=, the inherit test
+    - crates/ah-rest-server/src/dependencies.rs - =TaskController::transfer_workspace=, =WorkspaceTransferRefused=
+    - crates/ah-rest-server/src/executor.rs - =transfer_provisioned_workspace= (one hand-over per workspace) and its test
+    - crates/ah-rest-server/tests/feedback_speculation.rs - the exploration endpoint over HTTP
+    - crates/ah-rest-server/src/handlers/sessions.rs - =DELETE /sessions/{id}= keeps a session whose cancellation failed
+    - crates/ah-rest-server/tests/complete_rest_m2_task_lifecycle.rs - the failed-cancellation regression test
+    - crates/ah-rest-server/src/models.rs - =DatabaseSessionStore= tombstones deleted sessions against late updates
+    - crates/ah-tui/src/record.rs - the recorder stamps its events in milliseconds
+    - crates/llm-api-proxy/src/scenario/mod.rs - =${prompt_between}= reads =role: system= messages last
+    - js-libs/sdk/src/index.ts - =feedback.explore=, =workingCopy=, the exploration types, empty-body successes
+    - js-libs/sdk/tests/sdk.test.ts - the SDK's speculation calls and the empty-200 regression test
+    - js-libs/rest-client/src/types.ts - TypeScript exploration types
+    - js-libs/rest-client/src/index.ts - exploration type exports
+    - ah-lib/loops/speculative-research.ts - =speculate=: record, bound, prune, re-aim
+    - ah-lib/loops/rigid/speculate.ts - =ah exec speculate=
+    - ah-lib/workflows/speculate.ts - the =/speculate= router
+    - ah-lib/workflows/speculation/explore.md - the speculative brief
+    - ah-lib/workflows/speculation/narrowed.md - the narrowed brief
+    - ah-lib/loops/utils.ts - =spawnSession= (spawn with parentage, without waiting)
+    - ah-lib/tests/speculative-research.test.ts - the four speculation tests
+    - ah-lib/loops/rigid/design-first.ts - =ah exec design-first=, the amended phase order
+    - ah-lib/workflows/design-first.ts - the =/design-first= router
+    - ah-lib/workflows/design-first/mockup.md - the first-mockup brief
+    - ah-lib/workflows/design-first/research-facet.md - the Phase 1 facet brief
+    - ah-lib/workflows/design-first/plan.md - the Phase 5 brief that keeps the design workspace
+    - ah-lib/tests/design-first-campaign.test.ts - the phase order at the SDK seam
+    - ah-lib/workflows/README.md - the new templates and their variables
+    - tests/e2e-tests/loop-modes/src/lib.rs - =spawn_ah_with_env=, =rest_get=/=rest_post=, =commit_workspace_baseline=, =with_scenario_path=
+    - tests/e2e-tests/loop-modes/tests/speculative_research.rs - the real fan-out pruned by a real answer
+    - tests/e2e-tests/loop-modes/scenarios/speculative-research.yaml - the mocked provider for it
+    - tests/unified-e2e/tests/plan_implement_e2e.rs - the phase-ordering test
+    - tests/unified-e2e/scenarios/design-first-mockup.yaml - the mockup-producing scenario
+    - public-repo/api/openapi.json - regenerated public contract
+    - specs/Design-First-Product-Development.md - § "How a speculation runs"; what exists
+    - specs/Long-Horizon-Task-Execution.md - § "The first mockup: concurrent with Phase 1, ahead of Phase 4"
+    - specs/Agent-Feedback.md - § "Speculative exploration"
+    - specs/Task-Orchestration-SDK.md - § "Working copies of sub-sessions", =feedback.explore=
+    - specs/REST-Service/API.md - =PUT .../exploration=
+    - ah-lib/skills/Design-First-Product-Development.md - =ah exec speculate= and =ah exec design-first=

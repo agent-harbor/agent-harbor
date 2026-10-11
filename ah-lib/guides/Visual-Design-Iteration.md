@@ -50,7 +50,8 @@ Set up screenshot automation early:
 - Add a "capture all screens" script that renders key routes or launcher modes.
 - Store screenshots in a known directory with predictable names.
 - Include viewport size, platform/backend, theme, and mode in the filename, for
-  example `slint-task-launcher-800x600-x11-dark.png`.
+  example `slint-coding-filled-640x158-x11-dark.png` (the launcher's height
+  follows its content, so the height varies by state).
 - Capture empty, filled, validation-error, loading, and unavailable-service
   states for both Slint entry modes.
 

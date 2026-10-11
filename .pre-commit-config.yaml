@@ -205,6 +205,18 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py)$
         pass_filenames: false
 
+      - id: verify-cache-substitution-check
+        name: verify the cache-substitution verdict
+        # scripts/check_cache_substitution.py decides the Windows
+        # `cache-substitution-windows` CI job, which runs only on the promotion
+        # pull request; this runs its tests (three real build reports among
+        # them) on every change to it, so a verdict that misreads a report is
+        # caught here rather than as an unexplained red on the promotion.
+        entry: python3 -m unittest scripts/test_check_cache_substitution.py
+        language: system
+        files: ^scripts/(?:(?:check|test_check)_cache_substitution\.py|fixtures/cache-substitution/.*\.json)$
+        pass_filenames: false
+
       - id: verify-drift-watcher-is-passive
         name: verify the drift watcher does not write to the repository
         # `just prek-watched` polls `git diff` at 5 Hz while prek is running.

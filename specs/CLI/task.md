@@ -383,6 +383,8 @@ DESCRIPTION
 OPTIONS
   --prompt <TEXT>                    Use TEXT as the task prompt
   --prompt-file <FILE>               Read task prompt from FILE
+  --prompt-editor <inline|external>  Interactive editor to use when no prompt flag is
+                                     given (default: external)
   --repo <PATH|URL>                  Target repository path or URL
   --branch <NAME>                    Branch name for the task
   --agent <TYPE>[@VERSION]           Agent type and optional version (repeatable)
@@ -556,7 +558,15 @@ The `ah task` command preserves and extends the core functionality of the existi
 **Editor and Input Handling:**
 
 - **Editor Discovery**: Uses `$EDITOR` environment variable with intelligent fallback chain (nano, pico, micro, vim, helix, vi)
-- **Prompt Sources**: Supports `--prompt` for direct text, `--prompt-file` for file input, or interactive editor session
+- **Scratch File Naming**: The temp file is named so editors can recognize it — see [Editor scratch-file contract](#editor-scratch-file-contract)
+- **Prompt Sources**: Supports `--prompt` for direct text, `--prompt-file` for file input, or an interactive editor session
+- **Editor Selection**: `--prompt-editor` chooses which interactive editor collects the prompt:
+  - `external` (default): launches `$EDITOR` on a temporary file, as described below.
+  - `inline`: renders the prompt editor directly in the terminal, below the shell prompt,
+    without switching to the alternate screen — so scrollback stays intact, the way
+    `git commit` behaves. This path reuses the same text editor and completion engine as
+    the TUI dashboard's task-entry card, so the `@`, `/`, `~` and `` ` `` completion
+    triggers behave identically.
 - **Editor Hints**: Provides helpful template text when launching editor for task input. The hint generator follows these steps, similar to how [`git commit` templates](https://git-scm.com/docs/git-commit#Documentation/git-commit.txt---templatelttemplategt) use comment-prefixed guidance:
   1. Resolve the user’s preferred comment prefix. By default we use `#` followed by a space. When `task-editor.use-vcs-comment-string` (config option, default `true`) is enabled and we are inside a Git repository, pull the value from `git config core.commentString` so the hint matches local tooling.
 
@@ -721,8 +731,12 @@ Behavior:
 
 - `--prompt <TEXT>`: The CLI MUST use `<TEXT>` verbatim as the task content.
 - `--prompt-file <FILE>`: The CLI MUST read the entire file contents as task content. If the file cannot be read, the command MUST abort with an error that includes the underlying reason.
-- Interactive editor (no input flags):
+- `--prompt-editor <inline|external>`: Selects the interactive editor used when no prompt-providing
+  flag is given. It MUST default to `external`, and MUST have no effect when `--prompt`,
+  `--prompt-file`, `--voice-input` or `--voice-prompt-file` is supplied.
+- Interactive editor, `external` (the default, and the behavior when no input flags are given):
   - Editor resolution order MUST be: `$EDITOR` env var if set; otherwise the first available in PATH among: `nano`, `pico`, `micro`, `vim`, `helix`, `vi`. If none are present, default to `nano`.
+  - The scratch file MUST be named per the [Editor scratch-file contract](#editor-scratch-file-contract) below, and MUST already contain the template at the moment the editor is launched.
   - The CLI MUST create a temporary file containing a single leading blank line followed by the exact template below, then launch the editor on that file:
 
 ```
@@ -733,6 +747,87 @@ Behavior:
 
 - Upon editor exit, the CLI MUST strip both the template block and any single leading blank line from the file, normalize `CRLF` to `LF`, and use the remaining content as the task.
 - Empty content: If, after processing, the task content is empty or consists only of whitespace, the CLI MUST abort gracefully with a clear message (no error), making no changes.
+
+- Interactive editor, `inline`:
+  - The CLI MUST render the prompt editor inside the terminal's normal screen buffer. It MUST NOT
+    switch to the alternate screen, and on exit the terminal's scrollback MUST be left intact.
+  - The editor MUST occupy a fixed-height region drawn below the point at which the command was
+    invoked, and MUST NOT overwrite output printed before it started.
+  - The editor MUST reuse the same text-editing component and the same completion engine as the TUI
+    dashboard's task-entry description field, so that the `/`, `~`, `@` and `` ` `` triggers offer
+    the same candidates and the same accept/dismiss keys. It MUST NOT reimplement completion.
+  - Key bindings MUST be: `Ctrl+D` or `Alt+Enter` submits; `Ctrl+C` aborts; `Enter` inserts a
+    newline; `Tab` accepts the highlighted completion or the inline ghost suggestion; `Esc`
+    dismisses an open completion dropdown without discarding the buffer; `Up`/`Down`/`PageUp`/
+    `PageDown` navigate an open dropdown.
+  - Guidance text MUST be presented outside the edited buffer (printed above the editor region)
+    rather than injected as comment lines. A configured `task-template` MUST still be seeded as
+    editable initial content, and comment lines originating from that template MUST still be
+    stripped by the normal post-processing pass.
+  - Aborting MUST be equivalent to submitting an empty prompt: the CLI aborts gracefully, making no
+    changes.
+  - Terminal capability fallback: an inline region requires the terminal to report its cursor
+    position. If the terminal does not support this, or stdin/stdout is not a terminal, the CLI
+    MUST emit a warning and fall back to the `external` editor rather than failing the command.
+
+#### Editor scratch-file contract
+
+Applies to the `external` interactive editor, and to the `ah plan` prompt editor.
+
+The file handed to `$EDITOR` is not an anonymous temp file. Its name is a
+**public contract**: it is how an editor tells that it is editing an Agent
+Harbor prompt rather than an arbitrary scratch buffer, and it is what the Emacs
+and Vim integrations key their task-prompt modes off (see
+[Emacs-Extension-PRD](../Editor-Support/Emacs-Extension-PRD.md#external-editor-task-prompt-mode)
+and [Vim-Extension-PRD](../Editor-Support/Vim-Extension-PRD.md#external-editor-task-prompt-mode)).
+
+- The scratch file MUST be named `<prefix><pid>-<nonce>.<extension>`, where:
+
+  | Prompt kind                    | Basename prefix   | Extension |
+  | ------------------------------ | ----------------- | --------- |
+  | task prompt (`ah task create`) | `ah-task-prompt-` | `.ahtask` |
+  | plan prompt (`ah plan`)        | `ah-plan-prompt-` | `.ahplan` |
+
+  Concretely: `ah-task-prompt-4242-aB3xY9kLmN.ahtask`.
+
+- `<pid>` is the decimal process id of the `ah` process, so a stray file stays
+  attributable while it exists. `<nonce>` is at least 10 random characters.
+- **Both halves MUST be matched.** A consumer MUST require the basename prefix
+  _and_ the matching extension, and MUST reject a mismatched pair such as
+  `ah-task-prompt-1-x.ahplan`. The extension alone would also claim a user's own
+  `notes.ahtask`; the prefix alone would claim an unrelated file.
+- The file MUST be created exclusively (`O_EXCL`) with a fresh nonce, so two
+  concurrent invocations — including two in the same second, and including a
+  recycled pid — can never be handed the same path. The pid is for attribution,
+  not for uniqueness.
+- The file SHOULD live in `<system temp>/agent-harbor/`, created `0700` on Unix.
+  That directory is **advisory**: on a shared `/tmp` it may already belong to
+  another user, in which case the CLI MUST fall back to the bare system temp
+  directory rather than write prompt text into a directory it does not own.
+  Consumers MUST therefore match on the basename, not on the directory.
+- The file MUST exist and MUST already contain the hint template when the editor
+  is launched. (Writing the template and then releasing the temp-file handle
+  before launching deletes the file; the editor then opens a path that no longer
+  exists and the hint is silently lost.)
+- The CLI MUST pass the following environment variables to the editor process,
+  in addition to passing the path as `argv[1]`:
+
+  | Variable              | Value                             |
+  | --------------------- | --------------------------------- |
+  | `AH_PROMPT_FILE`      | Absolute path of the scratch file |
+  | `AH_PROMPT_KIND`      | `task` or `plan`                  |
+  | `AH_PROMPT_WORKSPACE` | Directory `ah` was invoked from   |
+
+  `AH_PROMPT_FILE` lets an integration driven through an editor server (such as
+  `emacsclient`) confirm which buffer is the prompt. `AH_PROMPT_WORKSPACE` is
+  required for `@` completion to resolve against the user's workspace: the
+  scratch file lives in the temp directory, so the buffer's own directory is
+  useless for that.
+
+- Editors MUST obtain prompt completions from
+  [`ah autocomplete`](completion.md#ah-autocomplete) rather than computing their
+  own, so that the `/`, `~` and `@` triggers offer the same vocabulary as the
+  TUI dashboard's prompt textarea.
 
 **Development Environment Integration:**
 
@@ -788,7 +883,7 @@ Push to default remote? [Y/n]:
 - When `--non-interactive` is set:
   - Any operation that would require interactive selection (e.g., selecting repo/workspace/branch while outside a repo without `--repo`/`--workspace`) MUST abort with exit code 10.
   - Any interactive confirmation (e.g., push prompt) MUST abort with exit code 10 unless the corresponding flag (`--push-to-remote` or `--yes`) is provided.
-  - Editor launch is disallowed; the user MUST provide `--prompt` or `--prompt-file`. Otherwise, exit code 10.
+  - Editor launch is disallowed for every `--prompt-editor` value, including `inline`; the user MUST provide `--prompt` or `--prompt-file`. Otherwise, exit code 10.
 
 #### Exit Codes
 

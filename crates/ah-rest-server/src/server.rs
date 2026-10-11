@@ -271,6 +271,18 @@ impl Server {
             dependency_tasks.push(sweeper.abort_handle());
         }
 
+        // Graph-Workflows GW1: the operation orphan sweep. Every replica runs
+        // it — a startup pass, then one per
+        // `operation_orphan_sweep_interval` — so a session that lost the race
+        // to execute its operation is stopped even when the replica that
+        // created it stopped too and nobody reads the operation again. It is a
+        // PORTED global supervisor: on real-hosted it runs entirely on the
+        // background login, whose `task_operations` read is the named
+        // settled-operations policy ah-migrate converges and the real-hosted
+        // boot verifies (`validate_real_hosted_task_operations_posture`).
+        let sweeper = crate::handlers::operations::spawn_orphan_sweeper(state.clone());
+        dependency_tasks.push(sweeper.abort_handle());
+
         // Session-Sharing M9 (item A11): spawn the auto-approval-after-delay
         // reaper.  It ticks every ~10 s and auto-approves any pending
         // `auto_after_delay` proposal whose delay window has elapsed, through the
@@ -291,6 +303,17 @@ impl Server {
         if start_unported_global_supervisors {
             let surface_reaper = crate::handlers::login::spawn_login_surface_reaper();
             dependency_tasks.push(surface_reaper.abort_handle());
+        }
+
+        // Credential-Automation M24: spawn the login-request expiry sweeper. It
+        // ticks every ~30s and transitions overdue `pending` login requests to
+        // `expired` (past their `expires_at`), reaping each one's surface — so a
+        // stale pending request is never silently auto-resumed. Tests drive a
+        // single tick via `handlers::login::run_login_request_expiry_sweep_at`.
+        if start_unported_global_supervisors {
+            let expiry_sweeper =
+                crate::handlers::login::spawn_login_request_expiry_sweeper(state.clone());
+            dependency_tasks.push(expiry_sweeper.abort_handle());
         }
 
         // Email-Channel M3: when an email dispatcher + per-row
@@ -887,6 +910,35 @@ impl Server {
             // wants more asks the user via `feedback.ask`. See
             // `handlers::sdk::read_budget`.
             .route("/tasks/:id/budget", get(handlers::sdk::read_budget))
+            // Durable operations keyed by stable caller keys, shared by program
+            // and graph execution (`Graph-Workflows.md` §"Shared operation
+            // API", GW1). SDK routes: see `handlers::operations` for the role
+            // gate and `sdk_auth::authorize_operation_tail` for the allowlist.
+            .route(
+                "/tasks/:id/operations",
+                get(handlers::operations::list_operations)
+                    .post(handlers::operations::create_operation),
+            )
+            .route(
+                "/tasks/:id/operations/:operation_id",
+                get(handlers::operations::read_operation),
+            )
+            .route(
+                "/tasks/:id/operations/:operation_id/wait",
+                get(handlers::operations::wait_operation),
+            )
+            .route(
+                "/tasks/:id/operations/:operation_id/events",
+                get(handlers::operations::operation_events),
+            )
+            .route(
+                "/tasks/:id/operations/:operation_id/cancel",
+                post(handlers::operations::cancel_operation),
+            )
+            .route(
+                "/tasks/:id/operations/:operation_id/resume",
+                post(handlers::operations::resume_operation),
+            )
             // Where this task's work actually ran (M19). Guarded by NORMAL
             // REST auth and deliberately ABSENT from the SDK allowlist in
             // `sdk_auth.rs`: `requires` and `tier` are write-only inputs to
@@ -936,6 +988,12 @@ impl Server {
             .route(
                 "/tasks/:id/feedback/:fid",
                 delete(handlers::feedback::withdraw_feedback),
+            )
+            // PUT /tasks/{id}/feedback/{fid}/exploration - record the
+            // speculative exploration of the request's candidate answers
+            .route(
+                "/tasks/:id/feedback/:fid/exploration",
+                put(handlers::feedback::put_feedback_exploration),
             )
             // GET /tasks/{id}/feedback/{fid}/content - list feedback content
             .route(
@@ -2181,6 +2239,28 @@ impl Server {
             // Tray-icon metrics SSE feed (M8)
             .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
 
+        // Blind vault-object relay (Credential-Automation M21): the open
+        // server is the target of `ah credentials sync`. Opaque ciphertext
+        // in/out, scoped to the caller's tenant; the server never decrypts.
+        //
+        // Open server only. On the real-hosted branch the merged
+        // `ah_platform_api::platform_router` already serves
+        // `/api/v1/vault/objects` through `ah-vault-sync`, over the signed
+        // tenant transactions of the split vault storage; mounting the product
+        // relay there as well makes axum refuse the overlapping route and
+        // every hosted boot panic.
+        let api_routes = if hosted_cell.is_none() {
+            api_routes
+                .route("/vault/objects", get(handlers::vault_objects::list_objects))
+                .route(
+                    "/vault/objects/:id",
+                    put(handlers::vault_objects::put_object)
+                        .get(handlers::vault_objects::get_object),
+                )
+        } else {
+            api_routes
+        };
+
         // Dev-only mock-push endpoint.  Mounted only when the
         // `test-mocks` Cargo feature is enabled.  The runtime guard
         // inside the handler returns 404 if the active platform-bot
@@ -2658,6 +2738,41 @@ impl Server {
                 .await);
             }
         };
+
+        // Feedback delivery recovery: deliver the feedback requests a stopped
+        // server committed but never delivered on their origin channel, and
+        // settle the deliveries it was interrupted making
+        // (`specs/Communication-Channels.md` § "Delivery survives a
+        // restart"). Started after binding so links are minted against the
+        // bound port when no public base URL is configured.
+        //
+        // It runs on every deployment, real-hosted included. It enumerates
+        // requests across tenants on the background-worker pool and acts on
+        // each through a store scoped to the request's organization
+        // (`FeedbackDeliveryContext::feedback_store`). On a
+        // real-hosted deployment that pool logs in as the session delivery
+        // worker, whose authority on `feedback_requests` is the SELECT+UPDATE
+        // `ah_session_delivery_worker` policy `ah-migrate` converges for
+        // post-acknowledgement finalization (and that dependency construction
+        // asserts exactly, `validate_real_hosted_session_delivery_posture`);
+        // it builds the tenant's channel router through the
+        // channel relations it inherits from the platform worker, as the
+        // hand-off feedback relay on the same pool does. The sweep needs
+        // nothing beyond that: listing is a SELECT, and the claim and the
+        // outcome are UPDATEs of rows it never creates or deletes.
+        {
+            let bound_port = listener.local_addr().ok().map(|addr| addr.port());
+            let recovery = crate::feedback_channels::spawn_delivery_recovery(
+                crate::feedback_channels::FeedbackDeliveryContext::new(
+                    std::sync::Arc::clone(&self.pending_state.background_db),
+                    std::sync::Arc::clone(&self.pending_state.background_channel_store),
+                    &self.config,
+                    bound_port,
+                ),
+                self.pending_state.background_db.pool().clone(),
+            );
+            self.dependency_tasks.push(recovery.abort_handle());
+        }
 
         let scheduled_tasks_shutdown_tx = self.pending_state.scheduled_tasks_shutdown_tx.clone();
         let branch_maintenance_shutdown_tx =
@@ -3906,8 +4021,8 @@ mod tests {
         let server = Server::new(config).await.expect("construct production dependencies");
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            7,
-            "local Server::new must own the executor, durable-delivery recovery, four legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper), and scheduled runner"
+            9,
+            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, and the scheduled runner"
         );
         let handles = server.dependency_tasks.handles.clone();
         assert!(
@@ -4047,8 +4162,8 @@ mod tests {
 
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            6,
-            "injected local state must own four legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper), the scheduled runner, and branch maintenance"
+            8,
+            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the scheduled runner, and branch maintenance"
         );
         let handles = server.dependency_tasks.handles.clone();
         let branch_handle = handles.last().expect("branch handle is registered last").clone();

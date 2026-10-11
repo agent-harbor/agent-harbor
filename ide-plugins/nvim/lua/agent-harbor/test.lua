@@ -11,6 +11,10 @@ function M.workspace_state()
   return require("agent-harbor.workspace").test_state()
 end
 
+function M.task_prompt_state()
+  return require("agent-harbor.task-prompt").test_state()
+end
+
 function M.scm_state(root)
   return require("agent-harbor.scm").test_state(root)
 end

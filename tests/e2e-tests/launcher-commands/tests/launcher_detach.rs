@@ -112,12 +112,12 @@ struct Launching {
     ///
     /// `false` for the six per-agent launchers, and the reason is the one that
     /// makes `auto` a parameter rather than a constant: Agent Harbor launches
-    /// agents **by invoking those commands** inside a shell it has marked
-    /// `IN_AGENT_SHELL` (`ah review`'s
-    /// `build_launcher_args_with_account` plus
-    /// `review_recording_daemon_reviewer_env_…`), so an `ah claude` that
-    /// detached on that signal would detach every reviewer of every review out
-    /// from under the recorder that owns its lifetime.
+    /// agents **by invoking those commands** — the daemon's executor runs
+    /// `ah <agent>` for every session it starts, every reviewer of a review
+    /// among them — in the daemon's environment, which carries `IN_AGENT_SHELL`
+    /// whenever the daemon was started from an agent's shell. So an
+    /// `ah claude` that detached on that signal would detach those agents out
+    /// from under the executor that owns their lifetime.
     auto_detaches_in_an_agent_shell: bool,
 }
 

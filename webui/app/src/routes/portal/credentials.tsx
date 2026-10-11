@@ -237,6 +237,22 @@ export default function PortalCredentialsPage() {
         .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''))
         .at(-1);
       if (!latest) return;
+      // Staleness guard (M24): never auto-resume an expired or long-abandoned
+      // request. The backend expiry sweeper is authoritative; this just avoids
+      // reviving a row it hasn't reaped yet (e.g. a day-old pending request).
+      const STALE_MS = 30 * 60 * 1000; // 30 min
+      const now = Date.now();
+      const expired = latest.expiresAt && Date.parse(latest.expiresAt) <= now;
+      const tooOld = latest.createdAt && now - Date.parse(latest.createdAt) > STALE_MS;
+      if (expired || tooOld) {
+        // Best-effort: withdraw the stale row so it leaves the pending list.
+        try {
+          await apiClient.transitionLoginRequest(latest.id, { status: 'withdrawn' });
+        } catch {
+          /* server-side expiry remains authoritative */
+        }
+        return;
+      }
       setActiveLogin({ id: latest.id, provider: latest.provider, status: latest.status });
       void pollSurfaceAndStatus(latest.id);
     } catch {

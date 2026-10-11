@@ -348,6 +348,7 @@ async fn create_task_with_scenario(
         parent_session_id: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     };
 
     let response = client.create_task(&request).await.context("Failed to create task")?;

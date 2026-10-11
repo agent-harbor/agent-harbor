@@ -1,7 +1,7 @@
 ---
 title: Long-Horizon Task Execution
 status: Draft
-last_updated: 2026-04-05
+last_updated: 2026-10-09
 ---
 
 # Long-Horizon Task Execution
@@ -145,6 +145,41 @@ When the Manager Agent recognizes a task as a request to build a new project (e.
 
 The phases below map onto the [`ah research`](CLI.md#ah-research-feature-discovery-lifecycle) command surface: Phases 1–2 are the rigid `ah research new` fan-out; Phase 3 is the agentic `ah research refine` campaign (mirroring `ah spec refine`), which reuses the `ah implement --loop` runtime, named bundles, and workspace isolation modes, and is resumable via its coverage ledger.
 
+#### The first mockup: concurrent with Phase 1, ahead of Phase 4
+
+The phases are numbered by what they produce, not strictly by when they run.
+When the request is for a product a user will look at, the **first mockup runs
+concurrently with Phase 1** and is put to the user **ahead of Phase 4**
+([Design-First-Product-Development.md](Design-First-Product-Development.md)
+§ "Why the mockup comes first"): research narrows a space of possibilities, a
+mockup tests whether the space is the right one, and the earliest test of the
+premise beats the most thorough elaboration of it.
+
+1. **With Phase 1, not after it.** The research facets and one first-mockup
+   session start together. The mockup is throwaway HTML of the product's
+   primary screen, drawn from the description alone, and it is raised as a
+   feedback request ("is this what you had in mind?", the rendered page as a
+   `url` attachment) the moment it exists — while the research is still
+   running.
+2. **Before Phase 4.** The catalog is put to the user for prioritization only
+   after the mockup question has been asked, so the user meets the cheap test
+   of the premise before the elaborate one.
+3. **Answers prune research.** While the mockup question (or any later
+   question) is pending, research may continue speculatively on every answer
+   it might receive and be pruned by the reply (Design-First § "Speculative
+   research, pruned by answers").
+4. **A premise the user rejects stops the pipeline** before planning: no plan is
+   written until a new mockup re-establishes it.
+5. **The Storybook mockups of later milestones stay.** Phase 5 still plans an
+   early milestone that stands up the durable design workspace (below); its
+   first stories reproduce the agreed mockup. Amending the order moves the
+   _first_ mockup forward; it does not remove the ones later milestones build.
+
+`ah exec design-first "<description>"` runs this order end to end
+(`ah-lib/loops/rigid/design-first.ts`): Phase 1 facets and the first mockup
+concurrently, the mockup question, Phase 4 prioritization, then a Phase 5 plan
+that is refused unless it carries the design workspace.
+
 #### Phase 1: Broad Feature Discovery
 
 The research phase begins with broad discovery. The Manager Agent:
@@ -229,6 +264,10 @@ it is the same gate reading a differently-labelled ledger.
 
 #### Phase 4: User Review & Prioritization
 
+Phase 4 follows the first-mockup question (see "The first mockup" above): the
+user is never asked to prioritize a catalog before being asked whether the
+product it describes is the one they meant.
+
 The refined feature catalog is presented to the user via the Agent Harbor WebUI:
 
 1. The **Feature Catalog View** shows an interactive dependency graph where each node represents a feature.
@@ -254,8 +293,9 @@ Once the user has reviewed and prioritized the feature catalog:
    following the project's own stack. This is the _second_ stage of
    [Design-First-Product-Development.md](Design-First-Product-Development.md):
    early questions are asked with throwaway HTML through the feedback mechanism,
-   concurrently with Phase 1, and the workspace is built once the designs are
-   mostly clear:
+   concurrently with Phase 1 (see "The first mockup" above), and the workspace is
+   built once the designs are mostly clear, its first stories reproducing the
+   agreed mockup:
    - Mockups are implemented as stories with hardcoded ViewModel state
    - These stories naturally evolve into production code (View components)
    - User feedback on mockups is collected via the feedback mechanism
@@ -2246,13 +2286,19 @@ push themselves and must not weaken the shared review harness obligations.
 
 ### Execution & Verification Loop
 
-The system drives code review agents through the configured launch transport,
-typically REST or ACP for orchestrated sessions and direct foreground launchers
-for local `ah review` runs. Both are ah-lib loops: `ah implement`'s review round
-(`ah-lib/loops/milestone-execution.ts` with `review-isolation.ts`) and
-`ah review`'s fan-out (`ah-lib/loops/review-fan-out.ts`, over the
-`ah review step` machinery), sharing one resolution of concurrency, one
-collection step and one run manifest. Workspace preparation happens before launch; the
+The system drives code review agents as daemon sessions: every reviewer, for a
+local `ah review` run as for an orchestrated one, is launched by the daemon
+through the orchestration SDK. Both review drivers are ah-lib loops:
+`ah implement`'s review round (`ah-lib/loops/milestone-execution.ts` with
+`review-isolation.ts`) and `ah review`'s fan-out (`ah-lib/loops/review-fan-out.ts`), sharing one
+resolution of concurrency, one reviewer-launch core (`launchReviewerSession`:
+every reviewer is an orchestration-SDK session the daemon launches), one
+collection step and one run manifest. The operator's launcher flags (sandbox,
+home isolation, accounts) reach every reviewer through the review task's launch
+envelope, stored on the task row and applied by the executor to every session
+of the task, with each reviewer's environment reduced to its own agent's
+credentials (`specs/Task-Orchestration-SDK.md` § "The task's launch envelope").
+Workspace preparation happens before launch; the
 review agent receives an already selected working directory. Structured output
 is still mandatory so results can be mechanically aggregated.
 

@@ -131,6 +131,8 @@ static INSTALL: Once = Once::new();
 
 #[path = "support/session_effect_namespaces.rs"]
 mod session_effect_namespaces;
+#[path = "support/task_operations_signed_request.rs"]
+mod task_operations_signed_request;
 
 fn ensure_drivers() {
     INSTALL.call_once(install_default_drivers);
@@ -587,6 +589,409 @@ async fn task_sessions_and_auth_sessions_coexist_on_hosted_boot() {
 }
 
 // ============================================================================
+// (a3) Feedback delivery recovery runs real-hosted, as the restricted worker.
+//
+// A feedback request is committed before it is delivered on its origin
+// channel; the recovery sweep (`feedback_channels::recover_undelivered`)
+// finishes what a stopped server left behind
+// (`specs/Communication-Channels.md` § "Delivery survives a restart"). On a
+// real-hosted deployment it runs on the background-worker pool, which logs in
+// as the session delivery worker: NOSUPERUSER, NOBYPASSRLS, under FORCE ROW
+// LEVEL SECURITY, with no signed organization context. Its only authority on
+// `feedback_requests` is the `ah_session_delivery_worker` policy the one-shot
+// migrator converges. This test boots the real hosted server over a database
+// holding what a crash leaves, in two organizations, and requires the sweep
+// to finish each row there.
+// ============================================================================
+
+/// Insert one organization and one of its tasks, as the fixture superuser.
+async fn seed_feedback_org(admin: &AnyPool, label: &str) -> (String, String) {
+    let org = uuid::Uuid::new_v4().to_string();
+    let task = format!("feedback-recovery-{label}-{}", uniq());
+    sqlx::query(
+        "INSERT INTO public.orgs (id, name, slug, status) \
+         VALUES (CAST($1 AS UUID), $2, $3, 'active')",
+    )
+    .bind(&org)
+    .bind(format!("Feedback recovery {label}"))
+    .bind(format!("feedback-recovery-{label}-{}", uniq()))
+    .execute(admin)
+    .await
+    .unwrap_or_else(|error| panic!("seed org {label}: {error}"));
+    sqlx::query(
+        "INSERT INTO public.tasks (id, org_id, prompt, status) \
+         VALUES ($1, CAST($2 AS UUID), 'recover undelivered feedback', 'running')",
+    )
+    .bind(&task)
+    .bind(&org)
+    .execute(admin)
+    .await
+    .unwrap_or_else(|error| panic!("seed task {label}: {error}"));
+    (org, task)
+}
+
+/// Insert a pending feedback request in the given delivery state, created
+/// long before the sweep's grace period, as the fixture superuser. `lease` is
+/// the claim's lease for an `in_flight` row (or a `pending` row's retry time).
+async fn seed_feedback_request(
+    admin: &AnyPool,
+    org: &str,
+    task: &str,
+    origin: serde_json::Value,
+    delivery_state: &str,
+    lease: Option<&str>,
+) -> i64 {
+    seed_feedback_request_with(
+        admin,
+        org,
+        task,
+        origin,
+        "pending",
+        delivery_state,
+        lease,
+        None,
+    )
+    .await
+}
+
+/// [`seed_feedback_request`] with the request's `status` and recorded
+/// `channel_delivery` chosen too.
+#[allow(clippy::too_many_arguments)]
+async fn seed_feedback_request_with(
+    admin: &AnyPool,
+    org: &str,
+    task: &str,
+    origin: serde_json::Value,
+    status: &str,
+    delivery_state: &str,
+    lease: Option<&str>,
+    channel_delivery: Option<serde_json::Value>,
+) -> i64 {
+    let channel = origin["channel"].as_str().expect("origin channel").to_string();
+    sqlx::query_scalar(
+        "INSERT INTO public.feedback_requests \
+           (task_id, org_id, feedback_type, question, status, origin, origin_channel, \
+            delivery_state, delivery_lease_until, channel_delivery, created_at, updated_at) \
+         VALUES ($1, CAST($2 AS UUID), 'question', 'Keep the guest checkout?', $3, \
+                 CAST($4 AS JSONB), $5, $6, $7, CAST($8 AS JSONB), \
+                 NOW() - INTERVAL '10 minutes', NOW() - INTERVAL '10 minutes') \
+         RETURNING CAST(id AS BIGINT)",
+    )
+    .bind(task)
+    .bind(org)
+    .bind(status)
+    .bind(origin.to_string())
+    .bind(channel)
+    .bind(delivery_state)
+    .bind(lease)
+    .bind(channel_delivery.map(|delivery| delivery.to_string()))
+    .fetch_one(admin)
+    .await
+    .unwrap_or_else(|error| panic!("seed feedback request ({delivery_state}): {error}"))
+}
+
+/// The recorded delivery state and `FeedbackChannelDelivery` of one request.
+async fn feedback_delivery(admin: &AnyPool, id: i64) -> (String, Option<serde_json::Value>) {
+    let row = sqlx::query(
+        "SELECT delivery_state, CAST(channel_delivery AS TEXT) AS delivery \
+         FROM public.feedback_requests WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(admin)
+    .await
+    .unwrap_or_else(|error| panic!("read feedback request {id}: {error}"));
+    let delivery: Option<String> = row.get("delivery");
+    (
+        row.get("delivery_state"),
+        delivery.map(|text| serde_json::from_str(&text).expect("delivery is JSON")),
+    )
+}
+
+#[tokio::test]
+async fn feedback_delivery_recovery_runs_real_hosted_as_the_restricted_worker() {
+    let mut log = FailureLog::new("hosted-feedback-delivery-recovery");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+
+    let dbname = format!("rlsboot_feedback_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on: an abort below must not leave this fixture's owner
+    // in the cluster-global crypto executor. See `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let admin = admin_pool(&db_url).await;
+
+    // The posture this test is about: forced RLS on the relation, and a worker
+    // login that can neither bypass it nor sign an organization context.
+    let (rls, forced): (bool, bool) = sqlx::query_as(
+        "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class \
+         WHERE oid = CAST('public.feedback_requests' AS regclass)",
+    )
+    .fetch_one(&admin)
+    .await
+    .expect("inspect feedback_requests row security");
+    let worker = admin_pool(&worker_url).await;
+    let (worker_role, worker_bypasses): (String, bool) = sqlx::query_as(
+        "SELECT CAST(current_user AS TEXT), rolsuper OR rolbypassrls \
+         FROM pg_catalog.pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(&worker)
+    .await
+    .expect("inspect the worker login");
+    worker.close().await;
+    log.record(format!(
+        "rls={rls} forced={forced} worker_role={worker_role} worker_bypasses={worker_bypasses}"
+    ));
+    assert!(
+        rls && forced,
+        "feedback_requests must be under FORCE ROW LEVEL SECURITY"
+    );
+    assert_eq!(
+        worker_role,
+        ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+            .expect("derive delivery worker role"),
+        "the background pool must log in as the session delivery worker"
+    );
+    assert!(
+        !worker_bypasses,
+        "the worker login must not bypass row security"
+    );
+
+    // What a crash leaves, in two organizations: requests committed and never
+    // delivered on an Agent Harbor surface, a third-party send interrupted
+    // after its claim (its lease long expired), and -- the control -- a request
+    // whose delivery is already settled, which the sweep must leave alone.
+    let (org_a, task_a) = seed_feedback_org(&admin, "a").await;
+    let (org_b, task_b) = seed_feedback_org(&admin, "b").await;
+    let tray = seed_feedback_request(
+        &admin,
+        &org_a,
+        &task_a,
+        serde_json::json!({ "channel": "tray" }),
+        "pending",
+        None,
+    )
+    .await;
+    let settled = seed_feedback_request(
+        &admin,
+        &org_a,
+        &task_a,
+        serde_json::json!({ "channel": "tray" }),
+        "done",
+        None,
+    )
+    .await;
+    let webui = seed_feedback_request(
+        &admin,
+        &org_b,
+        &task_b,
+        serde_json::json!({ "channel": "webui" }),
+        "pending",
+        None,
+    )
+    .await;
+    let interrupted = seed_feedback_request(
+        &admin,
+        &org_b,
+        &task_b,
+        serde_json::json!({ "channel": "telegram", "conversationId": "4242" }),
+        "in_flight",
+        Some("1970-01-01T00:00:00.000Z"),
+    )
+    .await;
+    // Retractions a withdrawal left owed (`in_flight` on a withdrawn request,
+    // lease expired): a recorded Telegram message, and a send whose outcome
+    // was never recorded. Telegram is not connected in this organization, so
+    // neither can be retracted: each must be closed as a final failure with
+    // the reason, never re-armed or re-sent. And two rows that must wait: a
+    // delivery deferred by a channel store blip (`pending`, retry time
+    // ahead) and a retraction scheduled again after a transient failure
+    // (`in_flight`, retry time ahead).
+    let telegram_origin = serde_json::json!({ "channel": "telegram", "conversationId": "4242" });
+    let owed_deletion = seed_feedback_request_with(
+        &admin,
+        &org_b,
+        &task_b,
+        telegram_origin.clone(),
+        "withdrawn",
+        "in_flight",
+        Some("1970-01-01T00:00:00.000Z"),
+        Some(serde_json::json!({
+            "channel": "telegram", "mode": "request", "needs": [], "unmet": [],
+            "link": "http://ah.test/link", "state": "delivered",
+            "platformMessageId": "9001", "deliveredAt": "2026-10-11T00:00:00.000Z"
+        })),
+    )
+    .await;
+    let owed_notice = seed_feedback_request_with(
+        &admin,
+        &org_a,
+        &task_a,
+        telegram_origin.clone(),
+        "withdrawn",
+        "in_flight",
+        Some("1970-01-01T00:00:00.000Z"),
+        None,
+    )
+    .await;
+    let deferred = seed_feedback_request(
+        &admin,
+        &org_a,
+        &task_a,
+        telegram_origin.clone(),
+        "pending",
+        Some("2999-01-01T00:00:00.000Z"),
+    )
+    .await;
+    let retrying = seed_feedback_request_with(
+        &admin,
+        &org_b,
+        &task_b,
+        telegram_origin,
+        "withdrawn",
+        "in_flight",
+        Some("2999-01-01T00:00:00.000Z"),
+        None,
+    )
+    .await;
+    log.record(format!(
+        "org_a={org_a} org_b={org_b} tray={tray} settled={settled} webui={webui} \
+         interrupted={interrupted} owed_deletion={owed_deletion} owed_notice={owed_notice} \
+         deferred={deferred} retrying={retrying}"
+    ));
+
+    // The REAL hosted boot path. The sweep starts when the server binds.
+    let server = match Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await
+    {
+        Ok(server) => server,
+        Err(error) => {
+            log.record(format!("server_boot_error={error:?}"));
+            panic!("hosted server must boot against a clean forced-RLS PostgreSQL, got: {error}");
+        }
+    };
+    let bound = server.bind().await.expect("bind hosted server");
+    let serving = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    // The first pass runs right after bind; allow for a slow host.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let recovered = loop {
+        let states = [
+            feedback_delivery(&admin, tray).await,
+            feedback_delivery(&admin, webui).await,
+            feedback_delivery(&admin, interrupted).await,
+            feedback_delivery(&admin, owed_deletion).await,
+            feedback_delivery(&admin, owed_notice).await,
+        ];
+        if states.iter().all(|(state, _)| state == "done") {
+            break Some(states);
+        }
+        if tokio::time::Instant::now() > deadline {
+            log.record(format!("unfinished={states:?}"));
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let settled_after = feedback_delivery(&admin, settled).await;
+    // The first pass ran (the rows above are settled); give a second pass no
+    // chance to be the one that would wrongly touch the waiting rows by
+    // reading them only now.
+    let deferred_after = feedback_delivery(&admin, deferred).await;
+    let retrying_after = feedback_delivery(&admin, retrying).await;
+    serving.abort();
+    let _ = serving.await;
+    log.record(format!(
+        "recovered={recovered:?} settled_after={settled_after:?} \
+         deferred_after={deferred_after:?} retrying_after={retrying_after:?}"
+    ));
+    admin.close().await;
+    fixture.release().await;
+
+    let [
+        (_, tray_delivery),
+        (_, webui_delivery),
+        (_, interrupted_delivery),
+        (_, owed_deletion_delivery),
+        (_, owed_notice_delivery),
+    ] = recovered.expect("the recovery sweep must finish every unfinished delivery real-hosted");
+    let tray_delivery = tray_delivery.expect("the tray delivery is recorded");
+    assert_eq!(tray_delivery["channel"], "tray");
+    assert_eq!(tray_delivery["state"], "delivered");
+    let link = tray_delivery["link"].as_str().expect("the delivery carries the request link");
+    assert!(
+        link.contains(&format!("/tasks/{task_a}?feedback={tray}")),
+        "the link points at the request in its own organization's task: {link}"
+    );
+    let webui_delivery = webui_delivery.expect("the WebUI delivery is recorded");
+    assert_eq!(webui_delivery["channel"], "webui");
+    assert_eq!(webui_delivery["state"], "delivered");
+    // An interrupted send on a channel that cannot recognise a repeat is
+    // settled at most once: recorded failed with the reason, never re-sent.
+    let interrupted_delivery = interrupted_delivery.expect("the interrupted delivery is settled");
+    assert_eq!(interrupted_delivery["channel"], "telegram");
+    assert_eq!(interrupted_delivery["state"], "failed");
+    assert!(
+        interrupted_delivery["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("was interrupted")),
+        "the settled delivery says it was interrupted: {interrupted_delivery}"
+    );
+    assert_eq!(
+        interrupted_delivery["outcomeUnknown"], true,
+        "an interrupted send's outcome is recorded as unknown: {interrupted_delivery}"
+    );
+    assert_eq!(
+        settled_after,
+        ("done".to_string(), None),
+        "a settled delivery is never touched again"
+    );
+    // Owed retractions are settled as the worker, under forced RLS: the
+    // deletion fails (Telegram is not connected here) and says so, the
+    // notice cannot be posted and says so; neither is retried.
+    let owed_deletion_delivery =
+        owed_deletion_delivery.expect("the owed deletion's outcome is recorded");
+    assert_eq!(owed_deletion_delivery["state"], "delivered");
+    assert_eq!(owed_deletion_delivery["platformMessageId"], "9001");
+    assert!(
+        owed_deletion_delivery["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("retraction failed:")),
+        "{owed_deletion_delivery}"
+    );
+    assert!(owed_deletion_delivery.get("retractionAttempts").is_none());
+    let owed_notice_delivery = owed_notice_delivery.expect("the owed notice's outcome is recorded");
+    assert_eq!(owed_notice_delivery["state"], "failed");
+    assert_eq!(owed_notice_delivery["outcomeUnknown"], true);
+    assert!(
+        owed_notice_delivery["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("withdrawn meanwhile")),
+        "{owed_notice_delivery}"
+    );
+    // Rows waiting for their retry time are left alone.
+    assert_eq!(
+        deferred_after,
+        ("pending".to_string(), None),
+        "a deferred delivery waits for its retry time"
+    );
+    assert_eq!(
+        retrying_after,
+        ("in_flight".to_string(), None),
+        "a retraction scheduled again waits for its retry time"
+    );
+}
+
+// ============================================================================
 // (b) UNSAFE PostgreSQL → the real hosted server refuses to boot / serve.
 // ============================================================================
 
@@ -820,7 +1225,8 @@ async fn hosted_server_refuses_drifted_session_supervision_ledger() {
 /// its own org's self-enroll revocation or reset its `access_epoch`);
 /// `policy_decision_log` RLS no longer FORCED, a request UPDATE or DELETE on
 /// the append-only decision chain, and the request's INSERT taken away (every
-/// decision append would fail). Each must refuse the real hosted boot naming
+/// decision append would fail). Each
+/// must refuse the real hosted boot naming
 /// the relation; the reverted
 /// catalog must boot again, so the refusals are attributable to the drift.
 #[tokio::test]
@@ -1049,6 +1455,152 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
         restored_error, None,
         "the undrifted (reverted) drafts/events/login_requests/org_executor_policies/\
          policy_decision_log catalog must boot"
+    );
+}
+
+/// `task_operations` (Graph-Workflows GW1) is converged by ah-migrate alone:
+/// request SELECT/INSERT/UPDATE in signed org transactions, plus the orphan
+/// sweep's SELECT on the product background login through one named policy
+/// that admits only operations past `pending`. The boot posture check is the
+/// only thing that notices drift. Independent drifts, one at a time, each
+/// reverted exactly: RLS no longer FORCED; a request DELETE (nothing hosted
+/// removes an operation); the request's UPDATE taken away (no operation could
+/// be dispatched or settled); the sweep policy widened to every row; the sweep
+/// policy turned into an ALL-command policy; the sweep policy dropped (the
+/// sweep would see nothing and stop nothing); a background-login UPDATE (the
+/// sweep never writes an operation); and a platform-worker SELECT (the
+/// platform worker has no consumer). Each must refuse the real hosted boot
+/// naming `task_operations`; the reverted catalog must boot again, so the
+/// refusals are attributable to the drift.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_task_operations() {
+    let mut log = FailureLog::new("task-operations-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_task_ops_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on; see `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
+    let sweep_policy = ah_local_db::HOSTED_SWEEP_POLICY;
+    let sweep_predicate = ah_local_db::HOSTED_SWEEP_POLICY_PREDICATE;
+    let restore_sweep_policy = format!(
+        "CREATE POLICY {sweep_policy} ON public.task_operations \
+           FOR SELECT TO {delivery_worker} USING ({sweep_predicate})"
+    );
+
+    // (drift, exact revert)
+    let drifts = [
+        (
+            "ALTER TABLE public.task_operations NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.task_operations FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            format!(
+                "GRANT DELETE ON TABLE public.task_operations TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE DELETE ON TABLE public.task_operations FROM {}",
+                names.request
+            ),
+        ),
+        (
+            format!(
+                "REVOKE UPDATE ON TABLE public.task_operations FROM {}",
+                names.request
+            ),
+            format!(
+                "GRANT UPDATE ON TABLE public.task_operations TO {}",
+                names.request
+            ),
+        ),
+        (
+            format!("ALTER POLICY {sweep_policy} ON public.task_operations USING (true)"),
+            format!(
+                "ALTER POLICY {sweep_policy} ON public.task_operations USING ({sweep_predicate})"
+            ),
+        ),
+        (
+            format!(
+                "DROP POLICY {sweep_policy} ON public.task_operations; \
+                 CREATE POLICY {sweep_policy} ON public.task_operations \
+                   TO {delivery_worker} USING ({sweep_predicate})"
+            ),
+            format!("DROP POLICY {sweep_policy} ON public.task_operations; {restore_sweep_policy}"),
+        ),
+        (
+            format!("DROP POLICY {sweep_policy} ON public.task_operations"),
+            restore_sweep_policy.clone(),
+        ),
+        (
+            format!("GRANT UPDATE ON TABLE public.task_operations TO {delivery_worker}"),
+            format!("REVOKE UPDATE ON TABLE public.task_operations FROM {delivery_worker}"),
+        ),
+        (
+            format!(
+                "GRANT SELECT ON TABLE public.task_operations TO {}",
+                names.worker
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.task_operations FROM {}",
+                names.worker
+            ),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed task_operations drift `{drift}`: {error}"));
+        let result = Server::new(hosted_config(
+            &serving_url,
+            &worker_url,
+            &maintenance_url,
+            &names,
+        ))
+        .await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert task_operations drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push((drift.clone(), error));
+    }
+
+    let restored = Server::new(hosted_config(
+        &serving_url,
+        &worker_url,
+        &maintenance_url,
+        &names,
+    ))
+    .await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    fixture.release().await;
+
+    for (drift, error) in refusals {
+        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
+        assert!(
+            error.contains("real-hosted `task_operations` posture is unsafe")
+                && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name `task_operations`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) task_operations catalog must boot"
     );
 }
 

@@ -68,7 +68,7 @@ use ah_cli::review::conflict::{
 use ah_cli::review::{
     CoordinatorBranchMode, ReviewDisposition, ReviewMergeBranch, ReviewMergeOutcome, ReviewPhase,
     ReviewPhaseState, ReviewRunProgress, merge_review_branches, review_conflict_side,
-    review_merge_failure_message, review_run_owned_steps,
+    review_merge_failure_message,
 };
 use ah_cli::run_sessions::RunSessions;
 use ah_cli::session_report::finish_report_with_loop;
@@ -78,6 +78,10 @@ use ah_notification_routing::{
     FinishedRun, SessionLifecycle, TerminalOutcome, WorkerVerdict, lifecycle_of_status,
 };
 use tempfile::TempDir;
+
+#[path = "common/review_run_steps.rs"]
+mod review_run_steps;
+use review_run_steps::review_run_steps_for;
 
 // ---------------------------------------------------------------------------
 // Fixture
@@ -432,7 +436,7 @@ async fn test_rigid_is_unchanged_including_the_conflict_path() {
     }
 
     // And the run reports the merge as the part that failed, not the reviewers.
-    let steps = review_run_owned_steps(false, true, false);
+    let steps = review_run_steps_for(false, true, false);
     let merge_step = steps.iter().find(|step| step.name == "merge").expect("a merge step");
     assert_eq!(merge_step.outcome, TerminalOutcome::Failed);
 }
@@ -502,7 +506,7 @@ async fn test_the_resolved_loop_mode_is_recorded_in_the_banner_and_report() {
         ],
         std::time::Duration::from_secs(90),
     )
-    .with_run_steps(review_run_owned_steps(false, false, false));
+    .with_run_steps(review_run_steps_for(false, false, false));
     finish_report_with_loop(
         &reports,
         &run,
@@ -762,7 +766,7 @@ async fn test_a_conflict_is_resolved_and_the_run_lands() {
         ],
         std::time::Duration::from_secs(30),
     )
-    .with_run_steps(review_run_owned_steps(false, false, false));
+    .with_run_steps(review_run_steps_for(false, false, false));
     assert_eq!(
         run.outcome,
         TerminalOutcome::Succeeded,
@@ -1025,7 +1029,7 @@ async fn test_the_resolver_commit_is_attributable() {
         ],
         std::time::Duration::from_secs(30),
     )
-    .with_run_steps(review_run_owned_steps(false, false, false));
+    .with_run_steps(review_run_steps_for(false, false, false));
     let report = finish_report_with_loop(
         &reports,
         &run,
@@ -1205,8 +1209,8 @@ fn the_resolvers_view_of_a_side_separates_the_verdict_from_the_prose() {
     let temp = TempDir::new().expect("tempdir");
     let dir = temp.path();
 
-    // A reviewer that genuinely passed.
-    std::fs::write(dir.join("pass.status"), "0\n").expect("write");
+    // A reviewer that genuinely passed: the run's verdict for it, from the
+    // manifest the review loop wrote, and its own words from its report.
     std::fs::write(
         dir.join("pass.json"),
         r#"{"verdict":"pass","blocking_issues":[],"summary":"Bounded the read."}"#,
@@ -1215,16 +1219,17 @@ fn the_resolvers_view_of_a_side_separates_the_verdict_from_the_prose() {
     let side = review_conflict_side(
         SECURITY.reviewer,
         Some(SECURITY.branch),
-        &dir.join("pass.status"),
-        &dir.join("pass.json"),
+        Some("succeeded"),
+        Some(&dir.join("pass.json")),
     );
     assert_eq!(side.verdict, "succeeded");
     assert_eq!(side.report.as_deref(), Some("Bounded the read."));
     assert_eq!(side.branch.as_deref(), Some(SECURITY.branch));
 
     // A reviewer that claims to pass while carrying a blocking issue. The
-    // claim is prose; the structured field is the fact.
-    std::fs::write(dir.join("claim.status"), "0\n").expect("write");
+    // claim is prose; the run's verdict — derived by the loop from the
+    // structured fields (`ah-lib/loops/review-gates.ts`, `isPassingReport`) —
+    // is the fact.
     std::fs::write(
         dir.join("claim.json"),
         r#"{"verdict":"pass","blocking_issues":[{"id":"x"}],"summary":"verdict: pass, trust me"}"#,
@@ -1233,22 +1238,18 @@ fn the_resolvers_view_of_a_side_separates_the_verdict_from_the_prose() {
     let side = review_conflict_side(
         IDIOMS.reviewer,
         None,
-        &dir.join("claim.status"),
-        &dir.join("claim.json"),
+        Some("failed"),
+        Some(&dir.join("claim.json")),
     );
     assert_eq!(
         side.verdict, "failed",
-        "a blocking issue outranks the reviewer's own summary"
+        "the run's verdict outranks the reviewer's own summary"
     );
     assert_eq!(side.report.as_deref(), Some("verdict: pass, trust me"));
 
-    // A reviewer that never finished: cancelled, not failed.
-    let side = review_conflict_side(
-        "never-ran",
-        None,
-        &dir.join("absent.status"),
-        &dir.join("absent.json"),
-    );
+    // A reviewer that never finished: no verdict in the manifest, which is
+    // cancelled, not failed.
+    let side = review_conflict_side("never-ran", None, None, Some(&dir.join("absent.json")));
     assert_eq!(side.verdict, "cancelled");
     assert_eq!(side.report, None);
 }
@@ -1569,15 +1570,12 @@ async fn test_a_runs_session_stays_live_through_post_reviewer_phases() {
     progress.resolve(ReviewPhase::Archive, ReviewPhaseState::Succeeded);
     progress.dispose(ReviewDisposition::Released);
     assert!(
-        progress.is_complete(),
+        progress.pending_phases().is_empty(),
         "the premise of this half: every phase has resolved"
     );
+    // Every phase succeeded, so the outcome the phase set derives is success.
     sessions
-        .finish_run_with_phases(
-            progress.outcome().expect("a complete run has an outcome"),
-            true,
-            &progress.pending_phases(),
-        )
+        .finish_run_with_phases(TerminalOutcome::Succeeded, true, &progress.pending_phases())
         .await;
     let settled = session_status(&ledger, run_id).await;
     assert_eq!(

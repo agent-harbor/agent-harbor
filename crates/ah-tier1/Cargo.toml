@@ -43,6 +43,7 @@ slint = { workspace = true, default-features = false, features = [
   "backend-winit",
   "renderer-skia",
   "raw-window-handle-06",
+  "unstable-winit-030",
   "compat-1-2",
 ] }
 tokio = { workspace = true, features = ["rt"] }

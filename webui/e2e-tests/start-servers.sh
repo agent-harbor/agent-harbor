@@ -198,7 +198,7 @@ if [ -z "$MOCK_READY" ]; then
 fi
 
 # -----------------------------------------------------------------------------
-# Start the admin + tenant-portal backend (crates/ah-admin-api).
+# Start the admin + tenant-portal backend (platform/crates/ah-admin-api).
 #
 # This is a SECOND backend, disjoint from the mock REST API above: it serves
 # /admin/* (tenant CRUD, quotas, API keys, usage, audit logs) and /portal/*
@@ -209,7 +209,7 @@ fi
 # below.
 #
 # Port: like the mock, it binds 127.0.0.1:0 and announces the OS-assigned port
-# on stdout (PORT_ANNOUNCEMENT_PREFIX in crates/ah-admin-api/src/lib.rs). Never
+# on stdout (PORT_ANNOUNCEMENT_PREFIX in platform/crates/ah-admin-api/src/lib.rs). Never
 # hard-code a port here — see
 # docs/contributors/how-to-solve-test-concurrency-issues.md.
 #
@@ -230,7 +230,10 @@ if [ ! -x "$ADMIN_API_BIN" ] && [ -x "${ADMIN_API_BIN}.exe" ]; then
 fi
 if [ ! -x "$ADMIN_API_BIN" ]; then
   echo "ERROR: $TARGET_ROOT/debug/ah-admin-api[.exe] is missing." >&2
-  echo "       Build it first: cargo build -p ah-admin-api (or: just webui-build-mock)" >&2
+  # NOT `cargo build -p ah-admin-api`: the crate is a member of the commercial
+  # platform workspace, so a bare `-p` from the product root does not resolve
+  # it. `just webui-build-mock` passes the right manifest and target directory.
+  echo "       Build it first: just webui-build-mock" >&2
   exit 1
 fi
 "$ADMIN_API_BIN" \
@@ -246,7 +249,7 @@ echo "Started admin/portal API server (PID: $ADMIN_API_PID)"
 
 # Discover the bound port from the announcement line:
 #   [ah-admin-api] Server listening on port <N>
-# (kept in sync with PORT_ANNOUNCEMENT_PREFIX in crates/ah-admin-api/src/lib.rs)
+# (kept in sync with PORT_ANNOUNCEMENT_PREFIX in platform/crates/ah-admin-api/src/lib.rs)
 ADMIN_API_PORT_ANNOUNCEMENT_PREFIX="[ah-admin-api] Server listening on port "
 ADMIN_API_PORT=""
 for _ in {1..30}; do

@@ -305,7 +305,15 @@ jobs:
       - name: Build Rust E2E backends (mock REST API + admin/portal API)
         run: |
           cargo build -p ah-rest-server --bin mock_server
-          cargo build -p ah-admin-api --bin ah-admin-api
+          # `ah-admin-api` is a member of the COMMERCIAL workspace (phase 3 of
+          # the parent -> platform dependency inversion), so it needs its own
+          # manifest. CARGO_TARGET_DIR is pinned to the same directory the
+          # parent build writes to, because start-servers.sh resolves the
+          # binary as ${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/ah-admin-api
+          # and a second workspace would otherwise default to platform/target.
+          CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" \
+            cargo build --manifest-path platform/Cargo.toml \
+              -p ah-admin-api --bin ah-admin-api
         timeout-minutes: 5
 
       - name: Diagnose Chromium browser
@@ -407,7 +415,15 @@ jobs:
       - name: Build Rust E2E backends (mock REST API + admin/portal API)
         run: |
           cargo build -p ah-rest-server --bin mock_server
-          cargo build -p ah-admin-api --bin ah-admin-api
+          # `ah-admin-api` is a member of the COMMERCIAL workspace (phase 3 of
+          # the parent -> platform dependency inversion), so it needs its own
+          # manifest. CARGO_TARGET_DIR is pinned to the same directory the
+          # parent build writes to, because start-servers.sh resolves the
+          # binary as ${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/ah-admin-api
+          # and a second workspace would otherwise default to platform/target.
+          CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" \
+            cargo build --manifest-path platform/Cargo.toml \
+              -p ah-admin-api --bin ah-admin-api
         timeout-minutes: 5
 
       - name: Run performance tests

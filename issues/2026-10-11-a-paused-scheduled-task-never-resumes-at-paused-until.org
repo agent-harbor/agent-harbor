@@ -1,0 +1,50 @@
+#+TITLE: A paused scheduled task never resumes at its paused_until
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-11
+  :observed_in: agent-harbor @ 8a49dd7f7
+  :area: crates/ah-scheduled-tasks-runtime/src/runner.rs, crates/ah-local-db/src/scheduled_tasks.rs, crates/ah-domain-types/src/scheduled_task.rs
+  :END:
+
+* Observed
+
+  `ScheduledTask::paused_until` is documented in code as an auto-resume time:
+  "the scheduler flips the row back to `Enabled` once `paused_until <= now`"
+  (`crates/ah-domain-types/src/scheduled_task.rs`), and the REST handler calls
+  it the "auto-resume timestamp". No code flips a row back to `Enabled`.
+  `paused_until` is read only by `due_now` and the runner's sleep-horizon
+  query, both of which already require `status = 'Enabled'`. A task with
+  `status = Paused` and a `paused_until` stays paused for ever.
+
+  The combination that does work, `status = Enabled` with a future
+  `paused_until`, holds fires back, and when the hold ends the stale past
+  `next_fire_at` fires once at once — a catch-up of a fire missed while paused.
+
+* Expected
+
+  Not specified consistently. `specs/Scheduled-Tasks.md` lists `paused_until`
+  among the task fields (§ Scheduled tasks (CRUD)) and in the `due_now` filter
+  (§ Scheduler runtime) but does not say the scheduler resumes a task; § Lifecycle
+  controls says `resume` recomputes `next_fire_at` with no catch-up of fires
+  missed while paused. Proposed: when `paused_until <= now` the scheduler
+  resumes the task exactly as `resume` does (status `Enabled`, `paused_until`
+  cleared, `next_fire_at` recomputed from the current time), and the spec says so.
+
+* Evidence
+
+  Measured from source at the commit above: the doc comment on
+  `ScheduledTask::paused_until`; the `due_now` SQL; no `UPDATE ... SET status`
+  to `Enabled` outside the `resume` handler.
+
+* Suggested direction
+
+  A runner sweep that resumes due paused tasks through the same helper as the
+  `resume` handler; include `paused_until` in the sleep horizon for paused rows.
+  Regression test: a task paused until 2 s from now is `Enabled` after the
+  instant, with `next_fire_at` in the future and no catch-up run.
+
+* Related
+
+  `milestones/2026-10-06-Enabled-Practices.milestones.org` EP5.

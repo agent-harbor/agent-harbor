@@ -26,18 +26,22 @@ const LOCAL_DAEMON_RESTART_POLL_INTERVAL: Duration = Duration::from_millis(50);
 enum LocalDaemonEnsureMode {
     Strict,
     Observer,
+    /// [`Self::Strict`], spawning the daemon from this executable — and
+    /// telling it to launch sessions with this executable — whatever `AH_BIN`
+    /// says.
+    ThisBuild,
 }
 
 impl LocalDaemonEnsureMode {
     fn payload_version_match(self) -> ah_server::client::PayloadVersionMatch {
         match self {
-            Self::Strict => ah_server::client::PayloadVersionMatch::Exact,
+            Self::Strict | Self::ThisBuild => ah_server::client::PayloadVersionMatch::Exact,
             Self::Observer => ah_server::client::PayloadVersionMatch::AllowAny,
         }
     }
 
     fn restart_unhealthy(self) -> bool {
-        matches!(self, Self::Strict | Self::Observer)
+        matches!(self, Self::Strict | Self::Observer | Self::ThisBuild)
     }
 }
 
@@ -130,6 +134,21 @@ impl RestTargetArgs {
     /// and use its advertised REST endpoint.
     pub async fn client_or_start_local_daemon(&self, config: &Config) -> Result<RestTarget> {
         RestTarget::from_args_or_start_local_daemon(self, config).await
+    }
+
+    /// [`Self::client_or_start_local_daemon`], starting the daemon (when it is
+    /// not running, or is another version) from this executable rather than an
+    /// ambient `AH_BIN`, which may name an older activated installation.
+    pub async fn client_or_start_local_daemon_from_this_build(
+        &self,
+        config: &Config,
+    ) -> Result<RestTarget> {
+        RestTarget::from_args_or_start_local_daemon_with_mode(
+            self,
+            config,
+            LocalDaemonEnsureMode::ThisBuild,
+        )
+        .await
     }
 
     /// Resolve an explicit REST target, or ensure the local daemon is available
@@ -230,6 +249,22 @@ impl RestTarget {
 
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.request_json(Method::GET, path, Option::<&()>::None).await
+    }
+
+    /// [`Self::get_json`], answering `None` when the server says the resource
+    /// does not exist (HTTP 404) rather than failing.
+    pub async fn get_json_optional<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
+        let response = self
+            .http
+            .get(self.url(path)?)
+            .headers(self.auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?)
+            .send()
+            .await
+            .context("REST request failed")?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        self.handle_json_response(response).await.map(Some)
     }
 
     pub async fn post_json<T: DeserializeOwned, B: Serialize>(
@@ -759,10 +794,11 @@ pub(crate) fn strict_local_daemon_ensure_options() -> Result<ah_server::client::
 fn local_daemon_ensure_options(
     mode: LocalDaemonEnsureMode,
 ) -> Result<ah_server::client::EnsureDaemonOptions> {
-    let executable =
-        std::env::var_os("AH_BIN").map(PathBuf::from).map(Ok).unwrap_or_else(|| {
-            std::env::current_exe().context("locating current executable for daemon spawn")
-        })?;
+    let this_build = matches!(mode, LocalDaemonEnsureMode::ThisBuild);
+    let executable = match std::env::var_os("AH_BIN") {
+        Some(bin) if !this_build => PathBuf::from(bin),
+        _ => std::env::current_exe().context("locating current executable for daemon spawn")?,
+    };
     let log_file = ah_logging::get_standard_log_path_for_component("daemon");
     if let Some(parent) = log_file.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -774,12 +810,17 @@ fn local_daemon_ensure_options(
         crate::daemon::resolve_control_socket_path(None),
     );
 
+    let mut spawn_env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    if this_build {
+        // The daemon launches its sessions with `AH_BIN` when it is set.
+        set_spawn_env_override(&mut spawn_env, "AH_BIN", executable.as_os_str());
+    }
     Ok(local_daemon_ensure_options_with(
         executable,
         log_file,
         pid_file_path,
         control_sock_path,
-        std::env::vars_os().collect(),
+        spawn_env,
         mode.payload_version_match(),
     ))
 }
@@ -879,7 +920,15 @@ fn validate_auth_args(args: &RestTargetArgs) -> Result<()> {
     Ok(())
 }
 
-fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
+/// Resolve the credential a REST call should present.
+///
+/// `pub(crate)` so the task surface can use it: `launch_task_via_rest` built
+/// its client with `AuthConfig::default()`, i.e. no credential at all, which
+/// silently ignored `--api-key`, `--bearer-token` and the `AH_API_KEY`
+/// fallback. A server that requires authentication — which every non-loopback
+/// server does — then refused the task with "Missing or invalid Authorization
+/// header", and no flag the user could pass would have helped.
+pub(crate) fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
     let cfg = if let Some(key) = args.api_key.clone().or_else(|| env_nonempty("AH_API_KEY")) {
         AuthConfig {
             method: AuthMethod::api_key(key),

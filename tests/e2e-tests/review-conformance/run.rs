@@ -142,6 +142,12 @@ pub struct CallerState {
 
 /// The temporary directories one run owns. Dropped last.
 pub struct Fixture {
+    /// Stops the run's own Agent Harbor daemon when the fixture goes.
+    ///
+    /// Declared FIRST because fields drop in declaration order: the guard
+    /// finds the daemon through the pid file inside `home`, so it must run
+    /// before `home` is deleted, or the daemon outlives the run.
+    _daemon: DaemonGuard,
     /// The caller's repository. On the copy-on-write filesystem for that arm.
     repo_dir: TempDir,
     /// `HOME`, `AH_HOME` and the ledger, fenced per run.
@@ -150,6 +156,19 @@ pub struct Fixture {
     out: TempDir,
     /// `AH_FS_SNAPSHOTS_DAEMON_SOCKET`, for the cow-overlay arm.
     daemon_socket: Option<PathBuf>,
+}
+
+/// The run's own daemon (`review_harness::PrivateDaemon`), stopped on drop.
+///
+/// `ah review` runs as a workflow task on the daemon, which launches the
+/// reviewers with the environment it was started with — so each run starts a
+/// daemon of its own inside its fenced home, and it must not outlive the run.
+struct DaemonGuard(review_harness::PrivateDaemon);
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 impl Fixture {
@@ -221,6 +240,8 @@ impl Fixture {
             Some(socket) => command.env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket),
             None => command.env_remove("AH_FS_SNAPSHOTS_DAEMON_SOCKET"),
         };
+        // A daemon of the run's own, inside its fenced home: see `DaemonGuard`.
+        self._daemon.0.configure(&mut command, &implementation.ah_binary);
         for (key, value) in &implementation.env {
             command.env(key, value);
         }
@@ -327,13 +348,16 @@ pub fn run_review(
         }
         _ => TempDir::new().context("create the fixture directory")?,
     };
+    let home = TempDir::new().context("create the fenced home")?;
+    let daemon = DaemonGuard(review_harness::PrivateDaemon::new(home.path()));
     let fixture = Fixture {
         repo_dir: repo_parent,
-        home: TempDir::new().context("create the fenced home")?,
+        home,
         out: TempDir::new().context("create the output root")?,
         daemon_socket: cow
             .filter(|_| spec.working_copy == WorkingCopy::CowOverlay)
             .map(|host| host.daemon_socket.clone()),
+        _daemon: daemon,
     };
     seed_repository(&fixture.repo())?;
     fs::create_dir_all(fixture.trace_dir()).context("create the agent trace directory")?;

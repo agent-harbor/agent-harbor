@@ -26,6 +26,7 @@
 (require 'agent-harbor-sidebar)
 (require 'agent-harbor-sse)
 (require 'agent-harbor-task-entry)
+(require 'agent-harbor-task-prompt)
 (require 'agent-harbor-workspace)
 (require 'agent-harbor-uri)
 (require 'agent-harbor-voice)

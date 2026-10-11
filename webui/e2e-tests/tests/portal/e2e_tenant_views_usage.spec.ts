@@ -16,7 +16,7 @@
 
 import { test, expect, Page } from '@playwright/test';
 
-// These tests drive the real Portal API backend (crates/ah-admin-api's portal
+// These tests drive the real Portal API backend (platform/crates/ah-admin-api's portal
 // router), which start-servers.sh boots alongside the mock REST API.
 test.describe('Tenant Views Usage Statistics', () => {
   // Use serial mode to avoid test interference

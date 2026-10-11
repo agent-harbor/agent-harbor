@@ -301,10 +301,19 @@ threads-required = "num-test-threads"
 # Root and platform integration tests that install the signed-context
 # PostgreSQL layer all mutate the singleton `ah_crypto_executor` membership.
 # Keep this exact allowlist aligned with the dedicated platform nextest config.
+#
+# `ah-admin-api`'s two entries were REMOVED, not dropped by oversight: the crate
+# is a member of the commercial workspace now and no crate here depends on it,
+# so it is absent from this workspace's `cargo metadata` entirely. Naming it in
+# a `package()` operator is not a harmless no-op — nextest refuses the whole
+# filter expression with "no packages matched this", which makes EVERY parent
+# nextest invocation exit 96. Its selectors live in the two platform configs and
+# in the catalog guard's platform-only list; see
+# `SHARED_PGCRYPTO_AUTHORITY_PLATFORM_ONLY_SELECTORS` in
+# crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs, which is the
+# same treatment `ah-migrate-hosted` already has and for the same reason.
 filter = '''
-  package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)
-  | package(ah-admin-api) & binary(hosted_portal_pg)
-  | package(ah-cli) & binary(executor_gateway_org_lease)
+  package(ah-cli) & binary(executor_gateway_org_lease)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))
@@ -578,6 +587,31 @@ slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
 # members of the family.
 filter = 'package(=ah-vm-recipe) & binary(=agent_harbor_recipe) & test(/dependency_(context|inputs)/)'
 slow-timeout = { period = "60s", terminate-after = 12, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Graph-Workflows GW1's verification is one sequential scenario over five REST
+# server replicas sharing a database. It runs the TypeScript and Python SDKs
+# as separate processes (`yarn tsx`, `python3`) and waits out four dispatch
+# leases by design: crashed and stalled replicas are only taken over once
+# their claims lapse. It takes about 30 s on an idle host. Under the full
+# `just test-rust` load the SDK process start-ups alone stretch it past the 60 s
+# default wall, which ends a run that is still making progress. A genuine hang
+# fails anyway: every wait in the scenario carries its own bounded deadline.
+filter = 'package(=ah-rest-server) & binary(=gw_operations) & test(=e2e_gw_operation_contract_and_idempotency)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Plugin Framework X10's `ah-plugin-host` tests drive real plugin processes
+# (spawn, handshake, crash/restart cycles, process-tree kills, an owner killed
+# abruptly) and deliberately separate "how long a slow machine may take" from
+# the bounds they assert: their waits are generous slow-machine allowances
+# (`tests/support/mod.rs`: `SLOW` = 120 s, `TEST_BUDGET` = 420 s per test), so
+# an overloaded machine makes them slower, never wrong. A normal run of the
+# longest (the containment matrix) takes tens of seconds; the 60s default kill
+# would turn load back into failures. A hung test still fails, with its log,
+# inside its own budget.
+filter = 'package(=ah-plugin-host)'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real
@@ -1374,9 +1408,7 @@ store-failure-output = true
 # Inherit test-group assignments from default profile
 [[profile.single.overrides]]
 filter = '''
-  package(ah-admin-api) & test(registered_admin_tables_use_signed_request_role_transactions)
-  | package(ah-admin-api) & binary(hosted_portal_pg)
-  | package(ah-cli) & binary(executor_gateway_org_lease)
+  package(ah-cli) & binary(executor_gateway_org_lease)
   | package(ah-m16-redteam-check) & binary(m16_redteam)
   | package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)
   | (package(ah-platform-api) & binary(/^(m0b_schema_security|m0d_hosted_cell|m10_executor_pg|m12_admin_pg|m13_org_settings_pg|m14a_threat_model|m15_identity_pg|m15_sso_pg|m15_totp_mgmt_pg|m15_two_factor_pg|m15_webauthn_login_pg|m1_auth_pg|m3_onboarding_pg|m7m8_billing_pg|m9_usage_pg|pm1_extra_entitlement_pg|sso_secrets_pg|team_integration|tpwi_m2_security_scoped_tables|ws15_share_backends_pg)$/))

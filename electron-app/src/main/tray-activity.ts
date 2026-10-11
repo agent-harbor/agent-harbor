@@ -22,6 +22,12 @@
  * derived from REST polling and/or SSE events.
  */
 
+import {
+  assertMockupDisclaimerShown,
+  readDerivedMarker,
+  type MockupDisclaimer,
+} from '@agent-harbor/webui-shared/viewmodel/mockup-disclaimer-vm';
+
 export interface TrayActivity {
   /** Number of running agents that are not idling (i.e. actively driving an agent). */
   activeAgents: number;
@@ -560,6 +566,14 @@ export function fleetMenuSection(activity: TrayActivity): FleetMenuRow[] {
 // `GET /api/v1/feedback-deliveries?channel=tray`, whose wire shape is
 // `FeedbackDeliveryFeed` (crates/ah-rest-api-contract/src/channels.rs).
 
+// A request about a mockup derived from the user's own product carries the
+// mockup's disclaimer on the feed (`derived`). The tray cannot show the
+// mockup, but it is where the user glances first, so it shows the disclaimer
+// with the request -- in the menu and in the notification -- and refuses a
+// feed whose marker arrived without it. The marker is read, and what the tray
+// rendered is checked, by the same shared viewmodel every other surface uses
+// (webui/shared/src/viewmodel/mockup-disclaimer-vm.ts).
+
 /** The tray's channel identifier. */
 export const TRAY_CHANNEL = 'tray';
 
@@ -596,6 +610,8 @@ export interface TrayFeedbackItem {
   question: string;
   status: string;
   delivery: TrayFeedbackDelivery;
+  /** The disclaimer of the derived mockup the request shows, if any. */
+  disclaimer?: MockupDisclaimer;
 }
 
 /** What the tray shows for one request. */
@@ -608,6 +624,17 @@ export interface TrayFeedbackEntry {
   missing: string[];
   /** `announced` while the request is live; `retracted` once withdrawn. */
   state: 'announced' | 'retracted';
+  /**
+   * The disclaimer of a mockup derived from the user's own product, when the
+   * request shows one; every rendering of the entry shows it.
+   */
+  disclaimer?: MockupDisclaimer;
+}
+
+/** The OS notification announcing one request. */
+export interface FeedbackNotification {
+  title: string;
+  body: string;
 }
 
 /** The changes between two tray feeds, for notifications and menu updates. */
@@ -724,7 +751,16 @@ export function parseTrayFeedbackFeed(
     if (delivery.channel !== channel) {
       throw new Error(`tray feed: ${dwhere}.channel is ${JSON.stringify(delivery.channel)}`);
     }
-    return {
+    // A malformed derived marker refuses the feed like any other malformed
+    // field the tray acts on: listing the request without its disclaimer is
+    // exactly what the marker exists to prevent.
+    let disclaimer: MockupDisclaimer | undefined;
+    try {
+      disclaimer = readDerivedMarker(raw['derived'], `tray feed: ${where}`);
+    } catch (error) {
+      throw new Error(error instanceof Error ? error.message : String(error));
+    }
+    const item: TrayFeedbackItem = {
       feedbackId: requireString(raw, 'feedbackId', where),
       taskId: requireString(raw, 'taskId', where),
       type: requireString(raw, 'type', where),
@@ -732,6 +768,8 @@ export function parseTrayFeedbackFeed(
       status: requireString(raw, 'status', where),
       delivery,
     };
+    if (disclaimer) item.disclaimer = disclaimer;
+    return item;
   });
 }
 
@@ -752,14 +790,24 @@ export function trayFeedbackEntries(items: TrayFeedbackItem[]): TrayFeedbackEntr
       .filter(need => unmet.has(need))
       .concat([...unmet].filter(need => !item.delivery.needs.includes(need)))
       .map(need => CAPABILITY_PHRASES[need] ?? need);
-    return {
-      feedbackId: item.feedbackId,
-      question: item.question,
-      link: item.delivery.link,
-      missing,
-      state: item.delivery.state === 'retracted' ? 'retracted' : 'announced',
-    };
+    return withDisclaimer(
+      {
+        feedbackId: item.feedbackId,
+        question: item.question,
+        link: item.delivery.link,
+        missing,
+        state: item.delivery.state === 'retracted' ? 'retracted' : 'announced',
+      },
+      item.disclaimer,
+    );
   });
+}
+
+function withDisclaimer(
+  entry: TrayFeedbackEntry,
+  disclaimer: MockupDisclaimer | undefined,
+): TrayFeedbackEntry {
+  return disclaimer ? { ...entry, disclaimer } : entry;
 }
 
 /**
@@ -771,13 +819,18 @@ export function trayFeedbackEntries(items: TrayFeedbackItem[]): TrayFeedbackEntr
  * which is empty for a request the launcher channel serves.
  */
 export function appFeedbackEntries(items: TrayFeedbackItem[]): TrayFeedbackEntry[] {
-  return items.map(item => ({
-    feedbackId: item.feedbackId,
-    question: item.question,
-    link: item.delivery.link,
-    missing: item.delivery.unmet.map(need => CAPABILITY_PHRASES[need] ?? need),
-    state: item.delivery.state === 'retracted' ? 'retracted' : 'announced',
-  }));
+  return items.map(item =>
+    withDisclaimer(
+      {
+        feedbackId: item.feedbackId,
+        question: item.question,
+        link: item.delivery.link,
+        missing: item.delivery.unmet.map(need => CAPABILITY_PHRASES[need] ?? need),
+        state: item.delivery.state === 'retracted' ? 'retracted' : 'announced',
+      },
+      item.disclaimer,
+    ),
+  );
 }
 
 /**
@@ -829,11 +882,53 @@ export function feedbackMenuSection(entries: TrayFeedbackEntry[]): FeedbackMenuR
   for (const entry of live) {
     const question = ellipsize(entry.question, FEEDBACK_MENU_QUESTION_CHARS);
     const needs = entry.missing.length > 0 ? ` (needs ${entry.missing.join(', ')})` : '';
-    rows.push({
-      label: `${question}${needs} — Open in Agent Harbor`,
-      enabled: true,
-      link: entry.link,
-    });
+    const entryRows: FeedbackMenuRow[] = [
+      {
+        label: `${entry.disclaimer ? `${MOCKUP_ROW_PREFIX} ` : ''}${question}${needs} — Open in Agent Harbor`,
+        enabled: true,
+        link: entry.link,
+      },
+    ];
+    if (entry.disclaimer) {
+      // Never ellipsized: both halves, in full, directly under the request.
+      entryRows.push(
+        { label: `${DISCLAIMER_ROW_INDENT}${entry.disclaimer.mockup}`, enabled: false },
+        { label: `${DISCLAIMER_ROW_INDENT}${entry.disclaimer.differences}`, enabled: false },
+      );
+    }
+    assertMockupDisclaimerShown(
+      entry.disclaimer,
+      entryRows.map(row => row.label).join('\n'),
+      'the tray menu',
+    );
+    rows.push(...entryRows);
   }
   return rows;
+}
+
+/** Marks the menu row of a request about a derived mockup. */
+export const MOCKUP_ROW_PREFIX = '[Mockup]';
+
+/** Indents the disclaimer rows under the request they belong to. */
+const DISCLAIMER_ROW_INDENT = '    ';
+
+/**
+ * The OS notification that announces a request: its question, the
+ * disclaimer of the derived mockup it shows (in full, right after the
+ * question), and -- on the tray, which cannot serve it -- what it needs and
+ * where to open it. `where` is the closing instruction for the user.
+ */
+export function feedbackNotification(
+  entry: TrayFeedbackEntry,
+  where?: string,
+): FeedbackNotification {
+  const needs = entry.missing.length > 0 ? ` It needs ${entry.missing.join(', ')}.` : '';
+  const parts = [entry.question];
+  if (entry.disclaimer) parts.push(entry.disclaimer.text);
+  const notification = {
+    title: 'Agent Harbor needs your input',
+    body: `${parts.join('\n')}${needs}${where ? ` ${where}` : ''}`,
+  };
+  assertMockupDisclaimerShown(entry.disclaimer, notification.body, 'the feedback notification');
+  return notification;
 }

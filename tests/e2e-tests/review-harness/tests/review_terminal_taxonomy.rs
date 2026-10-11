@@ -86,9 +86,9 @@ const REVIEWERS: &[&str] = &["security", "idioms"];
 /// How often the ledger is sampled while the run is going.
 const POLL: Duration = Duration::from_millis(25);
 
-/// The run id — and run directory name — of the case whose recording daemon
-/// refuses to start.
-const GUARD_FAILURE_RUN_ID: &str = "review-terminal-taxonomy-guard-failure";
+/// The run id — and run directory name — of the case whose loop dies before
+/// it launches anyone.
+const GUARD_FAILURE_RUN_ID: &str = "review-terminal-taxonomy-loop-death";
 
 /// Skip — loudly, through `ci-skip-tracker` — when this host cannot run the
 /// case, and NEVER substitute a stand-in.
@@ -293,7 +293,7 @@ fn test_a_child_reports_work_ended_before_its_resources_are_released() -> Result
         // own is the resource the new state exists to be honest about.
         working_copy: "worktree",
         enclosing_session: None,
-        run_dir: None,
+        project_loop: None,
     })?;
     assert_llm_traffic_was_mocked(&result)?;
     let hint = log_hint(&result.log);
@@ -383,8 +383,23 @@ fn test_a_child_reports_work_ended_before_its_resources_are_released() -> Result
              {transcript}\n{hint}",
             row.status
         );
+        // A reviewer the run never launched — the sequential phase stops at the
+        // first failure — never got a workspace of its own: the daemon
+        // provisions one per launched session. Its row still names the checkout
+        // the run was started in, which is the caller's and not a clone the run
+        // could release; the claim below is about clones. The exemption is held
+        // to exactly that reviewer: its row must say it was CANCELLED (never
+        // ran, so never passed or failed) as well as name the caller's
+        // checkout, so a launched reviewer whose clone survived cannot hide
+        // behind it.
+        let names_the_callers_checkout = row.workspace.as_deref().is_some_and(|workspace| {
+            workspace.canonicalize().ok() == result.repo.path().canonicalize().ok()
+        });
+        let never_launched = names_the_callers_checkout
+            && ah_notification_routing::TerminalOutcome::from_status(&row.status)
+                == Some(ah_notification_routing::TerminalOutcome::Cancelled);
         anyhow::ensure!(
-            !row.workspace_exists,
+            !row.workspace_exists || never_launched,
             "{reviewer}'s row claims the released state {:?} while the workspace it names \
              ({}) is still on disk. That is the OTHER lie the batch avoided telling, and it \
              orphans the clone: the row is no longer anything that names it as live.\n{hint}",
@@ -474,7 +489,7 @@ fn test_a_run_publishes_session_finished_only_after_every_child_is_terminal() ->
         working_copy: "worktree",
         // So the run has somewhere to publish its one event.
         enclosing_session: Some("ses_terminal_taxonomy_supervisor"),
-        run_dir: None,
+        project_loop: None,
     })?;
     assert_llm_traffic_was_mocked(&result)?;
     let hint = log_hint(&result.log);
@@ -580,91 +595,39 @@ fn test_a_run_publishes_session_finished_only_after_every_child_is_terminal() ->
     Ok(())
 }
 
-/// Make `link` a link to the directory `target`, of the kind the run-directory
-/// guard refuses on this host.
-///
-/// A symlink on Unix. A directory junction (`mklink /J`) on Windows: a
-/// name-surrogate reparse point, which `symlink_metadata` reports as a symlink,
-/// and which — unlike `std::os::windows::fs::symlink_dir` — needs neither
-/// Developer Mode nor elevation, so the case does not depend on how the host
-/// was set up.
-fn link_directory(target: &Path, link: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link)
-            .with_context(|| format!("symlink {} to {}", link.display(), target.display()))
-    }
-    #[cfg(windows)]
-    {
-        let output = std::process::Command::new("cmd")
-            .arg("/C")
-            .arg("mklink")
-            .arg("/J")
-            .arg(link)
-            .arg(target)
-            .output()
-            .context("run `mklink /J`")?;
-        anyhow::ensure!(
-            output.status.success(),
-            "`mklink /J {} {}` failed: {}{}",
-            link.display(),
-            target.display(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    }
-}
+/// What the dying loop says, so the case can tell its failure from any other.
+const LOOP_DEATH: &str = "the review loop died before launching a reviewer";
 
-/// A run whose recording daemon refuses to start still settles the children it
-/// had already registered.
+/// A run whose loop dies after the run registered its children, and before it
+/// launched any of them, still settles those children.
 ///
-/// ## The gap this closes, and why it needed a seam
+/// ## The gap this closes
 ///
-/// M3 moved `ReviewRecordingDaemonGuard::new(..)?` inside the review's `async`
-/// block so that a recording daemon which will not start takes the same tail as
-/// every other setup failure — `finish_unreported_run`, then `finish_run`,
-/// which settles every live child before it writes the parent's terminal
-/// status. It ticked the code change and explicitly did **not** claim coverage,
-/// for a stated reason: proving the settlement needs a run whose recording
-/// daemon refuses to start, and the harness had no way to produce one. A unit
-/// test of `new()` returning `Err` would have pinned the premise and not the
-/// thing that matters.
+/// `ah review` registers the run and one child row per reviewer before it hands
+/// the run to the loop (`ReviewRun::begin`, `crates/ah-cli/src/review/run.rs`),
+/// so `ah session children` answers with the whole fan-out from the moment the
+/// id is printed. The other half of that bargain is that a run which then fails
+/// must not leave those rows `running` with nobody to settle them: the
+/// dispatcher's backstop (`ReviewRun::settle_from`) settles every child the
+/// loop never reported on before it writes the parent's terminal status.
 ///
-/// The failure is reachable rather than theoretical, and it is a property of
-/// the **run directory**: `ReviewCleanupRoot::open` opens it with
-/// `O_RDONLY|O_DIRECTORY|O_NOFOLLOW`, so a directory that `create_dir_all`
-/// accepts and that open refuses is a symlink to a directory. In
-/// production that directory is nameable through `AH_REVIEW_DETACHED_RUN_DIR`,
-/// which a detached child is pinned to. `ReviewRunOptions::run_dir` is the
-/// seam that lets a case name one here (M4).
-///
-/// M3 predicted `ELOOP` for that open and the measured errno is `ENOTDIR`:
-/// with `O_DIRECTORY` also set, Linux rejects a symlink for not being a
-/// directory before it reaches the `O_NOFOLLOW` check. Nothing below asserts on
-/// an errno, deliberately — the premise is asserted as "the run failed, and the
-/// message names the run directory it could not open" — so a kernel that
-/// answered the other way would not turn this case green over an unsettled
-/// child.
+/// This case was first written against the recording daemon `ah review` used
+/// to run privately, whose refusal to start (a symlinked run directory) was the
+/// only failure a fixture could produce between registration and the first
+/// launch. The run has no private daemon any more — its reviewers are sessions
+/// of the run's own daemon — so the failure is produced where the hand-off
+/// actually happens: a project loop (named on the command line, so trusted)
+/// that throws before it spawns anything.
 ///
 /// ## What is asserted, and what would make it vacuous
 ///
-/// The point is not that the run fails — it is that the children registered
-/// *before* the guard was constructed do not survive as `running` with nobody
-/// to settle them. `ah review` registers its reviewers before the execution
-/// shape is branched on, which is the right place and which puts the guard's
-/// construction after them. So two things have to hold together: the run must
-/// have registered its children (otherwise "no child is non-terminal" is true
-/// of an empty set), and every registered child must be terminal.
-///
-/// Both are asserted, and the child count is compared against the fan-out the
-/// run was asked for rather than against whatever happened to be in the ledger.
-///
-/// On Windows `ReviewCleanupRoot::open` has no `O_NOFOLLOW` open and refuses
-/// the same directory through `symlink_metadata` instead: a run directory that
-/// is a symlink or a junction is "not a non-symlink directory". The case runs
-/// there with a junction (see [`link_directory`]), so the premise is the same
-/// property of the run directory reached through the other platform branch.
+/// Two things have to hold together: the run must have registered its children
+/// (otherwise "no child is non-terminal" is true of an empty set), and every
+/// registered child must be terminal. The child count is compared against the
+/// fan-out the run was asked for rather than against whatever happened to be
+/// in the ledger. And the failure has to be THIS one — the loop's — or the case
+/// would be satisfied by any earlier failure that happened to leave the
+/// children terminal.
 ///
 /// @tag fanout
 /// @tag e2e
@@ -673,28 +636,19 @@ fn link_directory(target: &Path, link: &Path) -> Result<()> {
 /// @spec specs/Auto-Daemonization.md
 /// @spec specs/Task-Resource-Management.md
 #[test]
-fn a_recording_daemon_that_will_not_start_still_settles_the_registered_children() -> Result<()> {
+fn a_loop_that_dies_before_launching_still_settles_the_registered_children() -> Result<()> {
     require_host!();
 
-    // A real directory, and a symlink to it. `--output-dir` names the symlink:
-    // `create_dir_all` is happy (the target exists), and
-    // `ReviewCleanupRoot::open` refuses it (measured: `ENOTDIR`, not the
-    // `ELOOP` M3 predicted — see the doc comment).
-    let anchor = tempfile::TempDir::new().context("create the run-directory anchor")?;
-    let real = anchor.path().join("real-run-directory");
-    std::fs::create_dir_all(&real).context("create the real run directory")?;
-    let linked = anchor.path().join(GUARD_FAILURE_RUN_ID);
-    link_directory(&real, &linked).context("link the run directory")?;
-
+    let dying_loop = format!("export default function () {{ throw new Error({LOOP_DEATH:?}); }}\n");
     let result = run_review_command(&ReviewRunOptions {
         scenario: "review-recording-cleanup-success.yaml",
-        test_name: "review-terminal-taxonomy-guard-failure",
+        test_name: "review-terminal-taxonomy-loop-death",
         run_dir_name: GUARD_FAILURE_RUN_ID,
         reviewers: REVIEWERS,
         jobs: 1,
         working_copy: "worktree",
         enclosing_session: None,
-        run_dir: Some(&linked),
+        project_loop: Some(&dying_loop),
     })?;
     let hint = log_hint(&result.log);
     let combined = format!(
@@ -703,22 +657,15 @@ fn a_recording_daemon_that_will_not_start_still_settles_the_registered_children(
         String::from_utf8_lossy(&result.output.stderr)
     );
 
-    // The premise: the guard really did refuse. Asserted so that a future
-    // change which makes the symlink acceptable turns this case into a visible
-    // failure instead of a silent pass over a run that succeeded.
+    // The premise: the run failed, and for the loop's reason.
     anyhow::ensure!(
         !result.output.status.success(),
-        "the run was supposed to fail when its recording daemon's cleanup anchor \
-         refused the symlinked run directory, and it succeeded;\n{combined}\n{hint}"
+        "the run was supposed to fail when its loop died, and it succeeded;\n{combined}\n{hint}"
     );
-    // And it failed for THIS reason. Without this the case would be satisfied by
-    // any failure that happened to leave the children terminal — a refused
-    // reviewer, a missing scenario, a bad flag — and would stop being about the
-    // recording daemon's cleanup anchor the moment something earlier broke.
     anyhow::ensure!(
-        combined.contains("opening review run directory"),
-        "the failure has to be the cleanup anchor refusing the run directory, not something \
-         that happened to fail earlier;\n{combined}\n{hint}"
+        combined.contains(LOOP_DEATH),
+        "the failure has to be the loop's death, not something that happened to fail \
+         earlier;\n{combined}\n{hint}"
     );
 
     let runtime = tokio::runtime::Runtime::new().context("a runtime to read the ledger")?;
@@ -768,9 +715,8 @@ fn a_recording_daemon_that_will_not_start_still_settles_the_registered_children(
         .collect();
     anyhow::ensure!(
         live.is_empty(),
-        "the recording daemon refused to start AFTER these children were registered, and \
-         {live:?} were left non-terminal with nobody to settle them — the residual M3 recorded \
-         and M4 owns. Every row was {children:?}, the parent read {parent:?}\n{hint}"
+        "the loop died AFTER these children were registered, and {live:?} were left \
+         non-terminal with nobody to settle them — the residual M3 recorded and M4 owns. Every row was {children:?}, the parent read {parent:?}\n{hint}"
     );
     anyhow::ensure!(
         parent.as_deref() == Some("failed"),

@@ -1878,7 +1878,17 @@ async fn send_hello_and_await_ack(
     if let Some(project) = ident.project_id.as_deref() {
         authz = authz.with_project(project);
     }
-    let hello = Hello::new(ident.executor_id.clone(), authz);
+    // Advertise the OS and architecture. `Hello.labels` is documented as
+    // "Labels for task placement (OS, region, tags, etc.)" and `with_label` has
+    // existed all along, but nothing populated it — so the access point learned
+    // an executor's identity and never its platform, and a self-enrolled machine
+    // could not be placed by `fleet.required_hosts` because the server had no OS
+    // to record for it. The self-enroll body's `platform` is explicitly
+    // informational ("the executor's real capabilities arrive over the
+    // enrollment channel's `Hello`"), which is this message.
+    let hello = Hello::new(ident.executor_id.clone(), authz)
+        .with_label("os", std::env::consts::OS)
+        .with_label("arch", std::env::consts::ARCH);
     let bytes = serde_json::to_vec(&ControlMessage::Hello(hello)).context("serialize Hello")?;
 
     let (mut send, mut recv) = conn.open_bi().await.context("open bidi control stream")?;

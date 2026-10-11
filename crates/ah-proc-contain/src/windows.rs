@@ -27,10 +27,11 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
-    SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_PROCESS_ID_LIST,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicProcessIdList,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, GetExitCodeProcess, GetProcessId, GetProcessIdOfThread,
@@ -58,6 +59,16 @@ fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
     }
     // SAFETY: every caller transfers one newly returned, valid Win32 handle.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+}
+
+/// Optional resource limits installed on the private Job before the suspended
+/// root executes its first instruction, so no descendant can run unlimited.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowsJobLimits {
+    /// `JOB_OBJECT_LIMIT_JOB_MEMORY`: the committed memory of every process in
+    /// the Job combined. An allocation that would exceed it fails. See
+    /// <https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-jobobject_extended_limit_information>.
+    pub job_memory_bytes: Option<usize>,
 }
 
 /// A retained, cloneable retirement capability. Dropping the last capability
@@ -209,6 +220,20 @@ impl WindowsCommandProcess {
         }
     }
 
+    /// A duplicate of the exact root process handle, for asynchronous exit
+    /// observation (for example `RegisterWaitForSingleObject`) without parking
+    /// a thread in [`Self::wait`]. Holding it keeps the process *object* (and
+    /// so its PID) from being recycled; it confers no retirement authority,
+    /// which stays with [`Self::control`].
+    pub fn root_handle(&self) -> io::Result<OwnedHandle> {
+        self.control
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("command Job lock poisoned"))?
+            .root
+            .try_clone()
+    }
+
     /// Wait on the owned root object without holding the retirement mutex, so
     /// another thread can terminate a quiet command while its waiter is idle.
     pub fn wait(&self) -> io::Result<std::process::ExitStatus> {
@@ -263,6 +288,15 @@ impl WindowsCommandJob {
         Self::spawn_with(command, |_| Ok(()))
     }
 
+    /// [`Self::spawn`] with `limits` applied to the private Job before the root
+    /// is resumed. The kill-on-close and ownership guarantees are unchanged.
+    pub fn spawn_with_limits(
+        command: Command,
+        limits: WindowsJobLimits,
+    ) -> Result<WindowsCommandProcess, WindowsCommandSpawnError> {
+        Self::spawn_limited_with(command, None, limits, |_| Ok(()))
+    }
+
     /// Spawn an AH session, publishing a query-only classifier before allocation.
     /// The authoritative kill-on-close ancestor stays anonymous and private;
     /// holding a classifier handle cannot defeat its crash cleanup. Ordinary
@@ -297,8 +331,17 @@ impl WindowsCommandJob {
     }
 
     fn spawn_classified_with(
+        command: Command,
+        classifier: Option<SessionClassifier>,
+        before: impl FnMut(StartStep) -> io::Result<()>,
+    ) -> Result<WindowsCommandProcess, WindowsCommandSpawnError> {
+        Self::spawn_limited_with(command, classifier, WindowsJobLimits::default(), before)
+    }
+
+    fn spawn_limited_with(
         mut command: Command,
         mut classifier: Option<SessionClassifier>,
+        job_limits: WindowsJobLimits,
         mut before: impl FnMut(StartStep) -> io::Result<()>,
     ) -> Result<WindowsCommandProcess, WindowsCommandSpawnError> {
         // No name or inheritable SECURITY_ATTRIBUTES: untrusted descendants
@@ -308,6 +351,10 @@ impl WindowsCommandJob {
         })?);
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Some(bytes) = job_limits.job_memory_bytes {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            limits.JobMemoryLimit = bytes;
+        }
         if unsafe {
             SetInformationJobObject(
                 job.as_raw_handle(),
@@ -1492,6 +1539,117 @@ mod tests {
                 log.file,
                 "poison={poison}: exact process absent before retryable proof; final confirmed retirement"
             )?;
+        }
+        log.succeeded = true;
+        Ok(())
+    }
+
+    /// `spawn_with_limits` installs `JOB_OBJECT_LIMIT_JOB_MEMORY` on the
+    /// private Job before the root runs, the kernel enforces it (memory
+    /// committed into a member process beyond the limit is refused, below it
+    /// is granted), and the Job keeps `KILL_ON_JOB_CLOSE`: dropping every
+    /// handle to it — without any termination request — kills every member.
+    /// Commit is charged from outside with `VirtualAllocEx`, so the check does
+    /// not depend on what the workload itself allocates:
+    /// <https://learn.microsoft.com/windows/win32/api/memoryapi/nf-memoryapi-virtualallocex>.
+    #[test]
+    fn test_windows_command_job_limits_bound_job_memory_and_keep_kill_on_close() -> TestResult {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx,
+        };
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        const LIMIT: usize = 64 * 1024 * 1024;
+        let mut log = TestLog::new("job-limits-memory-kill-on-close")?;
+        let child = match WindowsCommandJob::spawn_with_limits(
+            workload(),
+            WindowsJobLimits {
+                job_memory_bytes: Some(LIMIT),
+            },
+        ) {
+            Ok(child) => child,
+            Err(error) => {
+                writeln!(log.file, "spawn failed: {error}")?;
+                drop(FailedWorkload(error));
+                return Err("spawn_with_limits failed".into());
+            }
+        };
+        let members = match wait_for_descendant(&child) {
+            Ok(members) => members,
+            Err(error) => {
+                drop(OwnedWorkload(child));
+                return Err(error);
+            }
+        };
+        writeln!(log.file, "members: {members:?}")?;
+        let (flags, limit) = {
+            let state = state_lock(&child.control)?;
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut returned = 0u32;
+            if unsafe {
+                QueryInformationJobObject(
+                    state.job.as_raw_handle(),
+                    JobObjectExtendedLimitInformation,
+                    (&mut info as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                    &mut returned,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error().into());
+            }
+            (info.BasicLimitInformation.LimitFlags, info.JobMemoryLimit)
+        };
+        writeln!(log.file, "limit flags {flags:#x}, job memory limit {limit}")?;
+        assert_ne!(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0);
+        assert_ne!(flags & JOB_OBJECT_LIMIT_JOB_MEMORY, 0);
+        assert_eq!(limit, LIMIT);
+
+        let root = child.root_handle()?;
+        let refused = unsafe {
+            VirtualAllocEx(
+                root.as_raw_handle(),
+                std::ptr::null(),
+                4 * LIMIT,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        let refusal = io::Error::last_os_error();
+        writeln!(log.file, "commit of 4x the limit: {refused:?} ({refusal})")?;
+        assert!(
+            refused.is_null(),
+            "the Job let a member exceed its memory limit"
+        );
+        let granted = unsafe {
+            VirtualAllocEx(
+                root.as_raw_handle(),
+                std::ptr::null(),
+                1024 * 1024,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        writeln!(log.file, "commit of 1 MiB: {granted:?}")?;
+        assert!(!granted.is_null(), "a commit below the limit must succeed");
+        unsafe { VirtualFreeEx(root.as_raw_handle(), granted, 0, MEM_RELEASE) };
+        drop(root);
+
+        // Exact process objects for every member, opened while they are
+        // alive, so their exit is observed without trusting reusable PIDs.
+        let mut watchers = Vec::new();
+        for pid in &members {
+            let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, *pid) };
+            watchers.push(owned(handle)?);
+        }
+        // No termination request: only the last Job handle closing.
+        drop(child);
+        for (pid, watcher) in members.iter().zip(&watchers) {
+            let waited = unsafe { WaitForSingleObject(watcher.as_raw_handle(), 10_000) };
+            writeln!(log.file, "member {pid}: wait result {waited}")?;
+            assert_eq!(
+                waited, WAIT_OBJECT_0,
+                "member {pid} survived the last Job handle"
+            );
         }
         log.succeeded = true;
         Ok(())

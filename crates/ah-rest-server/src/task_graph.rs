@@ -56,7 +56,7 @@ pub const MAX_GRAPH_DEPTH: usize = 32;
 /// a `deny_unknown_fields` because the message has to say WHICH knob was
 /// reached for — and because M19 will add `requires` and `tier`, which are the
 /// legitimate way to influence placement and must not be swept up here.
-const FORBIDDEN_NODE_FIELDS: &[&str] = &[
+pub(crate) const FORBIDDEN_NODE_FIELDS: &[&str] = &[
     "agent",
     "agents",
     "model",

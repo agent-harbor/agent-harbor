@@ -132,23 +132,36 @@ fn test_config_driven_cache_ttl() {
     assert!(cache.get_key("short").is_none());
 }
 
-/// Ensures tampering with the nonce field causes decryption to fail.
+/// Ensures tampering with the sealed ciphertext causes decryption to fail.
+///
+/// M22: the v2 envelope uses a committing AEAD (XChaCha20-Poly1305) whose nonce
+/// and authentication tag are embedded in the sealed `ciphertext` blob (the
+/// standalone `nonce` field is empty for v2). Any mutation of that blob must be
+/// rejected by `aead::open`.
 #[test]
-fn test_tampered_nonce_is_rejected() {
-    let log = test_utils::setup_test_logging("crypto_tampered_nonce");
+fn test_tampered_ciphertext_is_rejected() {
+    let log = test_utils::setup_test_logging("crypto_tampered_ciphertext");
 
     let payload = json!({"token": "tamper"});
     let mut encrypted = encrypt_credential_data(&payload, "secure-pass", None).unwrap();
 
-    // Parse to JSON and flip one char in nonce field to simulate tampering
+    // Parse to JSON and flip one byte of the base64 ciphertext to simulate
+    // tampering with the sealed blob (embedded nonce + AEAD tag + body).
     let mut envelope: serde_json::Value = serde_json::from_slice(&encrypted).unwrap();
-    let nonce = envelope["nonce"].as_str().unwrap();
-    let mut tampered = nonce.as_bytes().to_vec();
-    tampered[0] ^= 0b0000_0001;
-    envelope["nonce"] = serde_json::Value::String(String::from_utf8(tampered).unwrap());
+    let ciphertext = envelope["ciphertext"].as_str().unwrap();
+    let mut tampered = ciphertext.as_bytes().to_vec();
+    assert!(
+        !tampered.is_empty(),
+        "v2 envelope must carry a sealed ciphertext"
+    );
+    // Flip a byte near the middle so it stays valid base64 length-wise but
+    // decodes to different bytes (or invalid base64) — either way `open` fails.
+    let mid = tampered.len() / 2;
+    tampered[mid] = if tampered[mid] == b'A' { b'B' } else { b'A' };
+    envelope["ciphertext"] = serde_json::Value::String(String::from_utf8(tampered).unwrap());
     encrypted = serde_json::to_vec(&envelope).unwrap();
 
     let result = decrypt_credential_data(&encrypted, "secure-pass");
-    assert!(result.is_err());
+    assert!(result.is_err(), "tampered v2 ciphertext must be rejected");
     assert!(log.exists());
 }

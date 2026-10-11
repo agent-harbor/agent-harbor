@@ -19,7 +19,11 @@ use ah_workflows::{
 };
 use futures::StreamExt;
 
-use crate::{audio::AudioEntryEvent, tray::TrayAudioState};
+use crate::{
+    audio::AudioEntryEvent,
+    mentions::{SigilToken, remove_ranges, scan_sigil_tokens},
+    tray::TrayAudioState,
+};
 
 const MAX_DESKTOP_CAPTURE_EVENTS: usize = 4;
 
@@ -160,18 +164,39 @@ impl AutocompleteSnapshot {
     }
 }
 
-/// The active autocomplete source.
+/// What a prompt sigil token refers to. `@` completes agents, repositories
+/// and files in task mode and services in chat mode; `/` completes workflows in
+/// task mode and capabilities in chat mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutocompleteKind {
+    Agent,
+    Repository,
     File,
     Workflow,
+    Service,
+    Capability,
 }
 
 impl AutocompleteKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Agent => "agent",
+            Self::Repository => "repository",
             Self::File => "file",
             Self::Workflow => "workflow",
+            Self::Service => "service",
+            Self::Capability => "capability",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Agent => "Agent",
+            Self::Repository => "Repository",
+            Self::File => "File",
+            Self::Workflow => "Workflow",
+            Self::Service => "Service",
+            Self::Capability => "Option",
         }
     }
 }
@@ -186,22 +211,245 @@ pub struct AutocompleteOptionView {
     pub highlighted: bool,
 }
 
-/// Render-ready agent option after filtering and keyboard highlighting.
+/// A prompt token the launcher understood, rendered as a removable chip under
+/// the prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentOptionView {
+pub struct MentionChipView {
+    pub kind: AutocompleteKind,
+    pub label: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Floating panel opened from the composer toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LauncherPanel {
+    Workspace,
+    Manager,
+    TaskOptions,
+    Agents,
+    Repository,
+    Branch,
+    Services,
+    ChatOptions,
+    Profile,
+}
+
+impl LauncherPanel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Manager => "manager",
+            Self::TaskOptions => "task-options",
+            Self::Agents => "agents",
+            Self::Repository => "repository",
+            Self::Branch => "branch",
+            Self::Services => "services",
+            Self::ChatOptions => "chat-options",
+            Self::Profile => "profile",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::TaskOptions | Self::ChatOptions | Self::Services => "",
+            Self::Workspace => "Workspace",
+            Self::Manager => "Manager model",
+            Self::Agents => "Agents",
+            Self::Repository => "Repository",
+            Self::Branch => "Branch",
+            Self::Profile => "Browser profile",
+        }
+    }
+}
+
+impl std::str::FromStr for LauncherPanel {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        [
+            Self::Workspace,
+            Self::Manager,
+            Self::TaskOptions,
+            Self::Agents,
+            Self::Repository,
+            Self::Branch,
+            Self::Services,
+            Self::ChatOptions,
+            Self::Profile,
+        ]
+        .into_iter()
+        .find(|panel| panel.as_str() == value)
+        .ok_or(())
+    }
+}
+
+/// How a panel row reacts to activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelRowKind {
+    /// Opens a nested picker.
+    Navigate,
+    /// Multi-select checkbox.
+    Check,
+    /// Single-select choice; activating it closes the picker.
+    Radio,
+    Switch,
+    /// Steps through a fixed set of values.
+    Cycle,
+    /// Numeric value adjusted with Left/Right.
+    Stepper,
+    /// Agent repeat count adjusted with Left/Right; Enter toggles 0/1.
+    Count,
+    Divider,
+}
+
+impl PanelRowKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Navigate => "navigate",
+            Self::Check => "check",
+            Self::Radio => "radio",
+            Self::Switch => "switch",
+            Self::Cycle => "cycle",
+            Self::Stepper => "stepper",
+            Self::Count => "count",
+            Self::Divider => "divider",
+        }
+    }
+}
+
+/// Render-ready panel row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelRowView {
     pub id: String,
-    pub name: String,
+    pub label: String,
+    pub value: String,
     pub detail: String,
-    pub selected_count: i32,
+    pub kind: PanelRowKind,
+    pub checked: bool,
+    pub enabled: bool,
+    /// `""`, `"warning"` or `"error"`.
+    pub tone: &'static str,
     pub highlighted: bool,
 }
 
-/// Render-ready selected-agent badge.
+impl PanelRowView {
+    fn new(id: impl Into<String>, label: impl Into<String>, kind: PanelRowKind) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            value: String::new(),
+            detail: String::new(),
+            kind,
+            checked: false,
+            enabled: true,
+            tone: "",
+            highlighted: false,
+        }
+    }
+
+    fn divider() -> Self {
+        Self::new("", "", PanelRowKind::Divider)
+    }
+
+    fn value(mut self, value: impl Into<String>) -> Self {
+        self.value = value.into();
+        self
+    }
+
+    fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
+    }
+
+    fn checked(mut self, checked: bool) -> Self {
+        self.checked = checked;
+        self
+    }
+
+    fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    fn tone(mut self, tone: &'static str) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    fn is_focusable(&self) -> bool {
+        self.kind != PanelRowKind::Divider
+    }
+}
+
+/// Model the workspace manager runs on.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectedAgentView {
+pub struct ManagerModelDefinition {
     pub id: String,
-    pub label: String,
-    pub count: i32,
+    pub name: String,
+    pub detail: String,
+}
+
+/// Web-chat capability addressed with `/name` in chat mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatCapability {
+    DeepResearch,
+    DeepThink,
+    Streaming,
+}
+
+impl ChatCapability {
+    const ALL: [Self; 3] = [Self::DeepResearch, Self::DeepThink, Self::Streaming];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::DeepResearch => "research",
+            Self::DeepThink => "think",
+            Self::Streaming => "stream",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DeepResearch => "Deep research",
+            Self::DeepThink => "Think harder",
+            Self::Streaming => "Stream answers",
+        }
+    }
+
+    fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::DeepResearch => &["research", "deep-research", "deepresearch"],
+            Self::DeepThink => &["think", "pro", "deep-think"],
+            Self::Streaming => &["stream", "streaming"],
+        }
+    }
+
+    fn supported_by(self, service: &ChatServiceDefinition) -> bool {
+        match self {
+            Self::DeepResearch => service.supports_deep_research,
+            Self::DeepThink => service.supports_deep_think,
+            Self::Streaming => service.supports_streaming,
+        }
+    }
+
+    fn from_alias(name: &str) -> Option<Self> {
+        let name = name.to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|capability| capability.aliases().contains(&name.as_str()))
+    }
+}
+
+/// Mention resolved against the active mode's catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedMention {
+    kind: AutocompleteKind,
+    id: String,
+    label: String,
+    count: u32,
+    start: usize,
+    end: usize,
 }
 
 /// Render-ready repository or branch selector option.
@@ -280,6 +528,13 @@ pub enum ChatServiceRunStatus {
 }
 
 impl ChatServiceRunStatus {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Completed => "Done",
+            Self::Failed => "Failed",
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Completed => "done",
@@ -310,7 +565,6 @@ pub struct ChatServiceOptionView {
     pub launch_wired: bool,
     pub status_label: String,
     pub status_tone: String,
-    pub highlighted: bool,
 }
 
 /// No-load local voice backend health metadata supplied by backend diagnostics.
@@ -395,13 +649,13 @@ pub enum DesktopAudioCaptureState {
 impl DesktopAudioCaptureState {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Idle => "idle",
-            Self::Active => "active",
-            Self::Processing => "processing",
-            Self::Transmitting => "transmitting",
-            Self::Sent => "sent",
-            Self::Cancelled => "cancelled",
-            Self::Failure => "failed",
+            Self::Idle => "Idle",
+            Self::Active => "Listening",
+            Self::Processing => "Transcribing",
+            Self::Transmitting => "Sending",
+            Self::Sent => "Sent",
+            Self::Cancelled => "Cancelled",
+            Self::Failure => "Failed",
         }
     }
 
@@ -549,8 +803,6 @@ pub struct AdvancedOptions {
     pub allow_web_search: bool,
     pub allow_network: bool,
     pub allow_containers: bool,
-    pub context_summary: String,
-    pub attachments: String,
 }
 
 impl Default for AdvancedOptions {
@@ -564,8 +816,6 @@ impl Default for AdvancedOptions {
             allow_web_search: false,
             allow_network: true,
             allow_containers: false,
-            context_summary: String::new(),
-            attachments: String::new(),
         }
     }
 }
@@ -744,9 +994,6 @@ pub struct LauncherViewModel {
     selected_chat_services: BTreeMap<String, bool>,
     chat_service_run_statuses: BTreeMap<String, ChatServiceRunStatus>,
     chat_launch_wired: bool,
-    agent_filter: String,
-    highlighted_agent: usize,
-    highlighted_chat_service: usize,
     selected_voice_backend_id: String,
     desktop_audio_mode: DesktopAudioCaptureMode,
     desktop_audio_state: DesktopAudioCaptureState,
@@ -757,13 +1004,19 @@ pub struct LauncherViewModel {
     selected_repo_id: String,
     selected_branch_id: String,
     selected_browser_profile_id: String,
+    workspace_label: String,
+    manager_models: Vec<ManagerModelDefinition>,
+    selected_manager_model_id: String,
+    prompt: String,
     active_autocomplete: Option<ActiveAutocomplete>,
+    panel_stack: Vec<LauncherPanel>,
+    panel_highlight: usize,
     submit_count: u64,
     last_submitted_prompt: Option<String>,
     advanced_options: AdvancedOptions,
     chat_options: ChatOptions,
-    advanced_options_visible: bool,
     launch_error: Option<String>,
+    launch_error_retryable: bool,
     launch_notice: Option<String>,
     launch_notice_tone: &'static str,
     submitting: bool,
@@ -771,11 +1024,13 @@ pub struct LauncherViewModel {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveAutocomplete {
-    kind: AutocompleteKind,
     token: PromptToken,
     token_text: String,
+    query: String,
     rows: Vec<AutocompleteCandidate>,
     selected: usize,
+    /// Repeat count for a highlighted agent row, adjusted with Left/Right.
+    count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -794,6 +1049,9 @@ struct AutocompleteCandidate {
     score: usize,
 }
 
+const MAX_AUTOCOMPLETE_ROWS: usize = 7;
+const MAX_AGENT_COUNT: i32 = 9;
+
 /// Result of handling Enter in the prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptEnterResult {
@@ -811,7 +1069,11 @@ impl LauncherViewModel {
             .ok()
             .and_then(|cwd| AutocompleteSnapshot::from_workspace_path(cwd).ok())
             .unwrap_or_else(Self::fixture_autocomplete_snapshot);
-        Self::fixture_with_autocomplete(autocomplete)
+        let mut model = Self::fixture_with_autocomplete(autocomplete);
+        if let Ok(cwd) = std::env::current_dir() {
+            model.workspace_label = tilde_path(&cwd);
+        }
+        model
     }
 
     fn fixture_with_autocomplete(autocomplete: AutocompleteSnapshot) -> Self {
@@ -887,6 +1149,7 @@ impl LauncherViewModel {
         );
         model.selected_chat_services.insert("chatgpt".to_owned(), true);
         model.selected_chat_services.insert("claude".to_owned(), true);
+        model.workspace_label = "~/ah/dev".to_owned();
         model
     }
 
@@ -944,6 +1207,7 @@ impl LauncherViewModel {
         let browser_profiles = default_browser_profiles();
         let selected_browser_profile_id =
             browser_profiles.first().map(|profile| profile.id.clone()).unwrap_or_default();
+        let selected_agents = default_agent_selection(&agents);
 
         Self {
             launcher_mode: LauncherMode::CodingTask,
@@ -953,13 +1217,10 @@ impl LauncherViewModel {
             chat_services,
             voice_backends,
             browser_profiles,
-            selected_agents: BTreeMap::new(),
+            selected_agents,
             selected_chat_services: BTreeMap::new(),
             chat_service_run_statuses: BTreeMap::new(),
             chat_launch_wired: false,
-            agent_filter: String::new(),
-            highlighted_agent: 0,
-            highlighted_chat_service: 0,
             selected_voice_backend_id,
             desktop_audio_mode: DesktopAudioCaptureMode::Off,
             desktop_audio_state: DesktopAudioCaptureState::Idle,
@@ -970,13 +1231,19 @@ impl LauncherViewModel {
             selected_repo_id,
             selected_branch_id,
             selected_browser_profile_id,
+            workspace_label: String::new(),
+            manager_models: default_manager_models(),
+            selected_manager_model_id: "claude-opus".to_owned(),
+            prompt: String::new(),
             active_autocomplete: None,
+            panel_stack: Vec::new(),
+            panel_highlight: 0,
             submit_count: 0,
             last_submitted_prompt: None,
             advanced_options: AdvancedOptions::default(),
             chat_options: ChatOptions::default(),
-            advanced_options_visible: false,
             launch_error: None,
+            launch_error_retryable: false,
             launch_notice: None,
             launch_notice_tone: "success",
             submitting: false,
@@ -990,6 +1257,8 @@ impl LauncherViewModel {
     pub fn set_launcher_mode(&mut self, mode: LauncherMode) {
         self.launcher_mode = mode;
         self.active_autocomplete = None;
+        self.panel_stack.clear();
+        self.panel_highlight = 0;
         self.launch_error = None;
         self.launch_notice = None;
     }
@@ -1000,15 +1269,12 @@ impl LauncherViewModel {
         self.chat_services = default_chat_services();
         self.voice_backends = default_voice_backends();
         self.browser_profiles = default_browser_profiles();
-        self.selected_agents.clear();
+        self.selected_agents = default_agent_selection(&self.agents);
         self.selected_chat_services.clear();
         self.selected_chat_services.insert("chatgpt".to_owned(), true);
         self.selected_chat_services.insert("claude".to_owned(), true);
         self.chat_service_run_statuses.clear();
         self.chat_launch_wired = false;
-        self.agent_filter.clear();
-        self.highlighted_agent = 0;
-        self.highlighted_chat_service = 0;
         self.selected_voice_backend_id = self
             .voice_backends
             .iter()
@@ -1035,7 +1301,10 @@ impl LauncherViewModel {
             .unwrap_or_default();
         self.advanced_options = AdvancedOptions::default();
         self.chat_options = ChatOptions::default();
-        self.advanced_options_visible = false;
+        self.selected_manager_model_id = "claude-opus".to_owned();
+        self.prompt.clear();
+        self.panel_stack.clear();
+        self.panel_highlight = 0;
         self.active_autocomplete = None;
         self.launch_error = None;
         self.launch_notice = None;
@@ -1120,44 +1389,22 @@ impl LauncherViewModel {
             .unwrap_or_default();
     }
 
-    pub fn set_agent_filter(&mut self, filter: impl Into<String>) {
-        self.agent_filter = filter.into();
-        self.highlighted_agent = 0;
-        self.clamp_highlight();
-    }
-
-    pub fn agent_filter(&self) -> &str {
-        &self.agent_filter
-    }
-
-    pub fn navigate_agent(&mut self, delta: i32) {
-        let len = self.filtered_agents().len();
-        if len == 0 {
-            self.highlighted_agent = 0;
-            return;
+    /// Set how many copies of an agent the default selection launches.
+    pub fn set_agent_count(&mut self, agent_id: &str, count: i32) -> bool {
+        if !self.agents.iter().any(|agent| agent.id == agent_id) {
+            return false;
         }
-
-        let current = self.highlighted_agent.min(len - 1) as i32;
-        self.highlighted_agent = (current + delta).clamp(0, len as i32 - 1) as usize;
-    }
-
-    pub fn add_highlighted_agent(&mut self) {
-        self.adjust_highlighted_agent_count(1);
-    }
-
-    pub fn adjust_highlighted_agent_count(&mut self, delta: i32) {
-        let Some(agent_id) =
-            self.filtered_agents().get(self.highlighted_agent).map(|agent| agent.id.clone())
-        else {
-            return;
-        };
-
-        let next = self.selected_agents.get(&agent_id).copied().unwrap_or(0) + delta;
-        if next <= 0 {
-            self.selected_agents.remove(&agent_id);
+        let count = count.clamp(0, MAX_AGENT_COUNT);
+        if count == 0 {
+            self.selected_agents.remove(agent_id);
         } else {
-            self.selected_agents.insert(agent_id, next);
+            self.selected_agents.insert(agent_id.to_owned(), count);
         }
+        true
+    }
+
+    pub fn agent_count(&self, agent_id: &str) -> i32 {
+        self.selected_agents.get(agent_id).copied().unwrap_or(0)
     }
 
     pub fn select_repo(&mut self, repo_id: &str) -> bool {
@@ -1265,26 +1512,6 @@ impl LauncherViewModel {
         true
     }
 
-    pub fn navigate_chat_service(&mut self, delta: i32) {
-        if self.chat_services.is_empty() {
-            self.highlighted_chat_service = 0;
-            return;
-        }
-        self.highlighted_chat_service = offset_index(
-            self.highlighted_chat_service,
-            delta,
-            self.chat_services.len(),
-        );
-    }
-
-    pub fn toggle_highlighted_chat_service(&mut self) -> bool {
-        let Some(service) = self.chat_services.get(self.highlighted_chat_service) else {
-            return false;
-        };
-        let service_id = service.id.clone();
-        self.toggle_chat_service(&service_id)
-    }
-
     pub fn select_browser_profile(&mut self, profile_id: &str) -> bool {
         if self.browser_profiles.iter().any(|profile| profile.id == profile_id) {
             self.selected_browser_profile_id = profile_id.to_owned();
@@ -1338,28 +1565,28 @@ impl LauncherViewModel {
     }
 
     pub fn chat_deep_research_supported(&self) -> bool {
-        self.selected_available_chat_services()
-            .iter()
-            .any(|service| service.supports_deep_research)
+        self.chat_capability_supported(ChatCapability::DeepResearch)
     }
 
     pub fn chat_deep_think_supported(&self) -> bool {
-        self.selected_available_chat_services()
-            .iter()
-            .any(|service| service.supports_deep_think)
+        self.chat_capability_supported(ChatCapability::DeepThink)
     }
 
     pub fn chat_streaming_supported(&self) -> bool {
-        self.selected_available_chat_services()
+        self.chat_capability_supported(ChatCapability::Streaming)
+    }
+
+    fn chat_capability_supported(&self, capability: ChatCapability) -> bool {
+        let mentions = self.resolve_mentions(&self.prompt);
+        self.effective_chat_services(&mentions)
             .iter()
-            .any(|service| service.supports_streaming)
+            .any(|service| capability.supported_by(service))
     }
 
     pub fn chat_service_options(&self) -> Vec<ChatServiceOptionView> {
         self.chat_services
             .iter()
-            .enumerate()
-            .map(|(index, service)| ChatServiceOptionView {
+            .map(|service| ChatServiceOptionView {
                 status_label: self
                     .chat_service_run_statuses
                     .get(&service.id)
@@ -1390,7 +1617,6 @@ impl LauncherViewModel {
                 supports_deep_think: service.supports_deep_think,
                 supports_streaming: service.supports_streaming,
                 launch_wired: self.chat_launch_wired,
-                highlighted: index == self.highlighted_chat_service,
             })
             .collect()
     }
@@ -1725,79 +1951,6 @@ impl LauncherViewModel {
             .collect()
     }
 
-    pub fn chat_fanout_summary(&self) -> String {
-        if !self.chat_service_run_statuses.is_empty() {
-            let completed = self
-                .chat_service_run_statuses
-                .values()
-                .filter(|status| **status == ChatServiceRunStatus::Completed)
-                .count();
-            let failed = self
-                .chat_service_run_statuses
-                .values()
-                .filter(|status| **status == ChatServiceRunStatus::Failed)
-                .count();
-            return format!("{completed} done / {failed} failed");
-        }
-
-        let selected_total =
-            self.selected_chat_services.values().filter(|selected| **selected).count();
-        let selected = self.selected_available_chat_services().len();
-        let available = self
-            .chat_services
-            .iter()
-            .filter(|service| service.availability == ChatServiceAvailability::Available)
-            .count();
-        if selected_total == 0 && available > 0 {
-            format!("0 selected / {available} ready")
-        } else if available == 0 {
-            "0 ready / sign in".to_owned()
-        } else if self.chat_launch_wired {
-            match selected {
-                0 => format!("0 selected / {available} ready"),
-                1 => "1 ready / launch".to_owned(),
-                count => format!("{count} ready / launch"),
-            }
-        } else {
-            match selected {
-                0 => format!("0 selected / {available} ready"),
-                1 => "1 selected / draft".to_owned(),
-                count => format!("{count} selected / draft"),
-            }
-        }
-    }
-
-    pub fn chat_capability_summary(&self) -> String {
-        let selected = self.selected_available_chat_services();
-        if selected.is_empty() {
-            return "Select at least one available service before submitting.".to_owned();
-        }
-
-        let prefix = if self.chat_launch_wired {
-            "Launch ready: browser adapter fanout is available."
-        } else {
-            "Draft only: browser adapter fanout is not wired yet."
-        };
-        format!(
-            "{prefix} Research: {}. Think/pro: {}. Streaming: {}.",
-            support_label(
-                self.chat_options.deep_research,
-                self.chat_deep_research_supported(),
-                self.chat_launch_wired
-            ),
-            support_label(
-                self.chat_options.deep_think,
-                self.chat_deep_think_supported(),
-                self.chat_launch_wired
-            ),
-            support_label(
-                self.chat_options.streaming,
-                self.chat_streaming_supported(),
-                self.chat_launch_wired
-            )
-        )
-    }
-
     pub fn request_submit(&mut self, prompt: impl Into<String>) {
         self.submit_count += 1;
         self.last_submitted_prompt = Some(prompt.into());
@@ -1813,18 +1966,6 @@ impl LauncherViewModel {
 
     pub fn advanced_options(&self) -> &AdvancedOptions {
         &self.advanced_options
-    }
-
-    pub fn advanced_options_visible(&self) -> bool {
-        self.advanced_options_visible
-    }
-
-    pub fn show_advanced_options(&mut self) {
-        self.advanced_options_visible = true;
-    }
-
-    pub fn hide_advanced_options(&mut self) {
-        self.advanced_options_visible = false;
     }
 
     pub fn cycle_split_mode(&mut self) {
@@ -1860,16 +2001,19 @@ impl LauncherViewModel {
         self.advanced_options.allow_containers = enabled;
     }
 
-    pub fn set_context_summary(&mut self, value: impl Into<String>) {
-        self.advanced_options.context_summary = value.into();
-    }
-
-    pub fn set_attachments(&mut self, value: impl Into<String>) {
-        self.advanced_options.attachments = value.into();
-    }
-
     pub fn launch_error(&self) -> Option<&str> {
         self.launch_error.as_deref()
+    }
+
+    /// Record a failure from the daemon or launch path that may succeed when
+    /// retried unchanged.
+    pub fn mark_launch_failed(&mut self, error: impl Into<String>) {
+        self.mark_submission_failed(error);
+        self.launch_error_retryable = true;
+    }
+
+    pub fn launch_error_retryable(&self) -> bool {
+        self.launch_error.is_some() && self.launch_error_retryable
     }
 
     pub fn launch_notice(&self) -> Option<&str> {
@@ -1898,8 +2042,11 @@ impl LauncherViewModel {
         self.launch_notice_tone = "success";
     }
 
+    /// Record a validation failure: the user has to change the prompt or
+    /// selection, so the launcher offers no retry.
     pub fn mark_submission_failed(&mut self, error: impl Into<String>) {
         self.submitting = false;
+        self.launch_error_retryable = false;
         self.launch_error = Some(error.into());
         self.launch_notice = None;
         self.launch_notice_tone = "success";
@@ -1926,16 +2073,21 @@ impl LauncherViewModel {
         &self,
         prompt: &str,
     ) -> Result<TaskLaunchParams, LaunchParamsValidationError> {
-        let description = prompt.trim();
+        let mentions = self.resolve_mentions(prompt);
+        let description = prompt_without_directives(prompt, &mentions);
+        let description = description.trim();
         if description.is_empty() {
             return Err(LaunchParamsValidationError::EmptyPrompt);
         }
 
-        let repo = self.selected_repo().ok_or(LaunchParamsValidationError::MissingRepository)?;
+        let repo = self
+            .effective_repo(&mentions)
+            .ok_or(LaunchParamsValidationError::MissingRepository)?;
         let repository = resolve_repository_detail(&repo.detail)
             .ok_or_else(|| LaunchParamsValidationError::InvalidRepository(repo.detail.clone()))?;
 
-        let branch = self.selected_branch().ok_or(LaunchParamsValidationError::MissingBranch)?;
+        let branch =
+            self.effective_branch(repo).ok_or(LaunchParamsValidationError::MissingBranch)?;
         if branch.validation_state == ValidationState::Invalid {
             return Err(LaunchParamsValidationError::InvalidBranch(
                 branch.name.clone(),
@@ -1950,7 +2102,7 @@ impl LauncherViewModel {
             return Err(LaunchParamsValidationError::MissingBranch);
         }
 
-        let models = self.selected_agent_choices()?;
+        let models = agent_choices(&self.effective_agent_counts(&mentions))?;
         if models.is_empty() {
             return Err(LaunchParamsValidationError::NoAgentsSelected);
         }
@@ -1958,16 +2110,6 @@ impl LauncherViewModel {
         let timeout_minutes = self.advanced_options.timeout_minutes;
         if !(1..=1440).contains(&timeout_minutes) {
             return Err(LaunchParamsValidationError::InvalidTimeout);
-        }
-
-        let mut labels = Vec::new();
-        let context_summary = self.advanced_options.context_summary.trim();
-        if !context_summary.is_empty() {
-            labels.push(("context_summary".to_owned(), context_summary.to_owned()));
-        }
-        let attachments = self.advanced_options.attachments.trim();
-        if !attachments.is_empty() {
-            labels.push(("attachments".to_owned(), attachments.to_owned()));
         }
 
         let mut builder = TaskLaunchParams::builder()
@@ -1999,9 +2141,6 @@ impl LauncherViewModel {
             }
         };
 
-        if !labels.is_empty() {
-            builder = builder.labels(labels);
-        }
         if let Some(title) = task_title(description) {
             builder = builder.title(title);
         }
@@ -2010,55 +2149,86 @@ impl LauncherViewModel {
     }
 
     pub fn validate_web_chat_submit(&self, prompt: &str) -> Result<(), String> {
-        if prompt.trim().is_empty() {
+        let mentions = self.resolve_mentions(prompt);
+        if prompt_without_directives(prompt, &mentions).trim().is_empty() {
             return Err("Prompt cannot be empty".to_owned());
         }
-        if self.selected_available_chat_services().is_empty() {
+        let services = self.effective_chat_services(&mentions);
+        if let Some(service) = services
+            .iter()
+            .find(|service| service.availability != ChatServiceAvailability::Available)
+        {
+            return Err(format!(
+                "{} is not ready: {}",
+                service.name,
+                chat_service_status_text(service.availability).to_lowercase()
+            ));
+        }
+        if services.is_empty() {
             return Err("Select at least one available web chat service".to_owned());
+        }
+        for capability in ChatCapability::ALL {
+            let requested = mentions.iter().any(|mention| {
+                mention.kind == AutocompleteKind::Capability && mention.id == capability.id()
+            });
+            if requested && !services.iter().any(|service| capability.supported_by(service)) {
+                return Err(format!(
+                    "{} is not supported by the selected services",
+                    capability.label()
+                ));
+            }
         }
         Ok(())
     }
 
+    /// Text sent to the agent or service: agent, repository, service and
+    /// capability mentions are launch options, so they are removed. File and
+    /// workflow references stay in the prompt.
+    pub fn prompt_for_submission(&self, prompt: &str) -> String {
+        prompt_without_directives(prompt, &self.resolve_mentions(prompt))
+    }
+
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    /// Record the current prompt text and refresh autocomplete for a cursor at
+    /// the end of the text.
     pub fn update_prompt_autocomplete(&mut self, prompt: &str) {
         self.update_prompt_autocomplete_at(prompt, prompt.len());
     }
 
     pub fn update_prompt_autocomplete_at(&mut self, prompt: &str, cursor: usize) {
+        self.prompt = prompt.to_owned();
         let cursor = cursor.min(prompt.len());
         let Some(token) = active_prompt_token(prompt, cursor) else {
             self.active_autocomplete = None;
             return;
         };
 
-        let kind = match token.trigger {
-            '@' => AutocompleteKind::File,
-            '/' => AutocompleteKind::Workflow,
-            _ => {
-                self.active_autocomplete = None;
-                return;
-            }
-        };
-
         let query = prompt[token.start + token.trigger.len_utf8()..token.end].to_owned();
         let token_text = prompt[token.start..token.end].to_owned();
-        let rows = self.autocomplete_candidates(kind, &query);
-        if rows.is_empty() {
+        let rows = self.autocomplete_candidates(token.trigger, &query);
+        // A token that already names a completion is finished: Enter submits
+        // instead of re-accepting it.
+        if rows.is_empty() || rows.iter().any(|row| row.replacement == token_text) {
             self.active_autocomplete = None;
             return;
         }
 
-        let selected = self
+        let previous = self
             .active_autocomplete
             .as_ref()
-            .filter(|active| active.kind == kind)
-            .map(|active| active.selected.min(rows.len() - 1))
-            .unwrap_or(0);
+            .filter(|active| active.token.start == token.start && query.starts_with(&active.query));
+        let selected = previous.map(|active| active.selected.min(rows.len() - 1)).unwrap_or(0);
+        let count = previous.map(|active| active.count).unwrap_or(1);
         self.active_autocomplete = Some(ActiveAutocomplete {
-            kind,
             token,
             token_text,
+            query,
             rows,
             selected,
+            count,
         });
     }
 
@@ -2074,12 +2244,23 @@ impl LauncherViewModel {
                     .rows
                     .iter()
                     .enumerate()
-                    .map(|(index, candidate)| AutocompleteOptionView {
-                        label: candidate.label.clone(),
-                        detail: candidate.detail.clone(),
-                        replacement: candidate.replacement.clone(),
-                        kind: candidate.kind,
-                        highlighted: index == active.selected,
+                    .map(|(index, candidate)| {
+                        let highlighted = index == active.selected;
+                        let label = if highlighted
+                            && candidate.kind == AutocompleteKind::Agent
+                            && active.count > 1
+                        {
+                            format!("{} ×{}", candidate.label, active.count)
+                        } else {
+                            candidate.label.clone()
+                        };
+                        AutocompleteOptionView {
+                            label,
+                            detail: candidate.detail.clone(),
+                            replacement: candidate.replacement.clone(),
+                            kind: candidate.kind,
+                            highlighted,
+                        }
                     })
                     .collect()
             })
@@ -2110,16 +2291,51 @@ impl LauncherViewModel {
             return;
         }
         let current = active.selected.min(active.rows.len() - 1) as i32;
-        active.selected = (current + delta).clamp(0, active.rows.len() as i32 - 1) as usize;
+        let next = (current + delta).clamp(0, active.rows.len() as i32 - 1) as usize;
+        if next != active.selected {
+            active.selected = next;
+            active.count = 1;
+        }
+    }
+
+    /// Change the repeat count of a highlighted agent row. Returns false when
+    /// the highlighted row is not an agent, so the key can keep its default
+    /// meaning.
+    pub fn adjust_autocomplete_count(&mut self, delta: i32) -> bool {
+        let Some(active) = &mut self.active_autocomplete else {
+            return false;
+        };
+        if active.rows.get(active.selected).map(|row| row.kind) != Some(AutocompleteKind::Agent) {
+            return false;
+        }
+        active.count = (active.count as i32 + delta).clamp(1, MAX_AGENT_COUNT) as u32;
+        true
+    }
+
+    pub fn select_autocomplete_row(&mut self, index: usize) {
+        if let Some(active) = &mut self.active_autocomplete {
+            if index < active.rows.len() && index != active.selected {
+                active.selected = index;
+                active.count = 1;
+            }
+        }
     }
 
     pub fn accept_autocomplete(&mut self, prompt: &str) -> Option<String> {
         let active = self.active_autocomplete.take()?;
         let candidate = active.rows.get(active.selected)?;
+        let mut replacement = candidate.replacement.clone();
+        if candidate.kind == AutocompleteKind::Agent && active.count > 1 {
+            replacement.push_str(&format!("*{}", active.count));
+        }
+        if active.token.end == prompt.len() {
+            replacement.push(' ');
+        }
         let mut next = String::new();
         next.push_str(&prompt[..active.token.start]);
-        next.push_str(&candidate.replacement);
+        next.push_str(&replacement);
         next.push_str(&prompt[active.token.end..]);
+        self.prompt = next.clone();
         Some(next)
     }
 
@@ -2136,42 +2352,509 @@ impl LauncherViewModel {
         }
     }
 
-    pub fn agent_options(&self) -> Vec<AgentOptionView> {
-        self.filtered_agents()
+    /// Prompt tokens the launcher understood, in prompt order.
+    pub fn mention_chips(&self) -> Vec<MentionChipView> {
+        self.resolve_mentions(&self.prompt)
             .into_iter()
-            .enumerate()
-            .map(|(index, agent)| AgentOptionView {
-                id: agent.id.clone(),
-                name: agent.name.clone(),
-                detail: format!("{} / {}", agent.provider, agent.version),
-                selected_count: self.selected_agents.get(&agent.id).copied().unwrap_or(0),
-                highlighted: index == self.highlighted_agent,
+            .map(|mention| MentionChipView {
+                kind: mention.kind,
+                label: mention.label,
+                start: mention.start,
+                end: mention.end,
             })
             .collect()
     }
 
-    pub fn selected_agent_badges(&self) -> Vec<SelectedAgentView> {
-        self.agents
+    /// Remove one mention chip's token from the prompt and return the new text.
+    pub fn remove_mention(&mut self, index: usize) -> Option<String> {
+        let chip = self.mention_chips().into_iter().nth(index)?;
+        let prompt = &self.prompt;
+        let mut end = chip.end;
+        let mut start = chip.start;
+        let rest = &prompt[end..];
+        let trailing = rest.len() - rest.trim_start_matches([',', ' ']).len();
+        if trailing > 0 {
+            end += trailing;
+        } else {
+            let before = &prompt[..start];
+            start = before.trim_end_matches(' ').len();
+        }
+        let next = format!("{}{}", &prompt[..start], &prompt[end..]);
+        self.prompt = next.clone();
+        self.active_autocomplete = None;
+        Some(next)
+    }
+
+    /// Effective agent selection rendered in the toolbar, and whether it comes
+    /// from `@agent` mentions in the prompt.
+    pub fn agent_summary(&self) -> (String, bool) {
+        let mentions = self.resolve_mentions(&self.prompt);
+        let from_prompt = mentions.iter().any(|mention| mention.kind == AutocompleteKind::Agent);
+        let counts = self.effective_agent_counts(&mentions);
+        let label = if counts.is_empty() {
+            "No agent".to_owned()
+        } else {
+            counts
+                .iter()
+                .map(|(agent, count)| counted_label(&agent.name, *count))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        (label, from_prompt)
+    }
+
+    /// Effective service selection rendered in the toolbar, and whether it
+    /// comes from `@service` mentions in the prompt.
+    pub fn service_summary(&self) -> (String, bool) {
+        let mentions = self.resolve_mentions(&self.prompt);
+        let from_prompt = mentions.iter().any(|mention| mention.kind == AutocompleteKind::Service);
+        let services = self.effective_chat_services(&mentions);
+        let label = if services.is_empty() {
+            "No service".to_owned()
+        } else {
+            services
+                .iter()
+                .map(|service| service.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        (label, from_prompt)
+    }
+
+    /// Workspace whose manager receives task-mode prompts.
+    pub fn workspace_label(&self) -> &str {
+        &self.workspace_label
+    }
+
+    pub fn manager_model_label(&self) -> String {
+        self.manager_models
             .iter()
-            .filter_map(|agent| {
-                self.selected_agents.get(&agent.id).copied().filter(|count| *count > 0).map(
-                    |count| SelectedAgentView {
-                        id: agent.id.clone(),
-                        label: agent.name.clone(),
-                        count,
-                    },
-                )
-            })
-            .collect()
+            .find(|model| model.id == self.selected_manager_model_id)
+            .map(|model| model.name.clone())
+            .unwrap_or_default()
     }
 
-    pub fn selected_agent_summary(&self) -> String {
-        let selected =
-            self.selected_agents.values().copied().filter(|count| *count > 0).sum::<i32>();
-        match selected {
-            0 => "0 selected".to_owned(),
-            1 => "1 selected".to_owned(),
-            count => format!("{count} selected"),
+    pub fn selected_manager_model_id(&self) -> &str {
+        &self.selected_manager_model_id
+    }
+
+    pub fn select_manager_model(&mut self, model_id: &str) -> bool {
+        if self.manager_models.iter().any(|model| model.id == model_id) {
+            self.selected_manager_model_id = model_id.to_owned();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn profile_label(&self) -> String {
+        self.browser_profiles
+            .iter()
+            .find(|profile| profile.id == self.selected_browser_profile_id)
+            .map(|profile| profile.name.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn panel(&self) -> Option<LauncherPanel> {
+        self.panel_stack.last().copied()
+    }
+
+    /// Open a toolbar panel, or close it when it is already the open one.
+    pub fn toggle_panel(&mut self, panel: LauncherPanel) {
+        if self.panel_stack.len() == 1 && self.panel() == Some(panel) {
+            self.close_panel();
+        } else {
+            self.panel_stack = vec![panel];
+            self.panel_highlight = self.initial_panel_highlight();
+        }
+        self.active_autocomplete = None;
+    }
+
+    pub fn close_panel(&mut self) {
+        self.panel_stack.clear();
+        self.panel_highlight = 0;
+    }
+
+    pub fn panel_back(&mut self) {
+        self.panel_stack.pop();
+        self.panel_highlight = self.initial_panel_highlight();
+    }
+
+    pub fn panel_title(&self) -> &'static str {
+        self.panel().map(LauncherPanel::title).unwrap_or_default()
+    }
+
+    pub fn panel_can_go_back(&self) -> bool {
+        self.panel_stack.len() > 1
+    }
+
+    pub fn panel_footer(&self) -> &'static str {
+        match self.panel() {
+            Some(LauncherPanel::TaskOptions) => "@mentions in the prompt override these defaults.",
+            Some(LauncherPanel::Agents) => {
+                "Type @agent to pick agents for one task; @agent*3 runs three copies."
+            }
+            Some(LauncherPanel::Services) => {
+                "Type @service and /research in the prompt to choose per message."
+            }
+            _ => "",
+        }
+    }
+
+    pub fn panel_rows(&self) -> Vec<PanelRowView> {
+        let Some(panel) = self.panel() else {
+            return Vec::new();
+        };
+        let mut rows = self.panel_rows_for(panel);
+        if let Some(row) = rows.get_mut(self.panel_highlight) {
+            row.highlighted = row.is_focusable();
+        }
+        rows
+    }
+
+    pub fn navigate_panel(&mut self, delta: i32) {
+        let rows = self.panel().map(|panel| self.panel_rows_for(panel)).unwrap_or_default();
+        if rows.is_empty() {
+            return;
+        }
+        let step = if delta < 0 { -1 } else { 1 };
+        let mut index = self.panel_highlight as i32;
+        for _ in 0..delta.unsigned_abs() {
+            let mut next = index + step;
+            while (0..rows.len() as i32).contains(&next) && !rows[next as usize].is_focusable() {
+                next += step;
+            }
+            if !(0..rows.len() as i32).contains(&next) {
+                break;
+            }
+            index = next;
+        }
+        self.panel_highlight = index as usize;
+    }
+
+    pub fn activate_highlighted_panel_row(&mut self) {
+        if let Some(row) = self.panel_rows().into_iter().nth(self.panel_highlight) {
+            self.activate_panel_row(&row.id);
+        }
+    }
+
+    pub fn adjust_highlighted_panel_row(&mut self, delta: i32) {
+        if let Some(row) = self.panel_rows().into_iter().nth(self.panel_highlight) {
+            self.adjust_panel_row(&row.id, delta);
+        }
+    }
+
+    /// Activate a panel row by click or Enter.
+    pub fn activate_panel_row(&mut self, id: &str) {
+        let Some(panel) = self.panel() else {
+            return;
+        };
+        let rows = self.panel_rows_for(panel);
+        let Some(index) = rows.iter().position(|row| row.id == id) else {
+            return;
+        };
+        if !rows[index].enabled {
+            return;
+        }
+        self.panel_highlight = index;
+
+        if let Some(agent_id) = id.strip_prefix("agent:") {
+            let count = if self.agent_count(agent_id) > 0 { 0 } else { 1 };
+            self.set_agent_count(agent_id, count);
+        } else if let Some(repo_id) = id.strip_prefix("repo:") {
+            self.select_repo(repo_id);
+            self.finish_picker();
+        } else if let Some(branch_id) = id.strip_prefix("branch:") {
+            self.select_branch(branch_id);
+            self.finish_picker();
+        } else if id.strip_prefix("workspace:").is_some() {
+            // TODO(workspace-switching): the launcher only knows the
+            // workspace it was started in. Enumerate the user's workspaces
+            // (specs/Workspaces.md) and route task-mode prompts to the chosen
+            // workspace's manager (specs/Manager-Agent.md, one manager per
+            // workspace).
+            self.finish_picker();
+        } else if let Some(model_id) = id.strip_prefix("manager:") {
+            self.select_manager_model(model_id);
+            self.finish_picker();
+        } else if let Some(profile_id) = id.strip_prefix("profile:") {
+            self.select_browser_profile(profile_id);
+            self.finish_picker();
+        } else if let Some(service_id) = id.strip_prefix("service:") {
+            self.toggle_chat_service(service_id);
+        } else if let Some(capability) = id.strip_prefix("capability:") {
+            match capability {
+                "research" => self.chat_options.deep_research = !self.chat_options.deep_research,
+                "think" => self.chat_options.deep_think = !self.chat_options.deep_think,
+                "stream" => self.chat_options.streaming = !self.chat_options.streaming,
+                _ => {}
+            }
+        } else {
+            match id {
+                "repository" => self.push_panel(LauncherPanel::Repository),
+                "branch" => self.push_panel(LauncherPanel::Branch),
+                "agents" => self.push_panel(LauncherPanel::Agents),
+                "profile" => self.push_panel(LauncherPanel::Profile),
+                "record" => self.advanced_options.record_mode = !self.advanced_options.record_mode,
+                "web-search" => {
+                    self.advanced_options.allow_web_search = !self.advanced_options.allow_web_search
+                }
+                "network" => {
+                    self.advanced_options.allow_network = !self.advanced_options.allow_network
+                }
+                "containers" => {
+                    self.advanced_options.allow_containers = !self.advanced_options.allow_containers
+                }
+                _ => self.adjust_panel_row(id, 1),
+            }
+        }
+    }
+
+    /// Adjust a panel row with Left/Right: steppers and agent counts change by
+    /// one step, cycles move to the next or previous value, switches turn on
+    /// or off and navigation rows open on Right.
+    pub fn adjust_panel_row(&mut self, id: &str, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(agent_id) = id.strip_prefix("agent:") {
+            let count = self.agent_count(agent_id) + delta.signum();
+            self.set_agent_count(agent_id, count);
+            return;
+        }
+        let forward = delta > 0;
+        match id {
+            "timeout" => self.adjust_timeout_minutes(15 * delta.signum()),
+            "chat-timeout" => self.adjust_chat_timeout_minutes(15 * delta.signum()),
+            "split" => cycle_n(forward, 4, || self.cycle_split_mode()),
+            "working-copy" => cycle_n(forward, 4, || self.cycle_workspace_mode()),
+            "delivery" => cycle_n(forward, 2, || self.cycle_delivery()),
+            "results" => cycle_n(forward, 3, || self.cycle_chat_result_handling()),
+            "record" => self.advanced_options.record_mode = forward,
+            "web-search" => self.advanced_options.allow_web_search = forward,
+            "network" => self.advanced_options.allow_network = forward,
+            "containers" => self.advanced_options.allow_containers = forward,
+            "capability:research" => self.chat_options.deep_research = forward,
+            "capability:think" => self.chat_options.deep_think = forward,
+            "capability:stream" => self.chat_options.streaming = forward,
+            "repository" | "branch" | "agents" | "profile" if forward => {
+                self.activate_panel_row(id)
+            }
+            _ => {}
+        }
+    }
+
+    fn push_panel(&mut self, panel: LauncherPanel) {
+        self.panel_stack.push(panel);
+        self.panel_highlight = self.initial_panel_highlight();
+    }
+
+    fn finish_picker(&mut self) {
+        if self.panel_stack.len() > 1 {
+            self.panel_back();
+        } else {
+            self.close_panel();
+        }
+    }
+
+    fn initial_panel_highlight(&self) -> usize {
+        let rows = self.panel().map(|panel| self.panel_rows_for(panel)).unwrap_or_default();
+        rows.iter()
+            .position(|row| row.kind == PanelRowKind::Radio && row.checked)
+            .or_else(|| rows.iter().position(PanelRowView::is_focusable))
+            .unwrap_or(0)
+    }
+
+    fn panel_rows_for(&self, panel: LauncherPanel) -> Vec<PanelRowView> {
+        let mentions = self.resolve_mentions(&self.prompt);
+        match panel {
+            LauncherPanel::Workspace => vec![
+                PanelRowView::new(
+                    format!("workspace:{}", self.workspace_label),
+                    &self.workspace_label,
+                    PanelRowKind::Radio,
+                )
+                .detail("Current workspace")
+                .checked(true),
+            ],
+            LauncherPanel::Manager => self
+                .manager_models
+                .iter()
+                .map(|model| {
+                    PanelRowView::new(
+                        format!("manager:{}", model.id),
+                        &model.name,
+                        PanelRowKind::Radio,
+                    )
+                    .detail(&model.detail)
+                    .checked(model.id == self.selected_manager_model_id)
+                })
+                .collect(),
+            LauncherPanel::TaskOptions => {
+                let repo = self.effective_repo(&mentions);
+                let branch = repo.and_then(|repo| self.effective_branch(repo));
+                let options = &self.advanced_options;
+                vec![
+                    PanelRowView::new("repository", "Repository", PanelRowKind::Navigate)
+                        .value(repo.map(|repo| repo.name.clone()).unwrap_or_default()),
+                    PanelRowView::new("branch", "Branch", PanelRowKind::Navigate)
+                        .value(branch.map(|branch| branch.name.clone()).unwrap_or_default()),
+                    PanelRowView::new("agents", "Agents", PanelRowKind::Navigate)
+                        .value(self.agent_summary().0),
+                    PanelRowView::divider(),
+                    PanelRowView::new("split", "Opens in", PanelRowKind::Cycle)
+                        .value(options.split_mode.label()),
+                    PanelRowView::new("working-copy", "Working copy", PanelRowKind::Cycle)
+                        .value(options.workspace_mode.label()),
+                    PanelRowView::new("delivery", "Delivery", PanelRowKind::Cycle)
+                        .value(options.delivery.label()),
+                    PanelRowView::new("timeout", "Timeout", PanelRowKind::Stepper)
+                        .value(format!("{} min", options.timeout_minutes)),
+                    PanelRowView::divider(),
+                    PanelRowView::new("record", "Record session", PanelRowKind::Switch)
+                        .checked(options.record_mode),
+                    PanelRowView::new("web-search", "Web search", PanelRowKind::Switch)
+                        .checked(options.allow_web_search),
+                    PanelRowView::new("network", "Network access", PanelRowKind::Switch)
+                        .checked(options.allow_network),
+                    PanelRowView::new("containers", "Containers", PanelRowKind::Switch)
+                        .checked(options.allow_containers),
+                ]
+            }
+            LauncherPanel::Agents => self
+                .agents
+                .iter()
+                .map(|agent| {
+                    let count = self.agent_count(&agent.id);
+                    PanelRowView::new(
+                        format!("agent:{}", agent.id),
+                        &agent.name,
+                        PanelRowKind::Count,
+                    )
+                    .detail(format!("@{} · {}", agent_aliases(agent)[0], agent.provider))
+                    .value(if count > 0 {
+                        format!("×{count}")
+                    } else {
+                        String::new()
+                    })
+                    .checked(count > 0)
+                })
+                .collect(),
+            LauncherPanel::Repository => self
+                .repos
+                .iter()
+                .map(|repo| {
+                    let tone = if repo_validation_state(repo) == ValidationState::Invalid {
+                        "error"
+                    } else {
+                        ""
+                    };
+                    PanelRowView::new(format!("repo:{}", repo.id), &repo.name, PanelRowKind::Radio)
+                        .detail(display_repository_detail(&repo.detail))
+                        .checked(repo.id == self.selected_repo_id)
+                        .tone(tone)
+                })
+                .collect(),
+            LauncherPanel::Branch => self
+                .selected_repo()
+                .map(|repo| {
+                    repo.branches
+                        .iter()
+                        .map(|branch| {
+                            let tone = if branch.validation_state == ValidationState::Invalid {
+                                "error"
+                            } else {
+                                ""
+                            };
+                            PanelRowView::new(
+                                format!("branch:{}", branch.id),
+                                &branch.name,
+                                PanelRowKind::Radio,
+                            )
+                            .detail(&branch.detail)
+                            .checked(branch.id == self.selected_branch_id)
+                            .tone(tone)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            LauncherPanel::Services => {
+                let mut rows = self
+                    .chat_services
+                    .iter()
+                    .map(|service| {
+                        let status = self
+                            .chat_service_run_statuses
+                            .get(&service.id)
+                            .map(|status| status.text())
+                            .unwrap_or_else(|| chat_service_status_text(service.availability));
+                        let tone = match (
+                            self.chat_service_run_statuses.get(&service.id),
+                            service.availability,
+                        ) {
+                            (Some(ChatServiceRunStatus::Failed), _) => "error",
+                            (_, ChatServiceAvailability::AuthNeeded) => "warning",
+                            _ => "",
+                        };
+                        PanelRowView::new(
+                            format!("service:{}", service.id),
+                            &service.name,
+                            PanelRowKind::Check,
+                        )
+                        .value(status)
+                        .checked(
+                            self.selected_chat_services.get(&service.id).copied().unwrap_or(false),
+                        )
+                        .enabled(service.availability == ChatServiceAvailability::Available)
+                        .tone(tone)
+                    })
+                    .collect::<Vec<_>>();
+                rows.push(PanelRowView::divider());
+                let services = self.effective_chat_services(&mentions);
+                for capability in ChatCapability::ALL {
+                    let supported = services.iter().any(|service| capability.supported_by(service));
+                    let mut row = PanelRowView::new(
+                        format!("capability:{}", capability.id()),
+                        capability.label(),
+                        PanelRowKind::Switch,
+                    )
+                    .checked(supported && self.chat_capability_enabled(capability, &mentions))
+                    .enabled(supported);
+                    if !supported {
+                        row = row.value("Not supported");
+                    }
+                    rows.push(row);
+                }
+                rows
+            }
+            LauncherPanel::ChatOptions => {
+                let mut rows = vec![
+                    PanelRowView::new("profile", "Browser profile", PanelRowKind::Navigate)
+                        .value(self.profile_label()),
+                    PanelRowView::new("chat-timeout", "Timeout", PanelRowKind::Stepper)
+                        .value(format!("{} min", self.chat_options.timeout_minutes)),
+                ];
+                if self.chat_launch_wired {
+                    rows.push(
+                        PanelRowView::new("results", "Results", PanelRowKind::Cycle)
+                            .value(self.chat_options.result_handling.label()),
+                    );
+                }
+                rows
+            }
+            LauncherPanel::Profile => self
+                .browser_profiles
+                .iter()
+                .map(|profile| {
+                    PanelRowView::new(
+                        format!("profile:{}", profile.id),
+                        &profile.name,
+                        PanelRowKind::Radio,
+                    )
+                    .detail(&profile.detail)
+                    .checked(profile.id == self.selected_browser_profile_id)
+                })
+                .collect(),
         }
     }
 
@@ -2215,109 +2898,376 @@ impl LauncherViewModel {
         })
     }
 
-    fn selected_agent_choices(&self) -> Result<Vec<AgentChoice>, LaunchParamsValidationError> {
+    fn effective_repo(&self, mentions: &[ResolvedMention]) -> Option<&RepoDefinition> {
+        mentions
+            .iter()
+            .rev()
+            .find(|mention| mention.kind == AutocompleteKind::Repository)
+            .and_then(|mention| self.repos.iter().find(|repo| repo.id == mention.id))
+            .or_else(|| self.selected_repo())
+    }
+
+    fn effective_branch<'a>(&'a self, repo: &'a RepoDefinition) -> Option<&'a BranchDefinition> {
+        if repo.id == self.selected_repo_id {
+            self.selected_branch()
+        } else {
+            repo.branches.first()
+        }
+    }
+
+    fn effective_agent_counts(&self, mentions: &[ResolvedMention]) -> Vec<(&AgentDefinition, i32)> {
+        let mut mentioned = BTreeMap::<&str, i32>::new();
+        for mention in mentions.iter().filter(|mention| mention.kind == AutocompleteKind::Agent) {
+            *mentioned.entry(mention.id.as_str()).or_default() += mention.count as i32;
+        }
+        let counts = if mentioned.is_empty() {
+            &self
+                .selected_agents
+                .iter()
+                .map(|(id, count)| (id.as_str(), *count))
+                .collect::<BTreeMap<_, _>>()
+        } else {
+            &mentioned
+        };
         self.agents
             .iter()
             .filter_map(|agent| {
-                self.selected_agents
-                    .get(&agent.id)
+                counts
+                    .get(agent.id.as_str())
                     .copied()
                     .filter(|count| *count > 0)
-                    .map(|count| (agent, count))
-            })
-            .map(|(agent, count)| {
-                let software = agent_software_for_id(&agent.id)
-                    .ok_or_else(|| LaunchParamsValidationError::InvalidAgent(agent.id.clone()))?;
-                Ok(AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software,
-                        version: agent.version.clone(),
-                    },
-                    model: agent.id.clone(),
-                    count: count as usize,
-                    settings: BTreeMap::new().into_iter().collect(),
-                    display_name: Some(agent.name.clone()),
-                    acp_stdio_launch_command: None,
-                    tier: None,
-                })
+                    .map(|count| (agent, count.min(MAX_AGENT_COUNT)))
             })
             .collect()
     }
 
-    fn autocomplete_candidates(
-        &self,
-        kind: AutocompleteKind,
-        query: &str,
-    ) -> Vec<AutocompleteCandidate> {
-        let mut candidates = match kind {
-            AutocompleteKind::File => self
-                .autocomplete
-                .files
-                .iter()
-                .filter_map(|file| {
-                    fuzzy_score(query, &[&file.path]).map(|score| AutocompleteCandidate {
-                        label: file.path.clone(),
-                        detail: file.detail.clone(),
-                        replacement: format!("@{}", file.path),
-                        kind,
-                        score,
-                    })
-                })
-                .collect::<Vec<_>>(),
-            AutocompleteKind::Workflow => self
-                .autocomplete
-                .workflows
-                .iter()
-                .filter_map(|workflow| {
-                    fuzzy_score(query, &[&workflow.name, &workflow.detail]).map(|score| {
-                        AutocompleteCandidate {
-                            label: workflow.name.clone(),
-                            detail: workflow.detail.clone(),
-                            replacement: format!("/{}", workflow.name),
-                            kind,
-                            score,
-                        }
-                    })
-                })
-                .collect::<Vec<_>>(),
-        };
-
-        candidates.sort_by(|left, right| {
-            left.score.cmp(&right.score).then_with(|| left.label.cmp(&right.label))
-        });
-        candidates.truncate(6);
-        candidates
-    }
-
-    fn filtered_agents(&self) -> Vec<&AgentDefinition> {
-        self.agents
+    fn effective_chat_services(&self, mentions: &[ResolvedMention]) -> Vec<&ChatServiceDefinition> {
+        let mentioned = mentions
             .iter()
-            .filter(|agent| {
-                fuzzy_match(
-                    &self.agent_filter,
-                    &[&agent.id, &agent.name, &agent.provider, &agent.version],
-                )
-            })
-            .collect()
-    }
-
-    fn selected_available_chat_services(&self) -> Vec<&ChatServiceDefinition> {
+            .filter(|mention| mention.kind == AutocompleteKind::Service)
+            .map(|mention| mention.id.as_str())
+            .collect::<Vec<_>>();
         self.chat_services
             .iter()
             .filter(|service| {
-                self.selected_chat_services.get(&service.id).copied().unwrap_or(false)
-                    && service.availability == ChatServiceAvailability::Available
+                if mentioned.is_empty() {
+                    self.selected_chat_services.get(&service.id).copied().unwrap_or(false)
+                        && service.availability == ChatServiceAvailability::Available
+                } else {
+                    mentioned.contains(&service.id.as_str())
+                }
             })
             .collect()
     }
 
-    fn clamp_highlight(&mut self) {
-        let len = self.filtered_agents().len();
-        if len == 0 {
-            self.highlighted_agent = 0;
-        } else if self.highlighted_agent >= len {
-            self.highlighted_agent = len - 1;
+    fn chat_capability_enabled(
+        &self,
+        capability: ChatCapability,
+        mentions: &[ResolvedMention],
+    ) -> bool {
+        let configured = match capability {
+            ChatCapability::DeepResearch => self.chat_options.deep_research,
+            ChatCapability::DeepThink => self.chat_options.deep_think,
+            ChatCapability::Streaming => self.chat_options.streaming,
+        };
+        configured
+            || mentions.iter().any(|mention| {
+                mention.kind == AutocompleteKind::Capability && mention.id == capability.id()
+            })
+    }
+
+    fn resolve_mentions(&self, prompt: &str) -> Vec<ResolvedMention> {
+        scan_sigil_tokens(prompt)
+            .into_iter()
+            .filter_map(|token| self.resolve_token(&token))
+            .collect()
+    }
+
+    fn resolve_token(&self, token: &SigilToken) -> Option<ResolvedMention> {
+        let name = token.name.to_ascii_lowercase();
+        let resolved = |kind, id: &str, label: String| ResolvedMention {
+            kind,
+            id: id.to_owned(),
+            label,
+            count: token.count,
+            start: token.start,
+            end: token.end,
+        };
+        match (self.launcher_mode, token.sigil) {
+            (LauncherMode::CodingTask, '@') => {
+                if let Some(agent) =
+                    self.agents.iter().find(|agent| agent_aliases(agent).contains(&name))
+                {
+                    return Some(resolved(
+                        AutocompleteKind::Agent,
+                        &agent.id,
+                        counted_label(&agent.name, token.count as i32),
+                    ));
+                }
+                if let Some(repo) = self.repos.iter().find(|repo| {
+                    repo.id.eq_ignore_ascii_case(&name) || repo.name.eq_ignore_ascii_case(&name)
+                }) {
+                    return Some(resolved(
+                        AutocompleteKind::Repository,
+                        &repo.id,
+                        repo.name.clone(),
+                    ));
+                }
+                self.autocomplete.files.iter().find(|file| file.path == token.name).map(|file| {
+                    let basename = file.path.rsplit('/').next().unwrap_or(&file.path).to_owned();
+                    resolved(AutocompleteKind::File, &file.path, basename)
+                })
+            }
+            (LauncherMode::CodingTask, '/') => self
+                .autocomplete
+                .workflows
+                .iter()
+                .find(|workflow| workflow.name == token.name)
+                .map(|workflow| {
+                    resolved(
+                        AutocompleteKind::Workflow,
+                        &workflow.name,
+                        format!("/{}", workflow.name),
+                    )
+                }),
+            (LauncherMode::WebChat, '@') => self
+                .chat_services
+                .iter()
+                .find(|service| service.id == name || service.name.eq_ignore_ascii_case(&name))
+                .map(|service| {
+                    resolved(AutocompleteKind::Service, &service.id, service.name.clone())
+                }),
+            (LauncherMode::WebChat, '/') => ChatCapability::from_alias(&name).map(|capability| {
+                resolved(
+                    AutocompleteKind::Capability,
+                    capability.id(),
+                    capability.label().to_owned(),
+                )
+            }),
+            _ => None,
         }
+    }
+
+    fn autocomplete_candidates(&self, sigil: char, query: &str) -> Vec<AutocompleteCandidate> {
+        let mut entities = Vec::new();
+        let mut files = Vec::new();
+        match (self.launcher_mode, sigil) {
+            (LauncherMode::CodingTask, '@') => {
+                for agent in &self.agents {
+                    let aliases = agent_aliases(agent);
+                    let mut haystacks = aliases.iter().map(String::as_str).collect::<Vec<_>>();
+                    haystacks.push(&agent.name);
+                    if let Some(score) = fuzzy_score(query, &haystacks) {
+                        entities.push(AutocompleteCandidate {
+                            label: agent.name.clone(),
+                            detail: format!("{} · {}", agent.provider, agent.version),
+                            replacement: format!("@{}", aliases[0]),
+                            kind: AutocompleteKind::Agent,
+                            score,
+                        });
+                    }
+                }
+                for repo in &self.repos {
+                    if let Some(score) = fuzzy_score(query, &[&repo.name]) {
+                        entities.push(AutocompleteCandidate {
+                            label: repo.name.clone(),
+                            detail: display_repository_detail(&repo.detail),
+                            replacement: format!("@{}", repo.name),
+                            kind: AutocompleteKind::Repository,
+                            score,
+                        });
+                    }
+                }
+                for file in &self.autocomplete.files {
+                    if let Some(score) = fuzzy_score(query, &[&file.path]) {
+                        files.push(AutocompleteCandidate {
+                            label: file.path.clone(),
+                            detail: file.detail.clone(),
+                            replacement: format!("@{}", file.path),
+                            kind: AutocompleteKind::File,
+                            score,
+                        });
+                    }
+                }
+            }
+            (LauncherMode::CodingTask, '/') => {
+                for workflow in &self.autocomplete.workflows {
+                    if let Some(score) = fuzzy_score(query, &[&workflow.name, &workflow.detail]) {
+                        entities.push(AutocompleteCandidate {
+                            label: workflow.name.clone(),
+                            detail: workflow.detail.clone(),
+                            replacement: format!("/{}", workflow.name),
+                            kind: AutocompleteKind::Workflow,
+                            score,
+                        });
+                    }
+                }
+            }
+            (LauncherMode::WebChat, '@') => {
+                for service in &self.chat_services {
+                    if let Some(score) = fuzzy_score(query, &[&service.id, &service.name]) {
+                        entities.push(AutocompleteCandidate {
+                            label: service.name.clone(),
+                            detail: chat_service_status_text(service.availability).to_owned(),
+                            replacement: format!("@{}", service.id),
+                            kind: AutocompleteKind::Service,
+                            score,
+                        });
+                    }
+                }
+            }
+            (LauncherMode::WebChat, '/') => {
+                let mentions = self.resolve_mentions(&self.prompt);
+                let services = self.effective_chat_services(&mentions);
+                for capability in ChatCapability::ALL {
+                    let mut haystacks = capability.aliases().to_vec();
+                    haystacks.push(capability.label());
+                    if let Some(score) = fuzzy_score(query, &haystacks) {
+                        let supporting = services
+                            .iter()
+                            .filter(|service| capability.supported_by(service))
+                            .map(|service| service.name.as_str())
+                            .collect::<Vec<_>>();
+                        entities.push(AutocompleteCandidate {
+                            label: capability.label().to_owned(),
+                            detail: if supporting.is_empty() {
+                                "Not supported by the selected services".to_owned()
+                            } else {
+                                supporting.join(", ")
+                            },
+                            replacement: format!("/{}", capability.id()),
+                            kind: AutocompleteKind::Capability,
+                            score,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Entities rank above files: there are few of them, and a short
+        // prefix such as `@cl` should reach an agent before any file path.
+        let by_score = |left: &AutocompleteCandidate, right: &AutocompleteCandidate| {
+            left.score.cmp(&right.score).then_with(|| left.label.cmp(&right.label))
+        };
+        entities.sort_by(by_score);
+        files.sort_by(by_score);
+        entities.extend(files);
+        entities.truncate(MAX_AUTOCOMPLETE_ROWS);
+        entities
+    }
+}
+
+// TODO(manager-model-config): this list should come from the manager
+// harness's supported engines (specs/Agent-Harnesses/Workspace-Manager-Harness.md)
+// and the choice should persist in a `[manager]` setting
+// (specs/Configuration.md), which has no model key yet. Until then the
+// selection is shown but not sent with the launch.
+fn default_manager_models() -> Vec<ManagerModelDefinition> {
+    [
+        ("claude-opus", "Claude Opus", "Anthropic"),
+        ("claude-sonnet", "Claude Sonnet", "Anthropic"),
+        ("gpt-codex", "GPT Codex", "OpenAI"),
+        ("gemini-pro", "Gemini Pro", "Google"),
+    ]
+    .into_iter()
+    .map(|(id, name, detail)| ManagerModelDefinition {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        detail: detail.to_owned(),
+    })
+    .collect()
+}
+
+fn tilde_path(path: &Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
+        Some(relative) => format!("~/{}", relative.display()),
+        None => path.display().to_string(),
+    }
+}
+
+fn default_agent_selection(agents: &[AgentDefinition]) -> BTreeMap<String, i32> {
+    agents.first().map(|agent| (agent.id.clone(), 1)).into_iter().collect()
+}
+
+/// Lower-case names an agent answers to after `@`. The first alias is the
+/// one autocomplete inserts.
+fn agent_aliases(agent: &AgentDefinition) -> Vec<String> {
+    let id = agent.id.to_ascii_lowercase();
+    let mut aliases = Vec::new();
+    let short = id.trim_end_matches("-cli").trim_end_matches("-code").to_owned();
+    aliases.push(short);
+    aliases.push(id);
+    if let Some(first_word) = agent.name.split_whitespace().next() {
+        aliases.push(first_word.to_ascii_lowercase());
+    }
+    aliases.dedup();
+    aliases
+}
+
+fn agent_choices(
+    counts: &[(&AgentDefinition, i32)],
+) -> Result<Vec<AgentChoice>, LaunchParamsValidationError> {
+    counts
+        .iter()
+        .map(|(agent, count)| {
+            let software = agent_software_for_id(&agent.id)
+                .ok_or_else(|| LaunchParamsValidationError::InvalidAgent(agent.id.clone()))?;
+            Ok(AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software,
+                    version: agent.version.clone(),
+                },
+                model: agent.id.clone(),
+                count: *count as usize,
+                settings: BTreeMap::new().into_iter().collect(),
+                display_name: Some(agent.name.clone()),
+                acp_stdio_launch_command: None,
+                tier: None,
+            })
+        })
+        .collect()
+}
+
+fn prompt_without_directives(prompt: &str, mentions: &[ResolvedMention]) -> String {
+    let ranges = mentions
+        .iter()
+        .filter(|mention| {
+            !matches!(
+                mention.kind,
+                AutocompleteKind::File | AutocompleteKind::Workflow
+            )
+        })
+        .map(|mention| (mention.start, mention.end))
+        .collect::<Vec<_>>();
+    if ranges.is_empty() {
+        prompt.to_owned()
+    } else {
+        remove_ranges(prompt, &ranges)
+    }
+}
+
+fn counted_label(name: &str, count: i32) -> String {
+    if count > 1 {
+        format!("{name} ×{count}")
+    } else {
+        name.to_owned()
+    }
+}
+
+fn cycle_n(forward: bool, len: usize, mut step: impl FnMut()) {
+    let steps = if forward { 1 } else { len - 1 };
+    for _ in 0..steps {
+        step();
+    }
+}
+
+fn chat_service_status_text(availability: ChatServiceAvailability) -> &'static str {
+    match availability {
+        ChatServiceAvailability::Available => "Ready",
+        ChatServiceAvailability::AuthNeeded => "Sign in needed",
+        ChatServiceAvailability::Unavailable => "Not available",
     }
 }
 
@@ -2550,16 +3500,6 @@ fn chat_service_capability_detail(service: &ChatServiceDefinition) -> String {
     }
 }
 
-fn support_label(enabled: bool, supported: bool, launch_wired: bool) -> &'static str {
-    match (enabled, supported, launch_wired) {
-        (true, true, true) => "on",
-        (true, true, false) => "requested",
-        (true, false, _) => "unsupported",
-        (false, true, _) => "available",
-        (false, false, _) => "off",
-    }
-}
-
 fn active_prompt_token(prompt: &str, cursor: usize) -> Option<PromptToken> {
     if cursor > prompt.len() || !prompt.is_char_boundary(cursor) {
         return None;
@@ -2623,35 +3563,6 @@ fn fuzzy_score_one(query: &str, haystack: &str) -> Option<usize> {
     }
 
     None
-}
-
-fn fuzzy_match(query: &str, haystacks: &[&str]) -> bool {
-    let query = query.trim().to_ascii_lowercase();
-    if query.is_empty() {
-        return true;
-    }
-
-    haystacks
-        .iter()
-        .any(|haystack| fuzzy_match_one(&query, &haystack.to_ascii_lowercase()))
-}
-
-fn fuzzy_match_one(query: &str, haystack: &str) -> bool {
-    let mut chars = query.chars();
-    let Some(mut needle) = chars.next() else {
-        return true;
-    };
-
-    for candidate in haystack.chars() {
-        if candidate == needle {
-            match chars.next() {
-                Some(next) => needle = next,
-                None => return true,
-            }
-        }
-    }
-
-    false
 }
 
 fn resolve_repository_detail(detail: &str) -> Option<String> {
@@ -2737,45 +3648,68 @@ mod tests {
     }
 
     #[test]
-    fn agent_filter_navigation_and_count_adjustment_are_stateful() {
+    fn agent_picker_sets_default_counts() {
         let mut model = LauncherViewModel::fixture();
+        assert_eq!(model.agent_summary(), ("Codex CLI".to_owned(), false));
 
-        model.set_agent_filter("cld");
-        assert_eq!(
-            model.agent_options().iter().map(|agent| agent.id.as_str()).collect::<Vec<_>>(),
-            vec!["claude-code"]
-        );
+        model.toggle_panel(LauncherPanel::Agents);
+        model.activate_panel_row("agent:claude-code");
+        model.adjust_panel_row("agent:claude-code", 1);
+        model.activate_panel_row("agent:codex");
+        assert_eq!(model.agent_summary(), ("Claude Code ×2".to_owned(), false));
 
-        model.add_highlighted_agent();
-        model.adjust_highlighted_agent_count(1);
-        assert_eq!(
-            model.selected_agent_badges(),
-            vec![SelectedAgentView {
-                id: "claude-code".to_owned(),
-                label: "Claude Code".to_owned(),
-                count: 2,
-            }]
-        );
-
-        model.adjust_highlighted_agent_count(-1);
-        assert_eq!(model.selected_agent_badges()[0].count, 1);
-        model.adjust_highlighted_agent_count(-1);
-        assert!(model.selected_agent_badges().is_empty());
+        model.adjust_panel_row("agent:claude-code", -1);
+        model.adjust_panel_row("agent:claude-code", -1);
+        assert_eq!(model.agent_summary(), ("No agent".to_owned(), false));
+        assert_eq!(model.agent_count("claude-code"), 0);
     }
 
     #[test]
-    fn agent_navigation_clamps_to_filtered_results() {
+    fn panel_navigation_skips_dividers_and_clamps() {
         let mut model = LauncherViewModel::fixture();
+        model.toggle_panel(LauncherPanel::TaskOptions);
+        assert_eq!(model.panel_rows()[0].id, "repository");
+        assert!(model.panel_rows()[0].highlighted);
 
-        model.navigate_agent(99);
-        assert!(model.agent_options().last().expect("last agent").highlighted);
+        model.navigate_panel(3);
+        let highlighted = model.panel_rows().into_iter().find(|row| row.highlighted);
+        assert_eq!(highlighted.expect("highlighted row").id, "split");
 
-        model.navigate_agent(-99);
-        assert!(model.agent_options().first().expect("first agent").highlighted);
+        model.navigate_panel(99);
+        assert!(model.panel_rows().last().expect("last row").highlighted);
+        model.navigate_panel(-99);
+        assert!(model.panel_rows().first().expect("first row").highlighted);
 
-        model.set_agent_filter("no matching agent");
-        model.navigate_agent(1);
-        assert!(model.agent_options().is_empty());
+        model.toggle_panel(LauncherPanel::TaskOptions);
+        assert_eq!(model.panel(), None);
+    }
+
+    #[test]
+    fn options_panel_drills_into_pickers_and_returns() {
+        let mut model = LauncherViewModel::fixture();
+        model.toggle_panel(LauncherPanel::TaskOptions);
+        model.activate_panel_row("repository");
+        assert_eq!(model.panel(), Some(LauncherPanel::Repository));
+        assert!(model.panel_can_go_back());
+        assert!(
+            model
+                .panel_rows()
+                .iter()
+                .any(|row| row.id == "repo:agent-harbor" && row.highlighted)
+        );
+
+        model.activate_panel_row("repo:dotfiles");
+        assert_eq!(model.selected_repo_id(), "dotfiles");
+        assert_eq!(model.panel(), Some(LauncherPanel::TaskOptions));
+
+        model.adjust_panel_row("branch", 1);
+        assert_eq!(model.panel(), Some(LauncherPanel::Branch));
+        model.activate_panel_row("branch:nix");
+        assert_eq!(model.selected_branch_id(), "nix");
+
+        model.toggle_panel(LauncherPanel::Profile);
+        model.set_launcher_mode(LauncherMode::WebChat);
+        assert_eq!(model.panel(), None);
     }
 
     #[test]
@@ -2808,35 +3742,32 @@ mod tests {
     }
 
     #[test]
-    fn advanced_options_state_changes_are_model_backed() {
+    fn options_panel_rows_change_advanced_options() {
         let mut model = LauncherViewModel::fixture();
+        model.toggle_panel(LauncherPanel::TaskOptions);
 
-        assert!(!model.advanced_options_visible());
-        model.show_advanced_options();
-        assert!(model.advanced_options_visible());
-
-        model.cycle_split_mode();
-        model.cycle_workspace_mode();
-        model.adjust_timeout_minutes(15);
-        model.set_record_mode(false);
-        model.cycle_delivery();
-        model.set_allow_web_search(true);
-        model.set_allow_network(false);
-        model.set_allow_containers(true);
-        model.set_context_summary("focus on tests");
-        model.set_attachments("@crates/ah-tier1/src/lib.rs");
+        model.activate_panel_row("split");
+        model.adjust_panel_row("working-copy", 1);
+        model.adjust_panel_row("timeout", 1);
+        model.activate_panel_row("record");
+        model.activate_panel_row("delivery");
+        model.adjust_panel_row("delivery", -1);
+        model.adjust_panel_row("delivery", 1);
+        model.activate_panel_row("web-search");
+        model.adjust_panel_row("network", -1);
+        model.activate_panel_row("containers");
 
         let options = model.advanced_options();
         assert_eq!(options.split_mode, AdvancedSplitMode::Horizontal);
         assert_eq!(options.workspace_mode, AdvancedWorkspaceMode::CowOverlay);
         assert_eq!(options.timeout_minutes, 75);
         assert!(!options.record_mode);
-        assert_eq!(options.delivery, AdvancedDelivery::MetadataCommits);
+        assert_eq!(options.delivery, AdvancedDelivery::NotifyOnly);
         assert!(options.allow_web_search);
         assert!(!options.allow_network);
         assert!(options.allow_containers);
-        assert_eq!(options.context_summary, "focus on tests");
-        assert_eq!(options.attachments, "@crates/ah-tier1/src/lib.rs");
+        let timeout = model.panel_rows().into_iter().find(|row| row.id == "timeout");
+        assert_eq!(timeout.expect("timeout row").value, "75 min");
     }
 
     #[test]
@@ -2846,45 +3777,33 @@ mod tests {
         assert_eq!(model.launcher_mode(), LauncherMode::CodingTask);
         model.set_launcher_mode(LauncherMode::WebChat);
         assert_eq!(model.launcher_mode(), LauncherMode::WebChat);
-        assert_eq!(model.chat_fanout_summary(), "2 selected / draft");
-        assert!(model.chat_service_options().iter().any(|service| {
-            service.id == "chatgpt"
-                && service.selected
-                && service.availability == ChatServiceAvailability::Available
-        }));
+        assert_eq!(
+            model.service_summary(),
+            ("ChatGPT, Claude".to_owned(), false)
+        );
 
         assert!(!model.toggle_chat_service("gemini"));
         model.set_chat_service_availability_for_visual_capture(
             "gemini",
             ChatServiceAvailability::Available,
         );
-        assert!(model.toggle_chat_service("gemini"));
-        model.set_chat_deep_research(true);
-        model.set_chat_deep_think(true);
-        model.set_chat_streaming(false);
-        model.adjust_chat_timeout_minutes(-30);
-        model.cycle_chat_result_handling();
-        assert_eq!(model.chat_fanout_summary(), "3 selected / draft");
+        model.toggle_panel(LauncherPanel::Services);
+        model.activate_panel_row("service:gemini");
+        model.activate_panel_row("capability:research");
+        model.toggle_panel(LauncherPanel::ChatOptions);
+        model.adjust_panel_row("chat-timeout", -1);
+        model.adjust_panel_row("chat-timeout", -1);
+        assert_eq!(model.service_summary().0, "ChatGPT, Claude, Gemini");
         assert_eq!(model.chat_options().timeout_minutes, 90);
-        assert_eq!(
-            model.chat_options().result_handling,
-            ChatResultHandling::SideBySide
-        );
-        assert!(model.chat_capability_summary().contains("Research: requested"));
+        assert!(model.chat_options().deep_research);
         assert!(model.validate_web_chat_submit("compare adapters").is_ok());
 
-        model.set_chat_service_availability_for_visual_capture(
-            "chatgpt",
-            ChatServiceAvailability::Unavailable,
-        );
-        model.set_chat_service_availability_for_visual_capture(
-            "claude",
-            ChatServiceAvailability::Unavailable,
-        );
-        model.set_chat_service_availability_for_visual_capture(
-            "gemini",
-            ChatServiceAvailability::Unavailable,
-        );
+        for service in ["chatgpt", "claude", "gemini"] {
+            model.set_chat_service_availability_for_visual_capture(
+                service,
+                ChatServiceAvailability::Unavailable,
+            );
+        }
         assert_eq!(
             model.validate_web_chat_submit("compare adapters").unwrap_err(),
             "Select at least one available web chat service"
@@ -2907,16 +3826,20 @@ mod tests {
         model
             .set_chat_service_run_status_for_visual_capture("claude", ChatServiceRunStatus::Failed);
 
-        assert_eq!(model.chat_fanout_summary(), "1 done / 1 failed");
+        model.toggle_panel(LauncherPanel::Services);
+        let rows = model.panel_rows();
+        assert!(rows.iter().any(|row| {
+            row.id == "service:chatgpt" && row.value == "Done" && row.tone.is_empty()
+        }));
+        assert!(rows.iter().any(|row| {
+            row.id == "service:claude"
+                && row.checked
+                && row.value == "Failed"
+                && row.tone == "error"
+        }));
         let services = model.chat_service_options();
         assert!(services.iter().any(|service| {
-            service.id == "chatgpt"
-                && service.status_label == "done"
-                && service.status_tone == "success"
-        }));
-        assert!(services.iter().any(|service| {
             service.id == "claude"
-                && service.selected
                 && service.status_label == "failed"
                 && service.status_tone == "error"
         }));
@@ -3175,35 +4098,33 @@ kind = "fixture"
             "chatgpt",
             ChatServiceAvailability::Unavailable,
         );
-        model.set_chat_service_availability_for_visual_capture(
-            "gemini",
-            ChatServiceAvailability::Available,
-        );
-        model.show_advanced_options();
+        model.update_prompt_autocomplete("@claude ask");
+        model.toggle_panel(LauncherPanel::Services);
         model.mark_submission_failed("synthetic failure");
 
         model.reset_visual_capture_state();
 
         assert_eq!(model.launcher_mode(), LauncherMode::CodingTask);
-        assert!(model.selected_agent_badges().is_empty());
-        assert_eq!(model.chat_fanout_summary(), "2 selected / draft");
+        assert_eq!(model.agent_summary(), ("Codex CLI".to_owned(), false));
+        assert_eq!(model.prompt(), "");
+        assert_eq!(model.panel(), None);
         assert!(!model.chat_launch_wired());
         let services = model.chat_service_options();
         assert!(services.iter().any(|service| {
-            service.id == "chatgpt" && service.availability == ChatServiceAvailability::Available
+            service.id == "chatgpt"
+                && service.selected
+                && service.availability == ChatServiceAvailability::Available
         }));
         assert!(services.iter().any(|service| {
             service.id == "gemini" && service.availability == ChatServiceAvailability::AuthNeeded
         }));
         assert!(!model.chat_options().deep_research);
-        assert!(!model.advanced_options_visible());
         assert_eq!(model.launch_error(), None);
     }
 
     #[test]
     fn build_task_launch_params_maps_prompt_selectors_and_advanced_options() {
         let mut model = LauncherViewModel::fixture();
-        model.add_highlighted_agent();
         assert!(model.select_branch("main"));
         model.cycle_split_mode();
         model.cycle_workspace_mode();
@@ -3213,8 +4134,6 @@ kind = "fixture"
         model.set_allow_web_search(true);
         model.set_allow_network(false);
         model.set_allow_containers(true);
-        model.set_context_summary("summarize repo context");
-        model.set_attachments("@crates/ah-tier1/src/view_model.rs");
 
         let params = model
             .build_task_launch_params(" fix the failing launcher test ")
@@ -3235,38 +4154,125 @@ kind = "fixture"
         assert!(!params.record());
         assert_eq!(params.record_output(), Some(false));
         assert_eq!(params.timeout(), Some("90m"));
-        assert_eq!(params.delivery_method(), Some("metadata-commits"));
+        assert_eq!(params.delivery_method(), Some("notify-only"));
         assert_eq!(params.allow_web_search(), Some(true));
         assert_eq!(params.allow_egress(), Some(false));
         assert_eq!(params.allow_containers(), Some(true));
-        assert_eq!(params.create_metadata_commits(), Some(true));
-        assert_eq!(params.notifications(), Some(false));
-        assert!(params.labels().expect("labels").contains(&(
-            "context_summary".to_owned(),
-            "summarize repo context".to_owned()
-        )));
-        assert!(params.labels().expect("labels").contains(&(
-            "attachments".to_owned(),
-            "@crates/ah-tier1/src/view_model.rs".to_owned()
-        )));
+        assert_eq!(params.create_metadata_commits(), Some(false));
+        assert_eq!(params.notifications(), Some(true));
+    }
+
+    #[test]
+    fn agent_and_repository_mentions_override_defaults_and_leave_the_prompt() {
+        let mut model = LauncherViewModel::fixture();
+        assert!(model.select_branch("main"));
+        let prompt = "@claude*2, refactor @dotfiles with @codex and check @crates/ah-tier1/src/lib.rs /test-rust";
+        model.update_prompt_autocomplete(prompt);
+
+        assert_eq!(
+            model
+                .mention_chips()
+                .into_iter()
+                .map(|chip| (chip.kind, chip.label))
+                .collect::<Vec<_>>(),
+            vec![
+                (AutocompleteKind::Agent, "Claude Code ×2".to_owned()),
+                (AutocompleteKind::Repository, "dotfiles".to_owned()),
+                (AutocompleteKind::Agent, "Codex CLI".to_owned()),
+                (AutocompleteKind::File, "lib.rs".to_owned()),
+                (AutocompleteKind::Workflow, "/test-rust".to_owned()),
+            ]
+        );
+        assert_eq!(
+            model.agent_summary(),
+            ("Codex CLI, Claude Code ×2".to_owned(), true)
+        );
+
+        let params = model.build_task_launch_params(prompt).expect("launch params");
+        assert_eq!(
+            params.description(),
+            "refactor with and check @crates/ah-tier1/src/lib.rs /test-rust"
+        );
+        // The mentioned repository has its own branches; the selected branch
+        // belongs to the default repository.
+        assert_eq!(params.branch(), "HEAD");
+        let models = params
+            .models()
+            .iter()
+            .map(|choice| (choice.model.as_str(), choice.count))
+            .collect::<Vec<_>>();
+        assert_eq!(models, vec![("codex", 1), ("claude-code", 2)]);
+        assert_eq!(model.selected_repo_id(), "agent-harbor");
+    }
+
+    #[test]
+    fn mentions_resolve_against_the_active_mode() {
+        let mut model = LauncherViewModel::fixture();
+        model.update_prompt_autocomplete("@claude /research compare launchers");
+        assert_eq!(
+            model.mention_chips().into_iter().map(|chip| chip.kind).collect::<Vec<_>>(),
+            vec![AutocompleteKind::Agent]
+        );
+
+        model.set_launcher_mode(LauncherMode::WebChat);
+        model.update_prompt_autocomplete("@claude /research compare launchers");
+        assert_eq!(
+            model.mention_chips().into_iter().map(|chip| chip.kind).collect::<Vec<_>>(),
+            vec![AutocompleteKind::Service, AutocompleteKind::Capability]
+        );
+        assert_eq!(model.service_summary(), ("Claude".to_owned(), true));
+        assert_eq!(
+            model.prompt_for_submission("@claude /research compare launchers"),
+            "compare launchers"
+        );
+        assert!(model.validate_web_chat_submit("@claude /research compare launchers").is_ok());
+        assert!(model.chat_deep_research_supported());
+    }
+
+    #[test]
+    fn web_chat_validation_names_unready_services_and_unsupported_capabilities() {
+        let mut model = LauncherViewModel::fixture();
+        model.set_launcher_mode(LauncherMode::WebChat);
+
+        assert_eq!(
+            model.validate_web_chat_submit("@gemini compare").unwrap_err(),
+            "Gemini is not ready: sign in needed"
+        );
+        assert_eq!(
+            model.validate_web_chat_submit("@claude @chatgpt").unwrap_err(),
+            "Prompt cannot be empty"
+        );
+
+        model.set_chat_service_availability_for_visual_capture(
+            "grok",
+            ChatServiceAvailability::Available,
+        );
+        assert_eq!(
+            model.validate_web_chat_submit("@grok /research compare").unwrap_err(),
+            "Deep research is not supported by the selected services"
+        );
     }
 
     #[test]
     fn build_task_launch_params_reports_validation_failures() {
-        let mut model = LauncherViewModel::fixture();
-        model.add_highlighted_agent();
+        let model = LauncherViewModel::fixture();
         assert_eq!(
             model.build_task_launch_params("   ").unwrap_err(),
             LaunchParamsValidationError::EmptyPrompt
         );
+        assert_eq!(
+            model.build_task_launch_params("@codex*2").unwrap_err(),
+            LaunchParamsValidationError::EmptyPrompt
+        );
 
-        let no_agents = LauncherViewModel::fixture();
+        let mut no_agents = LauncherViewModel::fixture();
+        assert!(no_agents.set_agent_count("codex", 0));
         assert_eq!(
             no_agents.build_task_launch_params("do work").unwrap_err(),
             LaunchParamsValidationError::NoAgentsSelected
         );
 
-        let mut invalid_repo = LauncherViewModel::new(
+        let invalid_repo = LauncherViewModel::new(
             vec![AgentDefinition {
                 id: "codex".to_owned(),
                 name: "Codex CLI".to_owned(),
@@ -3285,14 +4291,12 @@ kind = "fixture"
                 }],
             }],
         );
-        invalid_repo.add_highlighted_agent();
         assert!(matches!(
             invalid_repo.build_task_launch_params("do work").unwrap_err(),
             LaunchParamsValidationError::InvalidRepository(_)
         ));
 
         let mut invalid_branch = LauncherViewModel::fixture();
-        invalid_branch.add_highlighted_agent();
         assert!(invalid_branch.set_branch_validation_state(
             "agent-harbor",
             "current",
@@ -3335,7 +4339,7 @@ kind = "fixture"
         assert_eq!(options[0].kind, AutocompleteKind::File);
 
         let prompt = model.accept_autocomplete("inspect @view").expect("accepted file");
-        assert_eq!(prompt, "inspect @crates/ah-tier1/src/view_model.rs");
+        assert_eq!(prompt, "inspect @crates/ah-tier1/src/view_model.rs ");
     }
 
     #[test]
@@ -3350,7 +4354,7 @@ kind = "fixture"
         assert_eq!(options[0].kind, AutocompleteKind::Workflow);
 
         let prompt = model.accept_autocomplete("/lint").expect("accepted workflow");
-        assert_eq!(prompt, "/lint-rust");
+        assert_eq!(prompt, "/lint-rust ");
     }
 
     #[test]
@@ -3427,15 +4431,77 @@ kind = "fixture"
         assert_eq!(
             model.handle_prompt_enter("run /test"),
             PromptEnterResult::AutocompleteAccepted {
-                prompt: "run /test-rust".to_owned(),
+                prompt: "run /test-rust ".to_owned(),
             }
         );
         assert_eq!(model.submit_count(), 0);
 
+        // An exact match closes autocomplete, so Enter submits.
+        model.update_prompt_autocomplete("run /test-rust");
+        assert!(!model.autocomplete_visible());
         assert_eq!(
             model.handle_prompt_enter("run /test-rust"),
             PromptEnterResult::Submitted
         );
         assert_eq!(model.submit_count(), 1);
+    }
+
+    #[test]
+    fn at_autocomplete_ranks_agents_and_repositories_above_files() {
+        let mut model = LauncherViewModel::fixture();
+        model.update_prompt_autocomplete("ask @c");
+        let options = model.autocomplete_options();
+        assert_eq!(options[0].kind, AutocompleteKind::Agent);
+        assert_eq!(options[0].replacement, "@codex");
+        let first_file = options.iter().position(|row| row.kind == AutocompleteKind::File);
+        let last_entity = options.iter().rposition(|row| row.kind != AutocompleteKind::File);
+        if let (Some(first_file), Some(last_entity)) = (first_file, last_entity) {
+            assert!(last_entity < first_file);
+        }
+
+        model.update_prompt_autocomplete("ask @clau");
+        assert_eq!(model.autocomplete_options()[0].replacement, "@claude");
+        assert!(model.adjust_autocomplete_count(1));
+        assert!(model.adjust_autocomplete_count(1));
+        assert_eq!(model.autocomplete_options()[0].label, "Claude Code ×3");
+        assert_eq!(
+            model.accept_autocomplete("ask @clau").as_deref(),
+            Some("ask @claude*3 ")
+        );
+
+        model.update_prompt_autocomplete("open @lib");
+        assert!(!model.adjust_autocomplete_count(1));
+    }
+
+    #[test]
+    fn chat_autocomplete_offers_services_and_capabilities() {
+        let mut model = LauncherViewModel::fixture();
+        model.set_launcher_mode(LauncherMode::WebChat);
+
+        model.update_prompt_autocomplete("@gem");
+        let options = model.autocomplete_options();
+        assert_eq!(options[0].kind, AutocompleteKind::Service);
+        assert_eq!(options[0].detail, "Sign in needed");
+
+        model.update_prompt_autocomplete("@claude /res");
+        let options = model.autocomplete_options();
+        assert_eq!(options[0].kind, AutocompleteKind::Capability);
+        assert_eq!(options[0].replacement, "/research");
+        assert_eq!(options[0].detail, "Claude");
+    }
+
+    #[test]
+    fn removing_a_mention_chip_removes_its_token() {
+        let mut model = LauncherViewModel::fixture();
+        model.update_prompt_autocomplete("@codex*2, refactor the launcher with @claude");
+        assert_eq!(
+            model.remove_mention(0).as_deref(),
+            Some("refactor the launcher with @claude")
+        );
+        assert_eq!(
+            model.remove_mention(0).as_deref(),
+            Some("refactor the launcher with")
+        );
+        assert_eq!(model.remove_mention(0), None);
     }
 }

@@ -2118,6 +2118,7 @@ impl RestClient {
             parent_session_id: None,
             requires: Vec::new(),
             origin: None,
+            sub_session_launch: None,
         };
 
         // If draft_id is "draft-123" (placeholder), this is a new draft, so POST to create

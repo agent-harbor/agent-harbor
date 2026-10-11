@@ -325,7 +325,10 @@ RUST_TEST_SELECTOR_PLATFORM := if os_family() == "windows" { RUST_TEST_SELECTOR_
 # `platform/` is a SEPARATE Cargo workspace with its own Cargo.lock, so
 # `cargo nextest run --workspace` from here never runs its tests even though
 # this workspace compiles its crates as cross-workspace `path` dependencies
-# (crates/ah-rest-server, crates/ah-m0-hosted-cell-check, crates/ah-m16-redteam-check).
+# (crates/ah-cli, crates/ah-m0-hosted-cell-check, crates/ah-m16-redteam-check,
+# crates/ah-rest-server — the complete path-based list, measured with
+# `grep -rn --include=Cargo.toml` over `crates/` for the relative prefix into
+# the submodule; a sweep over crate NAMES under-counts it).
 # Reaching those tests requires a second nextest invocation over its manifest,
 # which is what the `test-platform*` recipes below do.
 commercial-manifest := justfile_directory() / "platform" / "Cargo.toml"
@@ -346,6 +349,12 @@ RUST_TEST_UNIT_EXCLUDES := "--exclude ah-command-trace-shim-static"
 # builds WITHOUT `--features fuse` (see `build-rust-unit-test-binaries`). On a
 # host where FUSE looks available they drove that FUSE-less host, which exits
 # at once, and each timed out after 30 s; fs-tests.yml covers FUSE mounts.
+# `ah-plugin-host`'s `process::tests::namespace::*` (the foreign-/proc test
+# and the `hidepid` tests, which remount their own namespace's /proc) build
+# user + PID + mount namespaces and need unprivileged user namespaces, which
+# the generic runners are not known to allow;
+# `test-plugin-host-namespaces` runs them in the `sandbox-isolation` job, whose
+# prerequisite check verifies them.
 RUST_TEST_UNIT_FILTER := \
   "not (" + \
   "package(acp-client-runs-scenario) " + \
@@ -358,9 +367,9 @@ RUST_TEST_UNIT_FILTER := \
   "| package(ah-agents) & test(/^acp_pool::tests::test_(create|get|multiple|remove)_sessions?$/) " + \
   "| package(ah-cli) & test(/cloud_coding::performance_tests::/) " + \
   "| package(ah-cli) & test(/task::tests::integration_/) " + \
-  "| package(ah-cli) & test(review::tests::reviewer_process_cancelled_session_cleans_up_child_process_tree) " + \
   "| package(ah-cli) & test(use_cmd::desktop::script_runner::tests::desktop_script_defaults_to_root_app_for_tree_sessions) " + \
   "| package(ah-cli) & test(vm::recipe::tests::e2e_image_backed_starting_points_devcontainer) " + \
+  "| package(ah-plugin-host) & test(/^process::tests::namespace::/) " + \
   "| package(sandbox-integration)" + \
   ")"
 
@@ -762,6 +771,25 @@ check: check-workspace-dep-alignment check-cargo-lock check-snapshot-daemon-unit
 check-workspace-dep-alignment:
     python3 "{{root-dir}}/scripts/check-workspace-dep-alignment.py"
 
+# Judge a `repro build --measure=trace --write-report=<file>` report for the
+# cache-substitution CI check: pass iff no build action executed, else name
+# each executed action with the portable cache's reason and say whether the run
+# published (milestones/Reprobuild-Dev-Environment.milestones.org, M8).
+# `publisher` is configured|absent|unknown; `summary` and `outputs` are files to
+# append a Markdown verdict and key=value lines to (CI passes
+# $GITHUB_STEP_SUMMARY and $GITHUB_OUTPUT); empty means none.
+check-cache-substitution report publisher="unknown" summary="" outputs="":
+    python3 "{{root-dir}}/scripts/check_cache_substitution.py" "{{report}}" --publisher="{{publisher}}" --summary="{{summary}}" --outputs="{{outputs}}"
+
+# The cache-substitution verdict's tests, three real build reports included.
+test-check-cache-substitution:
+    cd "{{root-dir}}" && python3 -m unittest scripts/test_check_cache_substitution.py
+
+# Where the dev environment's core tools resolve from: under an activated
+# Reprobuild env, every one should be a store path, not a host install.
+dev-env-tools:
+    for tool in rustc cargo node python3 just; do printf '%-8s %s\n' "$tool" "$(command -v "$tool" || echo MISSING)"; done
+
 # The Linux snapshot-daemon units: the standalone installer restates the
 # packaged ones verbatim, none gives the daemon a private mount namespace, and
 # the socket is the machine-wide path clients resolve. See the script header.
@@ -961,6 +989,30 @@ test-fleet-connect-e2e *args:
 
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
+
+# Plugin Framework X10: the complete `ah-plugin-host` package — its unit tests
+# and the integration tests the generic `--lib` shard never runs — except the
+# namespace tests (foreign /proc, hidepid), which need unprivileged user
+# namespaces (see `test-plugin-host-namespaces`). Required on Linux and macOS
+# (ci.yml `test`).
+test-plugin-host *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-plugin-host --profile single -E "not test(/^process::tests::namespace::/)" {{args}}'
+
+# Plugin Framework X10: `ah-plugin-host`'s namespace tests — the foreign-/proc
+# test, the RR4-1 `hidepid` test (a dead tree is never provable through a
+# `hidepid` /proc) and the RR5-2 hidden-escapee test (a same-uid, non-dumpable
+# `setsid()` escapee that `hidepid=ptraceable` hides from the capability-less
+# reaper is still killed through the subreaper's children, and the kill is
+# answered "unconfirmed"). They build user + PID + mount namespaces with
+# `unshare` (the `hidepid` ones remount the namespace's own /proc; a
+# single-uid namespace suffices: `hidepid` hides a non-dumpable process even
+# from its own uid without `CAP_SYS_PTRACE`) and FAIL (never skip) without
+# unprivileged user namespaces, so they run where those are verified: ci.yml's
+# `sandbox-isolation` job (Linux). `--no-tests=fail`: a renamed test cannot
+# turn this into a run of nothing. Not covered here: the `LinuxCgroup`
+# containment (this run is not pinned to a delegated cgroup).
+test-plugin-host-namespaces *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-plugin-host --profile single --lib --no-tests=fail -E "test(/^process::tests::namespace::/)" {{args}}'
 
 # GOSTI2/AH1 gate `t_ah_creates_vm_via_gosti` plus the stub-level crud
 # contract test and the binding's unit tests. Drives GostiOrchestrator (local
@@ -1850,14 +1902,24 @@ test-rust-shard shard total *args: build-rust-test-binaries build-loop-driver
 # statement about not depending on separately built product BINARIES, not a
 # claim that the unit corpus is Postgres-free: `--lib` tests such as
 # `ah-local-db`'s `models::starting_point_store_tests` /
-# `session_delivery_operations::tests` and `ah-admin-api`'s
-# `request_role_pg_tests` hold real-Postgres proofs. Those follow the repo's
+# `session_delivery_operations::tests` hold real-Postgres proofs. Those follow the repo's
 # panic-not-skip discipline, so WITHOUT a DATABASE_URL they do not quietly skip
 # — they fail the shard with "must provide an ephemeral PostgreSQL". Providing
 # the cluster is the prerequisite this target owes them; the helper is also
 # fail-closed (it exits 1 when `initdb`/`pg_ctl`/`createdb`/`psql` are absent)
 # so a runner that loses its Postgres toolchain reports that instead of
 # silently proving nothing.
+#
+# That list USED to name `ah-admin-api`'s `request_role_pg_tests` as a third
+# such proof. It is no longer reachable from here at all: the crate moved to the
+# commercial workspace in phase 3 of the parent -> platform dependency
+# inversion, and `--workspace` here means THIS workspace. Its replacement is the
+# REQUIRED `commercial-platform-pg` job in .github/workflows/ci.yml, which runs
+# `just test-platform` — a whole-workspace platform run against a real server,
+# so a crate added to `platform/Cargo.toml`'s members is picked up there with no
+# further edit. Removing the mention rather than leaving it is the point: a
+# comment that claims a gate covers a fixture it cannot reach is how the
+# coverage gap survives review.
 test-rust-unit-shard shard total *args: build-rust-unit-test-binaries
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{RUST_TEST_UNIT_EXCLUDES}} --lib -E "{{RUST_TEST_UNIT_FILTER}}" --partition hash:{{shard}}/{{total}} {{args}}'
 
@@ -2733,9 +2795,10 @@ build-ah-macos-launcher:
 #
 #   * `ah` — `scripts/rust-test-binary-env.sh` unconditionally exports
 #     `AH_CLI_BINARY=<target>/debug/ah`, so the variable is always PRESENT and a
-#     test cannot tell "not provided" from "provided but never built". `ah-cli`'s
-#     `review::tests::remote_review_projects_only_selected_provenance_into_private_child_store`
-#     copies that binary into a private review run and failed with a bare
+#     test cannot tell "not provided" from "provided but never built". A unit
+#     test that used it (`ah-cli`'s since-retired
+#     `review::tests::remote_review_projects_only_selected_provenance_into_private_child_store`,
+#     which copied the binary into a private review run) failed with a bare
 #     `No such file or directory` — a missing artifact reading as a product bug.
 #   * `agentharborfs-fuse-host` — `agentharborfs`'s
 #     `modes::fuse::tests::test_find_fuse_host_binary` proves the host-discovery
@@ -3462,7 +3525,14 @@ webui-build-static:
 # TestContext.cleanup() resets the tenant and wipes them mid-window.
 webui-build-mock:
     cargo build -p ah-rest-server --bin mock_server
-    cargo build -p ah-admin-api --bin ah-admin-api
+    # `ah-admin-api` is a member of the COMMERCIAL workspace (phase 3 of the
+    # parent -> platform dependency inversion), so it needs its own manifest.
+    # CARGO_TARGET_DIR is pinned to the directory start-servers.sh resolves —
+    # `${CARGO_TARGET_DIR:-$REPO_ROOT/target}/debug/ah-admin-api` — because a
+    # second Cargo workspace otherwise writes to `platform/target` and the
+    # launcher's preflight would report the binary missing.
+    CARGO_TARGET_DIR="{{target_dir}}" cargo build \
+        --manifest-path "{{commercial-manifest}}" -p ah-admin-api --bin ah-admin-api
     cargo build -p ah-cli --bin ah
 
 # Exercise E2E harness path resolution, lock cleanup, and browser provisioning
@@ -3959,6 +4029,10 @@ test-package-store-symlinks:
 # Validate the Windows WebUI release check's launch, fail-fast and diagnostics.
 test-assert-webui-ps1:
     @"{{root-dir}}/tests/assert-webui-ps1-test"
+
+# Validate that the release dev shell carries the package verifier's extractors.
+test-release-shell-tools:
+    @"{{root-dir}}/tests/release-shell-tools-test"
 
 # Validate the shared CI repository identity and benchmark workflow boundary.
 test-devops-modules-ci-contract:
@@ -5622,6 +5696,14 @@ test-migration-policy-pg:
 # panic-not-skip when PostgreSQL is absent, so this canonical target always
 # provisions a fresh real server before exercising the one-shot migrator and
 # the prepared, DDL-free hosted serving path.
+#
+# THREE of the four legs now cross a workspace boundary, and each `-p` that does
+# needs the commercial manifest. `ah-migrate-hosted` moved in phase 2 of the
+# parent -> platform dependency inversion and `ah-admin-api` in phase 3; a bare
+# `-p <name>` for either resolves to nothing here, so this recipe would exit
+# non-zero for a reason unrelated to the gate (or, with a different nextest
+# version, pass having run nothing). All four legs still run against the ONE
+# ephemeral server this recipe provisions.
 test-hosted-serving-split-pg:
     "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
         env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
@@ -5631,7 +5713,9 @@ test-hosted-serving-split-pg:
           cargo nextest run --manifest-path "{{commercial-manifest}}" \
             --config-file "{{commercial-nextest-config}}" --profile platform-single \
             -p ah-migrate-hosted --test migration_pg; \
-          cargo nextest run -p ah-admin-api --profile single; \
+          cargo nextest run --manifest-path "{{commercial-manifest}}" \
+            --config-file "{{commercial-nextest-config}}" --profile platform-single \
+            -p ah-admin-api; \
           cargo nextest run -p ah-rest-server --profile single \
             --test hosted_boot_pg --test hosted_rls_boot'
 
@@ -5801,9 +5885,25 @@ test-workflow-sdk:
 # `@ts-expect-error`, that reading a field a schema does not declare fails to
 # compile. A regression that widened a schema'd result back to `unknown` would
 # leave every runtime test green.
+#
+# The Python client (`python-libs/agent-harbor-sdk`) mirrors the same REST
+# surface, so it runs here too (`test-sdk-python`): a defect in one client's
+# contract handling is usually a defect in both, and a separate target that
+# nothing aggregated would never run in CI's `sdk` leg.
 test-sdk:
     cd js-libs/sdk && node ../../node_modules/vitest/vitest.mjs run
     cd js-libs/sdk && node ../../node_modules/typescript/bin/tsc -p tsconfig.tests.json
+    just test-sdk-python
+
+# Run the Python TaskOrchestrationSDK client tests.
+#
+# stdlib `unittest`, not pytest: the package has no dependencies and the dev
+# shell's python3 carries no pytest. `-m unittest` puts the package directory
+# on `sys.path`, which is how the tests import `agent_harbor` uninstalled.
+# Each test writes its own log under the system temp dir and prints the path
+# only when it fails.
+test-sdk-python:
+    cd python-libs/agent-harbor-sdk && python3 -m unittest discover -s tests -p 'test_*.py'
 
 # Run the @agent-harbor/embed-protocol suite (TPWI M11).
 #
@@ -5858,6 +5958,18 @@ test-loop-modes:
 test-ah-lib:
     cd ah-lib && node ../node_modules/vitest/vitest.mjs run
 
+# Run the VS Code extension's unit tests (vitest, no editor).
+#
+# Includes the editor surface of the derived-mockup disclaimer (Design-First
+# M4): `src/webview/feedback-banner.test.ts` renders the sidebar's feedback
+# banner -- the component the webview mounts -- from the shared ReplyInputVM.
+# The extension consumes `@agent-harbor/webui-shared` (and through it
+# `@agent-harbor/rest-client`) as built packages, exactly as its bundle does,
+# so their `dist/` is built first; the editor-launching WebdriverIO suites are
+# separate (`yarn workspace agent-harbor-vscode-extension run test:wdio`).
+test-vscode-extension: webui-build-libs
+    cd ide-plugins/vscode && node ../../node_modules/vitest/vitest.mjs run
+
 # Run the .milestones.org parser/writer tests.
 #
 # `tests/campaign-plans.test.ts` runs against every plan in `specs/`
@@ -5897,11 +6009,16 @@ test-milestones-file:
 #
 # The WebUI and Electron TypeScript suites are NOT here; they need browsers and
 # a display server and have their own targets (`just webui-test-all`,
-# `just electron-test-all`) and their own workflows.
+# `just electron-test-all`) and their own workflows. The VS Code extension's
+# unit suite is here (it needs neither); its editor-driving WebdriverIO suites
+# are not.
 #
 # Ordered cheapest-first, so the aggregate reports a broken suite in seconds
 # where it can. Measured wall-clock on one developer machine: workflow-sdk <1s,
-# sdk ~13s, loop-driver ~1min, ah-lib ~8min, milestones-file ~20min.
+# sdk ~13s, loop-driver ~1min, ah-lib ~8min, milestones-file ~20min. The VS
+# Code extension runs last although it is quick, because its recipe builds the
+# WebUI libraries (rest-client among them) and no suite may be running while a
+# `dist/` it reads is rewritten.
 test-typescript: build-loop-driver
     just test-workflow-sdk
     just test-embed-protocol
@@ -5910,6 +6027,7 @@ test-typescript: build-loop-driver
     just test-loop-driver
     just test-ah-lib
     just test-milestones-file
+    just test-vscode-extension
 
 # Run loop driver CLI
 # Usage: just run-loop-driver --help
@@ -6797,7 +6915,10 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     cp -f "$(nix build .#llm-api-proxy-portable --no-link --print-out-paths)/bin/llm-api-proxy" target/x86_64-unknown-linux-gnu/release/llm-api-proxy
     chmod +w target/x86_64-unknown-linux-gnu/release/ah target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon target/x86_64-unknown-linux-gnu/release/llm-api-proxy
     @echo "Compiling Electron main process and preload scripts..."
-    cd electron-app && yarn generate-build-info && yarn vite build
+    # build:libs first: the main process bundles @agent-harbor/webui-shared
+    # (and its @agent-harbor/rest-client import), which resolve through their
+    # package `exports` to dist/ — absent on a fresh checkout.
+    cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --x64
     @echo "Linux x64 packages built in electron-app/release/"
 
@@ -6810,7 +6931,10 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
 build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
     @echo "Building Electron app for Linux arm64 (AppImage, deb, rpm)..."
     @echo "Compiling Electron main process and preload scripts..."
-    cd electron-app && yarn generate-build-info && yarn vite build
+    # build:libs first: the main process bundles @agent-harbor/webui-shared
+    # (and its @agent-harbor/rest-client import), which resolve through their
+    # package `exports` to dist/ — absent on a fresh checkout.
+    cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux --arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 

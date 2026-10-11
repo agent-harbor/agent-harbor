@@ -1,7 +1,7 @@
 ---
 title: Task Orchestration SDK
 status: Draft
-last_updated: 2026-08-18
+last_updated: 2026-10-09
 ---
 
 # Task Orchestration SDK
@@ -195,7 +195,11 @@ Body:
     "outputSchema":     JSONSchema?,   // see Structured results
     "outputRepairAttempts": number?,   // default 2
     "requires":         RequiredFeature[]?,  // see Requirements, not resources
-    "tier":             string?              // resolved through the task's agents[]
+    "tier":             string?,             // resolved through the task's agents[]
+    "workingCopy":      "in-place" | "isolated" | "worktree" | "cow-overlay"
+                        | "inherit" ?,       // see Working copies of sub-sessions
+    "workspace":        SubSessionWorkspace?, // see Where a sub-session works
+    "launchSlot":       string?              // see The task's launch envelope
   }
 ```
 
@@ -203,6 +207,42 @@ The server constructs the full `CreateSessionRequest` by merging this
 body with the parent task's `agents`, `sandbox`, `fleet`, `runtime`,
 `output`, `llmProvider`, and `delivery` fields. Returns the
 `SessionInfo` shape from [REST-Service/API.md §Get Task Sessions (DAG)](REST-Service/API.md#get-task-sessions-dag).
+
+#### Working copies of sub-sessions
+
+`workingCopy` says how a sub-session's workspace is isolated from its
+siblings'. Absent, the session inherits the working-copy mode of the task's
+first session — in place for a task that has none, which is what an `ah exec`
+workflow run is. Siblings that must not see each other's edits — speculative
+research exploring answers that exclude one another
+([Design-First-Product-Development.md](Design-First-Product-Development.md)
+§ "How a speculation runs") — each ask for their own (`isolated`, `worktree`,
+`cow-overlay`); the daemon provisions it when the session starts and holds it
+until the session is stopped or cancelled, including after the agent's turn has
+ended. That is what makes cancelling a branch release its workspace.
+
+`inherit` continues the session named by `continuesFrom` in the workspace it
+holds, and takes over holding it: stopping or cancelling the continuation then
+releases the workspace, and stopping or cancelling the predecessor no longer
+does. The predecessor must be a session of the same task (`400` otherwise) whose
+turn has ended (`409` while it is still running — two live agents in one
+working tree is the interference isolation exists to prevent), and `inherit`
+without `continuesFrom` is `400`. A workspace is handed over **once**: a second
+`inherit` from the same predecessor is `409`, because the first continuation
+holds that workspace and may be working in it — the work goes on by continuing
+the continuation. The server records the hand-over on the continuation in the
+server-owned label `sdk.inheritedWorkspaceFrom`, which a spawner cannot write.
+A one-turn session's work is continued this way: the next turn starts where
+the last one's files are, not from a fresh copy of the task.
+
+`workingCopy` and `workspace` ([Where a sub-session works](#where-a-sub-session-works))
+are mutually exclusive, and a spawn naming both is `400`. They differ in who
+owns the tree: a `workingCopy` workspace is held by the daemon and released
+with the session that holds it, while a `workspace` one outlives the session —
+the loop collects the work committed there and releases it with the cleanup
+token on the session record. A loop that discards a direction by cancelling
+it asks for `workingCopy`; one that collects each session's tree afterwards
+asks for `workspace`.
 
 `role` is required and is the _one_ discriminator the Manager cares
 about — it picks the prompt template, the timeout class, and the
@@ -221,6 +261,71 @@ surface on `spawnSession`;** the compaction a continuation performs is
 the continuation's reconstruction text is carried, not what performs it.
 The old spelling stays accepted on the wire so an older client is not
 broken by the rename.
+
+#### Where a sub-session works
+
+`workspace` is absent for a sub-session that works in the task's own
+workspace. Otherwise it is one of:
+
+- `{ "workingCopy": "worktree" | "cow-overlay" | "isolated",
+"fsSnapshots"?, "branch"? }` — the daemon provisions a workspace of the
+  session's own when it starts, through the same `ah branch create` path a
+  task created with `--working-copy` gets. The session record then names it
+  in server-owned `ah.workspace.*` labels (`state`, `path`, `workingCopy`,
+  `provider`, `taskBranch`, `baseCommit`, `cleanupToken`), so a loop learns
+  where its agent works — and how to release the tree — from the server.
+- `{ "sameAs": "<session id>" }` — the workspace another sub-session of the
+  SAME task was provisioned, once it is ready (a continuation working on its
+  predecessor's tree). It does not inherit the predecessor's cleanup token.
+  Membership is checked first and nothing else is looked up: a session of
+  another task — or another tenant — is refused with exactly the answer an id
+  that does not exist gets.
+- `{ "path": "<absolute path>" }` — accepted only when the canonicalized path
+  is exactly the root of a **linked** worktree of the task's repository, as
+  `git worktree list` reports it (the coordinator worktree `ah review merge
+--loop smart` hands its conflict resolver). A subdirectory of a worktree,
+  the repository's main checkout, another repository and anything else on
+  the host are refused; the executor checks the path again right before it
+  launches the session.
+
+#### The task's launch envelope
+
+A workflow task (`ah exec`, `ah review`) has no session of its own for a
+sub-session to inherit sandbox, home isolation or account from, so its
+creator declares them once: `CreateTaskRequest.subSessionLaunch`, a typed
+`SubSessionLaunchEnvelope` (sandbox and `sandboxType` — `local`,
+`devcontainer` or `vm` — the `--allow-*` switches, VM selectors, starting
+point, `homeIsolation`, the two launcher-entry flags `--cloud` /
+`--no-auto-update`, a default `account`, per-reviewer `slots` with an account
+and workspace-relative `collectOutputFiles`, and the `supervisor` channel).
+Every value is validated as a plain launcher value — never readable as a
+flag, no control characters — and a multi-tenant deployment refuses the
+field from a tenant, like a tenant-supplied ACP launch command.
+
+The envelope is stored on the task row (`tasks.sub_session_launch`) and the
+executor renders each session's launch from that stored copy **every time it
+launches a session of the task**: so it survives a daemon restart, and it
+applies to every session of the task — a spawn that names no `launchSlot`
+gets the envelope's task-wide flags and its default account, never the
+launcher defaults. `launchSlot` only selects one of the creator's slots; a
+slot the envelope does not declare is refused at spawn and again at launch,
+and a session that names a slot its task no longer has an envelope for is
+refused rather than launched with defaults. A session launched under an
+envelope is not delegated to a remote executor (which has no copy of it), and
+its environment keeps only its own agent's credential variables: every other
+provider key and token the daemon inherited from whoever started it
+(`GITHUB_TOKEN`, `OPENAI_API_KEY`, …) is removed
+(`ah_agents::llm_credentials::unrelated_credential_env_vars`).
+
+**`ah.launch.*` and `ah.workspace.*` are written only by the server.** The
+session record carries only `ah.launch.slot` — no launcher flag and no
+environment is stored in a label map. A request that names any of these
+labels is refused with `400` on every route that creates a session
+(`POST /tasks`, `POST /sessions`, `spawnSession`); a branch drops its
+parent's `ah.workspace.*` (the child works in a copy of its own, and the
+parent's cleanup token would release the parent's tree) and keeps its
+parent's `ah.launch.slot` (the fork continues the parent's conversation
+under the same account).
 
 #### Who records parentage
 
@@ -483,6 +588,11 @@ solicit human input. The SDK exposes:
   Manager can check later.
 - `feedback.get(feedbackId)` — read current state.
 - `feedback.withdraw(feedbackId)` — cancel a still-pending request.
+- `feedback.explore(feedbackId, exploration)` — record the speculative
+  exploration of an `options` request's candidate answers: which answers are
+  being researched, the session exploring each, the bound in force, and what
+  the answer did to them
+  ([Agent-Feedback.md](Agent-Feedback.md) § "Speculative exploration").
 
 The request body is unchanged from the REST contract (`type`,
 `question`, `attachments`, `options`, `contentDir`, `timeout`); the
@@ -1430,6 +1540,11 @@ debugging any REST client.
 | `readGraph` / `putGraph`           | `GET/PUT /api/v1/tasks/{tid}/graph`                          | same as `spawnSession`, per node                                                                            |
 | `budget`                           | `GET  /api/v1/tasks/{tid}/budget`                            | —                                                                                                           |
 | `pipeline` / `parallel`            | none — client-side constructors over `putGraph`              | —                                                                                                           |
+| `startOperation`                   | `POST /api/v1/tasks/{tid}/operations`                        | same as `spawnSession` for a `session` operation                                                            |
+| `readOperation` / `listOperations` | `GET  /api/v1/tasks/{tid}/operations[/{opId}]`               | —                                                                                                           |
+| `waitOperation`                    | `GET  /api/v1/tasks/{tid}/operations/{opId}/wait`            | —                                                                                                           |
+| `operationEvents`                  | `GET  /api/v1/tasks/{tid}/operations/{opId}/events`          | —                                                                                                           |
+| `cancelOperation` / `resume…`      | `POST /api/v1/tasks/{tid}/operations/{opId}/{cancel,resume}` | —                                                                                                           |
 
 ## Capability discovery
 
@@ -1444,6 +1559,11 @@ caller whose role ∉ `{manager, supervisor}`, `spawnSession`,
 `capabilities`, so a well-behaved wrapper never offers them — but the
 server still enforces the gate on the wire (the discovery list is a
 convenience, not the boundary).
+
+The role filter is implemented in `handlers::sdk::capabilities_for_role`: a
+non-`{manager, supervisor}` token is not offered `spawnSession`,
+`channels.notify`, `writeLoopState`, `putGraph`, `startOperation`,
+`cancelOperation`, or `resumeOperation`.
 
 `placement.requirements` is the one entry that is not a route. `requires`
 and `tier` are FIELDS on `spawnSession` and on graph nodes, and a server
@@ -1479,17 +1599,81 @@ difference.
     "readGraph",
     "putGraph",
     "budget",
-    "placement.requirements"
+    "placement.requirements",
+    "startOperation",
+    "readOperation",
+    "listOperations",
+    "waitOperation",
+    "operationEvents",
+    "cancelOperation",
+    "resumeOperation"
   ],
+  "contracts": {
+    "operations": { "versions": [1], "kinds": ["session"], "lifecycle": ["cancel", "resume"] },
+    "workflowGraph": {
+      "schemaVersions": [1],
+      "nodeKinds": [
+        "session",
+        "script",
+        "workflow",
+        "action",
+        "observe",
+        "sequence",
+        "condition",
+        "parallel",
+        "forEach",
+        "wait",
+        "repeatUntil",
+        "extension"
+      ],
+      "expressionOperators": [
+        "ref",
+        "literal",
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+        "and",
+        "or",
+        "not",
+        "exists",
+        "length"
+      ]
+    },
+    "workflowRegistry": { "versions": [1] }
+  },
   "limits": {
     "memoryPerFileBytes": 1048576,
     "memoryTotalBytes": 52428800,
     "feedbackTotalContentBytes": 524288000,
     "graphNodes": 512,
-    "graphDepth": 32
+    "graphDepth": 32,
+    "operations": 4096,
+    "operationWaitMs": 60000
   }
 }
 ```
+
+`contracts` is the negotiation surface for the durable operation API
+([Graph Workflows](Graph-Workflows.md#shared-operation-api)): a client checks
+that `operations.versions` contains the contract version it writes and that
+`operations.kinds` contains the kind it is about to start before it sends the
+request, and every request repeats its `contractVersion` so the server refuses
+one it would misread (`unsupported_contract_version`) instead of dropping
+fields it does not know. `kinds` lists what the server EXECUTES; the contract
+vocabulary is wider and the rest is refused before anything is recorded.
+
+`waitOperation` (TypeScript) and `wait_operation` (Python) loop over the
+server's long poll until the operation settles or the caller's deadline
+passes. Each round trip asks the server to hold for the whole remaining time,
+up to `operationWaitMs` (the Python client also keeps half its socket timeout
+for the server). An unsettled answer that comes back sooner than 200 ms — the
+interval at which the server re-reads a held operation — is followed by a
+client-side pause for the rest of that interval, cut short by the deadline and
+(TypeScript) by the caller's abort signal, so a server or proxy that answers
+without holding costs a few requests a second rather than a busy loop.
 
 `putGraph` is **role-gated** to `{manager, supervisor}` for the same
 reason `spawnSession` is — a graph is a spawn fan-out with a scheduler
@@ -1556,9 +1740,15 @@ answer.
 
 ## Planned Changes: Shared Operations and Visual Workflows
 
-☐ Add durable session/script/action/workflow/wait operations shared by program
-execution and graph constructors. Preserve task authority, operation identity,
-placement, result schemas, and completion gates. Structured loops materialize
-acyclic rounds through the existing task graph scheduler; free cycles remain
-invalid. Version non-session node kinds and advertise capabilities. See
+✓ Durable `session` operations with stable keys, receipts, typed errors,
+contract negotiation, adoption of existing sessions, and cancel/resume are
+implemented (Graph-Workflows GW1): they admit through the same
+`create_sub_session` path as `spawnSession`, so task authority, placement,
+budgets and result schemas are shared rather than re-implemented.
+
+☐ Add script/action/workflow/wait operations shared by program execution and
+graph constructors. Preserve task authority, operation identity, placement,
+result schemas, and completion gates. Structured loops materialize acyclic
+rounds through the existing task graph scheduler; free cycles remain invalid.
+Version non-session node kinds and advertise capabilities. See
 [Graph Workflows](Graph-Workflows.md#shared-operation-api).

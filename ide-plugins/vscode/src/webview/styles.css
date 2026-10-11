@@ -501,6 +501,18 @@ button {
   font-size: 11px;
 }
 
+/* The disclaimer of a mockup derived from the user's own product: set apart
+   from the question with the editor's warning colours so it reads as a
+   statement about the mockup, not as part of the question. */
+.ah-feedback-banner .ah-mockup-disclaimer {
+  margin-top: 6px;
+  padding: 5px 7px;
+  border-left: 3px solid var(--vscode-editorWarning-foreground, var(--vscode-focusBorder));
+  color: var(--vscode-foreground);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
 .ah-feedback-banner strong {
   display: block;
   margin-top: 2px;

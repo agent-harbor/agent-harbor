@@ -1,0 +1,102 @@
+#+TITLE: The ACP client advertises agent capabilities as its own client capabilities
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-11
+  :observed_in: agent-harbor @ b6cf2a942
+  :area: crates/ah-agents/src/agent_init.rs, crates/ah-agents/src/acp_session.rs, crates/ah-agents/src/acp_pool.rs, crates/ah-rest-server/src/acp_bridge.rs
+  :END:
+
+* Observed
+
+  Every `initialize` request Agent Harbor's ACP client sends puts three agent
+  capabilities inside `clientCapabilities`:
+
+  #+begin_src json
+  "clientCapabilities": {
+    "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
+    "mcpCapabilities": {"http": false, "sse": false},
+    "loadSession": false,
+    "fs": {"readTextFile": true, "writeTextFile": true},
+    "terminal": true
+  }
+  #+end_src
+
+  The object is built in four places: the default of `AgentInitConfig::new()`
+  (`crates/ah-agents/src/agent_init.rs`), whose doc comment also tells callers
+  that `clientCapabilities` "should contain" `promptCapabilities`,
+  `mcpCapabilities` and `loadSession`; `AcpAgentSession::start_with_handshake_timeout()`
+  (`crates/ah-agents/src/acp_session.rs`); the pool's
+  `get_or_spawn_process()` (`crates/ah-agents/src/acp_pool.rs`); and
+  `AcpBridge::start_io_task()` (`crates/ah-rest-server/src/acp_bridge.rs`).
+  The first two send the object above; the pool and the bridge send the three
+  misplaced keys alone, without `fs` or `terminal`.
+
+  Nothing in `crates/ah-agents/src` reads the agent's own `agentCapabilities`
+  from the `initialize` response, so the client also never learns whether an
+  agent supports `session/load`, and it has no place to learn whether it
+  supports `session/fork`.
+
+  The misplaced keys are ignored rather than rejected: neither schema version
+  below declares `deny_unknown_fields` on `ClientCapabilities`, so agents accept
+  the request and the client behaves as if only its real client capabilities
+  were sent (`fs` and `terminal`, or none at all from the pool and the bridge).
+  The defect is that `"loadSession": false` reads as a switch and controls
+  nothing, and that the shared builder documents the wrong shape to every new
+  caller.
+
+* Expected
+
+  ACP defines `loadSession`, `promptCapabilities` and `mcpCapabilities` as
+  **agent** capabilities, returned by the agent in the `initialize` response's
+  `agentCapabilities`, and defines client capabilities as `fs` and `terminal`
+  (plus `_meta`) only — <https://agentclientprotocol.com/protocol/initialization#client-capabilities>
+  and § "Agent Capabilities" on the same page. Session forking is likewise an
+  agent capability, `agentCapabilities.sessionCapabilities.fork`, marked
+  unstable.
+
+  The client should send only client capabilities, and should read the agent's
+  `loadSession` and `sessionCapabilities` from the response.
+  `milestones/2026-10-06-Enabled-Practices.milestones.org` EP10 selects a fork
+  mechanism per agent and needs that second half.
+
+* Evidence
+
+  Measured from source, not from traffic:
+
+  - `vendor/agent-client-protocol-schema/rust/client.rs`, `struct ClientCapabilities`
+    (crate version 0.4.11, the version this workspace pins): fields `fs`,
+    `terminal`, `meta` only. `vendor/agent-client-protocol-schema/rust/agent.rs`,
+    `struct AgentCapabilities`: `load_session`, `prompt_capabilities`,
+    `mcp_capabilities`, `meta`.
+  - The same split in `agent-client-protocol-schema` 0.10.5 (vendored by the
+    `codex-acp` 0.7.4 package in the Nix store), where `AgentCapabilities` also
+    carries `session_capabilities`, and `SessionCapabilities::fork` is gated by
+    the `unstable_session_fork` feature.
+  - goose, an ACP agent, sets `load_session(true)` on `AgentCapabilities` in its
+    `initialize` handler (`third-party/goose/crates/goose/src/acp/server.rs`).
+  - `grep -rn 'agentCapabilities\|sessionCapabilities' crates/ah-agents/src`
+    returns nothing.
+
+* Suggested direction
+
+  Drop the three keys from the four builders and from the `AgentInitConfig` doc
+  comment, and parse `agentCapabilities` from the `initialize` response into a
+  typed value the session keeps, so EP10 can read `loadSession` and
+  `sessionCapabilities.fork` from it. goose handles `session/fork` without
+  advertising `sessionCapabilities.fork`, so a missing capability cannot be
+  read as "unsupported"; EP10 probes the method as well.
+
+  Do not "complete" the pool's object by adding `fs` and `terminal` to it.
+  Its sessions run in shared mode (`AcpAgentSession::new_with_shared_process()`),
+  where the session has no handle on the agent's stdin and its replies to
+  `fs/*` and `terminal/*` requests are dropped (see the shared-mode comment in
+  `AcpAgentSession::spawn_shared_output_processor()`), so advertising them would
+  leave a delegating agent waiting for an answer. The pool's agents run their
+  own commands, as every agent did before the client began advertising them.
+
+* Related
+
+  `milestones/2026-10-06-Enabled-Practices.milestones.org` EP10 (per-agent
+  short-lived fork capability). `specs/ACP.md`.

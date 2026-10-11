@@ -2185,6 +2185,7 @@ fn timeline_task_request(org_id: &str, workspace: &std::path::Path) -> CreateTas
         parent_session_id: None,
         requires: Vec::new(),
         origin: None,
+        sub_session_launch: None,
     }
 }
 
@@ -3030,4 +3031,267 @@ async fn release_request_role_fixture(admin_url: &str, database: &str, names: &P
     .await
     .expect("drop isolated platform roles");
     cluster_admin.close().await;
+}
+
+/// The delivery state of feedback request `id`, read in `org`'s signed
+/// transaction: `(delivery_state, delivery_lease_until)`.
+async fn signed_feedback_delivery_state(
+    request_db: &Database,
+    org: &str,
+    id: ah_local_db::FeedbackRequestId,
+) -> (String, Option<String>) {
+    let mut tx = request_db.begin_tenant_tx(org).await.expect("open signed transaction");
+    let row: (String, Option<String>) = sqlx::query_as(
+        "SELECT delivery_state, delivery_lease_until FROM feedback_requests WHERE id = $1",
+    )
+    .bind(id.0)
+    .fetch_one(tx.as_mut())
+    .await
+    .expect("read the request's delivery state in its own org");
+    tx.commit().await.expect("commit signed read");
+    row
+}
+
+/// `FeedbackRequestStore`'s channel-delivery state machine through the actual
+/// non-owner request login under forced RLS, in signed org transactions --
+/// the PostgreSQL SQL the withdrawal-during-send and channel-store-blip
+/// fixes added. A withdrawal that read the request before its send was
+/// recorded re-arms the recorded delivery as an owed retraction (the JSONB
+/// predicate `channel_delivery ->> 'state'`), for a delivered message and
+/// for a send of unknown outcome, but not for a definite failure; a
+/// withdrawal whose retraction failed transiently records the attempt and
+/// leaves it owed with a retry time; an interrupted send on a withdrawn
+/// request is not closed as a failure; a deferral keeps a pending row
+/// pending with a retry time; and another org's signed transaction can
+/// neither withdraw, claim, retry nor read any of it.
+#[tokio::test]
+async fn feedback_delivery_store_uses_signed_request_role_transactions() {
+    use ah_local_db::{
+        CreateFeedbackRequestParams, FeedbackDeliveryPrecondition, FeedbackRequestStore,
+        FeedbackStatus, FeedbackType,
+    };
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "feedback-delivery-signed-transactions",
+    );
+    let fixture = executor_policy_fixture("feedback").await;
+    let request_db = &fixture.request_db;
+    let org_a = TenantContext::new(TenantId::new(fixture.org_a.clone()).expect("valid org A"));
+    let org_b = TenantContext::new(TenantId::new(fixture.org_b.clone()).expect("valid org B"));
+    ah_local_db::TaskStore::for_database(request_db, &org_a)
+        .create(&ah_local_db::CreateTaskParams {
+            id: Some(ah_local_db::TaskId("feedback-task-a".to_string())),
+            prompt: "ask over Telegram".to_string(),
+            workspace_path: None,
+            created_by_user_id: None,
+        })
+        .await
+        .expect("create org A task in a signed transaction");
+    let store_a = FeedbackRequestStore::for_database(request_db, &org_a);
+    let store_b = FeedbackRequestStore::for_database(request_db, &org_b);
+    let params = |question: &str| CreateFeedbackRequestParams {
+        task_id: "feedback-task-a".to_string(),
+        feedback_type: FeedbackType::Question,
+        question: question.to_string(),
+        options: None,
+        attachments: None,
+        context: None,
+        session_id: None,
+        content_dir: None,
+        timeout: None,
+        expires_at: None,
+        origin: Some(serde_json::json!({ "channel": "telegram" })),
+    };
+    let unclaimed = FeedbackDeliveryPrecondition::Unclaimed;
+    let expired = FeedbackDeliveryPrecondition::ClaimExpired;
+    let state_of = |id| signed_feedback_delivery_state(request_db, &fixture.org_a, id);
+    let owed_lease = Some("1970-01-01T00:00:00.000Z".to_string());
+
+    // Recorded live, then withdrawn by a caller that read the row before:
+    // re-armed for retraction; a delivery of unknown outcome likewise; a
+    // definite failure owes nothing.
+    let mut stale = Vec::new();
+    for (question, outcome) in [
+        (
+            "Delivered?",
+            serde_json::json!({ "channel": "telegram", "state": "delivered", "platformMessageId": "1" }),
+        ),
+        (
+            "Unknown outcome?",
+            serde_json::json!({ "channel": "telegram", "state": "failed", "outcomeUnknown": true }),
+        ),
+        (
+            "Definitely failed?",
+            serde_json::json!({ "channel": "telegram", "state": "failed" }),
+        ),
+    ] {
+        let record = store_a.create(&params(question)).await.expect("create request");
+        let lease = store_a
+            .claim_channel_delivery(record.id, &unclaimed, 600)
+            .await
+            .expect("claim")
+            .expect("claimed");
+        store_a
+            .record_channel_delivery(
+                record.id,
+                &FeedbackDeliveryPrecondition::Claimed(lease),
+                &outcome,
+            )
+            .await
+            .expect("record")
+            .expect("recorded");
+        stale.push(record);
+    }
+    let foreign_withdrawal = store_b
+        .withdraw_with_channel_delivery(stale[0].id, None)
+        .await
+        .map(|record| record.status)
+        .map_err(|error| error.to_string());
+    for record in &stale {
+        let withdrawn = store_a
+            .withdraw_with_channel_delivery(record.id, None)
+            .await
+            .expect("withdraw own request");
+        assert_eq!(withdrawn.status, FeedbackStatus::Withdrawn);
+    }
+    let rearmed = (
+        state_of(stale[0].id).await,
+        state_of(stale[1].id).await,
+        state_of(stale[2].id).await,
+    );
+
+    // A withdrawal whose retraction failed transiently: recorded, owed, with
+    // a retry time.
+    let unreachable = store_a.create(&params("Telegram down?")).await.expect("create");
+    let lease = store_a
+        .claim_channel_delivery(unreachable.id, &unclaimed, 600)
+        .await
+        .expect("claim")
+        .expect("claimed");
+    store_a
+        .record_channel_delivery(
+            unreachable.id,
+            &FeedbackDeliveryPrecondition::Claimed(lease),
+            &serde_json::json!({ "channel": "telegram", "state": "delivered", "platformMessageId": "2" }),
+        )
+        .await
+        .expect("record")
+        .expect("recorded");
+    let failing = serde_json::json!({
+        "channel": "telegram", "state": "delivered", "platformMessageId": "2",
+        "error": "retraction failed (attempt 1; it is retried)", "retractionAttempts": 1
+    });
+    let retrying = store_a
+        .withdraw_with_retraction_retry(unreachable.id, &failing, 3_600)
+        .await
+        .expect("withdraw with a retraction retry");
+    let (retry_state, retry_at) = state_of(unreachable.id).await;
+    let foreign_claim = store_b
+        .claim_channel_delivery(
+            unreachable.id,
+            &FeedbackDeliveryPrecondition::ClaimExpired,
+            600,
+        )
+        .await
+        .expect("org B claim attempt");
+    let foreign_retry = store_b
+        .retry_channel_retraction(
+            unreachable.id,
+            retry_at.as_deref().unwrap_or_default(),
+            &failing,
+            60,
+        )
+        .await
+        .expect("org B retry attempt");
+
+    // An interrupted send on a withdrawn request is an owed retraction.
+    let raced = store_a.create(&params("Raced?")).await.expect("create");
+    store_a
+        .claim_channel_delivery(raced.id, &unclaimed, -1)
+        .await
+        .expect("claim")
+        .expect("claimed");
+    store_a.withdraw_with_channel_delivery(raced.id, None).await.expect("withdraw");
+    let closed = store_a
+        .record_channel_delivery_unless_withdrawn(
+            raced.id,
+            &expired,
+            &serde_json::json!({ "channel": "telegram", "state": "failed", "outcomeUnknown": true }),
+        )
+        .await
+        .expect("record attempt");
+
+    // A deferred delivery stays pending with a retry time.
+    let deferred = store_a.create(&params("Deferred?")).await.expect("create");
+    let deferral = store_a
+        .defer_channel_delivery(deferred.id, &unclaimed, 3_600)
+        .await
+        .expect("defer");
+    let foreign_deferral = store_b
+        .defer_channel_delivery(deferred.id, &unclaimed, 3_600)
+        .await
+        .expect("org B deferral attempt");
+    let foreign_read = store_b.get(deferred.id).await.expect("org B read");
+
+    log.record(format_args!(
+        "foreign_withdrawal={foreign_withdrawal:?} rearmed={rearmed:?} \
+         retrying={:?} retry_state={retry_state} retry_at={retry_at:?} \
+         foreign_claim={foreign_claim:?} foreign_retry={foreign_retry:?} closed={closed:?} \
+         deferral={deferral} foreign_deferral={foreign_deferral} foreign_read={foreign_read:?}",
+        retrying.channel_delivery
+    ));
+    assert!(
+        foreign_withdrawal.is_err(),
+        "org B must not withdraw org A's request: {foreign_withdrawal:?}"
+    );
+    assert_eq!(
+        rearmed,
+        (
+            ("in_flight".to_string(), owed_lease.clone()),
+            ("in_flight".to_string(), owed_lease),
+            ("done".to_string(), None),
+        ),
+        "a delivery that may be on the channel is re-armed; a definite failure is not"
+    );
+    assert_eq!(retrying.status, FeedbackStatus::Withdrawn);
+    assert_eq!(retrying.channel_delivery.as_ref(), Some(&failing));
+    assert_eq!(retry_state, "in_flight", "the failed retraction stays owed");
+    assert!(
+        retry_at.as_deref().is_some_and(|retry_at| retry_at > "2026"),
+        "with a retry time ahead: {retry_at:?}"
+    );
+    assert_eq!(foreign_claim, None, "org B must not claim org A's delivery");
+    assert!(
+        foreign_retry.is_none(),
+        "org B must not schedule org A's retraction"
+    );
+    assert!(
+        closed.is_none(),
+        "an interrupted send on a withdrawn request is not closed"
+    );
+    assert_eq!(state_of(raced.id).await.0, "in_flight");
+    assert!(deferral, "org A defers its own delivery");
+    assert!(!foreign_deferral, "org B must not defer org A's delivery");
+    assert!(
+        foreign_read.is_none(),
+        "org B must not read org A's request"
+    );
+    let (deferred_state, deferred_until) = state_of(deferred.id).await;
+    assert_eq!(deferred_state, "pending");
+    assert!(
+        deferred_until.is_some(),
+        "a deferred delivery carries its retry time"
+    );
+    assert!(
+        store_a
+            .get(deferred.id)
+            .await
+            .expect("read")
+            .expect("own")
+            .channel_delivery
+            .is_none(),
+        "a deferral records nothing"
+    );
+
+    fixture.release().await;
 }
