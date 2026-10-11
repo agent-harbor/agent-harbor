@@ -10564,6 +10564,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     #[serial_test::serial(env)]
     fn rest_session_socket_path_relocates_long_socket_dir() {

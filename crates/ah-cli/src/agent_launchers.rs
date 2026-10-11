@@ -54,6 +54,7 @@ use ah_domain_types::AgentSoftware;
 
 use crate::common_agent_flags::CommonAgentFlags;
 
+#[cfg(unix)]
 pub(crate) const REVIEW_ACCEPTED_REPORT_FILE_ENV: &str = "AH_REVIEW_ACCEPTED_REPORT_FILE";
 #[cfg(unix)]
 const REVIEW_ACCEPTED_REPORT_STABLE_SECONDS: u64 = 5;
