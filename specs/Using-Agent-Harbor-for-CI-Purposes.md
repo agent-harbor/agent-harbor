@@ -147,6 +147,15 @@ list-instances — MUST agree; a divergence beyond the reaper window is an alert
 condition. The adapter and endpoints that wire this together are specified in the
 fleet campaign (`reprobuild-specs: Sovereign-CI-Fleet-And-GOSTI-Substrate`).
 
+Division of responsibility for cloud instances (decided 2026-10-05): GARM's
+database is the **owner of record** (it decides that an instance should exist and
+asks for its deletion), and **cleanup is delegated to Agent Harbor**, which
+guarantees termination of every instance it created without any GARM schema
+change: the job ledger and instance lease are written before the create, every
+instance is tagged, the lease reconciler reaps by tag, and the stateless `ah gc
+cloud-vms` reaper bounds any instance to its `ah-expires-at`. See
+[Direct Sandbox Launch § The `cloud-vm` substrate](REST-Service/Direct-Sandbox-Launch.md#the-cloud-vm-substrate-ah6).
+
 ## Non-Goals
 
 - **Long-term artifact storage** — that is CI-system territory, not the

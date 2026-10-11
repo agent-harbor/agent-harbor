@@ -1414,6 +1414,99 @@ pub enum GcCommands {
     /// that substrate.
     #[command(name = "resources")]
     Resources(GcResourcesArgs),
+    /// Terminate cloud-vm sandbox-job instances past their `ah-expires-at`.
+    ///
+    /// The independent expiry reaper of the `cloud-vm` substrate
+    /// (Direct-Sandbox-Launch.md § Independent expiry reaper). Stateless: it
+    /// needs only cloud credentials, never the ledger, the lease DB or a
+    /// running server, so a timer running it bounds every instance's life even
+    /// when all Agent Harbor state is gone. **Previews by default.** Exits 0
+    /// when no expired instance remains, 3 otherwise.
+    #[command(name = "cloud-vms")]
+    CloudVms(GcCloudVmsArgs),
+}
+
+/// Arguments for `ah gc cloud-vms`.
+#[derive(Debug, Clone, Args)]
+pub struct GcCloudVmsArgs {
+    /// Cloud orchestrator id; defaults to `$AH_SANDBOX_CLOUD_VM_ORCHESTRATOR`.
+    #[arg(long)]
+    pub orchestrator: Option<String>,
+
+    /// Deployment id (`ah-owner` tag); defaults to `$AH_DEPLOYMENT_ID`.
+    #[arg(long)]
+    pub deployment_id: Option<String>,
+
+    /// Only instances more than this many seconds past `ah-expires-at`.
+    #[arg(long, default_value_t = 300)]
+    pub grace_seconds: u64,
+
+    /// Actually terminate. Without it the command only reports.
+    #[arg(long)]
+    pub apply: bool,
+
+    /// Output a machine-readable report.
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl GcCloudVmsArgs {
+    /// Run the expiry reaper.
+    pub async fn run(&self) -> Result<()> {
+        use crate::sandbox_jobs_cloud_vm as cloud_vm;
+        let orchestrator = self
+            .orchestrator
+            .clone()
+            .or_else(|| std::env::var(cloud_vm::ENV_ORCHESTRATOR).ok())
+            .filter(|s| !s.is_empty())
+            .context(
+                "no orchestrator: pass --orchestrator or set AH_SANDBOX_CLOUD_VM_ORCHESTRATOR",
+            )?;
+        let deployment_id =
+            self.deployment_id.clone().unwrap_or_else(cloud_vm::deployment_id_from_env);
+        let orch = tokio::task::spawn_blocking(move || {
+            crate::agent::cloud_vm_session_launcher::resolve_cloud_orchestrator(&orchestrator)
+        })
+        .await??;
+        let report = cloud_vm::reap_expired(
+            orch,
+            &deployment_id,
+            std::time::Duration::from_secs(self.grace_seconds),
+            self.apply,
+        )
+        .await?;
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!(
+                "inspected {} instance(s) of deployment {deployment_id}; {} past expiry{}",
+                report.inspected,
+                report.expired.len(),
+                if self.apply {
+                    ""
+                } else {
+                    " (preview; --apply terminates)"
+                }
+            );
+            for e in &report.expired {
+                println!(
+                    "  {} job={} overdue={}s {}",
+                    e.vm_id,
+                    e.job_id.as_deref().unwrap_or("-"),
+                    e.overdue_seconds,
+                    match (&e.error, e.terminated) {
+                        (Some(err), _) => format!("terminate FAILED: {err}"),
+                        (None, true) => "terminated".to_string(),
+                        (None, false) => "would terminate".to_string(),
+                    }
+                );
+            }
+        }
+        if !report.clean() {
+            std::process::exit(3);
+        }
+        Ok(())
+    }
 }
 
 /// Arguments for `ah gc resources` (the non-ZFS provider-aware sweep).
@@ -1590,6 +1683,7 @@ impl GcArgs {
             GcCommands::StartingPoints(args) => args.run().await,
             GcCommands::ZfsSnapshots(args) => args.run().await,
             GcCommands::Resources(args) => args.run().await,
+            GcCommands::CloudVms(args) => args.run().await,
         }
     }
 }

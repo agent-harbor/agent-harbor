@@ -223,12 +223,13 @@ old process; CI hosts should drain before upgrading.
   the environment of every process of the job (`AH_SANDBOX_JOB_ID`), labels in
   the ledger. `vm`/`cloud-vm`: resource tags `ah-job-id`, `ah-server-id`,
   `ah-expires-at`, plus the caller's labels.
-- `vm`/`cloud-vm` (AH6): a periodic reconcile, run by the sweeper and by
-  `ah gc`, compares the ledger with the substrate's list source. For
-  `cloud-vm` that source is the cloud list-instances API, which is
-  authoritative for billable resources. A resource tagged with this server's
-  id but not backed by a live ledger entry is destroyed within the sweep
-  interval.
+- `cloud-vm` (AH6): the server's lease reconciler compares the leases with
+  the cloud's list-instances API, which is authoritative for billable
+  resources; a sandbox-job lease is live only while the ledger has its job
+  live, and an instance with no lease is quarantined and then terminated. `ah
+gc cloud-vms` independently terminates any instance past its
+  `ah-expires-at`. See [The `cloud-vm` substrate](#the-cloud-vm-substrate-ah6).
+- `vm`: the same model once the GOSTI-backed substrate lands (AH1).
 - `local-sandbox` (v1): the job's processes die with the server (parent-death
   signal), the startup reconcile FREEs anything the ledger still lists, and the
   cleanup-token teardown also sweeps processes by owner tag. A continuous
@@ -236,6 +237,119 @@ old process; CI hosts should drain before upgrading.
 - GARM additionally reconciles its own DB against `GET /sandbox-jobs` (its
   `ListInstances`), and deletes instances it does not know — the two layers are
   independent backstops.
+
+### The `cloud-vm` substrate (AH6)
+
+A `cloud-vm` job is one cloud instance created for the job and terminated with
+it. The substrate adds nothing new to the lifecycle above; it binds each job to
+the resource-management chassis the server already runs for cloud sessions
+([Task-Resource-Management.md](../Task-Resource-Management.md) § 2, § 4, § 5;
+[Durable-Execution-State-and-HA.md](../Durable-Execution-State-and-HA.md) § 2,
+§ 3): the instance lease, the tag-based reconciler/reaper and its quarantine.
+Nothing in it knows what the job's command is for.
+
+**Ownership.** When a CI control plane (GARM) drives these endpoints, the
+control plane's own database is the **owner of record** of the runner
+instance: it decides when an instance should exist and calls `DELETE`.
+Teardown is **delegated** to Agent Harbor. The server guarantees that every
+instance it created is terminated, whether or not the caller ever calls
+`DELETE`, survives, or remembers the job. The control plane's own orphan sweep
+over `GET /sandbox-jobs` stays as an independent second backstop. Agent Harbor
+does not read or write the control plane's database.
+
+**Configuration.** The substrate is available only when the server is
+configured with:
+
+- `AH_SANDBOX_CLOUD_VM_ORCHESTRATOR` — the cloud orchestrator id (`aws-ec2`, …)
+  resolved from the same credential environment as cloud sessions.
+- `AH_SANDBOX_CLOUD_VM_IMAGE` — the default image; a launch's `image`
+  overrides it. A launch's `flavor` is the provider instance type (default:
+  the adapter's).
+- `AH_SANDBOX_CLOUD_VM_EXPIRY_REAPER` — a non-empty description of the
+  **independent expiry reaper** deployed for this account (normally a timer
+  running `ah gc cloud-vms --apply`, see below). The server refuses to enable
+  the substrate without it: an instance whose job outlives every Agent Harbor
+  process must still be terminated, and the only mechanisms that survive the
+  server are the cloud itself and a reaper with its own liveness
+  ([Cloud-VM-Adapters.md § Crash-safe lifecycle](../Cloud-VM-Adapters.md#crash-safe-lifecycle)).
+
+Without them the substrate answers `501 substrate-unavailable`, and the reason
+names the missing setting. The adapter must support the plain user-data
+launch (`CloudOrchestrator::create_vm_with_user_data`); one that does not fails
+the launch (`failed`, `launchFailed`) before anything is created.
+
+**Payload.** The job's `command`, `env` and `stdin` are rendered into a
+first-boot shell script delivered as the instance's user data. The script, in
+order: arms an in-guest power-off at the job's `expiresAt`; runs the command
+with `stdin` on its standard input; powers the instance off when the command
+ends. Instances are launched with "terminate on guest shutdown", so the power
+off terminates the instance. The command's status is not observable
+(`commandExitCode`/`commandSignal` stay `null`); a job whose instance has
+powered off is `exited` with `exitCode: null`.
+
+**Create (R1, R2).** Before the provider call, the server commits both the
+job's ledger record (`pending`) and an instance lease (`creating`,
+`desired=running`, lease id = job id, `attributes.sandboxJobId`). The provider
+create is idempotent under the job id (EC2 `ClientToken`; deterministic name
+and adopt-by-tag elsewhere). The returned instance id is written back to the
+lease before the job is reported `running`. Every instance and its root volume
+carry the tags:
+
+| tag             | value                                        |
+| --------------- | -------------------------------------------- |
+| `ah-owner`      | the deployment id (`AH_DEPLOYMENT_ID`)       |
+| `ah-lease-id`   | the lease id (= the job id)                  |
+| `ah-job-id`     | the job id                                   |
+| `ah-server-id`  | the issuing server's id                      |
+| `ah-expires-at` | the job's `expiresAt`, Unix seconds          |
+| caller `labels` | verbatim, never overriding the reserved keys |
+
+**Exit (R2).** The server polls the provider's tagged inventory for the
+instance. When it has powered off, or is absent from two consecutive
+inventories, the job is `exited` and its lease is driven to `terminated`.
+
+**Teardown (R3, R7).** `DELETE`, TTL, idle timeout and cleanup-token
+redemption first set the lease's `desired=terminated` (durable), then call the
+provider's terminate and wait (bounded) for an inventory that no longer lists
+the instance before marking the lease `terminated`. If the provider is
+unreachable, the job still reaches `destroyed`, and the lease's
+`desired=terminated` makes the reconciler finish the terminate later. A
+`cleanupToken` (`cloud-vm.v1`) carries `{jobId, leaseId, orchestrator, vmId,
+serverId, tenant}`. Without a ledger entry it is redeemed against the lease,
+and without a lease it is redeemed by tag (`ah-job-id`, checked against
+`ah-server-id`). It never terminates an instance carrying another server's id.
+
+**Restart (R4).** Startup FREEs every non-terminal `cloud-vm` job through its
+cleanup payload (above). This includes a job whose create was in flight when
+the server died: the pre-spawn payload names the lease, and the lease and the
+`ah-job-id` tag find the instance even though its id was never recorded.
+
+**Reconcile (R5).** The server's lease reconciler (startup pass, then every
+`AH_RECONCILE_INTERVAL_SECS`) inventories the orchestrator by `ah-owner`:
+
+- a sandbox-job lease is **live** exactly while its job is non-terminal in the
+  ledger. A lease whose job the ledger no longer has live (destroyed, or the
+  ledger was lost) is reaped like an abandoned session lease;
+- an instance tagged `ah-owner` with **no lease** (the lease database was lost
+  or restored) is quarantined. It is terminated after it has been seen in at
+  least 2 scans and is older than `AH_RECONCILE_QUARANTINE_MIN_AGE_SECS`
+  (default 3600), and an operator alert is logged first.
+
+**Independent expiry reaper (R6).** `ah gc cloud-vms` lists the
+orchestrator's instances by `ah-owner` and terminates every one whose
+`ah-expires-at` lies more than `--grace-seconds` (default 300) in the past. It
+uses only cloud credentials (no ledger, no lease database, no running server),
+previews by default, terminates with `--apply`, and never touches an instance
+without both tags. Run from a timer, it bounds the life of any instance, even
+one whose every Agent Harbor record is gone, to `expiresAt` + grace + timer
+period. It exits `0` when nothing past its expiry remains, and `3` otherwise.
+
+**Divergence (alerting).** Two conditions mean the reconcile sources disagree:
+the reconciler's `leaked` gauge staying above zero longer than one quarantine
+window, and `ah gc cloud-vms` finding (or failing to terminate) an expired
+instance. Both are logged at WARN under the `ah::sandbox_jobs::cloud_vm`
+target. Comparing against the control plane's database is the control plane's
+side (GARM's sweep).
 
 ### `cleanupToken`
 
@@ -588,15 +702,15 @@ whose home holds nothing sensitive is still recommended as defence in depth.
 
 ## Implementation status
 
-| part                                                           | status                                              |
-| -------------------------------------------------------------- | --------------------------------------------------- |
-| endpoints, ledger, TTL sweeper, idempotency, name conflict     | AH2 — implemented                                   |
-| `local-sandbox` substrate (Linux)                              | AH2 — implemented                                   |
-| `local-sandbox` substrate (macOS, Windows)                     | launcher runs; not yet gated                        |
-| signed capability manifest + labels                            | AH2 — implemented                                   |
-| `ah sandbox --via-daemon/--detach`                       | AH2 — implemented                                   |
-| `vm` substrate                                                 | AH1 — returns `501` until then                      |
-| `cloud-vm` substrate, cloud reconcile source, cost reconcile   | AH1 + AH6 — `501` until then                        |
-| ledger in the daemon DB + `ah gc` integration                  | AH6 (v1 ledger: JSON files in the daemon state dir) |
-| RESUME branch of R4                                            | not planned for v1                                  |
-| `startingPoint` on launch (per-job branch of a starting point) | specified, not implemented (AH5)                    |
+| part                                                           | status                                                          |
+| -------------------------------------------------------------- | --------------------------------------------------------------- |
+| endpoints, ledger, TTL sweeper, idempotency, name conflict     | AH2 — implemented                                               |
+| `local-sandbox` substrate (Linux)                              | AH2 — implemented                                               |
+| `local-sandbox` substrate (macOS, Windows)                     | launcher runs; not yet gated                                    |
+| signed capability manifest + labels                            | AH2 — implemented                                               |
+| `ah sandbox --via-daemon/--detach`                             | AH2 — implemented                                               |
+| `vm` substrate                                                 | AH1 — returns `501` until then                                  |
+| `cloud-vm` substrate, cloud reconcile source, expiry reaper    | AH6 — implemented (adapters with a user-data launch: `aws-ec2`) |
+| ledger in the daemon DB + `ah gc` integration                  | AH6 (v1 ledger: JSON files in the daemon state dir)             |
+| RESUME branch of R4                                            | not planned for v1                                              |
+| `startingPoint` on launch (per-job branch of a starting point) | specified, not implemented (AH5)                                |
