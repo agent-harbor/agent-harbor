@@ -80,6 +80,9 @@ import repro_dsl_stdlib/foreign_env
 # exactly what makes a missing import hard to spot: the environment still
 # works, it just silently stops being the one the recipe describes.
 #
+# Catalog packages (``prek``, ``shfmt``) are not imported: they live in
+# ``reprobuild-packages`` and a ``uses:`` entry resolves them from there.
+#
 # Imported individually rather than through
 # ``repro_dsl_stdlib/catalog_registry`` so this provider compiles the six-odd
 # modules it actually uses instead of the whole catalog — the same rule
@@ -94,8 +97,6 @@ import repro_dsl_stdlib/packages/python3
 import repro_dsl_stdlib/packages/just
 import repro_dsl_stdlib/packages/node
 import repro_dsl_stdlib/packages/uv
-import repro_dsl_stdlib/packages/prek
-import repro_dsl_stdlib/packages/shfmt
 import repro_dsl_stdlib/packages/addlicense
 import repro_dsl_stdlib/packages/jq
 import repro_dsl_stdlib/packages/clang
