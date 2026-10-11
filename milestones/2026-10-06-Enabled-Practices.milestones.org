@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md; EP1, EP8, EP10 and EP14 can start in parallel after review.
+  :next_steps: Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md; EP8, EP10 and EP14 can start in parallel after review; EP1 also waits on Extensions M2 and Workspace-and-Execution-Profiles WA1.
   :last_updated: 2026-10-11
   :current_milestone: EP1
   :executive_summary: Practices as Extensions; persistent agents (Coordinator, Spec Index) with cheap forks; promotion; cost and cache accounting.
@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Deliver configurable development practices as Extensions with a Practices view; assemble prompts from enabled Extensions; reconcile practice-owned schedules and persistent agents; automate agents-to-dev promotion; define persistent agents with cheap forks, aliases and fork-mode questions; ship the Coordinator and Spec Index agents; measure cost with cache reads and writes.
-  :related_specs: [[file:../specs/Enabled-Practices.md][Enabled Practices]], [[file:../specs/Extensions.md][Extensions]], [[file:../specs/Scheduled-Tasks.md][Scheduled Tasks]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:../specs/Persistent-Agents.md][Persistent Agents]], [[file:../specs/Coordinator-Agent.md][Coordinator]], [[file:../specs/Spec-Index-Agent.md][Spec Index]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/3rd-Party-Agents/Prompt-Caching.md][Prompt Caching]], [[file:../specs/Workflows.md][Workflow Commands]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/CLI/extensions.md][Extensions CLI]], [[file:../specs/CLI/repo.md][Repo CLI]], [[file:../specs/CLI/ai-workflow.md][Implementation Workflow]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files]], [[file:../specs/ah-lib/ah-lib-overview.md][ah-lib Overview]]
+  :related_specs: [[file:../specs/Enabled-Practices.md][Enabled Practices]], [[file:../specs/Extensions.md][Extensions]], [[file:../specs/Scheduled-Tasks.md][Scheduled Tasks]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:../specs/Persistent-Agents.md][Persistent Agents]], [[file:../specs/Coordinator-Agent.md][Coordinator]], [[file:../specs/Spec-Index-Agent.md][Spec Index]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/3rd-Party-Agents/Prompt-Caching.md][Prompt Caching]], [[file:../specs/Workflows.md][Workflow Commands]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/CLI/extensions.md][Extensions CLI]], [[file:../specs/CLI/repo.md][Repo CLI]], [[file:../specs/CLI/ai-workflow.md][Implementation Workflow]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files]], [[file:../specs/ah-lib/ah-lib-overview.md][ah-lib Overview]], [[file:2026-09-25-Extensions.milestones.org][Extensions Milestones (M2)]], [[file:2026-10-06-Workspace-and-Execution-Profiles.milestones.org][Workspace and Execution Profiles (WA1)]], [[file:../specs/Agent-Session-Supervision.md][Agent Session Supervision]], [[file:Agent-Session-Supervision.milestones.org][Agent Session Supervision Milestones (M1, M5)]]
   :END:
 
   Implementation is pending specification review. Verification names below are
@@ -23,9 +23,10 @@
   practice-owned schedules running idempotent workflows, and the Coordinator is a
   =[[persistent_agents]]= part whose per-agent fork cost is proven first.
 
-  Four milestones have no dependencies and can start at once: EP1 (practice
-  model), EP8 (forge write client), EP10 (fork capability matrix) and EP14 (cost
-  and cache accounting). From EP1 follow EP2 (prompt assembly), then EP3 (standard
+  Three milestones have no dependencies and can start at once: EP8 (forge write
+  client), EP10 (fork capability matrix) and EP14 (cost and cache accounting).
+  EP1 (practice model) has no dependency in this file but waits on two external
+  milestones. From EP1 follow EP2 (prompt assembly), then EP3 (standard
   practice content); EP5 (owned schedules); EP4 (Practices view, after EP2 and
   EP5); EP6 (landing branch); and EP7 (repo init, after EP3 and EP5). EP9
   (promotion and the PR-gated landing-branch route) needs EP3, EP5, EP6 and EP8.
@@ -48,6 +49,20 @@
   built-in practices; the remaining Extras-to-Extensions renames are tracked in
   [[file:2026-09-25-Extensions.milestones.org][Extensions Milestones]].
 
+  This campaign consumes milestones of three others, named in
+  =:external_prereqs:=. EP1 needs Extensions M2, because the payload loader reads
+  only =extra.toml= and built-in practices are specified with =extension.toml=
+  manifests. The later Extensions renames (M3-M7) touch EP1's files but block
+  nothing here. EP1, EP4 and EP5 need Workspace-and-Execution-Profiles WA1,
+  which wires the database workspace layer into session configuration
+  resolution and injects database layers on the client. Until then the
+  server's session paths inject only the org layer, the client injects none,
+  and no session sees a team-, workspace- or repository-scope enablement; only
+  the Extensions defaults endpoint selects those layers.
+  EP11 needs Agent-Session-Supervision M1 (obligation ledger, claims and launch
+  capsule) and M5 (reconciliation and fenced relaunch) for one live session per
+  owner key.
+
 * Milestones
 
 ** EP1: Practice extension points in manifests and enablement
@@ -56,6 +71,7 @@
    :depends_on:
    :complexity: medium
    :prior_milestones: 2026-09-25-Extensions.milestones.org
+   :external_prereqs: 2026-09-25-Extensions.milestones.org#M2 2026-10-06-Workspace-and-Execution-Profiles.milestones.org#WA1
    :END:
 
 *** Deliverables
@@ -64,6 +80,8 @@
     - [ ] Add the final enablement-resolution step: exclusive-slot, contract, =depends_on= and =conflicts= checks, explained with every involved key's origin.
     - [ ] Resolve built-in Extensions from =ah-lib://extensions/<name>= through the overlay chain, installed by default, contributing their default enablement as the lowest-precedence value.
     - [ ] Expose "active provider of slot S" and its options to core code; add =ah extensions list --category=.
+    - [ ] Rename the =extras= configuration fragment and its =extras.<name>.*= keys to =extensions= (=crates/ah-extensions/src/fragment.rs=), migrating stored fragments. Extensions M2 renames only the file-scope =[extensions]= section; no Extensions milestone renames the fragment.
+    - [ ] Select the database repository layer when resolving a session's configuration, so a repository-scope enablement reaches the session. Today only the Extensions defaults endpoint selects it (=DbLayerSelectors= in =crates/ah-rest-server/src/config.rs=); WA1 wires the workspace layer.
     - [ ] Add =ah extensions enable|disable <name> [--scope] [--clear]=, which write or clear only =extensions.<name>.enabled= at one scope, refuse pinned keys naming the pinning scope, and refuse writes that fail enablement resolution (today =add= and =remove= edit only the file-scope =[extras] default= list).
 
 *** Verification
@@ -164,6 +182,7 @@
    :status: planned
    :depends_on: EP1
    :complexity: large
+   :external_prereqs: 2026-10-06-Workspace-and-Execution-Profiles.milestones.org#WA1
    :END:
 
 *** Deliverables
@@ -216,6 +235,7 @@
    :status: planned
    :depends_on: EP1 EP2 EP5
    :complexity: medium
+   :external_prereqs: 2026-10-06-Workspace-and-Execution-Profiles.milestones.org#WA1
    :END:
 
 *** Deliverables
@@ -522,7 +542,7 @@
    :status: planned
    :depends_on: EP1 EP5 EP10 EP14
    :complexity: large
-   :external_prereqs: specs/Agent-Session-Supervision.md
+   :external_prereqs: Agent-Session-Supervision.milestones.org#M1 Agent-Session-Supervision.milestones.org#M5
    :END:
 
 *** Deliverables
