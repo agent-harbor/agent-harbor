@@ -688,6 +688,10 @@ fn redraw_main_thread_tray() {
         let Some(tray) = slot.as_mut() else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        if let Some(dark) = menu_bar_is_dark(&tray.tray_icon) {
+            tray.model.apply(TrayUpdate::DarkAppearance(dark), unix_now_ms());
+        }
         let render = tray.model.render(unix_now_ms());
         show_render(&tray.tray_icon, &render);
         match render.next_frame_in {
@@ -697,6 +701,37 @@ fn redraw_main_thread_tray() {
             None => tray.timer.stop(),
         }
     });
+}
+
+/// Whether the menu bar holding the status item is dark. That follows the
+/// wallpaper as well as the system appearance, so the app-wide light/dark
+/// setting is not enough to pick black or white ink.
+#[cfg(all(feature = "tray", target_os = "macos"))]
+fn menu_bar_is_dark(tray_icon: &tray_icon::TrayIcon) -> Option<bool> {
+    use objc::{msg_send, runtime::Object, sel, sel_impl};
+
+    let item = tray_icon.ns_status_item()?;
+    let item = (&*item) as *const _ as *mut Object;
+    // SAFETY: plain AppKit getters on a live status item, on the main thread.
+    unsafe {
+        let button: *mut Object = msg_send![item, button];
+        if button.is_null() {
+            return None;
+        }
+        let appearance: *mut Object = msg_send![button, effectiveAppearance];
+        if appearance.is_null() {
+            return None;
+        }
+        let name: *mut Object = msg_send![appearance, name];
+        if name.is_null() {
+            return None;
+        }
+        let utf8: *const std::os::raw::c_char = msg_send![name, UTF8String];
+        if utf8.is_null() {
+            return None;
+        }
+        Some(std::ffi::CStr::from_ptr(utf8).to_string_lossy().contains("Dark"))
+    }
 }
 
 #[cfg(all(feature = "tray", not(target_os = "linux")))]

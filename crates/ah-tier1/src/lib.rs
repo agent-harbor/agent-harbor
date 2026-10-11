@@ -37,6 +37,7 @@ use global_hotkey::hotkey::{Code, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+mod activity_feed;
 mod animation;
 mod audio;
 pub mod autostart;
@@ -1635,6 +1636,11 @@ async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
             ah_bin,
             OsString::from("--log-file"),
             log_file.into_os_string(),
+            // TODO(daemon-spawn-command): `ah daemon serve` now prints a
+            // deprecation pointing at `ah server start`, but that command is the
+            // access-point server and refuses to start without ACP agents. Move
+            // once the CLI offers a drop-in local-daemon command
+            // (specs/Auto-Daemonization.md, "On-demand spawn").
             OsString::from("daemon"),
             OsString::from("serve"),
             OsString::from("--daemon-child"),
@@ -2073,11 +2079,11 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     controller.ui.on_system_appearance_changed(move |dark| {
         let _ = appearance_tx.send(tray::TrayUpdate::DarkAppearance(dark));
     });
-    // TODO(tray-activity-feed): feed `TrayUpdate::Activity` from the daemon's
-    // `GET /api/v1/metrics/tokens` SSE stream while the daemon is running,
-    // without ever starting it for the tray (specs/Auto-Daemonization.md,
-    // "Tier 1"; specs/Agent-Harbor-GUI.md "Data source").
-    let _activity_tx = tray_update_tx;
+    // The animated icon follows the daemon's activity feed while the daemon
+    // runs; Tier 1 never starts it for the tray.
+    let _activity_feed =
+        activity_feed::spawn_activity_feed(tier1_daemon_pid_file_path(), tray_update_tx)
+            .context("failed to start the tray activity feed")?;
 
     // Status items only appear when created after the application has
     // finished launching, so the tray is installed from inside the loop.
