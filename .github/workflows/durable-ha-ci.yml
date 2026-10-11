@@ -88,8 +88,8 @@ jobs:
   # --------------------------------------------------------------------------
   oss-vm-checks:
     name: OSS nixosTest VM checks | ${{ matrix.check }}
-    # `bare-metal`: nixosTest VMs need /dev/kvm; ephemeral runners have no nested KVM.
-    runs-on: [self-hosted, linux, x64, bare-metal]
+    # `kvm`: nixosTest VMs need /dev/kvm. Served by the ephemeral KVM runner class.
+    runs-on: [self-hosted, linux, x64, kvm]
     timeout-minutes: 90
     strategy:
       fail-fast: false

@@ -9,6 +9,7 @@ self-hosted-runner:
   labels:
     - nixos
     - bare-metal
+    - kvm
     - x86-64-v2
     - x86-64-v3
     - nix-darwin
