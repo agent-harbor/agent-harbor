@@ -599,6 +599,32 @@ impl CloudOrchestrator for AwsEc2Orchestrator {
         self.create_inner(opts, bootstrap, tags, Some(idempotency_token))
     }
 
+    /// Plain user-data launch: `RunInstances` with the caller's user data, the
+    /// requested instance type, `InstanceInitiatedShutdownBehavior=terminate`
+    /// when asked, the tags on BOTH the instance and its volumes, and the
+    /// idempotency token as the native `ClientToken`.
+    fn create_vm_with_user_data(
+        &self,
+        opts: &VmCreateOptions,
+        launch: &crate::UserDataLaunch,
+        tags: &std::collections::BTreeMap<String, String>,
+        idempotency_token: &str,
+    ) -> Result<VmId, VmError> {
+        let user_data_b64 = ah_cloud_bootstrap::base64_encode(launch.user_data.as_bytes());
+        self.run_instances(
+            opts,
+            RunInstancesExtras {
+                user_data_b64,
+                ah_vm_id: None,
+                instance_type: launch.flavor.clone(),
+                terminate_on_guest_shutdown: launch.terminate_on_guest_shutdown,
+                tag_volumes: true,
+            },
+            tags,
+            Some(idempotency_token),
+        )
+    }
+
     fn idempotency_capability(&self, _op: crate::OpKind) -> crate::IdempotencyCapability {
         // AWS RunInstances ClientToken is honoured for ~24 hours.
         crate::IdempotencyCapability::native(std::time::Duration::from_secs(24 * 3600))
@@ -671,6 +697,36 @@ impl AwsEc2Orchestrator {
             }
         };
 
+        self.run_instances(
+            opts,
+            RunInstancesExtras {
+                user_data_b64,
+                ah_vm_id: Some(bootstrap.vm_id.clone()),
+                instance_type: None,
+                terminate_on_guest_shutdown: false,
+                tag_volumes: false,
+            },
+            tags,
+            idempotency_token,
+        )
+    }
+
+    /// The `RunInstances` call shared by the enrollment-bootstrap and the
+    /// plain user-data launches.
+    fn run_instances(
+        &self,
+        opts: &VmCreateOptions,
+        extras: RunInstancesExtras,
+        tags: &std::collections::BTreeMap<String, String>,
+        idempotency_token: Option<&str>,
+    ) -> Result<VmId, VmError> {
+        let RunInstancesExtras {
+            user_data_b64,
+            ah_vm_id,
+            instance_type: requested_type,
+            terminate_on_guest_shutdown,
+            tag_volumes,
+        } = extras;
         // 2. Resolve image_ref. An explicit `ami-…` is used verbatim;
         // anything else (the CLI's `default` sentinel or an AH-canonical
         // name) is resolved to a concrete AMI via DescribeImages. This
@@ -688,7 +744,9 @@ impl AwsEc2Orchestrator {
             .name
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("{}{}", self.config.tag_prefix, uuid::Uuid::new_v4()));
-        let instance_type = if let Some(cpus) = opts.cpus {
+        let instance_type = if let Some(t) = requested_type.filter(|t| !t.is_empty()) {
+            t
+        } else if let Some(cpus) = opts.cpus {
             // Trivial sizing heuristic.
             if cpus >= 8 {
                 "m5.2xlarge".to_string()
@@ -722,7 +780,7 @@ impl AwsEc2Orchestrator {
             ),
             (
                 "TagSpecification.1.Tag.2.Value".to_string(),
-                bootstrap.vm_id.clone(),
+                ah_vm_id.clone().unwrap_or_else(|| name.clone()),
             ),
         ];
         // I2 (Durable-Execution-State-and-HA §2): stamp the durable-lease
@@ -736,6 +794,25 @@ impl AwsEc2Orchestrator {
             let n = i + 3;
             params.push((format!("TagSpecification.1.Tag.{n}.Key"), k.clone()));
             params.push((format!("TagSpecification.1.Tag.{n}.Value"), v.clone()));
+        }
+        // The volumes carry the same tags (minus the instance-only `Name`), so
+        // a volume left behind by a failed termination is attributable too.
+        if tag_volumes {
+            params.push((
+                "TagSpecification.2.ResourceType".to_string(),
+                "volume".to_string(),
+            ));
+            for (i, (k, v)) in tags.iter().enumerate() {
+                let n = i + 1;
+                params.push((format!("TagSpecification.2.Tag.{n}.Key"), k.clone()));
+                params.push((format!("TagSpecification.2.Tag.{n}.Value"), v.clone()));
+            }
+        }
+        if terminate_on_guest_shutdown {
+            params.push((
+                "InstanceInitiatedShutdownBehavior".to_string(),
+                "terminate".to_string(),
+            ));
         }
         // M4 §4/§5: AWS's native idempotency. A non-empty ClientToken makes a
         // retried RunInstances with the SAME token a provider no-op (AWS holds
@@ -759,7 +836,8 @@ impl AwsEc2Orchestrator {
         } else {
             // Fall back to vm_id for tests where the mock returns a
             // canned response without `<instanceId>`.
-            format!("i-{}", &bootstrap.vm_id[..8.min(bootstrap.vm_id.len())])
+            let seed = ah_vm_id.as_deref().unwrap_or(name.as_str());
+            format!("i-{}", &seed[..8.min(seed.len())])
         };
 
         // 5. Cache the instance.
@@ -776,6 +854,17 @@ impl AwsEc2Orchestrator {
         );
         Ok(instance_id)
     }
+}
+
+/// Launch-specific `RunInstances` inputs (see [`AwsEc2Orchestrator::run_instances`]).
+struct RunInstancesExtras {
+    user_data_b64: String,
+    /// Value of the `ah-vm-id` tag (the enrollment bootstrap's VM id); the
+    /// instance name when `None`.
+    ah_vm_id: Option<String>,
+    instance_type: Option<String>,
+    terminate_on_guest_shutdown: bool,
+    tag_volumes: bool,
 }
 
 /// Parse a `DescribeInstances` XML response into [`TaggedResource`]s.
@@ -1126,6 +1215,60 @@ mod tests {
                 .map(|s| s.starts_with("AWS4-Test"))
                 .unwrap_or(false)
         );
+    }
+
+    /// AH6: the plain user-data launch sends the caller's script verbatim,
+    /// terminates on guest shutdown, tags instance AND volume, and is
+    /// idempotent under the native ClientToken.
+    #[test]
+    fn user_data_launch_terminates_on_shutdown_and_tags_volumes() {
+        let server = MockServer::start();
+        server.route(Method::Post, "/", |_req| {
+            CannedResponse::ok_xml(
+                r#"<RunInstancesResponse><instancesSet>
+                   <item><instanceId>i-ud1</instanceId></item>
+                   </instancesSet></RunInstancesResponse>"#,
+            )
+        });
+        let orch = orchestrator_for(&server.base_url);
+        let opts = VmCreateOptions {
+            name: Some("sbj-test"),
+            image: "ami-fake",
+            cpus: None,
+            memory_mb: None,
+            disk_gb: None,
+            mounts: vec![],
+            ssh_user: None,
+            cloud_init: None,
+        };
+        let launch = crate::UserDataLaunch {
+            user_data: "#!/bin/sh\necho hi\n".into(),
+            flavor: Some("m6i.large".into()),
+            terminate_on_guest_shutdown: true,
+        };
+        let mut tags = std::collections::BTreeMap::new();
+        tags.insert("ah-job-id".to_string(), "sbj_x".to_string());
+        tags.insert("ah-owner".to_string(), "dep-1".to_string());
+        let id = orch
+            .create_vm_with_user_data(&opts, &launch, &tags, "tok-1")
+            .expect("user-data launch");
+        assert_eq!(id, "i-ud1");
+        let captured = server.captured();
+        let form: std::collections::HashMap<String, String> =
+            serde_urlencoded::from_bytes(&captured[0].body).unwrap();
+        assert_eq!(form["InstanceType"], "m6i.large");
+        assert_eq!(form["InstanceInitiatedShutdownBehavior"], "terminate");
+        assert_eq!(form["ClientToken"], "tok-1");
+        assert_eq!(
+            form["UserData"],
+            ah_cloud_bootstrap::base64_encode(b"#!/bin/sh\necho hi\n")
+        );
+        assert_eq!(form["TagSpecification.2.ResourceType"], "volume");
+        // Instance tags: Name, ah-vm-id, then the caller tags in key order.
+        assert_eq!(form["TagSpecification.1.Tag.3.Key"], "ah-job-id");
+        assert_eq!(form["TagSpecification.1.Tag.4.Value"], "dep-1");
+        assert_eq!(form["TagSpecification.2.Tag.1.Key"], "ah-job-id");
+        assert_eq!(form["TagSpecification.2.Tag.2.Value"], "dep-1");
     }
 
     #[test]

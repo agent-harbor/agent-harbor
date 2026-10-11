@@ -107,20 +107,66 @@ pub async fn open_daemon_manager() -> Result<Arc<SandboxJobManager>> {
             .collect();
     }
     let backend: Arc<dyn SubstrateBackend> = Arc::new(local_sandbox_backend(ah_executable()?)?);
-    let unavailable = HashMap::from([
-        (
-            SandboxSubstrate::Vm,
-            "the vm substrate arrives with GOSTI-backed VM creation (AH1)".to_string(),
-        ),
-        (
-            SandboxSubstrate::CloudVm,
-            "the cloud-vm substrate arrives with GOSTI cloud backends and leak-safe lifecycle (AH1, AH6)"
-                .to_string(),
-        ),
-    ]);
-    let manager = SandboxJobManager::open(config, vec![backend], unavailable, signer).await?;
+    let mut backends = vec![backend];
+    let mut unavailable = HashMap::from([(
+        SandboxSubstrate::Vm,
+        "the vm substrate arrives with GOSTI-backed VM creation (AH1)".to_string(),
+    )]);
+    // AH6: the cloud-vm substrate, enabled only when fully configured
+    // (Direct-Sandbox-Launch.md § The `cloud-vm` substrate, Configuration).
+    use crate::sandbox_jobs_cloud_vm as cloud_vm;
+    match cloud_vm::CloudVmConfig::from_env() {
+        Ok(None) => {
+            unavailable.insert(
+                SandboxSubstrate::CloudVm,
+                format!(
+                    "not configured on this server (set {}, {} and {})",
+                    cloud_vm::ENV_ORCHESTRATOR,
+                    cloud_vm::ENV_IMAGE,
+                    cloud_vm::ENV_EXPIRY_REAPER
+                ),
+            );
+        }
+        Err(reason) => {
+            tracing::warn!(%reason, "AH6 cloud-vm substrate disabled");
+            unavailable.insert(SandboxSubstrate::CloudVm, reason);
+        }
+        Ok(Some(cfg)) => match cloud_vm_backend(cfg).await {
+            Ok(b) => backends.push(Arc::new(b)),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "AH6 cloud-vm substrate disabled");
+                unavailable.insert(SandboxSubstrate::CloudVm, format!("{e:#}"));
+            }
+        },
+    }
+    let manager = SandboxJobManager::open(config, backends, unavailable, signer).await?;
     manager.spawn_sweeper();
     Ok(manager)
+}
+
+/// Build the AH6 `cloud-vm` backend: the configured orchestrator (same
+/// credential environment as cloud sessions) and the daemon's lease DB.
+async fn cloud_vm_backend(
+    cfg: crate::sandbox_jobs_cloud_vm::CloudVmConfig,
+) -> Result<crate::sandbox_jobs_cloud_vm::CloudVmSubstrateBackend> {
+    let id = cfg.orchestrator_id.clone();
+    let orch = tokio::task::spawn_blocking(move || {
+        crate::agent::cloud_vm_session_launcher::resolve_cloud_orchestrator(&id)
+    })
+    .await
+    .context("resolving the cloud-vm orchestrator")??;
+    let db_path = ah_server::recorder::default_daemon_db_path();
+    let db = ah_local_db::Database::open(
+        &format!("sqlite:{}", db_path.to_string_lossy()),
+        &Default::default(),
+    )
+    .await
+    .context("opening the lease DB for the cloud-vm substrate")?;
+    Ok(crate::sandbox_jobs_cloud_vm::CloudVmSubstrateBackend::new(
+        cfg,
+        orch,
+        db.pool().clone(),
+    ))
 }
 
 /// Whether `ah sandbox` should go through the daemon.
@@ -403,6 +449,12 @@ mod tests {
             command: req.command.clone(),
             stdin: None,
             env: req.env.clone(),
+            request_env: req.env.clone(),
+            tenant: "t".into(),
+            server_id: "ahsrv-test".into(),
+            expires_at: chrono::Utc::now(),
+            image: None,
+            flavor: None,
             working_directory: "/work".into(),
             options: req.sandbox.clone(),
             labels: req.labels.clone(),

@@ -61,8 +61,8 @@ pub use gate::{
     validate_grant_egress_mix,
 };
 pub use scan::{
-    IrreversibleShieldScanner, MAX_JSON_DEPTH, PatternId, REDACTION_MARKER, REDACTION_MARKER_STR,
-    ScanReport, ScannerError, StreamingShieldScan,
+    IrreversibleShieldScanner, MAX_JSON_DEPTH, MAX_PATTERN_BYTES, MAX_PATTERNS, PatternId,
+    REDACTION_MARKER, REDACTION_MARKER_STR, ScanReport, ScannerError, StreamingShieldScan,
 };
 pub use sinks::{
     EgressDirection, EgressSink, EgressSinkId, ShieldedPayload, ShieldedSessionEvent,

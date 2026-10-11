@@ -152,6 +152,8 @@ mailparse = "0.14"
 slog = "2.7"
 
 [dev-dependencies]
+# EP8 forge write client tests: bare-remote Git fixtures the fake forge serves.
+ah-repo = { workspace = true }
 # Email-Channel M1: RSA key parsing for the DKIM signed-fixture
 # generation in `adapters/email/tests.rs`.  cfdkim already pulls
 # `rsa` 0.9 transitively so this dev-dep matches without adding a

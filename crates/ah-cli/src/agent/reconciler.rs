@@ -1547,6 +1547,7 @@ pub fn spawn_reconciler(
     deployment_mode: ah_rest_server::config::DeploymentMode,
     interval: Duration,
     budget: Option<Arc<ah_local_db::ConnectionBudget>>,
+    sandbox_jobs: Option<Arc<ah_rest_server::sandbox_jobs::SandboxJobManager>>,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Arc<ReconcileMetrics>> + Send + 'static>> {
     Box::pin(async move {
         let reattach_window = presence.cfg().reattach_window;
@@ -1571,12 +1572,31 @@ pub fn spawn_reconciler(
             );
         }
 
+        // AH6: the minimum age before a quarantined unknown resource may be
+        // deleted (§3 step 2) is operator-tunable; the default stays 1 h.
+        if let Some(secs) = std::env::var("AH_RECONCILE_QUARANTINE_MIN_AGE_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            config.quarantine_min_age = Duration::from_secs(secs);
+        }
+
         let orchestrators = resolve_reconciler_orchestrators(
             crate::agent::cloud_vm_session_launcher::CLOUD_ORCHESTRATOR_IDS,
         )
         .await;
 
-        let liveness = PresenceLiveness::new(presence, deployment_mode) as Arc<dyn SessionLiveness>;
+        let presence_liveness =
+            PresenceLiveness::new(presence, deployment_mode) as Arc<dyn SessionLiveness>;
+        // AH6: a sandbox-job lease is live exactly while the job ledger has its
+        // job live (Direct-Sandbox-Launch.md § The `cloud-vm` substrate).
+        let liveness = match sandbox_jobs {
+            Some(manager) => {
+                crate::sandbox_jobs_cloud_vm::SandboxJobLiveness::new(manager, presence_liveness)
+                    as Arc<dyn SessionLiveness>
+            }
+            None => presence_liveness,
+        };
         let reconciler = Arc::new(Reconciler::new(pool, orchestrators, liveness, config));
         let metrics = reconciler.metrics();
 

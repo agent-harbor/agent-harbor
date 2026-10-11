@@ -88,8 +88,8 @@ jobs:
   # --------------------------------------------------------------------------
   oss-vm-checks:
     name: OSS nixosTest VM checks | ${{ matrix.check }}
-    # `bare-metal`: nixosTest VMs need /dev/kvm; ephemeral runners have no nested KVM.
-    runs-on: [self-hosted, linux, x64, bare-metal]
+    # `kvm`: nixosTest VMs need /dev/kvm. Served by the ephemeral KVM runner class.
+    runs-on: [self-hosted, linux, x64, kvm]
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -101,12 +101,29 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # The checks' flake reaches the private platform source. A fresh
+      # ephemeral runner has no host-level GitHub credential for Nix, so pass a
+      # read-only app token, as access-point-vm-ci does.
+      - name: Generate token for private flake inputs
+        id: nix-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          nix-github-token: ${{ steps.nix-token.outputs.token }}
           devshell: default
 
       - name: Build nixosTest VM check (${{ matrix.check }})

@@ -34,8 +34,8 @@ concurrency:
 jobs:
   access-point-vm:
     name: Real hosted access-point VM
-    # `bare-metal`: needs /dev/kvm; ephemeral runners have no nested KVM.
-    runs-on: [self-hosted, linux, x64, bare-metal]
+    # `kvm`: needs /dev/kvm. Served by the ephemeral KVM runner class.
+    runs-on: [self-hosted, linux, x64, kvm]
     timeout-minutes: 60
 
     steps:

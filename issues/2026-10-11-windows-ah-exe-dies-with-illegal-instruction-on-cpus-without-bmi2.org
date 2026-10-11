@@ -58,3 +58,23 @@
   - `.github/workflows/release.yml`, job `build-windows-x64`
   - infra `services/garm-incus-runners.nix`, the `win-release` provider whose
     VM CPU model lacks BMI2
+
+* Cause and fix
+
+  The faulting function is MSVC STL `unordered_map` rehashing (its data
+  reference is the STL message "invalid hash bucket count"), compiled with
+  BMI2 enabled. The C++ in `ah.exe` comes from whisper.cpp, which whisper-rs-sys
+  builds with ggml's defaults: GGML_NATIVE is ON unless cross-compiling or
+  SOURCE_DATE_EPOCH is set, and on MSVC/clang-cl native mode adds /arch:AVX2.
+  Configuring that ggml (whisper-rs-sys 0.15.0) shows the switch: default flags
+  `-march=native`; with the switches below, only `-msse4.2`.
+
+  The Windows CLI recipes (`build-cli-windows-x64`, `build-cli-windows-arm64`)
+  now set `ggml-portable-env-*`: GGML_NATIVE=OFF, plus on x86_64 AVX, AVX2,
+  BMI2, FMA and F16C OFF, because with native off ggml defaults those to ON.
+  `tests/windows_ggml_portable_contract.py` (`just test-windows-ggml-portable`)
+  pins it. The eph-win-x64-release runner, whose CPU lacks BMI2, is left as is:
+  its release check is what caught this, and it keeps catching a regression.
+
+  Close this when a release run's Windows x64 job passes "Verify Windows
+  ah.exe serves the embedded WebUI" with the fix.
