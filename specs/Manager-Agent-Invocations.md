@@ -194,7 +194,8 @@ parametric `Channel-Message.md`** covers group chat, issue-tracker/PR threads, a
 including agents-to-dev promotion. Inject scope, observed revisions, checkpoint,
 and completion predicate; resume the existing campaign instead of creating one
 per notification. A workspace Coordinator, when enabled, can seed the Manager
-through the existing fork mechanism. See
+by starting it with `--seed-from @coordinator`
+([Persistent Agents → Seeding a session](Persistent-Agents.md#seeding-a-session)). See
 [Server-Initiated Workflows](Server-Initiated-Workflows.md).
 
 ## Planned Changes: Relevant Specs from `ah spec ask`

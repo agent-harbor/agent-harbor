@@ -78,7 +78,7 @@
 
 *** Deliverables
     - [ ] =ws_<ULID>= identity in =.ah-workspace=; =ah workspace enroll= (including =--new=) by a principal with workspace-administration permission, offline provisional IDs and their registration, =ah workspace unenroll= revoking the enrolled authority without deleting history.
-    - [ ] Workspace catalog API (create/read/list/enroll) replacing the placeholder handlers; one team per workspace. A migration adds the =uid= column and replaces the global =UNIQUE(name)= on =workspaces= with uniqueness per owning team.
+    - [ ] Workspace catalog API (create/read/list/enroll/delete) replacing the placeholder handlers; one team per workspace. Deletion, which =ah workspace delete= calls for a registered workspace, removes the catalog row and emits a workspace-deleted event, so server state keyed by the workspace (EP5's owned schedules) can be retired. A migration adds the =uid= column and replaces the global =UNIQUE(name)= on =workspaces= with uniqueness per owning team.
     - [ ] Reconcile the existing =ah workspace create=/=list=/=show= commands, and the =repos=, =delete= and =register= commands =Workspaces.md= specifies but the CLI lacks, with enroll/unenroll.
     - [ ] =ah workspace migrate [--dry-run]= reconciling =tasks.workspace_path=, =sessions.workspace_path=, the integer =workspaces.id= and the free-form string references, with a conflict report and no guessed mappings.
     - [X] Root, dedicated (pinned repo/rev/path) and DB-only sources; exactly one selected, with no discovery of siblings' workspace files; =.agents/config.toml= (repo scope) and =.agents/workspace.toml= (workspace scope) kept distinct; source and origin reported by =ah config --explain= and =ah workspace show=.
@@ -115,6 +115,10 @@
       description: Real server. Workspaces are created, read and listed through the catalog API. Listing is scoped to the caller's team. Two teams may use the same name; a duplicate name within one team is refused.
       status: pending
       negative_control: A member of another team cannot read the workspace.
+    - test_name: e2e_wa1_catalog_api_delete
+      description: Real server. A workspace deleted through the catalog API, and through =ah workspace delete= for a registered workspace, is no longer read or listed; a subscriber to workspace-deleted events observes its ID once; tasks and sessions that referenced it remain readable.
+      status: pending
+      negative_control: A member of another team cannot delete the workspace.
     - test_name: e2e_wa1_enrollment_requires_admin_and_unenroll_revokes
       description: Real server. A team member without workspace-administration permission cannot enroll. After =ah workspace unenroll= the accepted revision loses the configured trust tier, and the tasks and sessions that reference the workspace remain.
       status: pending

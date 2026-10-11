@@ -1188,54 +1188,48 @@ impl AgentExecutor for ClaudeAgent {
             self.setup_onboarding_skip(&config.home_dir, &config.working_dir).await?;
         }
 
-        // If snapshot hook is requested, install a Claude-style PostToolUse hook
-        // by writing ~/.claude/settings.json in the selected HOME. This mirrors
-        // tests/tools/mock-agent behavior: install a PostToolUse command hook that
-        // executes after file ops. We keep it scoped to the provided HOME to avoid
-        // touching the user's real ~/.claude.
+        // If a snapshot hook is requested, give Claude a PostToolUse hook that
+        // runs the snapshot command after file operations (the shape
+        // tests/tools/mock-agent installs).
+        //
+        // Where the hook lives depends on whose HOME this is. An isolated
+        // session HOME is ours: the hook goes into its `~/.claude/settings.json`.
+        // The user's REAL home is not: a hook written there outlives this
+        // session and fires in every later, unrelated Claude Code session on
+        // the host. Each of those then snapshots whatever filesystem its cwd is
+        // on, with no session to own or reclaim the snapshots (observed on a
+        // ZFS host: hundreds of retained snapshots of the host's /home per day).
+        // So in host-home mode the same settings are passed for this process
+        // only, through `--settings`, and no file is written.
+        let mut session_only_settings: Option<String> = None;
         if let Some(snapshot_cmd) = &config.snapshot_cmd {
-            let claude_dir = config.home_dir.join(".claude");
-            tokio::fs::create_dir_all(&claude_dir).await.map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to create Claude settings dir {:?}: {}",
-                    claude_dir, e
-                ))
-            })?;
-
             // Build the snapshot command with recorder socket parameter if available
             let full_snapshot_cmd = crate::snapshot::build_snapshot_command(snapshot_cmd);
-
-            // Minimal hooks settings structure matching Claude Code hooks format
-            let settings = serde_json::json!({
-                "hooks": {
-                    "PostToolUse": [
-                        {
-                            "matcher": "^(Bash|Write|Edit|NotebookEdit|MultiEdit)$",
-                            "hooks": [
-                                {
-                                    "type": "command",
-                                    "command": format!("{} || true", full_snapshot_cmd),
-                                    "timeout": 30
-                                }
-                            ]
-                        }
-                    ]
-                }
-            });
-
-            let settings_path = claude_dir.join("settings.json");
+            let settings = snapshot_hook_settings(&full_snapshot_cmd);
             let settings_json = serde_json::to_string_pretty(&settings).map_err(|e| {
                 AgentError::ConfigCreationFailed(format!(
                     "Failed to serialize Claude settings.json: {}",
                     e
                 ))
             })?;
-            tokio::fs::write(&settings_path, settings_json).await.map_err(|e| {
-                AgentError::ConfigCreationFailed(format!(
-                    "Failed to write Claude settings.json {:?}: {}",
-                    settings_path, e
-                ))
-            })?;
+            if using_custom_home {
+                let claude_dir = config.home_dir.join(".claude");
+                tokio::fs::create_dir_all(&claude_dir).await.map_err(|e| {
+                    AgentError::ConfigCreationFailed(format!(
+                        "Failed to create Claude settings dir {:?}: {}",
+                        claude_dir, e
+                    ))
+                })?;
+                let settings_path = claude_dir.join("settings.json");
+                tokio::fs::write(&settings_path, settings_json).await.map_err(|e| {
+                    AgentError::ConfigCreationFailed(format!(
+                        "Failed to write Claude settings.json {:?}: {}",
+                        settings_path, e
+                    ))
+                })?;
+            } else {
+                session_only_settings = Some(settings_json);
+            }
         }
 
         // The variables are `crate::llm_credentials`' role table for `claude`,
@@ -1403,6 +1397,12 @@ impl AgentExecutor for ClaudeAgent {
             OutputFormat::Text | OutputFormat::BasicText => {
                 // Text/BasicText is the default, no flag needed (BasicText handled via --print above)
             }
+        }
+
+        // Host-home snapshot hook: scoped to this process (see above).
+        if let Some(settings_json) = &session_only_settings {
+            cmd.arg("--settings");
+            cmd.arg(settings_json);
         }
 
         // Interactive Claude accepts an initial prompt as a positional argument.
@@ -1812,6 +1812,27 @@ impl CredentialAcquirer for ClaudeAgent {
             )),
         }
     }
+}
+
+/// The Claude Code settings that run `snapshot_cmd` after every file-changing
+/// tool call. `|| true` keeps a failed snapshot from failing the tool call.
+fn snapshot_hook_settings(snapshot_cmd: &str) -> serde_json::Value {
+    serde_json::json!({
+        "hooks": {
+            "PostToolUse": [
+                {
+                    "matcher": "^(Bash|Write|Edit|NotebookEdit|MultiEdit)$",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": format!("{} || true", snapshot_cmd),
+                            "timeout": 30
+                        }
+                    ]
+                }
+            ]
+        }
+    })
 }
 
 #[cfg(test)]
@@ -2795,6 +2816,119 @@ mod tests {
         let content = tokio::fs::read_to_string(&session_config).await.unwrap();
         assert!(content.contains("hasCompletedOnboarding"));
         assert!(!content.contains("real-home-config@example.com"));
+    }
+
+    /// Shared launch config for the snapshot-hook scoping tests.
+    fn snapshot_hook_launch_config(home: &Path, work: &Path) -> AgentLaunchConfig {
+        AgentLaunchConfig {
+            home_dir: home.to_path_buf(),
+            working_dir: work.to_path_buf(),
+            prompt: Some("test".to_string()),
+            api_key: None,
+            api_key_is_placeholder: false,
+            api_server: None,
+            model: None,
+            interactive: false,
+            unrestricted: false,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: Some("ah agent fs snapshot 2>/dev/null".to_string()),
+            mcp_servers: vec![],
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: AgentOutputConfig::default(),
+            task_manager_socket: None,
+            skill_files: vec![],
+            system_prompt: None,
+        }
+    }
+
+    /// Regression: a host-home launch (the session HOME *is* the user's real
+    /// HOME) must not write the snapshot hook into the real
+    /// `~/.claude/settings.json`. A hook written there outlived the session and
+    /// fired `ah agent fs snapshot` in every later Claude Code session on the
+    /// host, leaking hundreds of unowned ZFS snapshots of /home a day. The hook
+    /// is passed to this process only, via `--settings`.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_host_home_snapshot_hook_is_process_scoped() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let real_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let cmd = agent
+            .prepare_launch(snapshot_hook_launch_config(real_home.path(), work.path()))
+            .await
+            .unwrap();
+
+        assert!(
+            !real_home.path().join(".claude").join("settings.json").exists(),
+            "host-home launch wrote the snapshot hook into the user's real ~/.claude/settings.json"
+        );
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        let at = args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("host-home launch must pass the snapshot hook via --settings");
+        let settings: serde_json::Value = serde_json::from_str(&args[at + 1]).unwrap();
+        let command = settings["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap();
+        assert!(command.starts_with("ah agent fs snapshot"), "{command}");
+        let separator = args.iter().position(|a| a == "--");
+        assert!(
+            separator.is_none_or(|sep| at < sep),
+            "--settings must precede the prompt separator: {args:?}"
+        );
+    }
+
+    /// The isolated-HOME path is unchanged: the hook goes into the session
+    /// HOME's own settings file and no `--settings` flag is added.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_isolated_home_snapshot_hook_is_written_to_session_home() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let real_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let cmd = agent
+            .prepare_launch(snapshot_hook_launch_config(
+                session_home.path(),
+                work.path(),
+            ))
+            .await
+            .unwrap();
+
+        let written = session_home.path().join(".claude").join("settings.json");
+        let settings: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&written).await.unwrap()).unwrap();
+        assert!(settings["hooks"]["PostToolUse"].is_array());
+        assert!(!real_home.path().join(".claude").join("settings.json").exists());
+        assert!(
+            !cmd.as_std().get_args().any(|a| a == "--settings"),
+            "isolated-HOME launch must not also pass --settings"
+        );
     }
 
     /// Verifies status reports unavailable when Claude CLI is not found.

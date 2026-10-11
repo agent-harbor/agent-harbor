@@ -958,6 +958,16 @@ carrying it in configuration. Secrets are excluded from the reform's virtual
 files by design — the vault, not the `ah-db://` / `ah-lib://` file-reference
 store, is the only source for secret material.
 
+☐ **Planned: `duration`.** [Practice Extension Points](#planned-changes-practice-extension-points)
+adds a sixth type for options that set an interval, such as
+`agents-branch-workflow`'s `promotion-check-interval`. Its value and its
+`default` are strings in the configuration duration syntax (`45s`, `30m`, `2h`,
+`1d`; a bare number is seconds), as for
+[`notifications.slow-threshold`](Configuration.md#notifications-section). A malformed
+`default` is rejected at install-time validation and a malformed value when it is
+written; `${options.<key>}` interpolates the string as written. The schema-driven
+forms validate it as they validate `int`.
+
 ## Per-Role & Sub-Agent Extensions
 
 A **role** carries its own Extension set, unioned with (and overridable
@@ -1418,9 +1428,10 @@ prompt_mode = "fork"                  # questions are answered in forks
 context     = "accumulating"          # accumulating | materialized
 feed        = "workspace"             # accumulating: event subscription
 compaction_budget = "${options.context-token-budget}"
+cache_lifetime = "long"               # long | short; optional, default long
 # materialized instead declares:
 # artifact = "spec-index"             # the artifact the session has read
-# max_edit_fraction = "${options.max-edit-fraction}"
+# max_edit_percent = "${options.max-edit-percent}"
 ```
 
 ### Categories
@@ -1441,7 +1452,11 @@ with:
 - a **contract** — option keys and types every provider must declare, which core
   code reads from the active provider. The `branching-model` contract is
   `landing-branch` (optional string) and `publish-landing-branch-on-start`
-  (boolean, default `false`); `build-tool` declares none.
+  (boolean, default `false`), plus optional `[[landing_branch_rules]]` tables
+  that core validates a milestone landing branch against
+  ([Enabled Practices → Branching practices](Enabled-Practices.md#branching-practices));
+  `build-tool` declares none. A manifest that declares `[[landing_branch_rules]]`
+  without providing `branching-model` is rejected.
 
 A new final step of [Enablement Resolution](#enablement-resolution), after the
 entitlement and disabled-state clamp of step 3, rejects two effective providers of an exclusive slot in one scope, and rejects a
@@ -1479,7 +1494,13 @@ chain, receiving `{ "options": …, "slots": { "<slot>": "<provider>" }, "role":
 output must depend only on that input and the Extension's version. The assembly
 order and session snapshot are defined in
 [Enabled Practices → Prompt assembly](Enabled-Practices.md#prompt-assembly).
-`affects_sessions` derives `true` for any Extension with a fragment.
+Fragment text is not an `ah-lib` prompt asset: an
+[`<!-- ah-lib:include … -->` marker](Configuration.md#shared-fragments-in-role-prompts)
+in a fragment file is rejected at install-time validation, and one in a
+program's output fails assembly. `affects_sessions` derives `true` for any
+Extension with a fragment, and a manifest that declares `affects_sessions = false`
+beside a fragment is rejected, as for Active Proxy parts, because a fragment only
+takes effect in sessions.
 
 ### `[[schedules]]`
 
@@ -1490,15 +1511,31 @@ in every instantiation `scope` where the Extension is effective and the optional
 and the target (`workflow` or a task template) accept `${options.*}`
 interpolation; changing an option updates the materialized task in place.
 `on_retire` chooses what happens to an in-flight run when the schedule is retired.
+`every` takes a duration in the [`duration` option syntax](#options--schema-driven-dialogs),
+converted at materialization to the scheduler's
+[interval trigger](Scheduled-Tasks.md#interval-syntax) in whole seconds
+(`every_secs`); a value that is not a
+whole number of minutes, at least one, fails reconciliation for that part, as the
+scheduler fires at one-minute precision.
+A `workflow` target materializes as the scheduler's `workflow` target and a task
+template as its `task` target
+([Scheduled Tasks → Planned Changes](Scheduled-Tasks.md#planned-changes-extension-owned-schedules));
+either fires as the Extension's execution principal.
 
 ### `[[persistent_agents]]`
 
 A durable agent session the server keeps alive per instantiation `scope`, of the
-[persistent agent](Persistent-Agents.md) type: its `alias` and `description`, the
-`role` it runs, its `prompt_mode`, and how it holds context — `accumulating` (an
-event `feed` bounded by `compaction_budget`) or `materialized` (a synthetic session
-over an `artifact`, rebuilt past `max_edit_fraction`). An alias is unique per
-workspace. Its lifecycle — creation, delivery of unread events, consumption
+[persistent agent](Persistent-Agents.md) type: its `id`, `alias` and `description`,
+the `role` it runs, its `prompt_mode`, its `cache_lifetime` where the agent lets
+Agent Harbor choose one, and how it holds `context` — `accumulating` (an event
+`feed` bounded by `compaction_budget`, a positive integer of context tokens) or
+`materialized` (a synthetic session over an `artifact`, rebuilt once its edit log
+exceeds `max_edit_percent` of the artifact's size). `max_edit_percent` is an
+integer from 1 to 100: option types have no fractional number, and a percentage
+needs none. After `${options.*}` interpolation, a budget or percentage that is not
+an integer in range, or fields of the other context kind, fail reconciliation for
+that part, as an `every` that is not a whole number of minutes does. An alias is
+unique per workspace. Its lifecycle — creation, delivery of unread events, consumption
 checkpoints, suspension at a safe point when retired, resumption of the same
 session when re-enabled, rebuilds — is specified in
 [Persistent Agents](Persistent-Agents.md#lifecycle).

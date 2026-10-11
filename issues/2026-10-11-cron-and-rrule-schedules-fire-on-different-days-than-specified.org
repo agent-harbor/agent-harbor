@@ -1,0 +1,49 @@
+#+TITLE: Cron and RRULE schedules fire on different days than specified
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-11
+  :observed_in: agent-harbor @ 8a49dd7f7
+  :area: crates/ah-scheduled-tasks-parser/src/next_fire.rs, crates/ah-scheduled-tasks-parser/src/rrule.rs
+  :END:
+
+* Observed
+
+  Three evaluation rules differ from the spec:
+
+  - *Cron day-of-month and day-of-week combine with AND.* The parser delegates
+    to the `cron` crate (0.16.0 in `Cargo.lock`), whose `after` iterates days of
+    the month and skips a day whose weekday is not listed. `0 9 1 * MON` fires
+    only on a 1st that is a Monday.
+  - *A cron or RRULE time inside a spring-forward gap is skipped.* The crate
+    skips local times that do not exist, so such a schedule does not fire that
+    day. The doc comment in `next_fire.rs` repeats the spec's claim.
+  - *RRULE `COUNT` and `INTERVAL` count from 1970.* `RRuleSpec::next_after`
+    pins the internal `DTSTART` to 1970-01-01, so `COUNT=3` is exhausted before
+    any real fire (the crate's own test `count_caps_total` asserts this) and
+    `INTERVAL=2` alternates relative to 1970, not to the schedule's creation.
+
+* Expected
+
+  `specs/Scheduled-Tasks.md` § Cron syntax accepted: the day-of-month /
+  day-of-week pair follows POSIX "OR" semantics; § Timezone semantics →
+  DST handling: a schedule that falls in the gap fires once, at the first valid
+  wall-clock time after it; § RRULE syntax: `COUNT` is the number of fires;
+  § Verification points → Schedule parsing, point 7, and → Timezone + jitter.
+
+* Evidence
+
+  Measured from source at the commit above, and the `cron` crate's
+  `Schedule::after` loop (a day-of-week mismatch continues the day loop).
+
+* Suggested direction
+
+  Evaluate the DOM/DOW pair with OR when both are restricted (union of the two
+  restricted schedules), map a nonexistent local time forward, and anchor RRULE
+  `DTSTART` at the task's creation (or `anchor_at`) persisted with the task.
+  Regression tests for each rule with fixed clocks in Europe/Berlin.
+
+* Related
+
+  `milestones/2026-10-06-Enabled-Practices.milestones.org` EP5.

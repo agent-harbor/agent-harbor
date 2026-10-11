@@ -321,13 +321,58 @@ existing configuration writer. The setup questions are the practices' option
 schemas; exclusive slots (branching model, build tool) are offered as one choice
 each. The agents branch workflow and reprobuild are independent choices.
 
-Existing tooling flags map to practices as they become available. Preserve
+Existing tooling flags map to practices as they become available
+(`--task-runner repro` and `--devenv repro` select `reprobuild`). Preserve
 explicit selections on rerun, respect pins and slot conflicts, and show inferred
 selections for user choice. Dry run displays the proposed configuration delta,
 assembled prompt, and practice-owned schedules and persistent agents without
 writes, registration, or task launch. Later sessions assemble prompts from the
 effective configuration, and the server reconciles owned resources from it. See
 [Enabled Practices](../Enabled-Practices.md#repository-initialization).
+
+Practice selection happens in the `ah repo init` process, **before** the
+agentic task launches. The delegated task keeps running in non-interactive
+assume-yes mode and asks no practice question; it starts after the selections
+are written, so its session assembles its prompt from them. Selections come
+from option flags, an interactive front end, or both:
+
+```text
+  --practice <NAME>                        Enable a practice at repository scope (repeatable)
+  --no-practice <NAME>                     Write an explicit `enabled = false` (repeatable)
+  --practice-option <NAME>.<KEY>=<VALUE>   Set a practice option (repeatable)
+  --accept-inferred                        Apply the selections inferred from repository files
+  --non-interactive                        Never ask; fail where an answer is missing
+```
+
+- **Interactive** — when standard input and output are terminals and
+  `--non-interactive` is absent. Each exclusive slot is one question whose
+  choices are its providers and "none"; every other practice is a yes/no
+  question; each enabled practice's options are then asked from its option
+  schema, with existing explicit values or defaults pre-filled. An inferred
+  selection is pre-selected and shown with the file or branch that suggested it,
+  but takes effect only when the user accepts that answer. A question answered
+  by a flag is not asked.
+- **Non-interactive** — otherwise. Nothing is asked. Flags apply; existing
+  explicit values are kept; options take their schema defaults. Inferred
+  selections are listed with their evidence and applied only with
+  `--accept-inferred`. A required option with no value, a pinned key, or a
+  second provider of an exclusive slot is reported, naming the flag that would
+  resolve it or the pinning scope, and nothing is written.
+
+Inference reads repository files and remote branch names only, and enables
+nothing on its own: `repro.nim` or `repro-workspace.toml` suggests
+`reprobuild`; an `agents` branch on the remote suggests
+`agents-branch-workflow` with `repository-class = "product"`; a `specs/`
+directory with `.milestones.org` files keeps `spec-driven-development`.
+
+`--dry-run` resolves selections the same way (and may ask in a terminal), then
+prints, without writing, registering or launching: the configuration delta (each
+key with its current value and origin and its new value), the assembled prompt
+of the initialization task, and the schedules and persistent agents the
+practices would own. It replaces today's output, which is the composed task
+prompt alone. `--json` adds a `practices` object to the result — `selected`,
+`inferred` (with evidence), `applied`, `conflicts` — and, for a dry run, the
+`delta`, `prompt` and `ownedResources` fields.
 
 ### Repo init templates — Provisional
 

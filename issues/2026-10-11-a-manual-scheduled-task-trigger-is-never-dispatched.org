@@ -1,0 +1,53 @@
+#+TITLE: A manual scheduled-task trigger is never dispatched, and its stuck run blocks later fires
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-11
+  :observed_in: agent-harbor @ 8a49dd7f7
+  :area: crates/ah-rest-server/src/handlers/scheduled_tasks.rs, crates/ah-scheduled-tasks-runtime/src/runner.rs
+  :END:
+
+* Observed
+
+  `trigger_scheduled_task` (`POST /api/v1/scheduled-tasks/{id}/trigger`, used by
+  `ah scheduled-task trigger`) inserts a `scheduled_task_runs` row in state
+  `Pending` with `fire_at = now` and wakes the runner. The runner reads only
+  `scheduled_tasks` rows, through `due_now`; no code selects `Pending` run rows
+  to dispatch them. `Runner::enqueue_catch_up_fire`, which would have queued such
+  a fire, is `#[allow(dead_code)]`. The triggered run is never dispatched.
+
+  The stuck run then blocks the task. `has_in_flight_run`
+  (`crates/ah-local-db/src/scheduled_tasks.rs`) counts `Pending`, `Provisioning`
+  and `Running` runs, so under `ConcurrencyPolicy::Forbid` every
+  later scheduled fire is recorded as `Skipped` with reason
+  `ConcurrencyForbid`, and so is every later trigger. It clears only if the task
+  has `timeout_secs` (the timeout watcher measures from `fire_at`), if the policy
+  is `Replace`, or if an operator cancels the run.
+
+* Expected
+
+  `specs/Scheduled-Tasks.md` § Lifecycle controls: "`trigger` — fires
+  immediately, regardless of schedule. Subject to the same
+  `concurrency_policy`." § Verification points → Core lifecycle, point 3:
+  "`trigger` fires immediately and respects `concurrency_policy`."
+
+* Evidence
+
+  Measured from source at the commit above. `grep -rn "Pending"
+  crates/ah-scheduled-tasks-runtime/src` finds the state only in run-row
+  construction and the in-flight count, never in a query that dispatches.
+
+* Suggested direction
+
+  Have the trigger go through the runner's claim-and-dispatch path (for
+  example, a runner method the handler calls, or a runner sweep over `Pending`
+  rows with `fire_at <= now`), keeping the extras row and `override_prompt`
+  pointer. Regression tests: a trigger on a Forbid task creates a downstream
+  task and a terminal run row; a scheduled fire after it is dispatched, not
+  skipped.
+
+* Related
+
+  [[file:2026-10-11-rest-created-scheduled-tasks-never-fire.org]].
+  `milestones/2026-10-06-Enabled-Practices.milestones.org` EP5.

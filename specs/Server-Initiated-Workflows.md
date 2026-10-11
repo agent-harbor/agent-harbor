@@ -47,6 +47,22 @@ the server.
   approvals, required checks, or security gates. Repository configuration cannot
   enlarge the principal's permissions. Effective configuration is re-read at each
   dispatch and before each external write.
+
+  Until [Execution Profiles](Execution-Profiles.md) replace it (see
+  [below](#planned-changes-shared-execution-profile)), an Extension's execution
+  principal is a non-human principal of the tenant, `extension:<name>`, created
+  on first use and refused while the Extension is uninstalled or in the disabled
+  state. It holds no organization membership role, so it never has
+  organization-level authority; it may launch tasks only in the workspace and
+  repository of the owned resource's instantiation scope, acting in the team that
+  owns that workspace; its launches run with
+  the Extension's effective capability envelope
+  ([Extensions → Capability-bearing parts and grants](Extensions.md#capability-bearing-parts-and-grants))
+  and the default task profile and budget. The dispatcher never borrows a
+  human's identity or the host credential it uses for its own REST calls. Every
+  task it creates records the principal, the owner key and the configuration
+  origin of the enablement.
+
 - **Recover before create.** A run first discovers and adopts unfinished work
   from durable state and from external state (remote branches, open pull
   requests) before creating anything new.
@@ -165,7 +181,13 @@ apply to every turn and fork it runs.
 
 **Prerequisite:** a workspace-wide event feed with durable per-subscriber
 consumption checkpoints, for accumulating agents. Events are currently exposed per
-session and per task only.
+session and per task only, and nothing produces version-control, issue, plan or
+decision events; the producer and log are specified in
+[Coordinator → What it is fed](Coordinator-Agent.md#what-it-is-fed).
+
+**Prerequisite:** a per-agent compaction trigger that carries instructions
+([Persistent Agents → Bounding an Accumulating Agent](Persistent-Agents.md#bounding-an-accumulating-agent-compaction)),
+which no agent driver has today.
 
 ## Acceptance Criteria
 

@@ -454,12 +454,15 @@ compatible. Reusable definitions can be bound to external triggers. See
 
 ☐ Reuse this contract for the `program` form of an Extension's
 `[[prompt_fragments]]` ([Extensions](Extensions.md#prompt_fragments)), which
-produces system and role prompt text rather than task text. Two differences
-from a task workflow command: the program is resolved through the ah-lib overlay
-chain (inside the Extension's payload), not `.agents/workflows/` or `PATH`, and
-it receives `{ "options", "slots", "role", "tier" }` as JSON on stdin. Its output
-must be a pure function of that input and the Extension's version — no clock,
-repository or network reads — because the assembled system prefix must be
-byte-identical across a session and its forks. `@agents-setup` directives are
-not honoured in prompt-program output. See
+produces prompt-fragment text rather than workflow output. It differs from a
+task workflow command in three ways. It is resolved through the ah-lib overlay
+chain (inside the Extension's payload), not `.agents/workflows/` or `PATH`. It
+receives `{ "options", "slots", "role", "tier" }` as JSON on stdin. And where a
+task workflow command runs in the repository with the agent's environment, the
+runner starts a prompt program in an empty temporary directory with only
+`PATH`, `LANG=C.UTF-8` and `TZ=UTC` in its environment. Its output must be a
+pure function of its input and the Extension's version — no clock, repository
+or network reads — because the assembled system prefix must be byte-identical
+across a session and its forks. `@agents-setup` directives are not honoured in
+prompt-program output. See
 [Enabled Practices → Prompt assembly](Enabled-Practices.md#prompt-assembly).

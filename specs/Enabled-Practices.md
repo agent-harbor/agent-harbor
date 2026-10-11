@@ -108,18 +108,31 @@ refused with the pinning scope named. No provider for a slot is valid and means
 
 All launch paths that give an agent Agent Harbor instructions — `ah agent start
 --role`, the `ah <agent>` and `ah session new` launchers, SDK and workflow
-spawns, delegated agents, and review agents — use one assembly function:
+spawns (including sub-sessions a session spawns for itself), and review agents —
+use one assembly function:
 
 1. Resolve and validate the effective configuration, including the session's
    resolved Extension set (task set ∪ role set, minus the role's `without`, per
    [Extensions → Per-Role & Sub-Agent Extensions](Extensions.md#per-role--sub-agent-extensions)).
-2. Load the base lite or full prompt and the role prompt through the existing
-   ah-lib replacement and overlay resolution.
-3. Append the `[[prompt_fragments]]` contributed by the resolved Extensions for
-   this target, role and tier, ordered by declared `order` with the Extension
-   name and fragment id as tie-breakers.
+2. Load the base prompt of the delivery tier (`prompts.base-lite-prompt` or
+   `prompts.base-full-prompt`, planned in
+   [Configuration → Planned Changes: Enabled Practices](Configuration.md#planned-changes-enabled-practices))
+   and the role prompt (`prompts.roles.<role>.<tier>-prompt`, then
+   `prompts.<tier>-prompt`, then the built-in) through the existing ah-lib
+   replacement and overlay resolution, expanding
+   [include markers](Configuration.md#shared-fragments-in-role-prompts) in both.
+3. Add the `[[prompt_fragments]]` contributed by the resolved Extensions for
+   this role and tier, ordered within each target by declared `order` with the
+   Extension name and fragment id as tie-breakers. The system text is the base
+   prompt, then the `target = "base"` fragments, then the role prompt, then the
+   `target = "role"` fragments. `target = "task"` fragments go into the task
+   turn.
 4. Keep dynamic task context — milestone status, diffs, progress — in the task
-   turn, never in the reusable system prefix.
+   turn, never in the reusable system prefix. The system text is a function of
+   the resolved configuration, the Extension set and the asset versions only; the
+   assembly function receives no task input for it, so two sessions with the same
+   role, tier and resolved configuration get a byte-identical system prefix
+   whatever their tasks.
 
 A fragment is either a file or a **prompt program**. A prompt program follows the
 [workflow-command](Workflows.md) contract (stdout becomes prompt text), with
@@ -130,20 +143,44 @@ function of that input and the asset versions: no clocks, no repository state, n
 network. This is a correctness requirement, not a style preference — a forked
 session reuses its parent's prompt cache only if the system prefix is
 byte-identical (see [Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made)).
+The runner gives the program no input that could vary between runs: it starts in
+an empty temporary working directory, with an environment of only `PATH` (the
+ah-lib runtime's), `LANG=C.UTF-8` and `TZ=UTC`, and no repository, session or
+credential variables. A program that reads the clock or the network itself
+still violates the contract; the runner cannot prevent that, so built-in
+practices are tested for byte-identical output across runs.
 
 Assembly happens once per session, at creation. The session records the expanded
 prompt text (or a content-addressed reference to it), the resolved Extension set
 with versions, and the configuration origins, so the instructions can be explained
 and reproduced. A resumed or forked session reuses that snapshot; enabling or
-disabling a practice affects sessions created afterwards. Delegated sessions
-inherit the snapshot unless an explicit permitted override is supplied.
+disabling a practice affects sessions created afterwards. A **sub-session** — a
+session another session spawns, such as an SDK sub-session or a reviewer —
+inherits its parent's configuration snapshot, task Extension set and Extension
+versions. It resolves its own role's Extension set from that snapshot by the
+per-role rules above and assembles its own role's prompt, so a practice disabled
+after the parent started still reaches the parent's sub-sessions. A fork has the
+parent's role and reuses the parent's expanded prompt byte for byte.
+
+**Delegated agents are not a launch path for practices.** A
+[Delegated Agent Layer](Delegated-Agent-Layer.md) session runs the locked,
+host-chosen system-prompt template with the workspace's `AGENTS.md` appended as
+policy (see its Prompt-isolation conventions). It receives no base prompt, role
+prompt or `[[prompt_fragments]]`: practices are development conventions for
+Agent Harbor's own coding sessions, and an Extension contribution inside that
+security envelope would let an Extension change a host-enforced template.
 
 Platform security boundaries, configuration pins, and workflow protocol rules
-stay in the mandatory base prompt and cannot be removed by any Extension. A
-fragment must not contradict the base prompt; selectable methodology guidance is
-therefore moved out of the base and role prompts into the practices that own it.
-Missing assets, program failures, or unresolved option values fail assembly
-rather than silently dropping instructions.
+stay in the mandatory base prompt and cannot be removed by any Extension.
+Workflow protocol rules include the milestone closure gate: completion goes
+through `ah milestone check` and `ah milestone complete`, and `:status:` is never
+edited by hand. Every launch path that runs `ah implement` or the milestone loop
+depends on that rule, whichever practices are enabled. Fragments only add text
+after the base prompt; none replaces or removes it, and no Extension can set the
+base-prompt keys. A fragment must not contradict the base prompt; selectable
+methodology guidance is therefore moved out of the base and role prompts into
+the practices that own it. Missing assets, program failures, or unresolved option
+values fail assembly rather than silently dropping instructions.
 
 ### Practice-owned server resources
 
@@ -163,9 +200,12 @@ entitlement, or deletion of the workspace. Cleanup is therefore **desired-state
 reconciliation keyed by ownership**, not an on-disable hook:
 
 - Every practice-owned resource carries an owner key
-  `(tenant, extension, part kind, part id, instantiation scope)`. Manually created
-  scheduled tasks and sessions have no owner and are never modified or removed by
-  reconciliation.
+  `(tenant, extension, part kind, part id, instantiation scope)`. The part kind
+  (`schedule` or `persistent_agent`) is part of the key for both kinds, so one
+  reconciler, generic over part kind with one applier per kind, serves both, and
+  a schedule and a persistent agent that share a part id stay distinct. Manually
+  created scheduled tasks and sessions have no owner and are never modified or
+  removed by reconciliation.
 - Reconciliation computes the desired set from resolved configuration, compares
   it with the owned rows, and creates, updates in place, or retires. An option
   change updates the existing row; it never duplicates it.
@@ -210,7 +250,7 @@ through the ah-lib overlay mechanism like any other ah-lib asset.
 
 | Extension                 | Slot              | Default  | Contributes                                                                                                                      |
 | ------------------------- | ----------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `spec-driven-development` | —                 | enabled  | Prompt fragments: the spec-first workflow, `specs/` and `.milestones.org` conventions, the milestone gate.                       |
+| `spec-driven-development` | —                 | enabled  | Prompt fragments: the spec-first workflow, and the `specs/` and `.milestones.org` authoring conventions.                         |
 | `feature-branches`        | `branching-model` | disabled | Prompt fragments for one named feature branch per change landing through review.                                                 |
 | `agents-branch-workflow`  | `branching-model` | disabled | Prompt fragments for repository-class mainlines and the shared `agents` branch; the promotion schedule; landing-branch defaults. |
 | `reprobuild`              | `build-tool`      | disabled | Prompt fragments for environment, build, and verification with `repro`.                                                          |
@@ -222,6 +262,16 @@ is in today's base and role prompts; extracting it into a practice must not
 remove it from anyone who did not opt out. Every other built-in requires explicit
 selection, so users who never select them see no change.
 
+`spec-driven-development` takes the methodology: specifications are authoritative
+and are consulted or updated before code, specs describe target reality, specs and
+milestone files stay separate, plans carry greppable milestone IDs, the research →
+spec → plan workflow, and the
+`ah-lib/guides/Spec-Driven-Development.md` reference. The milestone closure gate
+is not part of it. It is a workflow protocol rule of Agent Harbor's own milestone
+tooling, so it stays in the base prompt (see
+[Prompt assembly](#prompt-assembly)). Disabling the practice removes the
+methodology and leaves the gate.
+
 ### Branching practices
 
 Both branching practices provide the `branching-model` slot and its contract
@@ -232,13 +282,43 @@ options:
 | `landing-branch`                  | optional string  | Default landing branch for milestone files when task input names none.                    |
 | `publish-landing-branch-on-start` | boolean, `false` | Commit and publish a newly assigned `:landing_branch:` before dispatching implementation. |
 
+A provider may also declare **landing-branch rules**, against which core
+validates every designation (see [Milestone Landing Branch](#milestone-landing-branch)):
+
+```toml
+[[landing_branch_rules]]
+when  = "${options.repository-class} == 'product'"   # optional; same syntax as [[schedules]]
+allow = ["agents", "dev"]                            # branch-name glob patterns
+deny  = ["stable", "agents-to-dev-*"]                # optional
+```
+
+Rules are evaluated in order and the first whose `when` holds (a rule without
+`when` always holds) applies: a designation must match one `allow` pattern and
+no `deny` pattern. Patterns accept `${options.*}` interpolation. When no rule
+applies, or the provider declares none, any valid branch name is accepted. Core
+never names a provider or a repository class; class-dependent rules live in the
+provider that defines the class. `feature-branches` declares no rules.
+
 `agents-branch-workflow` adds `repository-class` (enum `product`,
 `specification`, `infrastructure`, `third-party-fork`; required) and
-`promotion-check-interval` (duration, default `30m`). Its rules restate the
+`promotion-check-interval` (duration, default `30m`). Its landing-branch rules
+follow the branch rules listed below: `product` allows `agents` and the PR-gated
+`dev`; `specification` allows `latest`; `infrastructure` allows `live`;
+`third-party-fork` allows the branch its `landing-branch` option names. Every
+class denies `stable`, which changes only by promotion, and the
+`agents-to-dev-*` branches the promotion workflow owns. Its rules restate the
 Metacraft
 [branching policy](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/branching-policy.md)
-and are generated from, or tested for agreement with, that policy so the two
-cannot drift:
+and its
+[promotion procedure](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/how-to-promote-agents-to-dev.md).
+They are written by hand and tested for agreement with a pinned snapshot of both
+documents committed in the Agent Harbor repository, together with the source
+commit and a content hash per file. The test reads only the snapshot, so it needs
+no `metacraft-dev-guidelines` checkout and runs the same in CI. Refreshing the
+snapshot is an explicit, reviewed change: a recipe copies both files from a
+`metacraft-dev-guidelines` checkout on `latest` and rewrites the provenance, and
+a policy change then fails the agreement test until the fragment follows it. The
+rules are:
 
 - Mainlines: product `dev`, release `stable`, specification `latest`,
   infrastructure `live`, adapted fork's declared product branch.
@@ -279,7 +359,7 @@ Its lifecycle, forks and cost follow [Persistent Agents](Persistent-Agents.md).
 that runs the maintainer when specs change, keeping a size-bounded index of every
 spec in the workspace, and a materialized `[[persistent_agents]]` part aliased
 `@spec-index` that answers `ah spec ask` in short-lived forks. Its options are
-`index-token-budget`, `max-edit-fraction` and the pinned `agent`. When it is
+`index-token-budget`, `max-edit-percent` and the pinned `agent`. When it is
 effective, `ah spec ask` defaults to the session backend and the Manager's triage
 prompt is filled from its answer; without it, `ah spec ask` uses the Semantic Index.
 
@@ -312,11 +392,19 @@ At the first actual implementation dispatch (for example through `ah implement`)
    not guess from the forge default branch, and do not confuse an execution or
    sandbox branch with the landing branch. If still unresolved, request a
    designation before dispatch.
-2. Validate the name against the active branching model and repository class, then
-   set `:landing_branch:` and `:last_updated:`.
+2. Validate the name, then set `:landing_branch:` and `:last_updated:`. The name
+   must be a valid branch name (`git check-ref-format --branch`) and must satisfy
+   the active `branching-model` provider's
+   [landing-branch rules](#branching-practices), which is how the repository
+   class constrains it. An existing designation is validated too, so a
+   repository-class change that invalidates it is reported. A refusal names the
+   provider, the applying rule and the origin of each option the rule reads,
+   blocks dispatch, and requests another designation; nothing is written.
 3. If `publish-landing-branch-on-start` is `false` or no branching practice is
    active, leave the transition as a local edit for the normal landing workflow and
-   report that it is unpublished.
+   report that it is unpublished, with the reason (option off, or no branching
+   practice), in the dispatch output and the task's events, as a published
+   designation reports its commit.
 4. If `true`, create a commit containing only that metadata transition and publish
    it before dispatch: a fast-forward push where direct push is permitted, the
    required pull-request flow where the branch is PR-gated.
@@ -347,6 +435,10 @@ for prompt assembly and scaffolding. Its setup questions are the practices'
 option schemas; its existing tooling flags map to practices as those are
 registered (`--task-runner`/`--devenv` reprobuild choices select `reprobuild`).
 
+Selections are made by `ah repo init` itself before its agentic task launches,
+through option flags or an interactive front end in a terminal; the task runs
+non-interactively and asks no practice question (see
+[CLI → ah repo init → Planned Changes](CLI/repo.md#planned-changes-enabled-practices)).
 Inferred selections from existing repository files are shown for the user to
 accept; detection alone enables nothing. Existing explicit values survive a rerun
 unless replaced. Conflicts with pins or exclusive slots are reported before any
@@ -370,13 +462,15 @@ repo init.
   persistent agents; no schedule fires and no persistent agent receives a delivery
   afterwards; manual resources are untouched; option changes update rather than
   duplicate; re-enabling resumes the same persistent session from its checkpoint.
-- Landing-branch assignment, publication, retry, conflict, inheritance and
-  dry-run behaviour follow the rules above against real Git remotes.
+- Landing-branch assignment, validation against the provider's rules, publication
+  and the unpublished report, retry, conflict, inheritance and dry-run behaviour
+  follow the rules above against real Git remotes.
 - For each supported agent, a fork of a running session answers a question, its
   first request reproduces the parent's prefix, and the parent's next request
   contains neither the question nor the answer.
-- Repo init enables practices once, preserves them on rerun, and its dry run is
-  read-only.
+- Repo init enables practices once, from flags or interactive answers, applies
+  inferred selections only when accepted, preserves them on rerun, and its dry run
+  is read-only.
 
 ## Related Specifications
 

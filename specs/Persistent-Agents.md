@@ -71,7 +71,7 @@ A fork is the persistent agent's common tactic, not an edge case: the agent's
 context is its product, so anything that would spend that context on one
 question's digression happens in a fork instead. Forks are also how a session is
 **seeded** from a persistent agent — a Manager can start as a fork of the
-Coordinator and begin already informed.
+Coordinator and begin already informed (see [Seeding a session](#seeding-a-session)).
 
 ### How a fork is made
 
@@ -100,6 +100,21 @@ attributed to it. Which mechanism actually preserves the prefix for each agent i
 an empirical question settled by tests against real agent binaries, and recorded in
 [Prompt Caching](3rd-Party-Agents/Prompt-Caching.md); the known prefix-breakers are
 listed there.
+
+### Seeding a session
+
+`ah session new --seed-from <ALIAS|SESSION_ID>`
+([CLI → Session aliases](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions))
+starts an ordinary, long-lived session whose history is a fork of the named
+session at its latest completed turn, made by the process or reconstruction
+mechanism above; an in-process fork is not used, because it lives only as long
+as the parent's agent process. The seeded session has its own role, prompt mode,
+working directory and task, and its task arrives as its first prompt. Like a
+question's fork, it writes nothing to the parent. Seeding carries knowledge, not
+the parent's cache: a different role prompt or working directory is a
+prefix-breaker, so the seeded session's first request is a cache write. A Manager
+started this way from `@coordinator` begins informed, which is what the
+[Coordinator](Coordinator-Agent.md#forking) forks for.
 
 ## What a Persistent Agent May Assert
 
@@ -133,9 +148,13 @@ further apart than the cache lifetime pays a cache _write_ on its entire prefix 
 each use, and a write costs more than uncached input. The cache lifetime is a
 per-provider, per-agent fact recorded in
 [Prompt Caching](3rd-Party-Agents/Prompt-Caching.md); where an agent lets Agent
-Harbor choose it (Claude Code's prompt-cache TTL settings), a persistent agent is
-launched with the long lifetime unless its expected question rate makes the short
-one cheaper.
+Harbor choose it (Claude Code's `CLAUDE_CODE_PROMPT_CACHE_TTL`), a persistent agent
+is launched with the long lifetime unless its part declares
+`cache_lifetime = "short"`, which an instance asked often enough to keep the
+short-lived cache warm does because short-lived writes cost less. Its forks and
+rebuilds are launched with the same setting, since the lifetime is written into
+each request's cache directives and a fork that changed it would not reproduce
+the parent's request.
 
 **A fork inherits the parent's context, so the parent's size is a tax on every
 fork.** This is the binding constraint. A fork's window is reduced by whatever the
@@ -176,19 +195,27 @@ operation on a client's own context and is largely not expressible in the LLM AP
 stream: the Active Proxy cannot cause one. No surveyed agent exposes compaction as a
 tool its model can call, so a budget cannot be enforced by the agent itself:
 
-| Agent           | How the substrate triggers it                                                                                      | How it observes one                                                   |
-| --------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
-| **Codex CLI**   | Programmatic: `Op::Compact` in the submission protocol, `thread/compactStart` over the app-server JSON-RPC surface | `ContextCompacted` event, `PreCompact`/`PostCompact` hooks            |
-| **Claude Code** | Terminal only: `/compact <instructions>` driven into the session's pty                                             | `PreCompact` hook, with `trigger` distinguishing `manual` from `auto` |
-| **Gemini CLI**  | Terminal only: `/compress` — note the different verb                                                               | not surveyed                                                          |
+| Agent           | How the substrate triggers it                                                                                                                                                     | How it carries the instructions                                                                                                                        | How it observes one                                                                                                   |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| **Codex CLI**   | `/compact` driven into the session's pty, as Agent Harbor runs it today; programmatically `Op::Compact`, or `thread/compact/start` (`threadId` only) over the app-server JSON-RPC | Not per call: the `compact_prompt` configuration (or `experimental_compact_prompt_file`), set at launch, and read only by local compaction (see below) | `ContextCompaction` thread item (the `thread/compacted` notification is deprecated); `PreCompact`/`PostCompact` hooks |
+| **Claude Code** | Terminal only: `/compact <instructions>` driven into the session's pty                                                                                                            | Per call, as the command's argument; the `PreCompact` hook records them as `custom_instructions`                                                       | `PreCompact` hook, with `trigger` distinguishing `manual` from `auto`                                                 |
+| **Gemini CLI**  | Terminal only: `/compress` (aliases `/compact`, `/summarize`)                                                                                                                     | None: the command takes no argument                                                                                                                    | `PreCompress` hook; `chat_compressed` stream event                                                                    |
 
-Claude Code's manual `/compact` accepts exactly the instructions this policy needs —
-its `PreCompact` hook records them as `custom_instructions`
-([Claude-Code-Hooks.md](3rd-Party-Agents/Claude-Code-Hooks.md)). The verb is not
-guessable across agents, so the table is a survey to extend per agent. Codex's
-compaction calls a remote `/responses/compact`, so a proxy can _observe_ it even
-though it cannot initiate it. An agent with no trigger cannot host a budgeted
-accumulating agent and is refused at creation.
+Claude Code's manual `/compact` accepts exactly the instructions this policy needs
+([Claude-Code-Hooks.md](3rd-Party-Agents/Claude-Code-Hooks.md)). Since the
+instructions are fixed by the instance rather than composed per compaction, a
+launch-time setting such as Codex's `compact_prompt` serves as well. Codex uses it
+only for local compaction: with a provider that supports remote compaction
+(OpenAI's), Codex calls a remote `/responses/compact` that does not read it, so a
+proxy can _observe_ that compaction but neither initiate nor aim it. The verb is
+not guessable across agents, so the table is a survey to extend per agent.
+
+An agent, with its provider, can host a budgeted accumulating agent only if the
+substrate can both trigger a compaction and carry the instructions; any other is
+refused at creation, naming what it lacks. The per-agent driver that triggers and
+observes compaction, and the tests that establish each row against a real binary,
+are substrate work owned by the
+[implementation plan](../milestones/2026-10-06-Enabled-Practices.milestones.org).
 
 ## Bounding a Materialized Agent: Edits and Rebuilds
 
@@ -197,7 +224,15 @@ native session file in which the agent has read the artifact in full (a `Read`
 tool call and its result, via the existing session writers), and launches nothing
 until a question arrives. When the artifact changes, the change is appended to that
 session as a **synthetic edit** — the tool call the agent's own edit tool would have
-produced — rather than by re-reading the file.
+produced — rather than by re-reading the file. The session writers can only inject
+a message today; appending a synthetic `Read` or edit is new work per agent, and an
+agent without it cannot host a materialized agent and is refused at creation.
+
+The **artifact** is a named file, with its revisions, that the server holds for the
+workspace, named by the part's `artifact` and written by the instance's own
+maintainer. It is materialized into the session's working directory and never
+committed to a repository, so maintaining it creates no commits and needs no
+branch.
 
 An edit appended to the session never invalidates the cached prefix, wherever in
 the artifact it lands: the session grows only at its end. Position in the file
@@ -214,8 +249,9 @@ Rules:
   re-point the alias — when any of these holds:
   - the cache has expired or been observed missing (from the proxy's cache
     accounting), since the next question pays a full write either way;
-  - the edit log exceeds a configured fraction of the artifact's size, because the
-    model must apply the edits mentally and accuracy degrades as they accumulate;
+  - the edit log exceeds the part's `max_edit_percent` of the artifact's size,
+    because the model must apply the edits mentally and accuracy degrades as they
+    accumulate;
   - anything in the [prefix-breaker list](3rd-Party-Agents/Prompt-Caching.md) for
     the agent has changed: agent version, model, tool set, environment.
 - **A fixed environment.** The session lives in a dedicated working directory with
@@ -247,10 +283,23 @@ maintains **exactly one** session per persistent-agent part:
   let the current turn finish, suspend the session with its checkpoint retained,
   and leave the alias bound to the suspended session. Re-enabling resumes the same
   session from the checkpoint. Only an explicit reset discards it.
+- **Pause.** A user may pause a persistent agent with `ah session pause @NAME`.
+  While paused it receives no deliveries and is not rebuilt; unread events wait
+  past its checkpoint and are delivered on `ah session resume`. Questions are still
+  answered, from forks of the session as it stands. Reconciliation never resumes a
+  paused agent, and `ah session stop` and `cancel` on one are refused, naming the
+  owning practice, because only retirement or a reset ends it.
+- **Authority.** Every turn and fork runs as the owning Extension's execution
+  principal ([Server-Initiated Workflows](Server-Initiated-Workflows.md#rules-for-server-initiated-work))
+  with the capability grants a human-launched session of the part's role would
+  need; a part whose role needs a grant the Extension's effective envelope lacks
+  is not created and is reported as blocked.
 
 Ownership, reconciliation and retirement follow the rules for practice-owned
 resources in
-[Enabled Practices](Enabled-Practices.md#practice-owned-server-resources).
+[Enabled Practices](Enabled-Practices.md#practice-owned-server-resources). Owned
+sessions are listed as "managed by practice <title>" by `ah session list` and
+`show`, the WebUI and the TUI.
 
 ## Risks
 
@@ -274,7 +323,15 @@ resources in
 - One session per owner key survives concurrent creation, restart, two-server
   takeover, retirement and re-enablement, with no lost or duplicated feed event.
 - A materialized agent folds each artifact revision into one synthetic edit, and
-  rebuilds on cache expiry, edit-log growth and prefix-breaker changes.
+  rebuilds on cache expiry, edit-log growth and prefix-breaker changes, in a
+  working directory with no Git state under a pinned agent, model, tool and MCP
+  configuration and account.
+- An accumulating agent is created only on an agent and provider that can trigger
+  compaction with instructions, and compacts on reaching its budget.
+- A seeded session starts with the parent's history, and the parent's next
+  request contains nothing from it.
+- A paused persistent agent receives no deliveries until resumed and still
+  answers questions.
 - Cost per alias is reported with cache reads and writes separated.
 
 ## Related Specifications
