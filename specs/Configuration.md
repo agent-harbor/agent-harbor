@@ -2225,7 +2225,7 @@ repository-class = "product"
 publish-landing-branch-on-start = true
 ```
 
-☐ Add exclusive-slot, `requires` and `conflicts` checks to Extension enablement
+☐ Add exclusive-slot, `depends_on` and `conflicts` checks to Extension enablement
 resolution, reported as configuration errors before launch and explained with
 the origins of every enablement key involved. Built-in Extensions contribute
 their default enablement as the lowest-precedence value of their `enabled` key.

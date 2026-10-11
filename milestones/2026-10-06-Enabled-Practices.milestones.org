@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: Review Enabled-Practices.md, Persistent-Agents.md and Spec-Index-Agent.md; EP1, EP10 and EP14 can start in parallel after review.
-  :last_updated: 2026-10-09
+  :last_updated: 2026-10-11
   :current_milestone: EP1
   :executive_summary: Practices as Extensions; persistent agents (Coordinator, Spec Index) with cheap forks; promotion; cost and cache accounting.
   :END:
@@ -11,7 +11,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Deliver configurable development practices as Extensions with a Practices view; assemble prompts from enabled Extensions; reconcile practice-owned schedules and persistent agents; automate agents-to-dev promotion; define persistent agents with cheap forks, aliases and fork-mode questions; ship the Coordinator and Spec Index agents; measure cost with cache reads and writes.
-  :related_specs: [[file:../specs/Enabled-Practices.md][Enabled Practices]], [[file:../specs/Extensions.md][Extensions]], [[file:../specs/Scheduled-Tasks.md][Scheduled Tasks]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:../specs/Persistent-Agents.md][Persistent Agents]], [[file:../specs/Coordinator-Agent.md][Coordinator]], [[file:../specs/Spec-Index-Agent.md][Spec Index]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/3rd-Party-Agents/Prompt-Caching.md][Prompt Caching]], [[file:../specs/Workflows.md][Workflow Commands]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/CLI/repo.md][Repo CLI]], [[file:../specs/CLI/ai-workflow.md][Implementation Workflow]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files]], [[file:../specs/ah-lib/ah-lib-overview.md][ah-lib Overview]]
+  :related_specs: [[file:../specs/Enabled-Practices.md][Enabled Practices]], [[file:../specs/Extensions.md][Extensions]], [[file:../specs/Scheduled-Tasks.md][Scheduled Tasks]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:../specs/Persistent-Agents.md][Persistent Agents]], [[file:../specs/Coordinator-Agent.md][Coordinator]], [[file:../specs/Spec-Index-Agent.md][Spec Index]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/3rd-Party-Agents/Prompt-Caching.md][Prompt Caching]], [[file:../specs/Workflows.md][Workflow Commands]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/CLI/extensions.md][Extensions CLI]], [[file:../specs/CLI/repo.md][Repo CLI]], [[file:../specs/CLI/ai-workflow.md][Implementation Workflow]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files]], [[file:../specs/ah-lib/ah-lib-overview.md][ah-lib Overview]]
   :END:
 
   Implementation is pending specification review. Verification names below are
@@ -51,11 +51,12 @@
    :END:
 
 *** Deliverables
-    - [ ] Add =categories=, =provides=, =requires= and =conflicts= to the Extension manifest schema; reject unknown categories.
+    - [ ] Add =categories=, =provides=, =depends_on= and =conflicts= to the Extension manifest schema; reject unknown categories. The Extension-name list is =depends_on= because =[requires]= is already the capability-facets table.
     - [ ] Register slots (=branching-model= exclusive with its option contract, =build-tool= exclusive) in a core slot registry.
-    - [ ] Add the final enablement-resolution step: exclusive-slot, contract, =requires= and =conflicts= checks, explained with every involved key's origin.
+    - [ ] Add the final enablement-resolution step: exclusive-slot, contract, =depends_on= and =conflicts= checks, explained with every involved key's origin.
     - [ ] Resolve built-in Extensions from =ah-lib://extensions/<name>= through the overlay chain, installed by default, contributing their default enablement as the lowest-precedence value.
     - [ ] Expose "active provider of slot S" and its options to core code; add =ah extensions list --category=.
+    - [ ] Add =ah extensions enable|disable <name> [--scope] [--clear]=, which write or clear only =extensions.<name>.enabled= at one scope, refuse pinned keys naming the pinning scope, and refuse writes that fail enablement resolution (today =add= and =remove= edit only the file-scope =[extras] default= list).
 
 *** Verification
     - test_name: e2e_practices_exclusive_slot_conflict_explained
@@ -67,8 +68,11 @@
     - test_name: e2e_practices_builtin_default_enablement_and_pins
       description: A built-in's default enablement is overridden by user and repo scopes and an org pin wins; =--explain= reports each layer.
       status: pending
-    - test_name: e2e_practices_requires_and_conflicts
-      description: Missing required and present conflicting Extensions are rejected at resolution with origins.
+    - test_name: e2e_practices_depends_on_and_conflicts
+      description: A missing =depends_on= Extension and a present conflicting Extension are rejected at resolution with origins; a manifest whose =[requires]= facets table sits beside =depends_on= still parses.
+      status: pending
+    - test_name: e2e_practices_cli_enable_disable_scopes
+      description: The real CLI over scoped config enables and disables a practice per scope, turns off a default-enabled built-in with an explicit =false=, restores inheritance with =--clear=, and refuses a pinned key and a second exclusive-slot provider, naming origins.
       status: pending
 
 *** Key Source Files
@@ -76,6 +80,7 @@
     - crates/ah-extensions/src/role.rs - Effective-set resolution
     - crates/ah-config-types/src/extensions.rs - Extension config section
     - crates/ah-cli/src/extras/commands.rs - =ah extensions= subcommands
+    - crates/ah-extensions/src/manage.rs - =add= / =remove= scope writes
     - ah-lib/extensions/ - Built-in Extensions
 
 ** EP2: Shared prompt assembly and prompt fragments
@@ -148,7 +153,7 @@
     - ah-lib/guides/Spec-Driven-Development.md - Guide owned by the practice
     - specs/3rd-Party-Agents/Claude-Code.md - Fork flag survey
 
-** EP4: Practices view in WebUI, TUI and CLI
+** EP4: Practices view in WebUI and TUI
    :PROPERTIES:
    :status: planned
    :depends_on: EP1 EP2
@@ -158,7 +163,7 @@
 *** Deliverables
     - [ ] REST endpoints to list practice Extensions with per-scope effective enablement, origins and pins, and to write workspace and repository database scopes.
     - [ ] A preview endpoint returning a practice's rendered prompt contribution and the resources it would own.
-    - [ ] WebUI settings Practices tab: toggles, pin refusal naming the pinning scope, schema-driven options, slot switching, preview.
+    - [ ] WebUI settings Practices tab: toggles, pin refusal naming the pinning scope, schema-driven options, slot switching, preview. A slot switch writes =enabled = true= for the new provider and =enabled = false= for the displaced provider at the same scope in one write. The CLI equivalents are EP1 deliverables.
     - [ ] TUI settings dialog Practices tab over its existing file scopes.
 
 *** Verification
@@ -166,7 +171,7 @@
       description: Real server and database toggle a practice per scope, refuse a pinned key naming the pinning scope, and report effective origin.
       status: pending
     - test_name: e2e_practices_webui_view_toggle_options_preview
-      description: Browser test of the Practices tab against a real server: list, toggle, options form, slot switch, preview.
+      description: Browser test of the Practices tab against a real server: list, toggle, options form, slot switch (the displaced provider reads =false= at the same scope), preview.
       status: pending
     - test_name: tui_practices_tab_writes_file_scope
       description: TUI view-model toggles a practice and writes the selected file scope atomically.
