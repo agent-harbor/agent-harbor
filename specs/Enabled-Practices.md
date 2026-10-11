@@ -108,18 +108,31 @@ refused with the pinning scope named. No provider for a slot is valid and means
 
 All launch paths that give an agent Agent Harbor instructions — `ah agent start
 --role`, the `ah <agent>` and `ah session new` launchers, SDK and workflow
-spawns, delegated agents, and review agents — use one assembly function:
+spawns (including sub-sessions a session spawns for itself), and review agents —
+use one assembly function:
 
 1. Resolve and validate the effective configuration, including the session's
    resolved Extension set (task set ∪ role set, minus the role's `without`, per
    [Extensions → Per-Role & Sub-Agent Extensions](Extensions.md#per-role--sub-agent-extensions)).
-2. Load the base lite or full prompt and the role prompt through the existing
-   ah-lib replacement and overlay resolution.
-3. Append the `[[prompt_fragments]]` contributed by the resolved Extensions for
-   this target, role and tier, ordered by declared `order` with the Extension
-   name and fragment id as tie-breakers.
+2. Load the base prompt of the delivery tier (`prompts.base-lite-prompt` or
+   `prompts.base-full-prompt`, planned in
+   [Configuration → Planned Changes: Enabled Practices](Configuration.md#planned-changes-enabled-practices))
+   and the role prompt (`prompts.roles.<role>.<tier>-prompt`, then
+   `prompts.<tier>-prompt`, then the built-in) through the existing ah-lib
+   replacement and overlay resolution, expanding
+   [include markers](Configuration.md#shared-fragments-in-role-prompts) in both.
+3. Add the `[[prompt_fragments]]` contributed by the resolved Extensions for
+   this role and tier, ordered within each target by declared `order` with the
+   Extension name and fragment id as tie-breakers. The system text is the base
+   prompt, then the `target = "base"` fragments, then the role prompt, then the
+   `target = "role"` fragments. `target = "task"` fragments go into the task
+   turn.
 4. Keep dynamic task context — milestone status, diffs, progress — in the task
-   turn, never in the reusable system prefix.
+   turn, never in the reusable system prefix. The system text is a function of
+   the resolved configuration, the Extension set and the asset versions only; the
+   assembly function receives no task input for it, so two sessions with the same
+   role, tier and resolved configuration get a byte-identical system prefix
+   whatever their tasks.
 
 A fragment is either a file or a **prompt program**. A prompt program follows the
 [workflow-command](Workflows.md) contract (stdout becomes prompt text), with
@@ -130,20 +143,44 @@ function of that input and the asset versions: no clocks, no repository state, n
 network. This is a correctness requirement, not a style preference — a forked
 session reuses its parent's prompt cache only if the system prefix is
 byte-identical (see [Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made)).
+The runner gives the program no input that could vary between runs: it starts in
+an empty temporary working directory, with an environment of only `PATH` (the
+ah-lib runtime's), `LANG=C.UTF-8` and `TZ=UTC`, and no repository, session or
+credential variables. A program that reads the clock or the network itself
+still violates the contract; the runner cannot prevent that, so built-in
+practices are tested for byte-identical output across runs.
 
 Assembly happens once per session, at creation. The session records the expanded
 prompt text (or a content-addressed reference to it), the resolved Extension set
 with versions, and the configuration origins, so the instructions can be explained
 and reproduced. A resumed or forked session reuses that snapshot; enabling or
-disabling a practice affects sessions created afterwards. Delegated sessions
-inherit the snapshot unless an explicit permitted override is supplied.
+disabling a practice affects sessions created afterwards. A **sub-session** — a
+session another session spawns, such as an SDK sub-session or a reviewer —
+inherits its parent's configuration snapshot, task Extension set and Extension
+versions. It resolves its own role's Extension set from that snapshot by the
+per-role rules above and assembles its own role's prompt, so a practice disabled
+after the parent started still reaches the parent's sub-sessions. A fork has the
+parent's role and reuses the parent's expanded prompt byte for byte.
+
+**Delegated agents are not a launch path for practices.** A
+[Delegated Agent Layer](Delegated-Agent-Layer.md) session runs the locked,
+host-chosen system-prompt template with the workspace's `AGENTS.md` appended as
+policy (see its Prompt-isolation conventions). It receives no base prompt, role
+prompt or `[[prompt_fragments]]`: practices are development conventions for
+Agent Harbor's own coding sessions, and an Extension contribution inside that
+security envelope would let an Extension change a host-enforced template.
 
 Platform security boundaries, configuration pins, and workflow protocol rules
-stay in the mandatory base prompt and cannot be removed by any Extension. A
-fragment must not contradict the base prompt; selectable methodology guidance is
-therefore moved out of the base and role prompts into the practices that own it.
-Missing assets, program failures, or unresolved option values fail assembly
-rather than silently dropping instructions.
+stay in the mandatory base prompt and cannot be removed by any Extension.
+Workflow protocol rules include the milestone closure gate: completion goes
+through `ah milestone check` and `ah milestone complete`, and `:status:` is never
+edited by hand. Every launch path that runs `ah implement` or the milestone loop
+depends on that rule, whichever practices are enabled. Fragments only add text
+after the base prompt; none replaces or removes it, and no Extension can set the
+base-prompt keys. A fragment must not contradict the base prompt; selectable
+methodology guidance is therefore moved out of the base and role prompts into
+the practices that own it. Missing assets, program failures, or unresolved option
+values fail assembly rather than silently dropping instructions.
 
 ### Practice-owned server resources
 
@@ -210,7 +247,7 @@ through the ah-lib overlay mechanism like any other ah-lib asset.
 
 | Extension                 | Slot              | Default  | Contributes                                                                                                                      |
 | ------------------------- | ----------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `spec-driven-development` | —                 | enabled  | Prompt fragments: the spec-first workflow, `specs/` and `.milestones.org` conventions, the milestone gate.                       |
+| `spec-driven-development` | —                 | enabled  | Prompt fragments: the spec-first workflow, and the `specs/` and `.milestones.org` authoring conventions.                         |
 | `feature-branches`        | `branching-model` | disabled | Prompt fragments for one named feature branch per change landing through review.                                                 |
 | `agents-branch-workflow`  | `branching-model` | disabled | Prompt fragments for repository-class mainlines and the shared `agents` branch; the promotion schedule; landing-branch defaults. |
 | `reprobuild`              | `build-tool`      | disabled | Prompt fragments for environment, build, and verification with `repro`.                                                          |
@@ -221,6 +258,16 @@ through the ah-lib overlay mechanism like any other ah-lib asset.
 is in today's base and role prompts; extracting it into a practice must not
 remove it from anyone who did not opt out. Every other built-in requires explicit
 selection, so users who never select them see no change.
+
+`spec-driven-development` takes the methodology: specifications are authoritative
+and are consulted or updated before code, specs describe target reality, specs and
+milestone files stay separate, plans carry greppable milestone IDs, the research →
+spec → plan workflow, and the
+`ah-lib/guides/Spec-Driven-Development.md` reference. The milestone closure gate
+is not part of it. It is a workflow protocol rule of Agent Harbor's own milestone
+tooling, so it stays in the base prompt (see
+[Prompt assembly](#prompt-assembly)). Disabling the practice removes the
+methodology and leaves the gate.
 
 ### Branching practices
 
@@ -237,8 +284,16 @@ options:
 `promotion-check-interval` (duration, default `30m`). Its rules restate the
 Metacraft
 [branching policy](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/branching-policy.md)
-and are generated from, or tested for agreement with, that policy so the two
-cannot drift:
+and its
+[promotion procedure](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/how-to-promote-agents-to-dev.md).
+They are written by hand and tested for agreement with a pinned snapshot of both
+documents committed in the Agent Harbor repository, together with the source
+commit and a content hash per file. The test reads only the snapshot, so it needs
+no `metacraft-dev-guidelines` checkout and runs the same in CI. Refreshing the
+snapshot is an explicit, reviewed change: a recipe copies both files from a
+`metacraft-dev-guidelines` checkout on `latest` and rewrites the provenance, and
+a policy change then fails the agreement test until the fragment follows it. The
+rules are:
 
 - Mainlines: product `dev`, release `stable`, specification `latest`,
   infrastructure `live`, adapted fork's declared product branch.

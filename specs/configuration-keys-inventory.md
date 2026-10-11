@@ -229,9 +229,9 @@ Configuration keys:
 
 - `prompts.system-prompt-mode` (string: "auto"|"lite"|"full"|"assembly") - Global default system prompt delivery mode
   - **Sources**: Configuration.md (§`[prompts]` Section)
-- `prompts.lite-prompt` (string/URI) - Global default lite system prompt path/URI (default: `ah-lib://AH-lite-system-prompt.md`)
+- `prompts.lite-prompt` (string/URI) - Fallback lite role prompt for roles that set no `lite-prompt` of their own (default: unset, so each role uses its built-in `roles/<role>/lite-prompt.md`). Not the base prompt; the planned `prompts.base-lite-prompt` is (Configuration.md §Planned Changes: Enabled Practices)
   - **Sources**: Configuration.md (§`[prompts]` Section)
-- `prompts.full-prompt` (string/URI) - Global default full system prompt path/URI (default: `ah-lib://AH-full-system-prompt.md`)
+- `prompts.full-prompt` (string/URI) - Fallback full role prompt for roles that set no `full-prompt` of their own (default: unset, so each role uses its built-in `roles/<role>/full-prompt.md`). Not the base prompt; the planned `prompts.base-full-prompt` is (Configuration.md §Planned Changes: Enabled Practices)
   - **Sources**: Configuration.md (§`[prompts]` Section)
 - `prompts.roles.<role>.system-prompt-mode` (string: "auto"|"lite"|"full"|"assembly") - Per-role mode override (supervisor, implementation, reviewer, coordinator, research, planning)
   - **Sources**: Configuration.md (§`[prompts]` Section)

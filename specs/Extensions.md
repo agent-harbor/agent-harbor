@@ -1479,7 +1479,13 @@ chain, receiving `{ "options": …, "slots": { "<slot>": "<provider>" }, "role":
 output must depend only on that input and the Extension's version. The assembly
 order and session snapshot are defined in
 [Enabled Practices → Prompt assembly](Enabled-Practices.md#prompt-assembly).
-`affects_sessions` derives `true` for any Extension with a fragment.
+Fragment text is not an `ah-lib` prompt asset: an
+[`<!-- ah-lib:include … -->` marker](Configuration.md#shared-fragments-in-role-prompts)
+in a fragment file is rejected at install-time validation, and one in a
+program's output fails assembly. `affects_sessions` derives `true` for any
+Extension with a fragment, and a manifest that declares `affects_sessions = false`
+beside a fragment is rejected, as for Active Proxy parts, because a fragment only
+takes effect in sessions.
 
 ### `[[schedules]]`
 

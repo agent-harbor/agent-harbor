@@ -122,12 +122,14 @@
    :END:
 
 *** Deliverables
-    - [ ] Add a base-prompt layer (full/lite) to the role-prompt resolver; no launch path loads the base prompts today.
-    - [ ] Add the =[[prompt_fragments]]= part (file and program forms; target, roles, tiers, order) with install-time validation.
-    - [ ] Implement prompt programs on the workflow-command contract: overlay-chain resolution, JSON on stdin, no =@agents-setup=, sanitised environment.
+    - [ ] Add the =prompts.base-lite-prompt= and =prompts.base-full-prompt= keys (defaults =ah-lib://AH-lite-system-prompt.md= and =ah-lib://AH-full-system-prompt.md=) and load the tier's base prompt before the role prompt, expanding include markers in it; no launch path loads the base prompts today. =prompts.lite-prompt= and =prompts.full-prompt= keep their current meaning, the role-prompt fallback in =resolve_role=. A missing or empty base refuses the launch, and no Extension can set the base keys.
+    - [ ] Add the =[[prompt_fragments]]= part (file and program forms; target, roles, tiers, order) with install-time validation. Assemble base, =target = "base"= fragments, role prompt, =target = "role"= fragments into the system text, and put =target = "task"= fragments in the task turn. Reject a fragment file containing an =<!-- ah-lib:include= marker, which stays an =ah-lib= asset mechanism (=expand_includes=).
+    - [ ] Extend =ExtraManifest::affects_sessions()= (=crates/ah-extensions/src/schema.rs=) to derive =true= for an Extension with a fragment, and reject a declared =affects_sessions = false= beside one, so a fragment-only Extension is selectable per role.
+    - [ ] Build the system text from resolved configuration, Extension set and asset versions only; the assembly API takes no task input for it. Milestone status, diffs and progress stay in the task turn.
+    - [ ] Implement prompt programs on the workflow-command contract: overlay-chain resolution, JSON on stdin, no =@agents-setup=. Run them in an empty temporary directory with only =PATH=, =LANG= (=C.UTF-8=) and =TZ= (=UTC=) in the environment.
     - [ ] Move role-prompt resolution and assembly out of =ah-cli= into a library crate the CLI and the REST server both depend on; =ah-rest-server= takes =ah-cli= only as a dev-dependency, so the server's spawn paths cannot call =role_prompt.rs= today.
-    - [ ] Route every launch path through one assembly function: role launchers, SDK/workflow spawns, delegated agents, and =ah review= and milestone-loop reviewers, which are SDK spawns whose prompt =composeReviewerPrompt= builds in TypeScript today.
-    - [ ] Snapshot the expanded prompt (or a content-addressed reference), Extension versions and origins per session; resume, fork and delegation reuse it.
+    - [ ] Route every launch path through one assembly function: role launchers, SDK/workflow spawns and sub-sessions, and =ah review= and milestone-loop reviewers, which are SDK spawns whose prompt =composeReviewerPrompt= builds in TypeScript today. Delegated Agent Layer sessions are not a launch path for practices: =SystemPromptAssembler= keeps its locked template and gets no base, role or fragment text.
+    - [ ] Snapshot the expanded prompt (or a content-addressed reference), Extension versions and origins per session. Resume and fork reuse the expanded prompt. A sub-session inherits the parent's configuration snapshot, task Extension set and versions, and assembles its own role's prompt from them.
 
 *** Verification
     - test_name: e2e_practices_prompt_golden_per_combination
@@ -140,7 +142,22 @@
       description: Disabling a practice removes its text from new sessions while a running and a resumed session keep their snapshot.
       status: pending
     - test_name: e2e_practices_prompt_program_is_pure
-      description: A prompt program's output is identical across runs, clocks and working directories; clock or environment reads are not visible to it.
+      description: A fixture prompt program that prints its stdin, environment and working-directory listing gives identical output under a varied clock, working directory and parent environment, so the runner passes no time-, cwd- or environment-derived input; each built-in practice's programs give byte-identical output across two runs.
+      status: pending
+    - test_name: e2e_practices_base_prompt_mandatory
+      description: For every built-in role and tier, with all built-ins enabled and with all disabled, the assembled system text starts with the resolved base prompt and keeps the milestone closure-gate rule; a missing or empty =prompts.base-lite-prompt= asset refuses the launch; a role prompt set through =prompts.lite-prompt= still follows the base rather than replacing it.
+      status: pending
+    - test_name: e2e_practices_system_prefix_excludes_task_context
+      description: Two sessions with the same role and Extension set but different milestones and task text send byte-identical system text in the proxy request log; a =target = "task"= fragment appears only in the first user turn.
+      status: pending
+    - test_name: e2e_practices_fragment_extension_selectable_per_role
+      description: A fragment-only Extension is accepted in a role's =with= set and its fragment reaches only that role's sessions; a manifest with a fragment and =affects_sessions = false=, and a fragment file containing an include marker, are rejected at install.
+      status: pending
+    - test_name: e2e_practices_sub_session_inherits_parent_snapshot
+      description: A session spawns an SDK sub-session of another role after a practice is disabled; the sub-session's prompt carries that practice's fragment for its own role and records the parent's Extension versions.
+      status: pending
+    - test_name: e2e_practices_delegated_agent_prompt_unaffected
+      description: A Delegated Agent Layer session bootstrapped with every built-in practice enabled records the same =system_hash= as with none, and its prompt contains no base, role or fragment text.
       status: pending
     - test_name: e2e_practices_prompt_assembly_refuses_missing_assets
       description: A missing fragment file, failing program or unresolved option fails assembly before launch.
@@ -149,7 +166,9 @@
 *** Key Source Files
     - crates/ah-cli/src/role_prompt.rs - Role-prompt resolution and includes (in =ah-cli=)
     - crates/ah-cli/src/agent/start.rs - The only caller of =resolve_role=
-    - crates/ah-delegated-agent-session/src/system_prompt.rs - Separate delegated template to fold in
+    - crates/ah-delegated-agent-session/src/system_prompt.rs - Locked delegated template that assembly leaves unchanged
+    - crates/ah-extensions/src/schema.rs - =affects_sessions()= derivation
+    - ah-lib/roles/fragments/ - Include-marker fragments, distinct from =[[prompt_fragments]]=
     - crates/ah-rest-server/src/handlers/sdk.rs - SDK spawn path that carries a role but no prompt
     - ah-lib/loops/review-prompts.ts - Reviewer prompt composition (=composeReviewerPrompt=)
     - ah-lib/loops/review-isolation.ts - Reviewer launch through the SDK (=launchReviewerSession=)
@@ -164,16 +183,19 @@
    :END:
 
 *** Deliverables
-    - [ ] Extract spec-driven-development guidance from the base and role prompts into the =spec-driven-development= built-in, enabled by default.
+    - [ ] Extract spec-driven-development guidance from the base and role prompts into the =spec-driven-development= built-in, enabled by default: spec authority and spec-first changes, specs as target reality, spec and milestone separation, greppable milestone IDs, the research → spec → plan workflow, and the =Spec-Driven-Development.md= reference. The milestone closure gate (=ah milestone check= / =complete=, never hand-edit =:status:=) is a workflow protocol rule and stays in the base prompts.
     - [ ] Author =feature-branches= and =agents-branch-workflow= (options, fragments, landing-branch defaults) and =reprobuild=. The promotion schedule declaration is added in EP9, with the workflow it runs, because =[[schedules]]= parsing arrives in EP5.
-    - [ ] Generate the agents-branch-workflow rules from, or test them against, the metacraft-dev-guidelines branching and promotion policies.
+    - [ ] Commit a pinned snapshot of =policies/branching-policy.md= and =policies/how-to-promote-agents-to-dev.md= from metacraft-dev-guidelines =latest= under =fixtures/metacraft-branching-policy/=, with a =SOURCE.toml= recording repository URL, branch, commit and a SHA-256 per file. Add a =just refresh-branching-policy-snapshot [<checkout>]= recipe (default =../metacraft-dev-guidelines=) that refuses a dirty or non-=latest= checkout, copies both files and rewrites =SOURCE.toml=. The agents-branch-workflow rules are hand-written and tested against the snapshot, which needs no sibling checkout in CI.
 
 *** Verification
     - test_name: e2e_practices_default_guidance_preserved
       description: With default enablement, every role's assembled prompt contains the spec-driven guidance it carried before extraction.
       status: pending
     - test_name: e2e_practices_branching_policy_agreement
-      description: The agents-branch-workflow fragment agrees with the checked-out branching policy on mainlines, classes, promotion naming and merge rules.
+      description: For each =repository-class=, the rendered agents-branch-workflow fragment states the mainline the snapshot's mainline table gives that class, the =agents-to-dev-<YYYY-MM-DD>= promotion name and the merge-commit-only rule; a copy of the snapshot with one mainline changed makes the check fail; the hashes in =SOURCE.toml= match the committed files.
+      status: pending
+    - test_name: e2e_practices_spec_driven_disabled_keeps_protocol_rules
+      description: With =spec-driven-development= disabled at user scope, every role's assembled prompt lacks the spec-first guidance and still contains the milestone closure-gate rule.
       status: pending
     - test_name: e2e_practices_branching_and_build_independent
       description: Branching and build practices appear only when selected and in any combination; users selecting neither see no change.
@@ -184,6 +206,8 @@
     - ah-lib/AH-lite-system-prompt.md - Spec-driven text to extract
     - ah-lib/roles/ - Role prompts with spec-driven references
     - ah-lib/guides/Spec-Driven-Development.md - Guide owned by the practice
+    - fixtures/ - Parent of the new =metacraft-branching-policy/= snapshot and its =SOURCE.toml=
+    - Justfile - Home of the new =refresh-branching-policy-snapshot= recipe
 
 ** EP5: Extension-owned schedules and reconciliation
    :PROPERTIES:
