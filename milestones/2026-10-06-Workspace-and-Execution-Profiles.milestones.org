@@ -57,9 +57,10 @@
 
   Cross-campaign ordering: GW1 session operations admit through
   =create_sub_session= and are adapted in WA5; GW2 graph operations and GW8
-  trigger bindings adopt the contract in WA5b. PA5 (platform) needs WA4/WA5,
-  and WA8 needs PA2's connected-account grants and PA5's activation. GW11
-  reuses WA6's draft/activation mechanism for workflow definitions.
+  trigger bindings adopt the contract in WA5b. PA5 (platform) needs WA4, WA5
+  and WA5b, PA6 embeds WA7's execution panel, and WA8 needs PA2's
+  connected-account grants and PA5's activation. GW11 reuses WA6's
+  draft/activation mechanism for workflow definitions.
 
   Shared test harness (a deliverable of the first milestone that needs each
   piece): a multi-repository fixture with local bare =file://= remotes, a
