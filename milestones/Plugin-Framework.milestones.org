@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: The framework is now END-TO-END: the contract campaign (X0–X6), the on-screen live-app integration (X7), and the production auto-feed (X8) are all complete. A deployed ah-rest-server spawns and supervises exactly ONE plugin-host subprocess (X8a); that host loads the installed plugins over real worker_threads and auto-streams live panel/inbox/activity into the shared PluginFrameHub, so a deployed server auto-emits on GET /api/v1/plugin/{frames,tui-frames,inbox,activity} with no test pushing, and a running ah-tui dashboard auto-populates its plugin panel + status-bar slot from that same host (X8b). The server-owned activation flow makes an installed extra go live for real (X8c): =plugin_install::install_extra= lands the extra's bundled agent skills into ah-agents AND stages its plugin into the host's plugins dir + reloads the host, so the new plugin goes live over the existing feed; disable reverses both — proven end-to-end against a real supervised host. And a real API install now activates a plugin (X8d): the flag-gated =POST /api/v1/plugin/extras/{install,disable}= endpoints invoke that flow on the RUNNING supervised host (reached via a Weak registration the server makes after spawn), so a real HTTP POST makes the plugin's marker appear LIVE on the already-open SSE and lands its skills — proven THROUGH the HTTP layer — and disable reverses it; the endpoints are distinct from the untouched legacy /api/v1/extras/install components installer. Everything stays behind off-by-default experimental.plugins with the default product byte-identical (endpoints 404 with the flag off). X9a then CLOSED both X8 residuals. (1) The full crossterm =run_dashboard= loop is now integration-tested under a pseudo-terminal against a LIVE supervised host: the REAL loop (spawned via the mock-tui-dashboard binary) composites the plugin panel + status-bar slot as real cells (tab strip, VT-parsed BOLD title, provider-derived body) driven only by the =/api/v1/plugin/tui-frames= SSE — the Analytics screen is opened via a gated startup seam because keystroke delivery through the basic test PTY is a documented crossterm limitation (every input-driven dashboard PTY test is =#[ignore]=d for exactly that reason), so this is a real-loop-under-PTY test with a live feed, not a full interactive keystroke drive. (2) The commercial activity auto-feed is now exercised end-to-end by a real commercial =work-activity= fixture whose =activity/item=s appear LIVE on =GET /api/v1/plugin/activity= with the commercial capability on, and which the supervised host tier-gates out (route 404, nothing emitted) on OSS. The natural follow-up that remains is a persisted installed-extras registry that re-activates on server restart. Beyond that: implement planned X10 now that X8 and the X9b-1/X9b-2 execution model are complete and X9c's deterministic provider suites pass. Keep X9/X9c in progress: the real-credential live API smoke remains an explicit rollout gate and must not be reported as completed by X10.
   :campaign_update: 2026-08-25 adds planned X10, replacing the deployed shared JavaScript multiplexer with the reusable Rust =ah-plugin-host= crate and one child process per plugin/isolation scope while preserving the frozen payload contracts. Ported onto this file on 2026-09-21 without altering the existing X0-X9c/F3 records.
-  :last_updated: 2026-09-21
+  :last_updated: 2026-10-11
   :current_milestone: X10
   :executive_summary: EXPERIMENTAL, END-TO-END: a marketplace plugin framework that lets packages contribute live UI to the Analytics screen (plus the activity feed, inbox, and inline slots) via one frame mechanism, compose through host-brokered service interfaces, and store per-plugin time series — validated by an abstract repo-stats plugin over swappable forge/CI providers, and now served by a deployed system. X6 freezes v1 of the whole contract surface (protocol 1.0, the four extension-point contracts, and the promoted forge.provider@1 / ci.provider@1 interfaces) behind a machine-checkable baseline, ships a published conformance test-kit (host mock + plugin mock + a breaking-vs-additive compatibility checker), and finalizes Extras marketplace packaging (ah-extra.json + ah-plugin.json, install/enable/disable/capability-grant flows, install-time version checks). X7 delivers the on-screen live-app integration on the frozen surface: the SolidJS Analytics panel + dashboard inbox/activity cards (X7a/X7b), the ah-tui on-screen panel + slot compositing (X7c), and install-time landing of an extra's bundled third-party coding-agent skills into ah-agents (X7d). X8 then closes the production loop: a deployed ah-rest-server spawns + supervises ONE plugin-host subprocess that auto-feeds the WebUI (panels/inbox/activity via the SSE routes) and the ah-tui dashboard (panel + status-bar slot) with no test pushing frames (X8a/X8b); the server-owned activation flow makes an installed extra's plugin go LIVE in that running host + lands its agent skills, with disable reversing both (X8c); and a flag-gated production HTTP endpoint (=POST /api/v1/plugin/extras/{install,disable}=) invokes that flow on the running host, so a real API install now activates a plugin end-to-end THROUGH the HTTP layer — proven by a real POST making the plugin's marker appear LIVE on the already-open SSE + landing its skills, with disable reversing it (X8d), and distinct from the untouched legacy /api/v1/extras/install installer. The FEATURE stays off by default behind experimental.plugins — what is frozen is the contract, not the enablement — and with the flag off no host is spawned, the routes 404, the install path is inert, and the default product is byte-identical. X9a closes the two X8 residuals: the crossterm PTY dashboard loop is now integration-tested (the REAL =run_dashboard= loop composites the plugin panel + slot as real cells under a pseudo-terminal against a live supervised host feed — Analytics opened via a gated startup seam, since keystroke delivery through the basic test PTY is a documented crossterm limitation), and the commercial activity auto-feed is now exercised end-to-end by a real commercial =work-activity= fixture (live on =/api/v1/plugin/activity= with the commercial capability on; tier-gated out / 404 on OSS).
   :END:
@@ -568,7 +568,7 @@
 
 ** X10: Rust ah-plugin-host and Process-Per-Plugin Migration
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :complexity: large
    :depends_on: X8
    :external_prereqs: X9b-1 and X9b-2 complete; X9c deterministic provider/conformance suites passing
@@ -583,14 +583,14 @@
    provider/conformance behavior and must not claim that live gate passed.
 
 *** Deliverables
-    - [ ] Add the workspace library crate =crates/ah-plugin-host= with public,
+    - [X] Add the workspace library crate =crates/ah-plugin-host= with public,
       documented =PluginHost=, =HostPlan=, =RuntimeAdapter=, and
       =PluginHealthSink= APIs. The crate owns process launch, handshake,
       request correlation, bounded stdio/stderr, cancellation, deadlines,
       resource enforcement, restart/backoff, crash windows, circuit state,
       stable recovery, and process-tree cleanup; it owns no REST server,
       Marketplace, Inbox, database, or provider-specific payload types.
-    - [ ] Define an immutable, digest-pinned =HostPlan= containing plugin and
+    - [X] Define an immutable, digest-pinned =HostPlan= containing plugin and
       package identity, protocol range, granted capabilities, isolation scope,
       resource ceilings, restart policy, and owner instance. Reject duplicate
       identities, path escape, digest drift, unsupported protocols, and
@@ -613,13 +613,13 @@
       a thin single-plugin SDK/reference runner and conformance fixtures. Retire
       =js-libs/plugin-host= as a production multiplexer, while retaining only
       reusable protocol SDK/test assets needed by JavaScript plugin children.
-    - [ ] Expose the provider-neutral =RuntimeAdapter= seam and owner-isolation
+    - [X] Expose the provider-neutral =RuntimeAdapter= seam and owner-isolation
       fixtures required by future proxy adopters without coupling
       =ah-plugin-host= to provider items. Active Proxy M3 owns the production
       =ActiveProxyRuntime= adapter and foreground-proxy integration. X10 proves
       that two generic owner instances never share a child, stdio stream,
       queue, or health circuit.
-    - [ ] Route persistent crash-loop transitions through the injected sink. A
+    - [X] Route persistent crash-loop transitions through the injected sink. A
       transient crash records telemetry; threshold/restart-budget exhaustion
       emits a typed persistent-health transition; stable recovery emits its
       clear transition. Notification Routing A.9 exclusively turns those
@@ -637,26 +637,1325 @@
     - test_name: rust_plugin_host_process_isolation_prevents_head_of_line_blocking
       file: crates/ah-plugin-host/tests/process_isolation.rs
       description: One child stops reading, floods stdout/stderr, fills its queue, hangs, and crashes while a second child completes within its independent budget; no shared write lock, queue, or restart circuit couples them.
-      status: pending
+      status: passing 2026-10-08 (slice 1 after re-review-2 fixes; see the 2026-10-08 evidence)
     - test_name: rust_plugin_host_restart_generation_and_stable_recovery
       file: crates/ah-plugin-host/tests/restart_health.rs
       description: Crashes use bounded backoff, stale-generation responses cannot complete new requests, threshold exhaustion emits one persistent health condition, and only the configured stable-running interval clears it.
-      status: pending
+      status: passing 2026-10-08 (slice 1 after re-review-2 fixes; see the 2026-10-08 evidence)
     - test_name: daemon_ui_plugin_feed_survives_rust_host_migration
-      file: crates/ah-rest-server/tests/plugin_host_rust_runtime.rs
-      description: A deployed daemon launches separately processed JavaScript and non-JavaScript fixture plugins through ah-plugin-host and serves the unchanged panel, slot, inbox, activity, service, webhook, tenant, and tier-gated contracts over their real endpoints.
+      description: (Planned in crates/ah-rest-server/tests/plugin_host_rust_runtime.rs, X10 slice 2; =file:= is added when the test exists, because =ah lint --check-tests= requires a listed file to exist.) A deployed daemon launches separately processed JavaScript and non-JavaScript fixture plugins through ah-plugin-host and serves the unchanged panel, slot, inbox, activity, service, webhook, tenant, and tier-gated contracts over their real endpoints.
       status: pending
     - test_name: rust_plugin_host_off_mode_spawns_no_children
-      file: crates/ah-rest-server/tests/plugin_host_rust_runtime.rs
-      description: With experimental.plugins disabled no host plan is reconciled, no plugin child exists, plugin routes remain unavailable, and default product behavior is unchanged.
+      description: (Planned in crates/ah-rest-server/tests/plugin_host_rust_runtime.rs, X10 slice 2; =file:= is added when the test exists, because =ah lint --check-tests= requires a listed file to exist.) With experimental.plugins disabled no host plan is reconciled, no plugin child exists, plugin routes remain unavailable, and default product behavior is unchanged.
       status: pending
     - test_name: independent_plugin_host_owners_share_library_not_runtime_state
       file: crates/ah-plugin-host/tests/owner_isolation.rs
       description: Two owner adapters use the same crate but separate plans, children, channels, queues, crash circuits, shutdown, and health sinks; no standalone host service is started. Active Proxy M3 applies this contract to the production foreground proxy.
-      status: pending
+      status: passing 2026-10-08 (slice 1 after re-review-2 fixes; see the 2026-10-08 evidence)
 
 *** Implementation Details
     Preserve completed X0-X9/F3 records as historical evidence for the current
     implementation. X10 explicitly supersedes their production topology claims
     about one JavaScript host and =worker_threads=; their wire-format and
     end-to-end behavior assertions remain compatibility requirements.
+
+    2026-10-05 — Slice 1 (the reusable crate) implemented; X10 stays
+    =in_progress= because slice 2 (daemon migration, JavaScript single-plugin
+    runner, retiring =js-libs/plugin-host= as the production multiplexer) has
+    not started. The deployed path is still the JavaScript host. Ticked:
+    the crate, =HostPlan=, =RuntimeAdapter= seam with owner isolation, and
+    sink-routed health transitions. Left open although slice 1 delivers their
+    crate-side half: the =[plugin-host]= schema (exists as
+    =PluginHostPolicyConfig= with documented defaults/ceilings and
+    tighten-only merge, but is not yet loadable from the layered config),
+    process-per-plugin launch (done in the crate; the production JavaScript
+    multiplexer still runs), and the per-test log rule (met by every slice-1
+    test; re-check for slice-2 tests).
+
+    Public API (=crates/ah-plugin-host=, documented in
+    =specs/Plugin-Framework.md= §"Rust Plugin Host"): =HostPlan= /
+    =HostPlanBuilder= / =ChildSpec= / =ChildPlan= (immutable, BLAKE3-pinned;
+    =digest()= for the plan, =revision()= per child; =Debug= shows
+    environment keys, never values); =PluginHostPolicy= /
+    =PluginHostPolicyConfig= (deny-unknown-fields =[plugin-host]= schema, one
+    =Knob= table holding key, default, hard floor/ceiling, tightening
+    direction and requestability; =tighten()= rejects widening,
+    non-requestable, out-of-bounds and unsatisfiable requests);
+    =HostOptions= / =LinuxCgroupUse= (owner-local, outside the pinned plan);
+    =RuntimeAdapter= (handshake, acceptance, optional cancel notification and
+    shutdown request; payloads stay opaque JSON); =PluginHealthSink= with
+    =HealthEvent= / =Telemetry= / =HealthTransition= (=crash-loop= once per
+    episode, =recovered= only after =stable-recovery-ms=, =retired= on
+    intentional stop while asserted; payload-, secret- and stderr-free, with
+    =HealthSubject::correlation_key()= for A.9); and =PluginHost<R>=
+    (=start= / =start_with_options= prewarm every child; =request= with
+    deadline/cancellation, =notify=, =take_inbound= / =respond=, =status= /
+    =watch_status= / =wait_ready= (phases include =Terminating=; the status
+    names the generation's =TreeContainment=), =queue_depth=, =stderr_tail=,
+    =reset_circuit=, =stop_child= / =start_child=, graceful =shutdown=,
+    immediate =cancel=; drop kills every tree). The pure state machines
+    =CrashLoopTracker=, =PendingTable=, =LineFramer=, =decode_line= and the
+    restart-jitter generator (=jitter_seed= / =jitter_step=) are public for
+    adapters and tests.
+
+    Design decisions: one supervisor task, queue, in-flight semaphore
+    (handshake may only narrow it), writer, reader, stderr drain, inbound
+    channel, tracker and process tree per =(plugin, isolation scope)= —
+    nothing per-host is locked or queued. Request ids are
+    =<generation>:<sequence>= assigned at write time and correlated only by
+    the issuing generation's table, so stale, unknown and duplicate ids are
+    typed protocol violations and a stale generation cannot satisfy a
+    current request. Abandoned requests: a queued one is never written and
+    frees its queue slot at once (the slot is owned by the request, not by
+    the waiter); a written one becomes an /orphan/ that keeps its id (a late
+    answer is matched and discarded, never completing another request) and
+    its in-flight slot (the child never sees more than its declared
+    concurrency) for at most =abandon-grace-ms= (default 5000, floor 10,
+    ceiling 300000, tighten-only, requestable), after which a child still
+    sitting on it is killed (=abandoned-unanswered=). Deadline misses are
+    charged for a written request that expires unanswered and for a queued
+    request that expires while the writer is blocked on the child's stdin or
+    while every in-flight slot is held by an orphan; owner cancellation and
+    expiry during the handshake are never misses, and a late answer does not
+    reset the count. =deadline-misses-before-kill= consecutive misses kill
+    the child (=unresponsive=); both kills are ordinary crashes (backoff,
+    crash window, circuit, health). An owner that wants one deadline breach
+    to open the circuit (the Active Proxy rule) sets
+    =deadline-misses-before-kill = 1= and =max-crashes = 1=. The executable
+    is re-verified at every spawn and the bytes that run are the bytes
+    verified (Windows: a =FILE_SHARE_READ=-only handle held from hashing
+    until =CreateProcess= mapped the image; Linux / macOS: hashed while
+    copied into an owner-only (=0700=) directory and the read-only (=0500=)
+    copy executed); drift halts with an =integrity-failure= condition.
+    Process trees: Windows — suspended start in a private kill-on-close Job
+    (no breakaway) via =ah-proc-contain='s =WindowsCommandJob=, extended with
+    =spawn_with_limits= / =WindowsJobLimits= (Job committed-memory ceiling)
+    and =root_handle()= (root exit observed with
+    =RegisterWaitForSingleObject=, not a parked thread); Linux — a fresh
+    cgroup v2 below the owner's cgroup when writable (=cgroup.kill=), else
+    the process group plus a =SIGSTOP=-then-=SIGKILL= walk of every live
+    descendant reachable through parent links (identity-checked through a
+    =pidfd=), with =RLIMIT_DATA=; macOS — the same walk (libproc,
+    start-time-checked), no memory enforcement. A per-generation unix
+    watchdog (double-forked, raw syscalls only, holding the child's stdio
+    pipe ends) kills the tree when the owner dies abruptly. Trees are always
+    killed before the child's stdio is closed, descendants are recorded
+    before a graceful shutdown request, and teardown confirms retirement
+    (root reaped, cgroup emptied and removed) before the phase leaves
+    =Terminating=. Lock order is fixed (request cell → outstanding table;
+    control queue → slot state → status =watch=); no =watch= read guard is
+    held across another acquisition or =.await=, and =Stopped= is published
+    last, under the slot state lock, with the control queue drained in the
+    same critical section. Fixture children (and the owner-death test's
+    owner) are the in-crate Rust binary =ah-plugin-host-fixture= (no
+    Node.js).
+
+    2026-10-06 — Slice-1 review fixes (independent review of diff SHA-256
+    =6b5fb587…=; archive =M:/campaign-test-logs-archive/x10-s1-fix/=, which
+    holds the reviewed =pre.diff= and the =final.diff=). Defects found and
+    fixed:
+    - D1 (high): one unanswered request wedged a child for good — a written
+      request abandoned by deadline or cancellation kept its in-flight slot
+      until answered, and later requests expired in the queue without
+      counting as misses, so a concurrency-1 child that ignored one request
+      (or, MCP-style, dropped a cancelled one) was never killed, restarted or
+      circuit-broken. Fixed by the orphan grace and the starvation misses
+      above. The earlier note "deadline misses (including requests that
+      expire behind a child that stopped reading stdin) kill an unresponsive
+      child" was true only for misses on written requests and for a blocked
+      writer, not for a child that reads but never answers.
+    - D2: =PluginHost::request= held the status =watch= read guard across a
+      second read, so a supervisor =send_replace= (taken under the slot state
+      mutex) queued between them deadlocked both and =HostShared::drop=.
+      Fixed by copying status snapshots out; the crate was audited for guards
+      held across acquisitions and awaits.
+    - The executable digest was checked by path and then spawned by path
+      (time-of-check/time-of-use); now closed per platform as above.
+    - =ChildSpec= / =HostPlanBuilder= =Debug= printed environment values; now
+      redacted in every public type.
+    - Unix trees: a =setsid()= descendant escaped the process-group kill and
+      abrupt owner death relied on children exiting at stdin EOF; now cgroup /
+      descendant walk and the owner-death watchdog.
+    - Also fixed: the hash ran as blocking I/O on async workers (now on the
+      blocking pool with the launch); Windows parked one blocking thread per
+      child for its life (now a thread-pool wait); =start_child= could
+      overlap a supervisor still in =finish= (a new supervisor now waits for
+      the previous one and =Stopped= is published last); the phase read
+      =Starting= during teardown (now =Terminating=); the crate's
+      =Cargo.toml= comment named =RLIMIT_AS= / =PR_SET_PDEATHSIG=, which the
+      code never used; and tests that asserted tight absolute latencies or
+      used short waits flaked under load (waits are now generous slow-machine
+      allowances; asserted bounds are relative or lower bounds).
+    - Found by the fix's own mutation analysis and fixed: an owner =notify= line
+      or a reply to an inbound request accepted between the drain of the
+      control queue and the =Stopped= publication was written to the /next/
+      generation; and a queued request withdrawn because the child stopped
+      kept its queue permit until its waiter was polled.
+    New tests, all logging to a unique file: =abandoned_requests.rs= (D1:
+    deadline and cancel paths, concurrency 1 and 2, orphan grace, recovery,
+    late-answer isolation, one-breach circuit, cancelling a starved request
+    is not a miss); =status_races.rs= (D2 stress, =start_child= overlap,
+    requests and notifications queued while the child stops);
+    =tree_containment.rs= (=setsid= / breakaway descendants on every
+    host-initiated teardown, an exited root, an orphaned escapee, an owner
+    killed by =SIGKILL= / =TerminateProcess= observed through heartbeat files
+    from a separate owner process, a spawn failure that must not weaken later
+    containment — each under every containment the platform offers);
+    =retirement.rs= (every teardown confirms retirement and leaves no
+    cgroup); added cases in =deadlines_cancellation.rs=, =plan_validation.rs=
+    (UNC / verbatim / device-path rejection, Windows case variants, =Debug=
+    redaction, drift and unreadable-executable handling),
+    =supervision_state.rs= (jitter known-answer test), =transport_failures.rs=
+    (exact size boundaries) and =process_tree_cleanup.rs=; the staging unit
+    tests (swap after planning, a concurrent swapper); and =ah-proc-contain='s
+    =test_windows_command_job_limits_bound_job_memory_and_keep_kill_on_close=.
+    On the reviewed tree the D1 and D2 tests fail for the intended reasons
+    (=oldcode-evidence/E1-*.log=: 6 of 8 =abandoned_requests= tests fail —
+    the two that pass there cover behaviour that was already correct;
+    =E2-*.log=: both race tests fail, the D2 one by deadlock).
+
+    Evidence (2026-10-06, final bytes; archive
+    =M:/campaign-test-logs-archive/x10-s1-fix/=): Windows gates
+    =G1a/G1b/G1c-test-ah-plugin-host.log= (=just test-rust-package-focused
+    ah-plugin-host --no-fail-fast --retries 0=, three runs, 100/100 passed, 0 skipped each),
+    =G1d-test-ah-proc-contain.log= (63/65 passed, 0 skipped; the new
+    Job-limits test passed; the two failures are pre-existing
+    =session_classifier= tests timing out with "command process has not
+    retired" under foreign CPU load, the same failure the base code shows in
+    =oldcode-evidence/E3-*=), =G2-fmt-rust-check.log=,
+    =G3-workspace-clippy.log=, =G3l= / =G3m= cross-target clippy
+    (=x86_64-unknown-linux-gnu=, =aarch64-apple-darwin=), =G4-prek-files.log=,
+    =G5-build-ah.log=, =G6a/G6b/G6c-ah-lint*.log=. Linux (WSL2, kernel 6.18,
+    cgroup v2 writable): =linux/loop-1..3.log= — the full crate suite three
+    times on the final bytes, 105/105 passed, 0 skipped each (both
+    containments exercised). macOS: compile and clippy only. Mutation testing
+    (cargo-mutants 27.1.0, serial, file-scoped, copy mode with
+    =CARGO_TARGET_DIR= unset; the SHA-256 of every =src/= file was recorded
+    before and after each pass and was identical every time): Linux
+    =linux/mutants-final*.tar.gz= — =supervision.rs= 66 caught / 10
+    unviable; =host.rs= 123 caught / 5 missed / 57 unviable;
+    =process/mod.rs= 7 / 3 / 5; =process/unix.rs= 22 / 18 / 5;
+    =process/walk.rs= 101 / 26 / 4, then the functions targeted by new unit
+    tests re-run on the final bytes (14 / 14 caught); =process/cgroup.rs= 14
+    / 9 / 4 plus a final-bytes rerun of =create_in= (3 caught / 1 unviable);
+    =process/watchdog.rs= 9 / 22 / 3 plus a rerun after the cgroup-removal
+    assertion (2 of 4 newly caught). The earlier pre-change passes
+    (=linux/mutants.tar.gz=) covered =correlation.rs= (33 caught / 5
+    unviable), =policy.rs= (41 / 1 unviable / 2 timeouts =size= → 0/1, which
+    hang and so count as detected), =identity.rs= (44 / 1 missed: =|= → =^=
+    when merging hex nibbles into a zero low nibble, equivalent), =health.rs=
+    (4/4) and =plan.rs= (45 / 1 / 23; the survivor, =check_relative= =||= →
+    =&&=, is killed on Windows). Windows =mutants-windows/=:
+    =process/windows.rs= 1 caught / 3 missed / 3 unviable;
+    =plan.rs= =check_relative= 2/2 caught; the changed lines of
+    =ah-proc-contain/src/windows.rs= 1 caught / 4 unviable (run without the
+    load-sensitive =session_classifier= and =atomic_launch= fixture tests,
+    which failed the unmutated baseline under foreign CPU load and fail the
+    same way on the base code, =oldcode-evidence/E3-*=). Every surviving
+    mutant was either killed by a test added in this change or is argued
+    equivalent or untestable in the final report: timing-only redundancy
+    (=ProcessTree::kill= / =Drop=, =Tree::retire= on Windows, which a later
+    kill or the kill-on-close Job repeats), error paths no test environment
+    reaches (=ETXTBSY= retries, a refused cgroup join, a failed =waitid= /
+    =pipe= / =fork= in the watchdog, cgroup v1-era =kill_by_members=),
+    logging-only branches, buffer granularities (=READ_CHUNK=,
+    walk capacities above the test machine's process count), the
+    =O_RDONLY | O_DIRECTORY | O_CLOEXEC= flag spelling (=O_RDONLY= is 0), PID
+    reuse safety (=disarm_watchdog=), and the watchdog's own owner-death path
+    (=cgroup_populated=, =sleep_millis=), whose observable outcome — every
+    member dead — the cgroup kill already guarantees.
+
+    The 2026-10-06 per-OS guarantee paragraph that stood here (Linux
+    without a cgroup equal to macOS) is superseded by the 2026-10-07 record
+    below.
+
+    2026-10-07 — Slice-1 re-review fixes (independent re-review of diff
+    SHA-256 =81bcbe24…=, evidence =M:/campaign-test-logs-archive/x10-s1-rereview/=;
+    this round's archive =M:/campaign-test-logs-archive/x10-s1-fix2/=, holding
+    the reviewed =pre.diff= and the =final.diff=). Defects found and fixed:
+    - R1 (safety-critical): nothing below =Walker::kill_tree= refused a
+      target, so a walk bug could signal =init=, the owner or its ancestors
+      (a mutant once =SIGKILL=ed a whole shared distro). Now every signal
+      goes through one guard (=process/walk.rs=, =Guard=) that refuses
+      PID ≤ 1 (=kill(-1)= / =kill(0)= are unreachable), the caller, its parent
+      and every ancestor recorded when armed, the anchor, any process not
+      proven at signalling time — by re-read parent links, each no younger
+      than its child, up to the still-identical anchor — to descend from the
+      anchor, and any changed identity (pinned by =pidfd= on Linux). Group
+      signals are allowed only for the caller's own unreaped child's group;
+      the cgroup kill only for an =ah-plugin-host.*= cgroup directly below
+      the reaper's own. The owner process no longer signals at all.
+    - R2: a failed root identity check was ignored, and the watchdog's group
+      kill was unconditional. The guard now refuses to arm for a mismatched
+      anchor (nothing is signalled) and re-verifies the anchor in every
+      proof; the group kill requires an unreaped own child.
+    - R3: the cgroup-less fallback did not use the strongest unprivileged
+      mechanism. Each generation now has a *reaper* (=process/reaper.rs=,
+      replacing =watchdog.rs=): forked from the owner, the child's parent,
+      =PR_SET_CHILD_SUBREAPER= on Linux, the owner-death watchdog and the
+      only signaller. A double-forked =setsid()= escapee is adopted by it
+      and killed at teardown and on abrupt owner death without any cgroup
+      (=TreeContainment::LinuxSubreaper=). The spec's "Linux closes the gap
+      only through the cgroup" was false and is corrected; macOS keeps the
+      documented gap.
+    - R4: executing a private copy relocated the program, breaking
+      =$(dirname "$0")=, =require('./x')= and =__dirname= (and leaked the
+      copy on owner =SIGKILL=, and failed on a =noexec= =/tmp=). Nothing is
+      copied any more: the file is hashed through an open descriptor whose
+      identity must be unchanged after hashing and right before =execve=;
+      Linux executes native images through that descriptor (=execveat=);
+      scripts (and every macOS image) run by their real path after the
+      path is re-checked. The residual windows (same-size in-place rewrite
+      within timestamp granularity; for scripts / macOS a path swap in the
+      final microseconds, and the interpreter re-opening the script) are
+      documented as accepted: handing the interpreter the descriptor breaks
+      the same lookups, and sibling files are not digest-pinned anyway.
+    - R5: an abandoned queued request freed its permit but its payload
+      stayed in an unbounded channel until dequeued (capacity 2 admitted
+      1000 × 256 KiB, +255 MiB). The queue now holds only live requests; a
+      withdrawn one leaves it with its payload at once. D1's orphan /
+      =abandon-grace-ms= / miss semantics are unchanged.
+    - Also: the stdin-write mark is cleared by a guard even when the writer
+      is aborted mid-write, and no deadline miss is charged once a
+      generation is ending (spurious =DeadlineMissed= at teardown);
+      watchdog =disarm= / =Drop= coverage is replaced by reaper tests (a live
+      owner's reaper leaves the tree alone; dropping the handle retires it);
+      heartbeat fixtures ignore =SIGHUP=, and the group kill is proven by a
+      unit test with a double-forked group member; the spec documents for
+      M3 that queued expiries behind a slow but on-time child are not
+      misses and never open the circuit (intended); =queued()= reports a
+      child's waiting requests and bytes; the unit-test =ensure!= macro
+      evaluates its condition once.
+
+    What each OS guarantees for process-tree teardown (M3's "every
+    supported OS"), superseding the 2026-10-06 paragraph (and itself
+    superseded for reaper death by the 2026-10-08 record below): Windows — every
+    descendant on every teardown including owner death (tested natively).
+    Linux with a writable cgroup v2 — the same (tested natively). Linux
+    without one — the same, through the child-subreaper reaper (tested
+    natively, both at teardown and on owner =SIGKILL=); not covered: a
+    same-user process killing the reaper itself (it could equally kill the
+    owner). macOS — every descendant whose parent chain to the root is alive
+    at the kill, every remembered descendant and every member of the root's
+    process group, including after owner death; *not* a descendant that
+    left the group and lost its parents first (reparented to =launchd=; no
+    unprivileged mechanism exists); compile- and clippy-checked only. So M3
+    must not report full teardown on macOS. macOS has no enforced memory
+    ceiling.
+
+    Evidence (2026-10-07, archive =M:/campaign-test-logs-archive/x10-s1-fix2/=):
+    every defect's landed test fails without the fix — on the reviewed code
+    where the test compiles against its API (=oldcode/O1-*=: both
+    =script_plugins.rs= tests fail at "never became ready" with the relocated
+    =/tmp/ah-plugin-exec-*= path, and the ending-telemetry test with one
+    spurious miss), and otherwise with the fix reverted in a copy
+    (=oldcode/X-*.log= and =X-logs*/=: R1 guard removed → six guard tests
+    fail, one of them =SIGKILL=ing its own forked caller; R2 identity check
+    removed → the recycled-anchor test; R3 subreaper removed → the
+    double-fork escapee survives teardown and owner death; R5 retention
+    restored → the queue retains 1000 × 256 KiB; ending / writing-mark
+    reverted → both telemetry tests). Linux suites (WSL2, kernel 6.18, cgroup
+    v2 writable; every run inside =unshare --pid --fork --mount-proc=, see
+    =linux/run.sh=): =linux/L1..L3-*.log=. Windows gates: =G*-*.log=.
+    Mutation testing (cargo-mutants 27.1.0, serial, file-scoped, copy mode,
+    =CARGO_TARGET_DIR= unset, every test run in its own PID namespace; the
+    SHA-256 of every =src/= file before and after each pass identical;
+    =mutants-linux/=): on the final code — =walk.rs= 216 mutants: 168
+    caught, 43 missed, 5 unviable (=mutants-fix2-final2=); =reaper.rs= 203:
+    123 caught, 65 missed, 2 timeouts (hangs, i.e. detected), 13 unviable,
+    and =unix.rs= 19: 9 caught, 7 missed, 3 unviable (=mutants-fix2-final3=);
+    =host.rs= =write_marked= 3/3 caught; =mod.rs= =ProcessTree= 7: 3
+    caught, 2 missed, 2 unviable, =cgroup.rs= 20: 12 caught, 4 missed, 4
+    unviable and the =host.rs= queue / abandon parts 57: 32 caught, 2
+    missed (both since killed by added tests), 4 timeouts, 19 unviable
+    (=mutants-fix2=, =mutants-fix2-final=; those files' code is unchanged
+    since, only tests were added). Every survivor was claimed to fall into
+    one of these categories — wrongly, as re-review 2 showed: =unix.rs:104=
+    (=&&= → =||=, every image executed by path) is a real gap, killed by the
+    directory-swap test added on 2026-10-08. The categories: macOS-only code not
+    compiled on Linux (all of the macOS =read_stat= mutants fail closed: they
+    can only shrink the set of targets), identical flag values (=|= → =^= on
+    disjoint bits, =O_RDONLY= = 0), descriptor sentinels that cannot occur,
+    pre-5.3-kernel =pidfd= fallbacks, timing-only loops, errno branches for
+    errors a connected =AF_UNIX= pair or a non-blocking pipe cannot produce,
+    walk mutants the guard renders harmless (the walk marks every process,
+    and the tests prove nothing outside the tree is reached — the R1
+    property), guard checks subsumed by the own-unreaped-child rule, and
+    redundant layers (the cgroup kill and the owner-side =kill= /
+    =before_graceful_exit= behind the subreaper walk and the retirement
+    kill). macOS: compile and clippy only.
+
+    2026-10-08 — Slice-1 re-review-2 fixes (independent re-review of diff
+    SHA-256 =40c9e273…=, evidence =M:/campaign-test-logs-archive/x10-s1-rereview2/=;
+    this round's archive =M:/campaign-test-logs-archive/x10-s1-fix3/=, holding
+    the reviewed =pre.diff= and the =final.diff=). Defects found and fixed:
+    - DEFECT-1 (blocker): the per-generation reaper was a fork of the owner
+      that never executed, so it kept a copy-on-write image of the owner and
+      ended up with a private copy of every page the owner wrote afterwards
+      (the reviewer's E1: 84 KiB → ~512 MiB private dirty after the owner
+      rewrote its heap), with the owner's =oom_score= — a daemon would pay up
+      to its own RSS once per live plugin generation, and an OOM-killed
+      reaper orphaned the tree. Now the owner starts each reaper with
+      =posix_spawn= (no Rust code runs between the fork and the =exec=) from
+      an executable that calls =ah_plugin_host::reaper::main_if_requested()=
+      first thing in =main=; it greets the owner with a versioned hello and
+      receives its launch plan over the control socket
+      (=process/reaper/wire.rs=), with a fixed inherited descriptor layout.
+      Choice (option (a), with (b) available): the default reaper
+      executable is *the owner's own* (=ReaperExecutable::CurrentExe=,
+      =/proc/self/exe= on Linux, so even a replaced or deleted binary runs
+      the owner's very image) — no second artifact, installer entry or Nix
+      output for =ah=; an owner that cannot install the hook (a test harness)
+      names another executable that has it (=ReaperExecutable::Path=; the
+      crate's fixture binary). Option (c), a zygote, was rejected: a library
+      does not control when "early" is. A missing hook fails loudly at
+      launch: the child halts at once with the new persistent
+      =PersistentReason::ContainmentUnavailable= (one crash-loop transition,
+      halted telemetry, nothing spawned) — as does a reaper executable that
+      cannot be executed or does not answer the hello. Measured with the new
+      test: after the owner dirtied 256 MiB, the reaper holds 472 KiB
+      private dirty, 4.6 MiB RSS (fixed ceilings 32 / 64 MiB asserted), and
+      an =oom_score= no higher than the owner's. OOM priority: an
+      unprivileged process cannot lower =oom_score_adj= below the inherited
+      value, so the reaper's tiny resident size is the lever (badness is
+      proportional to it); the plugin's own score is left untouched (raising
+      it would be a policy change, and a killed reaper is now failed over,
+      below). Windows is unaffected (Job, no reaper). =ah= does not embed a
+      =PluginHost= yet, so its =main= does not call the hook in this slice
+      (Outstanding Tasks: slice 2 / M3 must add it; the loud halt makes it
+      impossible to forget).
+    - DEFECT-2 (safety): the guard trusted =/proc= to be the caller's own PID
+      namespace while =pidfd_open= / =kill= name processes in the caller's —
+      with a foreign =/proc= (=unshare -p= without =--mount-proc=, =bwrap
+      --unshare-pid= with the host =/proc=) the reviewer's E3a armed a guard
+      for anchor 6000 and =SIGKILL=ed non-descendant 5000. Now the owner
+      (before launching), the reaper (before forking the root) and every
+      guard (before arming) require =/proc/self/status= to list exactly one
+      =NSpid=, equal to =getpid()=, and =/proc/self= to name it
+      (=walk::proc_is_own=); otherwise the launch fails with the typed
+      =ContainmentError::ForeignProc= (persistent =ContainmentUnavailable=)
+      and nothing is executed or signalled. No fallback mode: a cgroup-only
+      mode was considered and rejected (the root's group signal and the
+      subreaper's adopted orphans still need =/proc= to be named safely).
+    - Reaper death (E2) left the tree running in every mode. Now the owner
+      notices at once (end-of-file on the reaper's event pipe, which only the
+      reaper holds — the portable equivalent of a pidfd / kqueue
+      =NOTE_EXIT= watch on an own child) and fails over: on Linux the root
+      was started with =PR_SET_PDEATHSIG(SIGKILL)= (checked against a reaper
+      that died before the =prctl=), and with a cgroup the owner writes
+      =cgroup.kill= — the cgroup layer's role is now exactly this failover
+      plus the reaper's own atomic kill — and removes the emptied cgroup;
+      a kill the reaper does not acknowledge fails over the same way. What
+      remains uncovered: Linux without a cgroup — the root's descendants
+      (reparented to =init=, unprovable); macOS — the whole tree (neither a
+      parent-death signal nor cgroups; nothing is signalled); both owner and
+      reaper dead — everything but the Linux root; kernels before 5.14 (no
+      =cgroup.kill=) — every member but the root. In each case the owner
+      still ends the generation and closes the child's stdio.
+    - R4 test gap: =unix.rs:104= (=&&= → =||=, every image executed by path,
+      reopening the path-swap window =execveat= closes) survived. The
+      reviewer's directory-swap test is landed
+      (=a_native_image_runs_through_its_verified_descriptor_after_a_directory_swap=;
+      it asserts =/proc/<pid>/exe= is the moved, verified file). The
+      2026-10-07 record's claim that "every survivor falls into one of these
+      categories" was wrong for this mutant; it is corrected there.
+    - Smaller: the root's post-fork code holds an exit-on-unwind guard; the
+      host runs =ProcessTree::kill= / =before_graceful_exit= on the blocking
+      pool (=kill_off_worker=), and only =Drop=, which cannot await, kills
+      synchronously (documented: milliseconds, bounded by the 5 s command
+      timeout); the reaper acknowledges a kill only once the root and every
+      process it signalled have exited, so "dead when drop returns" is now
+      true and tested (corrected 2026-10-10: only within the reaper's 2 s
+      wait, after which it acknowledged regardless; it now reports the
+      truth); the =LinuxCgroupUse::WhenWritable= doc named the
+      wrong fallback (it is =LinuxSubreaper=); the spec's R4 wording now says
+      no sound unprivileged alternative exists *without relocating* (memfd +
+      seals + =execveat= is sound but moves =/proc/self/exe=); the spec's
+      reaper-death justification is replaced by the per-mode table above;
+      the reaper's pre-5.14 freeze-and-kill fallback, which only reached
+      descendants the walk already kills, was removed.
+    New tests (each with a unique log): =reaper/tests.rs=
+    =the_reaper_keeps_none_of_the_owner_s_memory= (E1),
+    =a_killed_reaper_takes_the_root_with_it= (E2, PDEATHSIG),
+    =the_handshake_accepts_only_this_protocol_s_hello=,
+    =a_reaper_executable_without_the_hook_fails_the_launch_loudly=,
+    =the_launch_plan_round_trips_and_malformed_plans_are_refused=; the kill
+    test now checks the tree is dead right at the acknowledgement;
+    =process/tests/namespace.rs=
+    =a_guard_never_arms_against_another_namespace_s_proc= (E3, landed: it
+    builds the reviewer's user + PID namespace pair itself with =unshare= and
+    re-runs itself inside; needs =unshare= and user namespaces);
+    =walk/tests.rs= =proc_is_this_namespace_s_only_with_one_matching_namespace_pid=;
+    =process/mod.rs= the R4 directory swap; =tests/reaper_lifecycle.rs=
+    =an_owner_without_the_reaper_hook_halts_loudly=,
+    =dropping_the_host_kills_its_trees_before_drop_returns=,
+    =a_killed_reaper_fails_over_as_far_as_the_os_allows= (cgroup: whole tree
+    dies, cgroup removed; subreaper: root dies, descendants survive as
+    documented); =tests/retirement_confirmation.rs=
+    =retirement_is_confirmed_only_when_the_whole_tree_is_proven_dead= (a
+    process moved into the plugin cgroup is killed by the reaper's own
+    =cgroup.kill= and retirement is confirmed with the cgroup removed; after
+    a reaper's death retirement is confirmed with a cgroup and reported
+    unconfirmed without one — where no cgroup is writable only the subreaper
+    case runs); and, added for mutation survivors,
+    =a_kill_is_acknowledged_only_once_a_slowly_exiting_process_is_gone= (a
+    grandchild holding 1.5 GiB),
+    =a_plan_larger_than_the_socket_buffer_is_streamed=,
+    =a_hanging_impostor_is_killed_and_reaped= and
+    =a_reaper_without_a_live_owner_does_nothing_and_exits=.
+    =owner_isolation.rs= now asserts the launcher is the owner's own reaper
+    process running the configured reaper executable. Integration tests use
+    the fixture as reaper (=support::options=). Writing the retirement test
+    exposed a race, fixed: the observer's failover and an unacknowledged
+    kill's failover both ran =CgroupDir::kill_and_remove=, and the loser
+    waited out its timeout on the removed cgroup and reported the retirement
+    unconfirmed; a cgroup that is gone now counts as emptied and removed
+    (only an empty cgroup can be removed).
+
+    Evidence (2026-10-08 to 2026-10-10, archive
+    =M:/campaign-test-logs-archive/x10-s1-fix3/=). Old code: the new tests,
+    ported onto the reviewed =pre.diff= sources (=oldcode/oldcode.sh=), fail
+    there — =oldcode/O1-ported-tests-on-reviewed-code.log= and =oldcode/logs/=:
+    the memory test (the reaper held 262 236 KiB private), the reaper-death
+    test (the root outlived its reaper), and the foreign-=/proc= test (the
+    guard armed and killed the victim). The directory-swap test passes on the
+    reviewed code and kills its mutant (below). Linux (WSL2, kernel 6.18,
+    cgroup v2 writable; every run inside =unshare --pid --fork --mount-proc=,
+    =linux/run.sh=): the full crate suite three times on the final bytes,
+    =linux/L1..L3-crate-suite-linux.log=, 153/153 passed, 0 skipped, no
+    leftover cgroup each. Windows gates and logs: =G*-*.log= (see the slice's
+    final report). macOS: compile and clippy only.
+
+    Mutation testing (cargo-mutants 27.1.0, serial, file-scoped (=--file=),
+    copy mode, =CARGO_TARGET_DIR= unset, every test run in its own PID
+    namespace through the =pidns-cargo= shim, the FULL crate suite per
+    mutant; SHA-256 of every =src/= file of the copy and of the worktree
+    before and after each file — identical every time, except the worktree
+    while this round's own edits were being made; =linux/mutants.sh=):
+    discovery passes over whole files (=mutants-linux/=): =unix.rs= 22 (14
+    caught, 5 missed, 3 unviable), =process/mod.rs= 18 (7 / 7 / 4),
+    =walk.rs= 240 (184 / 51 / 5), =reaper.rs= 145 (86 / 43 / 15 unviable,
+    1 timeout — a hang, i.e. detected), =reaper/serve.rs= 131 (80 / 50 / 1),
+    =reaper/wire.rs= 47 (43 / 3 / 1), =cgroup.rs= 27 (15 / 7 / 5),
+    =src/reaper.rs= 4/4 caught, =supervision.rs= (=halt_before_spawn=,
+    =on_containment_unavailable=) 3 caught / 2 unviable. Every survivor
+    representing real behaviour was then killed by a test added for it, and
+    the passes for code that changed or was targeted were re-run on the final
+    bytes (=mutants-linux-final/=, =mutants-linux-final2/=, baselines 152 and
+    153 tests passed): =cgroup.rs= 31 (25 caught, 1 missed, 5 unviable),
+    =unix.rs= 22 (14 / 5 / 3 — the former =unix.rs:104= =&&= → =||=, now
+    line 111, is caught, first by
+    =a_native_image_runs_through_its_verified_descriptor_after_a_directory_swap=),
+    =serve.rs= targeted (=settle=, =is_kind=, =read_exact=, =kill_cgroup=,
+    =read_file=, =write_file=, =remove_cgroup=) 44 (32 / 12), =reaper.rs=
+    =send_all= / =discard= 21 then =discard= 13 (9 / 3 / 1), =walk.rs=
+    =signalled_have_exited= 6/6. The discovery passes stand for the rest:
+    those files' code did not change afterwards, only tests were added (which
+    can only add catches). The first =unix.rs= final pass did not run: its
+    unmutated baseline failed (=mutants-unix-baseline-failure/=) because the
+    namespace test's own setup raced under load (a =grep= / =sleep= forked by
+    its wait loop could take PID 5000 before the process meant to get it);
+    the wait now uses shell builtins only, and the re-run baseline passed.
+    The 134 remaining survivors, each classified (=classify.py= →
+    =survivor-table.org=): MAC macOS-only code, not compiled on Linux (18);
+    WIN Windows-only (1); FLAG equal flag values (=O_RDONLY= = 0, =|= → =^=
+    on disjoint bits) (18); FD descriptor sentinels for opens that cannot
+    return 0 (10); ERRNO error branches the call cannot produce here (=EINTR=
+    with every signal blocked, =fcntl= / =recv= / =poll= errors on owned
+    descriptors) (23); K53 the pre-5.3-kernel =pidfd= fallback (4); TIME
+    timing only — polls, sleeps, deadlines, re-kill cadence (10); GUARD walk
+    mutants the guard renders harmless (4); SUB guard checks subsumed by the
+    own-unreaped-child rule (4); RED redundant layers — another mechanism
+    has the same effect (9); BOUND limits no test reaches (7); ENV a refused
+    cgroup join, unreachable in a delegated test environment (3); EQ
+    equivalent for the stated reason (19); LEAK an unobservable small leak
+    (2); LOG logging only (1); NET a safety net with no reachable trigger
+    (1).
+
+    That table (=x10-s1-fix3/survivor-table.org=) is superseded by the
+    2026-10-10 table below, on the code that followed. Re-review 3 showed
+    four of its entries wrong: =reaper.rs:499= =|= → =&= was not equivalent
+    (it drops =MSG_DONTWAIT= and =MSG_NOSIGNAL=: a plan send to a stalled
+    reaper blocked past 150 s, and a hang-up raises =SIGPIPE=) — killed on
+    2026-10-10; =serve.rs:450= =&&= → =||= was not covered by the owner's
+    cgroup check, because without a cgroup =cgroup_removed= is always true,
+    so the mutant reported every cgroup-less retirement clean — killed on
+    2026-10-10 by a retirement test; =wire.rs:181= only bounds a transient
+    reservation, with a precise reason below; and two =serve.rs= entries
+    (=sleep_millis= → =()=, =read_file= =|= → =&=) were caught in re-review
+    3's run but survive this round's (no test depends on them
+    deterministically; classified below).
+
+    2026-10-10 — Slice-1 re-review-3 fixes (independent re-review of diff
+    SHA-256 =93b32d7f…=, evidence =M:/campaign-test-logs-archive/x10-s1-rereview3/=;
+    this round's archive =M:/campaign-test-logs-archive/x10-s1-fix4/=, holding
+    the reviewed =pre.diff= and the =final.diff=). Defects found and fixed:
+    - CI (would go red): 14 of the crate's 44 unit tests needed the fixture
+      binary, which the required =Rust tests= job's =cargo nextest run
+      --workspace --lib= never builds (=C1-lib-only-fresh-target.log=: "the
+      reaper fixture … is missing"), and the crate's integration tests ran in
+      no required job at all. Now the unit-test binary is its own reaper: a
+      test-only initializer the loader runs before =main= (an ELF
+      =.init_array= / Mach-O =__mod_init_func= entry, =src/test_reaper.rs=)
+      serves as a reaper when =argv[1]= is the reaper argument, read from the
+      kernel's record of the arguments — exactly what a =main= that calls the
+      hook first does; it does not install the hook, so =CurrentExe= still
+      fails as =ReaperHookMissing= there. Option (a) of the review (moving
+      the tests to =tests/=) was not taken because those tests drive private
+      reaper / walk / serve internals that integration tests cannot reach
+      without a test-only public API; option (b) alone would leave =--lib=
+      red. =--lib= in a fresh target is now green on Linux and Windows. CI:
+      the required =test= job (x86_64-linux, aarch64-darwin) runs the
+      complete package (unit and integration tests) with =just
+      test-plugin-host= before the =--lib= shard; the foreign-=/proc=
+      namespace test, which needs unprivileged user namespaces, runs in the
+      required =sandbox-isolation= job (ephemeral guests whose prerequisite
+      check runs =unshare -Urmn --pid --fork --mount-proc=) with =just
+      test-plugin-host-namespaces= (=--no-tests=fail=), and is filtered out of
+      the generic shard and the =test= job's run, whose runner class includes
+      persistent NixOS runners that nothing in this repository shows to allow
+      user namespaces (their configuration is not here). The test still fails
+      rather than skips.
+      Windows (=test-rust-windows=, not required) runs every test, as before.
+    - Production (fd exhaustion halted plugins for good): with no
+      descriptor free, =/proc/self/status= could not be opened and was taken
+      for a foreign =/proc=; with six free, the control socket failed with
+      =EMFILE= and the reaper was declared unusable — both the persistent
+      =containment-unavailable= halt, and (found here) with none free the
+      executable could not be opened for staging, an =integrity-failure=
+      halt. Every launch error was re-classified: =/proc/self/status= that
+      exists but cannot be read is =ProcCheck::Unreadable= → the transient
+      =ProcUnreadable= (owner and reaper; a missing =/proc/self= stays
+      foreign); =Reaper::spawn= separates setup failures (sockets, pipes,
+      descriptor parking: always transient) from the =posix_spawn= of the
+      reaper program, which is persistent only for a property of the program
+      (=ENOENT=, =ENOTDIR=, =EACCES=, =EPERM=, =ENOEXEC=, =ELOOP=,
+      =ENAMETOOLONG=, =EISDIR=, =E2BIG=) — =EMFILE=, =ENFILE=, =ENOMEM=,
+      =EAGAIN=, =EINTR=, =ETXTBSY= and unknown errnos are transient; a
+      reaper that dies before its hello by a signal (the OOM killer) or with
+      status 127 (the loader could not load it: out of memory, or a missing
+      shared library — indistinguishable, so a persistent loader fault ends in
+      the restart-budget halt, not at once) is transient, any other exit stays
+      "not a reaper"; staging and hashing (unix and Windows: sharing / lock
+      violations, handle and memory quotas) and cgroup creation / joining
+      fail transiently on passing errors instead of halting or silently
+      dropping the cgroup, and a join refused for a passing reason no longer
+      disables cgroups for the owner (=process::is_transient=, =unreadable=).
+    - Test gap: =reaper.rs= =SEND_FLAGS | MSG_DONTWAIT= → =&= was classified
+      equivalent; it drops both =MSG_DONTWAIT= and =MSG_NOSIGNAL=, so a plan
+      send to a stalled reaper blocks without bound (re-review 3: > 150 s)
+      and a reaper hanging up raises =SIGPIPE=, which kills =ah= (it restores
+      the default disposition in =main=). Killed by two new tests (below).
+    - Over-claims: (1) the reaper acknowledged a kill after at most 2000 × 1 ms
+      whether or not the tree was dead. Now it answers =k= only when it has
+      proven the tree dead (root, every signalled and every remembered member
+      exited; a complete walk finds no live descendant, killing again what it
+      finds; with a cgroup, =cgroup.events= unpopulated) within 2 s, and =u=
+      otherwise; =ProcessTree::kill= returns whether the tree is proven dead
+      (Windows now waits for the Job to empty, up to 5 s); an owner drop that
+      cannot prove a tree dead reports =Telemetry::KillUnconfirmed= and a
+      =warn=, and an unconfirmed teardown retirement reports
+      =Telemetry::RetirementUnconfirmed= besides its =warn=. (2) The walk
+      capped at 32 768 processes and silently skipped the rest. Its buffers
+      (and the guard's remembered set) now grow with fallible allocation —
+      the reaper is a fresh single-threaded =posix_spawn='d program, never a
+      post-fork child of the owner, so allocating there is safe — and a
+      listing that cannot be completed (a buffer that cannot grow, an
+      unreadable process state, a failed =getdents=) is reported partial; a
+      partial walk or a lost member never proves a tree dead, so the kill is
+      answered unconfirmed and (without a subreaper) the retirement unclean.
+      Retirement without a child subreaper (macOS) now also requires a
+      complete walk to prove the tree dead, not only "no child left". (3)
+      =PR_SET_PDEATHSIG= is cleared by a set-user-ID / set-group-ID /
+      file-capability exec and by the root's own =prctl=; nothing outside the
+      root can read it, so the reaper cannot detect the loss; documented in
+      the spec's reaper-death table and here (=PR_SET_NO_NEW_PRIVS= on the
+      root would stop the exec case but also break a plugin's legitimate
+      set-uid helpers and not the =prctl= case; not adopted). (4) macOS runs
+      =CurrentExe= by path: the hook now records the executable's path and
+      file identity at start-up; a reaper launch that fails while the path no
+      longer names that file names the upgrade — not executable (removed or
+      still being written): transient, retried; a replacement that does not
+      answer as a reaper (another reaper protocol): the persistent
+      =ContainmentError::OwnerExecutableReplaced=, whose message says to
+      restart the owner (or restore it and reset the circuit); a compatible
+      replacement is used. (5) The =ReaperHookMissing= message lost its run
+      of spaces.
+    New tests (each with a unique log; the ones changing process-wide state run
+    in a child process of their test binary, =test_reaper::rerun=):
+    =process/tests/descriptors.rs=
+    =running_out_of_descriptors_is_transient_and_launches_recover= (the
+    reviewer's 0- and 6-free cases, then whole launches with 0…48 descriptors
+    free under both cgroup choices, then recovery);
+    =tests/descriptor_exhaustion.rs=
+    =a_child_started_without_free_descriptors_recovers_by_itself= (host level:
+    restart scheduled, never halted, ready once descriptors are back, no
+    persistent transition); =reaper/tests.rs=
+    =a_plan_send_to_a_stalled_reaper_times_out=,
+    =a_reaper_hanging_up_mid_plan_never_kills_the_owner_with_sigpipe=,
+    =a_reaper_program_ending_before_its_hello_is_retried_only_if_it_was_killed=,
+    =a_kill_is_confirmed_only_when_the_tree_is_proven_dead=,
+    =a_retirement_is_reported_clean_only_when_the_tree_is_proven_dead=,
+    =a_replaced_owner_executable_is_recognised_and_classified=;
+    =walk/tests.rs= =a_walk_grows_and_a_walk_that_cannot_never_proves_a_tree_dead=
+    (replacing the test that asserted the old fixed capacity);
+    =process/mod.rs= =passing_shortages_are_transient_and_a_missing_executable_is_not=
+    and =launch_failures_are_classified_by_their_cause=;
+    and assertions added to =retirement_confirmation.rs=
+    (=RetirementUnconfirmed= exactly when the warning is), =reaper_lifecycle.rs=
+    (no =KillUnconfirmed= for a proven drop), =tree_containment.rs= (the
+    owner-drop scenarios, Windows included: no =KillUnconfirmed=), the hook
+    test (the message) and
+    the command / decode tests (=KILL_UNCONFIRMED=, =STAGE_PROC_UNREADABLE=).
+    =walk/tests.rs= =a_tree_is_not_proven_dead_while_a_remembered_orphan_lives=
+    and the drop round of =retirement_confirmation.rs= (a slowly exiting
+    process moved into the plugin cgroup is dead when the drop returns) were
+    added for mutation survivors.
+
+    Evidence (2026-10-10, archive =M:/campaign-test-logs-archive/x10-s1-fix4/=).
+    Old code: this round's tests, ported to the reviewed API and run on the
+    reviewed sources rebuilt from =pre.diff= (=oldcode/setup.sh=,
+    =oldcode/run.sh=, =oldcode/ported/=), all fail there for the reported
+    reasons — =oldcode/O1-ported-tests-on-reviewed-code.log= and
+    =oldcode/logs/=, 7 of 7: the host-level descriptor test (=Halted {
+    IntegrityFailure }=), the launch sweep (=ForeignProc= at 0 free,
+    =ReaperUnavailable(EMFILE)= at 6, =ExecutableUnavailable= when staging
+    starved), the kill answer (=KILLED= while two members ran; the port runs
+    the reviewed =KILL= arm verbatim), a reaper killed before its hello (taken
+    for "not a reaper"), a removed owner executable (persistent), the walk
+    (stayed at capacity 2 and called the listing complete) and the hook
+    message (a run of spaces). The send-flags mutant is killed by both new
+    tests on their own (=linux/M1-send-flags-mutant.log=: the stalled send
+    still blocked when the 32 s bound ran out; the hang-up killed the owner by
+    =SIGPIPE=). The =--lib= regression is the reviewer's
+    =C1-lib-only-fresh-target.log= (14 of 44 failed). Linux (WSL2, kernel
+    6.18, cgroup v2 writable, every run in its own PID namespace,
+    =linux/run.sh=): the full crate suite three times on the final bytes,
+    =linux/L1..L3-crate-suite-linux.log=, 164/164 passed, 0 skipped, no
+    leftover cgroup; =--lib= only in a fresh target without the fixture,
+    =linux/C1-lib-only-fresh-target.log=, 54/54; and once as an unprivileged
+    user (uid 4242, no capabilities; no writable cgroup, so the subreaper
+    containment) inside a root-made PID namespace,
+    =linux/U1-crate-suite-linux-unprivileged.log=, 164/164 (=U0-…= is a
+    first attempt whose harness made nextest PID 1). Windows gates and logs:
+    =G*-*.log= (the =--lib= fresh-target run is =G1e=). macOS: cross-target
+    clippy only — the suite has still never run on macOS; the first
+    =test-plugin-host= run in the required =aarch64-darwin= job will be its
+    first execution there.
+
+    Mutation testing (cargo-mutants 27.1.0, serial, file-scoped (=--file=),
+    copy mode, =CARGO_TARGET_DIR= unset, every Linux test run in its own PID
+    namespace through the =pidns-cargo= shim, the full crate suite per mutant;
+    SHA-256 of every =src/= file of the copy and of the worktree before and
+    after each pass, identical for the copy every time — the worktree differs
+    only where this round's own test edits were being made; =linux/mutants.sh=).
+    A first discovery launch stopped at its unmutated baseline: the new
+    kill-confirmation test raced under 24 parallel tests (a member the
+    deliberately limited guard could not remember was orphaned away from its
+    non-subreaper stand-in); the stand-in is now a child subreaper, as the real
+    reaper is (=mutants-linux-aborted-baseline-race/=). Discovery
+    (=mutants-linux/=): =reaper/wire.rs= 47 (43 caught, 3 missed, 1 unviable),
+    =src/reaper.rs= 4/4, =health.rs= 4/4, =cgroup.rs= 31 (25 / 1 / 5),
+    =process/mod.rs= 26 (11 / 9 / 6), =unix.rs= 32 (15 / 12 / 5),
+    =reaper.rs= 172 (112 / 41 / 18 unviable / 1 timeout — a hang, i.e.
+    detected), =reaper/serve.rs= 146 (103 / 41 / 2), =walk.rs= 293 (214 /
+    69 / 10), =host.rs= (=HostShared= drop and =run_generation=) 4 (3 / 0 /
+    1). Survivors representing real behaviour were then killed by tests and
+    the changed code re-run on the final, post-prek bytes
+    (=mutants-linux-final/=, =-final2/=): =unix.rs= in full 32 (22 / 3 / 7;
+    the launch classification helpers =usable= / =refused_join= and
+    =spawn_failed= are now unit-tested), =reaper/serve.rs= in full 146 (105 /
+    39 / 2; the retirement proof's =&&= / =||= mutants, including the
+    =serve.rs:450= one re-review 3 flagged, are caught), then
+    =cgroup_emptied= 5 (4 / 1), =reaper.rs= =wait_exit= /
+    =ended_before_hello= 20 (15 / 2 / 2 unviable / 1 timeout), =walk.rs=
+    =verify_dead= / =exited= 21 (20 / 1), =process/mod.rs= =ProcUnreadable=
+    2 (1 / 1 unviable). The other files' code did not change after
+    discovery (only tests were added, which can only add catches), so their
+    discovery passes stand. The send-flags mutant =reaper.rs:646= =|= → =&=
+    (=reaper.rs:499= before) is caught; =^= on the same disjoint bits stays
+    an equivalent. Windows (=mutants-windows/=, =scripts/win-mutants.ps1=):
+    =process/windows.rs= 9 (1 caught, 4 missed, 4 unviable) and the
+    Windows-compiled parts of =process/mod.rs= (=is_transient=,
+    =unreadable=, =ProcessTree::kill=, =hash_through=) 11 (3 / 7 / 1); after
+    the owner-drop test began asserting that a drop's kill is never reported
+    unconfirmed, =Tree::kill= 2 (1 / 1) and =ProcessTree::kill= 4 (1 / 3).
+    The nine Windows survivors: =Tree::kill= / =ProcessTree::kill= → =true=
+    and =kill_off_worker= (RED: teardown's retirement terminates and waits
+    for the Job, and the kill-on-close Job kills the tree when its last
+    handle drops), =Tree::retire= → =Ok(())= (RED: the kill before it
+    already waited for the Job to empty), the =RootWaiter= drop (LEAK: an
+    unregistered wait and its context), and =hash_through='s =Interrupted=
+    guard ×3 (ERRNO: reading a regular file returns no error in the tests).
+
+    The 153 remaining survivors, each classified (=classify.py= →
+    =survivor-table.org=): MAC macOS-only code (27); WIN Windows-only (1);
+    FLAG equal flag values (19); FD descriptor sentinels for opens that
+    cannot return 0 (11); ERRNO error branches the call cannot produce here
+    (30); K53 the pre-5.3-kernel =pidfd= fallback (4); TIME timing only (9);
+    GUARD walk mutants the guard renders harmless (2); SUB guard checks
+    subsumed by the own-unreaped-child rule (4); RED redundant layers —
+    another mechanism has the same effect (12); BOUND limits no test reaches
+    (8); ENV unreachable in this test environment (2: a join refused for good,
+    and =hidepid=); EQ equivalent for the stated reason (21); LEAK an
+    unobservable small leak (2); NET a safety net with no reachable trigger
+    (1). Two entries are caught only sometimes (=serve.rs= =sleep_millis= →
+    =()=, =read_file= =|= → =&=: caught in re-review 3's run, not in this
+    one); they are listed.
+
+    | Mutant | Change | Class | Why it survives |
+    |-
+    | unix.rs:487:5 | replace fail_over -> bool with true | MAC | macOS-only (`fail_over` without cgroups) |
+    | unix.rs:524:9 | replace Tree::before_graceful_exit with () | RED | Linux: the subreaper makes remembering redundant; `delete !` only changes a debug log |
+    | unix.rs:524:12 | delete ! in Tree::before_graceful_exit | RED | Linux: the subreaper makes remembering redundant; `delete !` only changes a debug log |
+    | serve.rs:40:33 | replace * with + | BOUND | the walk's initial capacity only: its buffers grow |
+    | serve.rs:40:33 | replace * with / | BOUND | the walk's initial capacity only: its buffers grow |
+    | serve.rs:154:9 | replace <impl Drop for ExitOnUnwind>::drop with () | NET | exit-on-unwind safety net: no reachable panic between fork and exec |
+    | serve.rs:300:15 | replace > with == in read_plan | BOUND | the 64 MiB plan limit; an over-long plan fails either way (read or decode) |
+    | serve.rs:300:15 | replace > with >= in read_plan | BOUND | the 64 MiB plan limit; an over-long plan fails either way (read or decode) |
+    | serve.rs:316:29 | replace \vert{}\vert{} with && in read_exact | ERRNO | read 0 returns None on either side of the change; EINTR cannot occur with every signal blocked |
+    | serve.rs:316:24 | replace == with != in read_exact | ERRNO | read 0 returns None on either side of the change; EINTR cannot occur with every signal blocked |
+    | serve.rs:316:40 | replace != with == in read_exact | ERRNO | read 0 returns None on either side of the change; EINTR cannot occur with every signal blocked |
+    | serve.rs:365:33 | replace \vert{}\vert{} with && in serve | ERRNO | recv on a blocking socket with every signal blocked returns no EINTR / EAGAIN |
+    | serve.rs:365:28 | replace == with != in serve | ERRNO | recv on a blocking socket with every signal blocked returns no EINTR / EAGAIN |
+    | serve.rs:365:36 | delete ! in serve | ERRNO | recv on a blocking socket with every signal blocked returns no EINTR / EAGAIN |
+    | serve.rs:369:25 | replace < with > in serve | ERRNO | poll returns no EINTR with every signal blocked |
+    | serve.rs:369:40 | replace != with == in serve | ERRNO | poll returns no EINTR with every signal blocked |
+    | serve.rs:441:70 | replace && with \vert{}\vert{} in kill_and_confirm | RED | a fast path only: `verify_dead` re-proves all three (the root is a listed descendant, every signalled process a remembered member) |
+    | serve.rs:441:36 | replace && with \vert{}\vert{} in kill_and_confirm | RED | a fast path only: `verify_dead` re-proves all three (the root is a listed descendant, every signalled process a remembered member) |
+    | serve.rs:477:5 | replace cgroup_emptied -> bool with false | MAC | macOS-only (`cgroup_emptied` without cgroups) |
+    | serve.rs:507:23 | replace < with == in retire | ERRNO | waitpid returns no EINTR with every signal blocked |
+    | serve.rs:507:23 | replace < with > in retire | ERRNO | waitpid returns no EINTR with every signal blocked |
+    | serve.rs:507:23 | replace < with <= in retire | ERRNO | waitpid returns no EINTR with every signal blocked |
+    | serve.rs:510:30 | replace && with \vert{}\vert{} in retire | EQ | WNOHANG returning 0 leaves a stale errno that is not ECHILD |
+    | serve.rs:510:26 | replace < with <= in retire | EQ | WNOHANG returning 0 leaves a stale errno that is not ECHILD |
+    | serve.rs:518:23 | replace == with != in retire | TIME | the re-kill cadence while reaping |
+    | serve.rs:518:18 | replace % with / in retire | TIME | the re-kill cadence while reaping |
+    | serve.rs:518:18 | replace % with + in retire | TIME | the re-kill cadence while reaping |
+    | serve.rs:541:43 | replace \vert{} with ^ in exit_of | FLAG | disjoint `waitid` flag bits |
+    | serve.rs:541:27 | replace \vert{} with ^ in exit_of | FLAG | disjoint `waitid` flag bits |
+    | serve.rs:558:47 | replace \vert{} with ^ in reap_adopted | FLAG | disjoint `waitid` flag bits |
+    | serve.rs:558:31 | replace \vert{} with ^ in reap_adopted | FLAG | disjoint `waitid` flag bits |
+    | serve.rs:789:5 | replace sleep_millis with () | TIME | sleeps become busy loops (caught in re-review 3's run, under load; nothing depends on them deterministically) |
+    | serve.rs:863:39 | replace == with != in remove_cgroup | EQ | rmdir runs only once the cgroup is empty and succeeds |
+    | serve.rs:875:59 | replace \vert{} with & in read_file | FLAG | `O_RDONLY` = 0; without `O_CLOEXEC` the descriptor is closed right after the read and the reaper forks nothing afterwards (caught in re-review 3's run, not in this one) |
+    | serve.rs:875:59 | replace \vert{} with ^ in read_file | FLAG | `O_RDONLY` = 0; without `O_CLOEXEC` the descriptor is closed right after the read and the reaper forks nothing afterwards (caught in re-review 3's run, not in this one) |
+    | serve.rs:876:15 | replace < with == in read_file | FD | open never returns 0 (the standard streams are /dev/null) |
+    | serve.rs:876:15 | replace < with <= in read_file | FD | open never returns 0 (the standard streams are /dev/null) |
+    | serve.rs:890:59 | replace \vert{} with ^ in write_file | FLAG | disjoint open flags |
+    | serve.rs:891:15 | replace < with == in write_file | FD | open never returns 0 (the standard streams are /dev/null) |
+    | serve.rs:891:15 | replace < with <= in write_file | FD | open never returns 0 (the standard streams are /dev/null) |
+    | serve.rs:896:62 | replace == with != in write_file | EQ | the result of the cgroup.kill write is not used (the walk and the proof follow) |
+    | wire.rs:181:18 | replace > with == in Input<'_>::list | BOUND | the allocation guard of a malformed plan: `>=` differs only for a count of exactly len/4, which a well-formed plan cannot have (fixed fields follow every list); `==` and `*` let an impossible count reach `Vec::with_capacity` (an untouched reservation of at most 2^32 items) before decoding fails on the missing item lengths — the plan is refused either way, and it comes from the owner itself |
+    | wire.rs:181:18 | replace > with >= in Input<'_>::list | BOUND | the allocation guard of a malformed plan: `>=` differs only for a count of exactly len/4, which a well-formed plan cannot have (fixed fields follow every list); `==` and `*` let an impossible count reach `Vec::with_capacity` (an untouched reservation of at most 2^32 items) before decoding fails on the missing item lengths — the plan is refused either way, and it comes from the owner itself |
+    | wire.rs:181:33 | replace / with * in Input<'_>::list | BOUND | the allocation guard of a malformed plan: `>=` differs only for a count of exactly len/4, which a well-formed plan cannot have (fixed fields follow every list); `==` and `*` let an impossible count reach `Vec::with_capacity` (an untouched reservation of at most 2^32 items) before decoding fails on the missing item lengths — the plan is refused either way, and it comes from the owner itself |
+    | cgroup.rs:33:5 | replace disable with () | ENV | a join refused for good needs a creatable but undelegated cgroup, which the test cgroup (delegated) is not; the decision itself is unit-tested (`refused_join`) |
+    | mod.rs:179:5 | replace record_owner_image with () | MAC | macOS-only code, not compiled on Linux |
+    | mod.rs:495:9 | replace ProcessTree::kill_off_worker -> bool with true | RED | the host ignores the result (teardown's retirement gives the verdict); a constant body also skips the kill, which retirement repeats |
+    | mod.rs:495:9 | replace ProcessTree::kill_off_worker -> bool with false | RED | the host ignores the result (teardown's retirement gives the verdict); a constant body also skips the kill, which retirement repeats |
+    | mod.rs:504:9 | replace ProcessTree::before_graceful_exit with () | RED | Linux: the subreaper adopts every orphan, so remembering is redundant (macOS needs it) |
+    | mod.rs:510:9 | replace ProcessTree::before_graceful_exit_off_worker with () | RED | Linux: the subreaper adopts every orphan, so remembering is redundant (macOS needs it) |
+    | mod.rs:546:9 | replace <impl Drop for ProcessTree>::drop with () | RED | HostShared::drop kills synchronously first, and Tree::drop retires (kills) the tree |
+    | mod.rs:563:5 | replace command -> std::process::Command with Default::default() | WIN | Windows-only (`command`) |
+    | mod.rs:590:27 | replace match guard error.kind() == io::ErrorKind::Interrupted with false in hash_through | ERRNO | reading a regular file returns no EINTR |
+    | reaper.rs:271:5 | replace record_owner_image with () | MAC | `record_owner_image` is called only from the macOS hook |
+    | reaper.rs:623:24 | replace < with > in Reaper::wait_exit | EQ | a positive result other than the reaper's PID cannot occur (it is handled just above) |
+    | reaper.rs:623:39 | replace != with == in Reaper::wait_exit | ERRNO | waitpid with WNOHANG returns no EINTR here |
+    | reaper.rs:646:32 | replace \vert{} with ^ in Reaper::send_all | FLAG | `MSG_NOSIGNAL` and `MSG_DONTWAIT` are disjoint bits, so `^` = `|` (`&` is caught) |
+    | reaper.rs:649:24 | replace > with >= in Reaper::send_all | EQ | a send of a non-empty buffer never returns 0 |
+    | reaper.rs:732:21 | replace < with <= in Reaper::read_record | EQ | a 0-byte read is handled just above |
+    | reaper.rs:735:21 | delete match arm io::ErrorKind::Interrupted in Reaper::read_record | ERRNO | a non-blocking pipe read does not return EINTR |
+    | reaper.rs:801:36 | replace \vert{}\vert{} with && in Reaper::exchange | TIME | the loop still ends at the deadline |
+    | reaper.rs:814:17 | replace && with \vert{}\vert{} in Reaper::exchange | ERRNO | recv errors other than EINTR / EAGAIN on a connected AF_UNIX pair |
+    | reaper.rs:813:21 | replace < with == in Reaper::exchange | ERRNO | recv errors other than EINTR / EAGAIN on a connected AF_UNIX pair |
+    | reaper.rs:813:21 | replace < with > in Reaper::exchange | ERRNO | recv errors other than EINTR / EAGAIN on a connected AF_UNIX pair |
+    | reaper.rs:813:21 | replace < with <= in Reaper::exchange | ERRNO | recv errors other than EINTR / EAGAIN on a connected AF_UNIX pair |
+    | reaper.rs:814:20 | delete ! in Reaper::exchange | ERRNO | recv errors other than EINTR / EAGAIN on a connected AF_UNIX pair |
+    | reaper.rs:867:50 | replace < with <= in Reaper::abandon | TIME | deadline boundary of the bounded reap wait |
+    | reaper.rs:879:25 | replace && with \vert{}\vert{} in Reaper::discard | SAFE | the mutant skips =try_reap= and SIGKILLs =self.pid= — but =discard= only runs in the handshake-failure path, where that PID is this owner's OWN unreaped child (never reaped elsewhere, so its PID cannot have been recycled) and the process never forked a root; a SIGKILL to it, alive or already a zombie, hits nothing else and the following bounded =try_reap= loop reaps it. (Corrected 2026-10-10 re-review-4: the "PID never 1 or 0" reason below is the =>=/=>== mutant's, not this one's.) |
+    | reaper.rs:879:21 | replace > with >= in Reaper::discard | EQ | a real reaper's PID is never 1 or 0 |
+    | reaper.rs:885:50 | replace < with <= in Reaper::discard | TIME | deadline boundary of the bounded reap wait |
+    | reaper.rs:916:22 | replace < with <= in spawn_program | FD | `F_DUPFD_CLOEXEC` with a minimum of 64 never returns 0 (`==` is caught by the descriptor sweep) |
+    | reaper.rs:990:43 | replace \vert{} with & in spawn_program | RED | the reaper blocks every signal and resets SIGCHLD / SIGPIPE itself first thing |
+    | reaper.rs:990:43 | replace \vert{} with ^ in spawn_program | RED | the reaper blocks every signal and resets SIGCHLD / SIGPIPE itself first thing |
+    | reaper.rs:1013:9 | replace <impl Drop for FileActions>::drop with () | LEAK | posix_spawn file actions not destroyed: an unobservable small leak |
+    | reaper.rs:1025:9 | replace <impl Drop for Attributes>::drop with () | LEAK | posix_spawn attributes not destroyed: an unobservable small leak |
+    | reaper.rs:1034:5 | replace wait_for -> bool with true | TIME | polls become busy waits; outcomes unchanged |
+    | reaper.rs:1044:26 | replace > with >= in wait_for | TIME | polls become busy waits; outcomes unchanged |
+    | reaper.rs:1046:46 | replace != with == in wait_for | ERRNO | poll fails only with EINTR / EFAULT / ENOMEM |
+    | reaper.rs:1060:14 | replace < with == in above_stdio | FD | reached only for a descriptor numbered 0-2 (an owner with closed stdio), where `F_DUPFD_CLOEXEC` fails only for EMFILE, which no test combines with closed stdio |
+    | reaper.rs:1060:14 | replace < with <= in above_stdio | FD | reached only for a descriptor numbered 0-2 (an owner with closed stdio), where `F_DUPFD_CLOEXEC` fails only for EMFILE, which no test combines with closed stdio |
+    | reaper.rs:1070:5 | replace set_cloexec -> io::Result<()> with Ok(()) | MAC | macOS-only code, not compiled on Linux |
+    | reaper.rs:1070:68 | replace != with == in set_cloexec | MAC | macOS-only code, not compiled on Linux |
+    | reaper.rs:1080:18 | replace < with > in set_nonblocking | EQ | a fresh pipe's F_GETFL is 0 and O_NONBLOCK is clear, so ^ = | |
+    | reaper.rs:1080:62 | replace \vert{} with ^ in set_nonblocking | EQ | a fresh pipe's F_GETFL is 0 and O_NONBLOCK is clear, so ^ = | |
+    | reaper.rs:1091:20 | delete - in pipe | EQ | the initial array value is overwritten by `pipe2` |
+    | reaper.rs:1113:20 | delete - in socket_pair | EQ | the initial array value is overwritten by `socketpair` |
+    | reaper.rs:1115:34 | replace \vert{} with ^ in socket_pair | FLAG | disjoint socket type flags |
+    | reaper.rs:1140:16 | replace != with == in socket_pair | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:91:18 | replace < with == in room_for_one | EQ | decides only whether growth goes through `try_reserve` (fallible) or `push`'s own growth; an allocation failure cannot be injected (the limit path is tested) |
+    | walk.rs:91:18 | replace < with > in room_for_one | EQ | decides only whether growth goes through `try_reserve` (fallible) or `push`'s own growth; an allocation failure cannot be injected (the limit path is tested) |
+    | walk.rs:91:18 | replace < with <= in room_for_one | EQ | decides only whether growth goes through `try_reserve` (fallible) or `push`'s own growth; an allocation failure cannot be injected (the limit path is tested) |
+    | walk.rs:254:33 | replace < with <= in Guard::arm | BOUND | the 64-entry ancestor table: a chain that deep does not occur |
+    | walk.rs:279:21 | replace > with >= in Guard::armed | EQ | the anchor is never 1 (`arm` refuses anchors <= 1) |
+    | walk.rs:292:9 | replace Guard::is_excluded_group -> bool with false | SUB | group signals are allowed only for the caller's own unreaped child (`waitid`), never an ancestor's group |
+    | walk.rs:370:28 | replace \vert{}\vert{} with && in Guard::descends | EQ | PID 1 is always recorded as excluded, so the chain still ends there |
+    | walk.rs:396:22 | replace < with == in Guard::send | K53 | pidfd ENOSYS fallback for kernels before 5.3 |
+    | walk.rs:396:22 | replace < with <= in Guard::send | K53 | pidfd ENOSYS fallback for kernels before 5.3 |
+    | walk.rs:397:46 | replace != with == in Guard::send | K53 | pidfd ENOSYS fallback for kernels before 5.3 |
+    | walk.rs:402:57 | replace == with != in Guard::send | K53 | pidfd ENOSYS fallback for kernels before 5.3 |
+    | walk.rs:408:64 | delete - in Guard::send | EQ | the `unwrap_or` default is unreachable (a pidfd fits a c_int) |
+    | walk.rs:432:9 | replace Guard::send -> Result<(), Refusal> with Ok(()) | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:434:53 | replace == with != in Guard::send | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:468:25 | replace \vert{}\vert{} with && in Guard::signal_group | SUB | the caller and its own group are never its own unreaped child |
+    | walk.rs:471:57 | replace \vert{}\vert{} with && in Guard::signal_group | SUB | the parent and ancestors are never the caller's own unreaped child |
+    | walk.rs:471:29 | replace \vert{}\vert{} with && in Guard::signal_group | SUB | the parent and ancestors are never the caller's own unreaped child |
+    | walk.rs:483:47 | replace \vert{} with ^ in Guard::signal_group | FLAG | disjoint `waitid` flag bits |
+    | walk.rs:483:31 | replace \vert{} with ^ in Guard::signal_group | FLAG | disjoint `waitid` flag bits |
+    | walk.rs:572:30 | replace \vert{}\vert{} with && in Walker::signal_marked | GUARD | re-signalling is refused or harmless (zombies, already stopped members); costs walk passes only |
+    | walk.rs:634:9 | replace Walker::signalled_have_exited -> bool with true | RED | every signalled process is a remembered member, which `verify_dead` requires to have exited |
+    | walk.rs:670:33 | replace \vert{}\vert{} with && in Walker::mark_descendants | GUARD | marking the anchor is harmless: the guard refuses the anchor |
+    | walk.rs:722:52 | replace \vert{} with & in Walker::list | FLAG | `O_RDONLY` = 0 and disjoint open flags |
+    | walk.rs:722:52 | replace \vert{} with ^ in Walker::list | FLAG | `O_RDONLY` = 0 and disjoint open flags |
+    | walk.rs:722:32 | replace \vert{} with & in Walker::list | FLAG | `O_RDONLY` = 0 and disjoint open flags |
+    | walk.rs:722:32 | replace \vert{} with ^ in Walker::list | FLAG | `O_RDONLY` = 0 and disjoint open flags |
+    | walk.rs:725:15 | replace < with == in Walker::list | FD | the open never returns 0 (the standard streams are open) |
+    | walk.rs:725:15 | replace < with <= in Walker::list | FD | the open never returns 0 (the standard streams are open) |
+    | walk.rs:747:45 | replace < with <= in Walker::list | EQ | dirent records end exactly at the read length |
+    | walk.rs:784:9 | replace Walker::list -> Listing with Default::default() | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:792:23 | replace <= with > in Walker::list | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:796:22 | replace < with == in Walker::list | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:796:22 | replace < with > in Walker::list | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:796:22 | replace < with <= in Walker::list | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:803:26 | replace \vert{}\vert{} with && in Walker::list | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:803:21 | replace == with != in Walker::list | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:812:20 | replace <= with > in Walker::list | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:815:16 | delete ! in Walker::list | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:887:28 | replace \vert{} with & in proc_check | FLAG | `O_RDONLY` = 0 and disjoint open flags |
+    | walk.rs:887:28 | replace \vert{} with ^ in proc_check | FLAG | `O_RDONLY` = 0 and disjoint open flags |
+    | walk.rs:889:15 | replace < with <= in proc_check | FD | the open never returns 0 (the standard streams are open) |
+    | walk.rs:895:17 | replace < with == in proc_check | ERRNO | a read of an opened `/proc/self/status` neither fails nor returns 0 |
+    | walk.rs:895:17 | replace < with <= in proc_check | ERRNO | a read of an opened `/proc/self/status` neither fails nor returns 0 |
+    | walk.rs:907:15 | replace < with == in proc_check | ERRNO | `readlink("/proc/self")` does not fail where `/proc/self/status` was read |
+    | walk.rs:907:15 | replace < with <= in proc_check | ERRNO | `readlink("/proc/self")` does not fail where `/proc/self/status` was read |
+    | walk.rs:907:22 | delete ! in proc_check | ERRNO | `readlink("/proc/self")` does not fail where `/proc/self/status` was read |
+    | walk.rs:921:5 | replace proc_check -> ProcCheck with Default::default() | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:965:13 | replace > with >= in parse_pid | EQ | a value > 0 is required as well |
+    | walk.rs:1021:9 | delete match arm libc::EACCES \vert{} libc::EPERM in probe | WAS-A-DEFECT (re-review-4 RR4-1) | this arm maps an unreadable =/proc/<pid>/stat= to =Hidden=, which the fix now treats as a partial listing; the fix4 run did not reach it, and the =Hidden=-is-absent handling it stood for let a =hidepid= listing be called complete — the RR4-1 over-claim. Fixed and re-covered below; the listing-restriction path (a =hidepid= mount) is now exercised by =process::tests::namespace::a_hidepid_proc_…=. (Corrected 2026-10-11, re-review 5: this note said a single-uid namespace cannot make a same-user process =EACCES=, and that the arm needs a distinct-uid viewer. Both are false: a non-dumpable same-uid process under =hidepid=noaccess=, viewed without =CAP_SYS_PTRACE=, reads =EPERM=. With the arm deleted that read is =Unknown=, which is partial and not exited too, so the mutant is equivalent on Linux; see the 2026-10-11 record.) |
+    | walk.rs:1025:71 | replace \vert{} with & in probe | FLAG | `O_RDONLY` = 0 and disjoint open flags |
+    | walk.rs:1025:71 | replace \vert{} with ^ in probe | FLAG | `O_RDONLY` = 0 and disjoint open flags |
+    | walk.rs:1026:11 | replace < with <= in probe | FD | the open never returns 0 (the standard streams are open) |
+    | walk.rs:1035:13 | replace < with == in probe | ERRNO | a read of an opened `/proc/<pid>/stat` fails only for a process reaped in between |
+    | walk.rs:1035:13 | replace < with <= in probe | ERRNO | a read of an opened `/proc/<pid>/stat` fails only for a process reaped in between |
+    | walk.rs:1042:17 | replace match guard read == 0 with true in probe | ERRNO | an empty read needs the process reaped between open and read |
+    | walk.rs:1042:17 | replace match guard read == 0 with false in probe | ERRNO | an empty read needs the process reaped between open and read |
+    | walk.rs:1042:22 | replace == with != in probe | ERRNO | an empty read needs the process reaped between open and read |
+    | walk.rs:1103:5 | replace read_stat -> Option<Stat> with None | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:1103:5 | replace read_stat -> Option<Stat> with Some(Default::default()) | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:1114:5 | replace probe -> Probe with Default::default() | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:1128:16 | replace != with == in probe | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:1130:13 | delete match arm Some(libc::ESRCH) in probe | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:1131:13 | delete match arm Some(libc::EPERM \vert{} libc::EACCES) in probe | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:1129:31 | replace <= with > in probe | MAC | macOS-only code, not compiled on Linux |
+    | walk.rs:1144:33 | replace == with != in probe | MAC | macOS-only code, not compiled on Linux |
+
+    2026-10-10 — Slice-1 re-review-4 fixes (independent re-review of diff
+    SHA-256 =4de6b34d…=, evidence =M:/campaign-test-logs-archive/x10-s1-rereview4/=;
+    this round's archive =M:/campaign-test-logs-archive/x10-s1-fix5/=, holding
+    the reviewed =pre.diff= and the =final.diff=). Rebased onto =agents= tip
+    =f4252c95= (was =f57fdc02=); the only conflict was =.config/nextest.toml=
+    (both sides appended a =[[profile.default.overrides]]= entry — kept both),
+    and the merge left =.cspell.json= with CRLF line endings, re-normalised to
+    LF; every other touched non-crate file re-applied unchanged (hunk digests
+    verified) and the crate is byte-identical to the pre-rebase bytes; the
+    =platform= / =agent-harbor-public= gitlinks were fetched to the new pins
+    and left unmoved. Defects found and fixed:
+    - RR4-1 (production over-claim): under a =/proc= mounted =hidepid= (a
+      hardened host's =hidepid=2=, systemd =ProtectProc=invisible=) the walk
+      called an INCOMPLETE listing complete, so a kill was answered =k=
+      ("proven dead") and a retirement reported clean while a tree member —
+      a set-user-ID helper, or a non-dumpable =ssh-agent=-style process that
+      then =setsid()=d — was still alive and unseen (reviewer's
+      =repro/DEFECT-RR4-1-hidepid.txt=: ack =Confirmed=, escapee ALIVE,
+      =Retired(false)= then the escapee outlived retirement). This
+      contradicted the spec's "a process whose state cannot be read is
+      partial" and =LinuxSubreaper='s "a =setsid()= escapee is still killed".
+      Two production fixes in =walk.rs=: (a) a listing is now PARTIAL whenever
+      this process's =/proc= mount carries a =hidepid= option other than
+      =off= (=proc_restricted=, reading =/proc/self/mountinfo=, which
+      =hidepid= never hides from the process itself; an unreadable mount table
+      is partial too) and whenever a listed process's =stat= is =Hidden=
+      (=EACCES=/=EPERM=) on Linux — so =verify_dead= never proves a tree dead
+      through such a =/proc=, the kill is answered =u= and the retirement is
+      reported clean only by the subreaper's "no child left" proof, never by
+      the walk. (b) The reaper, a Linux child subreaper, now also KILLS its
+      own live children directly — =Walker::kill_children= via
+      =Guard::signal_child=, a =pidfd=-pinned signal after =waitid= confirms
+      the target is the caller's own live child — which reaches orphaned
+      =setsid()= escapees that =/proc= does not show; their descendants become
+      the reaper's children as they reparent in turn and are killed on the
+      next round. End-to-end against the reviewer's own repro, FIXED code
+      (=linux/H1-hidepid-endtoend.log=): for BOTH escapee kinds, under
+      =hidepid= the ack is now =Unconfirmed= (never a false =k=) and the
+      escapee is dead after the ack and after retirement; under a plain =/proc=
+      the ack stays =Confirmed=. [Corrected 2026-10-11 by re-review 5:
+      this record claimed that a single-uid user namespace cannot hide a
+      same-uid process ("a process cannot be denied access to its own
+      same-uid peers"), so the hidden path could not be CI-covered. That is
+      false — =hidepid= hides a NON-DUMPABLE same-uid process from a viewer
+      without =CAP_SYS_PTRACE= — and the path is now CI-covered (the
+      2026-10-11 record). It also claimed that a hidden process without a
+      child subreaper (macOS) is never reported dead; on macOS it was
+      (DEFECT RR5-1, fixed in the 2026-10-11 record).] Still out of reach: a
+      hidden process whose parent is alive and not killable by this user
+      (never orphaned to the reaper); it is never reported dead (the ack
+      stays =u=, the retirement unclean).
+    - Exit 127: the dynamic loader also exits 127 for a MISSING shared library
+      (a persistent fault), not only for an out-of-memory map. The two are
+      indistinguishable from the status alone (the loader's message goes to
+      the reaper's =/dev/null= stderr), so 127-before-hello stays transient
+      and a persistent loader fault now ends in the restart-budget halt, not
+      at once — corrected in the code comment, the spec and =reaper.rs=.
+    - Version coupling: the wire plan's =VERSION= is no longer a constant of
+      its own; it IS the hello/=PROTOCOL= version (=VERSION = PROTOCOL=), so a
+      wire-format change that forgot to bump the protocol can no longer be
+      misreported as a transient malformed plan — any incompatibility is a
+      reaper of another protocol version (persistent). Tested
+      (=the_plan_speaks_the_hello_s_version_and_never_shows_environment_values=).
+    - =wire::Launch= =Debug= derived through environment VALUES; it now redacts
+      them (keys only), like every other public plan type. Same test.
+    - Zombie on abandon: =Reaper::abandon= bounded its reap wait and then gave
+      up, leaving a zombie for the owner's life if a stuck reaper took longer
+      than the command timeout. It now hands such a process to a background
+      reaper thread (=reap_in_background=, a blocking =waitpid=), as do the two
+      other bounded reap loops in =unix.rs=. Tested
+      (=an_abandoned_reaper_that_exits_late_is_still_reaped=: a 100 ms bounded
+      wait gives up, then the late-exiting child is still reaped).
+    - Survivor-table relabels (above): =reaper.rs:879= =&&=→=||= was labelled
+      with the =>=-mutant's reason; its true reason (a kill to this owner's own
+      unreaped child is harmless) is now recorded. =walk.rs:1021= (delete the
+      =EACCES=/=EPERM= arm) was the RR4-1 defect masked as an environment
+      survivor; relabelled and re-covered.
+    - CI =LinuxCgroup= gap (honest): the =sandbox-isolation= job provisions a
+      systemd USER manager and delegated cgroup (=check-sandbox-isolation-prereqs.sh
+      --provision=, verified by =user_manager_ready=), but that delegation is
+      for =just test-sandbox-isolation=, and the new =test-plugin-host-namespaces=
+      run (and the =test= job's =test-plugin-host=) does NOT assert it runs
+      under a delegated cgroup — so the =LinuxCgroup= containment's
+      =cgroup.kill= / =cgroup.events= paths are exercised in CI only when a
+      runner happens to provide a writable delegated cgroup, and otherwise
+      degrade to =LinuxSubreaper= with a log line. CI therefore does NOT
+      guarantee =LinuxCgroup= coverage; it is exercised in this campaign's WSL2
+      runs (cgroup v2 writable, both containments) and must not be claimed as a
+      CI-guaranteed path until the namespace run is pinned to a delegated
+      cgroup. Recorded here and in the spec; left as an Outstanding Task.
+    New/updated tests (each a unique log): =src/process/tests/namespace.rs=
+    =a_hidepid_proc_makes_a_dead_tree_unprovable_and_orphaned_children_are_killed=
+    (RR4-1, in the =sandbox-isolation= job via the existing namespace filter —
+    excluded from the generic shard, never skips); =reaper/tests.rs=
+    =the_plan_speaks_the_hello_s_version_and_never_shows_environment_values=,
+    =an_abandoned_reaper_that_exits_late_is_still_reaped= and
+    =the_background_reaper_returns_once_reaped_and_at_once_for_a_non_child=;
+    =walk/tests.rs= =only_a_hidepid_or_unreadable_proc_mount_is_restricted=,
+    =signal_child_reaches_only_the_anchors_own_live_children= and
+    =the_children_sweep_kills_own_children_only_and_wraps=;
+    =a_kill_is_confirmed_only_when_the_tree_is_proven_dead= now spawns a fresh
+    tree for its member-set-cut-off case (the =kill_children= fix kills the
+    earlier case's tree completely, so the case can no longer borrow its
+    survivors). Each fails on the pre-fix behaviour
+    (=linux/fails-on-old-surgical.log=: the listing fix reverted → the hidepid
+    test fails; the background reaper reverted → the abandon test fails after
+    30 s; =VERSION= decoupled from =PROTOCOL= → the version test fails).
+
+    Mutation-found gaps fixed in the same round: =Reaper::reap_in_background='s
+    loop could spin forever on =ECHILD= under a mutated exit condition without
+    any test noticing — extracted as =reap_blocking= and tested
+    (=the_background_reaper_returns_once_reaped_and_at_once_for_a_non_child=,
+    killing 4 of its 7 mutants; the other 3 are equivalent, below); the
+    PID-space sweep fallback of =kill_children= never ran on a kernel that has
+    =/proc/self/task/*/children= (WSL2 and CI's Ubuntu both do) — extracted as
+    =Walker::sweep_children= and tested together with the children-file listing
+    (=walk::tests::the_children_sweep_kills_own_children_only_and_wraps=, in a
+    child process: it signals every child of its caller); and
+    =Guard::signal_child= / =mount_restricts= got direct tests
+    (=signal_child_reaches_only_the_anchors_own_live_children=,
+    =only_a_hidepid_or_unreadable_proc_mount_is_restricted=).
+
+    Evidence (2026-10-10, final rebased bytes; archive
+    =M:/campaign-test-logs-archive/x10-s1-fix5/=; the gate logs, the Linux
+    final runs and the final diff SHA-256 are in that archive's =final/=
+    and =linux/= and are reported with the hand-off). The end-to-end RR4-1
+    repro =linux/H1-hidepid-endtoend.log=; the fails-on-old demonstrations
+    =linux/fails-on-old-surgical.log=. Pre-existing on the =agents= base
+    =f4252c95= and NOT caused by this change (both files untouched here,
+    =BASE-ah-cli-clippy-preexisting.txt=): =cargo clippy -D warnings= fails
+    in =ah-cli= (=REVIEW_ACCEPTED_REPORT_FILE_ENV= is used only under
+    =cfg(unix)=, dead on Windows) and, with =--tests=, in =ah-rest-server=
+    (=executor.rs= uses =std::os::unix= in a test); =just fmt-rust-check=
+    fails on formatting drift in =ah-credentials=, =ah-tui=,
+    =ah-rest-server=, =ah-cred-test-server= and
+    =browser-credentials-migration=. The changed crates are checked
+    separately: =cargo fmt -p ah-plugin-host -p ah-proc-contain --check=,
+    their own clippy with =-D warnings=, and the workspace clippy excluding
+    only the two base-broken crates. Cross-target clippy for
+    =x86_64-unknown-linux-gnu= / =aarch64-apple-darwin= runs with
+    =blake3/pure= (on Windows, =blake3='s C/assembly build script cannot
+    cross-compile with =cl.exe=; pure Rust changes no checked code). macOS:
+    compile and clippy only — never run.
+
+    Mutation testing (cargo-mutants 27.1.0, serial, =--file= + =--re= scoped
+    to the changed functions, copy mode with =CARGO_TARGET_DIR= unset, the
+    FULL crate suite per mutant, every =cargo nextest= in a fresh PID + mount
+    namespace; source SHA-256 identical before and after every file). Final
+    passes on the post-prek bytes: =reaper.rs= 20 caught / 6 missed / 2
+    unviable; =serve.rs= 29 / 10 / 1; =unix.rs= 1 / 1 / 1; =wire.rs= (a
+    pre-final pass; only =rustfmt= wrapping changed since) 45 / 3 / 1;
+    =walk.rs= (every changed function plus =probe= / =Probe::exited=, on the
+    final bytes, split into four =--re= groups with =--test-threads 12= to
+    keep memory down) 240 mutants: 150 caught / 86 missed / 4 unviable / 0
+    timeouts. An earlier =walk.rs= attempt, on pre-final bytes, was stopped by
+    Claude Code's low-memory reaper at 174 of 232 and is superseded. Every
+    survivor is classified in the archive's =survivor-table.org= (MAC
+    macOS-only; ENV unreachable here, named — the pre-5.3/5.4 =pidfd=
+    fallbacks, a distinct-uid =EACCES= process (reclassified 2026-10-11: a
+    same-uid non-dumpable one suffices), the stdio-wrap failure path;
+    EQ / RED / ERRNO / FLAG / FD / TIME / BOUND / SAFE with reasons). The
+    children-file listing and sweep mutants that survived the earlier attempt
+    (masked by the sweep fallback) are all caught on the final bytes.
+
+    2026-10-11 — Slice-1 re-review-5 fixes (independent re-review of diff
+    SHA-256 =0b6a8a7a…=, evidence =D:/campaign-test-logs-archive/x10-s1-rereview5/=;
+    this round's archive =D:/campaign-test-logs-archive/x10-s1-fix6/=, holding
+    the reviewed =pre.diff= and the =final.diff=). Rebased onto =agents= tip
+    =bee9d5e1= (was =f4252c95=; it includes =e0f34494=, which restores the
+    unix gates =f0ab6ab2= dropped, and =a196fb97=, the rustfmt drift fix that
+    the 2026-10-10 record's base-break notes describe). Only the =Justfile=
+    overlapped, in far-apart hunks, and re-applied cleanly; the rebased diff
+    equals the reviewed one apart from =index= lines; the gitlinks are unmoved.
+    Fixed:
+    - DEFECT RR5-1 (production, macOS; found by the reviewer's code
+      analysis, not executed): the 2026-10-10 "proof through the anchor's
+      children" was unsound. A member under another effective uid (a
+      set-user-ID helper that =setsid()=s, or a =sudo= command) was
+      =Hidden= on macOS and left out of a listing that stayed COMPLETE; the
+      kill orphaned it to =launchd= (no subreaper), the anchor's only child
+      was the root's zombie, so the reaper answered =k= and the retirement
+      =Retired(true)= while it lived. Two changes in =walk.rs=. (a) A
+      =Hidden= process makes a listing partial on every platform
+      (=HIDDEN_IS_PARTIAL= and =anchor_children_exited= are removed), so
+      macOS never proves a tree dead while a process that could be a member
+      was hidden. (b) macOS =probe= reads another user's process too:
+      =proc_pidinfo(PROC_PIDTBSDINFO)= first (constant time, same effective
+      uid only), and on =EPERM= / =EACCES= =sysctl(CTL_KERN, KERN_PROC,
+      KERN_PROC_PID)=, whose =kinfo_proc= comes from the same =p_start= /
+      =p_ppid= / =p_stat=, so the (PID, start time) identity is the same
+      either way. The =sudo= / set-user-ID member is then a visible member:
+      stopped, killed (or, if this user may not signal it, remembered and
+      keeping the kill =u=), and required to have exited. Only a process
+      refused by both reads (a sandbox or other MAC policy) is =Hidden=.
+      Choice, from XNU's sources (=apple-oss-distributions/xnu= main, the
+      files archived in the fix6 =xnu/= directory): =proc_pidinfo_internal=
+      exempts only =PROC_PIDT_SHORTBSDINFO=, =PROC_PIDUNIQIDENTIFIERINFO= and
+      the path, coalition and platform flavours from =CHECK_SAME_USER=
+      (=PROC_PIDTBSDINFO= is checked against the effective uid), and
+      =sysctl_prochandle= applies no uid check (=ps= relies on it).
+      =SHORTBSDINFO= was not chosen: it has no start time, so identity would
+      need a second, non-atomic call and a unique id in place of the start
+      time. =sysctl= is the fallback only, because each call walks the whole
+      process list. The =kinfo_proc= layout (648 bytes; =p_starttime= at 0,
+      =p_stat= at 36, =e_ppid= at 560) is pinned by compile-time asserts,
+      computed field by field from the XNU headers, and matches
+      =golang.org/x/sys/unix='s cgo-generated =SizeofKinfoProc = 0x288=. NOT
+      run on macOS: the cross-user =sysctl= read rests on XNU's sources.
+      Tests (platform-neutral, compiled into every unix test build, so they
+      run on Linux and macOS): =walk::tests::a_hidden_or_unreadable_process_makes_a_listing_partial_everywhere=,
+      =walk::tests::the_macos_probe_reads_another_users_process_and_hides_only_what_both_reads_refuse=
+      (the =decide_probe= seam, including that =sysctl= is read only when
+      =PROC_PIDTBSDINFO= refuses) and
+      =walk::tests::a_kinfo_proc_decodes_at_the_kernel_s_offsets=. The fix5
+      macOS =push_listed= behaviour (=Hidden= not partial), applied as a
+      surgical mutant, fails the first two (=linux/D1-mutant-demos.log=).
+    - GAP RR5-2: the CI =hidepid= test did not exercise the hidden path (its
+      escapee was dumpable and the test held =CAP_SYS_PTRACE=, so the walk
+      killed it), and the claim, here, in the spec, the =Justfile= and
+      =namespace.rs=, that a single-uid user namespace cannot hide a same-uid
+      process was false. New CI test
+      =process::tests::namespace::a_hidden_escapee_is_killed_through_the_reaper_s_children_and_the_kill_stays_unconfirmed=:
+      in its own user + PID + mount namespace it remounts =/proc=
+      =hidepid=ptraceable= (the mode without the =gid== exemption: under
+      =noaccess= / =invisible= the default =gid=0= exempts a namespace root
+      mapped to the host's gid 0, as when the suite runs as root), drops
+      every capability including the bounding set (so the reaper it spawns
+      holds none: asserted from its =/proc= status), and has the REAL
+      reaper kill a tree whose =setsid()= escapee (the test binary's new
+      =NODUMP_ARGUMENT= role) made itself non-dumpable. It asserts the
+      escapee is unreadable yet running, the kill is =Unconfirmed=, the
+      escapee is dead within 5 s of the answer, and the retirement is
+      =Retired(true, _)=. It runs in =sandbox-isolation= through the existing
+      =test-plugin-host-namespaces= filter (=--no-tests=fail=, never skips).
+      Against surgical mutants =Walker::kill_children= → 0 and → 1,
+      =Guard::signal_child= → =Ok(())= and =serve.rs= =kill_children= → =()=
+      it fails in about 17 s, while the 2026-10-10 =hidepid= test still
+      passes against each (=linux/D1-mutant-demos.log=). The false claim is
+      corrected in the spec ("CI coverage, honestly"), the =Justfile=,
+      =ci.yml='s comment, =namespace.rs= and this file (the 2026-10-10
+      record and the fix4 survivor row carry a dated correction); the
+      Outstanding Task for this end-to-end is done.
+    - GAP RR5-3: the =push_listed= mutant that kept a =Hidden= process out of
+      a partial listing survived with a wrong reason ("a single-uid
+      namespace cannot make one"). The =Hidden= arm is now part of the
+      =false= arm, so that exact mutant no longer exists; the behaviour it
+      stood for, applied as a surgical mutant, fails the direct unit test
+      =a_hidden_or_unreadable_process_makes_a_listing_partial_everywhere=,
+      and both whole-function =push_listed= mutants are caught. The survivor
+      table (archive =survivor-table.org=) is redone.
+
+    Evidence (2026-10-11, final rebased bytes; archive
+    =D:/campaign-test-logs-archive/x10-s1-fix6/=; gate logs in =gates/=,
+    reported with the hand-off). Linux (WSL2 6.18, every run in a fresh PID +
+    mount namespace, sources hash-verified against the worktree): the full
+    package suite 175/175, 0 skipped, three times as root
+    (=linux/L1..L3-crate-suite-linux.log=) and once as an unprivileged uid
+    4242 with no capabilities (=linux/U1-…=, which also runs the CI
+    =sandbox-isolation= analogue: the namespace filter, =--lib
+    --no-tests=fail=, 3/3); =--lib= in a fresh target 65/65
+    (=linux/C1-…=); the CI filters select the three namespace tests for
+    =test-plugin-host-namespaces= and none for =test-plugin-host= or the
+    generic shard (=linux/F1-ci-filters.log=). macOS: compile and clippy
+    only (=aarch64-apple-darwin=) — never run.
+
+    Mutation testing (cargo-mutants 27.1.0, serial, =--file= + =--re=, copy
+    mode with =CARGO_TARGET_DIR= unset, the FULL crate suite per mutant in a
+    fresh PID + mount namespace, source SHA-256 identical before and after;
+    =mutants/pass1/=, on the final crate bytes): =walk.rs=
+    (=push_listed=, =verify_dead=, =decide_probe=, =kinfo_stat=, =probe=,
+    =Probe::exited=) 52: 40 caught / 9 missed / 3 unviable; =walk.rs=
+    (=kill_children=, =sweep_children=, =signal_child=, =child_state=) 41:
+    26 / 14 / 1; =serve.rs= (=kill_tree=, =kill_children=,
+    =kill_and_confirm=, =retire=) 35: 24 / 10 / 1. Every
+    =Walker::kill_children= mutant, =Guard::signal_child= → =Ok(())= and
+    =serve.rs= =kill_children= → =()= are now caught directly by the
+    hidden-escapee test in about 17 s, and the =probe=
+    =EACCES= / =EPERM= arm deletion is caught too (fix5 had labelled it
+    ENV). Each survivor is classified in the archive's =survivor-table.org=
+    (FLAG / FD / ERRNO / EQ / RED / TIME / ENV with reasons, MAC for the
+    macOS-only =probe= body). =decide_probe= gets only an unviable
+    whole-function mutant, so its arms are covered by the unit test, not by
+    mutation.
+
+    Superseded slice-1 record (pre-review bytes, kept for history; its
+    platform-limits paragraph is replaced by the guarantees above): archive
+    =M:/campaign-test-logs-archive/x10-s1-plugin-host-20261005/= held 65
+    tests, fmt / clippy / prek / =ah lint= gates, cross-target clippy and a
+    file-scoped mutation run over supervision, correlation, policy, plan and
+    codec.
+
+*** Key Source Files
+    - crates/ah-plugin-host/src/host.rs - =PluginHost=, per-child supervisor, writer/reader/stderr tasks, request lifecycle, orphan grace and deadline-miss accounting
+    - crates/ah-plugin-host/src/plan.rs - =HostPlan= validation and digests
+    - crates/ah-plugin-host/src/policy.rs - =[plugin-host]= schema, =Knob= table, tighten-only merge
+    - crates/ah-plugin-host/src/supervision.rs - =CrashLoopTracker= restart/backoff/circuit state machine and the restart-jitter generator
+    - crates/ah-plugin-host/src/codec.rs - bounded NDJSON framing and strict envelope decoding
+    - crates/ah-plugin-host/src/correlation.rs - generation-scoped =PendingTable= and =RequestId=
+    - crates/ah-plugin-host/src/health.rs - =PluginHealthSink= contract and event types
+    - crates/ah-plugin-host/src/adapter.rs - =RuntimeAdapter= seam
+    - crates/ah-plugin-host/src/process/mod.rs - verified, in-place staging of the executable and the per-OS process-tree interface
+    - crates/ah-plugin-host/src/process/windows.rs - Job-contained launch with the share-locked image and thread-pool root-exit wait
+    - crates/ah-plugin-host/src/process/unix.rs - unix staging through an open descriptor, launch through the reaper, event observation and retirement
+    - crates/ah-plugin-host/src/process/cgroup.rs - Linux per-generation cgroup v2
+    - crates/ah-plugin-host/src/process/walk.rs - the signal guard (the only signalling code, including =signal_child= for a subreaper's own children), the descendant walk (fallibly growing buffers), the =hidepid=/restricted-=/proc= detection and the hidden-process rule that keep such a listing partial on every platform, macOS's reads of every user's processes (=PROC_PIDTBSDINFO=, then =sysctl(KERN_PROC_PID)=), the children-file/sweep kill of hidden orphaned escapees, and its proof that a tree is dead
+    - crates/ah-plugin-host/src/reaper.rs - the public reaper hook =main_if_requested= and its contract
+    - crates/ah-plugin-host/src/process/reaper.rs - the owner's handle on the unix per-generation reaper: =posix_spawn= of the reaper executable, hello, commands, events
+    - crates/ah-plugin-host/src/process/reaper/serve.rs - the reaper process: the child's parent, Linux child subreaper, owner-death watchdog, verified exec, =PR_SET_PDEATHSIG= root
+    - crates/ah-plugin-host/src/process/reaper/wire.rs - the launch plan the owner hands its reaper
+    - crates/ah-plugin-host/src/bin/ah_plugin_host_fixture.rs - test-only fixture plugin child (and test owner process)
+    - crates/ah-plugin-host/src/test_reaper.rs - test-only: the unit-test binary as its own reaper (a pre-=main= initializer), its non-dumpable =setsid()= escapee role (=NODUMP_ARGUMENT=) and =rerun= for tests that change process-wide state
+    - crates/ah-proc-contain/src/windows.rs - =WindowsCommandJob::spawn_with_limits= (Job memory ceiling) and =WindowsCommandProcess::root_handle=
+
+*** Outstanding Tasks
+    - [X] Independent review of the 2026-10-11 re-review-5 fixes (DEFECT
+      RR5-1, GAPs RR5-2 and RR5-3; =final.diff= in
+      =D:/campaign-test-logs-archive/x10-s1-fix6/=, rebased onto =agents=
+      =bee9d5e1=); land only after it is accepted. Accepted 2026-10-11 by
+      re-review 6 (archive =D:/campaign-test-logs-archive/x10-s1-rereview6/=):
+      the =kinfo_proc= offsets re-derived from the XNU headers and
+      cross-checked against =golang.org/x/sys/unix= =ztypes_darwin_arm64.go=;
+      on the final bytes, the Linux suite 175/175 x3 as root and once as
+      uid 4242, the CI namespace analogue 3/3 x3, the RR4-1 and foreign-=/proc=
+      repros, the surgical mutant demos (the fix6 =D1= log was on earlier
+      bytes) and an independent cargo-mutants run (81 mutants, the same
+      survivors as the fix6 table). macOS still compile- and clippy-checked
+      only.
+    - [ ] Make =namespace.rs='s =run_in_own_namespace= require the inner run
+      to report exactly one passed test. Today a namespace test renamed
+      without updating its =name= literal would select nothing under
+      =--exact= and pass vacuously (re-review 6 observation; the current
+      names match and each inner run executes its test).
+    - [ ] Pin the =sandbox-isolation= =test-plugin-host-namespaces= run (or the
+      =test= job's =test-plugin-host=) to a DELEGATED cgroup so CI actually
+      exercises the =LinuxCgroup= containment (=cgroup.kill= / =cgroup.events=);
+      today those assertions degrade to a log line without one, so CI does not
+      guarantee that path (documented in the 2026-10-10 re-review-4 record and
+      the spec). Until then, do not claim CI coverage of =LinuxCgroup=.
+    - [X] Land the full RR4-1 end-to-end test (a process hidden from the
+      reaper under =hidepid=, killed through the children path). Done
+      2026-10-11 (GAP RR5-2): no distinct uid is needed — a non-dumpable
+      same-uid escapee is hidden from a viewer without =CAP_SYS_PTRACE= — so
+      =process::tests::namespace::a_hidden_escapee_is_killed_through_the_reaper_s_children_and_the_kill_stays_unconfirmed=
+      runs it in the single-uid =sandbox-isolation= job.
+    - [ ] Slice 2 / Active Proxy M3: call
+      =ah_plugin_host::reaper::main_if_requested()= first thing in =ah='s
+      =main= (both the daemon and the foreground proxy are the =ah= binary),
+      before the entrypoint thread and the Tokio runtime, and run =ah-cli='s
+      focused tests. Deferred here because =ah= embeds no =PluginHost= yet;
+      until then an =ah=-embedded host would halt every child on Linux /
+      macOS with =containment-unavailable= (loud by design). Measure the
+      reaper's memory as the =ah= binary (only the fixture binary is measured).
+    - [ ] Slice 2: implement =UiRuntime: RuntimeAdapter= and embed one
+      =PluginHost<UiRuntime>= in the unified daemon, replacing
+      =PluginHostSupervisor=; map frames/inbox/activity/service/webhook traffic
+      and tenant/tier routing onto the generic transport without changing the
+      Plugin Protocol or payload contracts; =experimental.plugins=false=
+      constructs no plan and spawns no child.
+    - [ ] Slice 2: thin JavaScript single-plugin SDK/reference runner plus
+      conformance fixtures; retire =js-libs/plugin-host= as a production
+      multiplexer (no outer JS process, worker pool, shared stream lock or
+      global request queue remains).
+    - [ ] Slice 2: manager reconciliation produces =HostPlan=s (package
+      digests, grants, limit requests from manifests); daemon shutdown drains
+      and kills plugin process trees.
+    - [ ] Slice 2: load the trusted =[plugin-host]= table from the layered
+      configuration (trusted scopes only under the policy floor), add it to
+      =SchemaRoot= / =specs/config.schema.expected.json= and list it in
+      =specs/Configuration.md= (mutual coverage gate); until then the schema
+      exists only as =PluginHostPolicyConfig=.
+    - [ ] Slice 2: =daemon_ui_plugin_feed_survives_rust_host_migration= and
+      =rust_plugin_host_off_mode_spawns_no_children=.
+    - [ ] Run the crate suite natively on macOS: it is compile- and
+      clippy-checked only. The required =aarch64-darwin= =test= job now runs
+      the complete package (=just test-plugin-host=), so its first CI run is
+      the suite's first macOS execution, including the unit tests'
+      =__mod_init_func= reaper initializer, the macOS walk's growing
+      =proc_listallpids= buffer and its cross-user reads (the
+      =sysctl(KERN_PROC_PID)= fallback of DEFECT RR5-1, justified from XNU's
+      sources only); fix whatever it finds before relying on it. Add a macOS
+      test where the runner allows =sudo -n=: a tree whose descendant runs
+      under another uid (=sudo=, or a set-user-ID helper that =setsid()=s)
+      must never get a confirmed kill while that descendant lives. Decide
+      whether macOS needs a sampling memory watchdog.
+    - [ ] Confirm whether the generic Linux runners (=[self-hosted, linux,
+      x64]=, including the persistent NixOS ones) allow unprivileged user
+      namespaces; if they do, the foreign-=/proc= test can join the =test=
+      job's package run instead of running only in =sandbox-isolation=.
+    - [ ] Process-tree teardown is complete on Windows and on Linux (cgroup
+      v2 or, without one, the child-subreaper reaper) while the reaper lives.
+      On macOS a descendant that left the process group and lost its parents
+      before the kill escapes (documented, asserted by =tree_containment.rs=);
+      macOS offers no unprivileged mechanism to close it. If the reaper itself
+      dies, only Linux with a cgroup still kills the whole tree; without a
+      cgroup only the root dies, and on macOS nothing (asserted by
+      =reaper_lifecycle.rs= on Linux). Active Proxy M3 must not claim full
+      teardown on macOS, nor across reaper death without a cgroup.
+    - [ ] Plan extension (not slice 1): digest-pin whole package trees, so an
+      interpreted plugin's sibling files are verified too (today only the
+      entry executable is pinned; see the spec's residual windows).

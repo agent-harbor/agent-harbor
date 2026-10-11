@@ -124,6 +124,52 @@ DESCRIPTION
   `publication.approve` grant).
 ```
 
+### Planned Changes: Enabled Practices
+
+☐ **Per-scope enable and disable.** Two subcommands write only an Extension's
+enablement key. They are the CLI form of the per-scope toggles in the
+[Practices view](../Enabled-Practices.md#the-practices-view):
+
+```text
+ah extensions enable <NAME> [OPTIONS]
+ah extensions disable <NAME> [OPTIONS]
+
+DESCRIPTION
+  `enable` writes `extensions.<NAME>.enabled = true` and `disable` writes
+  `extensions.<NAME>.enabled = false` in the `extensions` fragment at the chosen
+  scope. With `--clear`, either command removes the key at that scope instead, so the
+  effective value is inherited from lower-precedence scopes or the built-in default.
+
+OPTIONS
+  --scope <SCOPE>              Scope to update (tenant, team, workspace, repo; default: tenant)
+  --clear                      Remove the key at the scope instead of writing it
+
+EXAMPLES
+  ah extensions disable spec-driven-development --scope repo
+  ah extensions enable agents-branch-workflow --scope repo
+```
+
+They differ from `add` and `remove`. `add` brings an Extension into the local store,
+under the trust policy, before enabling it. `remove` also clears the
+`extensions.<NAME>.disabled` state and can purge the package. `enable` and
+`disable` install, verify and purge nothing, and they never touch the disabled
+state. A built-in Extension that is enabled by default can be turned off only by an
+explicit `false`, because its default is the lowest-precedence value of the key.
+`disable` writes that `false`; clearing a key cannot write it.
+
+`enable` refuses an Extension that is not installed. Either command refuses to write
+a key that a higher-precedence scope pins, and names the pinning scope as
+`ah config --explain` reports it. Either command also refuses a write that would make
+enablement resolution fail for that scope. The refusal reports the exclusive-slot,
+contract, `depends_on` or `conflicts` failure with the origins of the keys involved
+([Extensions → Slots](../Extensions.md#slots)). To switch the provider of an
+exclusive slot, `disable` the current provider at the scope, then `enable` the
+new one.
+
+☐ **Category filter.** `ah extensions list --category <CATEGORY>` lists only the
+Extensions whose manifest declares that category. The registered category is
+`practice` ([Extensions → Categories](../Extensions.md#categories)).
+
 ### Operational Notes
 
 - The offered Marketplace catalog is refreshed as part of the general server configuration reload (`ah config reload`).

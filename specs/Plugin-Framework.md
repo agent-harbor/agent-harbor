@@ -1,7 +1,7 @@
 ---
 title: Plugin Framework
 status: Draft (Experimental)
-last_updated: 2026-07-18
+last_updated: 2026-10-05
 ---
 
 # Plugin Framework
@@ -225,6 +225,515 @@ a pure `[[ui_plugins]]` extension is workspace-surface-only.
   id. TUI frames feed the existing `ah-tui` ratatui render loop.
 - **Supervision.** The host starts under core supervision, restarts crashed
   plugin workers with backoff, and reports plugin health.
+
+The diagram shows the topology deployed through X9 (one JavaScript host
+process multiplexing plugins over `worker_threads`). Milestone X10 replaces it
+with the process-per-plugin Rust host below; until the daemon migration (X10
+slice 2) lands, the JavaScript host remains the deployed path.
+
+## Rust Plugin Host (`ah-plugin-host`)
+
+`crates/ah-plugin-host` is the reusable plugin-process supervisor every
+long-running owner embeds: the unified daemon for UI/service plugins and each
+foreground Active Proxy for its session's correction plugins (see
+[Active-Proxy.md](Active-Proxy.md#management-plane-and-response-data-plane)).
+It is a **library**, never a separately deployed service, and it owns no REST
+server, Marketplace, Inbox, database or provider payload types. Two owners
+share the crate, never a child process, stdio stream, queue, health sink or
+crash circuit.
+
+### Public API
+
+| Item                                                            | Role                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `HostPlan` / `HostPlanBuilder` / `ChildSpec`                    | Immutable, BLAKE3-pinned plan from the owner's management plane: owner instance, and per `(plugin, isolation scope)` the package identity, package-relative executable + digest, arguments, constructed environment, protocol range, granted capabilities and limit requests. `HostPlan::digest()` pins the whole content; `ChildPlan::revision()` pins one child (it is the restart-policy revision in health generations). The environment is the only channel for owner configuration or credentials: `Debug` output of every type that carries it (`ChildSpec`, `HostPlanBuilder`, `ChildPlan`, `HostPlan`) shows its keys, never its values. Arguments must not carry secrets. |
+| `PluginHostPolicy` / `PluginHostPolicyConfig`                   | The trusted `[plugin-host]` policy (below) and the tighten-only merge with manifest requests.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `HostOptions` / `LinuxCgroupUse` / `ReaperExecutable`           | Owner-local launch options outside the pinned plan: whether a Linux owner contains children in cgroups (`WhenWritable`, the default, or `Never`), and which executable serves as each generation's reaper on Linux / macOS (`CurrentExe`, the default, or a `Path`; see below).                                                                                                                                                                                                                                                                                                                                                                                                     |
+| `reaper::main_if_requested`                                     | The hook every Linux / macOS owner executable calls first thing in `main`, so that it can serve as its own per-generation reaper (see "Process-tree cleanup and resources").                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| `RuntimeAdapter`                                                | Provider-neutral seam: `supported_protocols`, `handshake`, `accept_handshake`, optional `cancel_notification` and `shutdown_request`. Typed payloads stay in the adapter's crate (`UiRuntime`, `ActiveProxyRuntime`).                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `PluginHealthSink`                                              | Injected health contract (below).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `PluginHost<R>`                                                 | `start` / `start_with_options` (prewarm every child), `request` (deadline + cancellation), `notify`, `take_inbound` / `respond` (child notifications and requests), `status` / `watch_status` / `wait_ready` (`ChildStatus`: phase `Starting`, `Ready`, `Terminating`, `Backoff`, `Open`, `Halted` or `Stopped`; generation; the generation's `TreeContainment`; circuit; negotiated protocol and concurrency), `queue_depth`, `queued` (requests waiting unwritten and their bytes), `stderr_tail`, `reset_circuit`, `stop_child` / `start_child`, `shutdown` (graceful), `cancel` (immediate). Dropping the host kills every process tree.                                        |
+| `CrashLoopTracker`, `PendingTable`, `LineFramer`, `decode_line` | The pure state machines behind supervision and correlation, public for adapters and tests.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+
+### Plan validation
+
+`HostPlanBuilder::build` rejects, before any child starts: a duplicate
+`(plugin, isolation scope)`; one plugin id planned from two packages or
+executables; an executable path that is empty, absolute, rooted,
+drive-prefixed, UNC, verbatim (`\\?\`) or device-namespace (`\\.\`), or
+contains `.`/`..`, or whose canonical path (after symlinks/junctions) leaves
+the package root; a missing or non-file executable; a digest that does not
+match the file; a protocol range that does not intersect the runtime's;
+malformed arguments, environment entries or capabilities; and limit requests
+that widen, exceed the hard bounds of, or make impossible the trusted policy.
+Containment is checked on canonical paths, which Windows reports in on-disk
+case, so a package root or executable spelled in another case (or reached
+through a differently spelled junction) is the same package. Building hashes
+and canonicalizes, so it is blocking I/O for the caller.
+
+The executable is re-verified at **every** spawn and executed in place, from
+its real package — never relocated, so a plugin finds its own files next to
+its executable (`$(dirname "$0")`, `require('./x')`, `__dirname`,
+`/proc/self/exe`) and nothing is left behind when an owner dies:
+
+- **Windows:** the file is opened with `FILE_SHARE_READ` only, hashed through
+  that handle, and kept open until `CreateProcess` has mapped the image —
+  while it is open nobody can write, delete, rename or replace the file or
+  rename a directory above it. The bytes that run are exactly the bytes that
+  were verified.
+- **Linux and macOS:** the file is opened once and hashed through that
+  descriptor; its identity (device, inode, size, modification and
+  status-change times) must be unchanged after hashing and again immediately
+  before `execve`, or the launch fails as `ExecutableChanged` (a persistent
+  `integrity-failure`, nothing executed). On Linux a native image is executed
+  _through the verified descriptor_ (`execveat(…, AT_EMPTY_PATH)`), so a path
+  swapped after verification cannot substitute other bytes, and the kernel
+  still reports the real path as `/proc/self/exe`. A `#!` script — and, on
+  macOS, which has no `execveat`, every image — is executed by its real path
+  after checking that the path still names the verified file. Residual windows
+  (accepted, because no sound unprivileged alternative exists **without
+  relocating the program**): a same-size in-place rewrite of the verified file
+  within the file system's timestamp granularity, between the final check and
+  the kernel's read of the image; for scripts and macOS images, a path swap in
+  the microseconds between that check and `execve`; and for scripts, the
+  interpreter re-opening the script by path after `execve`. Sealing the
+  verified bytes in a `memfd` (`F_SEAL_WRITE` and friends) and executing that
+  with `execveat` _would_ be sound for native images, but it moves
+  `/proc/self/exe` to the anonymous `memfd` — the relocation this design
+  refuses; handing an interpreter the verified descriptor makes it see
+  `/dev/fd/N` and breaks every script-relative lookup; and copying the program
+  relocates it. The plan pins the entry executable only: the files an
+  interpreted plugin loads beside it are not digest-pinned at all, so for such
+  plugins the digest proves the entry point, not the package (pinning whole
+  package trees is a plan extension, not part of X10 slice 1).
+
+Drift after planning halts the child with a persistent `integrity-failure`
+condition and executes nothing.
+`ChildPlan::verify_executable` remains as an advisory by-path check for owners.
+`PluginHost::start` refuses a plan built for another runtime's protocol range.
+
+### Trusted `[plugin-host]` policy
+
+The policy is trusted owner-local or administrator configuration — never
+repository content or a plugin manifest. The table denies unknown keys; every
+key is optional and takes the default below. A manifest may request any
+requestable key, but only to make it **stricter** (smaller for ceilings,
+budgets and deadlines; larger for delays, windows and the recovery interval);
+a widening, non-requestable or out-of-bounds request rejects the plan. The
+combination must be satisfiable: `restart-max-delay-ms ≥
+restart-initial-delay-ms` and `max-in-flight ≤ queue-capacity`.
+
+| Key                                                                 | Default | Hard floor | Hard ceiling | Stricter | Requestable |
+| ------------------------------------------------------------------- | ------- | ---------- | ------------ | -------- | ----------- |
+| `restart-initial-delay-ms`                                          | 250     | 10         | 60 000       | higher   | yes         |
+| `restart-max-delay-ms` (also the open-circuit cool-down)            | 30 000  | 10         | 3 600 000    | higher   | yes         |
+| `restart-jitter-percent` (downward jitter of each delay)            | 20      | 0          | 100          | —        | no          |
+| `crash-window-ms`                                                   | 60 000  | 100        | 86 400 000   | higher   | yes         |
+| `max-crashes` (in the window → persistent)                          | 5       | 1          | 1 000        | lower    | yes         |
+| `restart-budget` (per crash episode → halt)                         | 20      | 0          | 10 000       | lower    | yes         |
+| `stable-recovery-ms`                                                | 60 000  | 10         | 86 400 000   | higher   | yes         |
+| `handshake-timeout-ms`                                              | 10 000  | 10         | 300 000      | lower    | yes         |
+| `request-deadline-ms` (default and maximum)                         | 30 000  | 1          | 3 600 000    | lower    | yes         |
+| `shutdown-grace-ms`                                                 | 2 000   | 0          | 60 000       | lower    | yes         |
+| `deadline-misses-before-kill`                                       | 3       | 1          | 1 000        | lower    | yes         |
+| `abandon-grace-ms` (an abandoned request's answer is due within it) | 5 000   | 10         | 300 000      | lower    | yes         |
+| `stderr-max-bytes` (retained tail)                                  | 65 536  | 0          | 16 MiB       | lower    | yes         |
+| `max-line-bytes` (both directions)                                  | 1 MiB   | 1 024      | 64 MiB       | lower    | yes         |
+| `max-json-depth`                                                    | 64      | 2          | 128          | lower    | yes         |
+| `queue-capacity` (queued + in flight)                               | 64      | 1          | 65 536       | lower    | yes         |
+| `max-in-flight`                                                     | 8       | 1          | 4 096        | lower    | yes         |
+| `inbound-queue-capacity`                                            | 1 024   | 1          | 65 536       | lower    | yes         |
+| `memory-max-bytes`                                                  | 1 GiB   | 16 MiB     | 64 GiB       | lower    | yes         |
+
+```toml
+[plugin-host]
+restart-initial-delay-ms = 250
+max-crashes = 5
+queue-capacity = 64
+memory-max-bytes = 536870912
+```
+
+The schema is `ah_plugin_host::PluginHostPolicyConfig`
+(`PluginHostPolicy::from_toml_document` reads the `[plugin-host]` table of a
+document). Loading it from the layered configuration — restricted to trusted
+scopes under the [policy floor](Configuration.md#security-critical-keys-and-the-monotonic-policy-floor)
+and listed in `specs/Configuration.md` / `config.schema.expected.json` — is
+part of the daemon migration (X10 slice 2); until then owners construct the
+policy programmatically.
+
+### Wire contract
+
+JSON-RPC 2.0-style messages, one compact JSON object per line
+([NDJSON](https://github.com/ndjson/ndjson-spec)), over the child's
+stdin/stdout. The host writes requests
+`{"jsonrpc":"2.0","id":"<generation>:<sequence>","method":…,"params":…}` and
+notifications (no `id`). The child writes responses (`id` plus exactly one of
+`result`/`error`, no other members), notifications (unknown top-level members
+are preserved for the adapter) and its own requests (`id` plus `method`).
+`params` is an object or array when present; `jsonrpc`, when present, is
+`"2.0"`. Stdout is protocol-only: a line that is not valid UTF-8, nests deeper
+than `max-json-depth`, exceeds `max-line-bytes`, is not a JSON object, is a
+malformed envelope, or answers an id that this generation never issued, already
+answered, or issued in an earlier generation ends the generation with a typed,
+payload-free violation. The first request of every generation is the adapter's
+handshake; the negotiated protocol must lie in the plan's range and the child's
+declared concurrency may only narrow `max-in-flight`.
+
+As JSON-RPC 2.0 requires, a child answers **every** request it receives —
+including one the adapter's cancel notification told it to abandon (an error
+answer, such as `-32800` "request cancelled", is fine) — and it must do so
+within `abandon-grace-ms` of the cancel. A protocol whose servers drop
+cancelled requests unanswered (as MCP's `notifications/cancelled` permits)
+costs such a child a restart per unanswered cancel; it cannot wedge it. A child
+should exit when its stdin reaches EOF; the host never relies on that — it
+always kills the tree.
+
+### Isolation, deadlines and backpressure
+
+One OS process per `(plugin, isolation scope)`. Each child slot has its own
+supervisor, request queue (`queue-capacity` permits; a full queue fails fast),
+in-flight semaphore, writer (sole owner of stdin), reader (sole owner of
+stdout), always-drained stderr with a bounded tail, inbound channel, restart
+tracker and process tree. Ids embed the generation and each generation
+correlates only its own ids, so a stale generation can never satisfy a current
+request. An owner that subscribes to inbound messages but stops draining trips
+only that child (`inbound-overflow`); unsubscribed messages are discarded and
+counted.
+
+A request's deadline covers queueing and restarts; a request still queued when
+its child stops or its circuit opens fails at once. A request its owner
+abandons — deadline, cancellation token, or a dropped request future — is
+handled as follows:
+
+- **Never written:** it never will be, and it holds nothing: it leaves the
+  queue at once, with its queue slot and its encoded payload. A child's queue
+  therefore never retains more than `queue-capacity` requests (each at most
+  `max-line-bytes`), however many requests its owner abandons.
+- **Written:** it becomes an _orphan_ of its generation. Its pending entry stays
+  under its own id with the reply detached, so a late answer is matched to that
+  id and discarded (never completing another request, and never a protocol
+  violation); the adapter's cancel notification is sent; and the orphan **keeps
+  its in-flight slot until the child answers it**, so the child never has more
+  requests outstanding than the concurrency it declared. Owners therefore never
+  exceed a child's concurrency, at the price that an orphan delays requests
+  queued behind it by at most `abandon-grace-ms`.
+- **Grace:** a child still sitting on an orphan when `abandon-grace-ms` ends is
+  killed (`abandoned-unanswered`), so an orphan — in particular the only slot
+  of a concurrency-1 child — is held for at most the request's deadline plus
+  the grace.
+
+**Deadline misses** are charged to the child when a written request expires
+unanswered, and when a _queued_ request expires because of the child: while
+the writer is blocked on the child's full stdin (the child stopped reading),
+or while every in-flight slot is held by an orphan (the child sits on requests
+it already failed to answer). Owner cancellation is never a miss, and nothing
+is charged once the generation is ending (stopped, faulted or exited: its
+counters die with it). `deadline-misses-before-kill` consecutive misses kill
+the child
+(`unresponsive`); an on-time answer resets the count. Either kill is an
+ordinary crash: backoff, crash window, circuit, health transitions and a new
+generation. A hung or wedged channel therefore always reaches its kill — and,
+through `max-crashes`, its open circuit, after which requests fail fast instead
+of paying the deadline again. An owner that wants a single deadline breach to
+open the circuit (Active Proxy: "a deadline breach … opens the offending
+plugin's circuit breaker, preventing repeated timeout payment") sets
+`deadline-misses-before-kill = 1` and `max-crashes = 1`.
+
+Intended semantics for Active Proxy M3: a queued request that expires behind a
+child that is slow but answers every written request within its deadline is
+**not** a miss — the child is not at fault; the owner's deadline was shorter
+than the work queued ahead of it. Such expiries never kill the child, so they
+never open its circuit, and they cost the caller only its own deadline. An
+owner that needs them to count must give requests deadlines covering the queue
+(or lower `queue-capacity` so excess requests fail fast with `QueueFull`).
+
+Locks are taken in one order (a request's cell before its generation's
+pending table; the slot state before the status `watch`), no `watch` read
+guard is held across another acquisition or `.await`, and the health sink is
+never called with a lock held.
+
+### Restarts, circuits and health
+
+Every unexpected end of a generation is a crash. Restarts use
+`initial · 2^attempt` capped at `restart-max-delay-ms`, reduced by up to
+`restart-jitter-percent` (never above the cap). `max-crashes` within
+`crash-window-ms` opens the circuit (requests fail fast) and starts a
+half-open probe after the cool-down; exhausting `restart-budget` in one
+episode halts the child until `reset_circuit`. Only a child that stays ready
+for `stable-recovery-ms` ends the episode and clears the condition. The phase
+is `Terminating` while a generation's tree is torn down. `start_child` succeeds
+only once a stopped child's previous supervisor has finished all of its
+cleanup (`Stopped` is published last), and a new supervisor never overlaps an
+old one.
+
+A launch that fails for a passing reason is an ordinary crash (`spawn-failed`):
+running out of file descriptors (`EMFILE`, `ENFILE`), memory (`ENOMEM`) or
+processes (`EAGAIN`), an interrupted call, a reaper killed before it answered
+or exited with status 127 before it answered, a `/proc/self/status` that cannot
+be read, a Windows sharing violation on the
+executable — anywhere in staging, the `/proc` check, cgroup creation, the
+reaper's spawn and handshake — so the child restarts with backoff once the
+resource is back, without an operator. Only causes that retrying cannot change
+halt a child at once: a drifted or missing executable (`integrity-failure`), a
+foreign `/proc`, a missing reaper hook, or a reaper executable that cannot be
+executed or does not answer the reaper hello (`containment-unavailable`).
+Status 127 is the dynamic loader's when it cannot load a program — a passing
+shortage of memory as often as a persistent fault such as a missing shared
+library — and the status cannot tell the two apart, so it is retried: a
+persistent loader fault halts the child only once its restart budget is spent,
+with the restart-budget halt rather than `containment-unavailable`.
+
+The injected `PluginHealthSink` receives `Telemetry` (spawned, ready, exited
+with a typed fault and exit status, restart scheduled, halted, deadline missed,
+circuit reset, stopped, retirement unconfirmed, kill unconfirmed) and
+`HealthTransition`s: exactly one `crash-loop`
+(reason `crash-threshold`, `restart-budget-exhausted`, `integrity-failure` or
+`containment-unavailable` — the last two halt the child before anything runs)
+per crash episode, `recovered` after the stable interval, and `retired` when the
+owner intentionally stops a child while a condition is asserted. Events carry
+the owner, child key, package identity, executable digest and a generation
+(plan revision, crash episode, process generation) — never payloads, remote
+error messages, environment values or stderr bytes; stderr appears only as byte
+counters, and its bounded tail is available on demand through `stderr_tail`.
+`HealthSubject::correlation_key()` is the stable key Notification Routing A.9
+uses for the level-triggered `PluginCrashLoop` row.
+
+### Process-tree cleanup and resources
+
+Every child gets a constructed environment (nothing inherited), the package
+root as its working directory and a tree container, reported per generation
+as `ChildStatus::containment`:
+
+- **Windows (`WindowsJob`):** the workspace's `ah-proc-contain` launcher starts
+  the child suspended inside a private, anonymous, kill-on-close Job Object
+  that does not permit breakaway (with `memory-max-bytes` as the Job's
+  committed-memory limit) before it runs; termination addresses the Job, and
+  owner death closes the Job and kills the tree. Root exit is observed on the
+  system thread pool (`RegisterWaitForSingleObject`), not a parked thread.
+- **Linux and macOS:** every generation has its own **reaper**: a small,
+  separate program that is the child's parent (the child leads its own process
+  group), the owner-death watchdog, and the **only** process that signals the
+  tree. Every signal goes through a guard anchored at the reaper that refuses
+  PID 1 and below (so `kill(-1)` / `kill(0)` are unreachable), the reaper
+  itself, its parent and every ancestor recorded when it started (the owner and
+  the owner's ancestors), any process not proven — at signalling time, by
+  re-reading parent links, each no younger than its child, up to the
+  still-identical reaper — to descend from the reaper, and any process whose
+  start time changed; on Linux the target is pinned with a `pidfd` before the
+  checks and signalled through it. A process-group signal is allowed only for
+  the group of the reaper's own unreaped child (the root), so its PGID cannot
+  have been recycled. The owner never signals a process of the tree.
+  Termination stops (`SIGSTOP`) every descendant of the reaper pass by pass, so
+  nothing forks past the walk, then kills them, every member recorded before a
+  graceful shutdown request (a root that exits on request orphans them), and
+  the root's group. The reaper then tries, for at most 2 s, to **prove** the
+  tree dead — the root, every process the walk signalled and every remembered
+  member have exited, a complete walk finds no live descendant (anything it
+  finds is killed again), and a cgroup, if any, holds no live process — and
+  answers the kill as confirmed only then; otherwise it answers "unconfirmed"
+  and keeps trying when the generation is retired. The walk's buffers start at
+  32 768 processes and grow with fallible allocation (the reaper is a fresh,
+  single-threaded program, so allocating there is safe); a listing it cannot
+  complete — a buffer that cannot grow, a process whose state cannot be read, or
+  a `/proc` mounted `hidepid` (a hardened host's `hidepid=2`, a systemd
+  `ProtectProc=invisible`), which hides from the owner even processes it may
+  still signal (a set-user-ID helper, a non-dumpable `ssh-agent`-style process)
+  — is partial, and a partial walk proves nothing, so on a host with more
+  processes than the reaper's memory allows, or behind a restricted `/proc`, a
+  kill is never confirmed and a retirement is reported clean only by the
+  subreaper's "no child left" proof (below), never through the `/proc` view,
+  rather than silently skipping members.
+  When an owner's `PluginHost` drop returns, its trees are dead — or a tree
+  the reaper could not prove dead was reported (`kill-unconfirmed` telemetry
+  and a `warn` trace). Then, by containment:
+  - **Linux with a writable cgroup v2 (`LinuxCgroup`):** the root also joins
+    a fresh cgroup below the owner's own cgroup before it executes, so every
+    descendant stays in it; termination also writes `cgroup.kill` (kernels
+    5.14+; the walk alone on older kernels) — only for a plugin cgroup directly
+    below the reaper's own, never the owner's cgroup or an ancestor — so even a
+    member that does not descend from the plugin dies, and retirement removes
+    the emptied cgroup. A join refused for good (no delegation) falls back
+    for that owner; a cgroup that cannot be created or joined for a passing
+    reason (no descriptor or memory left) fails that launch transiently
+    instead of weakening its containment. `LinuxCgroupUse::Never` opts out.
+  - **Linux without one (`LinuxSubreaper`):** the reaper is a child subreaper
+    (`PR_SET_CHILD_SUBREAPER`, unprivileged since Linux 3.4), so a descendant
+    that loses its parent — a double fork, a `setsid()` escapee, a root that
+    exited first — is reparented to the reaper instead of `init`. The reaper
+    kills such escapees **directly as its own children**, through a `pidfd`
+    pinned after the kernel confirms the target is the caller's own live child
+    (`/proc/self/task/*/children`, or a bounded PID-space sweep via
+    `waitid(P_PID, …, WNOWAIT)` where that file is absent), so even an escapee
+    that a `hidepid` `/proc` hides from the walk is still found and killed; its
+    descendants become the reaper's children as they reparent in turn. Having
+    **no child left** is what proves the tree dead here, independent of the
+    `/proc` view, which is why a retirement can be reported clean behind a
+    restricted `/proc` even though the walk's listing cannot be. Still out of
+    reach (never reported dead — the kill stays unconfirmed): a hidden process
+    whose parent is still alive and so has not been orphaned to the reaper.
+    This is the common case of a foreground owner started from a login shell,
+    whose cgroup (`session-N.scope`) is root-owned.
+  - **macOS (`ProcessGroupAndDescendants`):** there is no subreaper. The walk
+    reads every process's parent, start time and state — another user's too,
+    such as a set-user-ID helper or a command run through `sudo`:
+    `proc_pidinfo(PROC_PIDTBSDINFO)` serves only the caller's own effective
+    uid, so a process it refuses is read through `sysctl(KERN_PROC_PID)`,
+    which XNU serves for every user (what `ps` relies on) from the same
+    `p_start` / `p_ppid` / `p_stat` fields, so the (PID, start time) identity
+    is the same either way. Such a process is a visible tree member: it is
+    signalled, remembered, and must have exited before a kill is confirmed,
+    so one this user may not signal (a `sudo` command) keeps the kill
+    unconfirmed and the retirement unclean. A process the kernel refuses to
+    describe even through `sysctl` (a sandbox or other MAC policy) makes the
+    listing partial, as on Linux: without a subreaper, a hidden member that
+    the kill orphans is reparented to `launchd`, where nothing below the
+    reaper could vouch for it. **Not covered:** a descendant that both left
+    the process group and lost every parent between it and the root before
+    the tree was killed (a double fork, or a root that exited by itself
+    first). It is reparented to `launchd` and can no longer be attributed to
+    the child; macOS offers no unprivileged kernel mechanism to contain it.
+
+**The reaper is a separate program, not a fork of the owner.** A fork that
+never executes keeps a copy-on-write image of the owner: every page the owner
+writes later is duplicated into it, so a daemon would pay up to its own
+resident size once per live plugin generation, and the reaper would share the
+owner's out-of-memory score. The owner therefore starts each reaper with
+`posix_spawn` (no Rust code runs between the fork and the `exec`), handing it a
+fixed descriptor layout; the reaper answers with a hello (protocol version and
+magic), receives the launch plan over its control socket and forks the root.
+The launch plan's wire version **is** that hello protocol version (not a
+number of its own) and the reserved `argv[1]` carries it too, so any
+wire-format change must bump the protocol: an incompatible reaper is always
+caught at the hello as another protocol version (persistent) and can never be
+misread as a transient malformed plan. The plan carries the whole child
+environment; its `Debug` redacts the values (keys only), as every public plan
+type does.
+Its memory is a few hundred KiB of its own whatever the owner's size, which
+also gives it the lowest `oom_score` of owner, reaper and plugin (an
+unprivileged process cannot lower its `oom_score_adj` below the inherited
+value, so that is the lever there is; the plugin's own score is left alone).
+The program is, by default, **the owner's own executable**
+(`ReaperExecutable::CurrentExe`; `/proc/self/exe` on Linux, so a replaced or
+deleted binary still runs the owner's very image), so the `ah` binary needs no
+second shipped artifact, installer entry or Nix output. **Contract:** every
+executable that embeds a `PluginHost` on Linux or macOS calls
+`ah_plugin_host::reaper::main_if_requested()` first thing in `main`, before it
+starts threads, parses arguments or builds a runtime; a process started with
+the reserved `argv[1]` (`--ah-plugin-host-reaper-v1`) then serves as a reaper
+and never returns. A missing hook fails loudly at launch: an owner that never
+called it, a reaper executable that does not answer the hello (no hook,
+another protocol version) or cannot be executed, halts the child at once with
+the persistent `containment-unavailable` condition (nothing runs). An owner
+that cannot install the hook itself (a test harness, whose `main` is
+`libtest`'s) names another executable that has it with
+`ReaperExecutable::Path`; it is trusted like the owner itself. On Windows
+there is no reaper and the hook does nothing.
+
+**macOS runs the owner's executable by path.** It has no name for a running
+image (Linux uses `/proc/self/exe`), so an upgrade that replaces or removes
+the binary under a long-running owner changes what `CurrentExe` runs. The hook
+records the identity of the file at start-up, and a launch whose reaper fails
+while the path no longer names that file reports the upgrade: a path that
+cannot be executed (removed, or still being written) fails the launch
+transiently, naming the upgrade, and is retried; a replacement that does not
+answer as this owner's reaper (another reaper protocol version) halts the
+child with `containment-unavailable` and a diagnostic to restart the owner (or
+restore the executable and reset the circuit); a replacement that still
+answers is simply used.
+
+**`/proc` must be the owner's own (Linux).** `pidfd_open` and `kill` name
+processes in the caller's PID namespace, while every proof of descent reads
+`/proc/<pid>`, which names processes in the namespace of whoever mounted
+`/proc`. Under `unshare --pid` without `--mount-proc`, or `bwrap
+--unshare-pid` with the host's `/proc`, the process checked would not be the
+process signalled. So the owner (before launching), the reaper (before
+forking the root) and every guard (before arming) require `/proc/self/status`
+to list exactly one namespace PID (`NSpid`), equal to `getpid()`, and
+`/proc/self` to name it; otherwise the launch fails with the persistent
+`containment-unavailable` condition and nothing is executed or signalled. There
+is no fallback mode: such an owner runs no plugin until it is given its own
+`/proc`. A `/proc/self/status` that exists but cannot be read (no descriptor or
+memory left) decides nothing: that launch is a transient spawn failure,
+retried, never taken for a foreign `/proc`.
+
+On every unix the reaper observes the root's exit without reaping it, and
+reaps it only after the tree was killed, so its PID/PGID cannot be recycled
+while the tree is still addressed. Owner death on unix (`SIGKILL` runs no
+destructors) is covered by the same reaper: it holds one end of a socket whose
+other end only the owner holds, plus the owner's ends of the child's stdio (so
+the child cannot notice the owner's death and exit before the reaper acts). It
+blocks every signal and leaves the owner's session. End-of-file on the socket —
+the owner retiring the generation, or dying — makes it kill the tree, reap every
+process of it, remove the cgroup, report and exit. It is not in the data path:
+the child's stdio connects child and owner directly.
+
+**Reaper death** (the OOM killer, a crash, an administrator, or a same-user
+process killing it) is noticed by the owner at once — end-of-file on the
+reaper's event pipe, which only the reaper holds — and failed over as far as
+the OS allows:
+
+| Containment      | When the reaper dies                                                                                                                                                                                                                                                      |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `LinuxCgroup`    | The root dies with it (`PR_SET_PDEATHSIG(SIGKILL)`, set before it executes, unless it lost it — see below); the owner writes `cgroup.kill` (5.14+), which kills every member, the root included, and removes the emptied cgroup: the whole tree dies.                     |
+| `LinuxSubreaper` | The root dies with it (`PR_SET_PDEATHSIG`) unless it lost its parent-death signal (below). **Not covered:** the root's descendants, reparented to `init` (or the nearest other subreaper) where nothing can prove them part of the tree; and a root that lost the signal. |
+| macOS            | **Not covered:** macOS has neither a parent-death signal nor cgroups; nothing is signalled.                                                                                                                                                                               |
+| `WindowsJob`     | No reaper (the kill-on-close Job holds the tree).                                                                                                                                                                                                                         |
+
+**The root's parent-death signal is not guaranteed.** The kernel clears it
+when the root executes a set-user-ID, set-group-ID or file-capability image
+(its credentials change), and the root may clear it itself with
+`prctl(PR_SET_PDEATHSIG, 0)`. No interface outside the root shows it (it is in
+no `/proc` file), so the reaper cannot detect a root that lost it; such a root
+survives its reaper's death unless a cgroup covers it.
+
+In every uncovered case the owner still ends the generation as a crash and
+closes the child's stdio, so a well-behaved plugin exits at end-of-file. If
+the owner and the reaper die together, only the root's parent-death signal
+(Linux) remains. Kernels before 5.14 have no `cgroup.kill`: there a dead
+reaper's cgroup members other than the root are not killed either.
+
+Linux `memory-max-bytes` is `RLIMIT_DATA` per process; macOS has no enforced
+memory limit (`memory_enforcement()` reports `NotEnforced`). Trees are killed —
+always before the child's stdio is closed — on graceful shutdown (after the
+adapter's shutdown request and `shutdown-grace-ms`), owner cancellation, owner
+drop, owner death, failed handshakes, crashes, protocol violations, hang and
+grace kills, and `stop_child`. The kill waits for its answer — on unix the
+reaper's (at most its 2 s proof bound, or the 5 s command timeout if it is
+stuck), on Windows the Job's termination (waited for, up to 5 s, because
+`TerminateJobObject` completes asynchronously) — so the host runs it on Tokio's
+blocking pool; only an owner's `Drop`, which cannot await, kills synchronously
+on the dropping thread. Teardown then confirms retirement before the phase
+leaves `Terminating`: on unix the reaper kills and reaps until it has no child
+left — with a child subreaper (Linux) that proves every descendant dead; on
+macOS a complete walk must also find none alive — and, with a cgroup, confirms
+the cgroup empty and removed (after a reaper's death, the owner's failover
+confirms it for a cgroup and cannot otherwise); on Windows the Job is empty.
+If that does not happen within 10 s the host reports the retirement as
+unconfirmed — a `warn` trace event and `retirement-unconfirmed` telemetry —
+instead of waiting forever.
+
+**CI coverage, honestly.** The foreign-`/proc` and `hidepid` containment tests
+run in the `sandbox-isolation` job (an ephemeral guest whose prerequisites
+verify unprivileged user, PID and mount namespaces); they fail rather than
+skip. They include the hidden-member end-to-end, which a single-uid user
+namespace can build: `hidepid` hides whatever the viewer may not `ptrace`, and
+the kernel refuses that for a non-dumpable process even to a viewer of its own
+uid without `CAP_SYS_PTRACE`. The test remounts its namespace's `/proc`
+`hidepid=ptraceable` (the mode without a `gid=` exemption), drops every
+capability (bounding set included, so the reaper it starts holds none), and
+has the real reaper kill a tree whose `setsid()` escapee made itself
+non-dumpable: the escapee must die — only the reaper's children path can reach
+it — the kill must be answered "unconfirmed", and the retirement reported
+clean only by the "no child left" proof. One gap remains: the `LinuxCgroup`
+containment's `cgroup.kill` / `cgroup.events` paths need a writable
+**delegated** cgroup; the namespace run is not pinned to one, so those
+assertions degrade to a log line without one and CI does not guarantee
+`LinuxCgroup` coverage (exercised in the campaign's WSL2 runs with both
+containments; see the milestone). macOS is compiled and clippy-checked, and
+its platform-neutral decisions (a hidden process makes a listing partial; the
+`sysctl` fallback; the `kinfo_proc` layout) are unit-tested on every unix
+host, but the suite has not yet run on macOS: the cross-user read through
+`sysctl(KERN_PROC_PID)` rests on XNU's sources, not on an observed run.
 
 ## Extension Points
 

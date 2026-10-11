@@ -1378,7 +1378,7 @@ description = "Shared agents integration branch with automatic promotion to dev.
 categories = ["practice"]
 provides   = ["branching-model"]      # exclusive slot (see Slots)
 conflicts  = []                       # other Extension names
-requires   = []                       # other Extension names
+depends_on = []                       # other Extension names
 
 [[options]]
 key  = "repository-class"
@@ -1445,11 +1445,27 @@ with:
 
 A new final step of [Enablement Resolution](#enablement-resolution), after the
 entitlement and disabled-state clamp of step 3, rejects two effective providers of an exclusive slot in one scope, and rejects a
-provider that does not declare the contract's options. `requires` and `conflicts`
-between named Extensions are checked at the same step. Each failure is a
+provider that does not declare the contract's options. `depends_on` and `conflicts`
+between named Extensions are checked at the same step: every Extension named in
+`depends_on` must also be effective in the scope, and none named in `conflicts`
+may be. The Extension-name list is `depends_on`, not `requires`, because
+`[requires]` is already the capability-facets table of the
+[superset manifest](#the-superset-manifest--one-workspace-add-on-unit). Each failure is a
 configuration error reported before session launch and explained with the
 origins of both enablement keys. Core code queries "the active provider of slot
 S" and never names an Extension.
+
+### Per-scope enable and disable
+
+`ah extensions enable <name>` and `ah extensions disable <name>` write
+`extensions.<name>.enabled = true` or `false` at a scope, and `--clear` removes the
+key there. Unlike `add` and `remove`, they install, verify and purge nothing and
+never touch the disabled state. `disable` is the only command that turns off a
+built-in that is enabled by default, because only an explicit `false` overrides
+the built-in's lowest-precedence default. Both refuse a key pinned at a
+higher-precedence scope, and both refuse a write that would make the final
+resolution step above fail. They are specified in
+[CLI → Extensions → Planned Changes: Enabled Practices](CLI/extensions.md#planned-changes-enabled-practices).
 
 ### `[[prompt_fragments]]`
 

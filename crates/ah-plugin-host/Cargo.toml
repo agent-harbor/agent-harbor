@@ -1,0 +1,77 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-plugin-host"
+description = "Reusable plugin-process supervisor: one contained child per (plugin, isolation scope) with strict NDJSON correlation, bounded I/O, deadlines, restart circuits and injected health"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Executable and plan digests. Blake3 is the digest the Extensions / Active
+# Proxy package manifests already pin executables with
+# (`specs/Extensions.md` §"Concrete Active Proxy package schema").
+blake3 = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = [
+  "io-util",
+  "macros",
+  "process",
+  "rt",
+  "sync",
+  "time",
+] }
+# `CancellationToken` for owner and per-request cancellation. Already in the
+# lockfile through ah-agents / ah-cli (0.7).
+tokio-util = { version = "0.7" }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# Parent-PID inspection proves no intermediate host service process exists.
+sysinfo = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
+
+# Test-only plugin child used by this crate's integration tests. It is a real
+# executable so the tests exercise the real process boundary hermetically on
+# every OS without Node.js. It is also the tests' reaper executable (its `main`
+# calls `ah_plugin_host::reaper::main_if_requested()` first). It is never
+# shipped or launched by product code.
+[[bin]]
+name = "ah-plugin-host-fixture"
+path = "src/bin/ah_plugin_host_fixture.rs"
+test = false
+doctest = false
+
+# Unix: the per-generation reaper (`posix_spawn` of the reaper executable, its
+# fork of the root, `execveat`, `waitid(WNOWAIT)` exit observation,
+# `PR_SET_CHILD_SUBREAPER` / `PR_SET_PDEATHSIG` on Linux), the guarded pidfd /
+# group signals, the allocation-free `/proc` (Linux) / libproc (macOS)
+# descendant walk and, on Linux, `RLIMIT_DATA` and cgroup v2 membership.
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+# Windows: every child is started suspended inside a private, anonymous,
+# kill-on-close Job Object by the workspace's audited launcher, so the whole
+# process tree dies with the Job (including on owner crash). `windows-sys`
+# supplies the share-mode constant for the verified-executable lock and
+# `RegisterWaitForSingleObject` for root-exit observation on the system
+# thread pool (same version and feature names as `ah-proc-contain`).
+[target.'cfg(windows)'.dependencies]
+ah-proc-contain = { workspace = true }
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
+] }
+
+# Windows tests read this process's working set (`GetProcessMemoryInfo`) to
+# prove abandoned requests do not accumulate; the feature is test-only.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.60", features = ["Win32_System_ProcessStatus"] }

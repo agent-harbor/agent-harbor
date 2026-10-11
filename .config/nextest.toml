@@ -601,6 +601,19 @@ filter = 'package(=ah-rest-server) & binary(=gw_operations) & test(=e2e_gw_opera
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# Plugin Framework X10's `ah-plugin-host` tests drive real plugin processes
+# (spawn, handshake, crash/restart cycles, process-tree kills, an owner killed
+# abruptly) and deliberately separate "how long a slow machine may take" from
+# the bounds they assert: their waits are generous slow-machine allowances
+# (`tests/support/mod.rs`: `SLOW` = 120 s, `TEST_BUDGET` = 420 s per test), so
+# an overloaded machine makes them slower, never wrong. A normal run of the
+# longest (the containment matrix) takes tens of seconds; the 60s default kill
+# would turn load back into failures. A hung test still fails, with its log,
+# inside its own budget.
+filter = 'package(=ah-plugin-host)'
+slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real
 # platform server, an auth proxy and a per-user daemon, then drive the wizard
 # through the device grant on a pty and wait for the machine to appear in the

@@ -66,8 +66,11 @@ category — the built-in set and any third-party practice — with:
 
 The view is a filtered presentation of the ordinary Extensions settings, not a
 separate store. The same Extension remains visible in the general Extensions list.
-The CLI equivalent is `ah extensions list --category practice` together with the
-existing `ah extensions enable|disable|options` commands.
+The CLI equivalent is `ah extensions list --category practice`, the
+`ah extensions enable|disable` commands that write one scope's enablement key, and
+the existing `ah extensions options` command. `list --category`, `enable` and
+`disable` are planned with this view; see
+[CLI → Extensions → Planned Changes: Enabled Practices](CLI/extensions.md#planned-changes-enabled-practices).
 
 ### Where the WebUI writes
 
@@ -86,7 +89,12 @@ declare the same exclusive **slot** (`provides = ["branching-model"]`).
 Enabling a second provider of an exclusive slot in a scope where another is
 already effective is a configuration conflict, reported at enablement resolution
 and before any session launch; the Practices view offers to switch rather than
-add. No provider for a slot is valid and means "no practice of this kind".
+add. A switch writes `enabled = true` for the new provider and `enabled = false`
+for the displaced provider at the same scope, in one write, so the displaced
+provider stays off there even when a lower-precedence scope or its built-in default
+enables it. A switch that needs a key pinned at a higher-precedence scope is
+refused with the pinning scope named. No provider for a slot is valid and means
+"no practice of this kind".
 
 ## How Subsystems Consume Practices
 
