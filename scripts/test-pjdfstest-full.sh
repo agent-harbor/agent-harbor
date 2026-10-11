@@ -70,8 +70,19 @@ mount_agentharborfs() {
   export RUST_BACKTRACE="${RUST_BACKTRACE:-1}"
   log "FUSE host log: $AGENTHARBORFS_FUSE_LOG_FILE"
   if [[ "$privileged" == "sudo" ]]; then
+    # CARGO_TARGET_DIR/CARGO_HOME must cross the sudo boundary explicitly.
+    # `sudo` resets the environment, so `dev-bin/just` no longer sees
+    # IN_NIX_SHELL and re-enters `nix develop`, and nix/devshell.nix then
+    # recomputes CARGO_TARGET_DIR as ${XDG_CACHE_HOME:-$HOME/.cache}/... with
+    # HOME=/root. The privileged mount went looking for
+    # /root/.cache/ah/cargo-target/<id>/debug/agentharborfs-fuse-host, which
+    # nothing ever builds, and died with "No such file or directory". The
+    # devshell honours an inherited value, so forwarding it is enough; it also
+    # stops these sudo paths creating root-owned dirs under /root/.cache.
     sudo env AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_LOG_FILE="$AGENTHARBORFS_FUSE_LOG_FILE" \
       AGENTHARBORFS_FUSE_PRIVILEGED=1 AGENTHARBORFS_FUSE_SKIP_AUTO_CHOWN=1 \
+      CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}" \
+      CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
       just mount-fuse "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
   else
     AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_SKIP_AUTO_CHOWN=1 \
@@ -87,7 +98,9 @@ unmount_agentharborfs() {
   local privileged="$1"
   if mountpoint -q "$MOUNTPOINT" 2>/dev/null; then
     if [[ "$privileged" == "sudo" ]]; then
-      sudo just umount-fuse "$MOUNTPOINT" >>"$LOG_FILE" 2>&1 || true
+      sudo env CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}" \
+        CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
+        just umount-fuse "$MOUNTPOINT" >>"$LOG_FILE" 2>&1 || true
     else
       just umount-fuse "$MOUNTPOINT" >>"$LOG_FILE" 2>&1 || true
     fi
