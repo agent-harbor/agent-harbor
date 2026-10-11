@@ -958,6 +958,16 @@ carrying it in configuration. Secrets are excluded from the reform's virtual
 files by design — the vault, not the `ah-db://` / `ah-lib://` file-reference
 store, is the only source for secret material.
 
+☐ **Planned: `duration`.** [Practice Extension Points](#planned-changes-practice-extension-points)
+adds a sixth type for options that set an interval, such as
+`agents-branch-workflow`'s `promotion-check-interval`. Its value and its
+`default` are strings in the configuration duration syntax (`45s`, `30m`, `2h`,
+`1d`; a bare number is seconds), as for
+[`notifications.slow-threshold`](Configuration.md#notifications-section). A malformed
+`default` is rejected at install-time validation and a malformed value when it is
+written; `${options.<key>}` interpolates the string as written. The schema-driven
+forms validate it as they validate `int`.
+
 ## Per-Role & Sub-Agent Extensions
 
 A **role** carries its own Extension set, unioned with (and overridable
@@ -1500,6 +1510,11 @@ in every instantiation `scope` where the Extension is effective and the optional
 and the target (`workflow` or a task template) accept `${options.*}`
 interpolation; changing an option updates the materialized task in place.
 `on_retire` chooses what happens to an in-flight run when the schedule is retired.
+`every` takes a duration in the [`duration` option syntax](#options--schema-driven-dialogs),
+converted at materialization to the scheduler's ISO 8601
+[interval trigger](Scheduled-Tasks.md#interval-syntax); a value that is not a
+whole number of minutes, at least one, fails reconciliation for that part, as the
+scheduler fires at one-minute precision.
 A `workflow` target materializes as the scheduler's `workflow` target and a task
 template as its `task` target
 ([Scheduled Tasks → Planned Changes](Scheduled-Tasks.md#planned-changes-extension-owned-schedules));

@@ -81,6 +81,7 @@
     - [ ] Add the final enablement-resolution step: exclusive-slot, contract, =depends_on= and =conflicts= checks, explained with every involved key's origin.
     - [ ] Resolve built-in Extensions from =ah-lib://extensions/<name>= through the overlay chain, installed by default, contributing their default enablement as the lowest-precedence value.
     - [ ] Expose "active provider of slot S" and its options to core code; add =ah extensions list --category=.
+    - [ ] Add the =duration= option type (=OptionType= has =string=, =bool=, =int=, =enum= and =secret-ref= today) with the configuration duration syntax (=45s=, =30m=, =2h=, =1d=; a bare number is seconds): a malformed =default= fails install-time validation, a malformed value is refused when written, and =${options.<key>}= interpolates the string as written (Extensions.md, Options & Schema-Driven Dialogs).
     - [ ] Rename the =extras= configuration fragment and its =extras.<name>.*= keys to =extensions= (=crates/ah-extensions/src/fragment.rs=), migrating stored fragments. Extensions M2 renames only the file-scope =[extensions]= section; no Extensions milestone renames the fragment.
     - [ ] Select the database repository layer when resolving a session's configuration, so a repository-scope enablement reaches the session. Today only the Extensions defaults endpoint selects it (=DbLayerSelectors= in =crates/ah-rest-server/src/config.rs=); WA1 wires the workspace layer.
     - [ ] Add =ah extensions enable|disable <name> [--scope] [--clear]=, which write or clear only =extensions.<name>.enabled= at one scope, refuse pinned keys naming the pinning scope, and refuse writes that fail enablement resolution (today =add= and =remove= edit only the file-scope =[extras] default= list).
@@ -97,6 +98,9 @@
       status: pending
     - test_name: e2e_practices_depends_on_and_conflicts
       description: A missing =depends_on= Extension and a present conflicting Extension are rejected at resolution with origins; a manifest whose =[requires]= facets table sits beside =depends_on= still parses.
+      status: pending
+    - test_name: e2e_practices_duration_option_validated
+      description: A fixture manifest declaring a =duration= option with default =30m= installs; one with default =30x= is rejected at install-time validation naming the option; =ah extensions options <name> --set <key>=2h= is written and =--set <key>=soon= is refused, leaving the scope file unchanged.
       status: pending
     - test_name: e2e_practices_cli_enable_disable_scopes
       description: The real CLI over scoped config enables and disables a practice per scope, turns off a default-enabled built-in with an explicit =false=, restores inheritance with =--clear=, and refuses a pinned key and a second exclusive-slot provider, naming origins.
@@ -185,7 +189,7 @@
 
 *** Deliverables
     - [ ] Extract spec-driven-development guidance from the base and role prompts into the =spec-driven-development= built-in, enabled by default: spec authority and spec-first changes, specs as target reality, spec and milestone separation, greppable milestone IDs, the research → spec → plan workflow, and the =Spec-Driven-Development.md= reference. The milestone closure gate (=ah milestone check= / =complete=, never hand-edit =:status:=) is a workflow protocol rule and stays in the base prompts. In the same change, update =specs/ah-lib/ah-lib-file-inventory.md=: its rows for =AH-full-system-prompt.md= and =roles/implementation/= describe those prompts as enforcing or following Spec-Driven Development, which stops being true when the guidance moves into the practice.
-    - [ ] Author =feature-branches= and =agents-branch-workflow= (options, fragments, landing-branch defaults) and =reprobuild=. The promotion schedule declaration is added in EP9, with the workflow it runs, because =[[schedules]]= parsing arrives in EP5.
+    - [ ] Author =feature-branches= and =agents-branch-workflow= (options, including =promotion-check-interval= as EP1's =duration= type with default =30m=, fragments, landing-branch defaults) and =reprobuild=. The promotion schedule declaration is added in EP9, with the workflow it runs, because =[[schedules]]= parsing arrives in EP5.
     - [ ] Commit a pinned snapshot of =policies/branching-policy.md= and =policies/how-to-promote-agents-to-dev.md= from metacraft-dev-guidelines =latest= under =fixtures/metacraft-branching-policy/=, with a =SOURCE.toml= recording repository URL, branch, commit and a SHA-256 per file. Add a =just refresh-branching-policy-snapshot [<checkout>]= recipe (default =../metacraft-dev-guidelines=) that refuses a dirty or non-=latest= checkout, copies both files and rewrites =SOURCE.toml=. The agents-branch-workflow rules are hand-written and tested against the snapshot, which needs no sibling checkout in CI.
 
 *** Verification
@@ -221,7 +225,7 @@
 
 *** Deliverables
     - [ ] Scheduler: nullable owner key =(tenant, extension, part kind, part id, instantiation scope)= (part kind =schedule=), workspace and repository scope, upsert by owner, retirement with revival (=retired_at=, distinct from the =Disabled= soft-delete status), fire-time effectiveness check, =on_retire=.
-    - [ ] Add the =[[schedules]]= part with =${options.*}= interpolation and an optional =when= guard.
+    - [ ] Add the =[[schedules]]= part with =${options.*}= interpolation and an optional =when= guard. =every= takes a duration in EP1's =duration= syntax, converted at materialization to the scheduler's ISO 8601 interval trigger; a value that is not a whole number of minutes, at least one, fails reconciliation for that part.
     - [ ] Add the =workflow= variant to =ScheduledTaskSpec= (today =Task= and =DelegatedAgentInbound=) and its dispatch: a fire creates one workflow task, labelled with the workflow and the owner key, that runs the referenced ah-lib workflow on the Generalized Workflow Engine in a server-managed working copy of the scope's repository, with the owner key, scope and resolved options as JSON input. No server-side runner for the engine exists (=ah exec= runs it only in the client, editing the caller's checkout in place), so this milestone adds one that reuses the engine and =workflow_task_request='s task shape with a server-managed working copy instead of =in_place=. Map a template's =workflow= target to it and a task template to =Task= with the scope's workspace and repository; resolve the reference through the overlay chain at materialization and fail reconciliation for that part, visibly, when it does not resolve.
     - [ ] Fire owned schedules as the Extension's execution principal =extension:<name>= (Server-Initiated-Workflows.md, Authority): no organization role, launches confined to the owned resource's workspace and repository, acting in the team that owns that workspace, the Extension's effective capability envelope, the default task profile and budget. The dispatcher's host bearer token is not the task's identity; the task records the principal, owner key and enablement origin.
     - [ ] Reconciler as a pure desired-set function plus an applier per part kind, keyed by the full owner key and generic over part kind so EP11 adds the persistent-agent applier without changing it; run on fragment writes and reloads, Extension install/update/removal, server deletion of a workspace (WA1), startup and a periodic sweep. Owned rows whose workspace no longer exists are retired.
@@ -257,6 +261,9 @@
       status: pending
     - test_name: e2e_practices_schedule_two_servers_no_duplicates
       description: Postgres-gated; two servers reconciling concurrently produce exactly one owned row per key.
+      status: pending
+    - test_name: e2e_practices_schedule_every_from_duration_option
+      description: A fixture schedule with =every = "${options.interval}"= materializes as an interval trigger of =PT30M= for =30m=; setting the option to =2h= updates the same row to =PT2H=; =90s= fails reconciliation for that part with a visible error naming the part and the option.
       status: pending
     - test_name: e2e_practices_schedule_workflow_target_runs_workflow
       description: A fixture Extension in an ah-lib overlay declares a schedule whose =workflow= names a fixture workflow that writes its JSON input to a file. With an injected clock past the fire and no =ah exec= client running, the real server creates one workflow task labelled with the workflow and owner key, and the file holds the owner key, the repository scope and the resolved option values. Setting an option so the =when= guard is false retires the row; a reference that does not resolve leaves no row and reports the part's error.

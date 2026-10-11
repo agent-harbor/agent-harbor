@@ -97,17 +97,17 @@ the operator's primary workspace, with no AMPA adapters involved.
 
 ## Relationship to existing systems
 
-| Existing system                                                                 | How Scheduled Tasks use it                                                                                                                                                                                                                                |
-| ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [CLI § ah task create](CLI.md#ah-task-create)                                   | The Scheduled Task's `task_spec` carries the same field shape that `ah task create` accepts on the command line. The scheduler shells out to the equivalent REST endpoint on fire.                                                                        |
-| [REST § POST /api/v1/tasks](REST-Service/API.md)                                | Every scheduled run posts to the regular task-creation endpoint. The returned `task_id` is recorded on the run row.                                                                                                                                       |
-| [Delegated-Agent-Layer](Delegated-Agent-Layer.md)                               | A scheduled task can target a `delegated_agent_id` to make its run go through a delegated-agent session (workspace template, tool allowlist, draft approval). The Delegated Agent owns content + scope; the Scheduled Task owns the cadence + the prompt. |
-| [Manager-Agent](Manager-Agent.md)                                               | Owns scheduled tasks (CRUD via REST + manager-tool surface). Authors schedule specs conversationally.                                                                                                                                                     |
-| [Notification-Routing](Notification-Routing.md)                                 | Schedule-misfire alerts, "scheduled task is stuck" notifications, and run-failure reports publish through Notification Routing.                                                                                                                           |
-| [Sandbox-Profiles](Sandbox-Profiles.md), [Workspaces](Workspaces.md)            | The launched task uses the regular sandbox + workspace primitives. The Scheduled Task only stores references / overrides.                                                                                                                                 |
-| [Executor-Enrollment § 6.8](Executor-Enrollment.md#68-capability-advertisement) | When a run fires, executor placement uses the same matcher. If no executor matches the task's `required_executor_features`, the run is recorded as failed with the structured `NoMatchingExecutor` reason.                                                |
-| [Configuration](Configuration.md)                                               | Schedule-related defaults (default timezone, default jitter cap, default history retention) live in the standard layered config.                                                                                                                          |
-| [Long-Horizon-Task-Execution](Long-Horizon-Task-Execution.md)                   | A scheduled run that itself spawns a long-horizon manager-agent task uses Long-Horizon machinery downstream unchanged.                                                                                                                                    |
+| Existing system                                                                 | How Scheduled Tasks use it                                                                                                                                                                                                                                                     |
+| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [CLI § ah task create](CLI.md#ah-task-create)                                   | A `task` target's payload carries the same field shape that `ah task create` accepts on the command line. The scheduler posts it to the equivalent REST endpoint on fire.                                                                                                      |
+| [REST § POST /api/v1/tasks](REST-Service/API.md)                                | Every scheduled run posts to the regular task-creation endpoint. The returned `task_id` is recorded on the run row.                                                                                                                                                            |
+| [Delegated-Agent-Layer](Delegated-Agent-Layer.md)                               | A scheduled task's `delegated_agent_inbound` target names an `agent_id` to make its run go through a delegated-agent session (workspace template, tool allowlist, draft approval). The Delegated Agent owns content + scope; the Scheduled Task owns the cadence + the prompt. |
+| [Manager-Agent](Manager-Agent.md)                                               | Owns scheduled tasks (CRUD via REST + manager-tool surface). Authors schedule specs conversationally.                                                                                                                                                                          |
+| [Notification-Routing](Notification-Routing.md)                                 | Schedule-misfire alerts, "scheduled task is stuck" notifications, and run-failure reports publish through Notification Routing.                                                                                                                                                |
+| [Sandbox-Profiles](Sandbox-Profiles.md), [Workspaces](Workspaces.md)            | The launched task uses the regular sandbox + workspace primitives. The Scheduled Task only stores references / overrides.                                                                                                                                                      |
+| [Executor-Enrollment § 6.8](Executor-Enrollment.md#68-capability-advertisement) | When a run fires, executor placement uses the same matcher. If no executor matches the task's `required_executor_features`, the run is recorded as failed with the structured `NoMatchingExecutor` reason.                                                                     |
+| [Configuration](Configuration.md)                                               | Schedule-related defaults (default timezone, default jitter cap, default history retention) live in the standard layered config.                                                                                                                                               |
+| [Long-Horizon-Task-Execution](Long-Horizon-Task-Execution.md)                   | A scheduled run that itself spawns a long-horizon manager-agent task uses Long-Horizon machinery downstream unchanged.                                                                                                                                                         |
 
 ## Architecture
 
@@ -126,7 +126,7 @@ the operator's primary workspace, with no AMPA adapters involved.
 │  Scheduled Task Configuration (DB)                                   │
 │                                                                       │
 │   schedule:  cron | interval | rrule + timezone + jitter             │
-│   task_spec: full ah-task parameter set                              │
+│   target: task payload | delegated-agent inbound                     │
 │   concurrency_policy: Allow | Forbid | Replace                       │
 │   misfire_policy: RunOnce | RunAll (catch_up_window_secs)            │
 │   history retention: max_completed_runs, max_failed_runs             │
@@ -143,7 +143,7 @@ the operator's primary workspace, with no AMPA adapters involved.
 │   - On fire:                                                          │
 │      a. Apply concurrency_policy against in-flight runs.              │
 │      b. Insert scheduled_task_runs row (state = Provisioning).        │
-│      c. POST /api/v1/tasks with task_spec → returns task_id.          │
+│      c. POST /api/v1/tasks with the task payload → returns task_id.   │
 │      d. Update run row with task_id (state = Running).                │
 │      e. Recompute next_fire_at; sleep.                                │
 │   - On host startup:                                                  │
@@ -359,44 +359,57 @@ underlying task records (which the regular task-pipeline owns) are
 governed by the regular task-record retention policy and are
 **not** deleted by the scheduled-task reaper.
 
-## Task spec (the reused union)
+## Task spec (the target union)
 
-A Scheduled Task's `task_spec` is the same shape as the
-`ah task create` arguments documented in
-[CLI § ah task](CLI.md#ah-task-1) — i.e. every option that controls
-**how a task runs** is reusable:
+What a fire does is the scheduled task's `target`, the Rust type
+`ScheduledTaskSpec` (`crates/ah-domain-types/src/scheduled_task.rs`). It is a
+tagged union, serialized with a snake_case `kind` tag, so a target names one
+kind of work rather than carrying the union of every field:
 
 ```rust
-pub struct ScheduledTaskSpec {
-    /// REQUIRED. The prompt body that the launched task will run with.
-    pub prompt: String,
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScheduledTaskSpec {
+    /// `"kind": "task"`. The fire posts `task_payload_json` to
+    /// `POST /api/v1/tasks`. The payload is that endpoint's request body —
+    /// the same fields `ah task create` accepts (prompt, workspace, repository,
+    /// agents, sandbox, working-copy mode, delivery, labels, …) — and the
+    /// scheduler stores it as opaque JSON; the task endpoint validates it.
+    Task {
+        task_payload_json: serde_json::Value,
+    },
 
-    /// Optional reference to a delegated-agent configuration. When set,
-    /// the launched task's runtime is the delegated-agent session machinery,
-    /// not the regular task pipeline.
-    pub delegated_agent_id: Option<DelegatedAgentId>,
-
-    /// Required when delegated_agent_id is None: the regular task fields.
-    pub workspace_id: Option<WorkspaceId>,
-    pub repo: Option<String>,
-    pub branch: Option<String>,
-    pub agents: Vec<AgentSelector>,      // matches --agent multi-flag semantics
-    pub sandbox_profile_id: Option<SandboxProfileId>,
-    pub working_copy_mode: Option<WorkingCopyMode>,
-    pub fs_snapshots: Option<FsSnapshotsMode>,
-    pub delivery: Option<DeliveryMode>,
-    pub target_branch: Option<String>,
-    pub labels: HashMap<String, String>,
-    pub timeout_secs: Option<u32>,
-    pub fleet: Option<String>,
-
-    /// Free-form extras that the executor / agent honors (env vars, tool toggles).
-    pub extras: serde_json::Value,
+    /// `"kind": "delegated_agent_inbound"`. The fire delivers a synthetic
+    /// inbound message to a delegated agent on the configured `scope_key`,
+    /// which runs it through the delegated-agent session machinery
+    /// (workspace template, tool allowlist, draft approval).
+    DelegatedAgentInbound {
+        agent_id: DelegatedAgentId,
+        scope_key: String,
+        inbound_payload_json: serde_json::Value,
+    },
 }
 ```
 
-The host validates this on create: at least one of `delegated_agent_id`
-or (`workspace_id` + `agents`) must be present.
+A `task` fire records the created task on the run row (`target_task_id`); a
+`delegated_agent_inbound` fire records the session it reached
+(`target_session_id`). The one-off `override_prompt` of
+[`trigger`](#lifecycle-controls) replaces `task_payload_json.prompt`.
+
+☐ **Planned: `workflow`.** [Extension-owned schedules](#planned-changes-extension-owned-schedules)
+add a third variant, which does not exist in the code yet:
+
+```rust
+    /// `"kind": "workflow"` (planned). The fire creates one workflow task that
+    /// runs `workflow_ref` on the Generalized Workflow Engine in a
+    /// server-managed working copy of `repository` in `workspace_id`, with
+    /// `input_json` (owner key, scope and resolved options) as its input.
+    Workflow {
+        workflow_ref: String,          // ah-lib reference, resolved at materialization
+        workspace_id: WorkspaceId,
+        repository: Option<String>,    // canonical repository; None for workspace scope
+        input_json: serde_json::Value,
+    },
+```
 
 ## REST API surface
 
@@ -426,10 +439,13 @@ DELETE /api/v1/scheduled-tasks/{id}                  soft delete (status=Disable
     "jitter_secs": 60,
     "natural_language_hint": "every hour"
   },
-  "task_spec": {
-    "prompt": "Review tweets posted in the last hour with the configured hashtag and reply per the marketing AGENTS.md.",
-    "delegated_agent_id": "<da-marketing-id>",
-    "labels": { "channel": "marketing" }
+  "target": {
+    "kind": "delegated_agent_inbound",
+    "agent_id": "<da-marketing-id>",
+    "scope_key": "hashtag:#dev",
+    "inbound_payload_json": {
+      "text": "Review tweets posted in the last hour with the configured hashtag and reply per the marketing AGENTS.md."
+    }
   },
   "concurrency_policy": "Forbid",
   "misfire_policy": { "RunOnce": {} },
@@ -456,7 +472,7 @@ POST   /api/v1/scheduled-tasks/{id}/trigger              body: { "override_promp
 - `trigger` — fires immediately, regardless of schedule. Subject to
   the same `concurrency_policy`. An optional `override_prompt` lets
   the operator run the schedule once with a one-off prompt without
-  editing the stored `task_spec`.
+  editing the stored `target`.
 
 ### Run history
 
@@ -532,8 +548,8 @@ CREATE TABLE scheduled_tasks (
     -- Schedule (stored as JSON blob; the Rust type ScheduleSpec).
     schedule_jsonb           BLOB NOT NULL,
 
-    -- Full task spec (stored as JSON blob; the Rust type ScheduledTaskSpec).
-    task_spec_jsonb          BLOB NOT NULL,
+    -- Target (stored as JSON blob; the Rust type ScheduledTaskSpec).
+    target_spec_jsonb        BLOB NOT NULL,
 
     concurrency_policy       TEXT NOT NULL,                       -- Allow | Forbid | Replace
     misfire_policy_jsonb     BLOB NOT NULL,                       -- RunOnce | RunAll { catch_up_window_secs }
@@ -688,10 +704,13 @@ ah scheduled-task runs <ID> [--state running|...] [--since <TS>] [--limit <N>]
     "jitter_secs": 60,
     "natural_language_hint": "every hour"
   },
-  "task_spec": {
-    "prompt": "Review tweets posted in the last hour with the configured hashtag and reply per the marketing AGENTS.md.",
-    "delegated_agent_id": "<acme-mastodon-growth-id>",
-    "labels": { "channel": "marketing" }
+  "target": {
+    "kind": "delegated_agent_inbound",
+    "agent_id": "<acme-mastodon-growth-id>",
+    "scope_key": "hashtag:#dev",
+    "inbound_payload_json": {
+      "text": "Review tweets posted in the last hour with the configured hashtag and reply per the marketing AGENTS.md."
+    }
   },
   "concurrency_policy": "Forbid",
   "misfire_policy": { "RunOnce": {} },
@@ -721,13 +740,16 @@ F-phase machinery.
     "jitter_secs": 0,
     "natural_language_hint": "every weekday at 9am Berlin time"
   },
-  "task_spec": {
-    "prompt": "Summarize yesterday's product news from the configured RSS feeds and post a Markdown digest to the operator's chat channel.",
-    "workspace_id": "<ops-workspace-id>",
-    "agents": [{ "kind": "claude", "model": "sonnet" }],
-    "sandbox_profile_id": "<ops-readonly-sandbox-id>",
-    "delivery": "patch",
-    "labels": { "channel": "research" }
+  "target": {
+    "kind": "task",
+    "task_payload_json": {
+      "prompt": "Summarize yesterday's product news from the configured RSS feeds and post a Markdown digest to the operator's chat channel.",
+      "workspace_id": "<ops-workspace-id>",
+      "agents": [{ "kind": "claude", "model": "sonnet" }],
+      "sandbox_profile_id": "<ops-readonly-sandbox-id>",
+      "delivery": "patch",
+      "labels": { "channel": "research" }
+    }
   },
   "concurrency_policy": "Allow",
   "misfire_policy": { "RunAll": { "catch_up_window_secs": 21600 } }
@@ -750,12 +772,15 @@ next day's 09:00 fire.
     "jitter_secs": 300,
     "natural_language_hint": "every 2 hours"
   },
-  "task_spec": {
-    "prompt": "Visit the configured competitor URLs; surface relevant headlines for the operator's review queue.",
-    "workspace_id": "<research-workspace-id>",
-    "agents": [{ "kind": "claude", "model": "sonnet" }],
-    "sandbox_profile_id": "<research-browser-sandbox-id>",
-    "labels": { "channel": "research" }
+  "target": {
+    "kind": "task",
+    "task_payload_json": {
+      "prompt": "Visit the configured competitor URLs; surface relevant headlines for the operator's review queue.",
+      "workspace_id": "<research-workspace-id>",
+      "agents": [{ "kind": "claude", "model": "sonnet" }],
+      "sandbox_profile_id": "<research-browser-sandbox-id>",
+      "labels": { "channel": "research" }
+    }
   },
   "concurrency_policy": "Replace",
   "misfire_policy": { "RunOnce": {} }
