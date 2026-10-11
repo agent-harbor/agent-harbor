@@ -44,6 +44,7 @@ pub mod autostart;
 mod mentions;
 pub mod tray;
 pub mod tray_activity;
+pub mod tray_feedback;
 mod view_model;
 
 pub use ah_core::resident::autostart::{AutostartPlatform, AutostartSpec, SYSTEM_COMMAND_RUNNER};
@@ -2082,8 +2083,17 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     // The animated icon follows the daemon's activity feed while the daemon
     // runs; Tier 1 never starts it for the tray.
     let _activity_feed =
-        activity_feed::spawn_activity_feed(tier1_daemon_pid_file_path(), tray_update_tx)
+        activity_feed::spawn_activity_feed(tier1_daemon_pid_file_path(), tray_update_tx.clone())
             .context("failed to start the tray activity feed")?;
+    // Feedback requests delivered to the tray channel: listed in the menu and
+    // announced with a notification.
+    let _feedback_feed =
+        activity_feed::spawn_feedback_feed(tier1_daemon_pid_file_path(), tray_update_tx, |entry| {
+            let notification =
+                tray_feedback::feedback_notification(entry, "Open it from the tray.");
+            post_notification(&notification.title, &notification.body);
+        })
+        .context("failed to start the tray feedback feed")?;
 
     // Status items only appear when created after the application has
     // finished launching, so the tray is installed from inside the loop.
@@ -2759,6 +2769,7 @@ fn apply_launcher_action(
             }
         }
         TrayAction::OpenApp => open_full_app(),
+        TrayAction::OpenLink(url) => open_link(&url),
         TrayAction::Quit => {
             hide_launcher_immediately(ui, visible, animation);
             slint::quit_event_loop().context("failed to quit Slint event loop")
@@ -2769,6 +2780,63 @@ fn apply_launcher_action(
 /// Bundle identifier of the Electron app (electron-app/electron-builder.yml).
 #[cfg(target_os = "macos")]
 const FULL_APP_BUNDLE_ID: &str = "com.agentharbor.AgentHarbor";
+
+/// Open a feedback request's page in the browser.
+// TODO(tray-open-in-app): route the link into a running Agent Harbor app
+// window instead (specs/Communication-Channels.md "Tray Channel" says the
+// app serves the request in full); the WebUI page in the browser serves it
+// meanwhile.
+fn open_link(url: &str) -> anyhow::Result<()> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(anyhow!(
+            "refusing to open a non-web link from the tray: {url}"
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(target_os = "linux")]
+    let mut command = Command::new("xdg-open");
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "start", ""]);
+        command
+    };
+    command.arg(url).spawn().with_context(|| format!("failed to open {url}"))?;
+    Ok(())
+}
+
+/// Show an OS notification for a newly announced feedback request.
+// TODO(tray-notifications): post through the platform notification center
+// (UNUserNotificationCenter on macOS needs the app bundle Tier 1 ships in;
+// a toast on Windows) instead of these command-line fallbacks.
+fn post_notification(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    let result = {
+        let quote = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+        Command::new("osascript")
+            .arg("-e")
+            .arg(format!(
+                "display notification \"{}\" with title \"{}\"",
+                quote(body),
+                quote(title)
+            ))
+            .spawn()
+            .map(|_| ())
+    };
+    #[cfg(target_os = "linux")]
+    let result = Command::new("notify-send").arg(title).arg(body).spawn().map(|_| ());
+    #[cfg(windows)]
+    let result: std::io::Result<()> = {
+        let _ = (title, body);
+        Ok(())
+    };
+    if let Err(err) = result {
+        write_diagnostic(format_args!(
+            "ah-tier1 could not post a notification: {err}"
+        ));
+    }
+}
 
 /// Open (or bring forward) the full Agent Harbor app.
 fn open_full_app() -> anyhow::Result<()> {

@@ -31,6 +31,7 @@ ah-domain-types = { workspace = true }
 ah-mux = { workspace = true, features = ["tmux"] }
 ah-mux-core = { workspace = true }
 ah-repo = { workspace = true }
+ah-rest-api-contract = { workspace = true }
 ah-server = { workspace = true }
 ah-tui-multiplexer = { workspace = true, features = ["tmux"] }
 ah-voice = { workspace = true }

@@ -27,6 +27,7 @@ use serde::Deserialize;
 use crate::{
     tray::TrayUpdate,
     tray_activity::{ExecutorActivity, TrayActivity},
+    tray_feedback::{FeedbackEntry, diff_feedback, parse_tray_feedback_feed},
 };
 
 /// How often to look for a daemon while none is running.
@@ -177,12 +178,14 @@ impl From<std::io::Error> for FeedError {
     }
 }
 
-/// Read frames until the stream ends or `on_activity` returns false.
-fn stream_activity(
+/// `GET path` on the local daemon; returns the body once the response is a
+/// 200 of the `accept`ed content type.
+fn open_get(
     host: &str,
     port: u16,
-    mut on_activity: impl FnMut(TrayActivity) -> bool,
-) -> Result<(), FeedError> {
+    path: &str,
+    accept: &str,
+) -> Result<Box<dyn BufRead>, FeedError> {
     let address = (host, port)
         .to_socket_addrs()?
         .next()
@@ -191,17 +194,26 @@ fn stream_activity(
     stream.set_read_timeout(Some(READ_TIMEOUT))?;
     write!(
         stream,
-        "GET {TOKENS_PATH} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: text/event-stream\r\n\
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAccept: {accept}\r\n\
          Cache-Control: no-cache\r\nConnection: close\r\n\r\n"
     )?;
 
     let mut reader = BufReader::new(stream);
-    let chunked = read_response_head(&mut reader)?;
-    let body: Box<dyn BufRead> = if chunked {
+    let chunked = read_response_head(&mut reader, accept)?;
+    Ok(if chunked {
         Box::new(BufReader::new(ChunkedReader::new(reader)))
     } else {
         Box::new(reader)
-    };
+    })
+}
+
+/// Read frames until the stream ends or `on_activity` returns false.
+fn stream_activity(
+    host: &str,
+    port: u16,
+    mut on_activity: impl FnMut(TrayActivity) -> bool,
+) -> Result<(), FeedError> {
+    let body = open_get(host, port, TOKENS_PATH, "text/event-stream")?;
     read_events(body, |data| match parse_activity(data) {
         Ok(activity) => on_activity(activity),
         // A malformed frame is skipped, not fatal: the next one replaces it.
@@ -211,7 +223,7 @@ fn stream_activity(
 }
 
 /// Consume the status line and headers; returns whether the body is chunked.
-fn read_response_head(reader: &mut impl BufRead) -> Result<bool, FeedError> {
+fn read_response_head(reader: &mut impl BufRead, accept: &str) -> Result<bool, FeedError> {
     let mut status_line = String::new();
     reader.read_line(&mut status_line)?;
     let status = status_line
@@ -220,7 +232,7 @@ fn read_response_head(reader: &mut impl BufRead) -> Result<bool, FeedError> {
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| anyhow!("malformed HTTP status line {status_line:?}"))?;
     let mut chunked = false;
-    let mut event_stream = false;
+    let mut expected_type = false;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line)? == 0 {
@@ -234,7 +246,7 @@ fn read_response_head(reader: &mut impl BufRead) -> Result<bool, FeedError> {
             let value = value.trim().to_ascii_lowercase();
             match name.trim().to_ascii_lowercase().as_str() {
                 "transfer-encoding" => chunked = value.contains("chunked"),
-                "content-type" => event_stream = value.starts_with("text/event-stream"),
+                "content-type" => expected_type = value.starts_with(accept),
                 _ => {}
             }
         }
@@ -242,12 +254,66 @@ fn read_response_head(reader: &mut impl BufRead) -> Result<bool, FeedError> {
     if status != 200 {
         return Err(FeedError::Refused(format!("HTTP {status}")));
     }
-    if !event_stream {
-        return Err(FeedError::Refused(
-            "response is not an event stream".to_owned(),
-        ));
+    if !expected_type {
+        return Err(FeedError::Refused(format!("response is not {accept}")));
     }
     Ok(chunked)
+}
+
+/// How often the tray's feedback deliveries are refreshed while the daemon
+/// runs (the Electron tray polled at the same rate).
+const FEEDBACK_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const FEEDBACK_PATH: &str = "/api/v1/feedback-deliveries?channel=tray";
+
+/// Fetch the tray's feedback deliveries once.
+fn fetch_tray_feedback(host: &str, port: u16) -> Result<Vec<FeedbackEntry>, FeedError> {
+    let mut body = open_get(host, port, FEEDBACK_PATH, "application/json")?;
+    let mut json = String::new();
+    body.read_to_string(&mut json)?;
+    Ok(parse_tray_feedback_feed(&json)?)
+}
+
+/// Keep the tray's feedback requests current while the daemon runs: the menu
+/// gets every change, and `notify` is called for each newly announced
+/// request. The list empties when the daemon goes away.
+pub fn spawn_feedback_feed(
+    pid_file: PathBuf,
+    updates: mpsc::Sender<TrayUpdate>,
+    notify: impl Fn(&FeedbackEntry) + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("ah-tier1-feedback-feed".to_owned())
+        .spawn(move || {
+            let mut entries: Vec<FeedbackEntry> = Vec::new();
+            loop {
+                let next = match running_daemon_rest_endpoint(&pid_file) {
+                    None => Some(Vec::new()),
+                    Some((host, port)) => match fetch_tray_feedback(&host, port) {
+                        Ok(next) => Some(next),
+                        Err(FeedError::Refused(reason)) => {
+                            crate::write_diagnostic(format_args!(
+                                "ah-tier1 tray feedback feed unavailable: {reason}"
+                            ));
+                            None
+                        }
+                        // A transient failure keeps what the menu shows.
+                        Err(FeedError::Io(_)) => None,
+                    },
+                };
+                if let Some(next) = next {
+                    if next != entries {
+                        for entry in diff_feedback(&entries, &next).announced {
+                            notify(&entry);
+                        }
+                        entries = next;
+                        if updates.send(TrayUpdate::Feedback(entries.clone())).is_err() {
+                            return;
+                        }
+                    }
+                }
+                std::thread::sleep(FEEDBACK_POLL_INTERVAL);
+            }
+        })
 }
 
 /// Dispatch each SSE event's `data` to `on_data` until EOF or it returns
@@ -453,6 +519,21 @@ mod tests {
         let port = serve_once("HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n".to_owned());
         let result = stream_activity("127.0.0.1", port, |_| true);
         assert!(matches!(result, Err(FeedError::Refused(reason)) if reason == "HTTP 401"));
+    }
+
+    #[test]
+    fn fetches_the_tray_feedback_list() {
+        let body = r#"{"channel":"tray","items":[{"feedbackId":"f1","taskId":"t1","type":"question",
+            "question":"Ship it?","status":"pending","delivery":{"channel":"tray","mode":"announcement",
+            "needs":[],"unmet":[],"link":"http://127.0.0.1:3001/tasks/t1","state":"delivered",
+            "deliveredAt":"2026-10-12T00:00:00Z"}}]}"#;
+        let port = serve_once(format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        ));
+        let entries = fetch_tray_feedback("127.0.0.1", port).expect("feedback");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].question, "Ship it?");
     }
 
     #[test]

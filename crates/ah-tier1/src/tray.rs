@@ -6,7 +6,10 @@
 #[cfg(feature = "tray")]
 use std::sync::mpsc;
 
-use crate::tray_activity::{RenderOptions, TrayActivity, TrayAnimator};
+use crate::{
+    tray_activity::{FleetMenuRow, RenderOptions, TrayActivity, TrayAnimator, fleet_menu_section},
+    tray_feedback::{FeedbackEntry, FeedbackMenuRow, feedback_menu_section},
+};
 
 #[cfg(feature = "tray")]
 use anyhow::Context;
@@ -16,6 +19,10 @@ pub const TRAY_MENU_NEW_TASK_ID: &str = "ah-tier1-new-task";
 pub const TRAY_MENU_NEW_CHAT_ID: &str = "ah-tier1-new-chat";
 pub const TRAY_MENU_OPEN_APP_ID: &str = "ah-tier1-open-app";
 pub const TRAY_MENU_QUIT_ID: &str = "ah-tier1-quit";
+/// Menu ids of rows that open a link: this prefix plus the URL.
+pub const TRAY_MENU_OPEN_LINK_PREFIX: &str = "ah-tier1-open-link:";
+/// Menu ids of fleet machine rows: this prefix plus the device name.
+pub const TRAY_MENU_FLEET_PREFIX: &str = "ah-tier1-fleet:";
 pub const TRAY_ICON_SIZE: u32 = 22;
 
 const AH_DOT_RADIUS_RATIO: f64 = 23.5 / 130.5;
@@ -162,7 +169,7 @@ pub enum TrayInput {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
     ToggleWindow,
@@ -172,6 +179,8 @@ pub enum TrayAction {
     NewChat,
     /// Open the full Agent Harbor app.
     OpenApp,
+    /// Open a link from the menu (a feedback request's page).
+    OpenLink(String),
     Quit,
 }
 
@@ -187,6 +196,13 @@ pub fn action_for_tray_input(input: &TrayInput) -> Option<TrayAction> {
         TrayInput::MenuItem { id } if id == TRAY_MENU_NEW_TASK_ID => Some(TrayAction::NewTask),
         TrayInput::MenuItem { id } if id == TRAY_MENU_NEW_CHAT_ID => Some(TrayAction::NewChat),
         TrayInput::MenuItem { id } if id == TRAY_MENU_OPEN_APP_ID => Some(TrayAction::OpenApp),
+        TrayInput::MenuItem { id } if id.starts_with(TRAY_MENU_OPEN_LINK_PREFIX) => Some(
+            TrayAction::OpenLink(id[TRAY_MENU_OPEN_LINK_PREFIX.len()..].to_owned()),
+        ),
+        // A machine row opens the app; the tray never administers a fleet.
+        TrayInput::MenuItem { id } if id.starts_with(TRAY_MENU_FLEET_PREFIX) => {
+            Some(TrayAction::OpenApp)
+        }
         TrayInput::MenuItem { id } if id == TRAY_MENU_QUIT_ID => Some(TrayAction::Quit),
         TrayInput::MenuItem { .. } => None,
     }
@@ -468,6 +484,16 @@ pub enum TrayUpdate {
     Activity(Option<TrayActivity>),
     /// The system switched between light and dark appearance.
     DarkAppearance(bool),
+    /// The tray channel's current feedback requests.
+    Feedback(Vec<FeedbackEntry>),
+}
+
+/// The parts of the tray menu that follow the daemon: feedback requests,
+/// then the fleet's machines.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrayMenuSections {
+    pub feedback: Vec<FeedbackMenuRow>,
+    pub fleet: Vec<FleetMenuRow>,
 }
 
 /// What the tray shows, as a function of its inputs and the clock.
@@ -477,6 +503,7 @@ pub struct TrayModel {
     animator: TrayAnimator,
     dark: bool,
     icon_size: u32,
+    feedback: Vec<FeedbackEntry>,
 }
 
 /// One frame for the platform tray.
@@ -505,6 +532,14 @@ impl TrayModel {
             } else {
                 TRAY_ICON_SIZE
             },
+            feedback: Vec::new(),
+        }
+    }
+
+    pub fn menu_sections(&self) -> TrayMenuSections {
+        TrayMenuSections {
+            feedback: feedback_menu_section(&self.feedback),
+            fleet: self.animator.activity().map(fleet_menu_section).unwrap_or_default(),
         }
     }
 
@@ -515,6 +550,7 @@ impl TrayModel {
                 self.animator.set_activity(activity, now_ms);
             }
             TrayUpdate::DarkAppearance(dark) => self.dark = dark,
+            TrayUpdate::Feedback(entries) => self.feedback = entries,
         }
     }
 
@@ -573,9 +609,10 @@ pub struct SystemTray {
     _thread: std::thread::JoinHandle<()>,
 }
 
+/// The tray itself lives in main-thread state; this marks it installed.
 #[cfg(all(feature = "tray", not(target_os = "linux")))]
 pub struct SystemTray {
-    _components: TrayComponents,
+    _private: (),
 }
 
 #[cfg(feature = "tray")]
@@ -583,6 +620,7 @@ struct TrayComponents {
     tray_icon: tray_icon::TrayIcon,
     _menu: tray_icon::menu::Menu,
     _items: Vec<tray_icon::menu::MenuItem>,
+    sections: TrayMenuSections,
 }
 
 #[cfg(feature = "tray")]
@@ -620,7 +658,7 @@ impl SystemTray {
                 }
 
                 let mut model = TrayModel::new(dark);
-                let components =
+                let mut components =
                     match build_tray_components(action_tx, &model.render(unix_now_ms())) {
                         Ok(components) => components,
                         Err(err) => {
@@ -629,8 +667,7 @@ impl SystemTray {
                         }
                     };
 
-                if let Some(updates_rx) = updates_rx {
-                    let tray_icon = components.tray_icon.clone();
+                let components = if let Some(updates_rx) = updates_rx {
                     let mut next_frame_at: Option<std::time::Instant> = None;
                     // TODO(tray-idle-cpu): this wakes every 80ms even while
                     // idle; drive it from the update channel instead, as the
@@ -644,13 +681,17 @@ impl SystemTray {
                         let due = next_frame_at.is_some_and(|at| std::time::Instant::now() >= at);
                         if changed || due {
                             let render = model.render(unix_now_ms());
-                            show_render(&tray_icon, &render);
+                            show_render(&components.tray_icon, &render);
+                            refresh_tray_menu(&mut components, model.menu_sections());
                             next_frame_at =
                                 render.next_frame_in.map(|delay| std::time::Instant::now() + delay);
                         }
                         gtk::glib::ControlFlow::Continue
                     });
-                }
+                    None
+                } else {
+                    Some(components)
+                };
 
                 let _ = ready_tx.send(Ok(()));
                 gtk::main();
@@ -667,7 +708,7 @@ impl SystemTray {
 
 #[cfg(all(feature = "tray", not(target_os = "linux")))]
 struct MainThreadTray {
-    tray_icon: tray_icon::TrayIcon,
+    components: TrayComponents,
     model: TrayModel,
     timer: slint::Timer,
 }
@@ -689,11 +730,12 @@ fn redraw_main_thread_tray() {
             return;
         };
         #[cfg(target_os = "macos")]
-        if let Some(dark) = menu_bar_is_dark(&tray.tray_icon) {
+        if let Some(dark) = menu_bar_is_dark(&tray.components.tray_icon) {
             tray.model.apply(TrayUpdate::DarkAppearance(dark), unix_now_ms());
         }
         let render = tray.model.render(unix_now_ms());
-        show_render(&tray.tray_icon, &render);
+        show_render(&tray.components.tray_icon, &render);
+        refresh_tray_menu(&mut tray.components, tray.model.menu_sections());
         match render.next_frame_in {
             Some(delay) => {
                 tray.timer.start(slint::TimerMode::SingleShot, delay, redraw_main_thread_tray)
@@ -747,7 +789,7 @@ impl SystemTray {
         let components = build_tray_components(action_tx, &model.render(unix_now_ms()))?;
         MAIN_THREAD_TRAY.with(|slot| {
             *slot.borrow_mut() = Some(MainThreadTray {
-                tray_icon: components.tray_icon.clone(),
+                components,
                 model,
                 timer: slint::Timer::default(),
             });
@@ -771,9 +813,7 @@ impl SystemTray {
                 })
                 .context("failed to spawn tray update forwarder")?;
         }
-        Ok(Self {
-            _components: components,
-        })
+        Ok(Self { _private: () })
     }
 }
 
@@ -783,28 +823,10 @@ fn build_tray_components(
     initial: &TrayRender,
 ) -> anyhow::Result<TrayComponents> {
     use tray_icon::{
-        Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
-        menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
+        Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent, menu::MenuEvent,
     };
 
-    // TODO(tray-activity-menu): the menu also carries the fleet section
-    // (`fleet_menu_section`) and the tray channel's feedback entries
-    // (specs/Agent-Harbor-GUI.md, "Tooltip + context menu" and "Fleet scope";
-    // specs/Communication-Channels.md "Tray Channel"), ported from
-    // electron-app/src/main/tray.ts.
-    let new_task_item = MenuItem::with_id(TRAY_MENU_NEW_TASK_ID, "New Task…", true, None);
-    let new_chat_item = MenuItem::with_id(TRAY_MENU_NEW_CHAT_ID, "New Chat…", true, None);
-    let open_app_item = MenuItem::with_id(TRAY_MENU_OPEN_APP_ID, "Open Agent Harbor", true, None);
-    let quit_item = MenuItem::with_id(TRAY_MENU_QUIT_ID, "Quit Agent Harbor", true, None);
-    let menu = Menu::with_items(&[
-        &new_task_item,
-        &new_chat_item,
-        &PredefinedMenuItem::separator(),
-        &open_app_item,
-        &PredefinedMenuItem::separator(),
-        &quit_item,
-    ])
-    .context("failed to build ah-tier1 tray menu")?;
+    let (menu, items) = build_tray_menu(&TrayMenuSections::default())?;
     let icon = Icon::from_rgba(
         initial.image.rgba.clone(),
         initial.image.width,
@@ -868,8 +890,96 @@ fn build_tray_components(
     Ok(TrayComponents {
         tray_icon,
         _menu: menu,
-        _items: vec![new_task_item, new_chat_item, open_app_item, quit_item],
+        _items: items,
+        sections: TrayMenuSections::default(),
     })
+}
+
+/// The tray menu: the launcher's entry points, the feedback requests and
+/// fleet machines the daemon reports, then the app and Quit (the order of
+/// specs/Agent-Harbor-GUI.md "Tooltip + context menu").
+#[cfg(feature = "tray")]
+fn build_tray_menu(
+    sections: &TrayMenuSections,
+) -> anyhow::Result<(tray_icon::menu::Menu, Vec<tray_icon::menu::MenuItem>)> {
+    use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
+
+    let menu = Menu::new();
+    let mut items = Vec::new();
+    let mut append = |item: MenuItem| -> anyhow::Result<()> {
+        menu.append(&item).context("failed to build ah-tier1 tray menu")?;
+        items.push(item);
+        Ok(())
+    };
+    let separator = |menu: &Menu| {
+        menu.append(&PredefinedMenuItem::separator())
+            .context("failed to build ah-tier1 tray menu")
+    };
+
+    append(MenuItem::with_id(
+        TRAY_MENU_NEW_TASK_ID,
+        "New Task…",
+        true,
+        None,
+    ))?;
+    append(MenuItem::with_id(
+        TRAY_MENU_NEW_CHAT_ID,
+        "New Chat…",
+        true,
+        None,
+    ))?;
+    if !sections.feedback.is_empty() {
+        separator(&menu)?;
+        for row in &sections.feedback {
+            let id = match &row.link {
+                Some(link) => format!("{TRAY_MENU_OPEN_LINK_PREFIX}{link}"),
+                None => String::new(),
+            };
+            append(MenuItem::with_id(id, &row.label, row.enabled, None))?;
+        }
+    }
+    if !sections.fleet.is_empty() {
+        separator(&menu)?;
+        for row in &sections.fleet {
+            let id = match &row.device_name {
+                Some(device) => format!("{TRAY_MENU_FLEET_PREFIX}{device}"),
+                None => String::new(),
+            };
+            append(MenuItem::with_id(id, &row.label, row.enabled, None))?;
+        }
+    }
+    separator(&menu)?;
+    append(MenuItem::with_id(
+        TRAY_MENU_OPEN_APP_ID,
+        "Open Agent Harbor",
+        true,
+        None,
+    ))?;
+    separator(&menu)?;
+    append(MenuItem::with_id(
+        TRAY_MENU_QUIT_ID,
+        "Quit Agent Harbor",
+        true,
+        None,
+    ))?;
+    Ok((menu, items))
+}
+
+/// Rebuild the menu when the daemon-driven sections changed.
+#[cfg(feature = "tray")]
+fn refresh_tray_menu(components: &mut TrayComponents, sections: TrayMenuSections) {
+    if components.sections == sections {
+        return;
+    }
+    match build_tray_menu(&sections) {
+        Ok((menu, items)) => {
+            components.tray_icon.set_menu(Some(Box::new(menu.clone())));
+            components._menu = menu;
+            components._items = items;
+            components.sections = sections;
+        }
+        Err(err) => crate::write_diagnostic(format_args!("ah-tier1 tray menu: {err:#}")),
+    }
 }
 
 #[cfg(test)]
@@ -908,5 +1018,64 @@ mod model_tests {
 
         model.apply(TrayUpdate::Activity(None), now);
         assert_eq!(model.render(now).tooltip, "Agent Harbor");
+    }
+
+    #[test]
+    fn menu_sections_follow_feedback_and_fleet_activity() {
+        let now = 1_800_000_000_000;
+        let mut model = TrayModel::new(false);
+        assert_eq!(model.menu_sections(), TrayMenuSections::default());
+
+        model.apply(
+            TrayUpdate::Feedback(vec![FeedbackEntry {
+                feedback_id: "f1".to_owned(),
+                question: "Ship it?".to_owned(),
+                link: "http://127.0.0.1:3001/tasks/t1".to_owned(),
+                missing: vec!["answering in place".to_owned()],
+                live: true,
+                derived_mockup: false,
+            }]),
+            now,
+        );
+        model.apply(
+            TrayUpdate::Activity(Some(TrayActivity {
+                active_agents: 1,
+                tokens_per_sec: 10.0,
+                fleet: true,
+                executors: vec![crate::tray_activity::ExecutorActivity {
+                    device_name: "builder".to_owned(),
+                    active_agents: 1,
+                    tokens_per_sec: 10.0,
+                    online: true,
+                }],
+                ..TrayActivity::default()
+            })),
+            now,
+        );
+        let sections = model.menu_sections();
+        assert_eq!(sections.feedback.len(), 2);
+        assert_eq!(
+            sections.feedback[1].link.as_deref(),
+            Some("http://127.0.0.1:3001/tasks/t1")
+        );
+        assert_eq!(sections.fleet[1].label, "builder — 1 agent");
+    }
+
+    #[test]
+    fn link_and_fleet_menu_rows_map_to_actions() {
+        let action = |id: String| action_for_tray_input(&TrayInput::MenuItem { id });
+        assert_eq!(
+            action(format!(
+                "{TRAY_MENU_OPEN_LINK_PREFIX}http://127.0.0.1:3001/tasks/t1"
+            )),
+            Some(TrayAction::OpenLink(
+                "http://127.0.0.1:3001/tasks/t1".to_owned()
+            ))
+        );
+        assert_eq!(
+            action(format!("{TRAY_MENU_FLEET_PREFIX}builder")),
+            Some(TrayAction::OpenApp)
+        );
+        assert_eq!(action(String::new()), None);
     }
 }

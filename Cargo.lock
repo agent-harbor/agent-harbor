@@ -3533,6 +3533,7 @@ dependencies = [
  "ah-mux",
  "ah-mux-core",
  "ah-repo",
+ "ah-rest-api-contract",
  "ah-server",
  "ah-tui-multiplexer",
  "ah-voice",
