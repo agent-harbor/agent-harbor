@@ -381,6 +381,22 @@ pub enum ChannelError {
     /// incoming webhook cannot delete a message it posted).
     #[error("Unsupported by channel: {0}")]
     Unsupported(String),
+    /// The channel could not be reached, or answered with a failure it
+    /// documents as temporary (a network error, an HTTP 5xx, a rate limit, an
+    /// SMTP 4xx reply). The same operation may succeed if it is tried again
+    /// later; every other variant is expected to fail the same way again.
+    #[error("Channel temporarily unavailable: {0}")]
+    Unavailable(String),
+}
+
+impl ChannelError {
+    /// Whether a later attempt at the same operation may succeed
+    /// ([`ChannelError::Unavailable`]). A caller that retries -- the recovery
+    /// sweep retrying a feedback retraction -- retries only these, and
+    /// records every other error as final.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
 }
 
 /// A message to be sent through a communication channel.
@@ -1124,6 +1140,23 @@ mod tests {
 
         let err = ChannelError::Other("unknown".to_string());
         assert_eq!(err.to_string(), "Channel error: unknown");
+
+        let err = ChannelError::Unavailable("502".to_string());
+        assert_eq!(err.to_string(), "Channel temporarily unavailable: 502");
+    }
+
+    #[test]
+    fn only_an_unavailable_channel_is_worth_retrying() {
+        assert!(ChannelError::Unavailable("timeout".to_string()).is_transient());
+        for permanent in [
+            ChannelError::NotConnected("slack".to_string()),
+            ChannelError::DeliveryFailed("400".to_string()),
+            ChannelError::ConfigError("token".to_string()),
+            ChannelError::Other("id".to_string()),
+            ChannelError::Unsupported("delete".to_string()),
+        ] {
+            assert!(!permanent.is_transient(), "{permanent}");
+        }
     }
 
     #[test]

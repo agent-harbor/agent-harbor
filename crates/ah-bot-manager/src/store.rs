@@ -183,6 +183,17 @@ pub enum ChannelStoreError {
     Manager(#[from] BotManagerError),
 }
 
+impl ChannelStoreError {
+    /// Whether a later attempt may succeed (see
+    /// [`BotManagerError::is_transient`]). A missing channel is not transient.
+    pub fn is_transient(&self) -> bool {
+        match self {
+            Self::NotFound(_) => false,
+            Self::Manager(error) => error.is_transient(),
+        }
+    }
+}
+
 impl From<sqlx::Error> for ChannelStoreError {
     fn from(err: sqlx::Error) -> Self {
         Self::Manager(BotManagerError::from(err))

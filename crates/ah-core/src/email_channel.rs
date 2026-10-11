@@ -162,10 +162,22 @@ impl CommunicationChannel for EmailChannel {
             }
             builder.build()
         };
-        mailer
-            .send(&email)
-            .map_err(|e| ChannelError::DeliveryFailed(format!("SMTP send error: {e}")))?;
+        mailer.send(&email).map_err(smtp_error_to_channel_error)?;
         Ok(msg_id)
+    }
+}
+
+/// Map an SMTP failure onto the channel error vocabulary: a 4xx reply
+/// ("transient negative completion", RFC 5321 §4.2.1,
+/// <https://www.rfc-editor.org/rfc/rfc5321#section-4.2.1>), a connection or
+/// network failure and a timeout may succeed later; a 5xx reply ("permanent
+/// negative completion"), a malformed response and a client-side error repeat.
+fn smtp_error_to_channel_error(error: lettre::transport::smtp::Error) -> ChannelError {
+    let message = format!("SMTP send error: {error}");
+    if error.is_permanent() || error.is_client() || error.is_response() {
+        ChannelError::DeliveryFailed(message)
+    } else {
+        ChannelError::Unavailable(message)
     }
 }
 
