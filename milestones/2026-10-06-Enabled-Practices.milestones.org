@@ -325,21 +325,46 @@
    :status: planned
    :depends_on:
    :complexity: medium
-   :external_prereqs: specs/Forge-CI-Provider-Contracts.md
    :END:
 
+   Decision (2026-10-11): forge writes live in a Rust forge write client in
+   =ah-bot-manager=, beside the GitHub adapter, behind a forge-neutral trait with a
+   GitHub implementation. The plugin-hosted =forge.provider@1= contract
+   (=specs/Forge-CI-Provider-Contracts.md=) is not extended: it is an experimental,
+   plugin-hosted read-and-event view for aggregator plugins whose only write is an
+   optional review-request acknowledgement, with no idempotency, while the writers
+   (EP9's promotion workflow and PR-gated landing-branch route,
+   Workspace-and-Execution-Profiles WA6) run in the Rust
+   server, persist intent in its database, and must share the adapter's
+   installation tokens, rate limiter and pause state. The decision is recorded in
+   =specs/Server-Initiated-Workflows.md= (Agents-to-dev Promotion, prerequisite).
+
 *** Deliverables
-    - [ ] Create and look up pull requests by head branch, read required checks and approvals, merge with a merge commit on an up-to-date branch, delete branches.
-    - [ ] Idempotent operations: each write can be looked up after an ambiguous outcome.
-    - [ ] A justified fake forge for deterministic tests and an opt-in contract suite against a real sandbox repository.
+    - [ ] A forge-neutral write trait with a GitHub implementation in =ah-bot-manager= that reuses the adapter's installation-token cache, per-installation limiter and secondary-rate-limit pause state.
+    - [ ] Create a branch ref only if it is absent (GitHub =POST git/refs=), reporting an existing ref as a distinct outcome rather than an error, and list branches by name prefix with their tip SHAs.
+    - [ ] Create and look up pull requests by head and base branch in any state (open, closed, merged), read required checks and approvals, merge with a merge commit on an up-to-date branch, delete branches.
+    - [ ] Idempotent operations: each write can be looked up after an ambiguous outcome, and a lookup that fails is reported as unknown, never as absent.
+    - [ ] A justified fake forge for deterministic tests that serves pull requests, checks and approvals over a real bare Git remote, so its refs and merge commits are real Git objects; and an opt-in contract suite against a real sandbox repository.
 
 *** Verification
     - test_name: forge_client_contract_fake_and_live
       description: One contract suite run against the fake and, opt-in, a real sandbox repository, covering create, checks, merge and lookup after ambiguity.
       status: pending
+    - test_name: forge_client_create_ref_if_absent_race
+      description: Two concurrent create-if-absent calls for one branch name against the fake and, opt-in, the sandbox; exactly one creates and the other gets the already-exists outcome with the winner's tip, and a prefix listing returns the branch.
+      status: pending
+    - test_name: forge_client_pull_request_lookup_by_state
+      description: Open, merged and closed-without-merge pull requests on one head branch are each found by head and base lookup with their state and merge commit, against the fake and, opt-in, the sandbox.
+      status: pending
+    - test_name: forge_client_ambiguous_write_resolved_by_lookup
+      description: The fake drops the response after applying a create, merge or delete; the client resolves each by lookup without repeating the write, and a failing lookup yields unknown.
+      status: pending
 
 *** Key Source Files
-    - crates/ah-bot-manager/src/adapters/github/client.rs - Read-only GitHub client to extend or replace
+    - crates/ah-bot-manager/src/adapters/github/client.rs - GitHub client: reads issues and PRs, posts comments, mints installation tokens; no PR, ref or merge writes
+    - crates/ah-bot-manager/src/adapters/github/concurrency.rs - Per-installation limiter and pause state to reuse
+    - crates/ah-bot-manager/src/adapters/github/auth.rs - Installation-token cache to reuse
+    - crates/ah-repo/src/test_helpers.rs - Bare-remote fixtures for the fake forge
 
 ** EP9: Automatic agents-to-dev promotion and PR-gated landing branches
    :PROPERTIES:
@@ -351,9 +376,14 @@
 *** Deliverables
     - [ ] Declare the promotion schedule in =agents-branch-workflow= (=[[schedules]]=, every =promotion-check-interval=, =product= repositories only).
     - [ ] Promotion workflow run by the agents-branch-workflow schedule with =Forbid= concurrency, returning immediately when there is nothing to do.
-    - [ ] Adopt or create one dated promotion branch and PR per fixed cut; drive verification and fixes with the existing implementation loop under a Manager.
-    - [ ] Persist intent and idempotency keys before each external write; recover by lookup after interruption.
+    - [ ] Discover unlanded =agents-to-dev-*= branches through EP8's prefix listing and pull-request lookup; adopt exactly one, or contribute to the newest and report the rest by name, tip and pull request when several are unlanded.
+    - [ ] Before creating a branch, finish a predecessor: when =agents= does not contain =dev=, complete the predecessor's back-merge first.
+    - [ ] Cut and publish =agents-to-dev-<YYYY-MM-DD>= at once from the observed =agents= tip with EP8's create-if-absent; adopt the winner of a race and report it; suffix =-2=, =-3= when a landed same-day branch holds the name. The cut is fixed.
+    - [ ] A stabilisation playbook (=ah-lib/workflows/agents-to-dev-stabilisation.md=) and an agentic loop that launches it through the supervisor path =implement.ts= uses, with the cut, branch and gates as variables, under a Manager. It carries the policy rules: stabilisation fixes only, never weaken a test, merge =agents= in only for a named needed fix, merge =dev= in before landing, never rebase or force-push.
+    - [ ] Open the pull request into =dev= only once the local gates pass, never as a placeholder draft, with a body naming the cut and the platforms verified and not verified; reuse an open one.
+    - [ ] Persist intent and idempotency keys before each external write as durable task operations in GW1's store (=crates/ah-local-db/src/task_operations.rs=, unique per task, run scope and key), adding a forge-write effect kind since GW1 executes only session operations. Each promotion is one task, found by repository and promotion branch, whose operations share one run scope fixed for that promotion, so later fires adopt it; recover by lookup after interruption.
     - [ ] Merge into dev, back-merge into agents, verify containment, clean up, re-evaluate.
+    - [ ] Report a pull request closed without merging as blocking; never reopen it, open another or delete its branch without direction.
     - [ ] Route PR-gated landing-branch designations (EP6) through the EP8 forge client's pull-request and merge-commit flow.
 
 *** Verification
@@ -366,6 +396,21 @@
     - test_name: e2e_practices_promotion_adopts_manual_promotion
       description: A hand-started agents-to-dev branch and PR are adopted, not duplicated.
       status: pending
+    - test_name: e2e_practices_promotion_several_unlanded_branches
+      description: Two unlanded agents-to-dev branches on a real remote; the fire stabilises the newest by name, reports the other with its tip and PR, and creates, deletes or merges nothing else.
+      status: pending
+    - test_name: e2e_practices_promotion_same_day_name_suffix
+      description: A landed, undeleted branch with today's date holds the name; the fire creates the =-2= branch, and a second landed one leads to =-3=.
+      status: pending
+    - test_name: e2e_practices_promotion_finishes_predecessor_first
+      description: A landed predecessor whose back-merge never ran; the fire merges dev into agents and verifies containment before cutting a new branch.
+      status: pending
+    - test_name: e2e_practices_promotion_branch_before_pr
+      description: The branch is published before stabilisation starts and no pull request, draft or otherwise, exists until the local gates pass; the opened PR body names the cut and the platforms verified and not verified.
+      status: pending
+    - test_name: e2e_practices_promotion_closed_pr_reported
+      description: The fake forge closes the promotion PR without merging; the run reports it as blocked, and neither reopens it, opens another, nor deletes the branch across further fires.
+      status: pending
     - test_name: e2e_practices_promotion_waits_without_relaunch
       description: Pending required checks keep the promotion waiting across fires without launching new agent sessions.
       status: pending
@@ -377,9 +422,12 @@
       status: pending
 
 *** Key Source Files
-    - ah-lib/loops/agentic/implement.ts - Implementation loop reused for stabilization
-    - crates/ah-manager-agent/src/lib.rs - Manager
+    - ah-lib/loops/agentic/implement.ts - Supervisor launch path to reuse; its milestone-campaign driver is not reused, since a promotion has no milestone file
+    - ah-lib/workflows/subagent-milestone-execution.md - Driver playbook the stabilisation playbook is modelled on
+    - crates/ah-manager-agent/src/decision/ - Manager decision framework and situations
+    - crates/ah-local-db/src/task_operations.rs - GW1 durable operation store for intent and idempotency keys
     - crates/ah-scheduled-tasks-runtime/src/runner.rs - Scheduler runtime
+    - specs/Server-Initiated-Workflows.md - Agents-to-dev Promotion procedure
 
 ** EP10: Per-agent short-lived fork capability
    :PROPERTIES:
