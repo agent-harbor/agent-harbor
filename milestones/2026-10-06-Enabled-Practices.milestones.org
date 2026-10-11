@@ -103,7 +103,12 @@
 
 *** Key Source Files
     - crates/ah-extensions/src/schema.rs - Manifest schema (=ExtraManifest=)
-    - crates/ah-extensions/src/role.rs - Effective-set resolution
+    - crates/ah-extensions/src/enablement.rs - EX12 enablement-resolution pipeline, extended by the final step
+    - crates/ah-extensions/src/role.rs - Per-role effective sets (EX14)
+    - crates/ah-extensions/src/store.rs - Extension source-directory lookup
+    - crates/ah-extensions/src/payload.rs - Payload capture that reads only =extra.toml=
+    - crates/ah-cli/src/extras_resolve.rs - CLI launch-time enablement resolution
+    - crates/ah-rest-server/src/extras_consume.rs - Server task-creation enablement resolution
     - crates/ah-config-types/src/extensions.rs - Extension config section
     - crates/ah-cli/src/extras/commands.rs - =ah extensions= subcommands
     - crates/ah-extensions/src/manage.rs - =add= / =remove= scope writes
@@ -120,7 +125,8 @@
     - [ ] Add a base-prompt layer (full/lite) to the role-prompt resolver; no launch path loads the base prompts today.
     - [ ] Add the =[[prompt_fragments]]= part (file and program forms; target, roles, tiers, order) with install-time validation.
     - [ ] Implement prompt programs on the workflow-command contract: overlay-chain resolution, JSON on stdin, no =@agents-setup=, sanitised environment.
-    - [ ] Route every launch path through one assembly function: role launchers, SDK/workflow spawns, delegated agents, review agents.
+    - [ ] Move role-prompt resolution and assembly out of =ah-cli= into a library crate the CLI and the REST server both depend on; =ah-rest-server= takes =ah-cli= only as a dev-dependency, so the server's spawn paths cannot call =role_prompt.rs= today.
+    - [ ] Route every launch path through one assembly function: role launchers, SDK/workflow spawns, delegated agents, and =ah review= and milestone-loop reviewers, which are SDK spawns whose prompt =composeReviewerPrompt= builds in TypeScript today.
     - [ ] Snapshot the expanded prompt (or a content-addressed reference), Extension versions and origins per session; resume, fork and delegation reuse it.
 
 *** Verification
@@ -141,10 +147,12 @@
       status: pending
 
 *** Key Source Files
-    - crates/ah-cli/src/role_prompt.rs - Role-prompt resolution and includes
+    - crates/ah-cli/src/role_prompt.rs - Role-prompt resolution and includes (in =ah-cli=)
+    - crates/ah-cli/src/agent/start.rs - The only caller of =resolve_role=
     - crates/ah-delegated-agent-session/src/system_prompt.rs - Separate delegated template to fold in
     - crates/ah-rest-server/src/handlers/sdk.rs - SDK spawn path that carries a role but no prompt
-    - crates/ah-cli/src/review/machinery.rs - Review harness prompt
+    - ah-lib/loops/review-prompts.ts - Reviewer prompt composition (=composeReviewerPrompt=)
+    - ah-lib/loops/review-isolation.ts - Reviewer launch through the SDK (=launchReviewerSession=)
     - crates/ah-lib-loader/src/lib.rs - Overlay resolution
     - crates/ah-workflows/src/lib.rs - Workflow-command execution
 
@@ -228,6 +236,10 @@
     - crates/ah-local-db/src/scheduled_tasks.rs - Store
     - crates/ah-local-db/migrations/ - Schema migrations (SQLite and Postgres)
     - crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs - Fire-time check
+    - crates/ah-scheduled-tasks-runtime/src/runner.rs - Scheduler loop that fires due schedules
+    - crates/ah-cli/src/scheduled_task.rs - =ah scheduled-task= REST wrappers, which do not yet show the managed flag or relay its refusals
+    - crates/ah-tui/src/scheduled_tasks.rs - TUI schedules view
+    - webui/app/src/routes/(app)/scheduled-tasks/ - WebUI schedules pages
     - crates/ah-rest-server/src/handlers/scheduled_tasks.rs - REST surface
 
 ** EP4: Practices view in WebUI and TUI
@@ -268,7 +280,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Make every milestone-file writer preserve unmodelled Document properties (the TypeScript whole-file writer drops them today).
+    - [ ] Make every milestone-file writer preserve unmodelled Document properties. The TypeScript whole-file writer =writeStatusFile= drops them today; the surgical =setCurrentMilestoneInText= and =setMilestoneStatusInText= already preserve them.
     - [ ] Parse optional =:landing_branch:= in inline, indexed and split-only plans, with root inheritance and page overrides.
     - [ ] Assign at first actual implementation dispatch from task input or the active branching-model provider (EP1's active-provider API); never in dry run, planning or review. Tests use a fixture branching-model provider, so EP3's built-ins are not required.
     - [ ] Publish a metadata-only commit by fast-forward push when =publish-landing-branch-on-start= is set and the branch permits direct push; retries reuse the commit. A PR-gated designation is refused before dispatch until EP9 adds its pull-request route.
@@ -304,6 +316,7 @@
     - js-libs/milestones-file/src/writer.ts - Whole-file writer that drops properties
     - js-libs/milestones-file/src/parser.ts - TypeScript parser
     - crates/ah-cli/src/milestone.rs - Rust parser
+    - crates/ah-rest-server/src/milestone_parser.rs - REST server's own parser for WebUI progress views
     - crates/ah-cli/src/implement.rs - Dispatch point
     - ah-lib/loops/milestone-execution.ts - Loop dispatch point
     - crates/ah-repo/src/repo.rs - Commit and push helpers
@@ -511,10 +524,13 @@
 
 *** Deliverables
     - [ ] Attribute captured requests to session and task instead of the provider host.
-    - [ ] Typed usage for every provider format: cache reads, writes by lifetime tier, OpenAI Chat and Responses cached and cache-write tokens, Gemini cached tokens; aggregate all of them per session.
-    - [ ] Record request-side cache directives (=cache_control= positions and TTLs, =prompt_cache_key=, retention options).
+    - [ ] Complete the typed usage. =TokenUsage= and the AHR parser already type Anthropic writes by lifetime tier, OpenAI cached reads and Gemini cached tokens. Remaining: a typed OpenAI cache-write field (Chat and Responses =cache_write_tokens=); Responses =input_tokens_details.cached_tokens= in the recorder; typed cache fields on the proxy's =LlmApiCallData=, which types only input and output and keeps the rest in =raw_usage_json=; one usage normaliser, converging these parsers with the active proxy's =normalize_usage=.
+    - [ ] Aggregate cache reads and cache writes by lifetime tier per session; of the cache fields, the analytics processor sums only =input_cached_tokens= today.
+    - [ ] Record request-side cache directives: Anthropic =cache_control= positions and TTLs, and OpenAI =prompt_cache_key=, =prompt_cache_retention= and =prompt_cache_options.ttl=. The proxy reads =prompt_cache_key= only to scope Codex sessions and records none of them.
     - [ ] Prefix fingerprints, hit/partial/miss classification, per-prefix last write and read times, predicted expiry.
-    - [ ] Versioned price table; per-request and session cost reports; API-equivalent cost for subscriptions. Fork, alias and practice attribution is EP15.
+    - [ ] Versioned price table per provider and model, with cache-write multipliers by lifetime tier and cache-read multipliers; per-request and session reports of tokens by category, cache hit rate, cost and the misses that should have been hits. Fork, alias and practice reports are EP15.
+    - [ ] Report subscription traffic as API-equivalent cost alongside the plan quota it consumed, read from the account's plan-usage telemetry (=RateLimitInfo=, fed by response headers and the browser usage adapter). Where the provider discloses no usage, the report states the quota as unknown rather than estimating it.
+    - [ ] Enforce USD budgets from the price table: lift the =usd= refusal at task creation in =budget.rs=, reserve and charge sub-session spend at table prices, and refuse to admit work under a =usd= ceiling on a model the table does not price.
 
 *** Verification
     - test_name: e2e_cost_usage_fields_per_provider_format
@@ -526,15 +542,25 @@
     - test_name: e2e_cost_price_table_report
       description: A versioned price table yields the expected cost for writes by tier and reads.
       status: pending
+    - test_name: e2e_cost_subscription_api_equivalent_and_quota
+      description: Subscription-credential traffic through the proxy is reported with its API-equivalent cost and the plan quota recorded for the account; an account without usage telemetry reports the quota as unknown.
+      status: pending
+    - test_name: e2e_cost_usd_budget_enforced_from_price_table
+      description: A task with a =usd= ceiling is created, admits sub-sessions while spend priced from the table leaves room, and returns =budget_exhausted= once it does not; a sub-session on a model the table does not price is refused admission under the =usd= ceiling.
+      status: pending
     - test_name: live_cost_predicted_hit_billed_as_hit
       description: Opt-in per provider; a request predicted to hit is billed with cache-read tokens.
       status: pending
 
 *** Key Source Files
-    - crates/llm-api-proxy/src/mitm.rs - Capture, session field, stream usage merge
+    - crates/llm-api-proxy/src/mitm.rs - Capture, session field, stream usage merge, =prompt_cache_key= read
+    - crates/llm-api-proxy/src/notification_socket.rs - =LlmApiCallData= capture record
+    - crates/ah-domain-types/src/session_event.rs - =TokenUsage= superset
+    - crates/ah-core/src/mitmproxy_parser.rs - AHR usage parsing
     - crates/ah-tui/src/record.rs - Recorder usage parsing
-    - crates/ah-core/src/mitmproxy_parser.rs - Usage parsing
+    - crates/ah-active-proxy/src/wire/mod.rs - =normalize_usage=, the parser to converge with
     - crates/ah-analytics/src/processor.rs - Per-session aggregation
+    - crates/ah-credentials/src/types.rs - =RateLimitInfo= plan-usage telemetry
     - crates/ah-rest-server/src/budget.rs - USD budgets refused for lack of prices
 
 ** EP11: Persistent-agent type, aliases and fork-mode questions
@@ -577,11 +603,12 @@
 
 *** Key Source Files
     - specs/Persistent-Agents.md - Type definition
-    - crates/ah-core/src/session_writer.rs - Synthetic session construction
-    - crates/ah-agents/src/claude_code/session_writer.rs - Tool-call injection for Claude Code
-    - crates/ah-rest-server/src/session_delivery.rs - Session.deliver
-    - crates/ah-local-db/src/session_obligations.rs - Supervision lease and fencing columns
-    - crates/ah-session-supervision/src/lib.rs - Supervision runtime (deferred upstream)
+    - crates/ah-core/src/session_writer.rs - =AgentSessionWriter= trait; it offers only =inject_message=, so appending a synthetic Read or Edit is new work
+    - crates/ah-agents/src/claude_code/session_writer.rs - Claude Code session entries, including =tool_use= and =tool_result= builders
+    - crates/ah-running-agent/src/session.rs - =Session::deliver= and =deliver_as=
+    - crates/ah-rest-server/src/session_delivery.rs - REST wiring of =Session::deliver=
+    - crates/ah-local-db/src/session_obligations.rs - Obligation, claim-lease and fencing persistence
+    - crates/ah-session-supervision/src/lib.rs - Supervision inventories and re-exports; runtime reconciliation is deferred upstream
 
 ** EP12: The Coordinator
    :PROPERTIES:
@@ -612,7 +639,8 @@
 
 *** Key Source Files
     - specs/Coordinator-Agent.md - Coordinator instance
-    - crates/ah-rest-server/src/session_delivery.rs - Delivery
+    - crates/ah-running-agent/src/session.rs - =Session::deliver=
+    - crates/ah-rest-server/src/session_delivery.rs - REST wiring of delivery
 
 ** EP13: The Spec Index agent and =ah spec ask=
    :PROPERTIES:
@@ -665,7 +693,7 @@
 *** Deliverables
     - [ ] Attribute captured requests to their fork parent and alias, on top of EP14's session and task attribution.
     - [ ] Fork, alias and practice cost reports over EP14's price table.
-    - [ ] Keep =specs/3rd-Party-Agents/Prompt-Caching.md= current from the per-agent fork tests of EP10.
+    - [ ] Keep =specs/3rd-Party-Agents/Prompt-Caching.md= current from the per-agent fork tests of EP10. Commit the parent request those tests record for the current Claude Code release under =crates/llm-api-proxy/tests/fixtures/recorded-agent-requests/claude-code/= and cite it in the Claude Code row in place of the uncommitted 2.1.280 capture.
 
 *** Verification
     - test_name: e2e_cost_attribution_session_fork_alias
