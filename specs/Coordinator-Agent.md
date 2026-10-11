@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-10-09
+last_updated: 2026-10-11
 ---
 
 # The Coordinator Agent — a persistent oracle for a workspace
@@ -67,7 +67,7 @@ Coordinator instead.
 
 ## What it is fed
 
-The wide feed is the workspace's existing durable events, not a new reporting
+The wide feed is derived from facts the substrate records, not a new reporting
 obligation on other agents:
 
 - **sessions**: started, finished, slow, stalled, cancelled — the notification channel's
@@ -82,9 +82,28 @@ obligation on other agents:
 - **decisions**: additions to the canonical-terms registry
   ([Glossary.md](Glossary.md)) and to specs.
 
-All of these are already produced. The Coordinator is a consumer of facts the
-substrate already records, which is what keeps it from becoming a tax on every other
-agent.
+Only the session class is produced today, and only per session: lifecycle events
+in each session's event stream (with per-consumer cursors), and the notification
+channel's session kinds. Nothing produces the other classes as events. The feed
+therefore adds one producer and one log:
+
+- **One producer for commits.** The server fetches the branches the workspace
+  declares for each enrolled repository on a periodic sweep, and records each ref
+  update (a branch created, advanced or deleted) and each newly reachable commit
+  exactly once, a merge commit as a merge. The issue, plan and decision classes
+  are derived from the paths those commits change — a file added to or deleted
+  from `issues/`; a `:status:` or `:executive_summary:` change in
+  `milestones/*.org`; an entry added to `specs/Glossary.md`; a file added under
+  `specs/` — so a change that is never committed is never an event.
+- **One log.** Session events and commit-derived events are appended to one
+  workspace-ordered log, each with its class, kind, the artifact it names
+  (session ID, commit SHA, path, milestone ID) and the time the substrate observed
+  it. Each subscriber has a durable consumption checkpoint in that log; delivery
+  and acknowledgement follow
+  [Persistent Agents → Lifecycle](Persistent-Agents.md#lifecycle).
+
+The Coordinator is thus a consumer of facts the substrate records — session state
+and commits — which is what keeps it from becoming a tax on every other agent.
 
 ## What it is allowed to assert
 
@@ -107,7 +126,10 @@ So its claims carry the same discipline the notification channel applies to pros
 Only by messaging the sessions concerned, using the existing cross-agent messaging
 surface (`ah agent command message`, see
 [Cross-Agent-Messaging.md](Cross-Agent-Messaging.md)). It does not edit code, does not
-cancel sessions, and does not reassign work.
+cancel sessions, and does not reassign work. This is enforced at launch, not only
+asked for in its prompt: the Coordinator's session sees the workspace's
+repositories read-only, can write only its activity index (below), and is refused
+session control and task creation.
 
 That restraint is deliberate: an agent with a longitudinal view and write access is an
 agent that can make a longitudinal mistake everywhere at once. Messaging leaves the
@@ -147,10 +169,17 @@ Two Coordinator-specific consequences:
   arriving further apart than the cache lifetime pays a full cache write per event.
   Wakeups should therefore be batched to the cache lifetime: deliver unread events
   together rather than one at a time, unless an event warrants an immediate
-  intervention.
-- **The activity index belongs in the repository**, not only in the Coordinator's
-  context, because re-reading it after compaction is what keeps an aggressive
-  budget from steadily degrading the oracle.
+  intervention. An event warrants one when its kind is one the
+  [notification channel](Agent-Notification-Channel.md) admits; it is delivered at
+  once, with every other unread event.
+- **The activity index belongs outside the Coordinator's context**, because
+  re-reading it after compaction is what keeps an aggressive budget from steadily
+  degrading the oracle. It is the workspace artifact `activity-index`, held by the
+  server with its revisions as the [Spec Index](Spec-Index-Agent.md#the-index)'s
+  index is, materialized into the Coordinator's working directory and stored as a
+  new revision after each turn that changes it. It is not committed to a
+  repository: a commit per update would be a version-control event in the
+  Coordinator's own feed, and the Coordinator writes nothing to the repositories.
 
 Its budget is the `context-token-budget` option of the `coordinator` practice.
 
@@ -183,8 +212,20 @@ Glossary as that registry's convention requires.
 audit — "the M24 audit found eleven of their deliverables unimplemented" — and because
 its prompt describes exactly an audit: "Scope & Verification Accounting", "purely
 analytical reconciliation", "never alter code or milestone status", reporting to the
-Supervisor. The rename cost almost nothing: no Rust code named the role, so it touched
-one prompt, one configuration key and one Glossary entry.
+Supervisor. The rename touched one prompt, one configuration key and one Glossary
+entry, but it missed the sub-session role label: `SubSessionRole` and the server's
+sub-session role check still accept `coordinator`; the milestone loop's
+coordination phase (`ah-lib/loops/milestone-execution.ts`) and the `loop-driver`
+planning strategy's reviewer-selection step still launch auditing sub-sessions with
+it, the latter with its own prompt opening "You are a Coordinator Agent", which the
+proxy's role detection maps to `coordinator`; and `ah review` launches its
+conflict-resolution sub-session with it. None of them resolves a prompt from
+`ah-lib/roles/` by that name today. Before the `coordinator` role gets a prompt
+(`ah-lib/roles/coordinator/`), the label is retired: the coordination phase and the
+reviewer-selection step launch `auditor`, the review conflict-resolution step
+launches `implementation`, since it edits code, the reviewer-selection prompt and
+the proxy's role detection stop using the old name, and the server refuses
+`coordinator` as a sub-session role, so no sub-session can start as the oracle.
 
 Two other uses of the word were deliberately **not** renamed, because they name
 different kinds of thing and no reader confuses them with an agent: `ah review`'s
@@ -195,8 +236,10 @@ session supervision.
 
 ☐ The built-in `coordinator` practice Extension declares this oracle as an
 accumulating `[[persistent_agents]]` part instantiated per workspace, aliased
-`@coordinator`, in `fork` prompt mode; its `context-token-budget` option supplies
-the compaction budget. Lifecycle, forking and cost follow
+`@coordinator`, running the `coordinator` role in `fork` prompt mode on the
+workspace feed (`feed = "workspace"`); its required `context-token-budget` option
+supplies the compaction budget. The role prompt carries the citation discipline,
+the intervention bar and the compaction instructions. Lifecycle, forking and cost follow
 [Persistent Agents](Persistent-Agents.md). It is independent of the Auditor and of
 automatic promotion. See
 [Enabled Practices](Enabled-Practices.md#the-coordinator-practice).

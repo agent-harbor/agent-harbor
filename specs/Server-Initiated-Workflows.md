@@ -181,7 +181,13 @@ apply to every turn and fork it runs.
 
 **Prerequisite:** a workspace-wide event feed with durable per-subscriber
 consumption checkpoints, for accumulating agents. Events are currently exposed per
-session and per task only.
+session and per task only, and nothing produces version-control, issue, plan or
+decision events; the producer and log are specified in
+[Coordinator → What it is fed](Coordinator-Agent.md#what-it-is-fed).
+
+**Prerequisite:** a per-agent compaction trigger that carries instructions
+([Persistent Agents → Bounding an Accumulating Agent](Persistent-Agents.md#bounding-an-accumulating-agent-compaction)),
+which no agent driver has today.
 
 ## Acceptance Criteria
 

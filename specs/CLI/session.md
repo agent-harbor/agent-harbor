@@ -718,6 +718,7 @@ options) accepts:
   --alias <NAME>              Address this session as @NAME
   --description <TEXT>        One-line description shown by `ah session list`
   --prompt-mode <turn|fork>   How prompts from others are handled (default: turn)
+  --seed-from <ALIAS|ID>      Start with a fork of that session's history (`ah session new` only)
 ```
 
 An alias is unique among a workspace's sessions and is written `@NAME` wherever a
@@ -726,8 +727,17 @@ argument beginning with `@` is always resolved as an alias; a session whose deri
 ID would begin with `@` is addressed by its `<repo>/<branch>` form. The server may
 re-point an alias atomically to a replacement session — persistent agents do this on
 rebuild — and records every binding change; `ah session show @NAME` names the current
-binding. `ah session list` gains `ALIAS` and `DESCRIPTION` columns and an `--alias`
-filter. [Persistent agents](../Persistent-Agents.md) always have both.
+binding and when it was bound. `ah session list` gains `ALIAS` and `DESCRIPTION`
+columns and an `--alias <NAME>` filter. [Persistent agents](../Persistent-Agents.md)
+always have both, and `list` and `show` mark them "managed by practice <title>";
+`ah session pause` and `resume` work on them, while `stop` and `cancel` are refused
+with the owning practice named
+([Persistent Agents → Lifecycle](../Persistent-Agents.md#lifecycle)).
+
+`--seed-from` starts the new session from a fork of the named session's history at
+its latest completed turn, with the new session's own role, working directory and
+task; the named session is not changed. See
+[Persistent Agents → Seeding a session](../Persistent-Agents.md#seeding-a-session).
 
 ☐ **Questions and forking.** `ah session prompt` gains:
 
@@ -743,7 +753,10 @@ The command waits for the fork's final answer, prints it to stdout, and exits; t
 fork is removed and nothing is added to the session's history. Fork traffic is
 attributed to the fork and reported against the parent's alias. Without `--btw`, a
 prompt to a `turn`-mode session is unchanged. `--inline` on a fork-mode session
-requires driver permission, because it changes what a persistent agent holds. The
+requires driver permission, because it changes what a persistent agent holds.
+`--timeout` takes the configuration duration syntax (`45s`, `30m`); without it the
+command waits for the fork to end. When it expires, the fork is cancelled and
+released, nothing is printed to stdout, and the command exits with an error. The
 fork mechanism per agent is specified in
 [Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made).
 

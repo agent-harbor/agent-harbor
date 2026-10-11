@@ -1428,9 +1428,10 @@ prompt_mode = "fork"                  # questions are answered in forks
 context     = "accumulating"          # accumulating | materialized
 feed        = "workspace"             # accumulating: event subscription
 compaction_budget = "${options.context-token-budget}"
+cache_lifetime = "long"               # long | short; optional, default long
 # materialized instead declares:
 # artifact = "spec-index"             # the artifact the session has read
-# max_edit_fraction = "${options.max-edit-fraction}"
+# max_edit_percent = "${options.max-edit-percent}"
 ```
 
 ### Categories
@@ -1511,8 +1512,9 @@ and the target (`workflow` or a task template) accept `${options.*}`
 interpolation; changing an option updates the materialized task in place.
 `on_retire` chooses what happens to an in-flight run when the schedule is retired.
 `every` takes a duration in the [`duration` option syntax](#options--schema-driven-dialogs),
-converted at materialization to the scheduler's ISO 8601
-[interval trigger](Scheduled-Tasks.md#interval-syntax); a value that is not a
+converted at materialization to the scheduler's
+[interval trigger](Scheduled-Tasks.md#interval-syntax) in whole seconds
+(`every_secs`); a value that is not a
 whole number of minutes, at least one, fails reconciliation for that part, as the
 scheduler fires at one-minute precision.
 A `workflow` target materializes as the scheduler's `workflow` target and a task
@@ -1523,11 +1525,17 @@ either fires as the Extension's execution principal.
 ### `[[persistent_agents]]`
 
 A durable agent session the server keeps alive per instantiation `scope`, of the
-[persistent agent](Persistent-Agents.md) type: its `alias` and `description`, the
-`role` it runs, its `prompt_mode`, and how it holds context — `accumulating` (an
-event `feed` bounded by `compaction_budget`) or `materialized` (a synthetic session
-over an `artifact`, rebuilt past `max_edit_fraction`). An alias is unique per
-workspace. Its lifecycle — creation, delivery of unread events, consumption
+[persistent agent](Persistent-Agents.md) type: its `id`, `alias` and `description`,
+the `role` it runs, its `prompt_mode`, its `cache_lifetime` where the agent lets
+Agent Harbor choose one, and how it holds `context` — `accumulating` (an event
+`feed` bounded by `compaction_budget`, a positive integer of context tokens) or
+`materialized` (a synthetic session over an `artifact`, rebuilt once its edit log
+exceeds `max_edit_percent` of the artifact's size). `max_edit_percent` is an
+integer from 1 to 100: option types have no fractional number, and a percentage
+needs none. After `${options.*}` interpolation, a budget or percentage that is not
+an integer in range, or fields of the other context kind, fail reconciliation for
+that part, as an `every` that is not a whole number of minutes does. An alias is
+unique per workspace. Its lifecycle — creation, delivery of unread events, consumption
 checkpoints, suspension at a safe point when retired, resumption of the same
 session when re-enabled, rebuilds — is specified in
 [Persistent Agents](Persistent-Agents.md#lifecycle).

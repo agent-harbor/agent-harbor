@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md; EP8, EP10 and EP14 can start in parallel after review; EP1 also waits on Extensions M2 and Workspace-and-Execution-Profiles WA1.
+  :next_steps: Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md; EP8, EP10, EP14, EP16 and EP17 can start in parallel after review; EP1 also waits on Extensions M2 and Workspace-and-Execution-Profiles WA1.
   :last_updated: 2026-10-11
   :current_milestone: EP1
   :executive_summary: Practices as Extensions; persistent agents (Coordinator, Spec Index) with cheap forks; promotion; cost and cache accounting.
@@ -10,8 +10,8 @@
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: Deliver configurable development practices as Extensions with a Practices view; assemble prompts from enabled Extensions; reconcile practice-owned schedules and persistent agents; automate agents-to-dev promotion; define persistent agents with cheap forks, aliases and fork-mode questions; ship the Coordinator and Spec Index agents; measure cost with cache reads and writes.
-  :related_specs: [[file:../specs/Enabled-Practices.md][Enabled Practices]], [[file:../specs/Extensions.md][Extensions]], [[file:../specs/Scheduled-Tasks.md][Scheduled Tasks]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:../specs/Persistent-Agents.md][Persistent Agents]], [[file:../specs/Coordinator-Agent.md][Coordinator]], [[file:../specs/Spec-Index-Agent.md][Spec Index]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/3rd-Party-Agents/Prompt-Caching.md][Prompt Caching]], [[file:../specs/Workflows.md][Workflow Commands]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/CLI/extensions.md][Extensions CLI]], [[file:../specs/CLI/repo.md][Repo CLI]], [[file:../specs/CLI/ai-workflow.md][Implementation Workflow]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files]], [[file:../specs/ah-lib/ah-lib-overview.md][ah-lib Overview]], [[file:2026-09-25-Extensions.milestones.org][Extensions Milestones (M2)]], [[file:2026-10-06-Workspace-and-Execution-Profiles.milestones.org][Workspace and Execution Profiles (WA1)]], [[file:../specs/Agent-Session-Supervision.md][Agent Session Supervision]], [[file:Agent-Session-Supervision.milestones.org][Agent Session Supervision Milestones (M1, M5)]]
+  :initiative_goals: Deliver configurable development practices as Extensions with a Practices view; assemble prompts from enabled Extensions; reconcile practice-owned schedules and persistent agents; automate agents-to-dev promotion; define persistent agents with cheap forks, aliases and fork-mode questions; trigger compaction per agent and feed workspace events to accumulating agents; ship the Coordinator and Spec Index agents; measure cost with cache reads and writes.
+  :related_specs: [[file:../specs/Enabled-Practices.md][Enabled Practices]], [[file:../specs/Extensions.md][Extensions]], [[file:../specs/Scheduled-Tasks.md][Scheduled Tasks]], [[file:../specs/Server-Initiated-Workflows.md][Server-Initiated Workflows]], [[file:../specs/Persistent-Agents.md][Persistent Agents]], [[file:../specs/Coordinator-Agent.md][Coordinator]], [[file:../specs/Spec-Index-Agent.md][Spec Index]], [[file:../specs/CLI/session.md][Session CLI]], [[file:../specs/Manager-Agent-Invocations.md][Manager Agent Invocations]], [[file:../specs/LLM-Request-Capture.md][LLM Request Capture]], [[file:../specs/3rd-Party-Agents/Prompt-Caching.md][Prompt Caching]], [[file:../specs/Workflows.md][Workflow Commands]], [[file:../specs/Configuration.md][Configuration]], [[file:../specs/CLI/extensions.md][Extensions CLI]], [[file:../specs/CLI/repo.md][Repo CLI]], [[file:../specs/CLI/ai-workflow.md][Implementation Workflow]], [[file:../ah-lib/specs/Milestones-Files.md][Milestone Files]], [[file:../specs/ah-lib/ah-lib-overview.md][ah-lib Overview]], [[file:2026-09-25-Extensions.milestones.org][Extensions Milestones (M2)]], [[file:2026-10-06-Workspace-and-Execution-Profiles.milestones.org][Workspace and Execution Profiles (WA1)]], [[file:../specs/Agent-Session-Supervision.md][Agent Session Supervision]], [[file:Agent-Session-Supervision.milestones.org][Agent Session Supervision Milestones (M1, M5)]]
   :END:
 
   Implementation is pending specification review. Verification names below are
@@ -23,8 +23,9 @@
   practice-owned schedules running idempotent workflows, and the Coordinator is a
   =[[persistent_agents]]= part whose per-agent fork cost is proven first.
 
-  Three milestones have no dependencies and can start at once: EP8 (forge write
-  client), EP10 (fork capability matrix) and EP14 (cost and cache accounting).
+  Five milestones have no dependencies and can start at once: EP8 (forge write
+  client), EP10 (fork capability matrix), EP14 (cost and cache accounting), EP16
+  (per-agent compaction trigger) and EP17 (workspace event feed).
   EP1 (practice model) has no dependency in this file but waits on two external
   milestones. From EP1 follow EP2 (prompt assembly), then EP3 (standard
   practice content); EP5 (owned schedules); EP4 (Practices view, after EP2 and
@@ -32,9 +33,10 @@
   landing-branch rules); and EP7 (repo init, after EP3 and EP5). EP9
   (promotion and the PR-gated landing-branch route) needs EP3, EP5, EP6 and EP8.
   EP11 defines the persistent-agent type on EP1, EP5, EP10 and EP14; EP12
-  (Coordinator) and EP13 (Spec Index) instantiate it on EP11 and EP14, and EP15
-  adds fork and alias cost attribution on EP10, EP11 and EP14. File order follows the
-  dependencies, so EP5 precedes EP4 and EP14 precedes EP11.
+  (Coordinator) instantiates it on EP11, EP14, EP16 and EP17, EP13 (Spec Index)
+  on EP11 and EP14, and EP15 adds fork and alias cost attribution on EP10, EP11
+  and EP14. File order follows the dependencies, so EP5 precedes EP4, EP14
+  precedes EP11, and EP16 and EP17 precede EP12.
 
   Other campaigns consume these milestones: Workspace-and-Execution-Profiles WA6
   creates pull requests through the EP8 forge client, and WA5b switches EP5's
@@ -225,7 +227,7 @@
 
 *** Deliverables
     - [ ] Scheduler: nullable owner key =(tenant, extension, part kind, part id, instantiation scope)= (part kind =schedule=), workspace and repository scope, upsert by owner, retirement with revival (=retired_at=, distinct from the =Disabled= soft-delete status), fire-time effectiveness check, =on_retire=.
-    - [ ] Add the =[[schedules]]= part with =${options.*}= interpolation and an optional =when= guard. =every= takes a duration in EP1's =duration= syntax, converted at materialization to the scheduler's ISO 8601 interval trigger; a value that is not a whole number of minutes, at least one, fails reconciliation for that part.
+    - [ ] Add the =[[schedules]]= part with =${options.*}= interpolation and an optional =when= guard. =every= takes a duration in EP1's =duration= syntax, converted at materialization to the scheduler's interval trigger in seconds (=every_secs=); a value that is not a whole number of minutes, at least one, fails reconciliation for that part.
     - [ ] Add the =workflow= variant to =ScheduledTaskSpec= (today =Task= and =DelegatedAgentInbound=) and its dispatch: a fire creates one workflow task, labelled with the workflow and the owner key, that runs the referenced ah-lib workflow on the Generalized Workflow Engine in a server-managed working copy of the scope's repository, with the owner key, scope and resolved options as JSON input. No server-side runner for the engine exists (=ah exec= runs it only in the client, editing the caller's checkout in place), so this milestone adds one that reuses the engine and =workflow_task_request='s task shape with a server-managed working copy instead of =in_place=. Map a template's =workflow= target to it and a task template to =Task= with the scope's workspace and repository; resolve the reference through the overlay chain at materialization and fail reconciliation for that part, visibly, when it does not resolve.
     - [ ] Fire owned schedules as the Extension's execution principal =extension:<name>= (Server-Initiated-Workflows.md, Authority): no organization role, launches confined to the owned resource's workspace and repository, acting in the team that owns that workspace, the Extension's effective capability envelope, the default task profile and budget. The dispatcher's host bearer token is not the task's identity; the task records the principal, owner key and enablement origin.
     - [ ] Reconciler as a pure desired-set function plus an applier per part kind, keyed by the full owner key and generic over part kind so EP11 adds the persistent-agent applier without changing it; run on fragment writes and reloads, Extension install/update/removal, server deletion of a workspace (WA1), startup and a periodic sweep. Owned rows whose workspace no longer exists are retired.
@@ -263,7 +265,7 @@
       description: Postgres-gated; two servers reconciling concurrently produce exactly one owned row per key.
       status: pending
     - test_name: e2e_practices_schedule_every_from_duration_option
-      description: A fixture schedule with =every = "${options.interval}"= materializes as an interval trigger of =PT30M= for =30m=; setting the option to =2h= updates the same row to =PT2H=; =90s= fails reconciliation for that part with a visible error naming the part and the option.
+      description: A fixture schedule with =every = "${options.interval}"= materializes as an interval trigger with =every_secs = 1800= for =30m=; setting the option to =2h= updates the same row to =every_secs = 7200=; =90s= fails reconciliation for that part with a visible error naming the part and the option.
       status: pending
     - test_name: e2e_practices_schedule_workflow_target_runs_workflow
       description: A fixture Extension in an ah-lib overlay declares a schedule whose =workflow= names a fixture workflow that writes its JSON input to a file. With an injected clock past the fire and no =ah exec= client running, the real server creates one workflow task labelled with the workflow and owner key, and the file holds the owner key, the repository scope and the resolved option values. Setting an option so the =when= guard is false retires the row; a reference that does not resolve leaves no row and reports the part's error.
@@ -285,7 +287,7 @@
     - crates/ah-domain-types/src/scheduled_task.rs - =ScheduledTask= model and the =ScheduledTaskSpec= target union that gains =Workflow=
     - crates/ah-local-db/src/scheduled_tasks.rs - Store
     - crates/ah-local-db/migrations/ - Schema migrations (SQLite and Postgres)
-    - crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs - Fire-time check; =RestFireDispatcher= posts every fire with one host bearer token today
+    - crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs - Fire-time check; =RestFireDispatcher= posts every fire to the local server with no bearer token today
     - crates/ah-cli/src/exec_cmd.rs - Client-side Generalized Workflow Engine and =workflow_task_request=, the workflow-task shape a workflow fire reuses
     - crates/ah-rest-server/src/middleware/tenant.rs - =AuthenticatedTenantPrincipal=, which the Extension principal must fit without an organization role
     - crates/ah-scheduled-tasks-runtime/src/runner.rs - Scheduler loop that fires due schedules
@@ -649,37 +651,66 @@
    :END:
 
 *** Deliverables
-    - [ ] Session aliases and descriptions: =--alias=, =--description= at session start; =@NAME= resolution wherever a session ID is accepted; atomic re-pointing with recorded bindings; =ALIAS= and =DESCRIPTION= in =ah session list=.
-    - [ ] Prompt modes: =--prompt-mode turn|fork= at start; =ah session prompt --btw= forks, waits and prints the answer; =--inline= on fork-mode sessions requires driver permission.
-    - [ ] Add the =[[persistent_agents]]= part (alias, description, role, prompt mode, accumulating or materialized) and reconcile it through the EP5 ownership model.
-    - [ ] One session per owner key: persisted launch intent, supervision lease and fencing, suspension at a safe point on retirement, resumption on re-enable.
-    - [ ] Materialized agents: build a synthetic session over an artifact in a pinned environment, fold each artifact revision into one synthetic edit, rebuild and re-point the alias on cache expiry (EP14's predicted expiry or an observed miss), edit-log growth or prefix-breaker change.
+    - [ ] Session aliases and descriptions: =--alias= and =--description= on =ah session new= and the launchers sharing its options; =@NAME= resolution wherever a session ID is accepted, an =@= argument always resolving as an alias and a session whose derived ID begins with =@= addressed by its =<repo>/<branch>= form; alias uniqueness per workspace; atomic re-pointing with every binding change recorded; =ALIAS= and =DESCRIPTION= columns and an =--alias <NAME>= filter in =ah session list=; =ah session show @NAME= naming the current binding and when it was bound.
+    - [ ] Prompt modes: =--prompt-mode turn|fork= at start; =ah session prompt --btw= forks, waits and prints the answer; =--timeout <DURATION>= cancels and releases the fork, prints nothing and exits with an error; =--inline= on fork-mode sessions requires driver permission.
+    - [ ] Seeding: =ah session new --seed-from <ALIAS|SESSION_ID>= starts a long-lived session from a process or reconstruction fork of the named session at its latest completed turn (EP10), with its own role, working directory and task, delivered as its first prompt; it writes nothing to the parent.
+    - [ ] Add the =[[persistent_agents]]= part with the fields of =specs/Extensions.md=: =id=, =alias=, =description=, =scope=, =role=, =prompt_mode=, =context= (=accumulating= or =materialized=), =feed= and =compaction_budget= for accumulating, =artifact= and =max_edit_percent= for materialized, and the optional =cache_lifetime=. Reconcile it through the EP5 ownership model under the owner-key part kind =persistent_agent=. After =${options.*}= interpolation, a non-integer or non-positive =compaction_budget=, a =max_edit_percent= outside 1 to 100, or fields of the other context kind fail reconciliation for that part.
+    - [ ] One session per owner key: persisted launch intent and idempotency key, supervision lease and fencing, suspension at a safe point on retirement, resumption of the same session on re-enable.
+    - [ ] Run every persistent-agent turn and fork as the owning Extension's execution principal with the capability grants a human-launched session of the part's role needs; a part whose role needs a grant the Extension's effective envelope lacks is not created and is shown as blocked.
+    - [ ] Show owned sessions as "managed by practice <title>" in =ah session list|show=, the WebUI and the TUI. =ah session pause @NAME= stops deliveries and rebuilds until =resume=, while questions are still answered from forks; reconciliation never resumes a paused agent; =stop= and =cancel= on an owned session are refused naming the owning practice.
+    - [ ] Launch persistent agents, their forks and their rebuilds with the long prompt-cache lifetime where the agent lets Agent Harbor choose it (Claude Code's =CLAUDE_CODE_PROMPT_CACHE_TTL=), or the short one when the part declares =cache_lifetime = "short"=.
+    - [ ] Server-held workspace artifacts: named files per workspace with numbered revisions, stored by the server and never committed, each revision recording the repository commits it was built from; materialized into a session's working directory on demand.
+    - [ ] Append a synthetic =Read= and a synthetic edit through =AgentSessionWriter= (it offers only =inject_message= today) for each agent with a session writer, starting with Claude Code's =tool_use= and =tool_result= builders; a materialized part on an agent without them is refused at creation.
+    - [ ] Materialized agents: build a synthetic session over the part's artifact in a dedicated working directory with no Git state, under a recorded agent version, model, tool and MCP configuration and credential account; fold each artifact revision into one synthetic edit; rebuild and re-point the alias on cache expiry (EP14's predicted expiry or an observed miss), an edit log past =max_edit_percent= of the artifact's size, or a prefix-breaker change.
 
 *** Verification
     - test_name: e2e_persistent_alias_resolution_and_listing
-      description: An alias resolves in prompt, show, logs and branch; list shows alias and description; a rebind is atomic and recorded.
+      description: Through the real CLI and server, an alias resolves in =prompt=, =show=, =logs= and =branch=; =list= shows alias and description and =--alias= filters to one row; a second session claiming the alias is refused; a rebind is atomic, recorded, and named by =show @NAME=; a session whose derived ID begins with =@= is reached by its =<repo>/<branch>= form.
       status: pending
     - test_name: e2e_persistent_btw_forks_and_discards
       description: Real agent against the scenario mock; =--btw= on a turn-mode session prints the fork's answer and the parent's next request contains neither question nor answer.
       status: pending
+    - test_name: e2e_persistent_btw_timeout_releases_fork
+      description: The scenario mock stalls the fork's response; =--timeout 2s= exits with an error and empty stdout, the fork is cancelled and released, and the parent's next request is unchanged.
+      status: pending
     - test_name: e2e_persistent_fork_mode_and_inline_override
       description: A fork-mode session answers prompts from forks; =--inline= adds a turn only for a driver.
+      status: pending
+    - test_name: e2e_persistent_seed_from_session
+      description: Real agent against the scenario mock; a session started with =--seed-from @NAME= sends a first request containing the parent's history and its own task, in its own working directory, and the parent's next request contains nothing from it.
+      status: pending
+    - test_name: e2e_persistent_part_fields_validated
+      description: Fixture manifests whose interpolated =max_edit_percent= is 0, 101 or =25.5=, whose =compaction_budget= is negative, or that mix accumulating and materialized fields each fail reconciliation for that part with the field named, and create no session.
       status: pending
     - test_name: e2e_persistent_single_session_per_owner_key
       description: Concurrent creation, restart and two-server takeover with fencing leave exactly one live session per owner key.
       status: pending
     - test_name: e2e_persistent_retire_and_resume_same_session
-      description: Disabling suspends at a safe point; re-enabling resumes the same session with its checkpoint and alias.
+      description: Disabling suspends at a safe point; re-enabling resumes the same session with its history and alias.
+      status: pending
+    - test_name: e2e_persistent_runs_as_extension_principal
+      description: A persistent agent's session and its forks record the Extension's principal and owner key; a part whose role needs a grant the Extension lacks is reported blocked and no session is created.
+      status: pending
+    - test_name: e2e_persistent_managed_pause_and_refusals
+      description: =list= and =show= mark the owned session as managed by its practice; pause holds a delivery until resume while a =--btw= question is still answered; a reconciliation sweep leaves it paused; =stop= and =cancel= are refused naming the practice.
+      status: pending
+    - test_name: e2e_persistent_cache_lifetime_at_launch
+      description: Claude Code against the scenario mock; a persistent agent's requests and its fork's first request carry the long-lifetime cache directives, and with =cache_lifetime = "short"= both carry the short one.
       status: pending
     - test_name: e2e_materialized_revision_is_one_synthetic_edit
       description: Each artifact revision appends exactly one synthetic edit; the next question's request extends the previous one's prefix.
       status: pending
+    - test_name: e2e_materialized_fixed_environment
+      description: The synthetic session's working directory has no =.git=, the artifact is not committed to any repository, and its first request carries the recorded agent version, model, tool set and account whatever the asker's environment.
+      status: pending
     - test_name: e2e_materialized_rebuild_triggers
-      description: Edit-log growth, a predicted cache expiry and an agent version change each rebuild the session and re-point the alias.
+      description: Edit-log growth past =max_edit_percent=, a predicted cache expiry and an agent version change each rebuild the session and re-point the alias.
       status: pending
 
 *** Key Source Files
     - specs/Persistent-Agents.md - Type definition
+    - specs/CLI/session.md - Aliases, prompt modes, =--seed-from= and =--timeout=
+    - crates/ah-cli/src/session_cmd.rs - =ah session= subcommands and session-ID arguments
     - crates/ah-core/src/session_writer.rs - =AgentSessionWriter= trait; it offers only =inject_message=, so appending a synthetic Read or Edit is new work
     - crates/ah-agents/src/claude_code/session_writer.rs - Claude Code session entries, including =tool_use= and =tool_result= builders
     - crates/ah-running-agent/src/session.rs - =Session::deliver= and =deliver_as=
@@ -687,37 +718,148 @@
     - crates/ah-local-db/src/session_obligations.rs - Obligation, claim-lease and fencing persistence
     - crates/ah-session-supervision/src/lib.rs - Supervision inventories and re-exports; runtime reconciliation is deferred upstream
 
+** EP16: Per-agent compaction trigger and observer
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+   No agent driver triggers or observes compaction today. This milestone adds the
+   per-agent capability that EP12's compaction budget enforces, as EP10 does for
+   forks.
+
+*** Deliverables
+    - [ ] A compaction capability per agent driver: trigger a compaction carrying given instructions, and report when one starts and ends with its trigger (=manual= or =auto=). Claude Code: =/compact <instructions>= driven into the session's pty, observed by its =PreCompact= hook. Codex: =/compact= into the pty as Agent Harbor runs it today (=Op::Compact= or app-server =thread/compact/start= where the app-server is driven), instructions set at launch through =compact_prompt=, observed by its =PreCompact= and =PostCompact= hooks. Gemini CLI: =/compress=, which takes no instructions, observed by its =PreCompress= hook.
+    - [ ] Record per agent and provider whether the instructions are carried. Codex reads =compact_prompt= only for local compaction (=codex-rs/core/src/tasks/compact.rs= in the Codex source); with a remote-compaction provider (OpenAI's) the remote =/responses/compact= request does not read it, which the proxy records.
+    - [ ] Expose the capability per agent and provider (trigger, carried instructions, observer) for creation-time checks.
+    - [ ] Record each compaction as a session event with its trigger, instructions and context tokens before and after, the latter from EP14's typed usage once it lands and absent until then.
+    - [ ] Update the compaction table in =specs/Persistent-Agents.md= from the tests' results.
+
+*** Verification
+    - test_name: e2e_compaction_trigger_carries_instructions
+      description: Per agent with a trigger, real binary against the scenario mock; the substrate triggers a compaction with fixed instructions; the mock receives the summarisation request containing those instructions where the matrix says they are carried; the next request after it is the compacted context.
+      status: pending
+    - test_name: e2e_compaction_observed_manual_and_auto
+      description: A substrate-triggered compaction is recorded as =manual= and one the agent starts itself at its own threshold as =auto=, each with start and end and the instructions recorded.
+      status: pending
+    - test_name: e2e_compaction_capability_matrix
+      description: The capability query reports trigger and carried instructions for Claude Code, a trigger without carried instructions for Gemini CLI and for Codex configured for a remote-compaction provider, and both for Codex on a local-compaction provider.
+      status: pending
+    - test_name: e2e_compaction_remote_observed_by_proxy
+      description: Codex against a mock serving =/responses/compact=; the proxy records the remote compaction request and the capability matrix marks the instructions as not carried.
+      status: pending
+
+*** Key Source Files
+    - specs/Persistent-Agents.md - Compaction policy and per-agent table
+    - specs/3rd-Party-Agents/Claude-Code-Hooks.md - =PreCompact= input with =trigger= and =custom_instructions=
+    - crates/ah-agents/src/pty_running_agent.rs - Driving slash commands into a session's pty
+    - crates/ah-agents/src/claude.rs - Claude Code launch and hooks
+    - crates/ah-agents/src/codex.rs - Codex launch; TUI or =codex exec=, no app-server driver
+    - crates/ah-agents/src/gemini.rs - Gemini CLI launch
+    - crates/llm-api-proxy/src/mitm.rs - Capture of the remote compaction request
+    - tests/e2e-tests/acp-client-runs-scenario/ - Real-agent scenario harness
+
+** EP17: Workspace event feed
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :complexity: large
+   :END:
+
+   Events exist only per session (=session_events= with per-consumer
+   =session_event_cursors=) and per task. Nothing produces version-control, issue,
+   plan or decision events. This milestone adds the producer and the log that
+   =specs/Coordinator-Agent.md= (What it is fed) specifies.
+
+*** Deliverables
+    - [ ] A workspace-ordered event log with class, kind, the artifact named (session ID, commit SHA, path, milestone ID) and observation time, and durable per-subscriber consumption checkpoints with acknowledge and replay from the checkpoint; Postgres and SQLite migrations.
+    - [ ] Session producer: append the session lifecycle events the server records (started, awaiting input, resumed, ended with its outcome) and the notification channel's session kinds to the workspace log.
+    - [ ] Commit producer: on a periodic sweep, fetch the branches the workspace declares for each enrolled repository; record each ref update (branch created, advanced, deleted) and each newly reachable commit exactly once, a merge commit as a merge; survive restart and force-pushes without duplicates.
+    - [ ] Derive the issue, plan and decision classes from each recorded commit's changed paths: =issues/= file added or deleted; =:status:= or =:executive_summary:= changed in =milestones/*.org=, through the shared milestone parser; entry added to =specs/Glossary.md=; file added under =specs/=.
+
+*** Verification
+    - test_name: e2e_feed_commit_derived_events
+      description: Real Git remote; commits that add and delete an =issues/= file, change a milestone's =:status:= and =:executive_summary:=, add a Glossary entry and add a spec each produce exactly the expected classed events naming their artifacts; a commit touching none produces only its version-control event.
+      status: pending
+    - test_name: e2e_feed_ref_updates_once
+      description: Branch creation, a push, a merge and a branch deletion are each recorded once across two sweeps and a server restart; a force-push records the ref update without re-recording reachable commits.
+      status: pending
+    - test_name: e2e_feed_session_events_mirrored
+      description: A real session's start, park, resume and end appear in the workspace log in order with the session ID.
+      status: pending
+    - test_name: e2e_feed_checkpoint_replay
+      description: A subscriber that acknowledges part of the log and restarts receives exactly the unacknowledged events; two subscribers keep independent checkpoints.
+      status: pending
+
+*** Key Source Files
+    - specs/Coordinator-Agent.md - Feed classes, producer and log
+    - crates/ah-local-db/migrations/20260921000001_genesis.up.sql - =session_events= and =session_event_cursors=, the per-session shape to follow
+    - crates/ah-rest-server/src/milestone_parser.rs - Milestone parser for =:status:= and =:executive_summary:= diffs
+    - crates/ah-cli/src/session_progress.rs - Publishes =session.slow=
+
 ** EP12: The Coordinator
    :PROPERTIES:
    :status: planned
-   :depends_on: EP11 EP14
+   :depends_on: EP11 EP14 EP16 EP17
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Workspace-wide event feed with durable per-subscriber consumption checkpoints.
-    - [ ] Accumulating lifecycle: wakeups via =Session.deliver= batched to the cache lifetime EP14 observes, checkpointing, replay after restart, intervention deduplication.
-    - [ ] Enforce the compaction budget, measured from the session's context tokens in EP14's typed usage, through each agent's compaction trigger; refuse agents without one.
-    - [ ] Ship the =coordinator= built-in practice (=@coordinator=, fork mode).
+    - [ ] Subscribe the Coordinator to the EP17 workspace feed with its own consumption checkpoint.
+    - [ ] Accumulating lifecycle: wakeups via =Session.deliver= batched to the cache lifetime EP14 observes, events of a kind the notification channel admits delivered at once with every other unread event, checkpointing, replay after restart, intervention deduplication by event and recipient.
+    - [ ] Enforce the compaction budget, measured from the session's context tokens in EP14's typed usage, through EP16's trigger with the role's compaction instructions; refuse creation of an accumulating persistent agent on an agent and provider lacking EP16's trigger or carried instructions, naming what is missing.
+    - [ ] Retire the =coordinator= sub-session role label before the role gets a prompt: the milestone loop's coordination phase and the =loop-driver= planning strategy's reviewer-selection step launch =auditor=, =ah review='s conflict-resolution step launches =implementation=, and =SubSessionRole=, the =loop-driver= =SessionRole= and the server's sub-session role check drop =coordinator=. The =loop-driver= reviewer-selection prompt stops opening with "You are a Coordinator Agent", and the proxy's role detection by prompt prefix and the IDE scenario that matches that text follow it, so no request is attributed to the =coordinator= role except the oracle's.
+    - [ ] Add the =coordinator= role prompt under =ah-lib/roles/coordinator/=: cited overviews, "I do not know", the intervention bar, interventions only through =ah agent command message=, and compaction instructions toward references with a re-read of them on wakeup.
+    - [ ] Launch the Coordinator with the workspace's repositories read-only and only its =activity-index= workspace artifact (EP11) writable, stored as a new revision after each turn that changes it; refuse it session control and task creation.
+    - [ ] Ship the =coordinator= built-in practice: one accumulating =[[persistent_agents]]= part at workspace scope, =@coordinator= with its description, the =coordinator= role, fork mode, =feed = "workspace"=, and =compaction_budget= from its required positive-integer =context-token-budget= option.
 
 *** Verification
     - test_name: e2e_coordinator_event_replay_from_checkpoint
       description: Events past the checkpoint are redelivered after a crash; interventions are deduplicated by event and recipient.
       status: pending
     - test_name: e2e_coordinator_batched_wakeups
-      description: Events arriving within the cache lifetime are delivered together; an urgent event is delivered at once.
+      description: Events arriving within the cache lifetime are delivered together; an admitted notification-channel kind is delivered at once with the unread events before it.
       status: pending
     - test_name: e2e_coordinator_compaction_budget_enforced
-      description: Reaching the budget triggers compaction with instructions on agents with a trigger; agents without one are refused.
+      description: Claude Code against the scenario mock; reaching =context-token-budget= triggers a compaction carrying the role's instructions, and the next delivery follows the compacted context.
+      status: pending
+    - test_name: e2e_coordinator_refused_without_compaction
+      description: Enabling the practice with the Coordinator on Gemini CLI, or on Codex with a remote-compaction provider, creates no session and reports the missing capability; Claude Code is accepted.
+      status: pending
+    - test_name: e2e_coordinator_restraint_enforced
+      description: A scripted Coordinator turn that edits a repository file, cancels a session and creates a task is refused each time; writing its activity index stores a new artifact revision and creates no commit; =ah agent command message= reaches the target session.
+      status: pending
+    - test_name: e2e_coordinator_role_label_retired
+      description: The milestone loop's coordination phase, the =loop-driver= planning strategy's reviewer-selection step and the review conflict-resolution step launch =auditor=, =auditor= and =implementation=; the server refuses a sub-session with role =coordinator=; the proxy attributes the reviewer-selection request to =auditor=.
+      status: pending
+    - test_name: e2e_coordinator_practice_manifest
+      description: Enabling the built-in at workspace scope without =context-token-budget= is refused naming the option; with it, one session =@coordinator= is created in fork mode on the workspace feed.
+      status: pending
+    - test_name: e2e_coordinator_seeds_manager
+      description: A Manager started with =--seed-from @coordinator= begins with the Coordinator's history; the Coordinator's next request contains nothing from it.
       status: pending
     - test_name: e2e_coordinator_independent_of_auditor_and_promotion
       description: Enabling or disabling the Coordinator leaves the Auditor role's resolved prompt and every other practice's desired set unchanged; a fixture schedule-owning practice stands in for promotion, so the test does not need EP9.
+      status: pending
+    - test_name: eval_coordinator_cites_and_abstains
+      description: Opt-in, real provider; over a recorded feed, overview answers cite session IDs, commit SHAs or paths that exist, and a question the feed cannot answer gets "I do not know".
       status: pending
 
 *** Key Source Files
     - specs/Coordinator-Agent.md - Coordinator instance
     - crates/ah-running-agent/src/session.rs - =Session::deliver=
     - crates/ah-rest-server/src/session_delivery.rs - REST wiring of delivery
+    - crates/ah-cli/src/role_prompt.rs - =BUILT_IN_ROLES=
+    - crates/ah-rest-server/src/handlers/sdk.rs - =validate_sub_session_role= accepts =coordinator=
+    - js-libs/sdk/src/index.ts - =SubSessionRole= includes =coordinator=
+    - ah-lib/loops/milestone-execution.ts - Coordination phase launched as =coordinator=
+    - packages/loop-driver/src/strategies/planning.ts - Reviewer-selection step launched as =coordinator=
+    - packages/loop-driver/src/prompts/coordinator-prompt.ts - Reviewer-selection prompt opening "You are a Coordinator Agent"
+    - packages/loop-driver/src/types.ts - =SessionRole= includes =coordinator=
+    - crates/llm-api-proxy/src/scenario/mod.rs - Role detection by prompt prefix maps "You are a Coordinator Agent" to =coordinator=
+    - crates/ah-cli/src/review/resolver.rs - Review conflict-resolution sub-session launched as =coordinator=
+    - crates/ah-cli/src/agent/command.rs - =ah agent command message=
 
 ** EP13: The Spec Index agent and =ah spec ask=
    :PROPERTIES:
@@ -727,28 +869,42 @@
    :END:
 
 *** Deliverables
-    - [ ] Maintainer task: index within =index-token-budget=, weighted entries, deterministic layout, line-range edit tool, one revision per run; run by a practice-owned periodic schedule (EP5) that also detects spec commits since the indexed revision, so no event feed is required.
-    - [ ] Oracle: materialized persistent agent =@spec-index= over the index in a pinned environment.
-    - [ ] =ah spec ask= with =session= and =semantic-index= backends, =[spec.ask]= configuration and flags, path validation, visible failure.
-    - [ ] Fill the Manager's =RELEVANT_CONTEXT= slot from =ah spec ask=.
-    - [ ] Ship the =spec-index= built-in practice.
+    - [ ] Maintainer task: index within =index-token-budget=, weighted entries, deterministic layout, line-range edit tool, one revision of the =spec-index= workspace artifact (EP11) per successful run and none for a failed one; run by a practice-owned periodic schedule (EP5) that first finds spec commits since the commits the current revision was built from, so no event feed is required.
+    - [ ] Oracle: materialized persistent agent =@spec-index= over the =spec-index= artifact in a pinned environment, running the =spec-index= role. Pin the agent version and model from the =agent= option, or the workspace default at first build; a change to either rebuilds.
+    - [ ] Add the =spec-index= role prompt under =ah-lib/roles/spec-index/= with the answer contract: one spec per line as path, em dash and reason, most important first, at most =max-results= lines, empty when nothing applies, only paths in the index; plus the citation discipline.
+    - [ ] =ah spec ask [QUESTION]= with =--backend session|semantic-index=, =--session=, =--max-results=, =--question-file=, stdin, and =--json= emitting =[{path, reason}]=; =[spec.ask]= configuration with flags overriding it; the default backend is =session= when a =spec-index= practice is effective, else =semantic-index=. The session backend sends the question with =--btw= and parses the answer, dropping and reporting on stderr unparsable lines, paths absent from the index or the workspace, and lines past =max-results=; an empty answer succeeds; an unavailable backend fails the command.
+    - [ ] Dispatch New-Task Triage: =ManagerSituation::NewTaskTriage= is declared but no decision point produces it, and the Manager's new-task launch (=crates/ah-cli/src/manager.rs=) renders only the mode prompt. Render =New-Task-Triage.md= on new-task launch with =TASK_DESCRIPTION= from the task (the assembler fills it with an empty string), =MODE_PROMPT= (also empty today), =PROJECT_SUMMARY=, =SPEC_ROOT= and =AVAILABLE_CLI_TOOLS=, and fail on an unfilled placeholder as the M0 situations do.
+    - [ ] Fill the triage prompt's =RELEVANT_CONTEXT= slot from =ah spec ask=, or an explicit unavailability reason.
+    - [ ] Ship the =spec-index= built-in practice: the maintainer schedule and one materialized =[[persistent_agents]]= part at workspace scope, =@spec-index= with its description, fork mode, =artifact = "spec-index"= and =max_edit_percent= from its =max-edit-percent= option (=int=, default 25); options =index-token-budget= (default 30000) and =agent=.
     - [ ] History-derived evaluation set and recall reporting per index revision.
 
 *** Verification
     - test_name: e2e_spec_index_budget_and_determinism
       description: Spec additions and removals keep the index within budget; two rebuilds from the same specs are byte-identical.
       status: pending
+    - test_name: e2e_spec_index_artifact_not_committed
+      description: A maintainer run over real Git repositories stores one new =spec-index= revision recording the commits it was built from and creates no commit or branch; a run with no spec changes since stores none; a failed run stores none.
+      status: pending
     - test_name: e2e_spec_index_edits_reach_oracle_cached
       description: Scenario mock with cache-shaped usage; a question after a revision reads the cached prefix and writes only the new edit.
       status: pending
+    - test_name: e2e_spec_index_question_miss_reported
+      description: Scenario mock with cache-shaped usage; a question after the predicted cache expiry is billed as a cache write and reported by EP14 as a miss that should have been a hit, with the reason.
+      status: pending
+    - test_name: e2e_spec_index_agent_pinned
+      description: Changing the =agent= option or the installed agent version rebuilds the oracle and re-points =@spec-index=; changing the workspace default agent does not.
+      status: pending
     - test_name: e2e_spec_ask_backends_and_config
-      description: Both backends answer; configuration selects the backend and session; flags override; invented paths are dropped and reported.
+      description: Both backends answer; with no configuration the backend follows whether =spec-index= is effective; configuration selects the backend and session; flags override; =--question-file=, stdin and =--json= give the same answer.
+      status: pending
+    - test_name: e2e_spec_ask_answer_contract_enforced
+      description: The scenario mock returns an unparsable line, an invented path, a path present in the workspace but not in the index, and more lines than =--max-results=; each is dropped and reported on stderr; an empty answer exits successfully with no output.
       status: pending
     - test_name: e2e_spec_ask_fails_visibly_without_backend
-      description: An unavailable backend fails the command rather than returning an empty answer.
+      description: No session at the alias, a suspended oracle and a missing Semantic Index each fail the command rather than return an empty answer.
       status: pending
     - test_name: e2e_manager_triage_carries_relevant_specs
-      description: The New-Task-Triage prompt contains the =ah spec ask= answer, or an explicit unavailability reason.
+      description: Creating a task through the real CLI renders the New-Task-Triage prompt with the task text, the mode prompt, and the =ah spec ask= answer or an explicit unavailability reason, and no unfilled placeholder.
       status: pending
     - test_name: eval_spec_index_recall_on_history
       description: Opt-in; recall of governing specs and invented-path rate on the history-derived evaluation set.
@@ -757,7 +913,10 @@
 *** Key Source Files
     - specs/Spec-Index-Agent.md - Instance definition
     - crates/ah-semantic-index/ - Semantic Index backend
-    - crates/ah-manager-agent/src/decision/prompt.rs - RELEVANT_CONTEXT is filled with an empty string
+    - crates/ah-manager-agent/src/decision/situation.rs - =NewTaskTriage= declared, never produced
+    - crates/ah-manager-agent/src/decision/context.rs - Decision points map only to the parked-question and turn-end situations
+    - crates/ah-manager-agent/src/decision/prompt.rs - =TASK_DESCRIPTION= and =RELEVANT_CONTEXT= are filled with an empty string
+    - crates/ah-cli/src/manager.rs - New-task launch renders only the mode prompt
     - ah-lib/agents/manager/New-Task-Triage.md - Triage prompt
 
 ** EP15: Fork, alias and practice cost attribution

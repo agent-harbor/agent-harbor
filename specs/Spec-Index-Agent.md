@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-10-09
+last_updated: 2026-10-11
 ---
 
 # The Spec Index Agent — which specs matter for a task
@@ -30,8 +30,10 @@ It has two parts:
 
 One Markdown file per workspace covering every spec in every enrolled repository:
 path, status, a dense summary of what the spec governs, and the terms and
-subsystems it owns. It is a workspace artifact held by the server and materialized
-into the oracle's working directory; it is not committed to any repository.
+subsystems it owns. It is the workspace artifact `spec-index`, held by the server
+with its revisions and materialized into the oracle's working directory
+([Persistent Agents](Persistent-Agents.md#bounding-a-materialized-agent-edits-and-rebuilds));
+it is not committed to any repository.
 
 The index has a **token budget** (`index-token-budget`, default 30,000). The
 maintainer does not truncate to fit; it **weighs** specs — authoritative specs over
@@ -45,14 +47,19 @@ same bytes, and therefore the same cacheable prefix.
 
 ## The Maintainer
 
-The maintainer runs when specs change — on spec commits observed in enrolled
-repositories, and on a periodic sweep — as an ordinary task owned by the
-`spec-index` practice. It reads the changed specs and edits the index **in place**
+The maintainer runs when specs change, as an ordinary task owned by the
+`spec-index` practice. The practice's periodic schedule starts it; each run first
+finds the spec commits in enrolled repositories since the commits the current
+revision was built from, which the server records with each revision, and ends
+without a new revision when there are none. It reads the changed specs and edits the index **in place**
 with a line-range edit tool (`replace_lines(start, end, text)`), so each run's
 change is a small set of hunks rather than a rewritten file. A run that cannot fit a
 change within the budget shortens other entries to make room, still through line-range edits.
 
-Each completed run produces one new **revision** of the index.
+Each completed run produces one new **revision** of the index: the run edits a
+copy of the current revision materialized into its working directory, and when it
+succeeds the server stores the result as the next revision of the `spec-index`
+artifact; a failed run stores none.
 
 ## The Oracle
 
@@ -70,11 +77,14 @@ The oracle is **rebuilt** from the current index, and `@spec-index` re-pointed,
 under the materialized-agent rules of
 [Persistent Agents](Persistent-Agents.md#bounding-a-materialized-agent-edits-and-rebuilds):
 when its cache has expired (the next question would pay a full write anyway), when
-the edit log exceeds `max-edit-fraction` of the index (default 0.25), or when a
-prefix-breaker changes. It runs in a dedicated directory with no Git state under a
+the edit log exceeds `max-edit-percent` per cent of the index (default 25), or when
+a prefix-breaker changes. It runs in a dedicated directory with no Git state under a
 pinned agent, model and tool configuration, because several agents put the working
 directory, Git status and date in the cached prefix.
 
+The oracle runs the `spec-index` role, whose prompt (`ah-lib/roles/spec-index/`)
+carries the answer contract below and the
+[citation discipline](Persistent-Agents.md#what-a-persistent-agent-may-assert).
 The oracle's system instructions require an answer of the form:
 
 ```text
@@ -84,7 +94,10 @@ agent-harbor:specs/Configuration.md — the new key must follow its precedence r
 
 one spec per line, most important first, each with the reason it applies, at most
 `max-results` lines, and an empty answer when nothing in the index applies.
-It must name only paths present in the index.
+It must name only paths present in the index. `ah spec ask` passes `max-results`
+with the question and parses each line as a path, an em dash and a reason; a line
+that does not parse, a path that is not in the index the oracle was built from,
+and lines past `max-results` are dropped and reported as oracle errors.
 
 ## ah spec ask
 
@@ -114,9 +127,15 @@ Backends:
   its top-ranked specs with the matching passage as the reason. It needs no LLM and
   is the fallback when no `spec-index` practice is enabled.
 
+Without `--backend` or `spec.ask.backend`, the backend is `session` when a
+`spec-index` practice is effective for the workspace and `semantic-index` otherwise
+([Configuration](Configuration.md#planned-changes-ah-spec-ask)).
+
 Every returned path is checked to exist in the workspace; a path that does not is
-dropped and reported on stderr as an oracle error. The command fails, rather than
-returning an empty list, when the backend is unavailable.
+dropped and reported on stderr as an oracle error. An empty answer is a valid
+result and exits successfully. The command fails, rather than returning an empty
+list, when the backend is unavailable: no session at the configured alias, a
+suspended or failed oracle, or no Semantic Index.
 
 `ah spec ask` is a general capability any agent may call. The
 [Manager](Manager-Agent.md) is instructed to call it when it starts work on a task,
@@ -141,11 +160,19 @@ The `spec-index` practice ([Enabled Practices](Enabled-Practices.md#the-standard
 declares the maintainer's schedule and the oracle's `[[persistent_agents]]` part.
 Its options:
 
-| Option               | Type             | Default | Meaning                                                      |
-| -------------------- | ---------------- | ------- | ------------------------------------------------------------ |
-| `index-token-budget` | positive integer | 30000   | Size budget of the index file.                               |
-| `max-edit-fraction`  | number in (0, 1] | 0.25    | Edit-log size, relative to the index, that forces a rebuild. |
-| `agent`              | string           | —       | Agent and model the oracle runs on; pinned once chosen.      |
+| Option               | Type                  | Default | Meaning                                                                    |
+| -------------------- | --------------------- | ------- | -------------------------------------------------------------------------- |
+| `index-token-budget` | positive integer      | 30000   | Size budget of the index file.                                             |
+| `max-edit-percent`   | integer from 1 to 100 | 25      | Edit-log size, as a percentage of the index's size, that forces a rebuild. |
+| `agent`              | string                | —       | Agent and model the oracle runs on; pinned once chosen.                    |
+
+`max-edit-percent` is an `int` option, because Extension options have no
+fractional number type; the range is checked when the part is reconciled
+([Extensions → `[[persistent_agents]]`](Extensions.md#persistent_agents)).
+"Pinned once chosen" means the oracle records the agent version and model it was
+built with, from `agent` or, when it is unset, the workspace default at first
+build; a later change of the option or of the installed agent version is a
+prefix-breaker and rebuilds the oracle, and nothing else moves it.
 
 `ah spec ask` reads `spec.ask.backend`, `spec.ask.session` and
 `spec.ask.max-results` ([Configuration](Configuration.md)); flags override them.

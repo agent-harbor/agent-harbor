@@ -359,7 +359,7 @@ Its lifecycle, forks and cost follow [Persistent Agents](Persistent-Agents.md).
 that runs the maintainer when specs change, keeping a size-bounded index of every
 spec in the workspace, and a materialized `[[persistent_agents]]` part aliased
 `@spec-index` that answers `ah spec ask` in short-lived forks. Its options are
-`index-token-budget`, `max-edit-fraction` and the pinned `agent`. When it is
+`index-token-budget`, `max-edit-percent` and the pinned `agent`. When it is
 effective, `ah spec ask` defaults to the session backend and the Manager's triage
 prompt is filled from its answer; without it, `ah spec ask` uses the Semantic Index.
 
