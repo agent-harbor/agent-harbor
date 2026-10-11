@@ -3135,6 +3135,12 @@
     "zulip",
     "Zulip",
     "zulipchat",
-    "zwlr"
+    "zwlr",
+    "checkhealth",
+    "elisp",
+    "luarocks",
+    "rockspec",
+    "rockspecs",
+    "vimdoc"
   ]
 }

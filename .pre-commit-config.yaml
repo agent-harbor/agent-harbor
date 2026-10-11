@@ -72,8 +72,10 @@ repos:
         entry: python3 scripts/hooks/check-merge-conflict.py
         language: system
         types: [text]
-        # Exclude third-party files with header underlines that look like merge conflict markers
-        exclude: ^third_party/detours-rs/
+        # Exclude files whose own format uses header rules that look like merge
+        # conflict markers: third-party underlines, and the 78-column `=` rule
+        # that every Vim help file separates its sections with.
+        exclude: ^(third_party/detours-rs/|ide-plugins/nvim/doc/.*\.txt$)
 
       - id: check-crlf
         name: check CRLF line endings

@@ -3505,6 +3505,18 @@ ide-bench-vscode-cold-start:
 ide-publish-vscode *args:
     node scripts/ide-publish-vscode.cjs {{args}}
 
+# `--check` validates both trees without cloning, `--dry-run` also clones and
+# prints the diff, no argument publishes. See ide-plugins/mirrors/README.md.
+[doc('Publish the Neovim and Emacs plugins to their generated mirror repositories')]
+ide-publish-editor-mirrors *args:
+    node scripts/ide-publish-editor-mirrors.cjs {{args}}
+
+# Builds both mirror trees, loads every Lua module, byte-compiles every Elisp
+# file, and checks the headers MELPA requires. Pushes nothing.
+[doc('CI gate for the editor plugin mirrors')]
+ide-check-editor-mirrors:
+    node scripts/ide-publish-editor-mirrors.cjs --check
+
 # Build WebUI application (SSR mode - default for development/testing)
 webui-build: webui-build-libs
     yarn workspace ah-webui-ssr-sidecar run build

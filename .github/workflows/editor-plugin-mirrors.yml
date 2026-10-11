@@ -1,0 +1,168 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Publish the Neovim and Emacs plugins to their mirror repositories.
+#
+# The plugins live in this monorepo under ide-plugins/{nvim,emacs} and are
+# published to agent-harbor/agent-harbor.nvim and agent-harbor/agent-harbor.el,
+# because an editor plugin manager clones a whole repository to put a few tens
+# of kilobytes on the runtime path, and MELPA will not take a subdirectory at
+# all. ide-plugins/mirrors/README.md describes the arrangement;
+# scripts/ide-publish-editor-mirrors.cjs does the work.
+#
+# Prerequisites (GitHub Secrets):
+#   CI_TOKEN_PROVIDER_APP_ID / _PRIVATE_KEY - GitHub App with contents:write on
+#                                             the two mirror repositories
+#
+# Repository Variables:
+#   ENABLE_PUBLIC_RELEASE      - 'true' to enable publishing (guards against
+#                                missing mirror repositories)
+#   EDITOR_MIRROR_NVIM_REPO    - default agent-harbor/agent-harbor.nvim
+#   EDITOR_MIRROR_EMACS_REPO   - default agent-harbor/agent-harbor.el
+#
+# VALIDATING A CHANGE HERE: dispatch it manually. `dry_run` defaults to true,
+# which builds both trees, clones both mirrors and prints the diff it would
+# push, without pushing — so an environment or template change is checkable
+# before a release tag depends on it.
+
+name: Publish editor plugin mirrors
+
+# A `paths` filter cannot be used alongside `tags`: for a tag push GitHub
+# evaluates it against the push's commit range, which for a tag placed on an
+# existing commit is empty, and the release would silently not publish. So the
+# tag trigger carries no filter, and the dev channel is published on demand
+# rather than on every push to `dev` — this repository's runner capacity is the
+# reason the dev branch skips CI in the first place.
+on:
+  push:
+    tags:
+      - 'v*'
+
+  pull_request:
+    paths:
+      - 'ide-plugins/nvim/**'
+      - 'ide-plugins/emacs/**'
+      - 'ide-plugins/mirrors/**'
+      - 'scripts/ide-publish-editor-mirrors.cjs'
+      - '.github/workflows/editor-plugin-mirrors.yml'
+
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and diff without pushing'
+        type: boolean
+        default: true
+      channel:
+        description: 'Which mirror branch to publish'
+        type: choice
+        options: [release, dev]
+        default: dev
+
+concurrency:
+  # Keyed on the ref so a release tag and a dev push cannot race each other
+  # into the same mirror branch.
+  group: editor-plugin-mirrors-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Runs for every trigger, including pull requests, and pushes nothing. A
+  # change that would break publishing therefore fails before it is merged
+  # rather than during a release.
+  check:
+    name: Validate mirror trees
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        with:
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
+
+      # Needs Neovim and Emacs, which the default dev shell carries: the check
+      # loads every Lua module and byte-compiles every Elisp file, which is
+      # what catches a syntax error or a stale require that no file-presence
+      # assertion would.
+      - name: Build and validate both mirror trees
+        run: just ide-check-editor-mirrors
+
+  publish:
+    name: Publish ${{ inputs.channel || 'release' }}
+    needs: check
+    if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' && github.event_name != 'pull_request' }}
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          # The publisher records the source commit in every mirror commit and
+          # in the generated READMEs, so it needs the real history, not a
+          # grafted shallow HEAD.
+          fetch-depth: 0
+
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@main
+        with:
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
+
+      # GITHUB_TOKEN is scoped to this repository and cannot push to the
+      # mirrors; mint a CI Token Provider app token the way the other
+      # cross-repository syncs do.
+      - name: Generate cross-repo token
+        id: app-token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: agent-harbor
+
+      - name: Publish mirrors
+        env:
+          MIRROR_PUSH_TOKEN: ${{ steps.app-token.outputs.token }}
+          EDITOR_MIRROR_NVIM_REPO: ${{ vars.EDITOR_MIRROR_NVIM_REPO }}
+          EDITOR_MIRROR_EMACS_REPO: ${{ vars.EDITOR_MIRROR_EMACS_REPO }}
+        run: |
+          set -euo pipefail
+
+          # A v* tag is a release: the version comes from the tag, each mirror's
+          # default branch is updated and tagged, and that tag is what
+          # lazy.nvim's `version = "*"` and MELPA Stable resolve against.
+          # Anything else is a dev-channel publish onto the mirrors' `dev`
+          # branch, which carries no tag.
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            channel='${{ inputs.channel }}'
+            dry_run='${{ inputs.dry_run }}'
+          else
+            channel=release
+            dry_run=false
+          fi
+
+          args="--channel $channel"
+          if [ "$dry_run" = "true" ]; then
+            args="$args --dry-run"
+          fi
+
+          echo "::notice::publishing editor mirrors: $args"
+          just ide-publish-editor-mirrors $args | tee "$RUNNER_TEMP/mirrors.log"
+
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          {
+            echo '## Editor plugin mirrors'
+            echo ''
+            echo '```'
+            cat "$RUNNER_TEMP/mirrors.log" 2>/dev/null || echo '(no output)'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
