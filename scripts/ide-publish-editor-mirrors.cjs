@@ -85,11 +85,18 @@ const TARGETS = {
     templates: {
       'README.md': 'emacs/README.md.in',
       'CONTRIBUTING.md': 'CONTRIBUTING.md.in',
+      // Keeps `doom/` and `spacemacs/` in the repository but out of the
+      // installed package: `package-vc-install` unpacks and byte-compiles
+      // everything it finds, and those are framework configuration, not
+      // library code. MELPA's default `:files` spec already takes root *.el
+      // only, so this closes the gap for package-vc and ELPA builds.
+      '.elpaignore': 'emacs/elpaignore.in',
     },
     requiredFiles: [
       'README.md',
       'CONTRIBUTING.md',
       'LICENSE',
+      '.elpaignore',
       'agent-harbor.el',
       'agent-harbor-version.el',
       'agent-harbor-task-prompt.el',
