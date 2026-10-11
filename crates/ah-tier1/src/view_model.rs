@@ -1715,6 +1715,10 @@ impl LauncherViewModel {
                     "error",
                 );
             }
+            AudioEntryEvent::DictationStarted => {}
+            AudioEntryEvent::Transcript { text } => {
+                self.append_dictation(text);
+            }
             AudioEntryEvent::Sent { wav_path } => {
                 let label = wav_path
                     .file_name()
@@ -1735,6 +1739,20 @@ impl LauncherViewModel {
                 );
             }
         }
+    }
+
+    /// Append dictated text to the prompt, separated from what is already
+    /// there, and return the new prompt.
+    pub fn append_dictation(&mut self, text: &str) -> String {
+        let text = text.trim();
+        let mut prompt = self.prompt.trim_end().to_owned();
+        if !prompt.is_empty() && !text.is_empty() {
+            prompt.push(' ');
+        }
+        prompt.push_str(text);
+        self.update_prompt_autocomplete(&prompt);
+        self.active_autocomplete = None;
+        prompt
     }
 
     pub fn stop_desktop_audio_capture(&mut self) {

@@ -1087,11 +1087,17 @@ A minimal long-lived process whose only jobs are:
   [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md): a
   hold-to-talk shortcut and, only when explicitly enabled, an always-on
   leader-keyword listener.
-- Render a _static_ tray icon — the AH constellation in a fixed
-  state, with no per-session aggregation. The activity-driven
-  rendering described in [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)
-  §_Animated Tray Icon_ only kicks in when the full daemon is
-  awake.
+- Own the one Agent Harbor tray / menu-bar icon. While the full daemon
+  is asleep it is _static_ — the AH constellation in a fixed state,
+  with no per-session aggregation. When the daemon is awake, Tier 1
+  subscribes to its activity feed and renders the activity-driven icon
+  described in [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)
+  §_Animated Tray Icon_; it never starts the daemon just to feed the
+  tray. The GUI app does not create a tray of its own, so there is
+  never a second icon.
+- Have no Dock or taskbar presence: on macOS Tier 1 runs as an
+  accessory app (no Dock icon, app switcher entry, or app menu); the
+  tray icon is its only indicator.
 - Render the _fast task-entry UI_ described below when the shortcut
   fires.
 - Spawn the full daemon (per _On-demand spawn_ above) when the user

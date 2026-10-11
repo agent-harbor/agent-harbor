@@ -12,7 +12,9 @@ export global Theme {
     in property <bool> translucent: false;
     out property <bool> dark: override == "dark" || (override != "light" && Palette.color-scheme != ColorScheme.light);
 
-    out property <color> surface: translucent ? (dark ? #1b1b1ebf : #ffffffc4) : (dark ? #1b1b1e : #ffffff);
+    // Over the window-server blur the tint stays light, as in Spotlight, so
+    // the desktop's colors show through while text stays readable.
+    out property <color> surface: translucent ? (dark ? #1e1e2399 : #ffffffa6) : (dark ? #1b1b1e : #ffffff);
     out property <color> line: dark ? #ffffff17 : #00000014;
     out property <color> text: dark ? #ededef : #18181b;
     out property <color> muted: dark ? #a1a1a8 : #5c5c63;
