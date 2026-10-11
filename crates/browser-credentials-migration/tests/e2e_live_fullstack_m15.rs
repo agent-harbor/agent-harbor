@@ -36,6 +36,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use ah_authenticator::{RecordingAuditSink, TrustLevel};
 use ah_cred_test_server::live_secret::live_gate_from_env;
 use ah_cred_test_server::quarantine::{
     FlakeClassifier, ProviderError, QuarantineLedger, RetryOutcome, RetryPolicy,
@@ -51,7 +52,6 @@ use ah_credentials::two_factor::{
     registry_with_vault_factor,
 };
 use ah_credentials::types::AgentSoftware;
-use ah_authenticator::{RecordingAuditSink, TrustLevel};
 use browser_credentials_migration::session::{
     DeviceBoundPolicy, Fingerprint, Migratability, SessionBundle, VerifyStatus, plan_migration,
 };
@@ -84,7 +84,11 @@ fn read_secret(dir: &Path, secret_ref: &str) -> Option<String> {
     let bytes = std::fs::read(dir.join(secret_ref)).ok()?;
     let text = String::from_utf8(bytes).ok()?;
     let trimmed = text.trim().to_string();
-    if trimmed.is_empty() { None } else { Some(trimmed) }
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
 }
 
 /// The per-account real provider base URL / verify URL. The endpoints live in
@@ -95,7 +99,11 @@ fn live_base_url(id: &str) -> Option<String> {
 }
 
 fn live_verify_url(id: &str) -> Option<String> {
-    std::env::var(format!("AH_CRED_LIVE_{}_VERIFY_URL", id.to_ascii_uppercase())).ok()
+    std::env::var(format!(
+        "AH_CRED_LIVE_{}_VERIFY_URL",
+        id.to_ascii_uppercase()
+    ))
+    .ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -161,9 +169,10 @@ async fn drive_live_recovery(
     // (3) Re-run the real login flow + store the minted credential.
     let transport = HttpLoginTransport::new()
         .map_err(|e| classifier.classify(format!("build login transport: {e}")))?;
-    let (_path, _captured) = relogin_recover(&transport, &base_url, &hook, config, id, SEAL_PASSPHRASE)
-        .await
-        .map_err(|e| classifier.classify(format!("relogin against {id}: {e}")))?;
+    let (_path, _captured) =
+        relogin_recover(&transport, &base_url, &hook, config, id, SEAL_PASSPHRASE)
+            .await
+            .map_err(|e| classifier.classify(format!("relogin against {id}: {e}")))?;
 
     Ok(CredentialKind::LongLivedIssuedToken)
 }
@@ -220,8 +229,8 @@ async fn e2e_live_unattended_relogin_all_providers() {
         match outcome {
             RetryOutcome::Ok(kind) => {
                 // Confirm the lineage computes back to healthy (M5 urgency == None).
-                let lineage = LineageKey::new(agent, id.clone(), exec.clone())
-                    .expect("lineage key");
+                let lineage =
+                    LineageKey::new(agent, id.clone(), exec.clone()).expect("lineage key");
                 let urgency = compute_refresh_urgency(
                     &LineageObservation::healthy(kind),
                     chrono::Utc::now(),
@@ -234,7 +243,10 @@ async fn e2e_live_unattended_relogin_all_providers() {
                 );
                 recovered.push(id.clone());
             }
-            RetryOutcome::Quarantined { flake_attempts, last_reason } => {
+            RetryOutcome::Quarantined {
+                flake_attempts,
+                last_reason,
+            } => {
                 eprintln!("quarantined {id} after {flake_attempts} flaky attempts: {last_reason}");
             }
             RetryOutcome::HardFailure(reason) => hard_failures.push(format!("{id}: {reason}")),
@@ -320,7 +332,8 @@ async fn e2e_live_session_migration_non_device_bound() {
 
     // Seal -> "sync" -> unseal on executor B (real vault AES-256-GCM envelope).
     let sealed = bundle.seal(SEAL_PASSPHRASE).expect("seal bundle");
-    let mut migrated = SessionBundle::unseal(&sealed, SEAL_PASSPHRASE).expect("unseal on executor B");
+    let mut migrated =
+        SessionBundle::unseal(&sealed, SEAL_PASSPHRASE).expect("unseal on executor B");
 
     // Inject on executor B + verify against the REAL provider, wrapped in the
     // retry/quarantine helper for provider flakiness.
@@ -331,11 +344,8 @@ async fn e2e_live_session_migration_non_device_bound() {
     let retry = RetryPolicy::default();
     let mut ledger = QuarantineLedger::new();
     let classifier = FlakeClassifier::new();
-    let outcome = run_with_retry_and_quarantine(
-        MIGRATION_ACCOUNT,
-        &retry,
-        &mut ledger,
-        |_attempt| {
+    let outcome =
+        run_with_retry_and_quarantine(MIGRATION_ACCOUNT, &retry, &mut ledger, |_attempt| {
             let ss_json = ss_json.clone();
             let verify_url = verify_url.clone();
             let classifier = classifier.clone();
@@ -348,9 +358,8 @@ async fn e2e_live_session_migration_non_device_bound() {
                     Err(e) => Err(classifier.classify(format!("inject/verify: {e}"))),
                 }
             }
-        },
-    )
-    .await;
+        })
+        .await;
 
     match outcome {
         RetryOutcome::Ok(()) => {
@@ -360,7 +369,10 @@ async fn e2e_live_session_migration_non_device_bound() {
                 "M15 live session migration ({MIGRATION_ACCOUNT}): PASSED (authenticated on executor B)"
             );
         }
-        RetryOutcome::Quarantined { flake_attempts, last_reason } => {
+        RetryOutcome::Quarantined {
+            flake_attempts,
+            last_reason,
+        } => {
             eprintln!(
                 "SKIP-equivalent: {MIGRATION_ACCOUNT} session verify was flaky \
                  ({flake_attempts} attempts: {last_reason}); quarantined: {}",
