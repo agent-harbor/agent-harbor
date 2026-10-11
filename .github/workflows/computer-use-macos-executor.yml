@@ -194,7 +194,26 @@ jobs:
           problems=()
           [[ "$(uname -s)" == "Darwin" ]] || problems+=("not macOS")
           [[ "$(uname -m)" == "arm64" ]] || problems+=("not Apple Silicon (tart and VZ macOS guests are arm64-only)")
-          command -v tart >/dev/null 2>&1 || problems+=("tart is not on PATH")
+          # tart is resolved in two places, in order, because being absent from
+          # PATH does NOT mean it is absent from the host. The runner daemon's
+          # PATH is a list of explicit /nix/store entries (bash, coreutils, git,
+          # nix, direnv, docker, gh, git-lfs ...) and does not include
+          # `/run/current-system/sw/bin`, so a tart installed by nix-darwin is
+          # present and invisible to `command -v`. Measured on the m3 runner
+          # host: tart 2.30.0 at /run/current-system/sw/bin/tart, and that
+          # directory nowhere in either agent-harbor runner's plist PATH.
+          #
+          # The fallback names the nix-darwin SYSTEM PROFILE, never a
+          # /nix/store/... path: store paths rotate on every rebuild, so one
+          # pinned here would be a time bomb that passes today and 404s later.
+          tart_profile_dir="${AH_TART_SYSTEM_PROFILE_DIR:-/run/current-system/sw/bin}"
+          tart_bin=""
+          if command -v tart >/dev/null 2>&1; then
+            tart_bin="$(command -v tart)"
+          elif [[ -x "$tart_profile_dir/tart" ]]; then
+            tart_bin="$tart_profile_dir/tart"
+          fi
+          [[ -n "$tart_bin" ]] || problems+=("tart is on neither PATH nor $tart_profile_dir")
           if [[ ${#problems[@]} -gt 0 ]]; then
             printf '::error::this runner cannot host a macOS guest: %s\n' "${problems[*]}"
             echo "The live half needs a self-hosted Apple-Silicon Mac with tart — the same"
@@ -202,8 +221,19 @@ jobs:
             echo "runners cannot do this: nested virtualization is unsupported there."
             exit 1
           fi
-          tart --version
-          tart list
+
+          # Hand tart to the later steps through a directory containing ONLY a
+          # symlink to it. Prepending $tart_profile_dir wholesale would put the
+          # system profile's bash, git and python3 ahead of the dev shell's for
+          # every subsequent step, which is a much larger change than making one
+          # binary reachable.
+          tart_shim="$(mktemp -d)"
+          ln -s "$tart_bin" "$tart_shim/tart"
+          echo "$tart_shim" >> "$GITHUB_PATH"
+          echo "AH_TART_BIN=$tart_bin" >> "$GITHUB_ENV"
+          echo "tart resolved: $tart_bin"
+          "$tart_bin" --version
+          "$tart_bin" list
 
       - name: Checkout
         uses: actions/checkout@v5
