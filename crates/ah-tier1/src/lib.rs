@@ -42,6 +42,7 @@ mod audio;
 pub mod autostart;
 mod mentions;
 pub mod tray;
+pub mod tray_activity;
 mod view_model;
 
 pub use ah_core::resident::autostart::{AutostartPlatform, AutostartSpec, SYSTEM_COMMAND_RUNNER};
@@ -225,6 +226,8 @@ pub enum Tier1Mode {
     /// Show the real launcher window with one visual-review scenario applied
     /// and keep it on screen, for checking it on the actual desktop.
     Preview { scenario: String },
+    /// Render every tray activity state into one PNG sprite sheet.
+    CaptureTrayGallery { output: PathBuf },
     /// Install per-user login autostart for this Tier-1 binary.
     Install { binary_path: Option<PathBuf> },
     /// Remove per-user login autostart for this Tier-1 binary.
@@ -490,6 +493,13 @@ impl Tier1Config {
                     Duration::from_millis(1),
                 )?;
                 config.set_measure_ttfp_timeout(timeout)?;
+            } else if arg == "--capture-tray-gallery" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--capture-tray-gallery requires an output PNG path"))?;
+                config.set_mode(Tier1Mode::CaptureTrayGallery {
+                    output: PathBuf::from(value),
+                })?;
             } else if arg == "--preview" {
                 let value = args
                     .next()
@@ -1978,9 +1988,15 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::MeasureTtfp { cycles, timeout } => measure_ttfp(config, cycles, timeout),
         Tier1Mode::CaptureVisuals { output_dir } => capture_visuals(output_dir),
         Tier1Mode::Preview { scenario } => preview_scenario(&scenario),
+        Tier1Mode::CaptureTrayGallery { output } => capture_tray_gallery(&output),
         Tier1Mode::Install { binary_path } => install_autostart(binary_path),
         Tier1Mode::Uninstall => uninstall_autostart(),
     }
+}
+
+#[cfg(feature = "tray")]
+fn installed_dark_appearance(launcher: &slint::Weak<LauncherWindow>) -> bool {
+    launcher.upgrade().is_some_and(|ui| ui.get_system_dark())
 }
 
 /// Run as a menu-bar app on macOS: the tray icon is the only presence, with
@@ -2013,7 +2029,7 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     select_resident_launcher_backend()?;
     let controller = LauncherController::new()?;
     let (audio_event_tx, audio_event_rx) = mpsc::channel();
-    let (audio_state_tx, audio_state_rx) = mpsc::channel();
+    let (tray_update_tx, tray_update_rx) = mpsc::channel::<tray::TrayUpdate>();
     let audio_controller = AudioEntryController::spawn(
         config.voice.clone(),
         audio_event_tx,
@@ -2022,7 +2038,7 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     controller.set_audio_controller(audio_controller.clone());
     let _audio_event_thread = spawn_audio_event_dispatcher(
         audio_event_rx,
-        audio_state_tx.clone(),
+        tray_update_tx.clone(),
         controller.weak(),
         controller.view_model_state(),
         controller.visible_state(),
@@ -2051,14 +2067,28 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
         controller.animation_state(),
     );
 
+    // The tray follows the system appearance (macOS draws the constellation
+    // black or white, as the menu bar does).
+    let appearance_tx = tray_update_tx.clone();
+    controller.ui.on_system_appearance_changed(move |dark| {
+        let _ = appearance_tx.send(tray::TrayUpdate::DarkAppearance(dark));
+    });
+    // TODO(tray-activity-feed): feed `TrayUpdate::Activity` from the daemon's
+    // `GET /api/v1/metrics/tokens` SSE stream while the daemon is running,
+    // without ever starting it for the tray (specs/Auto-Daemonization.md,
+    // "Tier 1"; specs/Agent-Harbor-GUI.md "Data source").
+    let _activity_tx = tray_update_tx;
+
     // Status items only appear when created after the application has
     // finished launching, so the tray is installed from inside the loop.
     #[cfg(feature = "tray")]
     let _system_tray = {
+        let launcher_for_tray = controller.weak();
         let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let installed = std::rc::Rc::clone(&slot);
         slint::Timer::single_shot(Duration::ZERO, move || {
-            match tray::SystemTray::install_with_audio_state(tray_action_tx, Some(audio_state_rx)) {
+            let dark = installed_dark_appearance(&launcher_for_tray);
+            match tray::SystemTray::install(tray_action_tx, Some(tray_update_rx), dark) {
                 Ok(tray) => *installed.borrow_mut() = Some(tray),
                 Err(err) => write_diagnostic(format_args!(
                     "ah-tier1 failed to install the tray icon: {err:#}"
@@ -2071,7 +2101,7 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     #[cfg(not(feature = "tray"))]
     let _system_tray = {
         let _ = tray_action_tx;
-        let _ = audio_state_rx;
+        let _ = tray_update_rx;
         None::<()>
     };
 
@@ -2176,6 +2206,120 @@ fn capture_visuals(output_dir: PathBuf) -> anyhow::Result<()> {
         write_diagnostic(format_args!("ah-tier1 capture-visuals: {}", path.display()));
     }
     Ok(())
+}
+
+/// Representative snapshot for each activity state in the tray gallery.
+fn tray_gallery_activity(
+    state: tray_activity::ActivityState,
+    now_ms: u64,
+) -> tray_activity::TrayActivity {
+    use tray_activity::{ActivityState, TrayActivity};
+    let idle = |seconds: u64| TrayActivity {
+        idle_since_ms: Some(now_ms - seconds * 1000),
+        target_tokens_per_sec: 100.0,
+        ..TrayActivity::default()
+    };
+    let active = |rate: f64| TrayActivity {
+        active_agents: 3,
+        tokens_per_sec: rate,
+        target_tokens_per_sec: 100.0,
+        ..TrayActivity::default()
+    };
+    match state {
+        ActivityState::IdleFresh => idle(10),
+        ActivityState::IdleSettling => idle(5 * 60),
+        ActivityState::IdleCalm => idle(20 * 60),
+        ActivityState::Stalled => active(0.2),
+        ActivityState::Low => active(15.0),
+        ActivityState::BelowTarget => active(50.0),
+        ActivityState::NearTarget => active(100.0),
+        ActivityState::AboveTarget => active(200.0),
+    }
+}
+
+/// specs/Agent-Harbor-GUI.md "Testing": every state × animation phase ×
+/// agent-count variant, plus the macOS monochrome rows, on a split light and
+/// dark background, rendered at the Retina size.
+fn capture_tray_gallery(output: &std::path::Path) -> anyhow::Result<()> {
+    use tray_activity::{ActivityState, RenderOptions, render_activity_icon};
+
+    const ICON: u32 = 44;
+    const CELL: u32 = 60;
+    const PHASES: [f64; 4] = [0.0, 0.25, 0.5, 0.75];
+    const COUNTS: [u32; 3] = [1, 9, 12];
+    let now_ms = 1_800_000_000_000;
+    let columns = (PHASES.len() + COUNTS.len()) as u32;
+    let rows = ActivityState::ALL.len() as u32 * 2;
+    let panel_width = columns * CELL;
+    let mut sheet = image::RgbaImage::new(panel_width * 2, rows * CELL);
+    for (x, _, pixel) in sheet.enumerate_pixels_mut() {
+        *pixel = if x < panel_width {
+            image::Rgba([0xf5, 0xf5, 0xf7, 0xff])
+        } else {
+            image::Rgba([0x1e, 0x1e, 0x22, 0xff])
+        };
+    }
+
+    for (panel, ink) in [(0, RgbaColor::BLACK), (1, RgbaColor::WHITE)] {
+        for (state_index, state) in ActivityState::ALL.into_iter().enumerate() {
+            for monochrome in [false, true] {
+                let row = state_index as u32
+                    + if monochrome {
+                        ActivityState::ALL.len() as u32
+                    } else {
+                        0
+                    };
+                let base = tray_gallery_activity(state, now_ms);
+                let mut cells =
+                    PHASES.iter().map(|phase| (base.clone(), *phase)).collect::<Vec<_>>();
+                if base.active_agents > 0 {
+                    cells.extend(COUNTS.iter().map(|count| {
+                        let mut activity = base.clone();
+                        activity.active_agents = *count;
+                        (activity, 0.0)
+                    }));
+                }
+                for (column, (activity, phase)) in cells.into_iter().enumerate() {
+                    let icon = render_activity_icon(
+                        &activity,
+                        state,
+                        RenderOptions {
+                            size: ICON,
+                            phase,
+                            monochrome: monochrome.then_some(ink),
+                        },
+                    );
+                    let left = panel * panel_width + column as u32 * CELL + (CELL - ICON) / 2;
+                    let top = row * CELL + (CELL - ICON) / 2;
+                    blend_icon_into(&mut sheet, &icon, left, top);
+                }
+            }
+        }
+    }
+
+    sheet
+        .save(output)
+        .with_context(|| format!("writing tray gallery {}", output.display()))?;
+    write_diagnostic(format_args!("ah-tier1 tray gallery: {}", output.display()));
+    Ok(())
+}
+
+fn blend_icon_into(sheet: &mut image::RgbaImage, icon: &TrayIconImage, left: u32, top: u32) {
+    for y in 0..icon.height {
+        for x in 0..icon.width {
+            let offset = ((y * icon.width + x) * 4) as usize;
+            let alpha = f32::from(icon.rgba[offset + 3]) / 255.0;
+            if alpha <= 0.0 {
+                continue;
+            }
+            let dst = sheet.get_pixel_mut(left + x, top + y);
+            for channel in 0..3 {
+                let src = f32::from(icon.rgba[offset + channel]);
+                let under = f32::from(dst[channel]);
+                dst[channel] = (src * alpha + under * (1.0 - alpha)).round() as u8;
+            }
+        }
+    }
 }
 
 fn preview_scenario(slug: &str) -> anyhow::Result<()> {
@@ -2476,7 +2620,7 @@ fn spawn_tray_action_dispatcher(
 
 fn spawn_audio_event_dispatcher(
     rx: mpsc::Receiver<AudioEntryEvent>,
-    tray_state_tx: mpsc::Sender<TrayAudioState>,
+    tray_update_tx: mpsc::Sender<tray::TrayUpdate>,
     launcher: slint::Weak<LauncherWindow>,
     view_model: Arc<Mutex<LauncherViewModel>>,
     visible: Arc<AtomicBool>,
@@ -2488,7 +2632,7 @@ fn spawn_audio_event_dispatcher(
             while let Ok(event) = rx.recv() {
                 match &event {
                     AudioEntryEvent::State(state) => {
-                        let _ = tray_state_tx.send(*state);
+                        let _ = tray_update_tx.send(tray::TrayUpdate::Audio(*state));
                         write_diagnostic(format_args!("ah-tier1 audio: state={}", state.label()));
                     }
                     AudioEntryEvent::Error(error) => {

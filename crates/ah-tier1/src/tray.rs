@@ -6,6 +6,8 @@
 #[cfg(feature = "tray")]
 use std::sync::mpsc;
 
+use crate::tray_activity::{RenderOptions, TrayActivity, TrayAnimator};
+
 #[cfg(feature = "tray")]
 use anyhow::Context;
 
@@ -55,6 +57,13 @@ impl RgbaColor {
         r: 0,
         g: 0,
         b: 0,
+        a: 0xff,
+    };
+
+    pub const WHITE: Self = Self {
+        r: 0xff,
+        g: 0xff,
+        b: 0xff,
         a: 0xff,
     };
 
@@ -239,7 +248,7 @@ pub fn render_tray_icon(size: u32, color: RgbaColor, audio_state: TrayAudioState
     }
 }
 
-fn render_audio_overlay(rgba: &mut [u8], size: u32, audio_state: TrayAudioState) {
+pub(crate) fn render_audio_overlay(rgba: &mut [u8], size: u32, audio_state: TrayAudioState) {
     match audio_state {
         TrayAudioState::Idle => {}
         TrayAudioState::ListeningEnabled => {
@@ -450,6 +459,115 @@ fn blend_pixel(rgba: &mut [u8], size: u32, x: u32, y: u32, color: RgbaColor, cov
     rgba[offset + 3] = (out_alpha * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
+/// Something the tray should reflect.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TrayUpdate {
+    Audio(TrayAudioState),
+    /// A daemon activity snapshot; `None` when the daemon is asleep or the
+    /// feed dropped, which brings back the static icon.
+    Activity(Option<TrayActivity>),
+    /// The system switched between light and dark appearance.
+    DarkAppearance(bool),
+}
+
+/// What the tray shows, as a function of its inputs and the clock.
+#[derive(Debug, Clone)]
+pub struct TrayModel {
+    audio: TrayAudioState,
+    animator: TrayAnimator,
+    dark: bool,
+    icon_size: u32,
+}
+
+/// One frame for the platform tray.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrayRender {
+    pub image: TrayIconImage,
+    /// A macOS template image, which the menu bar tints itself.
+    pub template: bool,
+    pub tooltip: String,
+    pub next_frame_in: Option<std::time::Duration>,
+}
+
+impl TrayModel {
+    pub fn new(dark: bool) -> Self {
+        Self {
+            audio: TrayAudioState::Idle,
+            // TODO(tray-config): `tray.animationEnabled` and
+            // `tray.targetTokensPerSec` are settings (specs/Agent-Harbor-GUI.md
+            // "Configuration"); the target already arrives on each snapshot.
+            animator: TrayAnimator::new(true),
+            dark,
+            // macOS draws status items at 18pt; 44px keeps them sharp on
+            // Retina. Other trays take the spec's native 22px.
+            icon_size: if cfg!(target_os = "macos") {
+                44
+            } else {
+                TRAY_ICON_SIZE
+            },
+        }
+    }
+
+    pub fn apply(&mut self, update: TrayUpdate, now_ms: u64) {
+        match update {
+            TrayUpdate::Audio(state) => self.audio = state,
+            TrayUpdate::Activity(activity) => {
+                self.animator.set_activity(activity, now_ms);
+            }
+            TrayUpdate::DarkAppearance(dark) => self.dark = dark,
+        }
+    }
+
+    pub fn render(&mut self, now_ms: u64) -> TrayRender {
+        let size = self.icon_size;
+        // macOS menu bar items are monochrome; the badge keeps its color.
+        let monochrome = cfg!(target_os = "macos").then(|| {
+            if self.dark {
+                RgbaColor::WHITE
+            } else {
+                RgbaColor::BLACK
+            }
+        });
+        let options = RenderOptions {
+            size,
+            phase: 0.0,
+            monochrome,
+        };
+        if let Some(frame) = self.animator.frame(now_ms, options) {
+            let mut image = frame.image;
+            render_audio_overlay(&mut image.rgba, size, self.audio);
+            return TrayRender {
+                image,
+                template: false,
+                tooltip: frame.tooltip,
+                next_frame_in: frame.next_frame_in,
+            };
+        }
+        // No activity feed (the daemon is asleep): the static constellation,
+        // a template on macOS while no audio overlay needs its colors.
+        let template = cfg!(target_os = "macos") && self.audio == TrayAudioState::Idle;
+        let color = if template {
+            RgbaColor::BLACK
+        } else {
+            RgbaColor::IDLE_CALM_GRAY
+        };
+        TrayRender {
+            image: render_tray_icon(size, color, self.audio),
+            template,
+            tooltip: "Agent Harbor".to_owned(),
+            next_frame_in: None,
+        }
+    }
+}
+
+/// Unix milliseconds, the clock the activity classifier grades idle with.
+pub fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or_default()
+}
+
 #[cfg(all(feature = "tray", target_os = "linux"))]
 pub struct SystemTray {
     _thread: std::thread::JoinHandle<()>,
@@ -462,20 +580,34 @@ pub struct SystemTray {
 
 #[cfg(feature = "tray")]
 struct TrayComponents {
-    _tray_icon: tray_icon::TrayIcon,
+    tray_icon: tray_icon::TrayIcon,
     _menu: tray_icon::menu::Menu,
     _items: Vec<tray_icon::menu::MenuItem>,
 }
 
+#[cfg(feature = "tray")]
+fn show_render(tray_icon: &tray_icon::TrayIcon, render: &TrayRender) {
+    let Ok(icon) = tray_icon::Icon::from_rgba(
+        render.image.rgba.clone(),
+        render.image.width,
+        render.image.height,
+    ) else {
+        return;
+    };
+    #[cfg(target_os = "macos")]
+    let _ = tray_icon.set_icon_with_as_template(Some(icon), render.template);
+    #[cfg(not(target_os = "macos"))]
+    let _ = tray_icon.set_icon(Some(icon));
+    let _ = tray_icon.set_tooltip(Some(render.tooltip.as_str()));
+}
+
 #[cfg(all(feature = "tray", target_os = "linux"))]
 impl SystemTray {
-    pub fn install(action_tx: mpsc::Sender<TrayAction>) -> anyhow::Result<Self> {
-        Self::install_with_audio_state(action_tx, None)
-    }
-
-    pub fn install_with_audio_state(
+    /// The tray runs its own GTK loop on a dedicated thread.
+    pub fn install(
         action_tx: mpsc::Sender<TrayAction>,
-        audio_state_rx: Option<mpsc::Receiver<TrayAudioState>>,
+        updates_rx: Option<mpsc::Receiver<TrayUpdate>>,
+        dark: bool,
     ) -> anyhow::Result<Self> {
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -487,13 +619,38 @@ impl SystemTray {
                     return;
                 }
 
-                let components = match build_tray_components(action_tx, audio_state_rx) {
-                    Ok(components) => components,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err));
-                        return;
-                    }
-                };
+                let mut model = TrayModel::new(dark);
+                let components =
+                    match build_tray_components(action_tx, &model.render(unix_now_ms())) {
+                        Ok(components) => components,
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err));
+                            return;
+                        }
+                    };
+
+                if let Some(updates_rx) = updates_rx {
+                    let tray_icon = components.tray_icon.clone();
+                    let mut next_frame_at: Option<std::time::Instant> = None;
+                    // TODO(tray-idle-cpu): this wakes every 80ms even while
+                    // idle; drive it from the update channel instead, as the
+                    // macOS/Windows glue does.
+                    gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
+                        let mut changed = false;
+                        while let Ok(update) = updates_rx.try_recv() {
+                            model.apply(update, unix_now_ms());
+                            changed = true;
+                        }
+                        let due = next_frame_at.is_some_and(|at| std::time::Instant::now() >= at);
+                        if changed || due {
+                            let render = model.render(unix_now_ms());
+                            show_render(&tray_icon, &render);
+                            next_frame_at =
+                                render.next_frame_in.map(|delay| std::time::Instant::now() + delay);
+                        }
+                        gtk::glib::ControlFlow::Continue
+                    });
+                }
 
                 let _ = ready_tx.send(Ok(()));
                 gtk::main();
@@ -509,39 +666,75 @@ impl SystemTray {
 }
 
 #[cfg(all(feature = "tray", not(target_os = "linux")))]
-impl SystemTray {
-    pub fn install(action_tx: mpsc::Sender<TrayAction>) -> anyhow::Result<Self> {
-        Self::install_with_audio_state(action_tx, None)
-    }
+struct MainThreadTray {
+    tray_icon: tray_icon::TrayIcon,
+    model: TrayModel,
+    timer: slint::Timer,
+}
 
+#[cfg(all(feature = "tray", not(target_os = "linux")))]
+thread_local! {
+    static MAIN_THREAD_TRAY: std::cell::RefCell<Option<MainThreadTray>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Draw the current frame and schedule the next one. The timer only runs
+/// while the icon pulses or idle is about to decay, so a static tray costs
+/// no wakeups.
+#[cfg(all(feature = "tray", not(target_os = "linux")))]
+fn redraw_main_thread_tray() {
+    MAIN_THREAD_TRAY.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(tray) = slot.as_mut() else {
+            return;
+        };
+        let render = tray.model.render(unix_now_ms());
+        show_render(&tray.tray_icon, &render);
+        match render.next_frame_in {
+            Some(delay) => {
+                tray.timer.start(slint::TimerMode::SingleShot, delay, redraw_main_thread_tray)
+            }
+            None => tray.timer.stop(),
+        }
+    });
+}
+
+#[cfg(all(feature = "tray", not(target_os = "linux")))]
+impl SystemTray {
     /// Must run on the main thread with the event loop running: macOS only
     /// shows status items created after the application has launched.
-    pub fn install_with_audio_state(
+    pub fn install(
         action_tx: mpsc::Sender<TrayAction>,
-        audio_state_rx: Option<mpsc::Receiver<TrayAudioState>>,
+        updates_rx: Option<mpsc::Receiver<TrayUpdate>>,
+        dark: bool,
     ) -> anyhow::Result<Self> {
-        let components = build_tray_components(action_tx, None)?;
-        MAIN_THREAD_TRAY_ICON.with(|slot| {
-            *slot.borrow_mut() = Some(components._tray_icon.clone());
+        let mut model = TrayModel::new(dark);
+        let components = build_tray_components(action_tx, &model.render(unix_now_ms()))?;
+        MAIN_THREAD_TRAY.with(|slot| {
+            *slot.borrow_mut() = Some(MainThreadTray {
+                tray_icon: components.tray_icon.clone(),
+                model,
+                timer: slint::Timer::default(),
+            });
         });
-        if let Some(audio_state_rx) = audio_state_rx {
-            // The icon is main-thread state, and Tier-1 must not wake up
-            // periodically while idle, so each state change is forwarded
-            // into the event loop as it arrives.
+        if let Some(updates_rx) = updates_rx {
+            // The icon is main-thread state, so each update is forwarded into
+            // the event loop as it arrives.
             std::thread::Builder::new()
-                .name("ah-tier1-tray-audio".to_owned())
+                .name("ah-tier1-tray-updates".to_owned())
                 .spawn(move || {
-                    while let Ok(state) = audio_state_rx.recv() {
+                    while let Ok(update) = updates_rx.recv() {
                         let _ = slint::invoke_from_event_loop(move || {
-                            MAIN_THREAD_TRAY_ICON.with(|slot| {
-                                if let Some(tray_icon) = slot.borrow().as_ref() {
-                                    apply_audio_state_icon(tray_icon, state);
+                            MAIN_THREAD_TRAY.with(|slot| {
+                                if let Some(tray) = slot.borrow_mut().as_mut() {
+                                    tray.model.apply(update, unix_now_ms());
                                 }
                             });
+                            redraw_main_thread_tray();
                         });
                     }
                 })
-                .context("failed to spawn tray audio-state forwarder")?;
+                .context("failed to spawn tray update forwarder")?;
         }
         Ok(Self {
             _components: components,
@@ -552,16 +745,17 @@ impl SystemTray {
 #[cfg(feature = "tray")]
 fn build_tray_components(
     action_tx: mpsc::Sender<TrayAction>,
-    audio_state_rx: Option<mpsc::Receiver<TrayAudioState>>,
+    initial: &TrayRender,
 ) -> anyhow::Result<TrayComponents> {
     use tray_icon::{
-        MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
+        Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent,
         menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
     };
 
-    // TODO(tray-activity): the menu also carries the fleet section and the
-    // tray channel's feedback entries (specs/Agent-Harbor-GUI.md, "Tooltip +
-    // context menu" and "Fleet scope"), ported from
+    // TODO(tray-activity-menu): the menu also carries the fleet section
+    // (`fleet_menu_section`) and the tray channel's feedback entries
+    // (specs/Agent-Harbor-GUI.md, "Tooltip + context menu" and "Fleet scope";
+    // specs/Communication-Channels.md "Tray Channel"), ported from
     // electron-app/src/main/tray.ts.
     let new_task_item = MenuItem::with_id(TRAY_MENU_NEW_TASK_ID, "New Task…", true, None);
     let new_chat_item = MenuItem::with_id(TRAY_MENU_NEW_CHAT_ID, "New Chat…", true, None);
@@ -576,34 +770,25 @@ fn build_tray_components(
         &quit_item,
     ])
     .context("failed to build ah-tier1 tray menu")?;
-    let icon = tray_icon_for_audio_state(TrayAudioState::Idle)?;
+    let icon = Icon::from_rgba(
+        initial.image.rgba.clone(),
+        initial.image.width,
+        initial.image.height,
+    )
+    .context("failed to create AH constellation tray icon")?;
 
     // The menu bar convention on macOS is a menu on any click; elsewhere a
     // left click toggles the launcher and a right click opens the menu.
     let menu_on_left_click = cfg!(target_os = "macos");
     let builder = TrayIconBuilder::new()
-        .with_tooltip("Agent Harbor")
+        .with_tooltip(initial.tooltip.as_str())
         .with_menu(Box::new(menu.clone()))
         .with_menu_on_left_click(menu_on_left_click)
         .with_menu_on_right_click(true)
         .with_icon(icon)
-        .with_icon_as_template(cfg!(target_os = "macos"));
+        .with_icon_as_template(initial.template);
     let tray_id = builder.id().clone();
     let tray_icon = builder.build().context("failed to register ah-tier1 tray icon")?;
-
-    #[cfg(target_os = "linux")]
-    if let Some(audio_state_rx) = audio_state_rx {
-        let tray_icon_for_audio = tray_icon.clone();
-        gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
-            while let Ok(state) = audio_state_rx.try_recv() {
-                apply_audio_state_icon(&tray_icon_for_audio, state);
-            }
-            gtk::glib::ControlFlow::Continue
-        });
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    let _ = audio_state_rx;
 
     let tray_action_tx = action_tx.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -646,43 +831,47 @@ fn build_tray_components(
     }));
 
     Ok(TrayComponents {
-        _tray_icon: tray_icon,
+        tray_icon,
         _menu: menu,
         _items: vec![new_task_item, new_chat_item, open_app_item, quit_item],
     })
 }
 
-/// Idle on macOS is a template image the menu bar tints for light and dark
-/// appearance; audio states carry their colored overlay and are not
-/// templates.
-#[cfg(feature = "tray")]
-fn tray_icon_for_audio_state(state: TrayAudioState) -> anyhow::Result<tray_icon::Icon> {
-    // TODO(tray-activity): replace with the activity renderer (state color,
-    // fill level, breathing animation, agent-count badge, macOS monochrome)
-    // from specs/Agent-Harbor-GUI.md "Animated Tray Icon".
-    let color = if cfg!(target_os = "macos") && state == TrayAudioState::Idle {
-        RgbaColor::BLACK
-    } else {
-        RgbaColor::IDLE_CALM_GRAY
-    };
-    let image = render_tray_icon(TRAY_ICON_SIZE, color, state);
-    tray_icon::Icon::from_rgba(image.rgba, image.width, image.height)
-        .context("failed to create AH constellation tray icon")
-}
+#[cfg(test)]
+mod model_tests {
+    use super::*;
 
-#[cfg(all(feature = "tray", not(target_os = "linux")))]
-thread_local! {
-    static MAIN_THREAD_TRAY_ICON: std::cell::RefCell<Option<tray_icon::TrayIcon>> =
-        const { std::cell::RefCell::new(None) };
-}
+    #[test]
+    fn static_icon_without_activity_and_activity_icon_once_fed() {
+        let now = 1_800_000_000_000;
+        let mut model = TrayModel::new(false);
+        let idle = model.render(now);
+        assert_eq!(idle.tooltip, "Agent Harbor");
+        assert_eq!(idle.next_frame_in, None);
+        assert_eq!(idle.template, cfg!(target_os = "macos"));
 
-#[cfg(feature = "tray")]
-fn apply_audio_state_icon(tray_icon: &tray_icon::TrayIcon, state: TrayAudioState) {
-    let Ok(icon) = tray_icon_for_audio_state(state) else {
-        return;
-    };
-    #[cfg(target_os = "macos")]
-    let _ = tray_icon.set_icon_with_as_template(Some(icon), state == TrayAudioState::Idle);
-    #[cfg(not(target_os = "macos"))]
-    let _ = tray_icon.set_icon(Some(icon));
+        model.apply(
+            TrayUpdate::Activity(Some(TrayActivity {
+                active_agents: 2,
+                tokens_per_sec: 10.0,
+                target_tokens_per_sec: 100.0,
+                ..TrayActivity::default()
+            })),
+            now,
+        );
+        let low = model.render(now);
+        assert!(!low.template);
+        assert!(low.tooltip.contains("2 active"));
+        assert!(low.next_frame_in.is_some(), "low pulses");
+
+        model.apply(TrayUpdate::Audio(TrayAudioState::Capturing), now);
+        let capturing = model.render(now);
+        assert_ne!(
+            capturing.image, low.image,
+            "audio overlay drawn over activity"
+        );
+
+        model.apply(TrayUpdate::Activity(None), now);
+        assert_eq!(model.render(now).tooltip, "Agent Harbor");
+    }
 }

@@ -507,6 +507,7 @@ export component LauncherWindow inherits Window {
     callback panel-activate-highlighted();
     callback panel-adjust-highlighted(int);
     callback begin-window-drag();
+    callback system-appearance-changed(bool);
     callback hold-to-talk-pressed();
     callback hold-to-talk-released();
     callback show-error-details();
@@ -557,6 +558,12 @@ export component LauncherWindow inherits Window {
     property <bool> can-send: prompt-text != "" && !submitting;
     property <length> content-height: layout.preferred-height + 2px;
     out property <length> preferred-window-height: content-height;
+    // The system appearance, independent of the launcher's own theme
+    // override; the tray icon follows it.
+    out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
+    changed system-dark => {
+        root.system-appearance-changed(self.system-dark);
+    }
 
     title: "Agent Harbor";
     no-frame: true;
