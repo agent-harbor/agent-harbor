@@ -612,6 +612,7 @@ function handleDeepLink(url: string): void {
   if (mainWindow.isMinimized()) {
     mainWindow.restore();
   }
+  mainWindow.show();
   mainWindow.focus();
 
   // Navigate to the route

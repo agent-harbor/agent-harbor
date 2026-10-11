@@ -258,8 +258,55 @@ pub fn feedback_notification(entry: &FeedbackEntry, where_to_open: &str) -> Feed
     }
 }
 
+/// The `agent-harbor://` deep link that opens a feedback request in the app.
+///
+/// Delivery links name the WebUI route `/tasks/<task>?feedback=<id>` on the
+/// daemon's origin (specs/Communication-Channels.md "Tray Channel"); the app
+/// serves the same route from `agent-harbor://task/<task>?feedback=<id>`
+/// (specs/Handling-AH-URL-Scheme.md). `None` for any other link, which then
+/// opens in the browser.
+pub fn app_deep_link(link: &str) -> Option<String> {
+    let rest = link.strip_prefix("https://").or_else(|| link.strip_prefix("http://"))?;
+    let (_origin, path_and_query) = rest.split_once('/')?;
+    let path_and_query = path_and_query.split('#').next().unwrap_or_default();
+    let (path, query) = path_and_query.split_once('?')?;
+    let task_id = path.strip_prefix("tasks/")?.trim_end_matches('/');
+    let task_id_ok = (6..=128).contains(&task_id.len())
+        && task_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !task_id_ok {
+        return None;
+    }
+    let feedback_id = query.split('&').find_map(|pair| pair.strip_prefix("feedback="))?;
+    let feedback_id_ok = (1..=128).contains(&feedback_id.len())
+        && feedback_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'));
+    feedback_id_ok.then(|| format!("agent-harbor://task/{task_id}?feedback={feedback_id}"))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn feedback_links_become_app_deep_links() {
+        assert_eq!(
+            app_deep_link("http://127.0.0.1:3001/tasks/task_01J9?feedback=fb-1").as_deref(),
+            Some("agent-harbor://task/task_01J9?feedback=fb-1")
+        );
+        assert_eq!(
+            app_deep_link("https://ah.example/tasks/abc123/?x=1&feedback=f.2#top").as_deref(),
+            Some("agent-harbor://task/abc123?feedback=f.2")
+        );
+        for other in [
+            "http://127.0.0.1:3001/tasks/abc123",
+            "http://127.0.0.1:3001/sessions/abc123?feedback=fb-1",
+            "http://127.0.0.1:3001/tasks/abc?feedback=fb-1",
+            "http://127.0.0.1:3001/tasks/abc123?feedback=a%2Fb",
+            "http://127.0.0.1:3001/tasks/abc123?feedback=",
+            "file:///tasks/abc123?feedback=fb-1",
+        ] {
+            assert_eq!(app_deep_link(other), None, "{other}");
+        }
+    }
     use super::*;
 
     fn feed(items: &str) -> String {

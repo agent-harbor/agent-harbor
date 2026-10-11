@@ -164,6 +164,10 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
 
 - `agent-harbor://task/<id>` → Open task result page for ID
 - `agent-harbor://task/<id>?tui=1` → Also launch the TUI follow view
+- `agent-harbor://task/<id>?feedback=<feedback_id>` → Open the task page with that
+  feedback request open (`/tasks/<id>?feedback=<feedback_id>`, the route a
+  feedback delivery link names); the Tier-1 tray opens its feedback
+  announcements this way
 - `agent-harbor://shared/<session_id>?st=<token>[&host=<origin>]` → Open the
   **scoped shared-session viewer** — the same view the web permalink
   `<origin>/s/<session_id>?st=<token>` resolves to
@@ -322,6 +326,7 @@ xdg-open "http://127.0.0.1:8787/tasks/1234" >/dev/null 2>&1 &
 - Supported forms:
   - `agent-harbor://task/<id>` → open WebUI task page
   - `agent-harbor://task/<id>?tui=1` → open WebUI task page and also launch TUI follow view
+  - `agent-harbor://task/<id>?feedback=<feedback_id>` → open WebUI task page with that feedback request open; `<feedback_id>` MUST be `^[A-Za-z0-9_.:-]{1,128}$`
   - `agent-harbor://shared/<session_id>?st=<token>[&host=<origin>]` → open the
     scoped shared-session viewer (`/shared/<session_id>?st=<token>`), the deep-link
     equivalent of the web permalink `<origin>/s/<session_id>?st=<token>`. The

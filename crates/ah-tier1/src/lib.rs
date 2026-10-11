@@ -2880,29 +2880,88 @@ fn apply_launcher_action(
 #[cfg(target_os = "macos")]
 const FULL_APP_BUNDLE_ID: &str = "com.agentharbor.AgentHarbor";
 
-/// Open a feedback request's page in the browser.
-// TODO(tray-open-in-app): route the link into a running Agent Harbor app
-// window instead (specs/Communication-Channels.md "Tray Channel" says the
-// app serves the request in full); the WebUI page in the browser serves it
-// meanwhile.
+/// Open a feedback request: in the Agent Harbor app when one is installed to
+/// handle `agent-harbor://` links (it serves the request in full,
+/// specs/Communication-Channels.md "Tray Channel"), otherwise on the WebUI
+/// page in the browser.
 fn open_link(url: &str) -> anyhow::Result<()> {
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err(anyhow!(
             "refusing to open a non-web link from the tray: {url}"
         ));
     }
+    match tray_feedback::app_deep_link(url) {
+        Some(deep_link) if app_handles_url(&deep_link) => open_url(&deep_link),
+        _ => open_url(url),
+    }
+}
+
+fn open_url(url: &str) -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     let mut command = Command::new("open");
     #[cfg(target_os = "linux")]
     let mut command = Command::new("xdg-open");
+    // Not `cmd /C start`: cmd would split the URL at `&`.
     #[cfg(windows)]
     let mut command = {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", ""]);
+        let mut command = Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
         command
     };
     command.arg(url).spawn().with_context(|| format!("failed to open {url}"))?;
     Ok(())
+}
+
+/// Whether some application is registered to open `url` (used for the
+/// `agent-harbor://` scheme, which only the installed app handles).
+#[cfg(target_os = "macos")]
+fn app_handles_url(url: &str) -> bool {
+    use objc::{class, msg_send, runtime::Object, sel, sel_impl};
+
+    let Ok(url) = std::ffi::CString::new(url) else {
+        return false;
+    };
+    // SAFETY: Foundation/AppKit class methods on valid, NUL-terminated input;
+    // every object is autoreleased into the pool drained below.
+    unsafe {
+        let pool: *mut Object = msg_send![class!(NSAutoreleasePool), new];
+        let string: *mut Object = msg_send![class!(NSString), stringWithUTF8String: url.as_ptr()];
+        let ns_url: *mut Object = msg_send![class!(NSURL), URLWithString: string];
+        let handles = if ns_url.is_null() {
+            false
+        } else {
+            let workspace: *mut Object = msg_send![class!(NSWorkspace), sharedWorkspace];
+            let app: *mut Object = msg_send![workspace, URLForApplicationToOpenURL: ns_url];
+            !app.is_null()
+        };
+        let _: () = msg_send![pool, drain];
+        handles
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn app_handles_url(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    Command::new("xdg-mime")
+        .args(["query", "default", &format!("x-scheme-handler/{scheme}")])
+        .output()
+        .is_ok_and(|output| output.status.success() && !output.stdout.trim_ascii().is_empty())
+}
+
+#[cfg(windows)]
+fn app_handles_url(url: &str) -> bool {
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new("reg")
+        .args(["query", &format!("HKCR\\{scheme}"), "/v", "URL Protocol"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|output| output.status.success())
 }
 
 /// Show an OS notification for a newly announced feedback request.
@@ -5000,6 +5059,16 @@ mod tests {
 
         assert_eq!(config.coding_hotkey, "Ctrl+Shift+Space");
         assert_eq!(config.chat_hotkey, default_chat_hotkey_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn finds_the_handler_registered_for_a_url() {
+        assert!(
+            app_handles_url("https://example.com/"),
+            "a browser opens web links"
+        );
+        assert!(!app_handles_url("ah-tier1-no-such-scheme://x"));
     }
 
     #[test]
