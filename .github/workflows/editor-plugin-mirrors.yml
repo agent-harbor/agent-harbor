@@ -6,8 +6,9 @@
 # The plugins live in this monorepo under ide-plugins/{nvim,emacs} and are
 # published to agent-harbor/agent-harbor.nvim and agent-harbor/agent-harbor.el,
 # because an editor plugin manager clones a whole repository to put a few tens
-# of kilobytes on the runtime path, and MELPA will not take a subdirectory at
-# all. ide-plugins/mirrors/README.md describes the arrangement;
+# of kilobytes on the runtime path, and a MELPA build clones it too even when
+# the recipe names only a subdirectory. ide-plugins/mirrors/README.md describes
+# the arrangement;
 # scripts/ide-publish-editor-mirrors.cjs does the work.
 #
 # Prerequisites (GitHub Secrets):

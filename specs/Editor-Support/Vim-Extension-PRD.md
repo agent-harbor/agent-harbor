@@ -639,13 +639,66 @@ A `tests/manual.md` covers visual layout in light/dark colorschemes (a `tui-test
 
 ## Packaging and Distribution
 
-- **Plugin managers**: documented installation snippets for `lazy.nvim`, `packer.nvim`, `vim-plug`. The plugin's directory layout is the standard Neovim/Vim layout, so no glue is required. [status:implemented]
-- **Bundled with `ah`**: `ah editor install vim` detects `lazy.nvim`, `packer.nvim`, and `vim-plug` from the selected config file and writes an Agent Harbor managed block after confirmation. For noninteractive installs and tests, `--manager`, `--config`, `--plugin-dir`, `--install-dir`, and `--force` make the write target explicit. If no manager is detected, the command installs the local plugin directory into `vim.fn.stdpath('data') .. '/site/pack/agent-harbor/start/agent-harbor.nvim'`. [status:implemented]
-- **Vim 9**: distribution is the same git repository; Vim 9 users add `autoload/` to `runtimepath` (already standard). [status:proposed]
+The plugin is published to **`agent-harbor/agent-harbor.nvim`**, a generated
+mirror of `ide-plugins/nvim/` in this monorepo. A plugin manager asked to
+install from the monorepo clones all of it — hundreds of megabytes of Rust, a
+web UI and VM recipes — to put a few tens of kilobytes on the runtime path, so
+the mirror is the delivery artifact and the monorepo stays the single source of
+truth. See [`ide-plugins/mirrors/README.md`](../../ide-plugins/mirrors/README.md)
+for the mechanism and `scripts/ide-publish-editor-mirrors.cjs` for the
+publisher.
+
+- **Plugin managers**: `lazy.nvim`, `packer.nvim`, `vim-plug` and `rocks.nvim`
+  install from the mirror. The directory layout is the standard Neovim/Vim
+  layout, so no glue is required. [status:implemented]
+- **Release tags**: a `v*` tag on the monorepo publishes both editor mirrors
+  and tags each with the release version, which is what `lazy.nvim`'s
+  `version = "*"` resolves against. [status:implemented]
+- **Nix**: `nix build .#agent-harbor-nvim` builds the plugin with
+  `vimUtils.buildVimPlugin` from the same fileset the publisher copies, for
+  `programs.neovim.plugins` in a home-manager configuration.
+  [status:implemented]
+- **Vimdoc**: the plugin ships `doc/agent-harbor.txt`, so `:help agent-harbor`
+  is the offline reference. [status:implemented]
+- **Bundled with `ah`**: `ah editor install vim` detects `lazy.nvim`,
+  `packer.nvim`, and `vim-plug` from the selected config file and writes an
+  Agent Harbor managed block after confirmation. For noninteractive installs
+  and tests, `--manager`, `--config`, `--plugin-dir`, `--install-dir`, and
+  `--force` make the write target explicit. If no manager is detected, the
+  command installs the local plugin directory into
+  `vim.fn.stdpath('data') .. '/site/pack/agent-harbor/start/agent-harbor.nvim'`.
+  [status:implemented]
+- **Vim 9**: the same mirror; Vim 9 users add `autoload/` to `runtimepath`
+  (already standard). [status:proposed]
+
+### Version coupling
+
+The plugin and `ah` are published from one tag and carry the same version, but
+a user installs them separately — plugin through a plugin manager, `ah` through
+Homebrew, a tarball or Nix — so they drift. The failure drift produces is
+silent: `/`, `~` and `@` completion in a task prompt returns nothing because
+`ah autocomplete --json` is missing or too old.
+
+- `require("agent-harbor.version").version` — the published version, or
+  `0.0.0-dev` in a monorepo checkout. Stamped at publish; there is no release
+  version to name in the monorepo. [status:implemented]
+- `require("agent-harbor.version").ah_min` — the oldest `ah` release providing
+  every CLI surface the plugin calls. Maintained by hand, with the reason
+  recorded beside it, because only a human knows which surfaces are load-
+  bearing. [status:implemented]
+- `:checkhealth agent-harbor` reports the Neovim version against the floor,
+  the plugin version, whether `ah` is present and new enough, whether
+  `ah autocomplete` exists, and the daemon state. A disconnected daemon is a
+  warning, not an error: the plugin starts it on demand.
+  [status:implemented]
+- The publisher refuses to publish a version below the declared floor, a
+  combination no `ah` release can satisfy. [status:implemented]
 
 ### Installation snippets
 
-`ah editor install vim` is the preferred path because it refuses Nix-store/read-only config targets and asks before writing unless `--force` is supplied:
+`ah editor install vim` is the preferred path because it refuses
+Nix-store/read-only config targets and asks before writing unless `--force` is
+supplied:
 
 ```bash
 ah editor install vim
@@ -657,12 +710,15 @@ Manual `lazy.nvim` install:
 
 ```lua
 {
-  "agent-harbor/agent-harbor",
-  name = "agent-harbor.nvim",
-  rtp = "ide-plugins/nvim",
-  config = function()
-    require("agent-harbor").setup({})
-  end,
+  "agent-harbor/agent-harbor.nvim",
+  version = "*", -- latest release tag; omit to track the default branch
+  cmd = { "AgentHarbor", "AgentHarborNew", "AgentHarborChanges", "AgentHarborReply" },
+  ft = "agent-harbor-task-prompt",
+  -- The ftdetect rule that recognises an `ah` prompt file only runs once the
+  -- plugin is loaded, so loading on the file patterns too is what makes
+  -- `ah task` open its scratch file with completion already live.
+  event = { "BufReadPre *.ahtask", "BufReadPre *.ahplan" },
+  opts = {},
 }
 ```
 
@@ -670,9 +726,7 @@ Manual `packer.nvim` install:
 
 ```lua
 use {
-  "agent-harbor/agent-harbor",
-  as = "agent-harbor.nvim",
-  rtp = "ide-plugins/nvim",
+  "agent-harbor/agent-harbor.nvim",
   config = function()
     require("agent-harbor").setup({})
   end,
@@ -682,8 +736,14 @@ use {
 Manual `vim-plug` install:
 
 ```vim
-Plug 'agent-harbor/agent-harbor', { 'rtp': 'ide-plugins/nvim' }
+Plug 'agent-harbor/agent-harbor.nvim'
 lua require('agent-harbor').setup({})
+```
+
+`rocks.nvim`, from the rockspec the mirror ships at its root:
+
+```vim
+:Rocks install agent-harbor.nvim
 ```
 
 Manual native package install from a source checkout:

@@ -5,10 +5,11 @@
 // Publish the Neovim and Emacs plugins to their own small repositories.
 //
 // The plugins live in this monorepo and are the single source of truth. Editor
-// plugin managers, though, install from a git repository and clone all of it,
-// and MELPA will not accept a subdirectory at all — so each plugin is
-// published to a generated mirror holding only what the editor needs. See
-// ide-plugins/mirrors/README.md for the shape of the whole arrangement.
+// plugin managers, though, install from a git repository and clone all of it —
+// and a MELPA build does the same, even for a recipe whose `:files` glob names
+// only a subdirectory — so each plugin is published to a generated mirror
+// holding only what the editor needs. See ide-plugins/mirrors/README.md for the
+// shape of the whole arrangement.
 //
 // Nothing in a mirror is hand-written. This script copies the plugin files,
 // renders README.md / CONTRIBUTING.md / the rockspec from the templates in

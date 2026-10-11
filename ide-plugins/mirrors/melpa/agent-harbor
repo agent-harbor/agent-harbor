@@ -1,3 +1,0 @@
-(agent-harbor
- :fetcher github
- :repo "agent-harbor/agent-harbor.el")

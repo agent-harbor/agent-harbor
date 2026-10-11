@@ -15,8 +15,14 @@ Editor plugin managers install from a git repository and clone all of it.
 Pointing `lazy.nvim` at the monorepo with `rtp = "ide-plugins/nvim"` — which
 is what the install instructions used to say — costs a user hundreds of
 megabytes of Rust, a web UI and VM recipes to put a few tens of kilobytes of
-Lua on the runtime path. MELPA will not accept a subdirectory of a repository
-at all.
+Lua on the runtime path.
+
+MELPA is the same story with one wrinkle: a recipe's `:files` glob _can_ reach
+into a subdirectory, and the MELPA recipe here did exactly that
+(`:files ("ide-plugins/emacs/*.el")`). What it cannot avoid is the clone —
+`package-build` fetches the whole repository on every build — and MELPA's
+contributing guide asks for a dedicated repository in precisely this
+situation.
 
 A mirror is the delivery artifact. The monorepo stays the single source of
 truth, so no editor-visible behaviour can be changed in a mirror and drift
@@ -73,22 +79,13 @@ The publisher refuses to publish a version older than its own floor.
 
 ## MELPA
 
-MELPA ingests `agent-harbor` from `melpa/agent-harbor` in this directory.
-Adding a package to MELPA is a one-time pull request against
-[`melpa/melpa`](https://github.com/melpa/melpa) and cannot be automated:
-
-1. Publish the Emacs mirror at least once, so the recipe resolves.
-2. Check the package the way MELPA will:
-   ```
-   just ide-publish-editor-mirrors --check --target emacs
-   ```
-3. Fork `melpa/melpa`, copy `ide-plugins/mirrors/melpa/agent-harbor` to
-   `recipes/agent-harbor`, and open a pull request following
-   [the contributing guide](https://github.com/melpa/melpa/blob/master/CONTRIBUTING.org).
-
-After it is merged, MELPA builds the package from the mirror's default branch
-and MELPA Stable builds it from the mirror's version tags, which the release
-workflow pushes. Nothing further is needed per release.
+The recipe to submit lives at [`packaging/melpa/agent-harbor`](../../packaging/melpa/agent-harbor),
+alongside every other packaging artifact, and points at the Emacs mirror.
+`packaging/melpa/README.md` carries the submission procedure; it is a one-time
+pull request against [`melpa/melpa`](https://github.com/melpa/melpa) and
+cannot be automated. Once merged, MELPA builds from the mirror's default
+branch and MELPA Stable from its version tags, which the release workflow
+pushes, so nothing is needed per release.
 
 luarocks is deliberately not used as a registry: the generated rockspec lets
 `rocks.nvim` install from the mirror's tag, which is what its users expect,
