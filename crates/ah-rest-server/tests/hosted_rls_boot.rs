@@ -630,9 +630,9 @@ async fn seed_feedback_org(admin: &AnyPool, label: &str) -> (String, String) {
     (org, task)
 }
 
-/// Insert a feedback request in the given delivery state, created long before
-/// the sweep's grace period, as the fixture superuser. `lease` is the claim's
-/// lease for an `in_flight` row.
+/// Insert a pending feedback request in the given delivery state, created
+/// long before the sweep's grace period, as the fixture superuser. `lease` is
+/// the claim's lease for an `in_flight` row (or a `pending` row's retry time).
 async fn seed_feedback_request(
     admin: &AnyPool,
     org: &str,
@@ -641,22 +641,50 @@ async fn seed_feedback_request(
     delivery_state: &str,
     lease: Option<&str>,
 ) -> i64 {
+    seed_feedback_request_with(
+        admin,
+        org,
+        task,
+        origin,
+        "pending",
+        delivery_state,
+        lease,
+        None,
+    )
+    .await
+}
+
+/// [`seed_feedback_request`] with the request's `status` and recorded
+/// `channel_delivery` chosen too.
+#[allow(clippy::too_many_arguments)]
+async fn seed_feedback_request_with(
+    admin: &AnyPool,
+    org: &str,
+    task: &str,
+    origin: serde_json::Value,
+    status: &str,
+    delivery_state: &str,
+    lease: Option<&str>,
+    channel_delivery: Option<serde_json::Value>,
+) -> i64 {
     let channel = origin["channel"].as_str().expect("origin channel").to_string();
     sqlx::query_scalar(
         "INSERT INTO public.feedback_requests \
            (task_id, org_id, feedback_type, question, status, origin, origin_channel, \
-            delivery_state, delivery_lease_until, created_at, updated_at) \
-         VALUES ($1, CAST($2 AS UUID), 'question', 'Keep the guest checkout?', 'pending', \
-                 CAST($3 AS JSONB), $4, $5, $6, \
+            delivery_state, delivery_lease_until, channel_delivery, created_at, updated_at) \
+         VALUES ($1, CAST($2 AS UUID), 'question', 'Keep the guest checkout?', $3, \
+                 CAST($4 AS JSONB), $5, $6, $7, CAST($8 AS JSONB), \
                  NOW() - INTERVAL '10 minutes', NOW() - INTERVAL '10 minutes') \
          RETURNING CAST(id AS BIGINT)",
     )
     .bind(task)
     .bind(org)
+    .bind(status)
     .bind(origin.to_string())
     .bind(channel)
     .bind(delivery_state)
     .bind(lease)
+    .bind(channel_delivery.map(|delivery| delivery.to_string()))
     .fetch_one(admin)
     .await
     .unwrap_or_else(|error| panic!("seed feedback request ({delivery_state}): {error}"))
@@ -774,9 +802,65 @@ async fn feedback_delivery_recovery_runs_real_hosted_as_the_restricted_worker() 
         Some("1970-01-01T00:00:00.000Z"),
     )
     .await;
+    // Retractions a withdrawal left owed (`in_flight` on a withdrawn request,
+    // lease expired): a recorded Telegram message, and a send whose outcome
+    // was never recorded. Telegram is not connected in this organization, so
+    // neither can be retracted: each must be closed as a final failure with
+    // the reason, never re-armed or re-sent. And two rows that must wait: a
+    // delivery deferred by a channel store blip (`pending`, retry time
+    // ahead) and a retraction scheduled again after a transient failure
+    // (`in_flight`, retry time ahead).
+    let telegram_origin = serde_json::json!({ "channel": "telegram", "conversationId": "4242" });
+    let owed_deletion = seed_feedback_request_with(
+        &admin,
+        &org_b,
+        &task_b,
+        telegram_origin.clone(),
+        "withdrawn",
+        "in_flight",
+        Some("1970-01-01T00:00:00.000Z"),
+        Some(serde_json::json!({
+            "channel": "telegram", "mode": "request", "needs": [], "unmet": [],
+            "link": "http://ah.test/link", "state": "delivered",
+            "platformMessageId": "9001", "deliveredAt": "2026-10-11T00:00:00.000Z"
+        })),
+    )
+    .await;
+    let owed_notice = seed_feedback_request_with(
+        &admin,
+        &org_a,
+        &task_a,
+        telegram_origin.clone(),
+        "withdrawn",
+        "in_flight",
+        Some("1970-01-01T00:00:00.000Z"),
+        None,
+    )
+    .await;
+    let deferred = seed_feedback_request(
+        &admin,
+        &org_a,
+        &task_a,
+        telegram_origin.clone(),
+        "pending",
+        Some("2999-01-01T00:00:00.000Z"),
+    )
+    .await;
+    let retrying = seed_feedback_request_with(
+        &admin,
+        &org_b,
+        &task_b,
+        telegram_origin,
+        "withdrawn",
+        "in_flight",
+        Some("2999-01-01T00:00:00.000Z"),
+        None,
+    )
+    .await;
     log.record(format!(
         "org_a={org_a} org_b={org_b} tray={tray} settled={settled} webui={webui} \
-         interrupted={interrupted}"
+         interrupted={interrupted} owed_deletion={owed_deletion} owed_notice={owed_notice} \
+         deferred={deferred} retrying={retrying}"
     ));
 
     // The REAL hosted boot path. The sweep starts when the server binds.
@@ -806,6 +890,8 @@ async fn feedback_delivery_recovery_runs_real_hosted_as_the_restricted_worker() 
             feedback_delivery(&admin, tray).await,
             feedback_delivery(&admin, webui).await,
             feedback_delivery(&admin, interrupted).await,
+            feedback_delivery(&admin, owed_deletion).await,
+            feedback_delivery(&admin, owed_notice).await,
         ];
         if states.iter().all(|(state, _)| state == "done") {
             break Some(states);
@@ -817,10 +903,16 @@ async fn feedback_delivery_recovery_runs_real_hosted_as_the_restricted_worker() 
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     let settled_after = feedback_delivery(&admin, settled).await;
+    // The first pass ran (the rows above are settled); give a second pass no
+    // chance to be the one that would wrongly touch the waiting rows by
+    // reading them only now.
+    let deferred_after = feedback_delivery(&admin, deferred).await;
+    let retrying_after = feedback_delivery(&admin, retrying).await;
     serving.abort();
     let _ = serving.await;
     log.record(format!(
-        "recovered={recovered:?} settled_after={settled_after:?}"
+        "recovered={recovered:?} settled_after={settled_after:?} \
+         deferred_after={deferred_after:?} retrying_after={retrying_after:?}"
     ));
     admin.close().await;
     fixture.release().await;
@@ -829,6 +921,8 @@ async fn feedback_delivery_recovery_runs_real_hosted_as_the_restricted_worker() 
         (_, tray_delivery),
         (_, webui_delivery),
         (_, interrupted_delivery),
+        (_, owed_deletion_delivery),
+        (_, owed_notice_delivery),
     ] = recovered.expect("the recovery sweep must finish every unfinished delivery real-hosted");
     let tray_delivery = tray_delivery.expect("the tray delivery is recorded");
     assert_eq!(tray_delivery["channel"], "tray");
@@ -853,9 +947,47 @@ async fn feedback_delivery_recovery_runs_real_hosted_as_the_restricted_worker() 
         "the settled delivery says it was interrupted: {interrupted_delivery}"
     );
     assert_eq!(
+        interrupted_delivery["outcomeUnknown"], true,
+        "an interrupted send's outcome is recorded as unknown: {interrupted_delivery}"
+    );
+    assert_eq!(
         settled_after,
         ("done".to_string(), None),
         "a settled delivery is never touched again"
+    );
+    // Owed retractions are settled as the worker, under forced RLS: the
+    // deletion fails (Telegram is not connected here) and says so, the
+    // notice cannot be posted and says so; neither is retried.
+    let owed_deletion_delivery =
+        owed_deletion_delivery.expect("the owed deletion's outcome is recorded");
+    assert_eq!(owed_deletion_delivery["state"], "delivered");
+    assert_eq!(owed_deletion_delivery["platformMessageId"], "9001");
+    assert!(
+        owed_deletion_delivery["error"]
+            .as_str()
+            .is_some_and(|error| error.starts_with("retraction failed:")),
+        "{owed_deletion_delivery}"
+    );
+    assert!(owed_deletion_delivery.get("retractionAttempts").is_none());
+    let owed_notice_delivery = owed_notice_delivery.expect("the owed notice's outcome is recorded");
+    assert_eq!(owed_notice_delivery["state"], "failed");
+    assert_eq!(owed_notice_delivery["outcomeUnknown"], true);
+    assert!(
+        owed_notice_delivery["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("withdrawn meanwhile")),
+        "{owed_notice_delivery}"
+    );
+    // Rows waiting for their retry time are left alone.
+    assert_eq!(
+        deferred_after,
+        ("pending".to_string(), None),
+        "a deferred delivery waits for its retry time"
+    );
+    assert_eq!(
+        retrying_after,
+        ("in_flight".to_string(), None),
+        "a retraction scheduled again waits for its retry time"
     );
 }
 

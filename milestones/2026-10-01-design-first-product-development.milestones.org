@@ -415,9 +415,84 @@
       file: crates/ah-local-db/src/models.rs
 
     - test_name: feedback_delivery_recovery_runs_real_hosted_as_the_restricted_worker
-      description: The real hosted server boots over a forced-RLS PostgreSQL database holding, in two organizations, requests a crash left undelivered (a tray and a WebUI request never delivered, a Telegram send claimed and interrupted) plus one already settled. Its recovery sweep, running as the session delivery worker login (no row-security bypass, no signed organization context), delivers the two surface requests with links into their own organization's task, records the interrupted send failed without re-sending it, and leaves the settled request untouched. Fails if the sweep is not started real-hosted or if the worker login lacks the authority it needs there, which leaves a hosted request undelivered for good. Runs under =just test-hosted-serving-split-pg=
-      status: passing 2026-10-10
+      description: The real hosted server boots over a forced-RLS PostgreSQL database holding, in two organizations, requests a crash left undelivered (a tray and a WebUI request never delivered, a Telegram send claimed and interrupted) plus one already settled. Its recovery sweep, running as the session delivery worker login (no row-security bypass, no signed organization context), delivers the two surface requests with links into their own organization's task, records the interrupted send failed (outcome unknown) without re-sending it, and leaves the settled request untouched. It also settles two retractions a withdrawal left owed (a recorded Telegram message and a send of unknown outcome, neither retractable there because Telegram is not connected) as final failures with the reason, and leaves a deferred delivery and a retraction scheduled again alone until their retry times. Fails if the sweep is not started real-hosted or if the worker login lacks the authority it needs there, which leaves a hosted request undelivered for good. Runs under =just test-hosted-serving-split-pg=
+      status: passing 2026-10-11
       file: crates/ah-rest-server/tests/hosted_rls_boot.rs
+
+    - test_name: test_a_request_withdrawn_while_its_send_is_in_flight_is_retracted_from_the_chat
+      description: A Telegram request is withdrawn over HTTP while its sendMessage is held in flight by the fake Bot API (the delivery claimed, no message yet to delete). When Telegram answers, the send's holder finds the request withdrawn and deletes the message it just posted -- one sendMessage, one deleteMessage for that message, the delivery retracted/deleted. Fails if the holder records its delivery without noticing the withdrawal, which leaves the question in the chat for good
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_a_retraction_owed_by_a_withdrawal_survives_a_crash_and_a_stale_read
+      description: Three Telegram requests withdrawn mid-send -- one whose holder recorded the delivered message and died before retracting, one whose holder died inside the platform call, and one whose withdrawal read the request before the send was recorded. The sweep deletes the first message by its id and posts a withdrawal notice for the second (no message id, unknown outcome), re-sending neither question; the stale withdrawal deletes the third itself; a later sweep finds nothing. Fails if a crash or a stale read drops the retraction obligation
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_a_channel_store_blip_defers_delivery_instead_of_failing_it
+      description: With Telegram connected, the channel store's reads fail with a pool timeout. The creator records nothing and leaves the request pending; the sweep defers (nothing recorded, nothing sent) whether the channel list or the channel's secret was unreadable, skips the item on the next pass, and delivers it once after the retry time; a withdrawal during the blip still withdraws and the sweep deletes the message later. An undecryptable secret is recorded failed, channel not available. Fails if a transient store error is recorded as a permanent delivery failure
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_a_withdrawal_during_an_in_flight_send_keeps_the_retraction_owed
+      description: The store keeps a withdrawal's retraction obligation in every interleaving -- a withdrawal leaves a live send's claim to its holder, a live delivery recorded on a withdrawn request stays in_flight under the same lease until the retraction is recorded, an expired holder is swept, a stale withdrawal re-arms a delivery recorded meanwhile (delivered, or failed with an unknown outcome, but not a definite failure), a sweep cannot close a withdrawn request's interrupted send as a failure but does close an answered one's, and a retraction that failed transiently stays owed until its retry time and is rescheduled only by its claim's holder. Fails if any of these marks a withdrawn request's live delivery done, or leaves an answered request's expired claim in every later backlog
+      status: passing 2026-10-11
+      file: crates/ah-local-db/src/models.rs
+
+    - test_name: test_a_withdrawal_during_an_in_flight_send_keeps_the_retraction_owed_on_postgres
+      description: The same interleavings on the ephemeral PostgreSQL =just test-rust-package= provides, where the owed-retraction predicate reads the JSONB delivery with =->>= and the lease is database time rendered as text. Fails if the PostgreSQL variants of the conditional writes drop the obligation; panics instead of skipping without PostgreSQL
+      status: passing 2026-10-11
+      file: crates/ah-local-db/src/models.rs
+
+    - test_name: test_a_deferred_feedback_delivery_waits_for_its_retry_time
+      description: A delivery deferred because the channel store could not be read keeps its state, records nothing, and leaves the backlog until its retry time, from pending and from an expired claim alike. Fails if a deferral settles the delivery or leaves it in the next pass's backlog, which retries an outage on every pass
+      status: passing 2026-10-11
+      file: crates/ah-local-db/src/models.rs
+
+    - test_name: test_a_deferred_feedback_delivery_waits_for_its_retry_time_on_postgres
+      description: The deferral on PostgreSQL. Fails if the PostgreSQL backlog query or deferral write ignores the retry time; panics instead of skipping without PostgreSQL
+      status: passing 2026-10-11
+      file: crates/ah-local-db/src/models.rs
+
+    - test_name: feedback_delivery_store_uses_signed_request_role_transactions
+      description: The delivery state machine through the non-owner request login under forced RLS, in signed organization transactions -- a stale withdrawal re-arms a delivered message and a send of unknown outcome but not a definite failure, a withdrawal whose retraction failed transiently records it and leaves it owed with a retry time, an interrupted send on a withdrawn request is not closed, a deferral keeps the row pending with a retry time -- while another organization's signed transaction can neither withdraw, claim, reschedule, defer nor read any of it. Fails if the new PostgreSQL statements are refused under row security or reach across tenants
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/draft_store_request_role_pg.rs
+
+    - test_name: unreachable_databases_are_transient_and_bad_data_is_not
+      description: Channel store errors are classified by cause -- pool timeouts, closed pools, I/O and protocol errors, and database errors whose code says they may pass (PostgreSQL SQLSTATE classes 08/40/53/57/58, SQLite BUSY/LOCKED) are transient; decryption failures, missing keys, row-not-found and refused statements (a row-security permission denial, a constraint) are not. Fails if delivery cannot tell a database blip from a channel that cannot be used, or retries a refusal forever
+      status: passing 2026-10-11
+      file: crates/ah-bot-manager/src/error.rs
+
+    - test_name: real_database_errors_are_classified_by_cause
+      description: Errors from a real database -- a closed pool met while the tenant data-key manager loads the tenant's key keeps its database cause and is transient; a constraint SQLite refuses is not. Fails if a data-key load error caused by a database blip is reworded into a permanent key error
+      status: passing 2026-10-11
+      file: crates/ah-bot-manager/src/error.rs
+
+    - test_name: test_a_retraction_that_fails_transiently_is_retried_until_it_succeeds
+      description: A Telegram request is withdrawn while deleteMessage answers 502. The withdrawal succeeds and records the attempt; the deletion stays owed with a retry time a minute ahead, untouched by a sweep before then; the next attempt (another 502) doubles the delay; the third deletes the message. A deletion refused with "message to delete not found" is recorded once and never retried, and one a single attempt short of the limit is given up on its next 502. Fails if a transient retraction failure is recorded as final, retried before its retry time, or if a permanent one is retried
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: test_a_withdrawal_after_an_uncertain_delivery_posts_a_notice
+      description: Three Telegram deliveries end failed -- an interrupted send the sweep settled at most once, a sendMessage Telegram answered with 502, and one it refused with 400. Withdrawing them posts a withdrawal notice in the conversation for the first two (outcome unknown, retracted by notice) and nothing for the refused one, which stays failed. Fails if a withdrawal treats a delivery that may be in the chat as a definite failure
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/tests/feedback_channel_symmetry.rs
+
+    - test_name: telegram_outages_are_transient_and_refusals_are_not
+      description: Bot API failures are classified -- transport errors, 5xx and 429 are ChannelError::Unavailable, 400/403 refusals and local errors are not. Fails if a Telegram outage makes a retraction final, or a refusal is retried
+      status: passing 2026-10-11
+      file: crates/ah-core/src/telegram_channel.rs
+
+    - test_name: only_an_unavailable_channel_is_worth_retrying
+      description: ChannelError::is_transient holds for Unavailable and for no other variant. Fails if a caller would retry an error that repeats
+      status: passing 2026-10-11
+      file: crates/ah-core/src/communication.rs
+
+    - test_name: retraction_retries_back_off_up_to_an_hour
+      description: The delay before retrying a transiently failed retraction starts at a minute, doubles per failure, is capped at an hour, and the attempt limit falls inside Telegram's 48-hour deletion window. Fails if the delay does not grow or grows without bound
+      status: passing 2026-10-11
+      file: crates/ah-rest-server/src/feedback_channels.rs
 
     - test_name: test_the_tray_announces_an_annotated_request_instead_of_flattening_it
       description: An annotated request delivered to the tray is announced with a link to a surface that can serve it, and the tray's feed shows both the announcement and its retraction. Fails if the lightweight surface degrades the request silently, which is the failure the symmetry rule exists to prevent
@@ -583,13 +658,105 @@
     expired claim), the PostgreSQL one cannot read rows under forced RLS and
     leaves them =done=.
 
+    Withdrawal during an in-flight send. A request withdrawn while its
+    third-party send was claimed and unanswered used to end up in the chat
+    for good: the withdrawal saw no recorded delivery and retracted nothing,
+    and the send's holder then recorded =delivered= (the claim's
+    compare-and-set ignores the request's status) on a request nothing
+    revisits. The retraction obligation now lives on the delivery state
+    machine, not in the withdrawing call, with no new schema:
+    =in_flight= covers every third-party side effect, including an owed
+    retraction. =record_channel_delivery= of a live delivery
+    (="state": "delivered"=, read from the JSON so no caller can forget) on a
+    withdrawn request keeps the row =in_flight= under the same lease; the
+    holder (=deliver_planned=) sees the withdrawn status and retracts at once
+    (=settle_owed_retraction=, recorded with =record_channel_retraction=, which
+    never re-arms). A holder that dies before or after recording leaves an
+    expired claim on a withdrawn request, which the sweep treats as an owed
+    retraction, never an interrupted send to re-deliver: a recorded message is
+    deleted by id, an unrecorded send of unknown outcome gets a withdrawal
+    notice (no id to delete). =withdraw_with_channel_delivery(None)= --
+    the caller retracted nothing -- re-arms a delivery recorded live in the
+    meantime (=done= + delivered → =in_flight= with an epoch lease, the same
+    convention as the migration's backfill), and =feedback_channels::withdraw=
+    then claims and settles it itself (=complete_owed_retraction=). The sweep
+    records an interrupted send's uncertain outcome only while the request is
+    not withdrawn (=record_channel_delivery_unless_withdrawn=), so a withdrawal
+    racing it is not closed as a plain failure; an answered or expired request
+    is recorded (a first draft required =status = 'pending'=, which left an
+    answered request's expired claim in every later backlog). The question
+    stays at most once; the retraction is at least once (a duplicate
+    =deleteMessage= is harmless).
+
+    Uncertain outcomes and retraction retries (review follow-ups, no new
+    schema: both live in the delivery JSON, =FeedbackChannelDelivery=).
+    A delivery whose send may or may not have reached the channel -- an
+    interrupted send the sweep settles at most once, or a send the channel
+    answered with a temporary failure (a timeout, a 5xx) -- is recorded
+    =failed= with =outcomeUnknown: true=. The owed-retraction predicate
+    (=channel_delivery_owes_retraction= / =owed_retraction_sql=, in Rust and
+    in SQL for both backends) covers it, so a later withdrawal -- direct, stale
+    or racing -- posts a withdrawal notice for it, as for an unrecorded send.
+    =ChannelError::Unavailable= (=is_transient=) classifies channel failures
+    that may pass: Telegram transport errors, 5xx and 429; Slack webhook
+    transport errors, 5xx and 429; SMTP 4xx and connection failures. A
+    retraction that fails that way is no longer final: it counts in
+    =retractionAttempts=, and the withdrawal
+    (=withdraw_with_retraction_retry=) or the claim's holder
+    (=retry_channel_retraction=) records the attempt and leaves the
+    retraction owed with a retry time -- 60 s, doubling per failure, capped at
+    an hour (=retraction_retry_delay_secs=) -- until the twelfth failure, about
+    six hours in, makes it final (=FEEDBACK_RETRACTION_MAX_ATTEMPTS=, inside
+    Telegram's 48-hour deletion window). A refusal that repeats (Telegram
+    400 "message to delete not found") is final at once. Store errors are
+    classified by cause: =sqlx= transport, pool and protocol failures, and
+    database errors whose code says they may pass (PostgreSQL SQLSTATE
+    classes 08/40/53/57/58, SQLite BUSY/LOCKED/IOERR) are transient; a refused
+    statement (a row-security permission denial, a constraint) is not, so it
+    is not retried forever. =BotManagerError::TenantDataKey= is raised only
+    for what the key data says (no key, a key that cannot re-wrap); a
+    database blip while loading the key reaches callers as =Sqlx= / =Db= and is
+    classified as such (=real_database_errors_are_classified_by_cause=). The
+    PostgreSQL statements are proven by the =_on_postgres= store tests, under
+    forced RLS through the signed request login
+    (=feedback_delivery_store_uses_signed_request_role_transactions=) and as
+    the restricted delivery worker (the hosted recovery test).
+
+    Channel store blips. =build_tenant_channel_router_from_store= turned any
+    channel store error into a CLI-only router (and skipped a row whose secret
+    could not be read), so a database blip was recorded as a permanent
+    "channel not available" failure. =dependencies::load_tenant_channel_router=
+    now returns the listing error and reports rows unreadable for a transient
+    reason (=ChannelStoreError::is_transient= / =BotManagerError::is_transient=:
+    connection, pool, I/O and server errors, not decode, decryption or config
+    errors); the old helper keeps its fallback for its other callers. Feedback
+    delivery maps a transient failure for the tenant's list or the origin
+    channel's row to =ChannelStoreUnavailable=: the creating handler records
+    nothing (the sweep delivers after the grace period), the sweep defers the
+    item with =defer_channel_delivery= (=delivery_lease_until= becomes a retry
+    time 60 s ahead, =FEEDBACK_DELIVERY_RETRY_SECS=; =list_delivery_backlog=
+    skips a =pending= row until then, and an =in_flight= one's lease is simply
+    pushed out), and a withdrawal withdraws and leaves the retraction owed.
+    No hot loop: each affected request is attempted once a minute, and the
+    sweep itself still sleeps 30 s between passes. A permanent store problem
+    (an undecryptable secret) still records =failed=. The regression tests
+    force the interleavings from outside the server -- a =wiremock= responder
+    that holds the first =sendMessage= until the test has withdrawn, a
+    =ChannelStore= wrapper that fails chosen reads -- so no test hook exists
+    in production code.
+
 *** Key Source Files
     - crates/ah-core/src/communication.rs - capability fields, =unmet=/=serves=, built-in channel set, =LauncherChannel=/=TrayChannel=/=RestApiChannel=, =send_tracked=/=retract=, router delivery and retraction, the two model tests
-    - crates/ah-core/src/telegram_channel.rs - tracked sends and =deleteMessage= retraction
+    - crates/ah-core/src/telegram_channel.rs - tracked sends, =deleteMessage= retraction, Bot API failures classified transient or final
     - crates/ah-bot-manager/src/telegram_api.rs - =TelegramApiClient::delete_message= (real and mock)
     - crates/ah-rest-api-contract/src/channels.rs - =ChannelOrigin=, =ChannelCapability=, =feedback_surface_needs=, =FeedbackChannelDelivery=, feed types
     - crates/ah-rest-api-contract/src/types.rs - =origin= on task and feedback requests, =origin= / =delivery= on feedback responses
-    - crates/ah-rest-server/src/feedback_channels.rs - origin recording and resolution, claimed delivery, the recovery sweep, retraction, links
+    - crates/ah-rest-server/src/feedback_channels.rs - origin recording and resolution, claimed delivery, the recovery sweep, retraction (including retractions owed by a withdrawal during an in-flight send), channel store blips deferred, links
+    - crates/ah-rest-server/src/dependencies.rs - =load_tenant_channel_router=: the tenant router without the CLI-only fallback, reporting transiently unreadable channels
+    - crates/ah-bot-manager/src/error.rs - =BotManagerError::is_transient=, classified by cause (and =ChannelStoreError::is_transient= in =store.rs=)
+    - crates/ah-core/src/slack_channel.rs - Slack webhook failures classified transient or final
+    - crates/ah-core/src/email_channel.rs - SMTP failures classified transient or final
+    - crates/ah-rest-server/tests/draft_store_request_role_pg.rs - the delivery state machine under forced RLS through the signed request login
     - crates/ah-rest-server/src/handlers/feedback.rs - origin at creation, delivery, retraction on withdrawal, the surface feed endpoint, executor-aware content, the origin-recording test
     - crates/ah-rest-server/src/handlers/tasks.rs - records the task origin
     - crates/ah-rest-server/src/server.rs - starts the feedback delivery recovery after bind, on every deployment
