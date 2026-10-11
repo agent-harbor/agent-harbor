@@ -164,14 +164,15 @@ async fn test_setup_autopush() {
     let agent_tasks = AgentTasks::new(repo.root()).expect("Failed to create AgentTasks");
 
     // Put the branch on an agent branch-start commit. This used to be done by
-    // recording a task file, which is retired; the trailer is what the check
-    // actually looks for.
+    // recording a task file, which is retired. The message carries the same
+    // trailers `ah task` writes on that commit (crates/ah-cli/src/task.rs):
+    // `setup_autopush` reads the push target from both of them.
     let out = std::process::Command::new("git")
         .args([
             "commit",
             "--allow-empty",
             "-m",
-            "Start-Agent-Branch: agent-test-branch",
+            "Start-Agent-Branch: agent-test-branch\nTarget-Remote: https://github.com/test/repo.git",
         ])
         .current_dir(repo.root())
         .output()
@@ -181,7 +182,23 @@ async fn test_setup_autopush() {
     // Setup autopush
     agent_tasks.setup_autopush().expect("Failed to setup autopush");
 
-    // Verify autopush was set up by checking if the hook exists
-    // This is a basic check - the actual autopush functionality would be tested separately
-    // in VCS integration tests
+    // The push target named by the trailers is configured: a `target_remote`
+    // pointing at Target-Remote, and a post-commit hook pushing HEAD to the
+    // Start-Agent-Branch branch.
+    let remote = std::process::Command::new("git")
+        .args(["remote", "get-url", "target_remote"])
+        .current_dir(repo.root())
+        .output()
+        .expect("Failed to read target_remote");
+    assert!(remote.status.success(), "target_remote missing: {remote:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&remote.stdout).trim(),
+        "https://github.com/test/repo.git"
+    );
+    let hook = std::fs::read_to_string(repo.root().join(".git/hooks/post-commit"))
+        .expect("autopush post-commit hook was not written");
+    assert!(
+        hook.contains("git push target_remote HEAD:agent-test-branch"),
+        "unexpected post-commit hook: {hook}"
+    );
 }
