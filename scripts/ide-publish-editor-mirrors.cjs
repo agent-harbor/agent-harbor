@@ -85,11 +85,12 @@ const TARGETS = {
     templates: {
       'README.md': 'emacs/README.md.in',
       'CONTRIBUTING.md': 'CONTRIBUTING.md.in',
-      // Keeps `doom/` and `spacemacs/` in the repository but out of the
-      // installed package: `package-vc-install` unpacks and byte-compiles
-      // everything it finds, and those are framework configuration, not
-      // library code. MELPA's default `:files` spec already takes root *.el
-      // only, so this closes the gap for package-vc and ELPA builds.
+      // Declares `doom/` and `spacemacs/` as not package content, for the
+      // builders that honour it: GNU and NonGNU ELPA. MELPA uses the recipe's
+      // `:files` instead, whose default already takes root *.el only, and
+      // `package-vc-install` honours neither -- it clones the repository in
+      // place. What stops those files being byte-compiled on such an install
+      // is the `no-byte-compile: t` cookie each one carries.
       '.elpaignore': 'emacs/elpaignore.in',
     },
     requiredFiles: [
