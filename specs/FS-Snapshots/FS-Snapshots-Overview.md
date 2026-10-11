@@ -243,6 +243,37 @@ On systems where `~/.cache` is unavailable, providers fall back to platform-appr
 
 The `ah-fs-snapshots-daemon` is a privileged helper process that manages filesystem operations requiring elevated permissions (ZFS/Btrfs snapshots, FUSE mounts). The daemon is **required on Linux and macOS** but **not needed on Windows**.
 
+> **Why a privileged daemon, and not Linux namespace delegation.** OpenZFS has a
+> Linux-only delegation mechanism (`zoned` / `zfs zone <nsfile> <dataset>`,
+> `zfs-zone(8)`) that lets a user namespace administer a delegated dataset —
+> create, snapshot, clone, destroy, and mount it — without being privileged on
+> the host. The sandbox already creates user namespaces, so this looks like a way
+> to drop the daemon. It was investigated in October 2026 and **deliberately not
+> adopted**; the design above is a choice, not an oversight.
+>
+> The decisive reason is that delegated management requires the namespace to hold
+> `/dev/zfs`, and a sandbox runs untrusted agent code. A disclosed, unfixed
+> OpenZFS capability-scoping flaw evaluates `CAP_SYS_ADMIN` against the caller's
+> own user namespace even for host-wide pool operations, so a namespace holding
+> `/dev/zfs` is reported to reach pool create/destroy/import/export. Today's
+> design — sandboxes never see `/dev/zfs`, the daemon performs every ZFS
+> operation — keeps that surface out of the sandbox.
+>
+> Two secondary findings bound any future attempt: zoning is **not inherited** by
+> nested namespaces, so each sandbox would need its own privileged `zfs zone`
+> (which the unlimited-depth sandbox tree makes a per-invocation cost); and a
+> zoned dataset cannot have `mountpoint` set from inside, so mounting must use
+> legacy `mount -t zfs`. Delegation _is_ able to serve one branch to many
+> sandboxes — a single dataset can be zoned to several namespaces and each can
+> manage it — so the multiplicity requirement is not the obstacle.
+>
+> This should be revisited when OpenZFS ships `zoned_uid` (merged to master
+> April 2026, unreleased as of 2.4.4), which delegates to **all namespaces owned
+> by a UID** rather than to one namespace handle.
+>
+> Full measurements, sources and the test-setup decisions that follow are in
+> [Unprivileged ZFS branching and Linux namespace delegation](../../docs/research/Unprivileged-ZFS-Branching-And-Namespace-Delegation.md).
+
 | Platform | Daemon Required                | Communication         | Purpose                                                                                                                                                                                                                                                                                                                                                                              |
 | -------- | ------------------------------ | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Linux    | Yes                            | Unix socket           | ZFS/Btrfs operations (sudo), AgentHarborFS FUSE mount                                                                                                                                                                                                                                                                                                                                |

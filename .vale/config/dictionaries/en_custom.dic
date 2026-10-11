@@ -1,4 +1,4 @@
-3026
+3033
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -222,6 +222,7 @@ FICLONE
 FILEOP
 FIPS
 FIRSTHDR
+FOWNER
 FREAD
 FROMIP
 FSCTL
@@ -946,6 +947,7 @@ callsite
 callsites
 camelCase
 cand
+canmount
 canonicalised
 canonicalises
 capamb
@@ -1148,6 +1150,7 @@ defstructs
 defun
 delayacct
 delaycompress
+delegatable
 deletability
 demuxed
 dentry
@@ -1641,6 +1644,7 @@ killpg
 kimi
 kimicode
 kmem
+kmod
 kprobe
 kqueue
 kqueues
@@ -1976,6 +1980,7 @@ nprocessors
 nscd
 nsec
 nsenter
+nsfile
 nsjail
 nspanel
 nspawn
@@ -2804,6 +2809,7 @@ unvalidated
 unviable
 unwired
 unwritable
+unzone
 unzoom
 unzoomed
 updateable
@@ -3016,6 +3022,7 @@ zbus
 zellij
 zeroization
 zeroize
+zfsprops
 zfsutils
 zhao
 zmouse
