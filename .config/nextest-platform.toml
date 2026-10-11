@@ -169,6 +169,29 @@ status-level = "fail"
 final-status-level = "fail"
 success-output = "immediate"
 retries = 0
+# THE THIRD COPY of this setting, and the one the fix missed.
+#
+# `platform/.config/nextest.toml`'s `[profile.default]` and
+# `[profile.platform]` above both carry `fail-fast = false`, and the reason is
+# written out at length on the first of them: with a standing known failure, a
+# fail-fast runner reports "N tests run, 1 failed" and says nothing about
+# everything ordered behind it — measured at `1065/1300 tests run`, 235
+# abandoned, while the gate exited naming a single failure.
+#
+# `[profile.platform-single]` did not carry it, and **this file has no
+# `[profile.default]` to inherit it from** — it defines only `platform` and
+# `platform-single` — so the profile fell back to nextest's own built-in
+# default, which is fail-fast ON. That profile is what
+# `just test-platform-single` and `just test-platform-package <pkg>` run, i.e.
+# the two recipes a developer reaches for to narrow a platform run. So every
+# package-scoped platform figure taken through `just` was a lower bound on
+# coverage rather than a coverage statement, for the same reason and in the same
+# way as the figure that prompted the first two fixes.
+#
+# Found while establishing which config the recipe this unit was quoting
+# actually reads, which is the standard's own instruction: confirm it in that
+# file, not in a sibling copy.
+fail-fast = false
 global-timeout = "30m"
 slow-timeout = { period = "600s", terminate-after = 1, grace-period = "10s" }
 

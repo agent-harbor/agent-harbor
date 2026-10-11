@@ -6,23 +6,39 @@
 //! TPWI M16, from `platform/specs/Third-Party-Web-Integration.md` lines
 //! 2161-2162 (the four classes) and 2226-2230 (the named flows).
 //!
-//! # Why this is a second transcription, and what that obliges
+//! # This WAS a second transcription, and it is now the only one
 //!
 //! `platform/crates/ah-platform-api/src/third_party/authorization/request.rs`
-//! already has an `EgressClass`. This crate cannot use it: the dependency edge
-//! runs the other way (`ah-platform-api` depends on parent-repo crates through
-//! `../../../crates/…`, never the reverse), and M16's `:repo:` is the parent.
+//! used to define its own `EgressClass`, because M16 could not import this one:
+//! the dependency edge runs platform → parent and M16's `:repo:` was the
+//! parent, so neither side could reach the other's copy. Two independent
+//! transcriptions of one security classification is a divergence nothing
+//! detects, and that gap shipped as **M16 residual 2**.
 //!
-//! Two independent transcriptions of one taxonomy is how the two ends up
-//! disagreeing, so the obligation the campaign standard puts on a second
-//! transcription applies in full: the identifier *set* is diffed mechanically
-//! against a literal list in this crate's tests rather than eyeballed, and the
-//! settling authority is the **spec**, not the sibling. Collapsing the two into
-//! one type — this one, imported by `ah-platform-api` — is recorded as an M16
-//! residual with its own verification test, because doing it here would mean
-//! editing the platform submodule, which M16's brief scopes out.
+//! The owner has since ruled the direction — *the parent must never depend on
+//! `platform/`; platform → parent only* — which settles which copy survives:
+//! the one that can legally be imported. `ah-platform-api` now depends on this
+//! crate and `third_party::authorization::request::EgressClass` is a
+//! **re-export** of this type, so there is exactly one definition, one `ALL`,
+//! one `id()` and one serialized form in the workspace pair.
+//!
+//! Two things moved up here as part of the collapse, and each is now stronger
+//! than the copy it replaced:
+//!
+//! - [`EgressClass::consent_copy`], which only the platform copy had. The
+//!   consent surface renders it, so it has a production caller on this side of
+//!   the edge now.
+//! - `Serialize`, which the platform copy obtained from
+//!   `#[serde(rename_all = "kebab-case")]` — a **third** spelling of the same
+//!   four identifiers, derived from the variant names rather than from
+//!   [`EgressClass::id`]. It is hand-written here as
+//!   `serialize_str(self.id())`, so the wire form and the stable id are one
+//!   expression and cannot drift apart at all. `t_serialization_is_the_id`
+//!   pins that.
 
 use std::fmt;
+
+use serde::{Serialize, Serializer};
 
 /// The egress class of a tool's **results**.
 ///
@@ -96,6 +112,24 @@ impl EgressClass {
         }
     }
 
+    /// The consent-surface phrasing for this class.
+    ///
+    /// Moved here from the platform copy by the M16 residual 2 collapse. Its
+    /// production caller is
+    /// `ah_platform_api::third_party::authorization::consent_surface`, which
+    /// renders it into the consent screen for every tool in the manifest.
+    ///
+    /// Exhaustive `match`, no wildcard: a fifth class cannot inherit another
+    /// class's consent sentence.
+    pub const fn consent_copy(self) -> &'static str {
+        match self {
+            Self::ProviderOnly => "results go to your inference provider only",
+            Self::SiteWriteback => "results may be written back to this site",
+            Self::CrossConnector => "results may be forwarded to another connector",
+            Self::None => "results stay inside Agent Harbor",
+        }
+    }
+
     /// The named data flow a user must approve for this class's results to be
     /// allowed to reach a `site-writeback` sink, or `None` when no approval can
     /// license it.
@@ -114,6 +148,22 @@ impl EgressClass {
 impl fmt::Display for EgressClass {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.id())
+    }
+}
+
+/// Serialized as its stable identifier, and **as the same expression** that
+/// produces the identifier.
+///
+/// The platform copy this collapse replaced used
+/// `#[derive(Serialize)] #[serde(rename_all = "kebab-case")]`, which derives the
+/// wire form from the *variant names*. That is a second spelling of the four
+/// identifiers living beside [`EgressClass::id`]'s, and it agreed with it only
+/// by coincidence of naming — rename `SiteWriteback` and the published contract
+/// moves while `id()` does not. Writing it by hand over `id()` makes the two
+/// one thing.
+impl Serialize for EgressClass {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.id())
     }
 }
 
@@ -270,6 +320,106 @@ mod tests {
                 class.raises_high_water_mark(),
                 class.approvable_flow_to_site().is_some(),
                 "{class} disagrees between raises_high_water_mark and approvable_flow_to_site"
+            );
+        }
+    }
+
+    /// The serialized form **is** the stable id, for every class.
+    ///
+    /// This is the M16 residual 2 collapse's load-bearing equivalence. The
+    /// platform copy published these four strings through
+    /// `#[serde(rename_all = "kebab-case")]` over the variant names, and
+    /// `ah-platform-api` serializes `ToolCommitment` — so the collapse is only
+    /// byte-compatible if the hand-written `Serialize` produces exactly what the
+    /// derive did. The expected strings are transcribed from the **spec**
+    /// (line 2161-2162) rather than read off either implementation, which is the
+    /// settling authority the second-transcription rule names.
+    #[test]
+    fn t_serialization_is_the_id() {
+        use serde_json::{Value, json};
+        let expected = [
+            (EgressClass::ProviderOnly, "provider-only"),
+            (EgressClass::SiteWriteback, "site-writeback"),
+            (EgressClass::CrossConnector, "cross-connector"),
+            (EgressClass::None, "none"),
+        ];
+        assert_eq!(
+            expected.len(),
+            EgressClass::ALL.len(),
+            "a class was added without a serialization row"
+        );
+        for (class, spelling) in expected {
+            assert_eq!(
+                serde_json::to_value(class).expect("serializes"),
+                json!(spelling),
+                "{class} does not serialize to its spec spelling"
+            );
+            // And the serialized form is `id()`, not merely equal to a literal
+            // that happens to match it today.
+            assert_eq!(
+                serde_json::to_value(class).expect("serializes"),
+                Value::String(class.id().to_string()),
+                "{class} serializes to something other than its own id()"
+            );
+        }
+        // Serialized inside a struct field, which is how `ToolCommitment`
+        // reaches the wire — a `serialize_str` that worked only at the top
+        // level would pass the rows above and break the published contract.
+        #[derive(Serialize)]
+        struct Carrier {
+            egress: EgressClass,
+        }
+        assert_eq!(
+            serde_json::to_string(&Carrier {
+                egress: EgressClass::CrossConnector
+            })
+            .expect("serializes"),
+            r#"{"egress":"cross-connector"}"#
+        );
+    }
+
+    /// Every class has its own consent sentence, and each one states what the
+    /// class actually permits.
+    ///
+    /// Four distinct strings asserted as a SET, so an arm that borrowed a
+    /// sibling's sentence in the move up from the platform copy fails rather
+    /// than reading plausibly.
+    #[test]
+    fn t_consent_copy_is_per_class_and_distinct() {
+        use std::collections::BTreeSet;
+        let copies: BTreeSet<&str> =
+            EgressClass::ALL.iter().map(|class| class.consent_copy()).collect();
+        assert_eq!(
+            copies.len(),
+            EgressClass::ALL.len(),
+            "two classes share one consent sentence"
+        );
+        assert_eq!(
+            EgressClass::ProviderOnly.consent_copy(),
+            "results go to your inference provider only"
+        );
+        assert_eq!(
+            EgressClass::SiteWriteback.consent_copy(),
+            "results may be written back to this site"
+        );
+        assert_eq!(
+            EgressClass::CrossConnector.consent_copy(),
+            "results may be forwarded to another connector"
+        );
+        assert_eq!(
+            EgressClass::None.consent_copy(),
+            "results stay inside Agent Harbor"
+        );
+        // The two classes whose results may NOT reach the site must not say they
+        // may. This is the consent-truthfulness check `ApprovedFlow`'s own test
+        // makes one level up, applied to the class copy.
+        for class in EgressClass::ALL.iter().copied() {
+            if !class.raises_high_water_mark() {
+                continue;
+            }
+            assert!(
+                !class.consent_copy().contains("written back to this site"),
+                "{class} raises the high-water mark but its consent copy promises a site write"
             );
         }
     }
