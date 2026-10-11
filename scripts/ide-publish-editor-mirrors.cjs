@@ -152,7 +152,15 @@ function main() {
   }
 
   for (const entry of built) {
-    publish({ ...entry, tag, channel, sourceCommit, dryRun: options.dryRun, workRoot });
+    publish({
+      ...entry,
+      tag,
+      channel,
+      sourceCommit,
+      dryRun: options.dryRun,
+      noTag: options.noTag,
+      workRoot,
+    });
   }
 
   if (options.dryRun) {
@@ -167,6 +175,7 @@ function usage() {
   console.log('');
   console.log('  --check             build and validate both trees; do not clone or push');
   console.log('  --dry-run          build, clone, and print the diff; do not push');
+  console.log('  --no-tag           push the branch without a release tag (seeding a mirror)');
   console.log('  --target <t>       nvim | emacs (repeatable; default both)');
   console.log('  --channel <c>      release (default) | dev');
   console.log('  --version <v>      override the version; default from the tag or Cargo.toml');
@@ -180,6 +189,7 @@ function parseArgs(argv) {
   const options = {
     check: false,
     dryRun: false,
+    noTag: false,
     help: false,
     targets: [],
     channel: 'release',
@@ -204,6 +214,9 @@ function parseArgs(argv) {
         break;
       case '--dry-run':
         options.dryRun = true;
+        break;
+      case '--no-tag':
+        options.noTag = true;
         break;
       case '--target': {
         const value = next();
@@ -558,6 +571,7 @@ function publish({
   channel,
   sourceCommit,
   dryRun,
+  noTag,
   workRoot,
 }) {
   const branch = channel === 'release' ? null : 'dev';
@@ -608,7 +622,7 @@ function publish({
   }).stdout;
   if (!dirty.trim()) {
     console.log(`   no change; ${mirror} already matches ${sourceCommit.slice(0, 12)}`);
-    if (channel === 'release') maybeTag({ checkout, tag, dryRun, mirror });
+    if (channel === 'release') maybeTag({ checkout, tag, dryRun, noTag, mirror });
     return;
   }
   console.log(dirty.trimEnd());
@@ -621,9 +635,11 @@ function publish({
   run('git', ['config', 'user.name', 'agent-harbor-bot'], { cwd: checkout });
   run('git', ['config', 'user.email', 'bot@agent-harbor.com'], { cwd: checkout });
   const subject =
-    channel === 'release'
-      ? `release: ${versionString}`
-      : `dev: sync from ${sourceCommit.slice(0, 12)}`;
+    channel !== 'release'
+      ? `dev: sync from ${sourceCommit.slice(0, 12)}`
+      : noTag
+        ? `publish: ${versionString} (untagged)`
+        : `release: ${versionString}`;
   run(
     'git',
     [
@@ -639,12 +655,21 @@ function publish({
     cwd: checkout,
     label: `pushing ${head} to ${mirror}`,
   });
-  if (channel === 'release') maybeTag({ checkout, tag, dryRun, mirror });
+  if (channel === 'release') maybeTag({ checkout, tag, dryRun, noTag, mirror });
 }
 
 // A release tag is what `lazy.nvim`'s `version = "*"` and MELPA Stable both
 // resolve against, so it is the actual deliverable of a release publish.
-function maybeTag({ checkout, tag, dryRun, mirror }) {
+function maybeTag({ checkout, tag, dryRun, noTag, mirror }) {
+  // Seeding a mirror publishes the content of an unreleased tree. Tagging it
+  // would announce a release that does not exist, and would pin the tag to a
+  // seed commit that the real release then supersedes without being able to
+  // move the tag. So the tag is the release workflow's to create, from the
+  // monorepo tag that caused it.
+  if (noTag) {
+    console.log(`   --no-tag: leaving ${tag} for the release workflow to create`);
+    return;
+  }
   const exists =
     spawnSync('git', ['rev-parse', '--verify', `refs/tags/${tag}`], {
       cwd: checkout,
