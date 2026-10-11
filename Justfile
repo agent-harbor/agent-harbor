@@ -31,6 +31,23 @@ REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
 # Cargo build output dir. The devshell relocates this per-worktree (out of the
 # tree) via CARGO_TARGET_DIR; fall back to the in-tree `target` when unset.
 target_dir := env('CARGO_TARGET_DIR', 'target')
+
+# whisper.cpp's ggml (statically linked into the Windows `ah.exe` through the
+# `voice` feature) compiles for the BUILD machine's CPU by default: its CMake
+# turns GGML_NATIVE on whenever it is not cross-compiling and SOURCE_DATE_EPOCH
+# is unset, and on MSVC/clang-cl native mode enables /arch:AVX2. The shipped
+# binary then dies with STATUS_ILLEGAL_INSTRUCTION, before printing anything,
+# on any CPU without AVX2/BMI2 -- including the eph-win-x64-release runner, where
+# the release check "Verify Windows ah.exe serves the embedded WebUI" failed for
+# v0.6.5-v0.6.7 (issues/2026-10-11-windows-ah-exe-dies-with-illegal-instruction-on-cpus-without-bmi2.org).
+# Turning GGML_NATIVE off is not enough on x86: ggml then defaults SSE4.2, AVX,
+# AVX2, BMI2, FMA and F16C to ON (its INS_ENB rule), so each of those above the
+# portable baseline is switched off explicitly. SSE4.2 stays: every CPU
+# Windows 11 runs on has it. whisper-rs-sys forwards every GGML_* environment
+# variable to the CMake configure step (its build.rs), which is how these
+# reach ggml. https://github.com/ggml-org/whisper.cpp/blob/master/ggml/CMakeLists.txt
+ggml-portable-env-x64 := "GGML_NATIVE=OFF GGML_AVX=OFF GGML_AVX2=OFF GGML_BMI2=OFF GGML_FMA=OFF GGML_F16C=OFF"
+ggml-portable-env-arm64 := "GGML_NATIVE=OFF"
 PRECOMMIT_CMD := "prek"
 # One hook configuration, every platform. The Windows-specific reduced config
 # existed because the DIY toolchain could not run most of the gate there; the
@@ -3935,6 +3952,10 @@ test-assert-webui-ps1:
 test-release-shell-tools:
     @"{{root-dir}}/tests/release-shell-tools-test"
 
+# Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
+test-windows-ggml-portable:
+    @python3 "{{root-dir}}/tests/windows_ggml_portable_contract.py"
+
 # Validate the shared CI repository identity and benchmark workflow boundary.
 test-devops-modules-ci-contract:
     @bash "{{root-dir}}/tests/devops-modules-ci-contract-test"
@@ -6969,7 +6990,7 @@ build-cli-linux-arm64:
 # `--features` only applies to ah-cli; the other three packages have no such
 # feature, and cargo applies the flag to the package that defines it.
 build-cli-windows-x64:
-    env CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
 
 # Build CLI binaries for Windows arm64
 # Output: target/aarch64-pc-windows-msvc/release/
@@ -6978,7 +6999,7 @@ build-cli-windows-x64:
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 build-cli-windows-arm64:
-    env CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
 
 # ============================================================================
 # Electron Windows Desktop Application

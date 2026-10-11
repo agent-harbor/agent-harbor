@@ -1,0 +1,80 @@
+#+TITLE: Windows ah.exe dies with STATUS_ILLEGAL_INSTRUCTION on CPUs without BMI2
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-11
+  :observed_in: agent-harbor v0.6.0 release asset ah.exe (sha256 4861e80ae65856fe285277dfa18bdee589969924ce615cbdd8b74ac62247dc65); release runs of v0.6.5, v0.6.6, v0.6.7
+  :area: Windows x86_64 build of `ah` (`build-windows-x64` in `.github/workflows/release.yml`); a statically linked dependency
+  :END:
+
+* Observed
+
+  On the `eph-win-x64-release` runner (GARM VM, Windows 11 Pro 23H2, build
+  22631.2428) the published v0.6.0 `ah.exe` exits before printing anything:
+
+  - `ah.exe --version`: exit 0xC000001D (STATUS_ILLEGAL_INSTRUCTION) after
+    17.0 s, 0 bytes on stdout and stderr.
+  - `ah.exe --log-file <tmp> server start --no-access-point-loop --no-acp
+    --no-recording --rest-port 18099 --rest-host 127.0.0.1`: the same exit code
+    after 6.0 s; the log file is never created.
+
+  This is the failure "Verify Windows ah.exe serves the embedded WebUI"
+  (`scripts/assert-ah-webui-embedded.ps1`) reported in the v0.6.5, v0.6.6 and
+  v0.6.7 release runs (37867576804, 37943327189, 38010650755): the server
+  exits with empty output and no log. Those runs uploaded no Windows binary, so
+  their own `ah.exe` was not run; the symptom and the hardware are the same.
+
+* Expected
+
+  An x86_64 Windows `ah.exe` runs on any x86-64 CPU, as the Rust target's
+  default baseline (x86-64-v1) promises. Code that uses BMI2 or newer must check
+  for the feature at run time first.
+
+* Evidence
+
+  Diagnostic run 38112982808, job 114392211775 (2026-10-11):
+  - Application Error 1000 reports exception 0xc000001d in module `ah.exe` at
+    fault offset 0x6a032d5, for both commands.
+  - Disassembled locally at ImageBase 0x140000000 + 0x6a032d5:
+    `c4 c2 f9 f7 c1   shlx %rax,%r9,%rax`, a BMI2 (x86-64-v3) instruction.
+  - The binary contains 2,219 BMI2 instructions (shlx, shrx, sarx, pdep, pext,
+    bzhi, mulx, rorx). Even `--version` reaches one, so it runs on the startup
+    path, unconditionally.
+  - Every DLL `ah.exe` imports is present and loads with `LoadLibraryW`, which
+    rules out a missing-DLL cause.
+  - Neither `.cargo/` nor the release workflow sets `target-cpu` or
+    `target-feature` (checked at origin/agents 41e0ccac8), so the instructions
+    come from a dependency: prebuilt, or built with its own `-march`. It is not
+    yet identified, and needs symbols to map the fault offset to a crate or
+    library.
+  - v0.6.0's check passed on GitHub-hosted `windows-latest`, whose CPUs have
+    BMI2. The VM's CPU feature flags were not captured, so the missing BMI2 is
+    inferred from the crash.
+
+* Related
+
+  - `scripts/assert-ah-webui-embedded.ps1`, the release check that surfaces it
+  - `.github/workflows/release.yml`, job `build-windows-x64`
+  - infra `services/garm-incus-runners.nix`, the `win-release` provider whose
+    VM CPU model lacks BMI2
+
+* Cause and fix
+
+  The faulting function is MSVC STL `unordered_map` rehashing (its data
+  reference is the STL message "invalid hash bucket count"), compiled with
+  BMI2 enabled. The C++ in `ah.exe` comes from whisper.cpp, which whisper-rs-sys
+  builds with ggml's defaults: GGML_NATIVE is ON unless cross-compiling or
+  SOURCE_DATE_EPOCH is set, and on MSVC/clang-cl native mode adds /arch:AVX2.
+  Configuring that ggml (whisper-rs-sys 0.15.0) shows the switch: default flags
+  `-march=native`; with the switches below, only `-msse4.2`.
+
+  The Windows CLI recipes (`build-cli-windows-x64`, `build-cli-windows-arm64`)
+  now set `ggml-portable-env-*`: GGML_NATIVE=OFF, plus on x86_64 AVX, AVX2,
+  BMI2, FMA and F16C OFF, because with native off ggml defaults those to ON.
+  `tests/windows_ggml_portable_contract.py` (`just test-windows-ggml-portable`)
+  pins it. The eph-win-x64-release runner, whose CPU lacks BMI2, is left as is:
+  its release check is what caught this, and it keeps catching a regression.
+
+  Close this when a release run's Windows x64 job passes "Verify Windows
+  ah.exe serves the embedded WebUI" with the fix.
