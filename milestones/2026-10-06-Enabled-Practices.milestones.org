@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md; EP8, EP10, EP14, EP16 and EP17 can start in parallel after review; EP1 also waits on Extensions M2 and Workspace-and-Execution-Profiles WA1.
+  :next_steps: EP8 is complete (fake legs passing; live sandbox leg not yet run, needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN); review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md; EP10, EP14, EP16 and EP17 can start in parallel; EP1 also waits on Extensions M2 and Workspace-and-Execution-Profiles WA1.
   :last_updated: 2026-10-11
   :current_milestone: EP1
-  :executive_summary: Practices as Extensions; persistent agents (Coordinator, Spec Index) with cheap forks; promotion; cost and cache accounting.
+  :executive_summary: EP8 forge write client done (GitHub + fake forge; live sandbox leg opt-in, not yet run); practices, persistent agents, promotion, cost pending.
   :END:
 
 * Introduction
@@ -433,7 +433,7 @@
 
 ** EP8: Forge write client
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -451,30 +451,46 @@
    =specs/Server-Initiated-Workflows.md= (Agents-to-dev Promotion, prerequisite).
 
 *** Deliverables
-    - [ ] A forge-neutral write trait with a GitHub implementation in =ah-bot-manager= that reuses the adapter's installation-token cache, per-installation limiter and secondary-rate-limit pause state.
-    - [ ] Create a branch ref only if it is absent (GitHub =POST git/refs=), reporting an existing ref as a distinct outcome rather than an error, and list branches by name prefix with their tip SHAs.
-    - [ ] Create and look up pull requests by head and base branch in any state (open, closed, merged), read required checks and approvals, merge with a merge commit on an up-to-date branch, delete branches.
-    - [ ] Idempotent operations: each write can be looked up after an ambiguous outcome, and a lookup that fails is reported as unknown, never as absent.
-    - [ ] A justified fake forge for deterministic tests that serves pull requests, checks and approvals over a real bare Git remote, so its refs and merge commits are real Git objects; and an opt-in contract suite against a real sandbox repository.
+    - [X] A forge-neutral write trait with a GitHub implementation in =ah-bot-manager= that reuses the adapter's installation-token cache, per-installation limiter and secondary-rate-limit pause state.
+    - [X] Create a branch ref only if it is absent (GitHub =POST git/refs=), reporting an existing ref as a distinct outcome rather than an error, and list branches by name prefix with their tip SHAs.
+    - [X] Create and look up pull requests by head and base branch in any state (open, closed, merged), read required checks and approvals, merge with a merge commit on an up-to-date branch, delete branches.
+    - [X] Idempotent operations: each write can be looked up after an ambiguous outcome, and a lookup that fails is reported as unknown, never as absent.
+    - [X] A justified fake forge for deterministic tests that serves pull requests, checks and approvals over a real bare Git remote, so its refs and merge commits are real Git objects; and an opt-in contract suite against a real sandbox repository.
 
 *** Verification
     - test_name: forge_client_contract_fake_and_live
+      file: crates/ah-bot-manager/tests/forge_write_client.rs
       description: One contract suite run against the fake and, opt-in, a real sandbox repository, covering create, checks, merge and lookup after ambiguity.
-      status: pending
+      status: passing
     - test_name: forge_client_create_ref_if_absent_race
+      file: crates/ah-bot-manager/tests/forge_write_client.rs
       description: Two concurrent create-if-absent calls for one branch name against the fake and, opt-in, the sandbox; exactly one creates and the other gets the already-exists outcome with the winner's tip, and a prefix listing returns the branch.
-      status: pending
+      status: passing
     - test_name: forge_client_pull_request_lookup_by_state
+      file: crates/ah-bot-manager/tests/forge_write_client.rs
       description: Open, merged and closed-without-merge pull requests on one head branch are each found by head and base lookup with their state and merge commit, against the fake and, opt-in, the sandbox.
-      status: pending
+      status: passing
     - test_name: forge_client_ambiguous_write_resolved_by_lookup
+      file: crates/ah-bot-manager/tests/forge_write_client.rs
       description: The fake drops the response after applying a create, merge or delete; the client resolves each by lookup without repeating the write, and a failing lookup yields unknown.
-      status: pending
+      status: passing
+
+*** Implementation Details
+    - =ForgeWriteClient= (=crates/ah-bot-manager/src/forge_write/mod.rs=) is the forge-neutral trait. Every write has a =resolve_*= counterpart that resolves a lost outcome by lookup only; a lookup failure is =ForgeError::OutcomeUnknown= (writes) or =ObservationUnknown= (reads), never absence; a lookup proving the write absent is =NotApplied= (safe to retry under the same idempotency key). Benign races are outcomes: =CreateBranchOutcome::AlreadyExists= (with the existing tip), =DeleteBranchOutcome::AlreadyAbsent=, =CreatePullRequestOutcome::AlreadyOpen=.
+    - =GitHubForgeWriteClient= sends every call through =RealGitHubApiClient::request_raw=, which takes the installation's limiter permit, resolves the token through the shared cache and records secondary rate limits in the shared pause state; a paused installation fails fast with =ForgeError::Paused= without sending. A write is ambiguous on a lost response or a 5xx. Merge refuses a moved head (=HeadMoved=) and a head behind its base (=NotUpToDate=, checked via the compare API since GitHub enforces it only under strict protection) before sending =merge_method: merge= with the expected =sha=.
+    - Required checks are read from classic protection (branch endpoint summary) and rulesets; required approvals only from rulesets, because classic review requirements need administration permission to read (the forge still enforces them at merge, surfacing as =MergeOutcome::Blocked=).
+    - The fake forge (=forge_write/fake/=) is a hand-rolled HTTP/1.1 server (so it can drop a response after applying a write) answering the GitHub REST subset over a real bare repository: refs via =git update-ref= with compare-and-swap, merges as real two-parent commits (=git merge-tree --write-tree= + =commit-tree=). Faults: drop after apply (optionally then failing the resolving reads), fail before apply, fail reads, rate-limit, and a create-ref barrier for real races. Justification is in the module docs and the test file header.
+    - Live contract leg: the contract, race and lookup-by-state tests also run against a real sandbox repository when =AH_FORGE_LIVE_REPO= (=owner/name=) and =AH_FORGE_LIVE_TOKEN= are set (optional =AH_FORGE_LIVE_REVIEWER_TOKEN=, =AH_FORGE_LIVE_API_URL=, =AH_FORGE_LIVE_GIT_URL=); documented in the test file header. Not run so far (no sandbox credentials); the fake legs pass.
+    - Extra test =forge_client_shares_adapter_token_cache_limiter_and_pause= proves one token mint serves many calls and that nothing is sent while paused.
 
 *** Key Source Files
-    - crates/ah-bot-manager/src/adapters/github/client.rs - GitHub client: reads issues and PRs, posts comments, mints installation tokens; no PR, ref or merge writes
-    - crates/ah-bot-manager/src/adapters/github/concurrency.rs - Per-installation limiter and pause state to reuse
-    - crates/ah-bot-manager/src/adapters/github/auth.rs - Installation-token cache to reuse
+    - crates/ah-bot-manager/src/forge_write/mod.rs - Forge-neutral trait, outcome and error model
+    - crates/ah-bot-manager/src/adapters/github/forge_write.rs - GitHub implementation
+    - crates/ah-bot-manager/src/adapters/github/client.rs - =request_raw= shared transport (limiter, token cache, pause state)
+    - crates/ah-bot-manager/src/forge_write/fake/ - Fake forge over a real bare Git repository (HTTP server, Git plumbing)
+    - crates/ah-bot-manager/tests/forge_write_client.rs - Contract suite (fake and opt-in live) and fault-injection tests
+    - crates/ah-bot-manager/src/adapters/github/concurrency.rs - Per-installation limiter and pause state reused
+    - crates/ah-bot-manager/src/adapters/github/auth.rs - Installation-token cache reused
     - crates/ah-repo/src/test_helpers.rs - Bare-remote fixtures for the fake forge
 
 ** EP9: Automatic agents-to-dev promotion and PR-gated landing branches

@@ -1051,6 +1051,7 @@ version = "0.6.5"
 dependencies = [
  "aes-gcm",
  "ah-local-db",
+ "ah-repo",
  "anyhow",
  "async-imap",
  "async-trait",

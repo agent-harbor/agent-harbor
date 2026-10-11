@@ -751,6 +751,150 @@ impl RealGitHubApiClient {
         self.maybe_record_pause(install, &resp);
         self.handle_response(resp).await
     }
+
+    /// The install's secondary-rate-limit pause deadline when it is still in
+    /// force at `now_unix`, from the shared [`GitHubPauseState`].
+    ///
+    /// The forge write client consults this before every call so a paused
+    /// installation is not hit again (GitHub escalates repeated calls during a
+    /// secondary rate limit; see
+    /// <https://docs.github.com/en/rest/using-the-rest-api/best-practices-for-using-the-rest-api#handle-rate-limit-errors-appropriately>).
+    pub(crate) fn paused_until_for(&self, install: &OrgInstall, now_unix: i64) -> Option<i64> {
+        let id = Self::installation_id_for(install);
+        if self.pause_state.is_paused(id, now_unix) {
+            self.pause_state.paused_until(id)
+        } else {
+            None
+        }
+    }
+
+    /// Issue one install-scoped REST request and return the raw status, the
+    /// parsed body and the `rel="next"` pagination link, without mapping a
+    /// non-2xx status to an error.
+    ///
+    /// This is the shared transport of the forge write client
+    /// ([`super::forge_write::GitHubForgeWriteClient`]): it goes through the
+    /// same per-installation limiter permit, installation-token cache and
+    /// pause-state recording as every other adapter call, but leaves status
+    /// interpretation to the caller, because the forge writes give 404, 405,
+    /// 409 and 422 distinct meanings (absent, not mergeable, head moved,
+    /// already exists). Only a failure to obtain any HTTP response (connect,
+    /// send, timeout, truncated body) is an error, classified by whether the
+    /// request can have reached the server ([`RawRequestError`]).
+    ///
+    /// `path_or_url` is either an API path (resolved against the install's
+    /// base URL, honouring GHES overrides) or an absolute URL taken from a
+    /// previous response's `Link` header.
+    pub(crate) async fn request_raw(
+        &self,
+        install: &OrgInstall,
+        method: reqwest::Method,
+        path_or_url: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+    ) -> Result<RawGitHubResponse, RawRequestError> {
+        let _permit = self.limiter_registry.get(Self::installation_id_for(install)).acquire().await;
+        let token = self.resolve_install_token(install).await.map_err(RawRequestError::NotSent)?;
+        let mut request = self
+            .client
+            .request(method, self.endpoint_for(install, path_or_url))
+            .bearer_auth(token)
+            .header(reqwest::header::USER_AGENT, &self.user_agent)
+            // https://docs.github.com/en/rest/about-the-rest-api/api-versions
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .timeout(timeout);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let resp = request.send().await.map_err(|err| {
+            // A connect failure means the request never left this process;
+            // anything later (a reset mid-request, a timeout) may have reached
+            // the server and been applied there.
+            if err.is_connect() {
+                RawRequestError::NotSent(GitHubError::Http(err.to_string()))
+            } else {
+                RawRequestError::NoResponse(err.to_string())
+            }
+        })?;
+        self.maybe_record_pause(install, &resp);
+        let status = resp.status().as_u16();
+        let next_link = resp
+            .headers()
+            .get(reqwest::header::LINK)
+            .and_then(|v| v.to_str().ok())
+            .and_then(parse_next_link);
+        let bytes = resp.bytes().await.map_err(|e| RawRequestError::NoResponse(e.to_string()))?;
+        let body = if bytes.is_empty() {
+            Value::Null
+        } else {
+            // A non-JSON body (an HTML error page from a proxy, say) is kept
+            // as a string so the caller can still report it.
+            serde_json::from_slice(&bytes)
+                .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+        };
+        Ok(RawGitHubResponse {
+            status,
+            body,
+            next_link,
+        })
+    }
+}
+
+/// Why [`RealGitHubApiClient::request_raw`] produced no response.
+#[derive(Debug, Clone)]
+pub(crate) enum RawRequestError {
+    /// The request was never sent (token resolution or connection failed), so
+    /// the server cannot have acted on it.
+    NotSent(GitHubError),
+    /// The request may have reached the server, but no complete response came
+    /// back: a write's outcome is ambiguous.
+    NoResponse(String),
+}
+
+/// One REST response as [`RealGitHubApiClient::request_raw`] returns it.
+#[derive(Debug, Clone)]
+pub(crate) struct RawGitHubResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Parsed JSON body; `Null` when empty, a JSON string when not JSON.
+    pub body: Value,
+    /// Absolute URL of the next page, from the `Link` header.
+    pub next_link: Option<String>,
+}
+
+impl RawGitHubResponse {
+    /// GitHub's `message` field, or the raw body text, for error reports.
+    pub fn message(&self) -> String {
+        match &self.body {
+            Value::String(s) => s.clone(),
+            Value::Null => "(no body)".to_string(),
+            other => other
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| other.to_string()),
+        }
+    }
+}
+
+/// Extract the `rel="next"` URL from an RFC 8288 `Link` header, as GitHub
+/// paginates list endpoints
+/// (<https://docs.github.com/en/rest/using-the-rest-api/using-pagination-in-the-rest-api>).
+pub(crate) fn parse_next_link(header: &str) -> Option<String> {
+    header.split(',').find_map(|part| {
+        let mut pieces = part.split(';');
+        let url = pieces.next()?.trim();
+        let is_next = pieces.any(|p| {
+            let p = p.trim();
+            p == "rel=\"next\"" || p == "rel=next"
+        });
+        if is_next && url.starts_with('<') && url.ends_with('>') {
+            Some(url[1..url.len() - 1].to_string())
+        } else {
+            None
+        }
+    })
 }
 
 #[async_trait]

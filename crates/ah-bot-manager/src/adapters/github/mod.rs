@@ -54,11 +54,19 @@
 //! [`client::RealGitHubApiClient::fetch_thread_paginated_with_budget`],
 //! which walks the GraphQL `endCursor` until either `hasNextPage` is
 //! `false` or a safety cap of `5 * budget` is reached.
+//!
+//! # Forge writes
+//!
+//! [`forge_write::GitHubForgeWriteClient`] implements the forge-neutral
+//! [`crate::forge_write::ForgeWriteClient`] (branch, pull-request and merge
+//! writes for server-initiated workflows) over the same token cache, limiter
+//! and pause state.
 
 pub mod auth;
 pub mod client;
 pub mod concurrency;
 pub mod events;
+pub mod forge_write;
 pub mod graphql;
 pub mod signature;
 
@@ -83,6 +91,7 @@ pub use events::{
     GitHubInstallRepoRef, GitHubThreadKind, ParsedGitHubEvent, ParsedGitHubManagementEvent,
     parse_inbound, parse_management_event,
 };
+pub use forge_write::{DEFAULT_FORGE_REQUEST_TIMEOUT, GitHubForgeWriteClient};
 pub use graphql::{
     DISCUSSION_QUERY, ISSUE_OR_PULL_REQUEST_QUERY, apply_truncation, build_discussion_query,
     build_issue_or_pull_request_query, parse_thread_response,
