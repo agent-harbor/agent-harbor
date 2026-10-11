@@ -2267,9 +2267,12 @@ workspace values override it without pins. Its `Scope::trust_tier` is untrusted,
 like Repo scope, until a source revision is enrolled; the enrolled revision is
 configured. Keep repository config distinct, preserve pins/security policy, and
 migrate legacy DB workspace values explicitly. This change also wires the DB
-workspace scope into production (today no path selects it, and the client's
-`load_config` injects no DB layers). Add versioned `[execution-profiles]` using
-this resolver for every task-launch source. See
+workspace scope into session configuration (today the server's session paths —
+Extensions consumption at task creation, plugin tenancy and
+`resolve_session_org_context` — select only the DB org layer, only the
+Extensions defaults endpoint selects the team, workspace and repository layers,
+and the client's `load_config` injects no DB layers). Add versioned
+`[execution-profiles]` using this resolver for every task-launch source. See
 [Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence) and
 [Execution Profiles](Execution-Profiles.md).
 

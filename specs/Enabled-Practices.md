@@ -75,8 +75,14 @@ the existing `ah extensions options` command. `list --category`, `enable` and
 ### Where the WebUI writes
 
 The WebUI writes the database-backed workspace and repository configuration
-scopes, which the configuration engine already merges. It never edits a
-repository's committed `.agents/config.toml`; that file is written by
+scopes. The configuration engine merges any database layer it is given at that
+layer's precedence position, but session configuration resolution does not
+select either layer yet: today only the Extensions defaults endpoint selects
+them, the server's session paths inject only the org layer, and the client
+injects none. Wiring the workspace layer and client-side injection is planned in
+[Configuration → Planned Changes: Workspace Sources and Shared Execution Profiles](Configuration.md#planned-changes-workspace-sources-and-shared-execution-profiles);
+selecting the repository layer is planned with practice enablement. The WebUI
+never edits a repository's committed `.agents/config.toml`; that file is written by
 `ah repo init` and by people, and is reviewed like other source. The TUI settings
 dialog continues to write the file scopes it already supports (user, project,
 repo-user). A database scope and a file scope that disagree resolve through the

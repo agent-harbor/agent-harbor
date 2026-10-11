@@ -879,6 +879,10 @@ impl SessionForkingTestHarness {
 - **Session format**: JSONL with parent-child UUID linking
 - **Hook support**: `PostToolUse` provides execution boundaries
 - **Resume mechanism**: `--resume <session-id>` or `--continue`
+- **Native fork**: `--resume <session-id> --fork-session` copies the history into a
+  new session ID and leaves the original unchanged; it forks only at the end of the
+  saved history, so a fork at an earlier point still needs a trimmed session file
+  ([Claude Code](Claude-Code.md#session-continuation-conversation-resume))
 - **Path encoding**: Project paths encoded with `/` → `-`
 - **Challenges**: Must maintain UUID chain integrity when trimming
 
@@ -887,6 +891,9 @@ impl SessionForkingTestHarness {
 - **Session format**: JSONL "rollout" files with session_meta header
 - **Hook support**: `notify` config for turn completion (not per-tool)
 - **Resume mechanism**: `codex resume <session-id>` or `codex resume --last`
+- **Native fork**: `codex exec fork <session-id>` headless, `codex fork` interactive;
+  the app-server's `thread/fork` forks a thread inside a running server
+  ([Persistent Agents](../Persistent-Agents.md#how-a-fork-is-made))
 - **Path structure**: Date-based directories under `~/.codex/sessions/`
 - **Challenges**: Resume preserves only conversation context, not all flags
 

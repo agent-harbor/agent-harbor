@@ -84,21 +84,37 @@ It uses remote refs after a fetch, never a workstation's local branches, and
 follows the Metacraft
 [promotion procedure](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/how-to-promote-agents-to-dev.md):
 
-1. Adopt the existing unlanded `agents-to-dev-*` branch and its pull request. If
-   none exists, create `agents-to-dev-<YYYY-MM-DD>` (UTC creation date) from the
-   observed `agents` tip and publish it before any stabilization. On a creation
-   race, rediscover and adopt the winner. More than one unlanded promotion branch
-   is an anomaly to report, not permission to create another.
+1. Adopt the existing unlanded `agents-to-dev-*` branch and its pull request. A
+   branch is unlanded while its tip is not an ancestor of `dev` or it has an open
+   pull request into `dev`. More than one unlanded promotion branch is an anomaly:
+   contribute to the newest by name order and report the others by name, tip and
+   pull request; never create another, and never delete, merge or rename them.
+   If none exists, first finish a predecessor: when `agents` does not contain
+   `dev`, complete step 5 for the landed predecessor before anything else. Then
+   create `agents-to-dev-<YYYY-MM-DD>` (UTC creation date) from the observed
+   `agents` tip and publish it at once, before any stabilization, with the
+   forge's create-only-if-absent ref operation. On a creation race, rediscover
+   and adopt the winner, and report the race. If the name is held by a landed
+   branch from earlier the same day that was never deleted, create with the
+   suffix `-2`, then `-3`, and so on.
 2. Record the cut SHA and keep it fixed. Features that land on `agents` meanwhile
    belong to the next promotion; promotion commits are stabilization fixes only.
 3. Iterate local verification, review and fixes until the promotion gates pass,
-   using the existing agentic implementation loop under a Manager. Merge current
-   `dev` into the promotion branch and reverify as needed. Push ordinary commits;
-   never rebase or force-push.
-4. Open or reuse one pull request into `dev`. Wait for required checks and
-   approvals; repair failures and reverify. Merge only with a merge commit on an
-   up-to-date branch. A pull request closed without merging does not discharge the
-   promotion.
+   using a stabilization playbook launched through the agentic loop's supervisor
+   path under a Manager (a promotion has no milestone file, so the milestone
+   campaign driver is not reused as is). Merge current `dev` into the promotion
+   branch and reverify as needed. Merge `agents` in only when the stabilization
+   cannot do without a specific fix, naming that fix in the merge message, because
+   doing so restarts the stabilization. Never reach green by weakening a test.
+   Push ordinary commits; never rebase or force-push.
+4. Open or reuse one pull request into `dev`, opened only once the local gates
+   pass on every reachable platform; no draft pull request is opened as a
+   placeholder, since the published branch is what concurrent runs find. Its body
+   names the cut SHA and the platforms verified and not verified. Wait for
+   required checks and approvals; repair failures and reverify. Merge only with a
+   merge commit on an up-to-date branch. A pull request closed without merging
+   does not discharge the promotion: it is reported, and neither reopened nor
+   deleted without direction.
 5. Confirm the merge on the remote, merge `dev` back into the current `agents`
    (preserving features landed since the cut), verify containment, and delete the
    landed promotion branch.
@@ -108,13 +124,34 @@ follows the Metacraft
    cut, because the cut is fixed.
 
 The workflow persists the cut SHA, branch, pull request, tested heads and
-back-merge and cleanup progress, so a restart resumes the same promotion. Because
+back-merge and cleanup progress, so a restart resumes the same promotion. Each
+promotion is one durable task, found by repository and promotion branch, that
+every later fire adopts. Each external write is a
+[durable operation](Graph-Workflows.md#shared-operation-api) of that task, keyed
+by its effect within one run scope fixed for the promotion, so intent and
+idempotency key are recorded before the write; the operation store executes only
+session operations today, so the forge-write effect is a new operation kind.
+Because
 it coordinates through remote branch and pull-request state, a promotion started
 by hand is adopted rather than duplicated.
 
-**Prerequisite:** a forge client able to create pull requests, read required
-check and approval status, and merge with a merge commit. The current Rust GitHub
-client reads issues and pull requests and posts comments only.
+**Prerequisite:** a forge write client able to create a branch only if it is
+absent, list branches by prefix, create and look up pull requests by head branch
+in any state, read required check and approval status, merge with a merge commit
+and delete branches, with every write resolvable by lookup after an ambiguous
+outcome. The current Rust GitHub client reads issues and pull requests and posts
+comments only; it makes no ref, pull-request or merge writes.
+
+Forge writes live in a Rust forge write client beside that client in
+`ah-bot-manager`, behind a forge-neutral trait with a GitHub implementation and a
+fake for tests. The promotion workflow, landing-branch publication and other
+server-side writers run in the Rust server, persist intent in the server
+database, and share the GitHub adapter's installation tokens, rate limiter and
+pause state. The plugin-hosted
+[`forge.provider@1`](Forge-CI-Provider-Contracts.md#forgeprovider1) contract is
+not extended: it is an experimental read-and-event view for aggregator plugins,
+whose only write is an optional review-request acknowledgement, and
+server-initiated writes must not depend on plugin hosting.
 
 ## Persistent Agents
 
@@ -139,6 +176,11 @@ session and per task only.
 - Duplicate, missed and concurrent schedule fires never create a second
   promotion; gate failures and external waits keep the same promotion without
   relaunching sessions.
+- Several unlanded promotion branches, a same-day landed branch holding the name,
+  a predecessor whose back-merge did not finish, and a pull request closed
+  without merging are each handled as step 1 and step 4 state: contribute to the
+  newest, suffix the name, finish the back-merge first, and report without
+  reopening.
 - Persistent-agent acceptance criteria are those of
   [Persistent Agents](Persistent-Agents.md#acceptance-criteria).
 
