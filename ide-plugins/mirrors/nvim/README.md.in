@@ -151,6 +151,11 @@ Reports the Neovim version, this plugin's version, whether `ah` is present
 and new enough, whether `ah autocomplete` exists, and the daemon state.
 Include its output in any bug report.
 
+If the plugin is lazy-loaded, `:checkhealth` says "No healthcheck found" until
+it has been loaded — Neovim discovers health modules on `runtimepath`, and a
+plugin manager keeps an unloaded plugin off it. Run any `:AgentHarbor` command
+first, or `:Lazy load agent-harbor.nvim`.
+
 ## Documentation
 
 - `:help agent-harbor` — the full reference, shipped with the plugin
