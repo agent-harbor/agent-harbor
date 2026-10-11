@@ -453,12 +453,13 @@ Until the feed is wired, the tray module accepts manual `updateTrayActivity()` c
 
 ##### Configuration
 
-GUI-specific tray settings (stored in electron-store):
+Tray settings belong to Tier 1, which owns the icon. Like its hotkey and voice
+settings they are read from the command line and the environment at startup:
 
-| Setting                   | Type    | Default | Description                                                                      |
-| ------------------------- | ------- | ------- | -------------------------------------------------------------------------------- |
-| `tray.targetTokensPerSec` | number  | 0       | Target rate against which to grade the current consumption. `0` = no grading.    |
-| `tray.animationEnabled`   | boolean | true    | Master switch for the breathing animation. When false, all states render static. |
+| Setting                   | Type    | Default | Tier-1 flag / environment                                                    | Description                                                                                                              |
+| ------------------------- | ------- | ------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `tray.targetTokensPerSec` | number  | unset   | `--tray-target-tokens-per-sec <n>` / `AH_TIER1_TRAY_TARGET_TOKENS_PER_SEC`   | Target rate against which to grade the current consumption. Unset keeps the target the daemon reports; `0` = no grading. |
+| `tray.animationEnabled`   | boolean | true    | `--tray-animation=<bool>`, `--no-tray-animation` / `AH_TIER1_TRAY_ANIMATION` | Master switch for the breathing animation. When false, all states render static.                                         |
 
 ##### Testing
 

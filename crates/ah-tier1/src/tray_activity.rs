@@ -606,6 +606,56 @@ fn glyph_strokes(ch: char) -> Option<Vec<Vec<(f64, f64)>>> {
     Some(strokes)
 }
 
+/// Environment variable for `tray.animationEnabled`.
+pub const TRAY_ANIMATION_ENV_VAR: &str = "AH_TIER1_TRAY_ANIMATION";
+/// Environment variable for `tray.targetTokensPerSec`.
+pub const TRAY_TARGET_TOKENS_PER_SEC_ENV_VAR: &str = "AH_TIER1_TRAY_TARGET_TOKENS_PER_SEC";
+
+/// The user's tray settings (specs/Agent-Harbor-GUI.md, Animated Tray Icon
+/// "Configuration").
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TraySettings {
+    /// `tray.animationEnabled`: false renders every state static.
+    pub animation_enabled: bool,
+    /// `tray.targetTokensPerSec`. `None` keeps the target each daemon
+    /// snapshot carries; `Some(0.0)` turns grading off.
+    pub target_tokens_per_sec: Option<f64>,
+}
+
+// The target is validated finite on parse, so equality is total.
+impl Eq for TraySettings {}
+
+impl Default for TraySettings {
+    fn default() -> Self {
+        Self {
+            animation_enabled: true,
+            target_tokens_per_sec: None,
+        }
+    }
+}
+
+impl TraySettings {
+    /// Apply the configured target to a daemon snapshot.
+    pub fn apply_to(&self, mut activity: TrayActivity) -> TrayActivity {
+        if let Some(target) = self.target_tokens_per_sec {
+            activity.target_tokens_per_sec = target;
+        }
+        activity
+    }
+}
+
+/// Parse a `tray.targetTokensPerSec` value: a finite rate, `0` for none.
+pub fn parse_target_tokens_per_sec(flag: &str, value: &str) -> anyhow::Result<f64> {
+    let rate = value
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| anyhow::anyhow!("{flag} must be a number of tokens per second"))?;
+    if !rate.is_finite() || rate < 0.0 {
+        return Err(anyhow::anyhow!("{flag} must be zero or a positive rate"));
+    }
+    Ok(rate)
+}
+
 /// Which icon to draw and what the tray shows around it, as a function of
 /// time. Owns no timer; the platform glue asks it for frames.
 #[derive(Debug, Clone, Default)]

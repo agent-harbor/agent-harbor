@@ -7,7 +7,9 @@
 use std::sync::mpsc;
 
 use crate::{
-    tray_activity::{FleetMenuRow, RenderOptions, TrayActivity, TrayAnimator, fleet_menu_section},
+    tray_activity::{
+        FleetMenuRow, RenderOptions, TrayActivity, TrayAnimator, TraySettings, fleet_menu_section,
+    },
     tray_feedback::{FeedbackEntry, FeedbackMenuRow, feedback_menu_section},
 };
 
@@ -504,6 +506,7 @@ pub struct TrayModel {
     dark: bool,
     icon_size: u32,
     feedback: Vec<FeedbackEntry>,
+    settings: TraySettings,
 }
 
 /// One frame for the platform tray.
@@ -517,13 +520,11 @@ pub struct TrayRender {
 }
 
 impl TrayModel {
-    pub fn new(dark: bool) -> Self {
+    pub fn new(dark: bool, settings: TraySettings) -> Self {
         Self {
             audio: TrayAudioState::Idle,
-            // TODO(tray-config): `tray.animationEnabled` and
-            // `tray.targetTokensPerSec` are settings (specs/Agent-Harbor-GUI.md
-            // "Configuration"); the target already arrives on each snapshot.
-            animator: TrayAnimator::new(true),
+            animator: TrayAnimator::new(settings.animation_enabled),
+            settings,
             dark,
             // macOS draws status items at 18pt; 44px keeps them sharp on
             // Retina. Other trays take the spec's native 22px.
@@ -547,6 +548,7 @@ impl TrayModel {
         match update {
             TrayUpdate::Audio(state) => self.audio = state,
             TrayUpdate::Activity(activity) => {
+                let activity = activity.map(|activity| self.settings.apply_to(activity));
                 self.animator.set_activity(activity, now_ms);
             }
             TrayUpdate::DarkAppearance(dark) => self.dark = dark,
@@ -646,6 +648,7 @@ impl SystemTray {
         action_tx: mpsc::Sender<TrayAction>,
         updates_rx: Option<mpsc::Receiver<TrayUpdate>>,
         dark: bool,
+        settings: TraySettings,
     ) -> anyhow::Result<Self> {
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -657,8 +660,8 @@ impl SystemTray {
                     return;
                 }
 
-                let mut model = TrayModel::new(dark);
-                let mut components =
+                let mut model = TrayModel::new(dark, settings);
+                let components =
                     match build_tray_components(action_tx, &model.render(unix_now_ms())) {
                         Ok(components) => components,
                         Err(err) => {
@@ -666,36 +669,42 @@ impl SystemTray {
                             return;
                         }
                     };
-
-                let components = if let Some(updates_rx) = updates_rx {
-                    let mut next_frame_at: Option<std::time::Instant> = None;
-                    // TODO(tray-idle-cpu): this wakes every 80ms even while
-                    // idle; drive it from the update channel instead, as the
-                    // macOS/Windows glue does.
-                    gtk::glib::timeout_add_local(std::time::Duration::from_millis(80), move || {
-                        let mut changed = false;
-                        while let Ok(update) = updates_rx.try_recv() {
-                            model.apply(update, unix_now_ms());
-                            changed = true;
-                        }
-                        let due = next_frame_at.is_some_and(|at| std::time::Instant::now() >= at);
-                        if changed || due {
-                            let render = model.render(unix_now_ms());
-                            show_render(&components.tray_icon, &render);
-                            refresh_tray_menu(&mut components, model.menu_sections());
-                            next_frame_at =
-                                render.next_frame_in.map(|delay| std::time::Instant::now() + delay);
-                        }
-                        gtk::glib::ControlFlow::Continue
+                GTK_TRAY.with(|slot| {
+                    *slot.borrow_mut() = Some(GtkTray {
+                        components,
+                        model,
+                        frame_generation: 0,
                     });
-                    None
-                } else {
-                    Some(components)
-                };
+                });
+
+                if let Some(updates_rx) = updates_rx {
+                    // Updates wake the GTK loop only when they arrive; frames
+                    // are scheduled by `redraw_gtk_tray` while the icon moves.
+                    let context = gtk::glib::MainContext::default();
+                    let forwarder = std::thread::Builder::new()
+                        .name("ah-tier1-tray-updates".to_owned())
+                        .spawn(move || {
+                            while let Ok(update) = updates_rx.recv() {
+                                context.invoke(move || {
+                                    GTK_TRAY.with(|slot| {
+                                        if let Some(tray) = slot.borrow_mut().as_mut() {
+                                            tray.model.apply(update, unix_now_ms());
+                                        }
+                                    });
+                                    redraw_gtk_tray();
+                                });
+                            }
+                        });
+                    if let Err(err) = forwarder {
+                        let _ = ready_tx
+                            .send(Err(err).context("failed to spawn tray update forwarder"));
+                        return;
+                    }
+                }
 
                 let _ = ready_tx.send(Ok(()));
                 gtk::main();
-                drop(components);
+                GTK_TRAY.with(|slot| slot.borrow_mut().take());
             })
             .context("failed to spawn Linux GTK tray thread")?;
 
@@ -704,6 +713,45 @@ impl SystemTray {
             .context("Linux tray thread exited before reporting readiness")??;
         Ok(Self { _thread: thread })
     }
+}
+
+#[cfg(all(feature = "tray", target_os = "linux"))]
+struct GtkTray {
+    components: TrayComponents,
+    model: TrayModel,
+    /// Bumped on every redraw so a superseded frame timeout does nothing.
+    frame_generation: u64,
+}
+
+#[cfg(all(feature = "tray", target_os = "linux"))]
+thread_local! {
+    static GTK_TRAY: std::cell::RefCell<Option<GtkTray>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Draw the current frame and schedule the next one on the GTK loop, which
+/// stays asleep while the icon is static.
+#[cfg(all(feature = "tray", target_os = "linux"))]
+fn redraw_gtk_tray() {
+    GTK_TRAY.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let Some(tray) = slot.as_mut() else {
+            return;
+        };
+        let render = tray.model.render(unix_now_ms());
+        show_render(&tray.components.tray_icon, &render);
+        refresh_tray_menu(&mut tray.components, tray.model.menu_sections());
+        tray.frame_generation = tray.frame_generation.wrapping_add(1);
+        if let Some(delay) = render.next_frame_in {
+            let generation = tray.frame_generation;
+            let _ = gtk::glib::timeout_add_local_once(delay, move || {
+                let current =
+                    GTK_TRAY.with(|slot| slot.borrow().as_ref().map(|tray| tray.frame_generation));
+                if current == Some(generation) {
+                    redraw_gtk_tray();
+                }
+            });
+        }
+    });
 }
 
 #[cfg(all(feature = "tray", not(target_os = "linux")))]
@@ -784,8 +832,9 @@ impl SystemTray {
         action_tx: mpsc::Sender<TrayAction>,
         updates_rx: Option<mpsc::Receiver<TrayUpdate>>,
         dark: bool,
+        settings: TraySettings,
     ) -> anyhow::Result<Self> {
-        let mut model = TrayModel::new(dark);
+        let mut model = TrayModel::new(dark, settings);
         let components = build_tray_components(action_tx, &model.render(unix_now_ms()))?;
         MAIN_THREAD_TRAY.with(|slot| {
             *slot.borrow_mut() = Some(MainThreadTray {
@@ -989,7 +1038,7 @@ mod model_tests {
     #[test]
     fn static_icon_without_activity_and_activity_icon_once_fed() {
         let now = 1_800_000_000_000;
-        let mut model = TrayModel::new(false);
+        let mut model = TrayModel::new(false, TraySettings::default());
         let idle = model.render(now);
         assert_eq!(idle.tooltip, "Agent Harbor");
         assert_eq!(idle.next_frame_in, None);
@@ -1021,9 +1070,47 @@ mod model_tests {
     }
 
     #[test]
+    fn settings_override_the_target_and_stop_the_animation() {
+        let now = 1_800_000_000_000;
+        let snapshot = TrayActivity {
+            active_agents: 2,
+            tokens_per_sec: 10.0,
+            target_tokens_per_sec: 0.0,
+            ..TrayActivity::default()
+        };
+
+        // The daemon sent no target, so the rate is ungraded and calm.
+        let mut daemon_target = TrayModel::new(false, TraySettings::default());
+        daemon_target.apply(TrayUpdate::Activity(Some(snapshot.clone())), now);
+        assert_eq!(daemon_target.render(now).next_frame_in, None);
+
+        // A configured target grades 10 tok/s as far below it, which pulses.
+        let configured = TraySettings {
+            target_tokens_per_sec: Some(100.0),
+            ..TraySettings::default()
+        };
+        let mut graded = TrayModel::new(false, configured);
+        graded.apply(TrayUpdate::Activity(Some(snapshot.clone())), now);
+        assert!(graded.render(now).next_frame_in.is_some());
+
+        // With the animation off the same state is drawn once and left.
+        let mut still = TrayModel::new(
+            false,
+            TraySettings {
+                animation_enabled: false,
+                ..configured
+            },
+        );
+        still.apply(TrayUpdate::Activity(Some(snapshot)), now);
+        let frame = still.render(now);
+        assert_eq!(frame.next_frame_in, None);
+        assert_eq!(frame.tooltip, graded.render(now).tooltip);
+    }
+
+    #[test]
     fn menu_sections_follow_feedback_and_fleet_activity() {
         let now = 1_800_000_000_000;
-        let mut model = TrayModel::new(false);
+        let mut model = TrayModel::new(false, TraySettings::default());
         assert_eq!(model.menu_sections(), TrayMenuSections::default());
 
         model.apply(

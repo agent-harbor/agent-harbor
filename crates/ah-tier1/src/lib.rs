@@ -202,6 +202,8 @@ pub struct Tier1Config {
     pub chat_hotkey: String,
     /// Desktop voice-entry configuration.
     pub voice: VoiceDesktopConfig,
+    /// Tray icon settings.
+    pub tray: tray_activity::TraySettings,
     /// Runtime mode. Production uses [`Tier1Mode::Run`]; diagnostic modes are
     /// explicit verification helpers for the M12 acceptance checks.
     pub mode: Tier1Mode,
@@ -295,9 +297,36 @@ impl Default for Tier1Config {
             coding_hotkey: default_coding_hotkey_string().to_owned(),
             chat_hotkey: default_chat_hotkey_string().to_owned(),
             voice: VoiceDesktopConfig::default(),
+            tray: tray_activity::TraySettings::default(),
             mode: Tier1Mode::Run,
         }
     }
+}
+
+/// Tray settings from `AH_TIER1_TRAY_ANIMATION` and
+/// `AH_TIER1_TRAY_TARGET_TOKENS_PER_SEC`.
+fn tray_settings_from_env() -> anyhow::Result<tray_activity::TraySettings> {
+    tray_settings_from_env_values(|key| env::var(key).ok())
+}
+
+fn tray_settings_from_env_values(
+    mut env: impl FnMut(&str) -> Option<String>,
+) -> anyhow::Result<tray_activity::TraySettings> {
+    let mut settings = tray_activity::TraySettings::default();
+    if let Some(value) = env(tray_activity::TRAY_ANIMATION_ENV_VAR).filter(|v| !v.trim().is_empty())
+    {
+        settings.animation_enabled =
+            audio::parse_bool(tray_activity::TRAY_ANIMATION_ENV_VAR, &value)?;
+    }
+    if let Some(value) =
+        env(tray_activity::TRAY_TARGET_TOKENS_PER_SEC_ENV_VAR).filter(|v| !v.trim().is_empty())
+    {
+        settings.target_tokens_per_sec = Some(tray_activity::parse_target_tokens_per_sec(
+            tray_activity::TRAY_TARGET_TOKENS_PER_SEC_ENV_VAR,
+            &value,
+        )?);
+    }
+    Ok(settings)
 }
 
 impl Tier1Config {
@@ -320,6 +349,7 @@ impl Tier1Config {
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| default_chat_hotkey_string().to_owned()),
             voice: VoiceDesktopConfig::from_env()?,
+            tray: tray_settings_from_env()?,
             mode: Tier1Mode::Run,
         };
 
@@ -426,6 +456,29 @@ impl Tier1Config {
                 config.voice.save_audio = true;
             } else if arg == "--no-voice-save-audio" {
                 config.voice.save_audio = false;
+            } else if let Some(value) = arg.strip_prefix("--tray-animation=") {
+                config.tray.animation_enabled = audio::parse_bool("--tray-animation", value)?;
+            } else if arg == "--no-tray-animation" {
+                config.tray.animation_enabled = false;
+            } else if let Some(value) = arg.strip_prefix("--tray-target-tokens-per-sec=") {
+                config.tray.target_tokens_per_sec =
+                    Some(tray_activity::parse_target_tokens_per_sec(
+                        "--tray-target-tokens-per-sec",
+                        value,
+                    )?);
+            } else if arg == "--tray-target-tokens-per-sec" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--tray-target-tokens-per-sec requires a value"))?
+                    .into_string()
+                    .map_err(|_| {
+                        anyhow!("--tray-target-tokens-per-sec value must be valid UTF-8")
+                    })?;
+                config.tray.target_tokens_per_sec =
+                    Some(tray_activity::parse_target_tokens_per_sec(
+                        "--tray-target-tokens-per-sec",
+                        &value,
+                    )?);
             } else if arg == "--verify-hotkey-x11" {
                 config.set_mode(Tier1Mode::VerifyHotkeyX11 {
                     timeout: Duration::from_secs(5),
@@ -2139,12 +2192,18 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     // finished launching, so the tray is installed from inside the loop.
     #[cfg(feature = "tray")]
     let _system_tray = {
+        let tray_settings = config.tray;
         let launcher_for_tray = controller.weak();
         let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
         let installed = std::rc::Rc::clone(&slot);
         slint::Timer::single_shot(Duration::ZERO, move || {
             let dark = installed_dark_appearance(&launcher_for_tray);
-            match tray::SystemTray::install(tray_action_tx, Some(tray_update_rx), dark) {
+            match tray::SystemTray::install(
+                tray_action_tx,
+                Some(tray_update_rx),
+                dark,
+                tray_settings,
+            ) {
                 Ok(tray) => *installed.borrow_mut() = Some(tray),
                 Err(err) => write_diagnostic(format_args!(
                     "ah-tier1 failed to install the tray icon: {err:#}"
@@ -4941,6 +5000,48 @@ mod tests {
 
         assert_eq!(config.coding_hotkey, "Ctrl+Shift+Space");
         assert_eq!(config.chat_hotkey, default_chat_hotkey_string());
+    }
+
+    #[test]
+    fn parses_tray_settings() {
+        let config = Tier1Config::from_args_and_env([
+            "ah-tier1",
+            "--no-tray-animation",
+            "--tray-target-tokens-per-sec",
+            "250",
+        ])
+        .expect("valid tray settings");
+        assert!(!config.tray.animation_enabled);
+        assert_eq!(config.tray.target_tokens_per_sec, Some(250.0));
+
+        let config = Tier1Config::from_args_and_env([
+            "ah-tier1",
+            "--tray-animation=on",
+            "--tray-target-tokens-per-sec=0",
+        ])
+        .expect("valid tray settings");
+        assert!(config.tray.animation_enabled);
+        assert_eq!(config.tray.target_tokens_per_sec, Some(0.0));
+
+        for bad in ["-1", "NaN", "inf", "fast"] {
+            Tier1Config::from_args_and_env(["ah-tier1", "--tray-target-tokens-per-sec", bad])
+                .expect_err("invalid target rate");
+        }
+    }
+
+    #[test]
+    fn reads_tray_settings_from_env() {
+        let settings = tray_settings_from_env_values(|key| match key {
+            "AH_TIER1_TRAY_ANIMATION" => Some("false".to_owned()),
+            "AH_TIER1_TRAY_TARGET_TOKENS_PER_SEC" => Some("120.5".to_owned()),
+            _ => None,
+        })
+        .expect("valid env");
+        assert!(!settings.animation_enabled);
+        assert_eq!(settings.target_tokens_per_sec, Some(120.5));
+
+        let defaults = tray_settings_from_env_values(|_| None).expect("no env");
+        assert_eq!(defaults, tray_activity::TraySettings::default());
     }
 
     #[test]
