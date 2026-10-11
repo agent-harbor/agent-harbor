@@ -553,18 +553,56 @@ function validateEmacs({ treeDir, version }) {
       '-Q',
       '--batch',
       '--eval',
+      // `byte-compile-error-on-warn` is set rather than let-bound: it is a
+      // bytecomp defvar, and a `let` in a `--eval` form binds it lexically
+      // before bytecomp is loaded, which has no effect on the compiler.
+      //
+      // Warnings are failures because the tree compiles clean today, and the
+      // install a user actually runs (`package-vc-install`) prints every one
+      // of them — so a warning that reaches the mirror is a warning printed on
+      // somebody's first use of the package. If a future Emacs introduces a
+      // warning class that cannot be satisfied, this is the setting to relax,
+      // deliberately rather than by accident.
       `(let ((default-directory ${elispString(treeDir)}))
+         (require 'bytecomp)
+         (setq byte-compile-error-on-warn t)
          (add-to-list 'load-path default-directory)
          (version-to-list ${elispString(version)})
          (dolist (file (directory-files default-directory t "\\\\.el\\\\'"))
            (unless (byte-compile-file file)
              (error "byte-compiling %s failed" file))))`,
     ],
-    { cwd: treeDir, label: `byte-compiling ${files.length} Elisp files` },
+    { cwd: treeDir, label: `byte-compiling ${files.length} Elisp files, warnings as errors` },
   );
   for (const file of walk(treeDir)) {
     if (file.endsWith('.elc')) fs.rmSync(file);
   }
+
+  // Generate the autoloads file and load it in a fresh Emacs that has not
+  // loaded the package. This is the only check that catches an `;;;###autoload`
+  // cookie on a form referencing something defined in the file it came from:
+  // the form is copied verbatim and evaluated before that file is loaded, so it
+  // fails with a void-variable or void-function at every session start. Nothing
+  // about byte-compiling the package reveals it, and the real
+  // `package-vc-install` that did reveal it is not something a CI gate can run.
+  const loaddefs = path.join(treeDir, 'agent-harbor-publish-autoloads.el');
+  run(
+    'emacs',
+    [
+      '-Q',
+      '--batch',
+      '--eval',
+      `(progn
+         (require 'loaddefs-gen)
+         (loaddefs-generate ${elispString(treeDir)} ${elispString(loaddefs)}))`,
+    ],
+    { cwd: treeDir, label: 'generating the autoloads file' },
+  );
+  run('emacs', ['-Q', '--batch', '--eval', `(load ${elispString(loaddefs)} nil t)`], {
+    cwd: treeDir,
+    label: 'loading the autoloads file without the package',
+  });
+  fs.rmSync(loaddefs, { force: true });
 }
 
 // --------------------------------------------------------------- publish
