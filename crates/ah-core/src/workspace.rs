@@ -81,6 +81,11 @@ pub struct WorkspaceConfig {
     /// The workspace's enrolled identity (`ws_<ULID>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<WorkspaceUid>,
+    /// `true` while `id` comes from an offline enrollment that is not yet
+    /// registered with a server (`specs/Workspace-Repositories.md`
+    /// §"Identity"). Registration adopts the identity unchanged and clears it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub provisional: bool,
     /// Friendly name for the workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -273,13 +278,19 @@ pub fn legacy_ah_configs(workspace: &Workspace) -> Vec<PathBuf> {
     found
 }
 
-/// Write `.ah-workspace` at `root`, replacing any previous file.
+/// Write `.ah-workspace` at `root`, replacing any previous declaration.
 ///
 /// The serializer for the marker's whole format — identity, name, repository
 /// filter, server and configuration source — so every writer produces the same
-/// file the detector parses.
+/// file the detector parses. A marker that is a directory keeps being one: its
+/// `config.toml` is written.
 pub fn write_workspace_config(root: &Path, config: &WorkspaceConfig) -> anyhow::Result<PathBuf> {
-    let path = root.join(WORKSPACE_MARKER);
+    let marker = root.join(WORKSPACE_MARKER);
+    let path = if marker.is_dir() {
+        marker.join("config.toml")
+    } else {
+        marker
+    };
     let rendered = toml::to_string_pretty(config)?;
     // An all-default declaration renders as nothing; a header keeps the file
     // clearly intentional and human-editable.

@@ -12,14 +12,21 @@
 //! Driven through the production resolution path
 //! (`ah_cli::config::load_config_in_workspace`) over a real Git checkout, and
 //! judged by the production policy floor (`ah_cli::security_floor::evaluate`) and
-//! by the clamped typed configuration every consumer reads. The enrollment is the
-//! one input given explicitly, because enrollment storage is a separate
-//! deliverable: `WorkspaceResolution::resolve` takes the enrolled source exactly
-//! as the enrollment record will supply it.
+//! by the clamped typed configuration every consumer reads.
+//!
+//! - `test_workspace_file_scope_trust_tier` gives the enrollment explicitly
+//!   (`WorkspaceResolution::resolve` takes the enrolled source exactly as the
+//!   enrollment record supplies it), so the rule is checked on its own, across
+//!   two checkouts.
+//! - `test_workspace_file_trust_follows_real_enrollment` makes the enrollment
+//!   with the real `ah workspace enroll` and revokes it with `ah workspace
+//!   unenroll`; resolution reads the record they write
+//!   (`WorkspaceResolution::detect`), and the real binary's `ah workspace show`
+//!   reports the same tier.
 //!
 //! No mocks. The only process-wide state touched is `AH_HOME` (the User scope's
-//! file), set once at the start of the test; nextest runs every test in its own
-//! process.
+//! file and the local enrollment record), set once at the start of each test;
+//! nextest runs every test in its own process.
 
 use ah_cli::config::{ConfigResult, WorkspaceResolution, load_config_in_workspace};
 use ah_config_types::policy_floor::{
@@ -262,5 +269,228 @@ fn test_workspace_file_scope_trust_tier() {
         wrong.is_empty(),
         "the workspace file's tier did not follow its loaded revision:\n{}",
         wrong.join("\n")
+    );
+}
+
+/// Run the real `ah` binary in `cwd` with `home` as the whole user environment
+/// (`HOME`, the XDG directories, `AH_HOME` — so the local enrollment record is
+/// `<home>/ah/daemon.sqlite`) and every inherited `AH_*` variable removed.
+fn run_ah(home: &Path, cwd: &Path, args: &[&str], log: &mut TestLog) -> std::process::Output {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("AH_") {
+            cmd.env_remove(key);
+        }
+    }
+    let output = cmd
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("XDG_STATE_HOME", home.join(".local/state"))
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("AH_HOME", home.join("ah"))
+        .env("AH_LOG_LEVEL", "error")
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("run ah");
+    log.line(format!(
+        "$ ah {} (in {})\nstatus={:?}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        args.join(" "),
+        cwd.display(),
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    output
+}
+
+fn run_ah_ok(home: &Path, cwd: &Path, args: &[&str], log: &mut TestLog) -> String {
+    let output = run_ah(home, cwd, args, log);
+    assert!(
+        output.status.success(),
+        "ah {} failed: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+/// The trust tier `ah workspace show` reports for the loaded workspace file.
+fn reported_trust(show: &str) -> String {
+    let line = show
+        .lines()
+        .map(str::trim_start)
+        .find(|line| line.starts_with("Workspace file:"))
+        .unwrap_or_else(|| panic!("no `Workspace file:` line in:\n{show}"));
+    let tier = line
+        .split("(trust: ")
+        .nth(1)
+        .and_then(|rest| rest.split(' ').next())
+        .unwrap_or_else(|| panic!("no trust tier in {line:?}"));
+    tier.to_string()
+}
+
+/// A **real** enrollment — `ah workspace enroll` recording this machine's
+/// enrollment, not an injected record — makes the enrolled revision trusted;
+/// another revision of the same source stays untrusted; `ah workspace
+/// unenroll` takes the trust away again.
+///
+/// Both views are checked: the production in-process resolution
+/// (`WorkspaceResolution::detect`, which reads the enrollment record through
+/// `enrollment_record()`) judged by the policy floor, and the real binary's
+/// `ah workspace show`.
+///
+/// Vacuity guard: in every state the workspace file is the layer requesting
+/// the keys, and the enrollment wrote both the `.ah-workspace` identity and
+/// the local record.
+///
+/// Negative control: the same keys in the User scope are accepted in every
+/// state.
+///
+/// Falsifying mutation: `enrollment_record()` answering `None` again (the
+/// slice-1 seam) leaves the enrolled revision untrusted, which turns the
+/// "after enrollment" state red.
+#[test]
+fn test_workspace_file_trust_follows_real_enrollment() {
+    let mut log = TestLog::new("test_workspace_file_trust_follows_real_enrollment");
+    let fixture = WorkspaceFixture::builder().build().expect("fixture");
+    let home = fixture.base.join("home");
+    for dir in [".config", ".local/share", ".local/state", ".cache", "ah"] {
+        std::fs::create_dir_all(home.join(dir)).expect("isolated home");
+    }
+    std::fs::write(home.join(".gitconfig"), "").expect("empty git config");
+    let ah_home = home.join("ah");
+    // SAFETY: set before any configuration is resolved and never changed again;
+    // nextest runs this test alone in its process. The in-process resolution
+    // reads the same `AH_HOME` the binary is given.
+    unsafe {
+        std::env::set_var("AH_HOME", &ah_home);
+        std::env::remove_var("AH_DAEMON_DB_PATH");
+        std::env::remove_var("AH_THIRD_PARTY_GRANT");
+    }
+
+    let checkout = fixture.root.clone();
+    let enrolled_rev = fixture
+        .commit_files(
+            &checkout,
+            &[(WORKSPACE_FILE_PATH, RELAXING_KEYS)],
+            "workspace configuration",
+        )
+        .expect("commit workspace file");
+
+    // In-process: the production path, reading the enrollment record.
+    let resolve_here = |label: &str, log: &mut TestLog| -> Outcome {
+        let workspace =
+            WorkspaceResolution::detect(&checkout).expect("the checkout is a workspace");
+        let result = load_config_in_workspace(None, None, None, &[], Some(workspace))
+            .expect("configuration resolves");
+        assert_eq!(
+            result.provenance.winner.get("sandbox.allow-network").copied(),
+            Some(Scope::WorkspaceFile),
+            "[{label}] the workspace file must be the layer requesting the keys"
+        );
+        let floor =
+            ah_cli::security_floor::evaluate(&result.provenance, SessionPolicy::UNRESTRICTED);
+        let effective =
+            |key: SecurityCriticalKey| floor.row(key).and_then(|row| row.effective.clone());
+        let sandbox = result.config.sandbox();
+        let outcome = Outcome {
+            workspace_file_tier: result.provenance.trust_tier(Scope::WorkspaceFile),
+            allow_network: effective(SecurityCriticalKey::SandboxAllowNetwork),
+            rw_paths: effective(SecurityCriticalKey::SandboxRwPaths),
+            typed_allow_network: sandbox.and_then(|s| s.allow_network),
+            typed_rw_paths: sandbox.map(|s| s.rw_paths.clone()).unwrap_or_default(),
+        };
+        log.line(format!("[{label}] in-process outcome={outcome:?}"));
+        outcome
+    };
+    let shown_trust = |label: &str, log: &mut TestLog| -> String {
+        let show = run_ah_ok(&home, &checkout, &["workspace", "show"], log);
+        let tier = reported_trust(&show);
+        log.line(format!("[{label}] ah workspace show trust={tier}"));
+        tier
+    };
+    let mut wrong = Vec::new();
+    let mut expect = |label: &str, trusted: bool, log: &mut TestLog| {
+        let outcome = resolve_here(label, log);
+        let shown = shown_trust(label, log);
+        let as_expected = if trusted {
+            outcome.workspace_file_tier == ConfigScopeTier::Configured
+                && outcome.accepted()
+                && shown == "configured"
+        } else {
+            outcome.workspace_file_tier == ConfigScopeTier::Untrusted
+                && outcome.clamped()
+                && shown == "untrusted"
+        };
+        if !as_expected {
+            wrong.push(format!(
+                "{label}: expected {}, in-process {outcome:?}, ah workspace show {shown}",
+                if trusted { "trusted" } else { "untrusted" }
+            ));
+        }
+        // Negative control: the User scope is accepted whatever the
+        // workspace's enrollment.
+        std::fs::write(ah_home.join("config.toml"), RELAXING_KEYS).expect("user config");
+        let workspace = WorkspaceResolution::detect(&checkout).expect("workspace");
+        let result = load_config_in_workspace(None, None, None, &[], Some(workspace))
+            .expect("configuration resolves");
+        std::fs::remove_file(ah_home.join("config.toml")).expect("remove user config");
+        assert_eq!(
+            result.provenance.winner.get("sandbox.allow-network").copied(),
+            Some(Scope::User),
+            "[{label}] control: the User scope must be the requesting layer"
+        );
+    };
+
+    expect("before enrollment", false, &mut log);
+
+    let enrolled = run_ah_ok(&home, &checkout, &["workspace", "enroll"], &mut log);
+    // Vacuity guard: the enrollment really wrote the identity and the record.
+    let marker = std::fs::read_to_string(checkout.join(".ah-workspace")).expect(".ah-workspace");
+    assert!(
+        marker.contains("id = \"ws_") && marker.contains("provisional = true"),
+        "enroll must write a provisional identity offline:\n{marker}\n{enrolled}"
+    );
+    assert!(
+        ah_home.join("daemon.sqlite").is_file(),
+        "enroll must record the enrollment locally"
+    );
+    assert!(
+        enrolled.contains(&enrolled_rev),
+        "enroll must accept the loaded revision {enrolled_rev}:\n{enrolled}"
+    );
+    expect("after enrollment", true, &mut log);
+
+    // Another revision of the same source, byte-for-byte the same file, is
+    // not the enrolled revision.
+    fixture
+        .commit_files(
+            &checkout,
+            &[("NOTES.md", "a later commit\n")],
+            "later commit",
+        )
+        .expect("later commit");
+    expect("a later, unenrolled revision", false, &mut log);
+    fixture
+        .git(&checkout, &["checkout", "--quiet", &enrolled_rev])
+        .expect("back to the enrolled revision");
+    expect("back at the enrolled revision", true, &mut log);
+
+    let unenrolled = run_ah_ok(&home, &checkout, &["workspace", "unenroll"], &mut log);
+    assert!(unenrolled.contains("unenrolled"), "{unenrolled}");
+    let marker_after =
+        std::fs::read_to_string(checkout.join(".ah-workspace")).expect(".ah-workspace");
+    assert_eq!(marker_after, marker, "unenrolling keeps the identity");
+    expect("after unenrollment", false, &mut log);
+
+    assert!(
+        wrong.is_empty(),
+        "the workspace file's tier did not follow the real enrollment:\n{}\nlog: {}",
+        wrong.join("\n"),
+        log.path.display()
     );
 }

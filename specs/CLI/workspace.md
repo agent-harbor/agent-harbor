@@ -1,5 +1,7 @@
 # AH CLI: Workspace Management
 
+<!-- cspell:words unenroll -->
+
 [← Back to CLI Overview](README.md)
 
 ---
@@ -8,13 +10,30 @@
 
 Commands for managing [Workspaces](../Workspaces.md). Workspaces are typically auto-detected, but these commands allow explicit management.
 
+Commands that reach the workspace catalog (`list`, `show`, `enroll`,
+`register`, `unenroll`) use the server when one is configured and this
+machine's local catalog otherwise. `enroll`, `register` and `unenroll` refuse a
+server named only by the checkout's own configuration (its repository scopes),
+which could vouch for any revision. They accept the common REST target options:
+
+```text
+  --remote-server <URL>      Server to use (default: the `remote-server` setting,
+                             then AH_REMOTE_SERVER)
+  --bearer-token <TOKEN>     Bearer credential (default: AH_JWT / AH_BEARER)
+  --api-key <KEY>            API-key credential (default: AH_API_KEY)
+  --team <TEAM_ID>           Active-team hint (default: AH_TEAM)
+```
+
 ### ah workspace list
 
 ```text
 ah workspace list [OPTIONS]
 
 DESCRIPTION
-  List workspaces registered with the server.
+  List the workspace catalog: the caller's team's workspaces on the server,
+  or the workspaces enrolled on this machine when no server is configured.
+  Text output is one line per workspace: identity, name, enrollment state
+  and owning team.
 
 OPTIONS
   --format <text|json>       Output format (default: text)
@@ -23,13 +42,80 @@ OPTIONS
 ### ah workspace show
 
 ```text
-ah workspace show [NAME]
+ah workspace show [PATH]
 
 DESCRIPTION
   Show details about a workspace: root, ID and whether it is enrolled or
   path-derived, detection method, configuration source (kind, origin,
   repository, revision, path, and the workspace file's load outcome and
-  trust tier), unread legacy .ah/config.toml files, repos and memory files.
+  trust tier), the enrollment (state, accepted source and revision, who
+  enrolled or revoked it and when), unread legacy .ah/config.toml files,
+  repos and memory files. With a server configured and a registered
+  identity, this machine's enrollment record is first refreshed from the
+  server, so a revocation made elsewhere takes effect here. A server named
+  only by the checkout's own configuration is not asked.
+```
+
+### ah workspace enroll
+
+```text
+ah workspace enroll [PATH] [OPTIONS]
+
+DESCRIPTION
+  Give the workspace its ws_<ULID> identity, bind it to the caller's team
+  and accept its configuration source at the revision its workspace file
+  was loaded from (an uncommitted workspace file is refused). With a
+  server, the server enrolls it and requires workspace-administration
+  permission on the team. Without one, or with --offline, the enrollment
+  is recorded on this machine and the identity is provisional until
+  `ah workspace register`. .ah-workspace is written only after the
+  enrollment succeeded.
+
+OPTIONS
+  --new                      Enroll under a new identity even when
+                             .ah-workspace already has one (an independent
+                             fork, or a copy whose identity another team holds)
+  --offline                  Enroll on this machine only, provisionally
+  --name <NAME>              Workspace name (default: .ah-workspace name, else
+                             the root directory's name)
+```
+
+### ah workspace register
+
+```text
+ah workspace register [PATH]
+
+DESCRIPTION
+  Register an offline enrollment's provisional identity with the server,
+  which adopts it unchanged; the provisional flag is cleared. A copy of the
+  workspace registering with the same team is the same workspace. An
+  identity another team holds is refused with a message to run
+  `ah workspace enroll --new`.
+```
+
+### ah workspace unenroll
+
+```text
+ah workspace unenroll [PATH]
+
+DESCRIPTION
+  Revoke the workspace's enrollment (on the server, or on this machine for
+  a provisional one). The identity stays in .ah-workspace and the
+  workspace's history remains; the accepted revision is untrusted again.
+  Needs workspace-administration permission on a server.
+```
+
+### ah workspace repos
+
+```text
+ah workspace repos [PATH] [OPTIONS]
+
+DESCRIPTION
+  List the workspace's repositories with their VCS type, current branch
+  and remote URLs.
+
+OPTIONS
+  --format <text|json>       Output format (default: text)
 ```
 
 ### ah workspace import-legacy-config
@@ -55,10 +141,23 @@ OPTIONS
 ah workspace create <PATH> [OPTIONS]
 
 DESCRIPTION
-  Explicitly create a workspace at the given directory path.
+  Explicitly create a workspace at the given directory path by placing an
+  .ah-workspace marker. Refused when the directory already has one: it may
+  carry an enrolled identity.
 
 OPTIONS
   --name <NAME>              Friendly name for the workspace
+```
+
+### ah workspace delete (planned)
+
+```text
+ah workspace delete [--clean]
+
+DESCRIPTION
+  Planned with the catalog's delete endpoint (campaign WA1): remove a
+  registered workspace from the server's catalog and this machine's record
+  of it; --clean also removes .ah/ and .ah-workspace. Not yet available.
 ```
 
 ### ah workspace delta apply

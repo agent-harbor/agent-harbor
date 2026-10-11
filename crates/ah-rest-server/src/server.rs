@@ -1653,7 +1653,11 @@ impl Server {
                 get(handlers::repositories::autocomplete),
             )
             // Workspaces
-            .route("/workspaces", get(handlers::workspaces::list_workspaces))
+            .route(
+                "/workspaces",
+                get(handlers::workspaces::list_workspaces)
+                    .post(handlers::workspaces::create_workspace),
+            )
             .route(
                 "/workspaces/prepare",
                 post(handlers::workspaces::prepare_workspace),
@@ -1663,6 +1667,11 @@ impl Server {
                 post(handlers::workspaces::cleanup_workspace),
             )
             .route("/workspaces/:id", get(handlers::workspaces::get_workspace))
+            .route(
+                "/workspaces/:id/enrollment",
+                put(handlers::workspaces::enroll_workspace)
+                    .delete(handlers::workspaces::unenroll_workspace),
+            )
             // Drafts
             .route("/drafts", get(handlers::drafts::list_drafts))
             .route("/drafts", post(handlers::drafts::create_draft))

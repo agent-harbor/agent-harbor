@@ -500,28 +500,33 @@ const RESOURCE_BRANCHES_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (last_seen)";
 /// (see [`RESOURCE_BRANCHES_REQUEST_PRIVILEGES`]).
 const RESOURCE_BRANCHES_TENANT_COLUMN: &str = "owner_org_id";
 
-/// Table-level request-role privileges on `workspaces`, the Org-Team named
-/// groupings (OT1: `org_id` plus a nullable `team_id` sub-scope). Its only
-/// hosted accessors are the platform's commercial team-management handlers
-/// (`ah-platform-api` `team_management_handlers`): the workspace list reads
-/// the org's rows, and the workspace move (`UPDATE workspaces SET team_id`,
-/// whose WHERE reads `org_id` and `id`) re-assigns one between teams, each
-/// inside the owning org's signed transaction (`security::begin_org_tx`).
-/// Nothing hosted inserts or deletes a workspace (the product
-/// `WorkspaceStore` has no production caller), so the request role gets no
-/// INSERT or DELETE and no authority on `workspaces_id_seq`. No tenant-global
-/// consumer exists, so neither worker principal gets any authority, and
-/// maintenance keeps its gated SELECT. The real-hosted boot posture check in
-/// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const WORKSPACES_REQUEST_PRIVILEGES: &str = "SELECT";
+/// Table-level request-role privileges on `workspaces`, the workspace catalog
+/// (OT1: `org_id` plus a nullable `team_id` sub-scope; WA1: the `ws_<ULID>`
+/// identity and its enrollment). Its hosted accessors all run inside the
+/// owning org's signed transaction: the platform's commercial team-management
+/// handlers (`ah-platform-api` `team_management_handlers`) list the org's rows
+/// and move one between teams (`UPDATE workspaces SET team_id`), and the
+/// product catalog API (`ah-rest-server` `handlers::workspaces`) creates a
+/// workspace, registers an enrolled identity, and records or revokes an
+/// enrollment. So the request role may read and insert its org's rows and use
+/// `workspaces_id_seq` (see the sequence grant in the convergence below), but
+/// never DELETE one: deleting a workspace is not a request operation yet. No
+/// tenant-global consumer exists, so neither worker principal gets any
+/// authority, and maintenance keeps its gated SELECT. The real-hosted boot
+/// posture check in `crates/ah-rest-server/src/dependencies.rs` asserts the
+/// same posture.
+const WORKSPACES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
 
 /// Column-level request-role privileges on `workspaces`: the team move writes
-/// only `team_id`, so a request can neither rename a workspace nor re-home it
-/// to another organization (the tenant policy's WITH CHECK would also refuse
-/// the latter). [`converge_forced_tenant_isolation`] revokes every table and
-/// column grant first, so this grant is issued after it on every run and the
-/// converged column ACL is exactly this one entry.
-const WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (team_id)";
+/// `team_id`, and an enrollment and its revocation write the enrollment
+/// columns. A request can neither rename a workspace, change its identity nor
+/// re-home it to another organization (the tenant policy's WITH CHECK would
+/// also refuse the last). [`converge_forced_tenant_isolation`] revokes every
+/// table and column grant first, so this grant is issued after it on every run
+/// and the converged column ACL is exactly these entries.
+const WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "UPDATE (team_id, enrollment_state, \
+     source_kind, source_repository, source_path, source_revision, enrolled_by, enrolled_at, \
+     unenrolled_by, unenrolled_at)";
 
 /// Request-role privileges on `executor_features`, the executor capability
 /// inventory (Executor-Enrollment.md §6.8 "Feature-set storage"). Every row is
@@ -1918,15 +1923,17 @@ async fn converge_session_delivery_policy(
                 )
                 .await?;
 
-                // `workspaces` is read and moved between teams only by the
-                // platform team-management handlers, in the owning org's
-                // signed transaction. The request role may read its own org's
-                // rows and write only `team_id`; the column grant comes after
-                // the helper's complete (table and column) revoke, so every
-                // run ends with exactly this ACL. Nothing hosted inserts a
-                // workspace, so no principal keeps authority on its id
-                // sequence (the platform's schema-wide request USAGE/SELECT
-                // would otherwise survive).
+                // `workspaces` is read and moved between teams by the platform
+                // team-management handlers, and created, registered, enrolled
+                // and unenrolled by the product catalog API, all in the owning
+                // org's signed transaction. The request role may read and
+                // insert its own org's rows and write only `team_id` and the
+                // enrollment columns; the column grant comes after the
+                // helper's complete (table and column) revoke, so every run
+                // ends with exactly this ACL. An insert draws the id from the
+                // owned sequence, so the request role holds exactly USAGE on
+                // it (the platform's schema-wide request USAGE/SELECT is
+                // revoked first).
                 let workspaces_table = format!("{schema}.\"workspaces\"");
                 converge_forced_tenant_isolation(
                     transaction.as_mut(),
@@ -1945,7 +1952,12 @@ async fn converge_session_delivery_policy(
                 ))
                 .execute(transaction.as_mut())
                 .await?;
-                converge_owned_sequence_acl(transaction.as_mut(), &workspaces_table, "id", None)
+                converge_owned_sequence_acl(
+                    transaction.as_mut(),
+                    &workspaces_table,
+                    "id",
+                    Some(("USAGE", request.as_str())),
+                )
                     .await?;
 
                 // The vault-sync relations, split by owner kind: the personal

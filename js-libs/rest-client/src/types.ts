@@ -2711,6 +2711,62 @@ export interface CreateWorkspaceRequest {
   name: string;
 }
 
+/**
+ * How far a workspace's enrollment has come
+ * (`WorkspaceEnrollmentState` in the REST contract).
+ */
+export type WorkspaceEnrollmentState = 'none' | 'provisional' | 'enrolled' | 'unenrolled';
+
+/** A workspace's configuration source, as an enrollment accepted it. */
+export interface WorkspaceSourceRef {
+  /** `root`, `dedicated` or `db-only` */
+  kind: string;
+  /** Repository relative to the workspace root (`.` for the root checkout) */
+  repository?: string;
+  /** Workspace file relative to that repository */
+  path?: string;
+}
+
+/** A workspace's enrollment record (`WorkspaceEnrollment` in the REST contract). */
+export interface WorkspaceEnrollment {
+  state: WorkspaceEnrollmentState;
+  /** The accepted source; kept after unenrollment as history */
+  source?: WorkspaceSourceRef;
+  /** The accepted revision (full commit id) */
+  revision?: string;
+  enrolledBy?: string;
+  enrolledAt?: string;
+  unenrolledBy?: string;
+  unenrolledAt?: string;
+}
+
+/**
+ * A workspace as the catalog API returns it
+ * (`GET /api/v1/workspaces`, `Workspace` in the REST contract): its
+ * `ws_<ULID>` identity, its name, the owning team and its enrollment.
+ */
+export interface CatalogWorkspace {
+  /** `ws_` followed by a ULID */
+  id: string;
+  name: string;
+  /** The owning team; absent for an organization-level workspace */
+  teamId?: string;
+  createdAt: string;
+  enrollment: WorkspaceEnrollment;
+}
+
+/**
+ * Request body for `PUT /api/v1/workspaces/{id}/enrollment`
+ * (`EnrollWorkspaceRequest` in the REST contract).
+ */
+export interface EnrollWorkspaceRequest {
+  /** The name a newly registered identity gets */
+  name: string;
+  source: WorkspaceSourceRef;
+  /** Full commit id of the accepted revision */
+  revision?: string;
+}
+
 // =============================================================================
 // Auth Types
 // =============================================================================

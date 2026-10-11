@@ -133,6 +133,28 @@ pub async fn verify_team_membership_on(
         .any(|m| m.team_id == team_id && m.org_id == org_id))
 }
 
+/// The live team role of `user_id` in `team_id` **within `org_id`**, on a
+/// caller-owned connection (normally the handler's signed org transaction), or
+/// `None` when the user is not an active member of that active team there.
+///
+/// The connection-scoped twin of [`crate::TeamMemberStore::member_role`]:
+/// that store reads `team_members` directly, which a forced-RLS request
+/// connection outside an org context cannot see, while this goes through the
+/// same membership read the active-team resolution uses. An unknown role
+/// string resolves to `None` (fail-closed).
+pub async fn team_role_on(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    team_id: &str,
+    user_id: &str,
+) -> Result<Option<crate::TeamRole>, sqlx::Error> {
+    Ok(user_team_memberships_on(conn, user_id)
+        .await?
+        .into_iter()
+        .find(|m| m.team_id == team_id && m.org_id == org_id)
+        .and_then(|m| crate::TeamRole::parse(&m.role)))
+}
+
 /// The user's first active team within `org_id` (deterministic order), or
 /// `None` if the user has no active team there. The org-scoped fallback used
 /// when there is no valid hint.

@@ -5,13 +5,21 @@
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
-use crate::config::WorkspaceResolution;
-use ah_core::workspace::{self, WorkspaceConfig};
+use crate::config::{ConfigResult, WorkspaceResolution};
+use crate::rest_cli::{
+    RestTarget, RestTargetArgs, TargetEndpoint, direct_api_base_url_for, resolve_target_endpoint,
+};
+use crate::workspace_enrollment as enrollment;
+use ah_config_types::policy_floor::ConfigScopeTier;
+use ah_core::workspace::{self, WorkspaceConfig, WorkspaceUid};
 use ah_core::workspace_source::{SourceOutcome, WorkspaceSourceDecl, WorkspaceSourceKind};
+use ah_local_db::{AcceptedSource, CatalogWorkspace, EnrollmentState, SourceKind};
 use ah_repo::VcsRepo;
+use ah_rest_api_contract::{EnrollWorkspaceRequest, WorkspaceSourceRef};
 use ah_workspace_delta::{DeltaApplicationResult, WorkspaceDelta, apply_delta};
 use anyhow::{Context as _, bail};
 use clap::{Args, Subcommand, ValueEnum};
+use config_core::workspace_file::{LoadedRevision, WORKSPACE_FILE_PATH};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -23,15 +31,20 @@ pub struct WorkspaceArgs {
 
 #[derive(Subcommand)]
 pub enum WorkspaceCommands {
-    /// List workspaces registered with the server
+    /// List the workspace catalog: your team's workspaces on the server, or
+    /// the workspaces enrolled on this machine when no server is configured
     List {
         #[arg(long, value_enum, default_value = "text")]
         format: OutputFormat,
+        #[command(flatten)]
+        target: RestTargetArgs,
     },
     /// Show details about a workspace
     Show {
-        /// Workspace name or path (default: current workspace)
+        /// Workspace path (default: the workspace of the current directory)
         name: Option<String>,
+        #[command(flatten)]
+        target: RestTargetArgs,
     },
     /// Create a workspace at the given directory
     Create {
@@ -41,6 +54,20 @@ pub enum WorkspaceCommands {
         #[arg(long)]
         name: Option<String>,
     },
+    /// List the repositories of a workspace
+    Repos {
+        /// Workspace path (default: the workspace of the current directory)
+        path: Option<PathBuf>,
+        #[arg(long, value_enum, default_value = "text")]
+        format: OutputFormat,
+    },
+    /// Enroll the workspace: give it a `ws_<ULID>` identity bound to your team
+    /// and accept its configuration source at the current revision
+    Enroll(EnrollArgs),
+    /// Register an offline (provisional) enrollment with the server
+    Register(RegisterArgs),
+    /// Revoke the workspace's enrollment; its identity and history remain
+    Unenroll(UnenrollArgs),
     /// Import a legacy `.ah/config.toml`, which is never loaded, into the
     /// workspace file of the workspace's root configuration source
     #[command(name = "import-legacy-config")]
@@ -57,6 +84,45 @@ pub enum WorkspaceCommands {
         #[command(subcommand)]
         command: WorkspaceDeltaCommands,
     },
+}
+
+/// `ah workspace enroll`.
+#[derive(Args)]
+pub struct EnrollArgs {
+    /// Workspace path (default: the workspace of the current directory)
+    pub path: Option<PathBuf>,
+    /// Enroll under a new identity even when `.ah-workspace` already has one:
+    /// for an independent fork, or a copy whose identity another team holds
+    #[arg(long = "new")]
+    pub new_identity: bool,
+    /// Enroll on this machine only, with a provisional identity, even when a
+    /// server is configured; `ah workspace register` registers it later
+    #[arg(long)]
+    pub offline: bool,
+    /// The workspace's name (default: `.ah-workspace` `name`, else the root
+    /// directory's name)
+    #[arg(long)]
+    pub name: Option<String>,
+    #[command(flatten)]
+    pub target: RestTargetArgs,
+}
+
+/// `ah workspace register`.
+#[derive(Args)]
+pub struct RegisterArgs {
+    /// Workspace path (default: the workspace of the current directory)
+    pub path: Option<PathBuf>,
+    #[command(flatten)]
+    pub target: RestTargetArgs,
+}
+
+/// `ah workspace unenroll`.
+#[derive(Args)]
+pub struct UnenrollArgs {
+    /// Workspace path (default: the workspace of the current directory)
+    pub path: Option<PathBuf>,
+    #[command(flatten)]
+    pub target: RestTargetArgs,
 }
 
 #[derive(Subcommand)]
@@ -79,11 +145,19 @@ pub enum OutputFormat {
     Json,
 }
 
-pub async fn run(args: &WorkspaceArgs, cwd: &Path) -> anyhow::Result<()> {
+pub async fn run(args: &WorkspaceArgs, cwd: &Path, config: &ConfigResult) -> anyhow::Result<()> {
     match &args.command {
-        WorkspaceCommands::List { format } => run_list(format, cwd).await,
-        WorkspaceCommands::Show { name } => run_show(name.as_deref(), cwd).await,
+        WorkspaceCommands::List { format, target } => run_list(format, target, config).await,
+        WorkspaceCommands::Show { name, target } => {
+            run_show(name.as_deref(), cwd, target, config).await
+        }
         WorkspaceCommands::Create { path, name } => run_create(path, name.as_deref()).await,
+        WorkspaceCommands::Repos { path, format } => {
+            run_repos(path.as_deref().unwrap_or(cwd), format)
+        }
+        WorkspaceCommands::Enroll(enroll) => run_enroll(enroll, cwd, config).await,
+        WorkspaceCommands::Register(register) => run_register(register, cwd, config).await,
+        WorkspaceCommands::Unenroll(unenroll) => run_unenroll(unenroll, cwd, config).await,
         WorkspaceCommands::ImportLegacyConfig { from, dry_run } => {
             run_import_legacy_config(from.as_deref(), *dry_run, cwd)
         }
@@ -145,42 +219,589 @@ pub(crate) fn apply_delta_file_to_workspace(
     Ok(result)
 }
 
-async fn run_list(_format: &OutputFormat, cwd: &Path) -> anyhow::Result<()> {
-    // TODO(M6+): honour `_format` (JSON output) once server-side listing is available.
-    // For now, detect the current workspace and show it.
-    // Full server-side workspace listing requires REST API integration (future).
-    match workspace::detect_workspace(cwd) {
-        Some(ws) => {
-            let repos = workspace::enumerate_repos(&ws.root);
-            println!("Workspace: {}", ws.root.display());
-            println!("  ID: {}", ws.id);
-            println!("  Detection: {:?}", ws.detection_method);
-            println!("  Repos: {}", repos.len());
-            if let Some(ref config) = ws.config {
-                if let Some(ref name) = config.name {
-                    println!("  Name: {name}");
-                }
+/// Where `ah workspace` reads and writes the catalog.
+enum CatalogTarget {
+    /// No server is configured (or `--offline`): this machine's local catalog.
+    Local,
+    /// A configured or direct server.
+    Server(Box<CatalogServer>),
+}
+
+/// A catalog server, and whether the checkout itself named it.
+struct CatalogServer {
+    client: RestTarget,
+    /// The untrusted configuration scope (`.agents/config.toml` and the like,
+    /// which come with the checkout) that named this server, if one did. Such
+    /// a server is never asked to vouch for an enrollment: it could answer
+    /// that any revision is enrolled.
+    named_by_checkout: Option<&'static str>,
+}
+
+impl CatalogServer {
+    /// Refuse a server the checkout named for an operation whose answer this
+    /// machine records as its enrollment.
+    fn require_user_named(&self, action: &str) -> anyhow::Result<()> {
+        if let Some(scope) = self.named_by_checkout {
+            bail!(
+                "refusing {action} through {}: that server is named by the checkout's own \
+                 configuration ({scope} scope), and a server the checkout names could vouch for \
+                 any revision. Name the server yourself with --remote-server, AH_REMOTE_SERVER or \
+                 `remote-server` in your user configuration.",
+                self.client.base_url()
+            );
+        }
+        Ok(())
+    }
+}
+
+impl CatalogTarget {
+    /// The server when one is configured, else the local catalog. The local
+    /// daemon is never started for this: a local, single-user installation's
+    /// catalog is the local database itself.
+    fn resolve(
+        target: &RestTargetArgs,
+        config: &ConfigResult,
+        offline: bool,
+    ) -> anyhow::Result<Self> {
+        if offline {
+            return Ok(Self::Local);
+        }
+        Ok(match resolve_target_endpoint(target, &config.config) {
+            TargetEndpoint::LocalDaemon => Self::Local,
+            TargetEndpoint::Configured(_) | TargetEndpoint::DirectRemote(_) => {
+                Self::Server(Box::new(CatalogServer {
+                    client: target.client(&config.config)?,
+                    named_by_checkout: checkout_named_server(
+                        target,
+                        &config.config,
+                        &config.provenance,
+                    ),
+                }))
+            }
+        })
+    }
+}
+
+/// The configuration scope that named the catalog server, when it is a scope
+/// the checkout supplies (the untrusted tier). `None` when the invoking user
+/// named it (a flag or an environment variable) or administratively authored
+/// configuration did. Follows the precedence of
+/// [`crate::rest_cli::resolve_target_endpoint`]; a configured server whose
+/// provenance is unknown counts as named by the checkout (fail closed).
+fn checkout_named_server(
+    target: &RestTargetArgs,
+    config: &crate::config::Config,
+    provenance: &config_core::provenance::Provenance,
+) -> Option<&'static str> {
+    if direct_api_base_url_for(target).is_some() || target.remote_server.is_some() {
+        return None;
+    }
+    let key = if config.startup().remote_server.is_some() {
+        "remote-server"
+    } else if config.network().service_base_url.is_some() {
+        "service-base-url"
+    } else {
+        // `AH_REMOTE_SERVER` / `AH_REST_BASE_URL`: the invoking user's environment.
+        return None;
+    };
+    match provenance.winner.get(key) {
+        Some(scope) if provenance.trust_tier(*scope) != ConfigScopeTier::Untrusted => None,
+        Some(scope) => Some(scope.policy_tag()),
+        None => Some("unknown"),
+    }
+}
+
+/// Turn a REST failure into the server's own explanation: a refusal carries a
+/// detail the user can act on (`ah workspace enroll --new`, a missing
+/// permission), which the client's generic rendering would bury.
+fn server_error(action: &str, error: ah_rest_client::RestClientError) -> anyhow::Error {
+    match error {
+        ah_rest_client::RestClientError::ServerError { status, details } => {
+            anyhow::anyhow!(
+                "{action} was refused by the server ({status}): {}",
+                details.detail
+            )
+        }
+        other => anyhow::Error::new(other).context(format!("{action} failed")),
+    }
+}
+
+/// The principal a local, offline enrollment records: the local user.
+fn local_principal() -> String {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|user| !user.is_empty())
+        .unwrap_or_else(|| "local-user".to_string());
+    format!("local:{user}")
+}
+
+/// Detect the workspace at `path`, refusing an `.ah-workspace` that does not
+/// parse: rewriting it would discard whatever it declared.
+fn workspace_at(path: &Path) -> anyhow::Result<WorkspaceResolution> {
+    // Resolve without an enrollment: enrollment commands need the selected
+    // source and the revision loaded from it, not a trust decision.
+    let resolution = WorkspaceResolution::resolve(path, None)
+        .ok_or_else(|| anyhow::anyhow!("No workspace detected at {}", path.display()))?;
+    if let Some(error) = &resolution.workspace.config_error {
+        bail!(".ah-workspace is invalid; fix it first: {error}");
+    }
+    Ok(resolution)
+}
+
+/// The configuration source and revision an enrollment of `resolution`
+/// accepts: the selected source, at the revision its workspace file was loaded
+/// from. Refused when that is not a commit, because an enrollment names a
+/// revision and an uncommitted file has none.
+fn accepted_source(resolution: &WorkspaceResolution) -> anyhow::Result<AcceptedSource> {
+    let source = &resolution.source;
+    match &source.outcome {
+        SourceOutcome::Loaded(layer) => {
+            let revision = match &layer.loaded_revision {
+                LoadedRevision::Commit(revision) => revision.to_string(),
+                LoadedRevision::Uncommitted => bail!(
+                    "the workspace file {} is not committed (or differs from HEAD); commit it \
+                     so the enrollment can accept a revision",
+                    layer.origin
+                ),
+            };
+            Ok(AcceptedSource {
+                kind: match source.kind {
+                    WorkspaceSourceKind::Root => SourceKind::Root,
+                    WorkspaceSourceKind::Dedicated => SourceKind::Dedicated,
+                    WorkspaceSourceKind::DbOnly => SourceKind::DbOnly,
+                },
+                repository: Some(layer.locator.repository.clone()),
+                path: Some(layer.locator.path.clone()),
+                revision: Some(revision),
+            })
+        }
+        // A root checkout without a workspace file: the source is accepted,
+        // with no revision to trust until a file is committed and the
+        // workspace enrolled again.
+        SourceOutcome::Absent => Ok(AcceptedSource {
+            kind: SourceKind::Root,
+            repository: Some(".".to_string()),
+            path: Some(WORKSPACE_FILE_PATH.to_string()),
+            revision: None,
+        }),
+        SourceOutcome::DatabaseOnly => Ok(AcceptedSource {
+            kind: SourceKind::DbOnly,
+            repository: None,
+            path: None,
+            revision: None,
+        }),
+        SourceOutcome::Failed(reason) => {
+            bail!(
+                "the workspace configuration source cannot be read, so it cannot be enrolled: {reason}"
+            )
+        }
+    }
+}
+
+fn source_ref(source: &AcceptedSource) -> WorkspaceSourceRef {
+    WorkspaceSourceRef {
+        kind: source.kind.as_str().to_string(),
+        repository: source.repository.clone(),
+        path: source.path.clone(),
+    }
+}
+
+/// The workspace's name: `--name`, else `.ah-workspace` `name`, else the root
+/// directory's name.
+fn workspace_name(explicit: Option<&str>, resolution: &WorkspaceResolution) -> String {
+    explicit
+        .map(str::to_string)
+        .or_else(|| resolution.workspace.config.as_ref().and_then(|c| c.name.clone()))
+        .unwrap_or_else(|| {
+            resolution
+                .workspace
+                .root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "workspace".to_string())
+        })
+}
+
+fn describe_source(source: Option<&AcceptedSource>) -> String {
+    match source {
+        None => "(none)".to_string(),
+        Some(source) => {
+            let mut text = source.kind.as_str().to_string();
+            if let (Some(repository), Some(path)) = (&source.repository, &source.path) {
+                let _ = write!(text, " {repository}:{path}");
+            }
+            let _ = write!(
+                text,
+                " at {}",
+                source
+                    .revision
+                    .as_deref()
+                    .unwrap_or("no revision (no committed workspace file)")
+            );
+            text
+        }
+    }
+}
+
+/// `ah workspace enroll`: give the workspace its identity, bind it to the
+/// caller's team, and accept its configuration source at the loaded revision.
+///
+/// With a server, the server enrolls it (it decides who may) and this
+/// machine's record mirrors the answer; without one, or with `--offline`, the
+/// enrollment is recorded on this machine with a provisional identity that
+/// `ah workspace register` registers later. `.ah-workspace` is written last,
+/// so a refused enrollment changes nothing.
+async fn run_enroll(args: &EnrollArgs, cwd: &Path, config: &ConfigResult) -> anyhow::Result<()> {
+    let resolution = workspace_at(args.path.as_deref().unwrap_or(cwd))?;
+    let source = accepted_source(&resolution)?;
+    let mut declaration = resolution.workspace.config.clone().unwrap_or_default();
+    let uid = match (&declaration.id, args.new_identity) {
+        (Some(existing), false) => existing.clone(),
+        _ => WorkspaceUid::generate(),
+    };
+    let name = workspace_name(args.name.as_deref(), &resolution);
+    let target = CatalogTarget::resolve(&args.target, config, args.offline)?;
+    let (state, recorded_name) = match &target {
+        CatalogTarget::Local => {
+            let record = enrollment::record_local_enrollment(
+                uid.as_str(),
+                &name,
+                &source,
+                &local_principal(),
+                EnrollmentState::Provisional,
+            )
+            .await?;
+            declaration.provisional = true;
+            (
+                "provisional (enrolled on this machine; register it with `ah workspace register`)",
+                record.name,
+            )
+        }
+        CatalogTarget::Server(server) => {
+            server.require_user_named("enrolling the workspace")?;
+            let request = EnrollWorkspaceRequest {
+                name: name.clone(),
+                source: source_ref(&source),
+                revision: source.revision.clone(),
+            };
+            let entry = server
+                .client
+                .rest_client()
+                .enroll_workspace(uid.as_str(), &request)
+                .await
+                .map_err(|error| server_error("enrolling the workspace", error))?;
+            let record =
+                enrollment::record_server_enrollment(uid.as_str(), &entry, &source).await?;
+            declaration.provisional = false;
+            ("enrolled", record.name)
+        }
+    };
+    declaration.id = Some(uid.clone());
+    if args.name.is_some() {
+        declaration.name = Some(name);
+    }
+    let marker = workspace::write_workspace_config(&resolution.workspace.root, &declaration)?;
+    println!("Workspace: {}", resolution.workspace.root.display());
+    println!("ID: {uid}");
+    println!("Name: {recorded_name}");
+    println!("Enrollment: {state}");
+    println!("Accepted source: {}", describe_source(Some(&source)));
+    println!("Identity written to {}", marker.display());
+    Ok(())
+}
+
+/// `ah workspace register`: register an offline enrollment's provisional
+/// identity with the server, which adopts it unchanged. A copy of the
+/// workspace registering with the same team is the same workspace; an
+/// identity another team holds is refused, and the server says to enroll a
+/// new one.
+async fn run_register(
+    args: &RegisterArgs,
+    cwd: &Path,
+    config: &ConfigResult,
+) -> anyhow::Result<()> {
+    let resolution = workspace_at(args.path.as_deref().unwrap_or(cwd))?;
+    let mut declaration = resolution.workspace.config.clone().unwrap_or_default();
+    let Some(uid) = declaration.id.clone() else {
+        bail!("the workspace has no identity to register; run `ah workspace enroll` first");
+    };
+    let CatalogTarget::Server(server) = CatalogTarget::resolve(&args.target, config, false)? else {
+        bail!(
+            "no server is configured to register with; pass --remote-server (or set \
+             `remote-server`)"
+        );
+    };
+    server.require_user_named("registering the workspace")?;
+    // The revision this machine accepted offline, when it has the record;
+    // otherwise (a copy of the workspace made on another machine) the
+    // revision loaded here.
+    let local = enrollment::local_record(uid.as_str()).await?;
+    let source = match local.as_ref().and_then(|record| record.enrollment.active_source()) {
+        Some(source) => source.clone(),
+        None => accepted_source(&resolution)?,
+    };
+    let name = local
+        .as_ref()
+        .map(|record| record.name.clone())
+        .unwrap_or_else(|| workspace_name(None, &resolution));
+    let request = EnrollWorkspaceRequest {
+        name,
+        source: source_ref(&source),
+        revision: source.revision.clone(),
+    };
+    let entry = server
+        .client
+        .rest_client()
+        .enroll_workspace(uid.as_str(), &request)
+        .await
+        .map_err(|error| server_error("registering the workspace", error))?;
+    let record = enrollment::record_server_enrollment(uid.as_str(), &entry, &source).await?;
+    declaration.provisional = false;
+    workspace::write_workspace_config(&resolution.workspace.root, &declaration)?;
+    println!("Workspace: {}", resolution.workspace.root.display());
+    println!("ID: {uid} (registered with {})", server.client.base_url());
+    println!("Name: {}", record.name);
+    println!("Accepted source: {}", describe_source(Some(&source)));
+    Ok(())
+}
+
+/// `ah workspace unenroll`: revoke the enrollment. The identity stays in
+/// `.ah-workspace` and every task and session that references the workspace
+/// remains; only the authority goes — the accepted revision is untrusted again.
+async fn run_unenroll(
+    args: &UnenrollArgs,
+    cwd: &Path,
+    config: &ConfigResult,
+) -> anyhow::Result<()> {
+    let resolution = workspace_at(args.path.as_deref().unwrap_or(cwd))?;
+    let declaration = resolution.workspace.config.clone().unwrap_or_default();
+    let Some(uid) = declaration.id.clone() else {
+        bail!("the workspace has no identity; there is no enrollment to revoke");
+    };
+    // A provisional enrollment exists only on this machine.
+    let offline = declaration.provisional;
+    match CatalogTarget::resolve(&args.target, config, offline)? {
+        CatalogTarget::Local => {
+            if !enrollment::revoke_local_enrollment(uid.as_str(), &local_principal()).await? {
+                bail!("workspace {uid} is not enrolled on this machine");
             }
         }
-        None => {
-            println!("No workspace detected from current directory.");
-            println!("Use 'ah workspace create <path>' to create one.");
+        CatalogTarget::Server(server) => {
+            server.require_user_named("unenrolling the workspace")?;
+            server
+                .client
+                .rest_client()
+                .unenroll_workspace(uid.as_str())
+                .await
+                .map_err(|error| server_error("unenrolling the workspace", error))?;
+            // The server revoked it; whatever this machine recorded goes too.
+            enrollment::revoke_local_enrollment(uid.as_str(), &local_principal()).await?;
+        }
+    }
+    println!("Workspace: {}", resolution.workspace.root.display());
+    println!("ID: {uid}");
+    println!("Enrollment: unenrolled (the identity and history remain)");
+    Ok(())
+}
+
+fn render_record(record: &CatalogWorkspace) -> String {
+    let enrollment = &record.enrollment;
+    let mut text = enrollment.state.as_str().to_string();
+    if let Some(source) = &enrollment.source {
+        let _ = write!(text, "; source {}", describe_source(Some(source)));
+    }
+    if let (Some(by), Some(at)) = (&enrollment.enrolled_by, &enrollment.enrolled_at) {
+        let _ = write!(text, "; enrolled by {by} at {at}");
+    }
+    if let (Some(by), Some(at)) = (&enrollment.unenrolled_by, &enrollment.unenrolled_at) {
+        let _ = write!(text, "; unenrolled by {by} at {at}");
+    }
+    text
+}
+
+/// `ah workspace list`: the catalog — the server's workspaces of the caller's
+/// team, or the workspaces enrolled on this machine.
+async fn run_list(
+    format: &OutputFormat,
+    target: &RestTargetArgs,
+    config: &ConfigResult,
+) -> anyhow::Result<()> {
+    let entries = match CatalogTarget::resolve(target, config, false)? {
+        CatalogTarget::Server(server) => server
+            .client
+            .rest_client()
+            .list_workspaces()
+            .await
+            .map_err(|error| server_error("listing workspaces", error))?,
+        CatalogTarget::Local => {
+            enrollment::local_records().await?.into_iter().map(local_entry).collect()
+        }
+    };
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&entries)?),
+        OutputFormat::Text => {
+            if entries.is_empty() {
+                println!("No workspaces. Enroll one with `ah workspace enroll`.");
+            }
+            for entry in entries {
+                let state = serde_json::to_value(entry.enrollment.state)?;
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    entry.id,
+                    entry.name,
+                    state.as_str().unwrap_or("?"),
+                    entry.team_id.as_deref().unwrap_or("-")
+                );
+            }
         }
     }
     Ok(())
 }
 
-async fn run_show(name: Option<&str>, cwd: &Path) -> anyhow::Result<()> {
+/// A local catalog row in the REST contract's shape, so `list` prints one
+/// format whichever catalog it read.
+fn local_entry(record: CatalogWorkspace) -> ah_rest_api_contract::Workspace {
+    use ah_rest_api_contract::{WorkspaceEnrollment, WorkspaceEnrollmentState};
+    let enrollment = record.enrollment;
+    let (source, revision) = match enrollment.source {
+        Some(source) => (Some(source_ref(&source)), source.revision),
+        None => (None, None),
+    };
+    ah_rest_api_contract::Workspace {
+        id: record.uid,
+        name: record.name,
+        team_id: record.team_id,
+        created_at: record.created_at,
+        enrollment: WorkspaceEnrollment {
+            state: match enrollment.state {
+                EnrollmentState::None => WorkspaceEnrollmentState::None,
+                EnrollmentState::Provisional => WorkspaceEnrollmentState::Provisional,
+                EnrollmentState::Enrolled => WorkspaceEnrollmentState::Enrolled,
+                EnrollmentState::Unenrolled => WorkspaceEnrollmentState::Unenrolled,
+            },
+            source,
+            revision,
+            enrolled_by: enrollment.enrolled_by,
+            enrolled_at: enrollment.enrolled_at,
+            unenrolled_by: enrollment.unenrolled_by,
+            unenrolled_at: enrollment.unenrolled_at,
+        },
+    }
+}
+
+/// The enrollment section of `ah workspace show`. With a server configured and
+/// a registered identity, the server's answer is fetched and this machine's
+/// record is brought in line with it first, so a revocation made elsewhere
+/// stops this machine trusting the revision. A server that cannot be reached is
+/// reported and the local record shown as it is. A server the checkout's own
+/// configuration names is not asked at all: its answer could enroll any
+/// revision, and asking it would hand it the user's credentials.
+async fn render_enrollment(
+    resolution: &WorkspaceResolution,
+    target: &RestTargetArgs,
+    config: &ConfigResult,
+) -> anyhow::Result<String> {
+    let mut out = String::new();
+    let Some(declaration) = resolution.workspace.config.as_ref() else {
+        let _ = writeln!(out, "Enrollment: none (no .ah-workspace identity)");
+        return Ok(out);
+    };
+    let Some(uid) = declaration.id.as_ref() else {
+        let _ = writeln!(out, "Enrollment: none (no .ah-workspace identity)");
+        return Ok(out);
+    };
+    if !declaration.provisional {
+        if let CatalogTarget::Server(server) = CatalogTarget::resolve(target, config, false)? {
+            let base_url = server.client.base_url();
+            match server.named_by_checkout {
+                Some(scope) => {
+                    let _ = writeln!(
+                        out,
+                        "Server: {base_url} not asked: it is named by the checkout's own \
+                         configuration ({scope} scope); showing this machine's record"
+                    );
+                }
+                None => refresh_from(&server.client, uid, &mut out).await?,
+            }
+        }
+    }
+    let record = enrollment::local_record(uid.as_str()).await?;
+    let _ = writeln!(
+        out,
+        "Enrollment: {}{}",
+        record
+            .as_ref()
+            .map(render_record)
+            .unwrap_or_else(|| "none on this machine".to_string()),
+        if declaration.provisional {
+            " (provisional identity, not yet registered)"
+        } else {
+            ""
+        }
+    );
+    Ok(out)
+}
+
+/// Bring this machine's record of `uid` in line with `server`'s answer.
+async fn refresh_from(
+    server: &RestTarget,
+    uid: &WorkspaceUid,
+    out: &mut String,
+) -> anyhow::Result<()> {
+    match server.rest_client().get_workspace(uid.as_str()).await {
+        Ok(entry) => {
+            enrollment::refresh_from_server_entry(uid.as_str(), &entry, &local_principal()).await?;
+            let _ = writeln!(out, "Server: {} (record refreshed)", server.base_url());
+        }
+        Err(ah_rest_client::RestClientError::ServerError { status, .. })
+            if status == reqwest::StatusCode::NOT_FOUND =>
+        {
+            enrollment::revoke_local_enrollment(uid.as_str(), &local_principal()).await?;
+            let _ = writeln!(
+                out,
+                "Server: {} has no workspace {uid} for your team",
+                server.base_url()
+            );
+        }
+        Err(error) => {
+            let _ = writeln!(
+                out,
+                "Server: {} could not be asked ({error}); showing this machine's record",
+                server.base_url()
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn run_show(
+    name: Option<&str>,
+    cwd: &Path,
+    target: &RestTargetArgs,
+    config: &ConfigResult,
+) -> anyhow::Result<()> {
     let start = name.map(PathBuf::from).unwrap_or_else(|| cwd.to_path_buf());
-    let resolution = WorkspaceResolution::detect(&start).ok_or_else(|| match name {
-        Some(name) => anyhow::anyhow!("Not a workspace: {name}"),
-        None => anyhow::anyhow!(
-            "No workspace detected. Specify a workspace path or run from within one."
-        ),
-    })?;
+    if WorkspaceResolution::resolve(&start, None).is_none() {
+        return Err(match name {
+            Some(name) => anyhow::anyhow!("Not a workspace: {name}"),
+            None => anyhow::anyhow!(
+                "No workspace detected. Specify a workspace path or run from within one."
+            ),
+        });
+    }
+    // The enrollment section refreshes this machine's record first, so the
+    // source section below reports the trust that record now grants.
+    let enrollment_section = match workspace_at(&start) {
+        Ok(resolution) => render_enrollment(&resolution, target, config).await?,
+        Err(_) => String::new(),
+    };
+    let resolution = WorkspaceResolution::detect(&start)
+        .ok_or_else(|| anyhow::anyhow!("No workspace detected at {}", start.display()))?;
     let ws = &resolution.workspace;
 
     print!("{}", render_workspace_source(&resolution));
+    print!("{enrollment_section}");
     println!();
 
     if let Some(ref config) = ws.config {
@@ -214,6 +835,110 @@ async fn run_show(name: Option<&str>, cwd: &Path) -> anyhow::Result<()> {
         println!("Memory files: {memory_count}");
     }
 
+    Ok(())
+}
+
+/// One repository of a workspace, as `ah workspace repos` reports it.
+#[derive(serde::Serialize)]
+struct RepoReport {
+    name: String,
+    path: String,
+    vcs: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    remotes: Vec<RemoteReport>,
+}
+
+#[derive(serde::Serialize)]
+struct RemoteReport {
+    name: String,
+    url: String,
+}
+
+/// The VCS of a repository root, by its marker.
+fn vcs_of(repo: &Path) -> &'static str {
+    for (marker, vcs) in [
+        (".git", "git"),
+        (".hg", "hg"),
+        (".bzr", "bzr"),
+        (".fossil", "fossil"),
+    ] {
+        if repo.join(marker).exists() {
+            return vcs;
+        }
+    }
+    "unknown"
+}
+
+/// Run `git` in `repo` for a report field; a failure is an absent field, not an
+/// error, because one repository without a remote or on a detached HEAD must
+/// not hide the others.
+fn git_field(repo: &Path, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git").arg("-C").arg(repo).args(args).output().ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// `ah workspace repos`: each repository of the workspace with its VCS, current
+/// branch and remotes.
+fn run_repos(path: &Path, format: &OutputFormat) -> anyhow::Result<()> {
+    let ws = workspace::detect_workspace(path)
+        .ok_or_else(|| anyhow::anyhow!("No workspace detected at {}", path.display()))?;
+    let reports: Vec<RepoReport> = workspace::enumerate_repos(&ws.root)
+        .into_iter()
+        .map(|repo| {
+            let vcs = vcs_of(&repo);
+            let (branch, remotes) = if vcs == "git" {
+                let branch = git_field(&repo, &["symbolic-ref", "--short", "-q", "HEAD"])
+                    .filter(|branch| !branch.is_empty());
+                let remotes = git_field(&repo, &["remote"])
+                    .unwrap_or_default()
+                    .lines()
+                    .filter(|name| !name.is_empty())
+                    .map(|name| RemoteReport {
+                        name: name.to_string(),
+                        url: git_field(&repo, &["remote", "get-url", name]).unwrap_or_default(),
+                    })
+                    .collect();
+                (branch, remotes)
+            } else {
+                (None, Vec::new())
+            };
+            let relative = repo.strip_prefix(&ws.root).unwrap_or(&repo);
+            RepoReport {
+                name: repo.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                path: if relative.as_os_str().is_empty() {
+                    ".".to_string()
+                } else {
+                    relative.display().to_string()
+                },
+                vcs,
+                branch,
+                remotes,
+            }
+        })
+        .collect();
+    match format {
+        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&reports)?),
+        OutputFormat::Text => {
+            println!("Workspace: {}", ws.root.display());
+            for repo in &reports {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    repo.path,
+                    repo.vcs,
+                    repo.branch.as_deref().unwrap_or("(detached)"),
+                    repo.remotes
+                        .iter()
+                        .map(|remote| format!("{}={}", remote.name, remote.url))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -466,8 +1191,21 @@ fn merge_legacy_table(
     }
 }
 
+/// `ah workspace create`: place an `.ah-workspace` marker at `path`.
+///
+/// Refused when `path` already has one: overwriting it would discard the
+/// workspace's identity — an enrolled `ws_<ULID>` that tasks, sessions and the
+/// server's catalog refer to — and its configuration-source declaration.
 async fn run_create(path: &Path, name: Option<&str>) -> anyhow::Result<()> {
-    // Ensure directory exists
+    let marker = path.join(workspace::WORKSPACE_MARKER);
+    if marker.symlink_metadata().is_ok() {
+        bail!(
+            "{} already exists; `ah workspace create` does not overwrite a workspace's \
+             declaration (it may carry an enrolled identity). Edit it, or use \
+             `ah workspace enroll` to give the workspace an identity.",
+            marker.display()
+        );
+    }
     std::fs::create_dir_all(path)?;
 
     let config = WorkspaceConfig {
@@ -490,6 +1228,7 @@ async fn run_create(path: &Path, name: Option<&str>) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use ah_workspace_delta::{DeltaConfig, compute_workspace_delta};
+    use config_core::provenance::{Provenance, Scope};
     use std::fs::File;
     use std::io::Write;
     use std::process::Command;
@@ -615,5 +1354,50 @@ mod tests {
             std::fs::read_to_string(target.join("README.md")).expect("read target file"),
             "dirty\n"
         );
+    }
+
+    /// A catalog server named by the checkout's own configuration (the repo
+    /// scopes, or a workspace file nobody enrolled) is recognized as such, so
+    /// enrollment commands refuse it and `ah workspace show` does not ask it;
+    /// a server the user named (flag, user configuration) is not.
+    #[test]
+    fn a_server_named_by_the_checkout_is_recognized() {
+        let config: crate::config::Config =
+            serde_json::from_value(serde_json::json!({"remote-server": "http://repo.example"}))
+                .expect("config");
+        let named_by = |scope: Option<Scope>| {
+            let mut provenance = Provenance::default();
+            if let Some(scope) = scope {
+                provenance.winner.insert("remote-server".to_string(), scope);
+            }
+            checkout_named_server(&RestTargetArgs::default(), &config, &provenance)
+        };
+        assert_eq!(named_by(Some(Scope::Repo)), Some("repo"));
+        assert_eq!(named_by(Some(Scope::RepoUser)), Some("repo-user"));
+        assert_eq!(named_by(Some(Scope::WorkspaceFile)), Some("workspace-file"));
+        assert_eq!(
+            named_by(None),
+            Some("unknown"),
+            "unknown provenance fails closed"
+        );
+        // Controls: the user's own configuration and environment.
+        assert_eq!(named_by(Some(Scope::User)), None);
+        assert_eq!(named_by(Some(Scope::Env)), None);
+        // A workspace file whose loaded revision is the enrolled one is configured.
+        let mut enrolled = Provenance::default();
+        enrolled.winner.insert("remote-server".to_string(), Scope::WorkspaceFile);
+        enrolled.layer_tiers.insert(Scope::WorkspaceFile, ConfigScopeTier::Configured);
+        assert_eq!(
+            checkout_named_server(&RestTargetArgs::default(), &config, &enrolled),
+            None
+        );
+        // An explicit --remote-server overrides whatever the checkout said.
+        let mut repo = Provenance::default();
+        repo.winner.insert("remote-server".to_string(), Scope::Repo);
+        let flag = RestTargetArgs {
+            remote_server: Some("http://mine.example".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(checkout_named_server(&flag, &config, &repo), None);
     }
 }

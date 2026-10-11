@@ -481,6 +481,16 @@ endpoints:
     scenarios: [complete-rest-m18-cli-blackbox-against-server]
   - endpoint: GET /api/v1/workspaces/{id}
     scenarios: [complete-rest-m18-cli-blackbox-against-server]
+  - endpoint: POST /api/v1/workspaces
+    scenarios: [e2e_wa1_catalog_api_create_read_list]
+  - endpoint: PUT /api/v1/workspaces/{id}/enrollment
+    scenarios:
+      [
+        e2e_wa1_enrollment_requires_admin_and_unenroll_revokes,
+        e2e_wa1_offline_enrollment_reconciles_on_registration,
+      ]
+  - endpoint: DELETE /api/v1/workspaces/{id}/enrollment
+    scenarios: [e2e_wa1_enrollment_requires_admin_and_unenroll_revokes]
   - endpoint: POST /api/v1/workspaces/prepare
     scenarios: [prepare_workspace_inplace_returns_remote_handle]
   - endpoint: POST /api/v1/workspaces/cleanup

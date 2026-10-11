@@ -1,34 +1,510 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Workspace management endpoints
+//! Workspace endpoints: the workspace catalog (`specs/Workspace-Repositories.md`
+//! §"Identity"; campaign milestone WA1) and the daemon-only workspace
+//! preparation endpoints.
+//!
+//! # The catalog
+//!
+//! | Endpoint                                   | Needs                                   |
+//! | ------------------------------------------ | --------------------------------------- |
+//! | `GET /api/v1/workspaces`                    | membership of the caller's team         |
+//! | `GET /api/v1/workspaces/{id}`               | membership of the owning team           |
+//! | `POST /api/v1/workspaces`                   | `ManageTeamResources` on the team       |
+//! | `PUT /api/v1/workspaces/{id}/enrollment`    | `AdministerWorkspaces` on the team      |
+//! | `DELETE /api/v1/workspaces/{id}/enrollment` | `AdministerWorkspaces` on the team      |
+//!
+//! Each workspace belongs to exactly one team: the caller's active team
+//! ([`TeamContext`], re-verified against live membership by the tenant
+//! middleware) when it creates or registers the workspace. The caller's team
+//! role is read live, in the same signed org transaction as the statements it
+//! authorizes ([`ah_local_db::team_role_on`]), and checked through the team
+//! permission matrix ([`ah_local_db::team_role_grants`]). A request without an
+//! active team addresses organization-level workspaces, which only an
+//! organization owner or operator may (the same rule every team-scoped
+//! resource follows, see [`AuthenticatedTenantPrincipal`]); a local,
+//! single-user server's requests are that owner.
+//!
+//! Another team's workspace is reported as not found, never as forbidden, so
+//! the catalog does not reveal which identities exist elsewhere. Registering
+//! an identity another team holds is the one exception: the conflict is the
+//! answer the client needs (`ah workspace enroll --new`), and it names no
+//! other team.
 
 use crate::ServerResult;
 use crate::config::DeploymentMode;
 use crate::error::ServerError;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 use ah_core::task_manager_wire::socket_dir;
+use ah_core::workspace::WorkspaceUid;
 use ah_core::workspace_prep::{
     CleanupWorkspaceRequestPayload, HostHandle, PrepareWorkspaceRequestPayload, PreparedWorkspace,
     cleanup_workspace_local, prepare_workspace_local,
 };
-use ah_rest_api_contract::Workspace;
+use ah_local_db::{
+    AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,
+    EnrollmentState, SourceKind, TeamContext, TeamPermission, UnenrollOutcome, WorkspaceCatalog,
+    team_role_grants,
+};
+use ah_rest_api_contract::{
+    CreateWorkspaceRequest, EnrollWorkspaceRequest, Workspace, WorkspaceEnrollment,
+    WorkspaceEnrollmentState, WorkspaceSourceRef,
+};
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
+    http::StatusCode,
 };
 use uuid::Uuid;
 
-/// List workspaces
-pub async fn list_workspaces() -> ServerResult<Json<Vec<Workspace>>> {
-    // Placeholder - return empty list
-    Ok(Json(vec![]))
+/// The longest workspace name the catalog accepts.
+const MAX_NAME_LEN: usize = 200;
+
+/// Who is calling the catalog, and what they may do there.
+struct CatalogCaller {
+    org_id: String,
+    /// The owning team every statement is scoped to; `None` addresses the
+    /// organization-level workspaces.
+    team: Option<String>,
+    /// The principal recorded on an enrollment or its revocation.
+    principal: String,
+    /// `None` for an organization owner/operator addressing organization-level
+    /// workspaces (every permission); otherwise the caller's live team role.
+    team_role: Option<String>,
 }
 
-/// Get workspace details
-pub async fn get_workspace(Path(_workspace_id): Path<String>) -> ServerResult<Json<Workspace>> {
-    // Placeholder - return not found
-    Err(ServerError::BadRequest("Workspace not found".to_string()))
+impl CatalogCaller {
+    /// Resolve the caller inside the signed org transaction `conn`, refusing a
+    /// caller who cannot address the catalog scope at all.
+    async fn resolve(
+        conn: &mut sqlx::AnyConnection,
+        team_ctx: &TeamContext,
+        principal: &AuthenticatedTenantPrincipal,
+    ) -> ServerResult<Self> {
+        let org_id = team_ctx.org_id().as_str().to_string();
+        match team_ctx.team() {
+            Some(team) => {
+                let user = principal.user_id.as_deref().ok_or_else(|| {
+                    ServerError::Forbidden(
+                        "the workspace catalog needs an authenticated user".into(),
+                    )
+                })?;
+                let role = ah_local_db::team_role_on(conn, &org_id, team.as_str(), user)
+                    .await
+                    .map_err(|error| ServerError::Database(error.into()))?
+                    .ok_or_else(|| {
+                        ServerError::Forbidden("not an active member of the selected team".into())
+                    })?;
+                Ok(Self {
+                    org_id,
+                    team: Some(team.as_str().to_string()),
+                    principal: user.to_string(),
+                    team_role: Some(role.as_str().to_string()),
+                })
+            }
+            None if principal.can_access_org_level_resources() => Ok(Self {
+                org_id,
+                team: None,
+                // A local, single-user server may carry no user id: its one
+                // user is the local owner.
+                principal: principal.user_id.clone().unwrap_or_else(|| "local-owner".to_string()),
+                team_role: None,
+            }),
+            None => Err(ServerError::Forbidden(
+                "select a team: organization-level workspaces need an organization owner or \
+                 operator"
+                    .into(),
+            )),
+        }
+    }
+
+    /// Refuse unless the caller holds `permission` on its team.
+    fn require(&self, permission: TeamPermission, action: &str) -> ServerResult<()> {
+        let granted = match &self.team_role {
+            None => true,
+            Some(role) => team_role_grants(role, permission),
+        };
+        if granted {
+            return Ok(());
+        }
+        tracing::warn!(
+            target: "ah_audit",
+            event = "workspace_catalog_denied",
+            org_id = %self.org_id,
+            team_id = ?self.team,
+            user_id = %self.principal,
+            role = ?self.team_role,
+            action,
+            "workspace catalog request refused"
+        );
+        Err(ServerError::Forbidden(match permission {
+            TeamPermission::AdministerWorkspaces => format!(
+                "{action} requires workspace-administration permission on the team (a team \
+                 administrator)"
+            ),
+            _ => format!("{action} is not permitted for this team role"),
+        }))
+    }
+
+    /// Whether `workspace` belongs to the caller's scope.
+    fn owns(&self, workspace: &CatalogWorkspace) -> bool {
+        workspace.team_id == self.team
+    }
+}
+
+fn to_contract(workspace: CatalogWorkspace) -> Workspace {
+    let record = workspace.enrollment;
+    let (source, revision) = match record.source {
+        Some(source) => (
+            Some(WorkspaceSourceRef {
+                kind: source.kind.as_str().to_string(),
+                repository: source.repository,
+                path: source.path,
+            }),
+            source.revision,
+        ),
+        None => (None, None),
+    };
+    Workspace {
+        id: workspace.uid,
+        name: workspace.name,
+        team_id: workspace.team_id,
+        created_at: workspace.created_at,
+        enrollment: WorkspaceEnrollment {
+            state: match record.state {
+                EnrollmentState::None => WorkspaceEnrollmentState::None,
+                EnrollmentState::Provisional => WorkspaceEnrollmentState::Provisional,
+                EnrollmentState::Enrolled => WorkspaceEnrollmentState::Enrolled,
+                EnrollmentState::Unenrolled => WorkspaceEnrollmentState::Unenrolled,
+            },
+            source,
+            revision,
+            enrolled_by: record.enrolled_by,
+            enrolled_at: record.enrolled_at,
+            unenrolled_by: record.unenrolled_by,
+            unenrolled_at: record.unenrolled_at,
+        },
+    }
+}
+
+fn validate_name(name: &str) -> ServerResult<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed != name || name.len() > MAX_NAME_LEN {
+        return Err(ServerError::BadRequest(format!(
+            "a workspace name must be 1-{MAX_NAME_LEN} bytes without surrounding whitespace"
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(ServerError::BadRequest(
+            "a workspace name must not contain control characters".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_uid(raw: &str) -> ServerResult<()> {
+    WorkspaceUid::parse(raw).map(|_| ()).map_err(ServerError::BadRequest)
+}
+
+/// A repository or file path of a workspace source: relative, `/`-separated,
+/// inside the workspace.
+fn validate_relative_path(what: &str, raw: &str) -> ServerResult<()> {
+    let bad = raw.is_empty()
+        || raw.starts_with('/')
+        || raw.contains('\\')
+        || raw.contains('\0')
+        || (raw != "." && raw.split('/').any(|part| matches!(part, "" | "." | "..")));
+    if bad {
+        return Err(ServerError::BadRequest(format!(
+            "the source {what} {raw:?} must be a relative path inside the workspace"
+        )));
+    }
+    Ok(())
+}
+
+/// The source an enrollment request accepts, validated.
+fn accepted_source(request: &EnrollWorkspaceRequest) -> ServerResult<AcceptedSource> {
+    let source = &request.source;
+    let kind = SourceKind::parse(&source.kind).map_err(|_| {
+        ServerError::BadRequest(format!(
+            "unknown workspace source kind {:?} (root, dedicated or db-only)",
+            source.kind
+        ))
+    })?;
+    if let Some(revision) = &request.revision {
+        let full = (revision.len() == 40 || revision.len() == 64)
+            && revision.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !full {
+            return Err(ServerError::BadRequest(format!(
+                "revision {revision:?} is not a full commit id (40 or 64 lowercase hexadecimal \
+                 characters)"
+            )));
+        }
+    }
+    match kind {
+        SourceKind::DbOnly => {
+            if source.repository.is_some() || source.path.is_some() || request.revision.is_some() {
+                return Err(ServerError::BadRequest(
+                    "a db-only source has no repository, path or revision".into(),
+                ));
+            }
+        }
+        SourceKind::Root | SourceKind::Dedicated => {
+            let (Some(repository), Some(path)) = (&source.repository, &source.path) else {
+                return Err(ServerError::BadRequest(format!(
+                    "a {} source names its repository and path",
+                    kind.as_str()
+                )));
+            };
+            validate_relative_path("repository", repository)?;
+            validate_relative_path("path", path)?;
+            if kind == SourceKind::Root && repository != "." {
+                return Err(ServerError::BadRequest(
+                    "the root source's repository is the root checkout, `.`".into(),
+                ));
+            }
+        }
+    }
+    Ok(AcceptedSource {
+        kind,
+        repository: request.source.repository.clone(),
+        path: request.source.path.clone(),
+        revision: request.revision.clone(),
+    })
+}
+
+fn conflict(conflict: CatalogConflict, uid: &str, name: &str) -> ServerError {
+    ServerError::Conflict(match conflict {
+        CatalogConflict::NameTaken => {
+            format!("the team already has a different workspace named {name:?}")
+        }
+        CatalogConflict::IdBoundElsewhere => format!(
+            "workspace id {uid} is registered to another team. It is a different workspace; \
+             enroll this checkout under a new identity with `ah workspace enroll --new`"
+        ),
+    })
+}
+
+/// List the workspaces of the caller's team.
+#[utoipa::path(
+    get,
+    path = "/api/v1/workspaces",
+    responses(
+        (status = 200, description = "The workspaces the caller's team owns", body = [Workspace]),
+        (status = 403, description = "The caller is not a member of the selected team")
+    ),
+    tag = "workspaces"
+)]
+pub async fn list_workspaces(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+) -> ServerResult<Json<Vec<Workspace>>> {
+    let mut tx = state.db.begin_tenant_tx(team_ctx.org_id().as_str()).await?;
+    let caller = CatalogCaller::resolve(tx.as_mut(), &team_ctx, &principal).await?;
+    caller.require(TeamPermission::ViewTeam, "listing workspaces")?;
+    let workspaces =
+        WorkspaceCatalog::list(tx.as_mut(), &caller.org_id, caller.team.as_deref()).await?;
+    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+    Ok(Json(workspaces.into_iter().map(to_contract).collect()))
+}
+
+/// Read one workspace of the caller's team.
+#[utoipa::path(
+    get,
+    path = "/api/v1/workspaces/{id}",
+    params(("id" = String, Path, description = "The workspace identity, `ws_<ULID>`")),
+    responses(
+        (status = 200, description = "The workspace", body = Workspace),
+        (status = 404, description = "No such workspace in the caller's team")
+    ),
+    tag = "workspaces"
+)]
+pub async fn get_workspace(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path(workspace_id): Path<String>,
+) -> ServerResult<Json<Workspace>> {
+    validate_uid(&workspace_id)?;
+    let mut tx = state.db.begin_tenant_tx(team_ctx.org_id().as_str()).await?;
+    let caller = CatalogCaller::resolve(tx.as_mut(), &team_ctx, &principal).await?;
+    caller.require(TeamPermission::ViewTeam, "reading a workspace")?;
+    let workspace = WorkspaceCatalog::get(tx.as_mut(), &caller.org_id, &workspace_id)
+        .await?
+        .filter(|workspace| caller.owns(workspace))
+        .ok_or_else(|| ServerError::NotFound(format!("workspace {workspace_id} not found")))?;
+    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+    Ok(Json(to_contract(workspace)))
+}
+
+/// Create an unenrolled workspace owned by the caller's team.
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces",
+    request_body = CreateWorkspaceRequest,
+    responses(
+        (status = 201, description = "The new workspace", body = Workspace),
+        (status = 403, description = "The caller may not create workspaces for the team"),
+        (status = 409, description = "The team already has a workspace with this name")
+    ),
+    tag = "workspaces"
+)]
+pub async fn create_workspace(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Json(request): Json<CreateWorkspaceRequest>,
+) -> ServerResult<(StatusCode, Json<Workspace>)> {
+    validate_name(&request.name)?;
+    let mut tx = state.db.begin_tenant_tx(team_ctx.org_id().as_str()).await?;
+    let caller = CatalogCaller::resolve(tx.as_mut(), &team_ctx, &principal).await?;
+    caller.require(TeamPermission::ManageTeamResources, "creating a workspace")?;
+    let uid = WorkspaceUid::generate();
+    let outcome = WorkspaceCatalog::create(
+        tx.as_mut(),
+        &caller.org_id,
+        caller.team.as_deref(),
+        uid.as_str(),
+        &request.name,
+    )
+    .await?;
+    let workspace = match outcome {
+        CreateOutcome::Created(workspace) => *workspace,
+        CreateOutcome::Conflict(kind) => return Err(conflict(kind, uid.as_str(), &request.name)),
+    };
+    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+    Ok((StatusCode::CREATED, Json(to_contract(workspace))))
+}
+
+/// Enroll a workspace for the caller's team, registering its identity when the
+/// catalog does not have it yet.
+#[utoipa::path(
+    put,
+    path = "/api/v1/workspaces/{id}/enrollment",
+    params(("id" = String, Path, description = "The workspace identity, `ws_<ULID>`")),
+    request_body = EnrollWorkspaceRequest,
+    responses(
+        (status = 200, description = "The enrolled workspace", body = Workspace),
+        (status = 400, description = "An invalid identity, name, source or revision"),
+        (status = 403, description = "The caller lacks workspace-administration permission"),
+        (status = 409, description = "The identity belongs to another team, or the name is taken")
+    ),
+    tag = "workspaces"
+)]
+pub async fn enroll_workspace(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path(workspace_id): Path<String>,
+    Json(request): Json<EnrollWorkspaceRequest>,
+) -> ServerResult<Json<Workspace>> {
+    validate_uid(&workspace_id)?;
+    validate_name(&request.name)?;
+    let source = accepted_source(&request)?;
+    let mut tx = state.db.begin_tenant_tx(team_ctx.org_id().as_str()).await?;
+    let caller = CatalogCaller::resolve(tx.as_mut(), &team_ctx, &principal).await?;
+    caller.require(
+        TeamPermission::AdministerWorkspaces,
+        "enrolling a workspace",
+    )?;
+    let outcome = WorkspaceCatalog::enroll(
+        tx.as_mut(),
+        &caller.org_id,
+        caller.team.as_deref(),
+        &workspace_id,
+        Enrollment {
+            name: &request.name,
+            source: &source,
+            principal: &caller.principal,
+            state: EnrollmentState::Enrolled,
+        },
+    )
+    .await?;
+    let workspace = match outcome {
+        EnrollOutcome::Enrolled { workspace, created } => {
+            tracing::info!(
+                target: "ah_audit",
+                event = "workspace_enrolled",
+                org_id = %caller.org_id,
+                team_id = ?caller.team,
+                user_id = %caller.principal,
+                workspace_id = %workspace_id,
+                registered = created,
+                revision = ?source.revision,
+                "workspace enrolled"
+            );
+            *workspace
+        }
+        EnrollOutcome::Conflict(kind) => {
+            return Err(conflict(kind, &workspace_id, &request.name));
+        }
+    };
+    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+    Ok(Json(to_contract(workspace)))
+}
+
+/// Revoke a workspace's enrollment. The workspace, and every task and session
+/// that references it, remain.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/workspaces/{id}/enrollment",
+    params(("id" = String, Path, description = "The workspace identity, `ws_<ULID>`")),
+    responses(
+        (status = 200, description = "The workspace, unenrolled", body = Workspace),
+        (status = 403, description = "The caller lacks workspace-administration permission"),
+        (status = 404, description = "No such workspace in the caller's team"),
+        (status = 409, description = "The workspace is not enrolled")
+    ),
+    tag = "workspaces"
+)]
+pub async fn unenroll_workspace(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path(workspace_id): Path<String>,
+) -> ServerResult<Json<Workspace>> {
+    validate_uid(&workspace_id)?;
+    let mut tx = state.db.begin_tenant_tx(team_ctx.org_id().as_str()).await?;
+    let caller = CatalogCaller::resolve(tx.as_mut(), &team_ctx, &principal).await?;
+    caller.require(
+        TeamPermission::AdministerWorkspaces,
+        "unenrolling a workspace",
+    )?;
+    let not_found = || ServerError::NotFound(format!("workspace {workspace_id} not found"));
+    let existing = WorkspaceCatalog::get(tx.as_mut(), &caller.org_id, &workspace_id)
+        .await?
+        .filter(|workspace| caller.owns(workspace))
+        .ok_or_else(not_found)?;
+    let workspace = match WorkspaceCatalog::unenroll(
+        tx.as_mut(),
+        &caller.org_id,
+        &existing.uid,
+        &caller.principal,
+    )
+    .await?
+    {
+        UnenrollOutcome::Unenrolled(workspace) => *workspace,
+        UnenrollOutcome::NotEnrolled(_) => {
+            return Err(ServerError::Conflict(format!(
+                "workspace {workspace_id} is not enrolled"
+            )));
+        }
+        UnenrollOutcome::NotFound => return Err(not_found()),
+    };
+    tracing::info!(
+        target: "ah_audit",
+        event = "workspace_unenrolled",
+        org_id = %caller.org_id,
+        team_id = ?caller.team,
+        user_id = %caller.principal,
+        workspace_id = %workspace_id,
+        "workspace enrollment revoked"
+    );
+    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+    Ok(Json(to_contract(workspace)))
 }
 
 /// Prepare a writable workspace on this REST server's executor side.
@@ -133,6 +609,96 @@ mod tests {
     use super::*;
     use ah_core::WorkingCopyMode;
     use ah_core::task_manager::StartingPoint;
+
+    fn enroll_request(
+        kind: &str,
+        repository: Option<&str>,
+        path: Option<&str>,
+        revision: Option<&str>,
+    ) -> EnrollWorkspaceRequest {
+        EnrollWorkspaceRequest {
+            name: "ws".to_string(),
+            source: WorkspaceSourceRef {
+                kind: kind.to_string(),
+                repository: repository.map(str::to_string),
+                path: path.map(str::to_string),
+            },
+            revision: revision.map(str::to_string),
+        }
+    }
+
+    /// An enrollment accepts only a source that stays inside the workspace and
+    /// a full commit id: anything else would let the request name a file or a
+    /// revision the trust rule cannot pin.
+    #[test]
+    fn enrollment_source_and_revision_are_validated() {
+        let full = "0123456789abcdef0123456789abcdef01234567";
+        let accepted = [
+            enroll_request(
+                "root",
+                Some("."),
+                Some(".agents/workspace.toml"),
+                Some(full),
+            ),
+            enroll_request("root", Some("."), Some(".agents/workspace.toml"), None),
+            enroll_request(
+                "dedicated",
+                Some("config"),
+                Some("agents/ws.toml"),
+                Some(full),
+            ),
+            enroll_request("db-only", None, None, None),
+        ];
+        for request in &accepted {
+            assert!(accepted_source(request).is_ok(), "{request:?}");
+        }
+        let refused = [
+            enroll_request(
+                "root",
+                Some("."),
+                Some(".agents/workspace.toml"),
+                Some("main"),
+            ),
+            enroll_request(
+                "root",
+                Some("."),
+                Some(".agents/workspace.toml"),
+                Some(&full[..12]),
+            ),
+            enroll_request(
+                "root",
+                Some("member"),
+                Some(".agents/workspace.toml"),
+                Some(full),
+            ),
+            enroll_request("dedicated", Some("../outside"), Some("ws.toml"), Some(full)),
+            enroll_request("dedicated", Some("/abs"), Some("ws.toml"), Some(full)),
+            enroll_request("dedicated", Some("config"), Some("a//b"), Some(full)),
+            enroll_request("dedicated", Some("./config"), Some("ws.toml"), Some(full)),
+            enroll_request("dedicated", Some("config"), Some("a/./b"), Some(full)),
+            enroll_request("dedicated", Some("config"), None, Some(full)),
+            enroll_request("db-only", Some("."), None, None),
+            enroll_request("db-only", None, None, Some(full)),
+            enroll_request("git", Some("."), Some("x"), Some(full)),
+        ];
+        for request in &refused {
+            assert!(
+                accepted_source(request).is_err(),
+                "{request:?} was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_names_and_ids_are_validated() {
+        assert!(validate_name("my-workspace").is_ok());
+        for bad in ["", " padded", "line\nbreak"] {
+            assert!(validate_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_name(&"x".repeat(MAX_NAME_LEN + 1)).is_err());
+        assert!(validate_uid(WorkspaceUid::generate().as_str()).is_ok());
+        assert!(validate_uid("ws_not-a-ulid").is_err());
+    }
 
     #[tokio::test]
     async fn prepare_workspace_inplace_returns_remote_handle() {

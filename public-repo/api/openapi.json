@@ -3574,6 +3574,19 @@
           }
         }
       },
+      "CreateWorkspaceRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/workspaces`: create an unenrolled workspace owned by the\ncaller's team. The server mints its identity.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name, unique within the caller's team."
+          }
+        }
+      },
       "DeleteAgentHarborFsBranchResponse": {
         "type": "object",
         "description": "Response for `DELETE /api/v1/branches/{id}`.",
@@ -4257,6 +4270,31 @@
           "totp",
           "email_channel"
         ]
+      },
+      "EnrollWorkspaceRequest": {
+        "type": "object",
+        "description": "`PUT /api/v1/workspaces/{id}/enrollment`: enroll workspace `id` for the\ncaller's team, registering the identity when the catalog does not have it\n(an offline enrollment's provisional ID is adopted unchanged).\n\nRequires workspace-administration permission on the team. An identity\nanother team holds is refused with `409 Conflict`; the client enrolls a new\nidentity instead (`ah workspace enroll --new`).",
+        "required": [
+          "name",
+          "source"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The name a newly registered identity gets. An existing workspace keeps\nits name."
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The accepted revision of that source: a full 40- or 64-hex commit id.\nAbsent when the source has no committed workspace file, and always for a\n`db-only` source."
+          },
+          "source": {
+            "$ref": "#/components/schemas/WorkspaceSourceRef",
+            "description": "The configuration source the enrollment accepts."
+          }
+        }
       },
       "Entrypoint": {
         "type": "object",
@@ -16256,43 +16294,36 @@
       },
       "Workspace": {
         "type": "object",
-        "description": "Workspace summary",
+        "description": "A workspace in the catalog (`specs/Workspace-Repositories.md` \"Identity\").\n\nEach workspace belongs to exactly one team (`teamId`; absent for an\norganization-level workspace, which is what every workspace of a local,\nsingle-user server is). Its name is unique within that team; its `id` is\nunique everywhere.",
         "required": [
           "id",
-          "status",
-          "executorId",
-          "age",
-          "lastActivity",
-          "taskHistory"
+          "name",
+          "createdAt",
+          "enrollment"
         ],
         "properties": {
-          "age": {
-            "type": "string"
+          "createdAt": {
+            "type": "string",
+            "description": "When the workspace entered the catalog."
           },
-          "executorId": {
-            "type": "string"
+          "enrollment": {
+            "$ref": "#/components/schemas/WorkspaceEnrollment",
+            "description": "The workspace's enrollment."
           },
           "id": {
-            "type": "string"
-          },
-          "lastActivity": {
             "type": "string",
-            "format": "date-time"
+            "description": "The workspace identity: `ws_` followed by a ULID. Opaque; it never\nchanges when a checkout moves or its membership changes."
           },
-          "status": {
-            "type": "string"
+          "name": {
+            "type": "string",
+            "description": "Human-readable name, unique within the owning team."
           },
-          "storageUsed": {
+          "teamId": {
             "type": [
               "string",
               "null"
-            ]
-          },
-          "taskHistory": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
+            ],
+            "description": "The owning team, or absent for an organization-level workspace."
           }
         }
       },
@@ -16307,6 +16338,72 @@
             }
           }
         }
+      },
+      "WorkspaceEnrollment": {
+        "type": "object",
+        "description": "A workspace's enrollment record.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "enrolledAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enrolledBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The principal that enrolled the workspace."
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The accepted revision: a full commit id. Absent when the source had no\ncommitted workspace file (always, for a `db-only` source)."
+          },
+          "source": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkspaceSourceRef",
+                "description": "The accepted source. Kept after unenrollment, as history."
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/WorkspaceEnrollmentState"
+          },
+          "unenrolledAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "unenrolledBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The principal that revoked the enrollment."
+          }
+        }
+      },
+      "WorkspaceEnrollmentState": {
+        "type": "string",
+        "description": "How far a workspace's enrollment has come.",
+        "enum": [
+          "none",
+          "provisional",
+          "enrolled",
+          "unenrolled"
+        ]
       },
       "WorkspaceInfo": {
         "type": "object",
@@ -16356,6 +16453,33 @@
           "admin",
           "owner"
         ]
+      },
+      "WorkspaceSourceRef": {
+        "type": "object",
+        "description": "A workspace's configuration source, as an enrollment accepted it\n(`specs/Workspace-Repositories.md` \"Configuration source and precedence\").",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "`root`, `dedicated` or `db-only`."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The workspace file, relative to that repository. Absent for a\n`db-only` source."
+          },
+          "repository": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The repository holding the workspace file, relative to the workspace\nroot (`.` for the root checkout). Absent for a `db-only` source."
+          }
+        }
       },
       "WorkspaceStatus": {
         "type": "string",

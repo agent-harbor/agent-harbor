@@ -155,7 +155,7 @@ const LOOP_MODES_AMP_SELECTOR: &str = "package(loop-modes-e2e) & test(/_amp$/)";
 const LOOP_MODES_GROUP: &str = "loop-modes-e2e";
 const SHARED_PGCRYPTO_AUTHORITY_GROUP: &str = "shared-pgcrypto-authority";
 const SHARED_PGCRYPTO_AUTHORITY_ROOT_SELECTORS: &[&str] = &[
-    "package(ah-cli) & binary(executor_gateway_org_lease)",
+    "package(ah-cli) & binary(/^(executor_gateway_org_lease|wa1_workspace_catalog_e2e)$/)",
     "package(ah-m16-redteam-check) & binary(m16_redteam)",
     "package(ah-rest-server) & binary(/^(draft_store_request_role_pg|hosted_boot_pg|hosted_rls_boot)$/)",
 ];
@@ -239,6 +239,12 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         nextest_target: "ah-cli::executor_gateway_org_lease",
     },
     PgcryptoMutationTarget {
+        source: "crates/ah-cli/tests/wa1_workspace_catalog_e2e.rs",
+        package: "ah-cli",
+        cargo_target_args: &["--test", "wa1_workspace_catalog_e2e"],
+        nextest_target: "ah-cli::wa1_workspace_catalog_e2e",
+    },
+    PgcryptoMutationTarget {
         source: "crates/ah-m16-redteam-check/tests/m16_redteam.rs",
         package: "ah-m16-redteam-check",
         cargo_target_args: &["--test", "m16_redteam"],
@@ -275,6 +281,14 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         // execute inside that binary's process, so it shares that binary's
         // singleton grouping and target selection.
         source: "crates/ah-rest-server/tests/support/session_effect_namespaces.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "hosted_rls_boot"],
+        nextest_target: "ah-rest-server::hosted_rls_boot",
+    },
+    PgcryptoMutationTarget {
+        // Support module with no nextest target of its own, like the one
+        // above: hosted_rls_boot is its sole includer.
+        source: "crates/ah-rest-server/tests/support/task_operations_signed_request.rs",
         package: "ah-rest-server",
         cargo_target_args: &["--test", "hosted_rls_boot"],
         nextest_target: "ah-rest-server::hosted_rls_boot",

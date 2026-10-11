@@ -68,6 +68,8 @@ import type {
   CreateOrgRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
+  CatalogWorkspace,
+  EnrollWorkspaceRequest,
   DeleteOrgConfirmation,
   DeleteSnapshotResponse,
   DeleteAgentHarborFsBranchResponse,
@@ -250,7 +252,6 @@ import type {
   MemorySearchResult,
   SearchResponse,
   Workspace,
-  WorkspaceDetail,
   ManagerNotification,
   NotificationListResponse,
   NotificationChannel,
@@ -3074,34 +3075,62 @@ export class ApiClient {
   // ===========================================================================
 
   /**
-   * Lists all workspaces registered with the server.
+   * Lists the workspace catalog of the caller's team (`GET /api/v1/workspaces`).
    *
-   * @returns Array of workspaces
+   * @returns The team's catalog workspaces with their enrollments
    */
-  async listWorkspaces(): Promise<Workspace[]> {
+  async listWorkspaces(): Promise<CatalogWorkspace[]> {
     return this.request('/workspaces');
   }
 
   /**
-   * Gets detailed information about a specific workspace.
+   * Reads one workspace of the caller's team (`GET /api/v1/workspaces/{id}`).
    *
-   * @param id - Workspace ID
-   * @returns Workspace details including repository list
+   * @param id - Workspace identity (`ws_<ULID>`)
+   * @returns The workspace with its enrollment
    */
-  async getWorkspace(id: string): Promise<WorkspaceDetail> {
-    return this.request(`/workspaces/${id}`);
+  async getWorkspace(id: string): Promise<CatalogWorkspace> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}`);
   }
 
   /**
-   * Creates a new workspace.
+   * Creates an unenrolled workspace owned by the caller's team
+   * (`POST /api/v1/workspaces`); the server mints its identity.
    *
    * @param data - Workspace creation request data
-   * @returns Created workspace details
+   * @returns The new workspace
    */
-  async createWorkspace(data: CreateWorkspaceRequest): Promise<Workspace> {
+  async createWorkspace(data: CreateWorkspaceRequest): Promise<CatalogWorkspace> {
     return this.request('/workspaces', {
       method: 'POST',
       body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Enrolls a workspace for the caller's team, registering its identity when
+   * the catalog does not have it. Requires workspace-administration permission.
+   *
+   * @param id - Workspace identity (`ws_<ULID>`)
+   * @param data - The accepted source and revision
+   * @returns The enrolled workspace
+   */
+  async enrollWorkspace(id: string, data: EnrollWorkspaceRequest): Promise<CatalogWorkspace> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/enrollment`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Revokes a workspace's enrollment; the workspace and its history remain.
+   *
+   * @param id - Workspace identity (`ws_<ULID>`)
+   * @returns The unenrolled workspace
+   */
+  async unenrollWorkspace(id: string): Promise<CatalogWorkspace> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/enrollment`, {
+      method: 'DELETE',
     });
   }
 

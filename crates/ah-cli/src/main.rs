@@ -806,7 +806,7 @@ async fn run() -> Result<()> {
         }
         Some(Commands::Workspace(ref args)) => {
             let cwd = std::env::current_dir()?;
-            ah_cli::workspace_cmd::run(args, &cwd).await
+            ah_cli::workspace_cmd::run(args, &cwd, &config_result).await
         }
         Some(Commands::Desktop(ref desktop_args)) => match desktop_args.subcommand {
             ah_cli::use_cmd::desktop::DesktopCommands::Session(ref args) => {
