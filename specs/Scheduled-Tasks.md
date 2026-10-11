@@ -1,7 +1,7 @@
 ---
 title: Scheduled Tasks
 status: Draft
-last_updated: 2026-06-09
+last_updated: 2026-10-11
 ---
 
 # Scheduled Tasks
@@ -51,9 +51,8 @@ the operator's primary workspace, with no AMPA adapters involved.
   by power users.
 - **Cron-syntax-compatible.** Anyone who has used `crontab`, GitHub
   Actions, or Kubernetes CronJobs can paste their existing schedule
-  expression and have it work. The same parser also accepts ISO 8601
-  durations (`PT2H`, `PT30M`) for interval triggers and an
-  RRULE-shape subset for richer recurrence.
+  expression and have it work. Interval triggers carry a fixed period
+  in seconds, and an RRULE-shape subset covers richer recurrence.
 - **Timezone-aware.** Schedules default to UTC; an IANA timezone
   string (`Europe/Berlin`) shifts the wall-clock interpretation.
   Daylight-savings transitions are explicit (skip / repeat / take
@@ -67,8 +66,9 @@ the operator's primary workspace, with no AMPA adapters involved.
   (bounded by a window) or are simply skipped.
 - **Observability.** Every scheduled run produces a row in
   `scheduled_task_runs` linking back to the actual task / session ID
-  in the regular task store, so the WebUI / TUI / CLI tooling that
-  exists for tasks just works.
+  (`target_task_id` / `target_session_id`) in the regular task
+  store, so the WebUI / TUI / CLI tooling that exists for tasks just
+  works.
 
 ## Non-Goals
 
@@ -100,13 +100,13 @@ the operator's primary workspace, with no AMPA adapters involved.
 | Existing system                                                                 | How Scheduled Tasks use it                                                                                                                                                                                                                                                     |
 | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | [CLI § ah task create](CLI.md#ah-task-create)                                   | A `task` target's payload carries the same field shape that `ah task create` accepts on the command line. The scheduler posts it to the equivalent REST endpoint on fire.                                                                                                      |
-| [REST § POST /api/v1/tasks](REST-Service/API.md)                                | Every scheduled run posts to the regular task-creation endpoint. The returned `task_id` is recorded on the run row.                                                                                                                                                            |
+| [REST § POST /api/v1/tasks](REST-Service/API.md)                                | Every scheduled run posts to the regular task-creation endpoint. The returned task id is recorded on the run row as `target_task_id`.                                                                                                                                          |
 | [Delegated-Agent-Layer](Delegated-Agent-Layer.md)                               | A scheduled task's `delegated_agent_inbound` target names an `agent_id` to make its run go through a delegated-agent session (workspace template, tool allowlist, draft approval). The Delegated Agent owns content + scope; the Scheduled Task owns the cadence + the prompt. |
 | [Manager-Agent](Manager-Agent.md)                                               | Owns scheduled tasks (CRUD via REST + manager-tool surface). Authors schedule specs conversationally.                                                                                                                                                                          |
 | [Notification-Routing](Notification-Routing.md)                                 | Schedule-misfire alerts, "scheduled task is stuck" notifications, and run-failure reports publish through Notification Routing.                                                                                                                                                |
 | [Sandbox-Profiles](Sandbox-Profiles.md), [Workspaces](Workspaces.md)            | The launched task uses the regular sandbox + workspace primitives. The Scheduled Task only stores references / overrides.                                                                                                                                                      |
-| [Executor-Enrollment § 6.8](Executor-Enrollment.md#68-capability-advertisement) | When a run fires, executor placement uses the same matcher. If no executor matches the task's `required_executor_features`, the run is recorded as failed with the structured `NoMatchingExecutor` reason.                                                                     |
-| [Configuration](Configuration.md)                                               | Schedule-related defaults (default timezone, default jitter cap, default history retention) live in the standard layered config.                                                                                                                                               |
+| [Executor-Enrollment § 6.8](Executor-Enrollment.md#68-capability-advertisement) | When a run fires, executor placement uses the same matcher. If no executor matches the task's `requires` features, the run is recorded as failed with the structured `NoMatchingExecutor` reason.                                                                              |
+| [Configuration](Configuration.md)                                               | Planned: schedule-related defaults (default timezone, jitter cap, misfire lateness threshold) in the standard layered config. No `scheduled_tasks.*` key exists today; the lateness threshold is fixed at 300 s and no jitter cap is enforced.                                 |
 | [Long-Horizon-Task-Execution](Long-Horizon-Task-Execution.md)                   | A scheduled run that itself spawns a long-horizon manager-agent task uses Long-Horizon machinery downstream unchanged.                                                                                                                                                         |
 
 ## Architecture
@@ -125,31 +125,35 @@ the operator's primary workspace, with no AMPA adapters involved.
 ┌─────────────────────────────────────────────────────────────────────┐
 │  Scheduled Task Configuration (DB)                                   │
 │                                                                       │
-│   schedule:  cron | interval | rrule + timezone + jitter             │
+│   schedule:  cron | interval | r_rule + timezone + jitter            │
 │   target: task payload | delegated-agent inbound                     │
 │   concurrency_policy: Allow | Forbid | Replace                       │
-│   misfire_policy: RunOnce | RunAll (catch_up_window_secs)            │
-│   history retention: max_completed_runs, max_failed_runs             │
-│   paused: bool                                                       │
+│   misfire_policy: run_once | run_all { catch_up_window_secs }        │
+│   history_retention: max_runs, max_age_days                          │
+│   status: Enabled | Paused | Disabled  (+ paused_until)              │
 └────────────────────────────┬────────────────────────────────────────┘
                              │
                              ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │  Scheduler Runtime  (background tokio task per AH host)              │
 │                                                                       │
-│   - Loads enabled scheduled-task rows.                                │
-│   - Computes next_fire_at per schedule + timezone + jitter.           │
-│   - Sleeps until next_fire_at.                                        │
+│   - Polls due rows (status = Enabled, next_fire_at <= now).           │
+│   - Sleeps until the earliest next_fire_at, the poll interval,        │
+│     or a wakeup signal.                                               │
 │   - On fire:                                                          │
 │      a. Apply concurrency_policy against in-flight runs.              │
-│      b. Insert scheduled_task_runs row (state = Provisioning).        │
-│      c. POST /api/v1/tasks with the task payload → returns task_id.   │
-│      d. Update run row with task_id (state = Running).                │
+│      b. Insert scheduled_task_runs row (state = Pending).             │
+│      c. Flip the run row to Running; dispatch the target             │
+│         (POST /api/v1/tasks for a task payload).                      │
+│      d. Write Succeeded + target_task_id / target_session_id,        │
+│         or Failed + error / failure_reason.                           │
 │      e. Recompute next_fire_at; sleep.                                │
-│   - On host startup:                                                  │
-│      a. Per row, evaluate misfire_policy against missed window.       │
-│      b. RunOnce: fire immediately once if any missed, then resume.   │
-│      c. RunAll: enqueue up to ceil(missed / interval) catch-up fires. │
+│   - On Runner startup:                                                │
+│      a. Per row, evaluate misfire_policy against missed fires.        │
+│      b. run_once: dispatch the most recent missed fire; record older │
+│         missed fires as Skipped(Misfire).                             │
+│      c. run_all: dispatch every missed fire inside                    │
+│         catch_up_window_secs; record older ones as Skipped(Misfire). │
 └────────────────────────────┬────────────────────────────────────────┘
                              │
        ┌─────────────────────┼─────────────────────┐
@@ -165,33 +169,42 @@ the operator's primary workspace, with no AMPA adapters involved.
 
 ### Schedule spec format
 
-A `ScheduleSpec` carries one of three variants plus shared
-timezone / jitter / concurrency fields:
+A `ScheduleSpec` (`crates/ah-domain-types/src/scheduled_task.rs`)
+carries one of three trigger variants plus shared timezone / jitter
+fields. The trigger is internally tagged with a snake_case `kind`, so
+`RRule` serializes as `"kind": "r_rule"`:
 
 ```rust
 pub struct ScheduleSpec {
-    /// One of: Cron, Interval, RRule, or NaturalLanguageOnly (manager-agent placeholder).
     pub trigger: ScheduleTrigger,
-    /// IANA timezone name; defaults to "UTC".
+    /// IANA timezone name; defaults to "UTC" when absent.
+    #[serde(default = "default_tz")]
     pub timezone: String,
-    /// Optional random offset, capped (e.g. 0..=600 seconds).
+    /// Deterministic per-fire offset in [-jitter_secs/2, +jitter_secs/2];
+    /// 0 (the default) disables jitter.
+    #[serde(default)]
     pub jitter_secs: u32,
     /// Optional natural-language description authored by the operator or manager agent.
-    /// Stored verbatim for display + manager-agent round-tripping.
+    /// Stored verbatim for display + manager-agent round-tripping; never consulted
+    /// for fire computation.
+    #[serde(default)]
     pub natural_language_hint: Option<String>,
 }
 
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScheduleTrigger {
-    /// 5-field POSIX cron, with the 6th-field (seconds) extension OFF
-    /// (matching GitHub Actions / Kubernetes CronJobs). Optional 7th field
-    /// (year) tolerated for Quartz compatibility.
+    /// `"kind": "cron"`. 5-field POSIX cron (+ `@yearly`, `@daily`, ... aliases),
+    /// with the seconds field OFF (matching GitHub Actions / Kubernetes CronJobs).
+    /// A trailing Quartz-style year field is tolerated and dropped.
     Cron { expression: String },
 
-    /// ISO 8601 duration (e.g. "PT2H", "PT30M", "P1D").
-    Interval { iso8601_duration: String, anchor: Option<DateTime<Utc>> },
+    /// `"kind": "interval"`. A fixed period in seconds; `anchor_at` pins the
+    /// cadence to a specific instant (`None` = epoch-aligned).
+    Interval { every_secs: u64, anchor_at: Option<DateTime<Utc>> },
 
-    /// RFC 5545 RRULE subset (FREQ + INTERVAL + BYDAY + BYHOUR + BYMINUTE + UNTIL + COUNT).
-    RRule { rrule: String },
+    /// `"kind": "r_rule"`. RFC 5545 RRULE subset (FREQ + INTERVAL + BYDAY + BYHOUR +
+    /// BYMINUTE + BYMONTH + BYMONTHDAY + UNTIL + COUNT).
+    RRule { rule: String },
 }
 ```
 
@@ -200,31 +213,31 @@ Worked examples:
 ```yaml
 # Every hour, at minute 0 (cron)
 trigger:
-  Cron:
-    expression: '0 * * * *'
+  kind: cron
+  expression: '0 * * * *'
 timezone: 'UTC'
 jitter_secs: 30
 
 # Every weekday at 9:15 AM Berlin time
 trigger:
-  Cron:
-    expression: '15 9 * * 1-5'
+  kind: cron
+  expression: '15 9 * * 1-5'
 timezone: 'Europe/Berlin'
 jitter_secs: 0
 natural_language_hint: 'every weekday at 9:15am Berlin time'
 
-# Every two hours, anchored to a specific epoch start
+# Every two hours, anchored to a specific start instant
 trigger:
-  Interval:
-    iso8601_duration: 'PT2H'
-    anchor: '2026-01-01T00:00:00Z'
+  kind: interval
+  every_secs: 7200
+  anchor_at: '2026-01-01T00:00:00Z'
 timezone: 'UTC'
 jitter_secs: 120
 
 # RFC 5545 RRULE: first Monday of every month at 09:00 Europe/London
 trigger:
-  RRule:
-    rrule: 'FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0'
+  kind: r_rule
+  rule: 'FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0'
 timezone: 'Europe/London'
 ```
 
@@ -236,46 +249,54 @@ timezone: 'Europe/London'
 - The day-of-month / day-of-week pair follows POSIX "OR" semantics
   (a match in either field qualifies), matching common cron
   implementations. Operators who need AND semantics use RRULE.
-- Predefined aliases: `@yearly`, `@monthly`, `@weekly`, `@daily`,
-  `@hourly` are accepted (mapping to canonical expressions). The
-  alias `@reboot` is **explicitly rejected** because it has no
-  defined meaning in the AH scheduler (the scheduler runs whenever
-  the host is up).
-- The 6th seconds field (Quartz / `cron` rust crate) is **rejected**
-  — Scheduled Tasks operate at one-minute precision per the
-  non-goals.
+- Predefined aliases: `@yearly`, `@annually`, `@monthly`, `@weekly`,
+  `@daily`, `@midnight`, `@hourly` are accepted (mapping to
+  canonical expressions). The alias `@reboot` is **explicitly
+  rejected** because it has no defined meaning in the AH scheduler
+  (the scheduler runs whenever the host is up).
+- A 6th field that looks like a year (Quartz) is tolerated: it is
+  dropped with a warning.
+- The seconds field (Quartz / `cron` rust crate) is **rejected** in
+  both the 6-field and the 7-field form — Scheduled Tasks operate at
+  one-minute precision per the non-goals.
 
 #### Interval syntax
 
-- ISO 8601 duration. Implementation parses `PT*H*M*S` plus
-  day-level forms (`P1D`, `P7D`).
-- Without `anchor`, the first fire occurs `iso8601_duration` after the
-  scheduled-task row's `created_at` (rounded up to the next minute).
-- With `anchor`, fires occur at `anchor + N * iso8601_duration` for
-  the smallest `N` placing the time at-or-after `now()`.
+- The wire form is `every_secs`, a positive number of seconds
+  (`0` is rejected when fires are computed). ISO 8601 durations are
+  not accepted on the wire; the natural-language parser
+  (`"every 2 hours"`) produces `every_secs`.
+- Without `anchor_at`, fires occur at the multiples of `every_secs`
+  since the Unix epoch; the next fire is the first multiple strictly
+  after the cursor.
+- With `anchor_at`, fires occur at `anchor_at + N * every_secs` for
+  the smallest `N >= 0` placing the time strictly after the cursor
+  (`anchor_at` itself when it is still in the future).
 
 #### RRULE syntax (subset)
 
 The accepted RRULE subset matches what Temporal / Prefect / Apache
-Airflow expose as portable recurrence rules:
+Airflow expose as portable recurrence rules. The `rule` string may
+include or omit a leading `RRULE:` prefix.
 
 - `FREQ` ∈ {`MINUTELY`, `HOURLY`, `DAILY`, `WEEKLY`, `MONTHLY`,
   `YEARLY`}.
 - `INTERVAL` (integer, default 1).
 - `BYDAY` (e.g. `MO,TU,WE,TH,FR` or `1MO` for "first Monday").
 - `BYHOUR`, `BYMINUTE`, `BYMONTH`, `BYMONTHDAY`.
-- `UNTIL` (inclusive end) or `COUNT` (number of fires; once reached
-  the scheduled task auto-pauses).
+- `UNTIL` (inclusive end) or `COUNT` (number of fires). Once the
+  rule is exhausted, `next_fire_at` becomes `NULL` and the task stops
+  firing; its `status` is unchanged.
 - `BYSECOND` is **rejected**.
 
 ### Timezone semantics
 
 - `timezone` is an IANA name. The host loads it via the standard
   `chrono-tz` table.
-- For `Cron` and `RRule` triggers, the wall-clock fields are
+- For `cron` and `r_rule` triggers, the wall-clock fields are
   interpreted in the configured timezone. The runtime converts the
   candidate fire to UTC for sleeping.
-- For `Interval`, the duration is timezone-agnostic; `anchor` is
+- For `interval`, the period is timezone-agnostic; `anchor_at` is
   always UTC.
 - **DST handling:**
   - Spring-forward (the wall clock skips an hour): a schedule that
@@ -288,9 +309,10 @@ Airflow expose as portable recurrence rules:
 
 ### Jitter
 
-A non-zero `jitter_secs` adds a uniform-random offset in
-`[0, jitter_secs]` to each computed fire time. The seed is the
-scheduled-task ID + fire epoch, so the jittered fire is deterministic
+A non-zero `jitter_secs` adds an offset in
+`[-jitter_secs/2, +jitter_secs/2]` to each computed fire time. The
+offset is a SipHash of the scheduled-task ID + fire epoch, so the
+jittered fire is deterministic
 per (task, base-time) pair (useful for tests and for spreading load
 predictably across a fleet of AH hosts).
 
@@ -308,15 +330,20 @@ pub enum ConcurrencyPolicy {
     /// fire is recorded as a "Skipped(reason=ConcurrencyForbid)" run row.
     /// Equivalent to Kubernetes CronJobs concurrencyPolicy: Forbid.
     Forbid,
-    /// Cancel the in-flight previous run and start the new one. Equivalent to
-    /// Kubernetes CronJobs concurrencyPolicy: Replace.
+    /// Cancel the in-flight previous run and start the new one. The
+    /// superseded run is recorded as "Replaced(reason=ConcurrencyReplace)".
+    /// Equivalent to Kubernetes CronJobs concurrencyPolicy: Replace.
     Replace,
 }
 ```
 
-"In flight" means `state ∈ {Provisioning, Running}`. A `Replace`
-cancellation goes through the normal task-cancel endpoint and is
-recorded.
+The policy serializes as the bare variant name (`"Allow"`, `"Forbid"`,
+`"Replace"`) and is stored that way in the `concurrency_policy`
+column. A create body that omits it gets `"Allow"`.
+
+"In flight" means `state ∈ {Pending, Provisioning, Running}`. A
+`Replace` cancellation goes through the normal task-cancel endpoint
+and is recorded.
 
 ### Misfire policy
 
@@ -324,35 +351,48 @@ When the scheduler comes back online after a host downtime, missed
 fires need a policy:
 
 ```rust
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MisfirePolicy {
-    /// If any fires were missed, run once immediately; subsequent missed fires
-    /// are skipped. Sufficient for most "every hour" cases. Default.
+    /// `{"kind": "run_once"}`. If any fires were missed, run the most recent
+    /// one; older missed fires are recorded as Skipped(Misfire). Sufficient
+    /// for most "every hour" cases. Default.
     RunOnce,
-    /// Catch up missed fires up to `catch_up_window_secs` back.
-    /// Each catch-up fire is recorded as a separate run.
-    RunAll { catch_up_window_secs: u32 },
+    /// `{"kind": "run_all", "catch_up_window_secs": N}`. Catch up every missed
+    /// fire due within `catch_up_window_secs` of now; older missed fires are
+    /// recorded as Skipped(Misfire). Each catch-up fire is a separate run.
+    RunAll { catch_up_window_secs: u64 },
 }
 ```
 
-`catch_up_window_secs` defaults to 21600 (six hours) when
-`RunAll` is selected without an explicit value.
+`catch_up_window_secs` is required when `run_all` is selected. A
+create body that omits `misfire_policy` gets `{"kind": "run_once"}`.
 
 `startingDeadlineSeconds` (Kubernetes CronJobs) is approximated by
 `RunOnce` + a host configuration "if a fire is more than N seconds
 late, treat it as missed and apply the misfire policy". This avoids
 firing a scheduled run "for last Tuesday" because the host happened
-to come back up.
+to come back up. The Runner's threshold
+(`misfire_lateness_threshold_secs`) defaults to 300 seconds, and the
+misfire reconciler runs once, when the Runner starts.
 
 ### History retention
 
 ```rust
+#[derive(Default)]
 pub struct HistoryRetention {
-    /// Default: 100. Older completed rows are pruned at the next reap pass.
-    pub max_completed_runs: u32,
-    /// Default: 100. Older failed rows are pruned at the next reap pass.
-    pub max_failed_runs: u32,
+    /// Keep at most this many of the most recent terminal runs per task.
+    pub max_runs: Option<u32>,
+    /// Delete terminal runs whose `created_at` is older than this many days.
+    pub max_age_days: Option<u32>,
 }
 ```
+
+Both fields are optional, and a create body that omits
+`history_retention` gets `{}` (both `null`). A row is pruned when it
+falls outside either window; the count window ranks every terminal
+run of the task (`Succeeded`, `Failed`, `Cancelled`, `Skipped`,
+`Replaced`) newest-first by `fire_at`. A task with neither field set
+keeps its whole history.
 
 Pruning runs daily. Run rows older than retention are deleted; the
 underlying task records (which the regular task-pipeline owns) are
@@ -391,8 +431,10 @@ pub enum ScheduledTaskSpec {
 ```
 
 A `task` fire records the created task on the run row (`target_task_id`); a
-`delegated_agent_inbound` fire records the session it reached
-(`target_session_id`). The one-off `override_prompt` of
+`delegated_agent_inbound` fire posts
+`{"scope_key": …, "inbound_payload": <inbound_payload_json>, "origin": "scheduled_task"}`
+to `POST /api/v1/delegated-agents/{agent_id}/inbound` and records the session
+it reached (`target_session_id`). The one-off `override_prompt` of
 [`trigger`](#lifecycle-controls) replaces `task_payload_json.prompt`.
 
 ☐ **Planned: `workflow`.** [Extension-owned schedules](#planned-changes-extension-owned-schedules)
@@ -413,28 +455,55 @@ add a third variant, which does not exist in the code yet:
 
 ## REST API surface
 
-All endpoints are tenant-scoped. Authorization: the creator
-(`created_by_ah_user_id`) plus users with the `scheduled_task.admin`
-role can CRUD; `scheduled_task.read` allows list / get / show_runs.
+All endpoints are tenant-scoped: the tenant comes from the request's
+tenant context, and an `org_id` in a request body is ignored. A task
+or run of another tenant answers `404`, the same as an unknown id.
+Role-based authorization (`scheduled_task.admin` to CRUD,
+`scheduled_task.read` for list / get / runs) is not enforced yet.
+
+All field names on this surface are snake_case.
 
 ### Scheduled tasks (CRUD)
 
 ```
-POST   /api/v1/scheduled-tasks                       body: NewScheduledTask
-GET    /api/v1/scheduled-tasks                       ?workspace_id=&paused=&include_disabled=
-GET    /api/v1/scheduled-tasks/{id}
-PATCH  /api/v1/scheduled-tasks/{id}
-DELETE /api/v1/scheduled-tasks/{id}                  soft delete (status=Disabled)
+POST   /api/v1/scheduled-tasks                       body: NewScheduledTask → 201 ScheduledTask
+GET    /api/v1/scheduled-tasks                       ?include_disabled=&paused=&workspace_id=
+                                                     → 200 { "items": [ScheduledTask] }
+GET    /api/v1/scheduled-tasks/{id}                  → 200 ScheduledTask
+PATCH  /api/v1/scheduled-tasks/{id}                  body: partial NewScheduledTask → 200 ScheduledTask
+DELETE /api/v1/scheduled-tasks/{id}                  soft delete (status=Disabled) → 204
 ```
 
+List query parameters:
+
+| Parameter          | Type | Default | Meaning                                                                          |
+| ------------------ | ---- | ------- | -------------------------------------------------------------------------------- |
+| `include_disabled` | bool | `false` | Include soft-deleted (`status = Disabled`) rows.                                 |
+| `paused`           | bool | absent  | `true` returns only `status = Paused` rows; `false` returns only the other rows. |
+| `workspace_id`     | text | absent  | Accepted and ignored: scheduled tasks carry no workspace column yet.             |
+
 `NewScheduledTask` body:
+
+| Field                | Type                                 | Default                |
+| -------------------- | ------------------------------------ | ---------------------- |
+| `name`               | string (unique within the tenant)    | required               |
+| `description`        | string or `null`                     | `null`                 |
+| `schedule`           | `ScheduleSpec`                       | required               |
+| `target`             | `ScheduledTaskSpec`                  | required               |
+| `concurrency_policy` | `"Allow"`, `"Forbid"` or `"Replace"` | `"Allow"`              |
+| `misfire_policy`     | `MisfirePolicy`                      | `{"kind": "run_once"}` |
+| `history_retention`  | `HistoryRetention`                   | `{}`                   |
+| `status`             | `ScheduledTaskStatus`                | `"Enabled"`            |
+| `paused_until`       | RFC 3339 timestamp or `null`         | `null`                 |
+| `timeout_secs`       | integer seconds or `null`            | `null` (no timeout)    |
+| `notify_on_failure`  | bool                                 | `false`                |
 
 ```json
 {
   "name": "marketing-hashtag-hourly",
   "description": "Reply to dev hashtags every hour per marketing AGENTS.md",
   "schedule": {
-    "trigger": { "Cron": { "expression": "0 * * * *" } },
+    "trigger": { "kind": "cron", "expression": "0 * * * *" },
     "timezone": "UTC",
     "jitter_secs": 60,
     "natural_language_hint": "every hour"
@@ -444,76 +513,135 @@ DELETE /api/v1/scheduled-tasks/{id}                  soft delete (status=Disable
     "agent_id": "<da-marketing-id>",
     "scope_key": "hashtag:#dev",
     "inbound_payload_json": {
-      "text": "Review tweets posted in the last hour with the configured hashtag and reply per the marketing AGENTS.md."
+      "body": "Review tweets posted in the last hour with the configured hashtag and reply per the marketing AGENTS.md."
     }
   },
   "concurrency_policy": "Forbid",
-  "misfire_policy": { "RunOnce": {} },
-  "history_retention": { "max_completed_runs": 200, "max_failed_runs": 50 }
+  "misfire_policy": { "kind": "run_once" },
+  "history_retention": { "max_runs": 200, "max_age_days": 30 }
 }
 ```
 
+A duplicate `name` within the tenant answers `409` with
+`"error": "scheduled_task_duplicate_name"`; an unknown `kind` or enum
+value is rejected by the JSON extractor with `422`.
+
+The `ScheduledTask` returned by every endpoint above is the request
+fields plus server-maintained ones:
+
+| Field                       | Type                                  | Meaning                                                           |
+| --------------------------- | ------------------------------------- | ----------------------------------------------------------------- |
+| `id`                        | string (UUIDv7)                       | Allocated on create.                                              |
+| `org_id`                    | string                                | The caller's tenant.                                              |
+| `status`                    | `"Enabled"`, `"Paused"`, `"Disabled"` | `Disabled` is the soft-delete state.                              |
+| `next_fire_at`              | RFC 3339 or `null`                    | Scheduler bookkeeping; `null` when not yet computed or exhausted. |
+| `last_fire_at`              | RFC 3339 or `null`                    | Due time of the most recent fire.                                 |
+| `last_run_state`            | `RunState` or `null`                  | State of the most recent run.                                     |
+| `consecutive_failure_count` | integer                               | Consecutive failing terminal runs.                                |
+| `created_at`, `updated_at`  | RFC 3339                              |                                                                   |
+
 `PATCH` accepts a partial body; fields not present are unchanged.
+For `description`, `paused_until` and `timeout_secs`, an explicit
+`null` clears the stored value.
 
 ### Lifecycle controls
 
 ```
-POST   /api/v1/scheduled-tasks/{id}/pause                body: {}
-POST   /api/v1/scheduled-tasks/{id}/resume               body: {}
-POST   /api/v1/scheduled-tasks/{id}/trigger              body: { "override_prompt"?, "labels"? }
+POST   /api/v1/scheduled-tasks/{id}/pause                no body → 200 ScheduledTask
+POST   /api/v1/scheduled-tasks/{id}/resume               no body → 200 ScheduledTask
+POST   /api/v1/scheduled-tasks/{id}/trigger              body: { "override_prompt"?: string, "labels"?: [string] }
+                                                         → 200 { "run": ScheduledTaskRun, … }
 ```
 
-- `pause` — sets `paused = true`; no further fires until resumed.
-  In-flight runs continue.
-- `resume` — clears `paused`; the scheduler recomputes `next_fire_at`
-  from the current wall clock (no catch-up of fires that would have
-  happened while paused — that semantics is the misfire policy, which
-  applies to _host_ downtime only).
+- `pause` — sets `status = Paused`; no further fires until resumed.
+  In-flight runs continue. Pausing a paused task is a no-op.
+- `resume` — sets `status = Enabled`, clears `paused_until`, and
+  recomputes `next_fire_at` from the current wall clock (no catch-up
+  of fires that would have happened while paused — that semantics is
+  the misfire policy, which applies to _host_ downtime only).
+  Resuming an enabled task is a no-op.
 - `trigger` — fires immediately, regardless of schedule. Subject to
   the same `concurrency_policy`. An optional `override_prompt` lets
   the operator run the schedule once with a one-off prompt without
-  editing the stored `target`.
+  editing the stored `target`. The handler inserts a `Pending` run
+  with `fire_at = now`; when `override_prompt` or `labels` is given it
+  also writes a `scheduled_task_run_extras` row and sets the run's
+  `metadata_json` to
+  `{"override_prompt_id": "<extras id>", "labels": [...], "trigger_origin": "rest"}`
+  (otherwise `{"trigger_origin": "rest"}`). Under `Replace`, the
+  response adds `replaced_count` and `replaced_run_ids` for the
+  in-flight runs it flipped to `Replaced`. Under `Forbid` with a run
+  in flight, it records a `Skipped(ConcurrencyForbid)` run and answers
+  `409` with
+  `{"error": "concurrency_forbid", "kind": "concurrency_forbid", "detail": …, "run": ScheduledTaskRun}`.
 
 ### Run history
 
 ```
 GET    /api/v1/scheduled-tasks/{id}/runs                 ?since=&state=&limit=
-GET    /api/v1/scheduled-tasks/{id}/runs/{run_id}
-POST   /api/v1/scheduled-tasks/{id}/runs/{run_id}/cancel body: {}
+                                                         → 200 { "items": [ScheduledTaskRun] }
+GET    /api/v1/scheduled-tasks/{id}/runs/{run_id}        → 200 ScheduledTaskRun
+POST   /api/v1/scheduled-tasks/{id}/runs/{run_id}/cancel no body → 200 ScheduledTaskRun
 ```
 
 `GET runs` returns the most recent runs (subject to
-`history_retention`). Each row carries:
+`history_retention`), newest `fire_at` first. Query parameters:
+
+| Parameter | Type               | Default | Meaning                                                        |
+| --------- | ------------------ | ------- | -------------------------------------------------------------- |
+| `since`   | RFC 3339 timestamp | absent  | Only runs whose `created_at >= since`.                         |
+| `state`   | `RunState` tag     | absent  | Case-sensitive (`Running`, `Skipped`, …); unknown tag → `400`. |
+| `limit`   | integer            | `50`    | Capped at `500`.                                               |
+
+Each row (`ScheduledTaskRun`) carries:
 
 ```json
 {
-  "id": "stk-run-01H8E...",
-  "scheduled_task_id": "stk-01H7...",
+  "id": "0199a6c2-7e1d-7c3a-9a51-3f0e2b8d4c11",
+  "scheduled_task_id": "0199a6c0-1b2f-7d40-8e7a-5c9d0f1e2a33",
+  "org_id": "<tenant-id>",
   "fire_at": "2026-06-09T09:00:00Z",
   "started_at": "2026-06-09T09:00:14Z",
-  "finished_at": "2026-06-09T09:03:48Z",
+  "ended_at": "2026-06-09T09:00:15Z",
   "state": "Succeeded",
-  "task_id": "task-01H8E...",
+  "target_session_id": null,
+  "target_task_id": "<task-id>",
+  "error": null,
   "skipped_reason": null,
-  "failure_reason": null
+  "failure_reason": null,
+  "metadata_json": null,
+  "created_at": "2026-06-09T09:00:14Z"
 }
 ```
 
-`POST /runs/{run_id}/cancel` cancels the underlying task (if still in
-flight); the run row updates to `Cancelled`.
+- `target_task_id` is set by a `task` fire, `target_session_id` by a
+  `delegated_agent_inbound` fire.
+- `error` is free text for a failed dispatch.
+- `skipped_reason` is `"ConcurrencyForbid"` or `"Misfire"` on
+  `Skipped` rows and `"ConcurrencyReplace"` on `Replaced` rows.
+- `failure_reason` is `"NoMatchingExecutor"` or `"Timeout"` on
+  `Failed` rows that have a structured cause.
+- `metadata_json` is an open object: the dispatch response, the
+  trigger pointer above, or `{"catch_up": true}` on a misfire
+  catch-up.
 
-The `state` enum:
+`POST /runs/{run_id}/cancel` cancels the underlying task (if still in
+flight); the run row updates to `Cancelled` with `ended_at = now`. A
+run that is already terminal is returned unchanged.
+
+The `state` enum serializes as the bare variant name, and the same
+string is stored in the `state` column:
 
 ```rust
 pub enum RunState {
-    Pending,        // queued by scheduler, task not yet POSTed
-    Provisioning,   // task POSTed, awaiting executor placement
-    Running,        // task is executing
-    Succeeded,
-    Failed,
-    Cancelled,
-    Skipped,        // concurrency_policy = Forbid kept it from starting
-    Replaced,       // concurrency_policy = Replace cancelled this one
+    Pending,        // claimed by the scheduler, not yet dispatched
+    Provisioning,   // reserved: dispatcher preparing the downstream task; no code path sets it today
+    Running,        // dispatcher is processing the fire
+    Succeeded,      // the dispatch succeeded (task created / inbound accepted)
+    Failed,         // the dispatch failed, or the run exceeded timeout_secs
+    Cancelled,      // operator-initiated termination
+    Skipped,        // never dispatched: Forbid, or a missed fire outside the misfire window
+    Replaced,       // concurrency_policy = Replace superseded this one
 }
 ```
 
@@ -521,85 +649,143 @@ pub enum RunState {
 
 ```
 GET    /api/v1/scheduled-tasks/{id}/next-fires           ?count=5     compute upcoming fires (dry-run)
-POST   /api/v1/scheduled-tasks/validate-schedule         body: { schedule: ScheduleSpec }
-                                                                       parses + computes the next 5 fires;
+                                                                       → 200 [RFC 3339 UTC timestamp]
+POST   /api/v1/scheduled-tasks/validate-schedule         body: { "schedule": ScheduleSpec,
+                                                                 "after"?: RFC 3339, "count"?: integer }
+                                                                       parses + computes the next fires;
                                                                        useful for the WebUI / TUI Options dialog
+                                                                       → 200 { "parsed": ScheduleSpec,
+                                                                               "next_fires": [RFC 3339] }
 ```
+
+`count` defaults to 5 and is capped at 100; `after` defaults to now.
 
 `validate-schedule` is the dry-run hook that the WebUI / TUI use when
 the operator types a cron expression — the server returns the parsed
-schedule + a preview of the next five wall-clock fires in the
-configured timezone, so the operator sees "did I write this right?"
-without saving.
+schedule + a preview of the next five fires, computed in the
+configured timezone and returned as UTC instants, so the operator
+sees "did I write this right?" without saving. A schedule that does
+not parse answers `400` with
+`{"error": "scheduled_task_schedule_invalid", "kind": …, "detail": …}`.
 
 ## Database schema
 
+The SQLite schema (`crates/ah-local-db/migrations/20260921000001_genesis.up.sql`):
+
 ```sql
 CREATE TABLE scheduled_tasks (
-    id                       TEXT PRIMARY KEY,                    -- UUIDv7
-    tenant_id                TEXT NOT NULL,
-    workspace_id             TEXT,                                -- optional; constrains tenant-scoped listing
-    name                     TEXT NOT NULL,
-    description              TEXT,
-    created_by_ah_user_id    TEXT NOT NULL,
-    created_at               TEXT NOT NULL,
-    updated_at               TEXT NOT NULL,
-
-    -- Schedule (stored as JSON blob; the Rust type ScheduleSpec).
-    schedule_jsonb           BLOB NOT NULL,
-
-    -- Target (stored as JSON blob; the Rust type ScheduledTaskSpec).
-    target_spec_jsonb        BLOB NOT NULL,
-
-    concurrency_policy       TEXT NOT NULL,                       -- Allow | Forbid | Replace
-    misfire_policy_jsonb     BLOB NOT NULL,                       -- RunOnce | RunAll { catch_up_window_secs }
-    history_retention_jsonb  BLOB NOT NULL,                       -- HistoryRetention
-
-    -- Lifecycle.
-    paused                   INTEGER NOT NULL DEFAULT 0,           -- 0 = enabled, 1 = paused
-    status                   TEXT NOT NULL,                       -- Enabled | Disabled (soft-delete)
-
-    -- Scheduler bookkeeping.
-    last_fire_at             TEXT,                                -- last time a run was started
-    next_fire_at             TEXT,                                -- cached next fire (UTC), recomputed on each fire / patch
-    last_known_host_id       TEXT                                 -- host that last computed next_fire_at (for multi-host coordination)
+    id                          TEXT PRIMARY KEY,         -- UUIDv7
+    org_id                      TEXT NOT NULL,
+    name                        TEXT NOT NULL,
+    description                 TEXT,
+    status                      TEXT NOT NULL,            -- 'Enabled' | 'Paused' | 'Disabled'
+    paused_until                TEXT,                     -- RFC3339 or NULL
+    schedule_spec_json          TEXT NOT NULL,            -- ScheduleSpec JSON
+    target_spec_json            TEXT NOT NULL,            -- ScheduledTaskSpec JSON
+    concurrency_policy          TEXT NOT NULL,            -- 'Allow' | 'Forbid' | 'Replace'
+    misfire_policy_json         TEXT NOT NULL,            -- MisfirePolicy JSON
+    history_retention_json      TEXT NOT NULL,            -- HistoryRetention JSON
+    next_fire_at                TEXT,                     -- scheduler bookkeeping
+    last_fire_at                TEXT,
+    last_run_state              TEXT,                     -- RunState JSON tag or NULL
+    consecutive_failure_count   INTEGER NOT NULL DEFAULT 0,
+    created_at                  TEXT NOT NULL,
+    updated_at                  TEXT NOT NULL,
+    timeout_secs                INTEGER,
+    notify_on_failure           INTEGER NOT NULL DEFAULT 0,
+    team_id                     TEXT,
+    UNIQUE (org_id, name)
 );
-CREATE INDEX scheduled_tasks_tenant ON scheduled_tasks (tenant_id, status);
-CREATE INDEX scheduled_tasks_workspace ON scheduled_tasks (workspace_id);
-CREATE INDEX scheduled_tasks_next_fire ON scheduled_tasks (paused, next_fire_at) WHERE status = 'Enabled';
+CREATE INDEX ix_scheduled_tasks_due
+    ON scheduled_tasks (status, next_fire_at)
+    WHERE status = 'Enabled';
+CREATE INDEX ix_scheduled_tasks_tenant ON scheduled_tasks (org_id);
+CREATE INDEX idx_scheduled_tasks_team ON scheduled_tasks (org_id, team_id);
 
 CREATE TABLE scheduled_task_runs (
-    id                       TEXT PRIMARY KEY,                    -- UUIDv7
-    scheduled_task_id        TEXT NOT NULL REFERENCES scheduled_tasks(id),
-    fire_at                  TEXT NOT NULL,                       -- the scheduled wall-clock time (in UTC)
-    enqueued_at              TEXT NOT NULL,                       -- when the scheduler created this row
-    started_at               TEXT,                                -- when POST /api/v1/tasks returned
-    finished_at              TEXT,                                -- terminal transition
-    state                    TEXT NOT NULL,                       -- Pending | Provisioning | Running | Succeeded | Failed | Cancelled | Skipped | Replaced
-    task_id                  TEXT,                                -- regular task id, NULL if Skipped / Pending
-    skipped_reason           TEXT,                                -- "ConcurrencyForbid" | "Misfire"
-    failure_reason           TEXT,                                -- structured error if Failed
-    extras_jsonb             BLOB                                 -- e.g. catch-up batch id, override prompt id
+    id                  TEXT PRIMARY KEY,
+    scheduled_task_id   TEXT NOT NULL,
+    org_id              TEXT NOT NULL,
+    fire_at             TEXT NOT NULL,
+    started_at          TEXT,
+    ended_at            TEXT,
+    state               TEXT NOT NULL,            -- RunState JSON tag
+    target_session_id   TEXT,                     -- if Spawned a session
+    target_task_id      TEXT,                     -- if produced a workspace task
+    error               TEXT,
+    metadata_json       TEXT,
+    created_at          TEXT NOT NULL,
+    skipped_reason      TEXT,
+    failure_reason      TEXT,
+    team_id             TEXT,
+    UNIQUE (scheduled_task_id, fire_at),
+    FOREIGN KEY (scheduled_task_id) REFERENCES scheduled_tasks (id) ON DELETE CASCADE
 );
-CREATE INDEX scheduled_task_runs_scheduled_task ON scheduled_task_runs (scheduled_task_id, fire_at);
-CREATE INDEX scheduled_task_runs_state ON scheduled_task_runs (state);
-CREATE INDEX scheduled_task_runs_terminal ON scheduled_task_runs (scheduled_task_id, finished_at) WHERE finished_at IS NOT NULL;
+CREATE INDEX ix_scheduled_task_runs_state
+    ON scheduled_task_runs (state)
+    WHERE state IN ('Pending', 'Provisioning', 'Running');
+CREATE INDEX ix_scheduled_task_runs_task
+    ON scheduled_task_runs (scheduled_task_id, fire_at DESC);
+
+-- One-off dispatch extras written by POST .../trigger.
+CREATE TABLE scheduled_task_run_extras (
+    id              TEXT PRIMARY KEY,         -- UUIDv7
+    run_id          TEXT NOT NULL,
+    org_id          TEXT NOT NULL,
+    override_prompt TEXT,
+    labels_json     TEXT,                     -- JSON array of strings
+    created_at      TEXT NOT NULL,
+    team_id         TEXT,
+    UNIQUE (run_id),
+    FOREIGN KEY (run_id) REFERENCES scheduled_task_runs (id) ON DELETE CASCADE
+);
+CREATE INDEX ix_run_extras_tenant ON scheduled_task_run_extras (org_id);
+
+-- Cross-host wakeup queue: REST writes a row on PATCH / pause / resume /
+-- trigger; the first Runner to drain a row on its next poll marks it consumed.
+CREATE TABLE scheduled_tasks_wakeup_signals (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id              TEXT NOT NULL,
+    scheduled_task_id   TEXT,                     -- nullable: global wakeup targets all tasks.
+    kind                TEXT NOT NULL,            -- 'patch' | 'pause' | 'resume' | 'trigger'
+    created_at          TEXT NOT NULL,            -- RFC3339
+    consumed_at         TEXT,                     -- RFC3339, set when a Runner has observed + acted on the signal.
+    team_id             TEXT
+);
+CREATE INDEX ix_st_wakeup_unconsumed
+    ON scheduled_tasks_wakeup_signals (org_id, created_at)
+    WHERE consumed_at IS NULL;
 ```
 
-Same JSON-blob convention as the delegated-agent schema (per the
-F.1 milestone learnings): postcard cannot round-trip serde
-adjacently-tagged enums without an envelope; JSON tolerates every
-shape and stays dev-tool inspectable.
+The Postgres schema (`crates/ah-local-db/migrations/postgres/20260921000001_genesis.up.sql`)
+has the same columns as lower-case `text` / `integer` types, plus a
+`tenant_id text NOT NULL` column on all four tables that a trigger
+keeps equal to `org_id` (checked by a `CHECK` constraint). It adds
+`UNIQUE (tenant_id, name)` on `scheduled_tasks`, a `tenant_id` index
+beside each `org_id` index (`ix_scheduled_tasks_tenant`,
+`ix_run_extras_tenant`, `ix_st_wakeup_unconsumed_tenant`; the
+`org_id` ones are `ix_scheduled_tasks_org`, `ix_run_extras_org` and
+`ix_st_wakeup_unconsumed`), and a `bigint` wakeup-signal `id` drawn
+from `scheduled_tasks_wakeup_signals_id_seq`.
+
+Complex fields are stored as JSON text in the `*_json` columns, the
+same convention as the delegated-agent schema (per the F.1 milestone
+learnings): postcard cannot round-trip serde adjacently-tagged enums
+without an envelope; JSON tolerates every shape and stays dev-tool
+inspectable. Timestamps are RFC 3339 text. Enum columns (`status`,
+`concurrency_policy`, `state`, `last_run_state`) hold the bare variant
+name, identical to the JSON serialization.
 
 ## Manager-Agent tool surface
 
-The Manager Agent gets thin wrappers around the REST endpoints,
-namespaced `manager.scheduled_task.*`:
+The Manager Agent gets tools namespaced `manager.scheduled_task.*` that
+perform the REST endpoints' operations in-process, directly on the
+scheduled-task store (`crates/ah-scheduled-tasks-tools`), not over REST:
 
 | Tool                                   | Purpose                                                                  |
 | -------------------------------------- | ------------------------------------------------------------------------ |
 | `manager.scheduled_task.create`        | Create from a structured body or from a natural-language description.    |
-| `manager.scheduled_task.list`          | List the tenant's scheduled tasks (optionally filtered by workspace).    |
+| `manager.scheduled_task.list`          | List the tenant's scheduled tasks.                                       |
 | `manager.scheduled_task.show`          | Read one (config + next 5 fires + last 10 runs in one shot).             |
 | `manager.scheduled_task.update`        | Patch a subset of fields.                                                |
 | `manager.scheduled_task.pause`         | Pause.                                                                   |
@@ -611,9 +797,10 @@ namespaced `manager.scheduled_task.*`:
 | `manager.scheduled_task.parse_natural` | Translate "every Monday at 9am Berlin" into a `ScheduleSpec` for review. |
 
 `parse_natural` is implemented host-side (no LLM round-trip) using a
-small grammar; it returns the proposed `ScheduleSpec` plus a
-human-readable echo (`"Cron 0 9 * * 1, Europe/Berlin"`) and the next
-five wall-clock fires.
+small grammar; it returns `{"spec": ScheduleSpec, "human_echo": …,
+"next_fires": [...]}`: the proposed `ScheduleSpec`, a human-readable
+echo (`"Runs every Monday at 9:00 AM Europe/Berlin time"`) and the
+next five fires as UTC instants.
 
 ## Scheduler runtime
 
@@ -648,11 +835,21 @@ pub async fn run(store: Arc<ScheduledTaskStore>, clock: Arc<dyn Clock>, ...) -> 
 }
 ```
 
-`due_now` returns rows where `next_fire_at <= now && !paused && status = Enabled`.
+`due_now` returns rows where `status = 'Enabled' AND next_fire_at <= now
+AND (paused_until IS NULL OR paused_until <= now)`.
 
 `advance_next_fire` recomputes the next fire from the schedule
-spec + the current `now` (so two fires that should have happened in
-the same tick are not coalesced unless the misfire policy says so).
+spec + the current `now` plus one second (so two fires that should
+have happened in the same tick are not coalesced unless the misfire
+policy says so).
+
+**Wakeups.** The Runner re-polls every 5 seconds by default. A
+`PATCH`, `pause`, `resume` or `trigger` also wakes a co-located
+Runner in-process and inserts a `scheduled_tasks_wakeup_signals` row
+(`kind` = `patch` / `pause` / `resume` / `trigger`) that Runners on
+other hosts drain on their next poll; after observing a wakeup a
+Runner polls every 50 ms for one second. Consumed signal rows are
+deleted after 24 hours.
 
 **Multi-host coordination.** When multiple AH hosts run against the
 same database, a row's "fire ownership" for a given `fire_at` is
@@ -665,8 +862,8 @@ deduplication. Refer to
 for the analogous mechanism.
 
 **Reaper.** A separate daily reaper applies `history_retention` by
-deleting old `scheduled_task_runs` rows. Run rows that link to
-in-flight task rows are not deleted regardless of age.
+deleting old `scheduled_task_runs` rows. Run rows still in flight
+(`Pending`, `Provisioning`, `Running`) are not deleted regardless of age.
 
 ## CLI surface
 
@@ -677,18 +874,29 @@ flow into a scheduled-task creation. See
 In summary:
 
 ```text
-ah task --schedule "0 * * * *" --timezone "UTC" --prompt "..."
-ah task --schedule "@daily" --timezone "Europe/Berlin" --prompt "..."
-ah task --schedule "every 2 hours" --jitter 60 --prompt "..."
-ah task --schedule "FREQ=WEEKLY;BYDAY=MO" --prompt "..."
-ah scheduled-task list
+ah task --schedule "0 * * * *" --schedule-timezone "UTC" --prompt "..."
+ah task --schedule "@daily" --schedule-timezone "Europe/Berlin" --prompt "..."
+ah task --schedule "every:7200" --schedule-jitter 60 --prompt "..."
+ah task --schedule "rrule:FREQ=WEEKLY;BYDAY=MO" --prompt "..."
+ah scheduled-task list [--include-disabled] [--paused <true|false>]
 ah scheduled-task show <ID>
 ah scheduled-task pause <ID>
 ah scheduled-task resume <ID>
-ah scheduled-task trigger <ID> [--override-prompt "..."]
+ah scheduled-task trigger <ID> [--override-prompt "..."] [--labels <LABEL>]
 ah scheduled-task delete <ID>
-ah scheduled-task runs <ID> [--state running|...] [--since <TS>] [--limit <N>]
+ah scheduled-task runs <ID> [--state Running|...] [--since <RFC3339>] [--limit <N>]
+ah scheduled-task cancel-run <ID> <RUN_ID>
+ah scheduled-task validate-schedule (--cron <EXPR> | --interval-secs <SECS> | --rrule <RULE>)
+                                    [--timezone <TZ>] [--jitter <SECS>] [--count <N>]
 ```
+
+`--schedule` takes a cron expression or alias, `every:<SECS>` for an
+interval trigger, or `rrule:<RULE>` for an RRULE trigger. The other
+scheduling flags of `ah task` are `--schedule-concurrency`
+(`allow` | `forbid` | `replace`, default `allow`), `--schedule-misfire`
+(`runonce` | `runall:<WINDOW_SECS>`, default `runonce`),
+`--schedule-timeout-secs`, `--schedule-notify-on-failure` and
+`--schedule-name`.
 
 ## Worked examples
 
@@ -699,7 +907,7 @@ ah scheduled-task runs <ID> [--state running|...] [--since <TS>] [--limit <N>]
   "name": "marketing-hashtag-hourly",
   "description": "Review tweets posted in the last hour with the configured hashtag and reply per the marketing AGENTS.md.",
   "schedule": {
-    "trigger": { "Cron": { "expression": "0 * * * *" } },
+    "trigger": { "kind": "cron", "expression": "0 * * * *" },
     "timezone": "UTC",
     "jitter_secs": 60,
     "natural_language_hint": "every hour"
@@ -709,12 +917,12 @@ ah scheduled-task runs <ID> [--state running|...] [--since <TS>] [--limit <N>]
     "agent_id": "<acme-mastodon-growth-id>",
     "scope_key": "hashtag:#dev",
     "inbound_payload_json": {
-      "text": "Review tweets posted in the last hour with the configured hashtag and reply per the marketing AGENTS.md."
+      "body": "Review tweets posted in the last hour with the configured hashtag and reply per the marketing AGENTS.md."
     }
   },
   "concurrency_policy": "Forbid",
-  "misfire_policy": { "RunOnce": {} },
-  "history_retention": { "max_completed_runs": 200, "max_failed_runs": 50 }
+  "misfire_policy": { "kind": "run_once" },
+  "history_retention": { "max_runs": 200, "max_age_days": 30 }
 }
 ```
 
@@ -724,7 +932,7 @@ The Manager Agent authors this from chat:
 
 The manager calls
 `manager.scheduled_task.parse_natural("every hour")` → server returns
-`Cron 0 * * * *`. The manager calls
+the trigger `{"kind": "cron", "expression": "0 * * * *"}`. The manager calls
 `manager.scheduled_task.create` with the body above. Subsequent
 runs each fire a fresh delegated-agent session per the existing
 F-phase machinery.
@@ -735,29 +943,30 @@ F-phase machinery.
 {
   "name": "daily-news-summary-berlin",
   "schedule": {
-    "trigger": { "Cron": { "expression": "0 9 * * *" } },
+    "trigger": { "kind": "cron", "expression": "0 9 * * *" },
     "timezone": "Europe/Berlin",
     "jitter_secs": 0,
-    "natural_language_hint": "every weekday at 9am Berlin time"
+    "natural_language_hint": "every day at 9am Berlin time"
   },
   "target": {
     "kind": "task",
     "task_payload_json": {
       "prompt": "Summarize yesterday's product news from the configured RSS feeds and post a Markdown digest to the operator's chat channel.",
-      "workspace_id": "<ops-workspace-id>",
-      "agents": [{ "kind": "claude", "model": "sonnet" }],
-      "sandbox_profile_id": "<ops-readonly-sandbox-id>",
-      "delivery": "patch",
+      "repo": { "mode": "git", "url": "https://github.com/acme/ops.git", "branch": "main" },
+      "runtime": { "type": "local" },
+      "agents": [{ "software": "claude", "model": "sonnet" }],
+      "delivery": { "mode": "patch" },
+      "output": { "format": "text", "flavor": "native" },
       "labels": { "channel": "research" }
     }
   },
   "concurrency_policy": "Allow",
-  "misfire_policy": { "RunAll": { "catch_up_window_secs": 21600 } }
+  "misfire_policy": { "kind": "run_all", "catch_up_window_secs": 21600 }
 }
 ```
 
 If the AH host is offline overnight and comes back at 09:35 Berlin,
-`RunAll(21600)` triggers one catch-up fire for the 09:00 fire (still
+`run_all` with `catch_up_window_secs: 21600` triggers one catch-up fire for the 09:00 fire (still
 within the six-hour window), then resumes normal cadence for the
 next day's 09:00 fire.
 
@@ -767,7 +976,7 @@ next day's 09:00 fire.
 {
   "name": "competitor-headlines-2h",
   "schedule": {
-    "trigger": { "Interval": { "iso8601_duration": "PT2H", "anchor": null } },
+    "trigger": { "kind": "interval", "every_secs": 7200, "anchor_at": null },
     "timezone": "UTC",
     "jitter_secs": 300,
     "natural_language_hint": "every 2 hours"
@@ -776,14 +985,15 @@ next day's 09:00 fire.
     "kind": "task",
     "task_payload_json": {
       "prompt": "Visit the configured competitor URLs; surface relevant headlines for the operator's review queue.",
-      "workspace_id": "<research-workspace-id>",
-      "agents": [{ "kind": "claude", "model": "sonnet" }],
-      "sandbox_profile_id": "<research-browser-sandbox-id>",
+      "repo": { "mode": "none" },
+      "runtime": { "type": "local" },
+      "agents": [{ "software": "claude", "model": "sonnet" }],
+      "output": { "format": "text", "flavor": "native" },
       "labels": { "channel": "research" }
     }
   },
   "concurrency_policy": "Replace",
-  "misfire_policy": { "RunOnce": {} }
+  "misfire_policy": { "kind": "run_once" }
 }
 ```
 
@@ -800,10 +1010,10 @@ systems:
 | -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **systemd timers** (`OnCalendar=`, `AccuracySec=`, `RandomizedDelaySec=`, `Persistent=`)                                         | Inspired `jitter_secs` (≈ `RandomizedDelaySec`) and the `MisfirePolicy::RunOnce` semantics (≈ `Persistent=true`).                                                                                                             |
 | **GitHub Actions** (`on.schedule.cron`)                                                                                          | 5-field POSIX cron without the seconds field; no `@reboot`; UTC default; one-minute precision. Scheduled Tasks adopt the same surface so paste-from-Actions works.                                                            |
-| **Quartz Scheduler / Jenkins** (calendar-based + tag-based)                                                                      | Inspired the optional 7th-field tolerance in cron parsing (silently dropped, with a warning) so Quartz expressions paste without surprise.                                                                                    |
+| **Quartz Scheduler / Jenkins** (calendar-based + tag-based)                                                                      | Inspired the trailing year-field tolerance in cron parsing (dropped, with a warning) so Quartz expressions paste without surprise.                                                                                            |
 | **Temporal Schedule API** (`Cron` + `Interval` + signal triggers, `OverlapPolicy`, `CatchupWindow`)                              | Direct ancestor of `ConcurrencyPolicy` (Temporal's `OverlapPolicy::Skip/BufferOne/CancelOther/AllowAll` mapped down to `Forbid/Replace/Allow`) and `MisfirePolicy::RunAll.catch_up_window_secs` (≈ Temporal's CatchupWindow). |
 | **Apache Airflow** (DAG schedule, presets, timezone)                                                                             | Adopted the alias convention (`@daily`, `@hourly`, etc.) and the IANA timezone semantics. Catchup-on-startup is Airflow's `catchup` DAG arg.                                                                                  |
-| **Kubernetes CronJobs** (`concurrencyPolicy`, `startingDeadlineSeconds`, `successfulJobsHistoryLimit`, `failedJobsHistoryLimit`) | Direct ancestor of `ConcurrencyPolicy` (`Allow/Forbid/Replace`), the misfire deadline, and `history_retention.{max_completed_runs, max_failed_runs}`.                                                                         |
+| **Kubernetes CronJobs** (`concurrencyPolicy`, `startingDeadlineSeconds`, `successfulJobsHistoryLimit`, `failedJobsHistoryLimit`) | Direct ancestor of `ConcurrencyPolicy` (`Allow/Forbid/Replace`), the misfire deadline, and `history_retention.max_runs`.                                                                                                      |
 | **Prefect** (RRule + cron + interval triggers)                                                                                   | Validated the three-trigger shape (cron + interval + RRULE) as the right operator UX.                                                                                                                                         |
 | **Human-readable libraries** (`cronstrue`, `friendly-cron`, `later.js`)                                                          | Inspired `natural_language_hint` + the `parse_natural` tool. Sample translations the manager-agent UX should handle: "every hour", "every weekday at 9am Berlin", "every 2 hours during business hours".                      |
 
@@ -835,8 +1045,9 @@ operator-facing property.
 5. The cron parser accepts 5-field POSIX cron, aliases (`@daily`,
    etc.), step values, ranges, and lists; rejects `@reboot` and
    6-field seconds.
-6. The interval parser accepts `PT2H`, `PT30M`, `P1D`; rejects
-   invalid ISO 8601 forms; honors `anchor` when provided.
+6. The interval trigger fires every `every_secs` seconds and honors
+   `anchor_at` when provided; `every_secs = 0` is rejected; the
+   natural-language parser turns "every 2 hours" into `every_secs = 7200`.
 7. The RRULE parser accepts the documented subset; rejects
    `BYSECOND`; honors `UNTIL` / `COUNT`.
 8. `natural_language_hint` round-trips verbatim through CRUD; does
@@ -873,9 +1084,8 @@ operator-facing property.
 
 ### History retention
 
-18. `max_completed_runs = 5` keeps only the most recent five
-    `Succeeded` rows after the daily reaper runs; older rows are
-    deleted.
+18. `max_runs = 5` keeps only the most recent five terminal rows
+    after the daily reaper runs; older rows are deleted.
 19. The reaper does NOT delete in-flight (`Running`) rows even if
     they are older than the configured retention.
 20. Pruned run rows do NOT delete the underlying regular task
@@ -917,10 +1127,10 @@ Berlin")` returns the cron `0 9 * * 1-5` with
   `manager.scheduled_task.*` tool surface
 - [Notification-Routing](Notification-Routing.md) — failure /
   stuck-task alerts
-- [Configuration](Configuration.md) — host-side defaults
+- [Configuration](Configuration.md) — planned host-side defaults
   (`scheduled_tasks.default_timezone`,
   `scheduled_tasks.jitter_cap_secs`,
-  `scheduled_tasks.misfire_lateness_threshold_secs`)
+  `scheduled_tasks.misfire_lateness_threshold_secs`); none is read today
 - [Executor-Enrollment § 6.8 Capability Advertisement](Executor-Enrollment.md#68-capability-advertisement) —
   placement at fire time
 - [Long-Horizon-Task-Execution](Long-Horizon-Task-Execution.md) —
@@ -989,7 +1199,8 @@ unchanged.
 6. **Execution principal.** An owned task fires as its Extension's execution
    principal (see
    [Server-Initiated Workflows → Rules](Server-Initiated-Workflows.md#rules-for-server-initiated-work)),
-   not as the identity of the host credential the dispatcher posts with today.
+   not as the identity of any host credential (the dispatcher posts with none
+   today).
    The created task records that principal and the owner key.
 
 Reconciliation runs on configuration-fragment writes and reloads, on Extension
