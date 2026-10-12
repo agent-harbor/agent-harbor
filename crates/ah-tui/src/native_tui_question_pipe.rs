@@ -382,10 +382,14 @@ impl RecorderQuestionPipe {
     ) -> Vec<SessionEvent> {
         let driver = QuestionDriver::new(self.agent);
         if driver.detect(screen_from_bytes(&self.buffer, self.size).screen()).is_none() {
-            debug!("parked native-TUI question advanced off screen (human answered); resuming");
+            // Disappearance alone does not prove a human answered: the agent
+            // may cancel the question or redraw ordinary output over it. Retire
+            // the park as a system action; only deliver_answer's confirmed
+            // injection may attribute a resume to Human.
+            debug!("parked native-TUI question advanced off screen without a delivered answer");
             self.buffer.clear();
             self.state = PipeState::Idle;
-            return vec![SessionEvent::session_resumed(SessionDeliverer::Human, now)];
+            return vec![SessionEvent::session_resumed(SessionDeliverer::System, now)];
         }
         self.state = PipeState::Parked {
             request,
@@ -654,6 +658,50 @@ mod tests {
             }
             other => panic!("expected a single SessionResumed(Human), got {other:?}"),
         }
+    }
+
+    #[test]
+    fn wrapped_tool_output_never_parks_or_injects_an_answer() {
+        let output = include_str!(
+            "../../ah-scenario-format/tests/golden-screens/codex_negative_wrapped_checks.screen"
+        )
+        .replace('\n', "\r\n");
+        for auto_answer in [false, true] {
+            let (writer, sink) = shared_writer();
+            let mut pipe = RecorderQuestionPipe::new(
+                QuestionAgent::Codex,
+                writer,
+                auto_answer,
+                "sess-output",
+                ScreenSize::default(),
+            );
+            pipe.observe(output.as_bytes());
+            assert!(pipe.on_settled(10).is_empty());
+            assert!(!pipe.is_parked());
+            assert!(sink.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn disappearing_question_does_not_credit_a_human_answer() {
+        let (writer, sink) = shared_writer();
+        let mut pipe = RecorderQuestionPipe::new(
+            QuestionAgent::Codex,
+            writer,
+            false,
+            "sess-withdrawn",
+            ScreenSize::default(),
+        );
+        pipe.observe(CODEX_FRAME);
+        assert_eq!(pipe.on_settled(10).len(), 2);
+        pipe.observe(CODEX_ANSWERED);
+        let events = pipe.on_settled(20);
+        assert!(!pipe.is_parked());
+        assert!(sink.lock().unwrap().is_empty());
+        assert!(
+            matches!(events.as_slice(), [SessionEvent::SessionResumed(r)]
+            if r.deliverer == SessionDeliverer::System)
+        );
     }
 
     #[test]

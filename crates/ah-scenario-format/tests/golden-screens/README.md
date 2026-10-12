@@ -35,3 +35,14 @@ need no structured golden here (a real per-agent capture is tracked/pending).
 When the E2E matrix records real agent output, these can be replaced with
 byte-for-byte captures; the recognizers are written against the layout, not
 against these exact strings, so a faithful recapture should still detect.
+
+## Negative Codex screens
+
+`codex_negative_wrapped_checks.screen` preserves the wrapped screen rows reported
+for session `3623e397-f8d9-475b-9441-f748584a777a` (2026-10-12, installed ah
+0.6.7): the last column-number digits of two Nim `Check failed` diagnostics
+became `7):` and `4):`. This is a reconstruction from the recorded issue's
+transcript, not a new raw PTY capture. The other `codex_negative_*` fixtures
+are deliberate mutations of the source-verified positive layout: missing or
+duplicate focus, out-of-order or skipped numbering, and diagnostic punctuation.
+All must produce no question from the same vt100 boundary as the positive screens.

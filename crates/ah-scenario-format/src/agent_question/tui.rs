@@ -470,6 +470,13 @@ fn recognize_codex(lines: &[String]) -> Option<RecognizedQuestion> {
     for (row, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         if let Some((focused, label)) = parse_numbered_option(trimmed, '›') {
+            // Codex paints `N. Label` starting at 1. Wrapped diagnostics like
+            // `7): Check failed` are output, never menu rows.
+            let (_, numbered) = strip_cursor(trimmed, '›');
+            let expected = format!("{}. ", options.len() + 1);
+            if !numbered.trim_start().starts_with(&expected) {
+                return None;
+            }
             options.push(RecognizedOption {
                 row,
                 label,
@@ -481,7 +488,7 @@ fn recognize_codex(lines: &[String]) -> Option<RecognizedQuestion> {
             prompt = Some(trimmed.to_string());
         }
     }
-    if options.is_empty() {
+    if options.iter().filter(|option| option.focused).count() != 1 {
         return None;
     }
     Some(RecognizedQuestion {

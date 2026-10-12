@@ -36,6 +36,7 @@ use ah_recorder::{
     },
 };
 use ah_rest_api_contract::types::{SessionEvent, SessionToolStatus};
+use ah_scenario_format::agent_question::question_agent_from_software;
 use anyhow::{Context, Result};
 
 /// Scan a recorded terminal for file-path links (Session-Viewer-UI-Extensions
@@ -5319,43 +5320,6 @@ enum PendingState {
     MixedSequence(Vec<u8>),
     /// The buffered bytes contain no stripped modes — flush them.
     NotStrippedSequence,
-}
-
-/// Map the recorded agent's software identifier onto the [`QuestionAgent`] whose
-/// native-TUI recognizer/driver the question pipe should use.
-///
-/// The identifier comes from `--agent-software` (the launcher/daemon threads the
-/// agent type through for foreground recordings) or, failing that, the wrapped
-/// command name (`ah <agent>` / a bare agent binary). Returns `None` when the
-/// agent has no native-TUI question recognizer, in which case the pipe stays
-/// inert for this recording.
-fn question_agent_from_software(
-    agent_software: Option<&str>,
-    command: &str,
-    command_args: &[String],
-) -> Option<ah_scenario_format::agent_question::QuestionAgent> {
-    use ah_scenario_format::agent_question::QuestionAgent;
-
-    // Prefer the explicit agent-software metadata; else sniff the command. When
-    // the recorder wraps `ah <agent> …`, the agent name is the first non-flag
-    // argument after `ah`.
-    let candidate = agent_software.map(|s| s.to_string()).or_else(|| {
-        let base = std::path::Path::new(command)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(command);
-        if base == "ah" {
-            command_args.iter().find(|a| !a.starts_with('-')).cloned()
-        } else {
-            Some(base.to_string())
-        }
-    })?;
-
-    // Delegate to the shared name resolver (handles the ACP-wrapper binary names
-    // like `codex-acp` / `claude-agent-acp` too), so the recorder's native-TUI
-    // question pipe selects the right recognizer regardless of whether the wrapped
-    // command is the native or ACP binary.
-    QuestionAgent::from_name(&candidate)
 }
 
 /// Execute the record command
