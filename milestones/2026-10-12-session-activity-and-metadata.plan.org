@@ -323,7 +323,7 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     Direct Clippy validation passed (exit 0, 8m25s); this is separate from the
     hook's known NIX_BUILD_TOP skip. Log: /tmp/ah-review-clippy.log.
     #+begin_src sh
-    AH_HOME=$(mktemp -d) CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 nix develop --command bash -c 'scripts/check-cargo-subcommand-toolchain.sh clippy && cargo clippy --locked -p ah-cli -p ah-agents -p ah-rest-server -p ah-tui -p ah-domain-types -p llm-api-proxy -p ah-tier1 -p ah-local-db -p ah-core -p ah-rest-api-contract -p ah-server --lib --test direct_session_activity --test hotkey_smoke --bin llm-api-proxy --no-deps -- -D warnings'
+    AH_HOME=$(mktemp -d) CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 nix develop --command bash -c 'scripts/check-cargo-subcommand-toolchain.sh clippy && cargo clippy --locked -p ah-cli -p ah-agents -p ah-rest-server -p ah-tui -p ah-domain-types -p llm-api-proxy -p ah-background -p ah-local-db -p ah-core -p ah-rest-api-contract -p ah-server --lib --test direct_session_activity --test hotkey_smoke --bin llm-api-proxy --no-deps -- -D warnings'
     #+end_src
 
     Full =just lint-specs= still fails on unchanged Glossary.md:464 MD049
@@ -393,6 +393,8 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
 
 *** Committed follow-up verification
     Code commit measured: 81e2d50f82cffd32127bef74dd2eb413fb0fc848.
+    Package names are as on origin/agents: ah-background was named ah-tier1 at
+    65cd9e60a, where these commands ran with -p ah-tier1.
     No remote push. All commands ran in the foreground with temporary AH_HOME.
     The cached Nix environment below has the same pinned build inputs and
     shell hook as the workspace environment; it avoids copying another source
@@ -413,7 +415,7 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     set -euo pipefail
     export AH_HOME
     AH_HOME=$(mktemp -d /home/zahary/.agent-harbor/agents/codex/.cache/ah/session-review-clpwpd1o/ah-home.XXXXXX)
-    /tmp/ah-review-ns nix develop /nix/store/34b29lrrwmrvqk9428gh7pcnal9r35hk-nix-shell-env --command just test-rust-package-focused ah-cli --lib -p ah-agents -p ah-rest-server -p ah-tui -p ah-domain-types -p llm-api-proxy -p ah-tier1 --test direct_session_activity --test hotkey_smoke --bin llm-api-proxy --no-fail-fast -E '"test(/native_codex_configuration|native_model_policy|claude_acp_selects_explicit_default|sets_model_before_sending_prompt|agent_start_uses_shared|launch_metadata_records|selected_model_metadata|retryable_turn_error|acp_model_handshake|unsupported_policy_model|session_summary_exposes_provider_failure|session_summary_preserves_acknowledged_model|empty_native_launch_titles|native_assistant_logs|codex_settle_requires|codex_native_task_complete|recorder_daemon_backpressure|record_direct_fusion_routes|record_send_sse_event_routes|default_model_ids_have_one_source|goose_policy_model|test_grok_prepare_launch_headless_uses_proxy_env|synthetic_completions|scenario_models_include_grok|antigravity_model_catalog_covers|task_toolbar_shows_workspace_and_manager_model|direct_fm1_activity_reaches|claude_stop_hook_projects_awaiting_input_into_session_show|acp_model_error_finishes_session/)"'
+    /tmp/ah-review-ns nix develop /nix/store/34b29lrrwmrvqk9428gh7pcnal9r35hk-nix-shell-env --command just test-rust-package-focused ah-cli --lib -p ah-agents -p ah-rest-server -p ah-tui -p ah-domain-types -p llm-api-proxy -p ah-background --test direct_session_activity --test hotkey_smoke --bin llm-api-proxy --no-fail-fast -E '"test(/native_codex_configuration|native_model_policy|claude_acp_selects_explicit_default|sets_model_before_sending_prompt|agent_start_uses_shared|launch_metadata_records|selected_model_metadata|retryable_turn_error|acp_model_handshake|unsupported_policy_model|session_summary_exposes_provider_failure|session_summary_preserves_acknowledged_model|empty_native_launch_titles|native_assistant_logs|codex_settle_requires|codex_native_task_complete|recorder_daemon_backpressure|record_direct_fusion_routes|record_send_sse_event_routes|default_model_ids_have_one_source|goose_policy_model|test_grok_prepare_launch_headless_uses_proxy_env|synthetic_completions|scenario_models_include_grok|antigravity_model_catalog_covers|task_toolbar_shows_workspace_and_manager_model|direct_fm1_activity_reaches|claude_stop_hook_projects_awaiting_input_into_session_show|acp_model_error_finishes_session/)"'
     #+end_src
     Result: exit 0; 30 tests passed across 10 binaries, 6386 skipped;
     test execution 77.581s. Log: /tmp/ah-review-committed-tests.log.
@@ -424,7 +426,7 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     set -euo pipefail
     export AH_HOME CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
     AH_HOME=$(mktemp -d /home/zahary/.agent-harbor/agents/codex/.cache/ah/session-review-clpwpd1o/clippy-home.XXXXXX)
-    nix develop /nix/store/34b29lrrwmrvqk9428gh7pcnal9r35hk-nix-shell-env --command bash -c 'scripts/check-cargo-subcommand-toolchain.sh clippy && cargo clippy --locked -p ah-cli -p ah-agents -p ah-rest-server -p ah-tui -p ah-domain-types -p llm-api-proxy -p ah-tier1 -p ah-local-db -p ah-core -p ah-rest-api-contract -p ah-server --lib --test direct_session_activity --test hotkey_smoke --bin llm-api-proxy --no-deps -- -D warnings'
+    nix develop /nix/store/34b29lrrwmrvqk9428gh7pcnal9r35hk-nix-shell-env --command bash -c 'scripts/check-cargo-subcommand-toolchain.sh clippy && cargo clippy --locked -p ah-cli -p ah-agents -p ah-rest-server -p ah-tui -p ah-domain-types -p llm-api-proxy -p ah-background -p ah-local-db -p ah-core -p ah-rest-api-contract -p ah-server --lib --test direct_session_activity --test hotkey_smoke --bin llm-api-proxy --no-deps -- -D warnings'
     #+end_src
     Result: exit 0; 13m25s; all selected production libraries, named integration
     targets and the proxy binary pass -D warnings. The dependency-only future
@@ -471,3 +473,76 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     task_event_to_session_event (model selection only), RecordingAggregator
     dispatch (model persistence only), and session event reconciliation. These
     are the likely conflict points for parallel recorder/subsystem work.
+
+*** W2 host review follow-up (review of 81e2d50f8/521a7c521: FAIL)
+    Continued by a new session; tip measured: 190750811 (code) with this record
+    committed on top. All artifacts are inside the checkout under target/ah-w2/.
+
+    Root cause of the failing
+    acp_model_error_finishes_session_and_publishes_report_and_monitor_event
+    (host, plain dev shell): not event loss in the recorder forwarder. The daemon
+    persisted the acknowledged model, but its events.ahr was corrupt: two
+    long-lived AhrWriter instances (recorder aggregator and REST server) appended
+    to it, and AhrWriter::open_append wrote each block at a cached position, so
+    one overwrote the other ("Invalid AHR magic" after block 7; measured by
+    decoding the kept file). Every REST replay then failed and session show fell
+    back to the launch placeholder model. Fixed in fe16b530d (each block is
+    written at EOF in one write). Mutation: with only that commit reverted the
+    test failed 4/4; at the tip it passed 5/5 (target/ah-w2/tip-acp-*.log).
+    The private root used earlier hid nothing about this race; it only satisfies
+    the scoped-socket ownership check in agent sandboxes whose / is owned by
+    UID 65534. The test itself needs no private root.
+
+    Commits: fe16b530d (AHR append), 837be9308 (lifecycle writes keep the
+    acknowledged model; transactional update_selected_model; session tenant in
+    the aggregator), 42b245dea (ah ask / ah implement defer to native config),
+    7112a97ac (structured retryable classification; usage limit is permanent),
+    bf461845d (explicit Claude family kept in proxy mappings), 873ef312f (ACP
+    run exits with the causal error), ef87f0b97 (scheme-less URL redaction and
+    redacted child launch records), 190750811 (skill states which failed turns
+    are reported; issues filed).
+
+    Commands (in an agent sandbox; on a normal host drop the
+    hostlike-root.sh wrapper and AH_TEST_TMPDIR_BASE):
+    #+begin_src sh
+    target/ah-w2/run-acp-failure-test.sh              # the ACP integration test
+    target/ah-w2/run-focused.sh <crate> <nextest args> # any focused run
+    target/ah-w2/verify.sh                              # ten focused runs below
+    target/ah-w2/clippy.sh                              # direct Clippy, -D warnings
+    #+end_src
+    run-focused.sh is: scripts/run-test-suite.sh scripts/with-ephemeral-postgres.sh
+    -- scripts/rust-test-binary-env.sh bash -c "cargo nextest run -p <crate>
+    --profile single <args>" under nix develop, with AH_HOME set to a scratch dir.
+
+    Results at 190750811, all exit 0: ah-recorder --lib 267 passed; ah-local-db
+    --lib 359; ah-server --lib 63; ah-rest-api-contract --lib 183; ah-agents
+    acp_session 48; ah-tui acp_client 40; ah-cli
+    parallel_query/implement/proxy/run_sessions 108; ah-rest-server
+    handlers::sessions 75; ah-rest-server --test complete_rest_m10_session_branching
+    3; ah-cli --test direct_session_activity 4. Clippy over the nine changed
+    crates (--lib --tests --no-deps -D warnings) finished clean.
+
+    Mutation evidence (each test failed with its fix reverted, then passed):
+    interleaved_append_writers_do_not_overwrite_each_other ("Invalid AHR magic");
+    lifecycle_update_keeps_an_acknowledged_model (left "default", right "fable");
+    unproxied_dispatch_leaves_native_model_choices_untouched (argv gained
+    --model gpt-6-astra); test_loop_driver_forwards_only_an_explicit_model and
+    test_agentic_launch_leaves_the_default_model_to_the_session (policy model
+    reinstated: 5 implement tests failed); prompt_error_retryability_uses_structured_codes
+    ("205429 tokens" classified retryable); proxy_model_mappings_keep_an_explicit_claude_family
+    (sonnet mapped to claude-fable-5-1); failed_run_reports_the_error_that_failed_it
+    (exit message was the later bridge error); scheme_less_remotes_are_redacted and
+    branch_child_launch_record_stores_a_redacted_repo_url (credentials stored).
+
+    Integration tests added or changed here (not run by PR CI's --lib):
+    crates/ah-rest-server/tests/complete_rest_m10_session_branching.rs
+    branch_child_launch_record_stores_a_redacted_repo_url, plus the existing
+    ah-cli direct_session_activity suite this fix makes pass.
+
+    Open: issues/2026-10-12-failed-turns-outside-acp-launches-are-unreported.org;
+    issues/2026-10-12-task-launch-records-store-the-requested-repo-url-with-credentials.org.
+    The split agentic-development skill on the agents tip needs the edit
+    described in target/ah-w2/docs-for-agents-tip.md. Shared code touched:
+    AhrWriter::flush_block (every AHR writer), SessionStore::update (every
+    full-row session write), retryable_prompt_error, proxy_model_mappings.
+
