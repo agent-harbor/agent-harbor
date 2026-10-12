@@ -1,0 +1,42 @@
+#+TITLE: A daemon-started agent in a ZFS branch runs at the clone path, not at the repository path
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ fix/branch-launch-path-preservation (based on 65cd9e60a); inferred from code, not measured
+  :area: crates/ah-cli/src/agent/start.rs (`ISOLATION_PATH_PATTERNS`, `is_already_isolated_workspace`), crates/ah-core executor launches that pass a workspace's `exec_path` as `--cwd`
+  :END:
+
+* Observed
+
+  `ah <agent> --branch` and an agent launch that prepares its own ZFS/Btrfs
+  workspace now re-run the launcher inside the branch's path-preserving view,
+  so the agent works at the repository's own path. A launch that is *handed*
+  the clone path as its working directory does not. This covers a task the
+  daemon or the task executor starts with `--cwd <exec_path>`, following the
+  "Programmatically" contract in =specs/CLI/snapshot.md=. That launch matches
+  =ISOLATION_PATH_PATTERNS= (="/tmp/ah-zfs-clones/"=), skips preparation, and
+  runs the agent at =/tmp/ah-zfs-clones/<clone>/…=. That path is the one the
+  dev shell keys its cargo target directory by, and the one the session-level
+  fix removes for CLI launches.
+
+  Not measured: this host is itself an `ah` sandbox, where ZFS shows no pools,
+  so no daemon-started ZFS task could be run. The path is read from code.
+
+* Expected
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= Workflow step 2: "Cow‑overlay:
+  mount/bind so the agent sees the workspace at the original repo path". The
+  "Programmatically" bullet of =specs/CLI/snapshot.md= § "Stacking" hands the
+  task manager =exec_path= and is silent about path preservation. That is a gap
+  in the spec. The executor should launch with the branch context (the
+  =AH_BRANCH_*= variables or `--branch <id>`) instead of a bare clone path, so
+  the launcher can enter the view the way a CLI launch does.
+
+* Suggested direction
+
+  Have the executor pass `--branch <branch_id>`, or export the branch context
+  and the repository path, instead of `--cwd <exec_path>`. Then retire the
+  =/tmp/ah-zfs-clones/= pattern, which can only say "this is a clone" and not
+  which repository path it stands for.

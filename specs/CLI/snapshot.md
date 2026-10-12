@@ -131,6 +131,20 @@ process isolation and agent launchers just as `ah agent branch` does — a branc
   `AH_BRANCH_ID` and `AH_BRANCH_PATH`; a nested `ah sandbox -- …` or
   `ah <agent>` auto-detects them, runs inside the same branch, and does **not**
   prepare a second nested workspace — no explicit `--branch` needed.
+  The variables are a claim, not proof: every descendant inherits them,
+  including a process that runs outside the branch's view, where
+  `AH_BRANCH_PATH` names the source tree. A nested launch therefore compares
+  the directory at `AH_BRANCH_PATH` with the one at `AH_BRANCH_EXEC_PATH`
+  (device and inode). When they are the same, it runs in place. When they differ, it
+  builds the branch's view itself (the same bind `ah branch exec` makes) and
+  runs there. When it cannot compare them, it refuses. It never runs on the
+  source tree with snapshots disabled.
+- _Agent launchers_: `ah <agent> --branch <BRANCH>` is the same composition as
+  `ah branch exec <BRANCH> -- ah <agent>`. For a `cow-overlay` clone the
+  launcher re-runs itself inside the branch's path-preserving view, so the
+  agent — sandboxed or not, ACP or not — works at the repository's own path.
+  A launch that provisions its own `cow-overlay` workspace on ZFS or Btrfs does
+  the same with that workspace, and removes it when the re-run ends.
 - _Programmatically_: a task manager reads `exec_path` from `--json`, sets it as
   the working directory, and launches `ah <agent>` / `ah sandbox` there.
 
@@ -227,6 +241,31 @@ behaviour
 isolation"). Absolute paths, build caches and compiler artifacts therefore stay
 valid. The bind lives only in that command's mount namespace: other processes,
 editors and the host keep seeing the unchanged repository.
+
+**What is bound is the dataset, not only the repository.** A ZFS clone copies
+the whole dataset, so the clone's root is bound over the source dataset's mount
+point, and `CMD` starts at the repository path inside it. Everything else in
+the dataset is the branch's copy at its usual path: sibling repositories, a
+`.repo` directory that a `.git` link points into, and `~/.cache` with its warm
+build outputs. Shapes that are not a dataset clone keep the narrow bind of the
+working copy over the repository: a Btrfs snapshot subvolume, a dataset
+mounted at `/`, and a working copy that is itself a bind of a subtree.
+Two kinds of path keep their host content across the bind:
+
+- **Mounts below the dataset root.** A loop-mounted filesystem under
+  `~/.cache`, a ZFS _child_ dataset (a clone never includes its children) and a
+  sandbox's tmpfs masks are carried over the bind. A mount _inside the
+  repository_ is refused with its name, because the branch does not contain it
+  and carrying it would send writes there to the host.
+- **Agent Harbor's own state, and agent credentials.** Several paths stay live:
+  the managed state root (`$AH_HOME` or `~/.agent-harbor`, which holds the agent
+  homes whose transcripts the recorder reads), the configuration and database
+  directories, every agent's configuration directory under the real home, the
+  directories holding agent credential files, and the running `ah` executable.
+  These must be written where the host reads them. An OAuth refresh written
+  into a clone would rotate the host's token away. Credential _files_ directly
+  in the home (`~/.claude.json`) are the branch's copy: a file bind cannot be
+  replaced by an atomic rename.
 
 The view is **filesystem** isolation only — not a sandbox. `CMD` keeps the
 caller's devices, network and credentials, because process isolation is the

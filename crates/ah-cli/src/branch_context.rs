@@ -50,6 +50,36 @@
 //! They are equal for every branch that is not bound over its source (worktree,
 //! in-place, and any host where a path-preserving view cannot be built), which
 //! is why the historical single-value readers keep working.
+//!
+//! ## What is bound: the dataset, not the directory
+//!
+//! A ZFS clone is a copy of a whole **dataset**, so the view binds the clone's
+//! root over the source dataset's mount point and starts the command at the
+//! repository path inside it ([`plan_view_binding`]). Binding only the
+//! repository directory left everything beside it — sibling repositories, a
+//! `.repo` directory a `.git` link points into, `~/.cache` with its warm build
+//! outputs — as the live host copies, and under a sandbox's private `/tmp`
+//! made them disappear outright. What the clone does not contain, and what the
+//! host must keep seeing written, is carried across the bind instead: mounts
+//! below the dataset root, and the launcher's own state ([`launcher_live_paths`]).
+//!
+//! ## Launchers enter the view too
+//!
+//! `ah <agent> --branch`, and an agent launch whose freshly prepared workspace
+//! is a clone, run the **launcher itself** inside the view
+//! ([`reexec_in_bound_view`]) — the composition the spec already documents as
+//! `ah branch exec <BRANCH> -- ah <agent>`. Everything the launcher starts (the
+//! sandbox, an unsandboxed agent, an ACP adapter) inherits the view, so no
+//! launch arm can run the agent at the clone's own path.
+//!
+//! ## Being inside a branch is a fact about the mount table, not the environment
+//!
+//! The branch context variables are inherited by every descendant, including
+//! ones that end up outside the view (a process the daemon starts on the
+//! host). A nested launcher therefore checks that the path `AH_BRANCH_PATH`
+//! names really *is* the branch's working copy ([`view_presence`]) before
+//! trusting it, rebuilds the view when it is not, and refuses when it cannot
+//! tell — it never runs on the source tree believing it is in the branch.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -170,6 +200,23 @@ pub fn apply_branch_env(command: &mut Command, ctx: &BranchContext<'_>) {
     }
 }
 
+/// Apply [`branch_env`] to **this process**, so everything it starts inherits
+/// the branch context.
+///
+/// Only for a launcher about to start its children (or re-run itself) — before
+/// it has spawned threads that read the environment.
+pub fn export_branch_env(ctx: &BranchContext<'_>) {
+    for (key, value) in branch_env(ctx) {
+        match value {
+            // Safety: called by a launcher before it spawns the children that
+            // are meant to inherit the context, and before any thread of its
+            // own reads the environment.
+            Some(value) => unsafe { std::env::set_var(key, value) },
+            None => unsafe { std::env::remove_var(key) },
+        }
+    }
+}
+
 /// The branch working copy the current process is running inside, if any.
 ///
 /// Prefers the spec name and falls back to the historical alias, so a process
@@ -275,8 +322,10 @@ impl BranchView {
 ///
 /// A path-preserving view is built exactly when the working copy is somewhere
 /// other than the source repository *and* the platform can build one. Everything
-/// else runs at the provider's path, which is what every existing consumer
-/// (`create --exec`, `ah agent start`, the task executor) already does.
+/// else runs at the provider's path. `ah branch exec`/`enter` and the agent
+/// launchers (`--branch`, and a launch whose own workspace is a ZFS/Btrfs clone)
+/// all take this plan; *what* a bound view binds is [`plan_view_binding`]'s
+/// business.
 ///
 /// Git worktrees deliberately stay at the provider's path even though the paths
 /// differ: a worktree is a directory whose `.git` **file** points back into the
@@ -296,28 +345,399 @@ pub fn plan_branch_view(exec_path: &Path, source_path: &Path, provider: &str) ->
     }
 }
 
-/// The path a **launcher** attaching to a branch must use as its working
-/// directory.
+/// One row of `/proc/self/mountinfo`, reduced to what view planning needs.
 ///
-/// One function rather than a method call at the attachment site, because the
-/// decision is the whole of M8's first deliverable's last sentence ("The path
-/// handed to `--cwd` is the branch's **provider** path") and the attachment
-/// site is not reachable from a test: it loads the configuration, resolves the
-/// branch through `prepare_branch_launch` and mutates this process's
-/// environment. Mutating `view.provider_path()` to `view.visible_path()` there
-/// killed nothing, because the only portable fixture creates a `worktree`
-/// branch, for which [`BranchView::AtProviderPath`] makes the two accessors
-/// return the same path — so the site was pinned by nothing and the e2e layer
-/// cannot pin it without a ZFS or Btrfs `cow-overlay` branch bound over its
-/// source.
+/// Format: <https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html>.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountEntry {
+    /// Where the mount is attached (field 5).
+    pub mount_point: PathBuf,
+    /// Which directory *of its filesystem* is mounted there (field 4): `/` for
+    /// a whole filesystem or ZFS dataset, a subdirectory for a bind of one.
+    pub root: PathBuf,
+    /// The filesystem type (first field after the ` - ` separator).
+    pub fs_type: String,
+    /// The mount source: a ZFS dataset name, a block device, `tmpfs`, ….
+    pub source: String,
+}
+
+/// Undo mountinfo's octal escaping of space, tab, newline and backslash.
+fn unescape_mountinfo(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let digits = &bytes[i + 1..i + 4];
+            if digits.iter().all(|d| (b'0'..=b'7').contains(d)) {
+                let value = digits.iter().fold(0u32, |acc, d| acc * 8 + u32::from(d - b'0'));
+                if let Ok(byte) = u8::try_from(value) {
+                    out.push(byte);
+                    i += 4;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse `/proc/self/mountinfo` text. Lines that do not have the documented
+/// shape are skipped rather than failing the whole table.
+pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
+    text.lines()
+        .filter_map(|line| {
+            let (before, after) = line.split_once(" - ")?;
+            let fields: Vec<&str> = before.split(' ').collect();
+            let mut tail = after.split(' ');
+            let fs_type = tail.next()?;
+            let source = tail.next()?;
+            Some(MountEntry {
+                root: PathBuf::from(unescape_mountinfo(fields.get(3)?)),
+                mount_point: PathBuf::from(unescape_mountinfo(fields.get(4)?)),
+                fs_type: unescape_mountinfo(fs_type),
+                source: unescape_mountinfo(source),
+            })
+        })
+        .collect()
+}
+
+/// This process's mount table.
+pub fn read_mount_table() -> Result<Vec<MountEntry>> {
+    let text = std::fs::read_to_string("/proc/self/mountinfo")
+        .context("cannot read /proc/self/mountinfo to plan the branch view")?;
+    Ok(parse_mountinfo(&text))
+}
+
+/// The mount `path` resolves through: the deepest mount point that is a prefix
+/// of it, and among mounts stacked on one point the last (topmost) one.
+fn mount_containing<'a>(mounts: &'a [MountEntry], path: &Path) -> Option<&'a MountEntry> {
+    let mut best: Option<&MountEntry> = None;
+    for entry in mounts {
+        if !path.starts_with(&entry.mount_point) {
+            continue;
+        }
+        let deeper = best.is_none_or(|b| {
+            entry.mount_point.components().count() >= b.mount_point.components().count()
+        });
+        if deeper {
+            best = Some(entry);
+        }
+    }
+    best
+}
+
+/// Exactly what a path-preserving view mounts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewBinding {
+    /// The provider's copy that is bound: the clone's mount point when the whole
+    /// dataset is bound, otherwise the working copy itself.
+    pub bind_source: PathBuf,
+    /// Where it is bound: the source dataset's mount point, or the repository.
+    pub bind_target: PathBuf,
+    /// The command's working directory — the repository path, inside the target.
+    pub working_dir: PathBuf,
+    /// Host paths below the target that keep their host content (see
+    /// `sandbox_core::AgentHarborFsOverlayConfig::carried_host_paths`).
+    pub carried_host_paths: Vec<PathBuf>,
+}
+
+/// Plan the bind that presents `exec_path` (the provider's working copy) at
+/// `source_path` (the repository path).
 ///
-/// The rule: a launcher takes the provider's path even when a path-preserving
-/// presentation exists, because that presentation belongs to a process about
-/// to be replaced by `exec`, and a launcher with a recorder, a sandbox and an
-/// agent still to start cannot take it.
-#[must_use]
-pub fn launcher_working_directory(view: &BranchView) -> &Path {
-    view.provider_path()
+/// **The whole dataset when the copy is a dataset clone.** The provider made
+/// `exec_path` as `<clone mount point>/<rel>` from `<dataset mount point>/<rel>`
+/// (`ZfsProvider` keeps the dataset-relative path). When the mount table shows
+/// exactly that shape — the copy sits at `rel` below the root of a mount, the
+/// repository sits at the same `rel` below the root of a mount of the same
+/// filesystem type — the clone's root is bound over the dataset's mount point,
+/// so siblings, a `.repo` that `.git` points into, and the caches in the same
+/// dataset are all the branch's copies at their usual paths. Anything else
+/// (a Btrfs snapshot subvolume, which is the repository and nothing more; a
+/// dataset mounted at `/`, which cannot be bound over in place) keeps the
+/// narrow bind of the working copy over the repository.
+///
+/// **What the clone does not contain is carried, or refused.** Mounts below the
+/// target (a loop-mounted filesystem under `~/.cache`, a ZFS *child* dataset —
+/// a clone never includes its children — or a sandbox's tmpfs masks) are
+/// carried over the bind with their host content, as are the `live_paths` the
+/// host must keep seeing written. A mount *inside the repository* is refused:
+/// carrying it would send the command's writes there to the host, and leaving
+/// it out would present an empty directory where the user has data.
+pub fn plan_view_binding(
+    exec_path: &Path,
+    source_path: &Path,
+    mounts: &[MountEntry],
+    live_paths: &[PathBuf],
+) -> Result<ViewBinding> {
+    let (bind_source, bind_target) = dataset_roots(exec_path, source_path, mounts)
+        .unwrap_or_else(|| (exec_path.to_path_buf(), source_path.to_path_buf()));
+    let working_dir = source_path.to_path_buf();
+
+    let mut carried: Vec<PathBuf> = Vec::new();
+    for entry in mounts {
+        let point = &entry.mount_point;
+        if !point.starts_with(&bind_target) || point == &bind_target {
+            continue;
+        }
+        if point.starts_with(&working_dir) {
+            anyhow::bail!(
+                "cannot present the branch at {}: {} is a separate {} mount ({}) inside the \
+                 repository, and the branch's copy does not contain it — a ZFS clone never \
+                 includes child datasets. Move that data out of the repository, or create the \
+                 branch with `--working-copy worktree`",
+                working_dir.display(),
+                point.display(),
+                entry.fs_type,
+                entry.source
+            );
+        }
+        carried.push(point.clone());
+    }
+    for path in live_paths {
+        // Only what the bind covers needs carrying, and nothing that is part of
+        // the repository (or contains it) may be: the repository is exactly what
+        // the branch replaces.
+        if path.starts_with(&bind_target)
+            && path != &bind_target
+            && !path.starts_with(&working_dir)
+            && !working_dir.starts_with(path)
+        {
+            carried.push(path.clone());
+        }
+    }
+    carried.sort();
+    carried.dedup();
+    // A carried path below another carried path comes along with it (the
+    // clone is recursive), so only the outermost ones are listed.
+    let mut outermost: Vec<PathBuf> = Vec::new();
+    for path in carried {
+        if !outermost.iter().any(|kept| path.starts_with(kept)) {
+            outermost.push(path);
+        }
+    }
+
+    Ok(ViewBinding {
+        bind_source,
+        bind_target,
+        working_dir,
+        carried_host_paths: outermost,
+    })
+}
+
+/// `(clone mount point, dataset mount point)` when `exec_path` is a dataset
+/// clone of the dataset `source_path` lives in, per the mount table.
+fn dataset_roots(
+    exec_path: &Path,
+    source_path: &Path,
+    mounts: &[MountEntry],
+) -> Option<(PathBuf, PathBuf)> {
+    let clone = mount_containing(mounts, exec_path)?;
+    let source = mount_containing(mounts, source_path)?;
+    let whole = Path::new("/");
+    // Both sides must be whole filesystems: a bind of a subtree (what a sandbox
+    // shows when it carries only its working directory) does not expose the
+    // dataset root, so there is nothing wider to bind.
+    if clone.root != whole || source.root != whole || clone.fs_type != source.fs_type {
+        return None;
+    }
+    // A dataset mounted at `/` cannot be bound over in place, and a copy that
+    // shares the source's mount is not a separate dataset at all.
+    if clone.mount_point == whole
+        || source.mount_point == whole
+        || clone.mount_point == source.mount_point
+    {
+        return None;
+    }
+    let rel = exec_path.strip_prefix(&clone.mount_point).ok()?;
+    let source_root = source_path.strip_prefix(&source.mount_point).ok()?;
+    (source_root == rel).then(|| (clone.mount_point.clone(), source.mount_point.clone()))
+}
+
+/// The paths the host must keep seeing written while a command runs in a
+/// branch view, whatever the branch replaces around them.
+///
+/// - Agent Harbor's own state: the managed state root (agent homes, whose
+///   transcripts the recorder reads from the host side), the configuration
+///   directory (accounts, credential vault) and the database directory. A
+///   launcher inside the view still writes all three, and a write that landed in
+///   the clone would be invisible to the daemon and lost with the branch.
+/// - Every known agent's configuration directory under the real user home, and
+///   the directories holding its credential files. Managed agent homes link
+///   their credentials back to these (`.credentials.json ->
+///   ~/.claude/.credentials.json`), and an OAuth refresh written into the clone
+///   would rotate the host's refresh token away. Credential files directly in
+///   the home (`~/.claude.json`) are *not* carried: a file bind cannot be
+///   replaced by an atomic rename, and those files hold settings, not tokens.
+/// - The running executable, so an `ah` the launcher spawns by path is this
+///   build, not the clone's (possibly older) copy of it.
+///
+/// Every entry is canonical (a carried path must not be a symlink) and exists;
+/// [`plan_view_binding`] keeps only the ones the bind would cover.
+pub fn launcher_live_paths() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(root) = crate::agent::start::ah_managed_state_root() {
+        candidates.push(root);
+    }
+    candidates.extend(ah_core::ah_base_config_dir());
+    candidates.extend(ah_local_db::Database::default_base_dir().ok());
+    if let Some(home) = ah_core::resolve_real_user_home() {
+        for executor in crate::agent::start::every_local_agent_executor() {
+            candidates.push(executor.config_dir(&home));
+            for credential in executor.credential_paths() {
+                if let Some(parent) = home.join(credential).parent() {
+                    if parent != home {
+                        candidates.push(parent.to_path_buf());
+                    }
+                }
+            }
+        }
+    }
+    let directories = candidates.into_iter().filter_map(|path| {
+        let canonical = path.canonicalize().ok()?;
+        canonical.is_dir().then_some(canonical)
+    });
+    let mut live: Vec<PathBuf> = directories.collect();
+    if let Ok(exe) = std::env::current_exe().and_then(|exe| exe.canonicalize()) {
+        // Already covered when it lives in a carried directory (a build in an
+        // agent home's cargo target), and a file carried on its own could not
+        // then be replaced by the next build there.
+        if !live.iter().any(|dir| exe.starts_with(dir)) {
+            live.push(exe);
+        }
+    }
+    live.sort();
+    live.dedup();
+    live
+}
+
+/// The `sandbox-core` overlay that realises `binding`.
+///
+/// `sandbox-core` speaks `String`, so a non-UTF-8 path cannot cross into it;
+/// that is reported rather than mangled.
+#[cfg(target_os = "linux")]
+pub fn overlay_for_binding(
+    binding: &ViewBinding,
+    branch_id: Option<String>,
+) -> Result<sandbox_core::AgentHarborFsOverlayConfig> {
+    let utf8 = |path: &Path| {
+        path.to_str().map(str::to_string).ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot build a path-preserving branch view over the non-UTF-8 path {}",
+                path.display()
+            )
+        })
+    };
+    Ok(sandbox_core::AgentHarborFsOverlayConfig {
+        fuse_mount_path: utf8(&binding.bind_source)?,
+        branch_view_path: utf8(&binding.bind_source)?,
+        branch_id,
+        bind_target: Some(utf8(&binding.bind_target)?),
+        carried_host_paths: binding
+            .carried_host_paths
+            .iter()
+            .map(|path| utf8(path))
+            .collect::<Result<Vec<_>>>()?,
+    })
+}
+
+/// Whether this process sees the branch's working copy at the visible path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewPresence {
+    /// The visible path is the provider's working copy (same device and inode)
+    /// — this process is inside the view, or the branch is not bound at all.
+    Inside,
+    /// Both paths exist and are different directories: this process sees the
+    /// **source** at the visible path. Running here would run on the source.
+    Outside,
+    /// The comparison cannot be made (the provider path is not visible, as
+    /// under a sandbox's private `/tmp` that did not carry it). Treated as a
+    /// refusal by every caller: a launcher must not guess that it is isolated.
+    Unverifiable(String),
+}
+
+/// Compare what `visible` and `provider` resolve to in this mount namespace.
+///
+/// This is the test the environment cannot fake: an inherited `AH_BRANCH_PATH`
+/// says where the branch *would* be visible, and only the inode at that path
+/// says whether it is. Measured before this check existed: an `ah sandbox`
+/// started outside the view with the branch variables set ran on
+/// `zfs_root/root/home` — the live dataset — with snapshots disabled, because
+/// it trusted the variable.
+pub fn view_presence(visible: &Path, provider: &Path) -> ViewPresence {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if visible == provider {
+            return ViewPresence::Inside;
+        }
+        let identity = |path: &Path| std::fs::metadata(path).map(|m| (m.dev(), m.ino()));
+        match (identity(visible), identity(provider)) {
+            (Ok(a), Ok(b)) if a == b => ViewPresence::Inside,
+            (Ok(_), Ok(_)) => ViewPresence::Outside,
+            (Err(error), _) => ViewPresence::Unverifiable(format!(
+                "the branch path {} is not accessible here: {error}",
+                visible.display()
+            )),
+            (_, Err(error)) => ViewPresence::Unverifiable(format!(
+                "the branch's working copy {} is not visible here: {error}",
+                provider.display()
+            )),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Off Unix no view is ever bound ([`plan_branch_view`]), so the two
+        // paths are the same path whenever a branch is entered.
+        if visible == provider {
+            ViewPresence::Inside
+        } else {
+            ViewPresence::Unverifiable(format!(
+                "cannot compare {} with {} on this platform",
+                visible.display(),
+                provider.display()
+            ))
+        }
+    }
+}
+
+/// The provider path of the path-preserving branch view this process is
+/// inside, if it is inside one — for a sandbox started here to keep visible
+/// across its private `/tmp`, so the launches inside that sandbox can still
+/// confirm where they are.
+pub fn provider_path_to_keep_visible() -> Option<PathBuf> {
+    match inherited_branch_view()? {
+        BranchView::BoundOverSourcePath {
+            exec_path,
+            source_path,
+        } if view_presence(&source_path, &exec_path) == ViewPresence::Inside => Some(exec_path),
+        _ => None,
+    }
+}
+
+/// The branch an outer launcher put this process in, from the branch context
+/// variables — *claimed*, not verified; pair it with [`view_presence`].
+///
+/// `None` when no branch path is exported. A spec-spelled `AH_BRANCH_PATH`
+/// without `AH_BRANCH_EXEC_PATH` (an older launcher, a hook) names a working
+/// copy used at its own path.
+pub fn inherited_branch_view() -> Option<BranchView> {
+    let absolute =
+        |key: &str| std::env::var_os(key).map(PathBuf::from).filter(|path| path.is_absolute());
+    let visible = absolute(ENV_BRANCH_PATH);
+    let provider = absolute(ENV_BRANCH_EXEC_PATH);
+    match (visible, provider) {
+        (Some(visible), Some(provider)) if visible != provider => {
+            Some(BranchView::BoundOverSourcePath {
+                exec_path: provider,
+                source_path: visible,
+            })
+        }
+        (Some(path), _) | (None, Some(path)) => Some(BranchView::AtProviderPath(path)),
+        (None, None) => None,
+    }
 }
 
 /// Exit the way `status` says the command ended.
@@ -326,7 +746,7 @@ pub fn launcher_working_directory(view: &BranchView) -> &Path {
 /// code, so the caller's shell reports "Terminated"/"Killed" for a command run
 /// through `ah branch exec` exactly as it would for the command run directly.
 #[cfg(unix)]
-fn exit_like(status: std::process::ExitStatus) -> ! {
+pub fn exit_like(status: std::process::ExitStatus) -> ! {
     use std::os::unix::process::ExitStatusExt;
 
     if let Some(signal) = status.signal() {
@@ -342,7 +762,7 @@ fn exit_like(status: std::process::ExitStatus) -> ! {
 }
 
 #[cfg(not(unix))]
-fn exit_like(status: std::process::ExitStatus) -> ! {
+pub fn exit_like(status: std::process::ExitStatus) -> ! {
     std::process::exit(status.code().unwrap_or(1))
 }
 
@@ -363,14 +783,7 @@ pub async fn run_in_branch(
     // Export the branch context into *our* environment: the command inherits
     // it, and — for the bound view — so does the launcher machinery, which
     // spawns the command through a fork rather than through `Command::env`.
-    for (key, value) in branch_env(ctx) {
-        match value {
-            // Safety: `ah` is about to exec or fork-and-exec; no other thread
-            // reads the environment between here and then.
-            Some(value) => unsafe { std::env::set_var(key, value) },
-            None => unsafe { std::env::remove_var(key) },
-        }
-    }
+    export_branch_env(ctx);
 
     match view {
         BranchView::AtProviderPath(path) => exec_at_path(path, argv),
@@ -451,7 +864,38 @@ impl std::error::Error for SpawnFailure {
     }
 }
 
-/// Run `argv` with `exec_path` bound over `source_path`, cwd `source_path`.
+/// Run the launcher that called this — the running `ah`, with this process's
+/// own arguments — inside the path-preserving view of a branch, and return its
+/// exit status.
+///
+/// This is how `ah <agent> --branch` (and an agent launch whose prepared
+/// workspace is a clone) puts the *whole* launch inside the view: the re-run
+/// launcher finds itself inside the branch ([`view_presence`] answers
+/// [`ViewPresence::Inside`]), starts its sandbox or its agent with the
+/// repository path as the working directory, and needs no per-arm handling.
+/// The branch context must already be exported, because that is how the
+/// re-run launcher learns which branch it is in.
+///
+/// `/proc/self/exe` rather than the executable's path: inside the view that
+/// path may resolve to the clone's copy of the binary, which is whatever was
+/// there when the branch was created.
+pub async fn reexec_in_bound_view(
+    branch_id: &str,
+    exec_path: &Path,
+    source_path: &Path,
+) -> Result<std::process::ExitStatus> {
+    let mut argv: Vec<OsString> = vec![OsString::from("/proc/self/exe")];
+    argv.extend(std::env::args_os().skip(1));
+    run_in_bound_view(branch_id, exec_path, source_path, &argv).await
+}
+
+/// Run `argv` with the branch bound over its source, cwd `source_path`.
+///
+/// What is bound is planned by [`plan_view_binding`] from this process's mount
+/// table: the clone's dataset root over the source dataset's mount point when
+/// the working copy is a dataset clone, the working copy over the repository
+/// otherwise, with mounts below the bind and [`launcher_live_paths`] carried
+/// across it.
 ///
 /// This calls the product's existing path-preservation machinery rather than
 /// adding a second one: [`sandbox_core::AgentHarborFsOverlayConfig`] is the same
@@ -471,7 +915,24 @@ async fn run_in_bound_view(
     argv: &[OsString],
 ) -> Result<std::process::ExitStatus> {
     use sandbox_core::namespaces::NamespaceConfig;
-    use sandbox_core::{AgentHarborFsOverlayConfig, MountNamespaceScope, ProcessConfig, Sandbox};
+    use sandbox_core::{MountNamespaceScope, ProcessConfig, Sandbox};
+
+    let mounts = read_mount_table()?;
+    let binding = plan_view_binding(exec_path, source_path, &mounts, &launcher_live_paths())?;
+    tracing::debug!(
+        bind_source = %binding.bind_source.display(),
+        bind_target = %binding.bind_target.display(),
+        working_dir = %binding.working_dir.display(),
+        carried = ?binding.carried_host_paths,
+        "entering the path-preserving branch view"
+    );
+    let overlay = overlay_for_binding(&binding, Some(branch_id.to_string()))?;
+    let working_dir = binding.working_dir.to_str().map(str::to_string).ok_or_else(|| {
+        anyhow::anyhow!(
+            "cannot run in the non-UTF-8 working directory {}",
+            binding.working_dir.display()
+        )
+    })?;
 
     // `sandbox-core` speaks `String`, so a non-UTF-8 argument cannot cross into
     // it. Say so instead of mangling the command.
@@ -517,7 +978,7 @@ async fn run_in_bound_view(
 
     let process_config = ProcessConfig {
         command,
-        working_dir: Some(source_path.to_string_lossy().to_string()),
+        working_dir: Some(working_dir),
         // Inherited, not replaced: the branch context was exported into this
         // process before we got here, and `ah branch exec` is a launcher, not a
         // sandbox — stripping the caller's environment would break the very
@@ -526,11 +987,7 @@ async fn run_in_bound_view(
         tmpfs_size: None,
         net_isolation: false,
         allow_internet: true,
-        agentharborfs_overlay: Some(AgentHarborFsOverlayConfig {
-            fuse_mount_path: exec_path.to_string_lossy().to_string(),
-            branch_view_path: exec_path.to_string_lossy().to_string(),
-            branch_id: Some(branch_id.to_string()),
-        }),
+        agentharborfs_overlay: Some(overlay),
         agentharborfs_interpose_runtime_dir: None,
         allow_containers: true,
         init_files: Vec::new(),
@@ -636,56 +1093,232 @@ mod tests {
         assert!(is_removed(&env, ENV_BRANCH_TASK_ID));
     }
 
-    /// A launcher attaching to a branch takes the **provider** path, even when
-    /// a path-preserving presentation exists.
+    /// A launcher attaching to a branch works where the branch is **visible**.
     ///
-    /// M8's first deliverable ends on this sentence, and until this cell it was
-    /// the one part of it nothing asserted: `attach_to_branch` is reached only
-    /// after a configuration load, a branch resolution and an environment
-    /// mutation, and the only portable fixture creates a `worktree` branch —
-    /// for which [`BranchView::AtProviderPath`] makes `visible_path` and
-    /// `provider_path` the same path, so swapping them end to end is
-    /// observationally identical. Measured: mutating the attachment site to
-    /// `visible_path` killed nothing across the launcher e2e suites and the
-    /// `ah-cli` unit suite.
-    ///
-    /// Two rows, because one of them is the whole point: the bound view is the
-    /// shape where the two paths differ, and the launcher must still get the
-    /// provider's.
+    /// This used to be the opposite rule — `launcher_working_directory`
+    /// returned the provider path, on the reasoning that a launcher "cannot take"
+    /// the bound presentation — and that is what put every agent session in a
+    /// ZFS branch under `/tmp/ah-zfs-clones/…`, where the dev shell keyed its
+    /// cargo target directory by the clone path and every session built cold.
+    /// A launcher now enters the view itself (`reexec_in_bound_view`), so the
+    /// visible path is both its working directory and the agent's.
     ///
     /// @tag ah-cli
     /// @tag cli
     /// @tag unit
     #[test]
-    fn test_a_launcher_attaching_to_a_branch_runs_at_the_provider_path() {
-        // The portable shape: one path, so this row says only that nothing
-        // invented a second one.
-        let at_provider = BranchView::AtProviderPath(PathBuf::from("/w/worktrees/branch-1"));
-        assert_eq!(
-            launcher_working_directory(&at_provider),
-            Path::new("/w/worktrees/branch-1")
-        );
-
-        // The shape that distinguishes them. A `cow-overlay` branch can be
-        // *presented* at the repository's own path inside a mount namespace,
-        // and a launcher cannot take that presentation: it has a recorder, a
-        // sandbox and an agent still to start, and the namespace belongs to a
-        // process about to be replaced by `exec`.
+    fn test_a_launcher_attaching_to_a_branch_works_at_the_visible_path() {
         let bound = BranchView::BoundOverSourcePath {
             exec_path: PathBuf::from("/tmp/ah-zfs-clones/clone/repo"),
             source_path: PathBuf::from("/srv/repo"),
         };
+        assert_eq!(bound.visible_path(), Path::new("/srv/repo"));
         assert_eq!(
-            launcher_working_directory(&bound),
+            bound.provider_path(),
             Path::new("/tmp/ah-zfs-clones/clone/repo"),
-            "a launcher runs where the working copy really is, not where it is presented"
+            "the provider path stays recorded: it is what the view is bound from and what a \
+             snapshot of the branch resolves"
         );
-        assert_ne!(
-            launcher_working_directory(&bound),
-            bound.visible_path(),
-            "…and the two are genuinely different facts in this shape, so the row is not \
-             vacuous the way the worktree row alone would be"
+        let at_provider = BranchView::AtProviderPath(PathBuf::from("/w/worktrees/branch-1"));
+        assert_eq!(at_provider.visible_path(), at_provider.provider_path());
+    }
+
+    fn mount(point: &str, root: &str, fs_type: &str, source: &str) -> MountEntry {
+        MountEntry {
+            mount_point: PathBuf::from(point),
+            root: PathBuf::from(root),
+            fs_type: fs_type.to_string(),
+            source: source.to_string(),
+        }
+    }
+
+    /// The real mount table of a host where `/home` is a ZFS dataset and an
+    /// agent branch of it is mounted under `/tmp/ah-zfs-clones`.
+    fn zfs_home_host() -> Vec<MountEntry> {
+        vec![
+            mount("/", "/", "zfs", "zfs_root/root"),
+            mount("/tmp", "/", "tmpfs", "tmpfs"),
+            mount("/home", "/", "zfs", "zfs_root/root/home"),
+            mount(
+                "/home/u/.cache/agent-harbor/btrfs_mount",
+                "/",
+                "btrfs",
+                "/dev/loop99",
+            ),
+            mount(
+                "/tmp/ah-zfs-clones/clone",
+                "/",
+                "zfs",
+                "zfs_root/root/home-ah_branch_1",
+            ),
+        ]
+    }
+
+    /// `mountinfo` is parsed by field position, with its octal escapes undone,
+    /// so a mount point with a space in it is still the right path.
+    #[test]
+    fn test_mountinfo_is_parsed_with_escapes_and_optional_fields() {
+        let text = "\
+36 1 0:30 / / rw,relatime shared:1 - zfs zfs_root/root rw,xattr
+94 36 0:51 / /home rw,noatime shared:40 - zfs zfs_root/root/home rw
+120 94 0:52 /zahary/ah/dev /tmp/a\\040b rw master:3 shared:7 - zfs zfs_root/root/home-x rw
+garbage line without separator
+";
+        let mounts = parse_mountinfo(text);
+        assert_eq!(mounts.len(), 3, "the malformed line is skipped, not fatal");
+        assert_eq!(mounts[1], mount("/home", "/", "zfs", "zfs_root/root/home"));
+        assert_eq!(
+            mounts[2],
+            mount("/tmp/a b", "/zahary/ah/dev", "zfs", "zfs_root/root/home-x"),
+            "two optional fields, and an escaped space in the mount point"
         );
+    }
+
+    /// The task's defect B: binding only `--cwd` left the repository's
+    /// siblings live (or, under a private `/tmp`, missing). A ZFS clone is
+    /// bound **whole**, over the dataset's mount point, with the repository as
+    /// the working directory inside it.
+    ///
+    /// @tag ah-cli
+    /// @tag unit
+    #[test]
+    fn test_a_zfs_clone_is_bound_over_the_whole_source_dataset() {
+        let binding = plan_view_binding(
+            Path::new("/tmp/ah-zfs-clones/clone/u/m/dev/runquota"),
+            Path::new("/home/u/m/dev/runquota"),
+            &zfs_home_host(),
+            &[],
+        )
+        .expect("plan");
+        assert_eq!(binding.bind_source, Path::new("/tmp/ah-zfs-clones/clone"));
+        assert_eq!(binding.bind_target, Path::new("/home"));
+        assert_eq!(binding.working_dir, Path::new("/home/u/m/dev/runquota"));
+        assert_eq!(
+            binding.carried_host_paths,
+            vec![PathBuf::from("/home/u/.cache/agent-harbor/btrfs_mount")],
+            "a mount below the dataset root is not part of the clone; it is carried with its \
+             host content instead of being covered"
+        );
+    }
+
+    /// The launcher's own state stays where the host reads it, and nothing
+    /// inside (or containing) the repository is ever carried: the repository is
+    /// exactly what the branch replaces.
+    #[test]
+    fn test_live_paths_are_carried_only_outside_the_repository() {
+        let live = [
+            PathBuf::from("/home/u/.agent-harbor"),
+            PathBuf::from("/home/u/.claude"),
+            PathBuf::from("/home/u/m/dev/runquota/.state"), // inside the repo
+            PathBuf::from("/home/u"),                       // contains the repo
+            PathBuf::from("/var/lib/elsewhere"),            // not covered by the bind
+        ];
+        let binding = plan_view_binding(
+            Path::new("/tmp/ah-zfs-clones/clone/u/m/dev/runquota"),
+            Path::new("/home/u/m/dev/runquota"),
+            &zfs_home_host(),
+            &live,
+        )
+        .expect("plan");
+        assert_eq!(
+            binding.carried_host_paths,
+            vec![
+                PathBuf::from("/home/u/.agent-harbor"),
+                PathBuf::from("/home/u/.cache/agent-harbor/btrfs_mount"),
+                PathBuf::from("/home/u/.claude"),
+            ]
+        );
+    }
+
+    /// A mount inside the repository — a ZFS child dataset at `target/`, say —
+    /// is neither in the clone nor carriable without sending the command's
+    /// writes to the host. The view is refused, naming the mount.
+    #[test]
+    fn test_a_mount_inside_the_repository_refuses_the_view() {
+        let mut mounts = zfs_home_host();
+        mounts.push(mount(
+            "/home/u/m/dev/runquota/target",
+            "/",
+            "zfs",
+            "zfs_root/root/home/target",
+        ));
+        let error = plan_view_binding(
+            Path::new("/tmp/ah-zfs-clones/clone/u/m/dev/runquota"),
+            Path::new("/home/u/m/dev/runquota"),
+            &mounts,
+            &[],
+        )
+        .expect_err("a child dataset inside the repository must be refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("/home/u/m/dev/runquota/target"),
+            "{message}"
+        );
+        assert!(message.contains("child datasets"), "{message}");
+    }
+
+    /// Shapes that are not a dataset clone of the source keep the narrow bind:
+    /// a Btrfs snapshot subvolume is the repository and nothing more, a dataset
+    /// mounted at `/` cannot be bound over in place, and a working copy that is
+    /// a bind of a subtree exposes no dataset root.
+    #[test]
+    fn test_only_a_dataset_clone_widens_the_bind() {
+        let narrow = |exec: &str, source: &str, mounts: &[MountEntry]| {
+            let binding =
+                plan_view_binding(Path::new(exec), Path::new(source), mounts, &[]).expect("plan");
+            assert_eq!(
+                (binding.bind_source.as_path(), binding.bind_target.as_path()),
+                (Path::new(exec), Path::new(source)),
+                "{exec} over {source} must stay a narrow bind"
+            );
+        };
+        let btrfs = vec![
+            mount("/", "/", "ext4", "/dev/sda1"),
+            mount("/srv", "/", "btrfs", "/dev/sdb"),
+        ];
+        narrow("/srv/ah_workspace_1", "/srv/repo", &btrfs);
+
+        let root_dataset = vec![
+            mount("/", "/", "zfs", "rpool/root"),
+            mount("/tmp/ah-zfs-clones/c", "/", "zfs", "rpool/root-ah_branch"),
+        ];
+        narrow("/tmp/ah-zfs-clones/c/srv/repo", "/srv/repo", &root_dataset);
+
+        let mut subtree = zfs_home_host();
+        subtree.push(mount(
+            "/tmp/carried/u/repo",
+            "/u/repo",
+            "zfs",
+            "zfs_root/root/home-ah_branch_1",
+        ));
+        narrow("/tmp/carried/u/repo", "/home/u/repo", &subtree);
+    }
+
+    /// Presence is decided by inode: the same directory is inside, two
+    /// different directories are outside (the visible path is the source), and
+    /// a provider path this process cannot see is unverifiable — never assumed.
+    #[test]
+    fn test_view_presence_compares_inodes_not_names() {
+        let root = tempfile::TempDir::new().expect("temp root");
+        let source = root.path().join("source");
+        let clone = root.path().join("clone");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&clone).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&clone, root.path().join("alias")).unwrap();
+
+        assert_eq!(view_presence(&source, &source), ViewPresence::Inside);
+        assert_eq!(view_presence(&source, &clone), ViewPresence::Outside);
+        #[cfg(unix)]
+        assert_eq!(
+            view_presence(&root.path().join("alias"), &clone),
+            ViewPresence::Inside,
+            "two names for one directory are one directory"
+        );
+        assert!(matches!(
+            view_presence(&source, &root.path().join("hidden-by-a-private-tmp")),
+            ViewPresence::Unverifiable(_)
+        ));
     }
 
     /// `none` is not a provider name the spec lists, and exporting it would
@@ -761,6 +1394,18 @@ mod tests {
             assert_eq!(zfs, BranchView::AtProviderPath(clone.to_path_buf()));
         }
 
+        // Btrfs snapshots and AgentHarborFS views are presented at the
+        // repository path the same way.
+        for provider in ["btrfs", "agentharborfs"] {
+            assert_eq!(
+                matches!(
+                    plan_branch_view(clone, source_path, provider),
+                    BranchView::BoundOverSourcePath { .. }
+                ),
+                cfg!(target_os = "linux"),
+                "{provider}"
+            );
+        }
         // Git worktrees run where git made them.
         assert_eq!(
             plan_branch_view(clone, source_path, "git"),

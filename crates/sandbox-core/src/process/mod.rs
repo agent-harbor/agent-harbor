@@ -1080,6 +1080,31 @@ pub struct AgentHarborFsOverlayConfig {
     pub branch_view_path: String,
     /// Branch/snapshot ID for logging and troubleshooting
     pub branch_id: Option<String>,
+    /// Where `branch_view_path` is bound. `None` keeps the F18 behaviour of
+    /// binding it over the working directory.
+    ///
+    /// A ZFS clone is a copy of the **whole dataset**, and binding only the
+    /// working directory leaves its siblings (other repositories, a `.repo`
+    /// directory a `.git` link points into, the caches under `~/.cache`) as
+    /// the live host copies — or, under a private `/tmp`, missing. Setting this
+    /// to the source dataset's mount point (with `branch_view_path` the clone's
+    /// mount point) presents the whole clone at the paths the dataset normally
+    /// occupies; the working directory must lie inside it.
+    #[serde(default)]
+    pub bind_target: Option<String>,
+    /// Host paths under the bind target that keep their **host** content across
+    /// the bind: each is cloned (recursively, with its submounts) before the
+    /// bind covers it and re-attached on top afterwards.
+    ///
+    /// Two kinds of path need this. Mounts the host has below the bind target
+    /// (a loop-mounted filesystem under `~/.cache`, a ZFS child dataset, the
+    /// sandbox's own tmpfs masks) are not part of the clone, and covering them
+    /// would hide them or — for a mask — unhide what it masked. And the
+    /// launcher's own state (its database, credential vault, the agent homes
+    /// whose transcripts the recorder reads) must keep being written where the
+    /// host reads it.
+    #[serde(default)]
+    pub carried_host_paths: Vec<String>,
 }
 
 impl Default for ProcessConfig {
@@ -2942,7 +2967,17 @@ impl ProcessManager {
 
         let fuse_mount = Path::new(&agentharborfs_config.fuse_mount_path);
         let branch_view = Path::new(&agentharborfs_config.branch_view_path);
-        let target = Path::new(working_dir);
+        // The bind target is the working directory unless the caller asked for
+        // a wider one (a whole dataset, see `bind_target`), which must then
+        // contain the working directory: the process starts there.
+        let target_string = agentharborfs_config.bind_target.as_ref().unwrap_or(working_dir);
+        let target = Path::new(target_string);
+        if !Path::new(working_dir).starts_with(target) {
+            return Err(Error::Execution(format!(
+                "the working directory {working_dir} is not inside the overlay bind target \
+                 {target_string}"
+            )));
+        }
 
         // Validate paths exist
         if !fuse_mount.exists() {
@@ -2972,37 +3007,46 @@ impl ProcessManager {
         // accessing the AgentHarborFS overlay directly
         if target.starts_with(fuse_mount) {
             debug!(
-                "Working directory {} is already under AgentHarborFS mount {}, skipping bind mount",
-                working_dir, agentharborfs_config.fuse_mount_path
+                "Bind target {} is already under AgentHarborFS mount {}, skipping bind mount",
+                target_string, agentharborfs_config.fuse_mount_path
             );
             return Ok(());
         }
 
         // Ensure target directory exists
         if !target.exists() {
-            warn!("Working directory does not exist: {}", working_dir);
+            warn!("Overlay bind target does not exist: {}", target_string);
             return Err(Error::Execution(format!(
-                "Working directory does not exist: {}",
-                working_dir
+                "Overlay bind target does not exist: {}",
+                target_string
             )));
         }
+
+        // Take the host paths that must survive the bind *before* it covers
+        // them. A failure is fatal rather than skipped: a carried path is either
+        // a host mount (skipping it would expose what a mask hid, or hide a
+        // filesystem the caller relies on) or the launcher's own state (skipping
+        // it would send the launcher's writes into the branch).
+        let carried = self.clone_carried_host_paths(agentharborfs_config, target)?;
 
         // Perform the bind mount
         // This makes the AgentHarborFS overlay visible at the working directory path
         info!(
-            "Bind-mounting AgentHarborFS overlay: {} -> {}{}",
+            "Bind-mounting AgentHarborFS overlay: {} -> {}{} (working directory {}, {} carried host path(s))",
             agentharborfs_config.branch_view_path,
-            working_dir,
+            target_string,
             agentharborfs_config
                 .branch_id
                 .as_ref()
                 .map(|id| format!(" (branch: {})", id))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            working_dir,
+            carried.len()
         );
 
         mount(
             Some(branch_view.to_str().unwrap_or(&agentharborfs_config.branch_view_path)),
-            working_dir.as_str(),
+            target_string.as_str(),
             None::<&str>,
             MsFlags::MS_BIND,
             None::<&str>,
@@ -3010,16 +3054,85 @@ impl ProcessManager {
         .map_err(|e| {
             error!(
                 "Failed to bind-mount AgentHarborFS overlay {} -> {}: {}",
-                agentharborfs_config.branch_view_path, working_dir, e
+                agentharborfs_config.branch_view_path, target_string, e
             );
             Error::Execution(format!("Failed to bind-mount AgentHarborFS overlay: {}", e))
         })?;
 
+        for (path, is_file, tree) in carried {
+            sandbox_fs::mount_api::ensure_mountpoint(&path, is_file)
+                .and_then(|()| sandbox_fs::mount_api::attach_tree(&tree, &path))
+                .map_err(|e| {
+                    Error::Execution(format!(
+                        "Failed to keep the host's {} across the overlay bind: {e}",
+                        path.display()
+                    ))
+                })?;
+            debug!(path = %path.display(), "re-attached a host path over the overlay bind");
+        }
+
+        // The bind replaced what `working_dir` names; a clone that lacks it
+        // cannot be entered, and saying so beats a bare `chdir` ENOENT.
+        if !Path::new(working_dir).is_dir() {
+            return Err(Error::Execution(format!(
+                "the working directory {working_dir} does not exist in the overlay {}",
+                agentharborfs_config.branch_view_path
+            )));
+        }
+
         debug!(
             "Successfully bind-mounted AgentHarborFS overlay at {}",
-            working_dir
+            target_string
         );
         Ok(())
+    }
+
+    /// Clone every configured carried host path (see
+    /// [`AgentHarborFsOverlayConfig::carried_host_paths`]), so it can be
+    /// re-attached once the overlay bind has covered it.
+    ///
+    /// Only paths strictly below `target` are meaningful — anything else is not
+    /// covered by the bind — and a carried path that does not exist on the host
+    /// has nothing to carry. Both are skipped. The clones are taken in path
+    /// order, so a carried path that lies under another one is attached after
+    /// it and stays visible.
+    fn clone_carried_host_paths(
+        &self,
+        overlay: &AgentHarborFsOverlayConfig,
+        target: &std::path::Path,
+    ) -> Result<Vec<(std::path::PathBuf, bool, std::os::fd::OwnedFd)>> {
+        let mut paths: Vec<std::path::PathBuf> = overlay
+            .carried_host_paths
+            .iter()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute() && p.starts_with(target) && p != target)
+            .collect();
+        paths.sort();
+        paths.dedup();
+        let mut carried = Vec::with_capacity(paths.len());
+        for path in paths {
+            // `symlink_metadata`, not `exists`: a carried path that is itself
+            // a symlink is carried as the link's target would be by the kernel
+            // (`open_tree` follows it), which is not what was asked for.
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                debug!(path = %path.display(), "carried host path does not exist; nothing to carry");
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                return Err(Error::Execution(format!(
+                    "refusing to carry {} across the overlay bind: it is a symbolic link",
+                    path.display()
+                )));
+            }
+            let tree = sandbox_fs::mount_api::clone_tree(&path).map_err(|e| {
+                Error::Execution(format!(
+                    "Failed to take the host's {} before the overlay bind: {e}",
+                    path.display()
+                ))
+            })?;
+            carried.push((path, !meta.is_dir(), tree));
+        }
+        Ok(carried)
     }
 
     /// Setup filesystem bind mounts in the mount namespace.
@@ -3910,6 +4023,8 @@ mod tests {
                 fuse_mount_path: "/tmp/agentharborfs".to_string(),
                 branch_view_path: "/tmp/agentharborfs".to_string(),
                 branch_id: Some("test-branch-123".to_string()),
+                bind_target: None,
+                carried_host_paths: vec![],
             }),
             agentharborfs_interpose_runtime_dir: None,
             init_files: vec![],
@@ -3940,6 +4055,8 @@ mod tests {
                 fuse_mount_path: "/tmp/ah-afs-interpose/backstore".to_string(),
                 branch_view_path: "/tmp/ah-afs-interpose/backstore".to_string(),
                 branch_id: None,
+                bind_target: None,
+                carried_host_paths: vec![],
             }),
             agentharborfs_interpose_runtime_dir: None,
             init_files: vec![],
@@ -3976,6 +4093,8 @@ mod tests {
                 fuse_mount_path: "/run/user/1000/agentharborfs/backstore".to_string(),
                 branch_view_path: "/run/user/1000/agentharborfs/backstore".to_string(),
                 branch_id: None,
+                bind_target: None,
+                carried_host_paths: vec![],
             }),
             agentharborfs_interpose_runtime_dir: None,
             init_files: vec![],
@@ -3993,6 +4112,33 @@ mod tests {
         assert_eq!(
             manager.sandbox_mount_targets(),
             vec![std::path::PathBuf::from("/tmp/repo")]
+        );
+    }
+
+    /// A path-preserving view bound at a dataset root: the private `/tmp` must
+    /// carry the bind target and every host path re-attached on top of it,
+    /// not the working directory inside the target (which is no mount at all).
+    #[test]
+    fn overlay_bind_target_and_carried_paths_are_sandbox_mounts() {
+        let config = ProcessConfig {
+            command: vec!["true".to_string()],
+            working_dir: Some("/tmp/data/repo".to_string()),
+            agentharborfs_overlay: Some(AgentHarborFsOverlayConfig {
+                fuse_mount_path: "/srv/clone".to_string(),
+                branch_view_path: "/srv/clone".to_string(),
+                branch_id: None,
+                bind_target: Some("/tmp/data".to_string()),
+                carried_host_paths: vec!["/tmp/data/state".to_string()],
+            }),
+            ..ProcessConfig::default()
+        };
+        let manager = ProcessManager::with_config(config);
+        assert_eq!(
+            manager.sandbox_mount_targets(),
+            vec![
+                std::path::PathBuf::from("/tmp/data"),
+                std::path::PathBuf::from("/tmp/data/state")
+            ]
         );
     }
 

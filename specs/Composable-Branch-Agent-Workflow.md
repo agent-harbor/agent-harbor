@@ -116,10 +116,13 @@ This:
 2. Sets `AH_BRANCH_ID`, `AH_BRANCH_PATH`, `AH_SNAPSHOT_PROVIDER` (plus the
    compatibility aliases above)
 3. Sets CWD to the branch path. When the branch's working copy is a CoW clone
-   elsewhere, Linux builds a path-preserving view first — the clone is
-   bind-mounted over the original repository path in a private mount namespace —
-   so the branch path **is** the repository's usual path and absolute paths stay
-   valid. See
+   elsewhere, Linux builds a path-preserving view first — the clone's dataset
+   root is bind-mounted over the source dataset's mount point in a private
+   mount namespace — so the branch path **is** the repository's usual path,
+   absolute paths stay valid, and the repository's siblings in the dataset are
+   the branch's copies too. Agent launchers given `--branch` enter the same
+   view, and a nested launch confirms by inode that it is inside the view
+   before it trusts the branch variables. See
    [`ah branch exec` in the CLI spec](CLI/snapshot.md#ah-branch-exec) for the
    cases where that is not possible.
 4. Executes the command directly — no shell is involved, so use `-- sh -c '…'`

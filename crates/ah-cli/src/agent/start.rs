@@ -127,7 +127,7 @@ const CLAUDE_CREDENTIAL_PREFLIGHT_ERROR: &str = "The selected Claude credential 
 /// real location on Windows, and quietly writing an agent HOME (with projected
 /// credentials in it) somewhere other than where the operator will look for it
 /// is worse than refusing to launch.
-fn ah_managed_state_root() -> anyhow::Result<PathBuf> {
+pub(crate) fn ah_managed_state_root() -> anyhow::Result<PathBuf> {
     if let Some(ah_home) = std::env::var_os("AH_HOME").filter(|value| !value.is_empty()) {
         return Ok(PathBuf::from(ah_home));
     }
@@ -139,6 +139,42 @@ fn ah_managed_state_root() -> anyhow::Result<PathBuf> {
         )
     })?;
     Ok(home.join(".agent-harbor"))
+}
+
+/// The executor that runs `agent` on this host, or `None` for the cloud agents,
+/// which are launched through ACP adapters rather than by `ah agent start`.
+pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn AgentExecutor>> {
+    Some(match agent {
+        AgentSoftware::Claude => Box::new(ah_agents::claude()),
+        AgentSoftware::Codex => Box::new(ah_agents::codex()),
+        AgentSoftware::Copilot => Box::new(ah_agents::copilot_cli()),
+        AgentSoftware::CursorCli => Box::new(ah_agents::cursor_cli()),
+        AgentSoftware::Cursor => Box::new(ah_agents::cursor()),
+        AgentSoftware::Gemini => Box::new(ah_agents::gemini()),
+        AgentSoftware::Acp => Box::new(ah_agents::acp()),
+        AgentSoftware::Amp => Box::new(ah_agents::amp()),
+        AgentSoftware::CloudCodex
+        | AgentSoftware::CloudCopilot
+        | AgentSoftware::CloudCursor
+        | AgentSoftware::CloudJules => return None,
+        AgentSoftware::Opencode => Box::new(ah_agents::opencode()),
+        AgentSoftware::Qwen => Box::new(ah_agents::qwen()),
+        AgentSoftware::Goose => Box::new(ah_agents::goose()),
+        AgentSoftware::Grok => Box::new(ah_agents::grok()),
+        AgentSoftware::AntiGravity => Box::new(ah_agents::antigravity()),
+        AgentSoftware::Antigravity => Box::new(ah_agents::antigravity_gui()),
+    })
+}
+
+/// Every agent `ah agent start` can run locally — for the questions that are
+/// about all of them at once, such as which configuration directories hold
+/// credentials a branch view must leave live
+/// (`crate::branch_context::launcher_live_paths`).
+pub(crate) fn every_local_agent_executor() -> Vec<Box<dyn AgentExecutor>> {
+    <AgentSoftware as clap::ValueEnum>::value_variants()
+        .iter()
+        .filter_map(|agent| local_agent_executor(*agent))
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -1453,8 +1489,15 @@ fn path_is_inside_entered_branch(path: &Path, branch_path: &Path) -> bool {
 /// assert!(!is_already_isolated_workspace(regular));
 /// ```
 pub fn is_already_isolated_workspace(path: &Path) -> bool {
-    if let Some(branch_path) = crate::branch_context::branch_path_from_env() {
-        if path_is_inside_entered_branch(path, &branch_path) {
+    // The branch context is only a claim: it is inherited by every descendant,
+    // including one that runs outside the branch's view, where the same path is
+    // the source tree. It counts only when the path really is the branch's
+    // working copy here.
+    if let Some(view) = crate::branch_context::inherited_branch_view() {
+        if path_is_inside_entered_branch(path, view.visible_path())
+            && crate::branch_context::view_presence(view.visible_path(), view.provider_path())
+                == crate::branch_context::ViewPresence::Inside
+        {
             return true;
         }
     }
@@ -2826,7 +2869,12 @@ impl AgentStartArgs {
     ///
     /// If the cwd is already in an isolated workspace (detected by path patterns like
     /// ~/.cache/ah/git-worktrees/), this function skips preparation and returns None.
-    async fn prepare_isolated_workspace(&self) -> anyhow::Result<Option<PreparedWorkspace>> {
+    ///
+    /// Returns the workspace together with the branch id `ah branch create`
+    /// minted for it, which a path-preserving view of it is entered under.
+    async fn prepare_isolated_workspace(
+        &self,
+    ) -> anyhow::Result<Option<(PreparedWorkspace, Option<String>)>> {
         let repo_path = if let Some(ref cwd) = self.cwd {
             cwd.clone()
         } else {
@@ -2949,7 +2997,161 @@ impl AgentStartArgs {
             cleanup_token: workspace_output.cleanup_token.unwrap_or_default(),
         };
 
-        Ok(Some(workspace))
+        Ok(Some((workspace, workspace_output.branch_id)))
+    }
+
+    /// Settle where this launch runs, and return the workspace it prepared and
+    /// therefore owns (and cleans up), if any.
+    ///
+    /// Three cases, in order:
+    ///
+    /// 1. **A branch** — `--branch`, or the branch an outer launcher already put
+    ///    this process in (`AH_BRANCH_PATH`, when the working directory is inside
+    ///    it). Nothing is prepared: `specs/CLI/snapshot.md` says a nested launch
+    ///    "runs inside the same branch, and does **not** prepare a second nested
+    ///    workspace". A clone is presented at the repository path, so the launch
+    ///    enters that view first ([`Self::enter_branch_view`]).
+    /// 2. **No workspace of its own** — `--working-copy in-place`, or a VM or
+    ///    devcontainer whose guest prepares its own.
+    /// 3. **A fresh workspace.** When the provider made a ZFS or Btrfs clone, the
+    ///    launch re-runs itself inside the clone's path-preserving view —
+    ///    `specs/FS-Snapshots/FS-Snapshots-Overview.md`: "Cow‑overlay:
+    ///    mount/bind so the agent sees the workspace at the original repo path"
+    ///    — then removes the clone and exits with the re-run's status. Other
+    ///    providers' workspaces are returned and used where they are, as before.
+    async fn settle_launch_workspace(
+        &mut self,
+        attached: Option<crate::rest_branch_cmd::AttachedBranch>,
+        delegated_scope: Option<&Path>,
+    ) -> anyhow::Result<Option<PreparedWorkspace>> {
+        use crate::branch_context::{BranchContext, BranchView, ENV_BRANCH_ID};
+
+        let repo_path = match &self.cwd {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir().context("Failed to get current directory")?,
+        };
+
+        let claimed = match attached {
+            Some(attached) => Some((attached.branch_id, attached.view)),
+            None => crate::branch_context::inherited_branch_view()
+                .filter(|view| path_is_inside_entered_branch(&repo_path, view.visible_path()))
+                .map(|view| {
+                    let id = std::env::var(ENV_BRANCH_ID).unwrap_or_else(|_| "inherited".into());
+                    (id, view)
+                }),
+        };
+        if let Some((branch_id, view)) = claimed {
+            self.enter_branch_view(&branch_id, &view, delegated_scope).await?;
+            return Ok(None);
+        }
+
+        if self.working_copy == WorkingCopyMode::InPlace
+            || self.skips_host_workspace_prep_for_remote_sandbox()
+        {
+            return Ok(None);
+        }
+        let Some((workspace, branch_id)) = self.prepare_isolated_workspace().await? else {
+            return Ok(None);
+        };
+        let provider = match workspace.provider {
+            ah_fs_snapshots::SnapshotProviderKind::Zfs => "zfs",
+            ah_fs_snapshots::SnapshotProviderKind::Btrfs => "btrfs",
+            // AgentHarborFS presents its own branch view (and in interpose mode
+            // `exec_path` is a backstore, not a view at all); git worktrees are
+            // never bound. Both keep running where they were prepared.
+            _ => return Ok(Some(workspace)),
+        };
+        let view =
+            crate::branch_context::plan_branch_view(&workspace.exec_path, &repo_path, provider);
+        let BranchView::BoundOverSourcePath {
+            exec_path,
+            source_path,
+        } = &view
+        else {
+            return Ok(Some(workspace));
+        };
+
+        let branch_id = branch_id.unwrap_or_else(|| workspace.cleanup_token.clone());
+        crate::branch_context::export_branch_env(&BranchContext {
+            branch_id: &branch_id,
+            branch_path: Some(source_path),
+            provider_exec_path: Some(exec_path),
+            provider,
+            task_id: None,
+        });
+        #[cfg(target_os = "linux")]
+        if let Some(root) = delegated_scope {
+            crate::sandbox::hand_delegated_scope_to_rerun(root)?;
+        }
+        tracing::info!(
+            branch_id = %branch_id,
+            clone = %exec_path.display(),
+            repository = %source_path.display(),
+            "running the agent launch inside the clone's path-preserving view"
+        );
+        let rerun =
+            crate::branch_context::reexec_in_bound_view(&branch_id, exec_path, source_path).await;
+        // This process prepared the clone, so it removes it, however the re-run
+        // ended — a launch that could not start must not leave a dataset behind.
+        let cleanup = cleanup_prepared_workspace(&workspace).await;
+        let status = combine_agent_execution_and_workspace_cleanup(rerun, cleanup)?;
+        crate::branch_context::exit_like(status)
+    }
+
+    /// Make sure this process runs inside `view`, re-running the launch inside
+    /// it when it does not.
+    ///
+    /// Whether this process is inside is decided by [`view_presence`]
+    /// (`crate::branch_context::view_presence`) — the repository path and the
+    /// clone are the same directory, or they are not — never by the branch
+    /// variables alone, which a process outside the view inherits too. A launch
+    /// that cannot tell refuses: running with workspace preparation skipped on
+    /// what may be the source tree is exactly the hole this check closes.
+    async fn enter_branch_view(
+        &self,
+        branch_id: &str,
+        view: &crate::branch_context::BranchView,
+        delegated_scope: Option<&Path>,
+    ) -> anyhow::Result<()> {
+        use crate::branch_context::{BranchView, ViewPresence};
+
+        let BranchView::BoundOverSourcePath {
+            exec_path,
+            source_path,
+        } = view
+        else {
+            return Ok(());
+        };
+        match crate::branch_context::view_presence(source_path, exec_path) {
+            ViewPresence::Inside => {
+                tracing::info!(
+                    branch_id,
+                    path = %source_path.display(),
+                    "running inside the branch's path-preserving view"
+                );
+                Ok(())
+            }
+            ViewPresence::Outside => {
+                #[cfg(target_os = "linux")]
+                if let Some(root) = delegated_scope {
+                    crate::sandbox::hand_delegated_scope_to_rerun(root)?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = delegated_scope;
+                let status =
+                    crate::branch_context::reexec_in_bound_view(branch_id, exec_path, source_path)
+                        .await?;
+                crate::branch_context::exit_like(status)
+            }
+            ViewPresence::Unverifiable(reason) => anyhow::bail!(
+                "refusing to launch in branch {branch_id}: cannot confirm that {} is the \
+                 branch's working copy {} and not the source tree it was cloned from ({reason}). \
+                 Launch from the branch's view (`ah branch exec {branch_id} -- …`) or from \
+                 outside any sandbox",
+                source_path.display(),
+                exec_path.display()
+            ),
+        }
     }
 
     fn skips_host_workspace_prep_for_remote_sandbox(&self) -> bool {
@@ -4939,10 +5141,19 @@ impl AgentStartArgs {
         // context out of the environment, and `--cwd` has to be the branch
         // before the workspace preparation decides whether it is already
         // isolated.
-        if let Some(branch) = self.branch.clone() {
-            let exec_path = crate::rest_branch_cmd::attach_to_branch(&branch).await?;
-            self.cwd = Some(exec_path);
-        }
+        //
+        // The working directory is where the branch is *visible*: for a
+        // `cow-overlay` clone that is the repository's own path, which this
+        // launch reaches by re-running itself inside the branch's
+        // path-preserving view (`settle_launch_workspace`, below).
+        let attached_branch = match self.branch.clone() {
+            Some(branch) => {
+                let attached = crate::rest_branch_cmd::attach_to_branch(&branch).await?;
+                self.cwd = Some(attached.view.visible_path().to_path_buf());
+                Some(attached)
+            }
+            None => None,
+        };
 
         #[cfg(target_os = "linux")]
         let delegated_cgroup_root = if self.sandbox && self.sandbox_type == "local" {
@@ -4950,6 +5161,20 @@ impl AgentStartArgs {
         } else {
             None
         };
+
+        // Where this launch runs. Settled here — after the delegated scope, so
+        // a scope relaunch cannot prepare a second workspace, and before
+        // credentials, Extras or a desktop session, so a re-run inside a
+        // branch view does not duplicate any of them. This either returns the
+        // workspace this process prepared and owns, or (for a clone, which is
+        // presented at the repository path) re-runs the launch inside the view
+        // and exits with its status.
+        #[cfg(target_os = "linux")]
+        let delegated_scope = delegated_cgroup_root.as_deref();
+        #[cfg(not(target_os = "linux"))]
+        let delegated_scope: Option<&Path> = None;
+        let prepared_workspace =
+            self.settle_launch_workspace(attached_branch, delegated_scope).await?;
 
         // Resolve credentials account if --account specified or defaults available
         let resolved_credentials = self.resolve_credentials().await?;
@@ -4999,33 +5224,13 @@ impl AgentStartArgs {
             && std::env::var_os("AH_TASK_MANAGER_SOCKET").is_some();
 
         // Get the agent executor from the abstraction layer
-        let agent: Box<dyn AgentExecutor> = match agent_software {
-            AgentSoftware::Claude => Box::new(ah_agents::claude()),
-            AgentSoftware::Codex => Box::new(ah_agents::codex()),
-            AgentSoftware::Copilot => Box::new(ah_agents::copilot_cli()),
-            AgentSoftware::CursorCli => Box::new(ah_agents::cursor_cli()),
-            AgentSoftware::Cursor => Box::new(ah_agents::cursor()),
-            AgentSoftware::Gemini => Box::new(ah_agents::gemini()),
-            AgentSoftware::Acp => Box::new(ah_agents::acp()),
-            AgentSoftware::Amp => Box::new(ah_agents::amp()),
-            // Cloud agents should use ACP protocol via TypeScript adapters
-            AgentSoftware::CloudCodex
-            | AgentSoftware::CloudCopilot
-            | AgentSoftware::CloudCursor
-            | AgentSoftware::CloudJules => {
-                anyhow::bail!(
-                    "Cloud agent {} should be launched via ACP protocol with TypeScript adapters. \
-                     Use 'ah task --agent {}' instead of 'ah agent start'.",
-                    agent_software.display_name(),
-                    agent_software.cli_arg()
-                );
-            }
-            AgentSoftware::Opencode => Box::new(ah_agents::opencode()),
-            AgentSoftware::Qwen => Box::new(ah_agents::qwen()),
-            AgentSoftware::Goose => Box::new(ah_agents::goose()),
-            AgentSoftware::Grok => Box::new(ah_agents::grok()),
-            AgentSoftware::AntiGravity => Box::new(ah_agents::antigravity()),
-            AgentSoftware::Antigravity => Box::new(ah_agents::antigravity_gui()),
+        let Some(agent) = local_agent_executor(agent_software) else {
+            anyhow::bail!(
+                "Cloud agent {} should be launched via ACP protocol with TypeScript adapters. \
+                 Use 'ah task --agent {}' instead of 'ah agent start'.",
+                agent_software.display_name(),
+                agent_software.cli_arg()
+            );
         };
 
         // Check if this ACP launch explicitly requested direct local socket
@@ -5046,18 +5251,9 @@ impl AgentStartArgs {
             "Agent run starting"
         );
 
-        // Prepare isolated workspace if not in-place mode. Skipped for
-        // remote execution substrates because the VM/container `ah`
-        // instance does its own workspace prep against the guest filesystem;
-        // any host-side interpretation of `--cwd` is likely to be wrong.
-        let skip_host_workspace_prep = self.skips_host_workspace_prep_for_remote_sandbox();
-        let prepared_workspace =
-            if self.working_copy != WorkingCopyMode::InPlace && !skip_host_workspace_prep {
-                self.prepare_isolated_workspace().await?
-            } else {
-                None
-            };
-
+        // The workspace was settled at the top of `run`
+        // (`settle_launch_workspace`); this phase marker keeps its place in the
+        // timeline.
         tracing::info!(
             target: "ah::agent::phases",
             phase = "workspace_ready",
@@ -5817,6 +6013,13 @@ impl AgentStartArgs {
                         extended_mount_rw.push(dir.to_path_buf());
                     }
                 }
+                // Inside a path-preserving branch view, the branch's working
+                // copy stays visible at its provider path as well. A clone
+                // lives under the host `/tmp`, which the sandbox replaces, and a
+                // launcher the agent starts confirms it is inside the branch by
+                // comparing the two paths (`branch_context::view_presence`) —
+                // without this it could only refuse.
+                extended_mount_rw.extend(crate::branch_context::provider_path_to_keep_visible());
 
                 let allow_vms = self.allow_vms.unwrap_or(true) || self.allow_kvm == Some(true);
                 let allow_kvm = self.allow_kvm.unwrap_or_else(|| {
@@ -20750,6 +20953,50 @@ trust_level = "trusted"
             super::is_already_isolated_workspace(custom_home),
             "Custom home location should be detected as isolated"
         );
+    }
+
+    /// An inherited branch context is a **claim**, trusted only when the path
+    /// it names really is the branch's working copy here.
+    ///
+    /// The hole this closes: `AH_BRANCH_PATH`/`AH_BRANCH_EXEC_PATH` reach every
+    /// descendant of a branch launch, including one running outside the
+    /// branch's view, where `AH_BRANCH_PATH` is the *source* tree. Trusting
+    /// the variable there skipped workspace preparation and ran the agent on
+    /// the source. Here the two paths are different directories, exactly what a
+    /// process outside the view sees, and the launch must not count as isolated.
+    ///
+    /// @tag workspace
+    /// @tag unit
+    #[test]
+    #[cfg(unix)]
+    #[serial_test::serial]
+    fn test_is_already_isolated_workspace_trusts_a_branch_claim_only_inside_its_view() {
+        let root = tempfile::TempDir::new().expect("temp root");
+        let source = root.path().join("source/repo");
+        let clone = root.path().join("clone/repo");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&clone).unwrap();
+        let _id = EnvVarGuard::set("AH_BRANCH_ID", "branch-claim");
+        let _path = EnvVarGuard::set_path("AH_BRANCH_PATH", &source);
+        let _exec = EnvVarGuard::set_path("AH_BRANCH_EXEC_PATH", &clone);
+
+        assert!(
+            !super::is_already_isolated_workspace(&source),
+            "outside the view the claimed path is the source tree: preparing nothing there \
+             would run the agent on the source"
+        );
+
+        // Inside the view the two names reach one directory. A symlink is the
+        // portable stand-in for the bind: what is compared is the inode.
+        let alias = root.path().join("bound-clone");
+        std::os::unix::fs::symlink(&source, &alias).unwrap();
+        let _exec = EnvVarGuard::set_path("AH_BRANCH_EXEC_PATH", &alias);
+        assert!(super::is_already_isolated_workspace(&source));
+        assert!(super::is_already_isolated_workspace(&source.join("sub")));
+
+        // A provider path this process cannot see proves nothing either way.
+        let _exec = EnvVarGuard::set_path("AH_BRANCH_EXEC_PATH", &root.path().join("gone"));
+        assert!(!super::is_already_isolated_workspace(&source));
     }
 
     /// Verifies the constant ISOLATION_PATH_PATTERNS contains all expected patterns.

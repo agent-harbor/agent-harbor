@@ -66,6 +66,13 @@ fn ah_bin() -> PathBuf {
 /// path. `AH_CACHE_HOME` keeps git worktrees out of the developer's real cache.
 fn ah() -> Command {
     let mut command = Command::new(ah_bin());
+    insulate(&mut command);
+    command
+}
+
+/// The environment [`ah`] gives every child, for commands that run `ah`
+/// indirectly (through `unshare`, from inside a fake agent).
+fn insulate(command: &mut Command) {
     command
         .env("AH_HOME", ah_home())
         .env("HOME", ah_home())
@@ -84,7 +91,6 @@ fn ah() -> Command {
         .env_remove("AH_BRANCH_PRE_CREATE")
         .env_remove("AH_BRANCH_POST_CREATE")
         .env_remove("AH_BRANCH_TRUST_REPO_HOOKS");
-    command
 }
 
 fn run_ah(args: &[&str]) -> Output {
@@ -1024,6 +1030,562 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
     assert!(
         leaked.is_empty(),
         "the branch left ZFS datasets or snapshots behind: {leaked:?}"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Launchers inside a branch view, on real mounts (no ZFS needed)
+// ---------------------------------------------------------------------------
+
+/// A fake `claude` (the production `AH_CLAUDE_BINARY` seam) that writes what it
+/// observes to `observed` and then runs `extra` — the observable is therefore
+/// where the agent ran and what it saw there.
+fn fake_agent(dir: &Path, observed: &Path, extra: &str) -> PathBuf {
+    let script = dir.join("fake-claude");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo '1.2.3 (Claude Code)'; exit 0; fi\n\
+             {{\n\
+             echo \"pwd=$(pwd -P)\"\n\
+             echo \"branch_path=$AH_BRANCH_PATH\"\n\
+             {extra}\n\
+             }} > '{}' 2>&1\n\
+             exit 0\n",
+            observed.display()
+        ),
+    )
+    .expect("write the fake agent");
+    let mut permissions = std::fs::metadata(&script).expect("stat").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&script, permissions).expect("chmod");
+    script
+}
+
+/// `key=value` lines into a lookup.
+fn observations(path: &Path) -> std::collections::HashMap<String, String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Whether this host can build the unprivileged user + mount namespace the
+/// portable cells stage their two "datasets" in. Probed with the real tool.
+fn unshare_available() -> Result<(), String> {
+    let probe = Command::new("unshare")
+        .args(["-Urm", "--propagation", "private", "true"])
+        .output()
+        .map_err(|error| format!("`unshare` cannot be run: {error}"))?;
+    if probe.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "`unshare -Urm` failed: {}",
+            String::from_utf8_lossy(&probe.stderr).trim()
+        ))
+    }
+}
+
+/// **A nested launch outside the branch's view enters the view — the whole
+/// dataset of it — instead of running on the source tree.**
+///
+/// The hole: `ah <agent> --branch` exports `AH_BRANCH_PATH=<original path>`
+/// and `AH_BRANCH_EXEC_PATH=<clone>`, every descendant inherits them, and a
+/// launcher that trusted them skipped workspace preparation and ran wherever
+/// `AH_BRANCH_PATH` pointed. Outside the view that is the *source* tree.
+///
+/// Staged on real mounts without ZFS: inside `unshare -Urm`, two tmpfs
+/// filesystems play the source dataset and its clone, each holding the same
+/// workspace — a repository whose `.git` is a symlink to
+/// `../.repo/projects/repo.git` (the repo-tool layout of
+/// `issues/2026-10-12-a-sandbox-snapshots-only-its-launch-directory-…`), a
+/// sibling, and Agent Harbor's state directory. The clone has one extra commit
+/// and its own sibling marker. A loop-style mount below the source root stands
+/// for `~/.cache/agent-harbor/btrfs_mount`.
+///
+/// One launch, `ah claude` with the branch variables set and the source as
+/// its working directory, and every claim of the fix observed by the agent:
+///
+/// - `pwd` is the **original** path (path preservation);
+/// - git works and `HEAD` is the clone's commit, though the git directory lies
+///   outside the launch directory, and the agent's commit lands in the clone's
+///   `.repo` — the dataset root is bound, not only the launch directory;
+/// - the sibling is the clone's; the host's submount is still there (carried);
+/// - Agent Harbor's state directory is the **host's**, and a write to it
+///   reaches the host (the launcher's own state is never sent into the branch);
+/// - the agent's write in the repository lands in the clone, never in the source.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_nested_launch_outside_the_branch_view_runs_in_the_branch_at_the_original_path()
+-> anyhow::Result<()> {
+    if let Err(reason) = unshare_available() {
+        let reason = format!(
+            "unprivileged user and mount namespaces are unavailable ({reason}); the cell \
+             stages its source and clone filesystems inside one. Runs on any Linux host with \
+             unprivileged user namespaces."
+        );
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    let mut log = FailureLog::new(SUITE, "nested-launch-enters-branch-view");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let observed = base.join("observed.txt");
+    let after = base.join("after.txt");
+    let agent = fake_agent(
+        &base,
+        &observed,
+        r#"echo "head=$(git log -1 --format=%s 2>&1)"
+echo "sibling=$(cat ../sibling/marker 2>&1)"
+echo "submount=$(cat ../cache-mount/marker 2>&1)"
+echo "state=$(cat "$STATE_DIR/marker" 2>&1)"
+git -c user.name=agent -c user.email=agent@example.invalid commit -q --allow-empty -m agent-commit
+echo agent > written-by-agent
+echo agent > "$STATE_DIR/written-by-agent""#,
+    );
+
+    // Staged and observed inside one namespace: the mounts end with it. The
+    // "host view after" is taken from this namespace, which is the host as far
+    // as the launch is concerned.
+    let script = r#"
+set -eu
+mkdir -p "$BASE/src" "$BASE/clone" "$BASE/home" "$BASE/sockets"
+mount -t tmpfs source-dataset "$BASE/src"
+mount -t tmpfs clone-dataset "$BASE/clone"
+ws="$BASE/src/ws"
+mkdir -p "$ws/repo" "$ws/sibling" "$ws/.repo/projects" "$ws/cache-mount" "$BASE/src/state"
+git init -q "$ws/repo"
+mv "$ws/repo/.git" "$ws/.repo/projects/repo.git"
+ln -s ../.repo/projects/repo.git "$ws/repo/.git"
+git -C "$ws/repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m initial
+echo source > "$ws/sibling/marker"
+echo host-state > "$BASE/src/state/marker"
+cp -a "$BASE/src/." "$BASE/clone/"
+echo clone > "$BASE/clone/ws/sibling/marker"
+git -C "$BASE/clone/ws/repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m clone-only
+mount -t tmpfs host-submount "$ws/cache-mount"
+echo host-submount > "$ws/cache-mount/marker"
+
+cd "$ws/repo"
+status=0
+AH_BRANCH_ID=nested-probe \
+AH_BRANCH_PATH="$ws/repo" \
+AH_BRANCH_EXEC_PATH="$BASE/clone/ws/repo" \
+AH_HOME="$BASE/src/state" STATE_DIR="$BASE/src/state" HOME="$BASE/home" \
+AH_SOCKET_DIR="$BASE/sockets" \
+AH_DAEMON_PID_FILE="$BASE/src/state/server.pid" \
+AH_DAEMON_CONTROL_SOCK="$BASE/src/state/control.sock" \
+ANTHROPIC_API_KEY=sk-ant-not-a-real-key \
+AH_CLAUDE_BINARY="$AGENT" \
+  "$AH" claude --no-record --no-sandbox --non-interactive "observe where you run" || status=$?
+
+{
+  echo "ah_status=$status"
+  echo "source_head=$(git -C "$ws/repo" log -1 --format=%s)"
+  echo "clone_head=$(git -C "$BASE/clone/ws/repo" log -1 --format=%s)"
+  echo "in_source=$(test -e "$ws/repo/written-by-agent" && echo yes || echo no)"
+  echo "in_clone=$(test -e "$BASE/clone/ws/repo/written-by-agent" && echo yes || echo no)"
+  echo "host_state_write=$(cat "$BASE/src/state/written-by-agent" 2>&1)"
+} > "$AFTER"
+"#;
+    let mut command = Command::new("unshare");
+    insulate(&mut command);
+    let out = command
+        .args(["-Urm", "--propagation", "private", "sh", "-c", script])
+        .env("BASE", &base)
+        .env("AH", ah_bin())
+        .env("AGENT", &agent)
+        .env("AFTER", &after)
+        .env_remove("IN_AGENT_SHELL")
+        .output()
+        .expect("run the staged launch");
+    log.output("staged nested launch", &out);
+    let seen = observations(&observed);
+    let host = observations(&after);
+    std::fs::write(
+        base.join("summary.txt"),
+        format!("observed={seen:?}\nafter={host:?}"),
+    )
+    .ok();
+    assert!(
+        out.status.success() && host.get("ah_status").map(String::as_str) == Some("0"),
+        "the staged launch failed (after={host:?}):\n{}",
+        stderr_of(&out)
+    );
+
+    let repo = base.join("src/ws/repo");
+    assert_eq!(
+        seen.get("pwd").map(PathBuf::from),
+        Some(repo.clone()),
+        "PATH PRESERVATION: the agent runs at the original repository path ({seen:?})"
+    );
+    assert_eq!(
+        seen.get("head").map(String::as_str),
+        Some("clone-only"),
+        "ISOLATION: the agent must see the branch, not the source tree its claim names — \
+         and git must work with its directory outside the launch directory ({seen:?})"
+    );
+    assert_eq!(
+        seen.get("sibling").map(String::as_str),
+        Some("clone"),
+        "DATASET ROOT: a sibling of the repository is the branch's copy ({seen:?})"
+    );
+    assert_eq!(
+        seen.get("submount").map(String::as_str),
+        Some("host-submount"),
+        "a mount below the dataset root is not part of the clone and is carried over the \
+         bind ({seen:?})"
+    );
+    assert_eq!(
+        seen.get("state").map(String::as_str),
+        Some("host-state"),
+        "Agent Harbor's state directory stays the host's ({seen:?})"
+    );
+    assert_eq!(
+        seen.get("branch_path").map(PathBuf::from),
+        Some(repo),
+        "AH_BRANCH_PATH is where the branch is visible"
+    );
+
+    assert_eq!(
+        host.get("in_clone").map(String::as_str),
+        Some("yes"),
+        "the agent's write lands in the clone ({host:?})"
+    );
+    assert_eq!(
+        host.get("in_source").map(String::as_str),
+        Some("no"),
+        "ISOLATION: the agent's write must NOT reach the source ({host:?})"
+    );
+    assert_eq!(
+        host.get("source_head").map(String::as_str),
+        Some("initial"),
+        "the source repository's git directory is untouched ({host:?})"
+    );
+    assert_eq!(
+        host.get("clone_head").map(String::as_str),
+        Some("agent-commit"),
+        "the agent's commit is in the clone's .repo ({host:?})"
+    );
+    assert_eq!(
+        host.get("host_state_write").map(String::as_str),
+        Some("agent"),
+        "a write to Agent Harbor's state reaches the host ({host:?})"
+    );
+    Ok(())
+}
+
+/// **A launch that cannot confirm it is inside the branch refuses.**
+///
+/// `AH_BRANCH_EXEC_PATH` names a working copy this process cannot see — what a
+/// launch inside a sandbox whose private `/tmp` hid the clone, or one whose
+/// clone is gone, observes. The variables still claim a branch, and the old
+/// launcher trusted the claim and ran the agent in `AH_BRANCH_PATH`, which here
+/// is just a directory. Now it refuses, says why, and the agent never starts.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_launch_that_cannot_confirm_its_branch_view_refuses() {
+    let mut log = FailureLog::new(SUITE, "unverifiable-branch-view");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let observed = base.join("observed.txt");
+    let agent = fake_agent(&base, &observed, "true");
+
+    let out = ah()
+        .args([
+            "claude",
+            "--no-record",
+            "--no-sandbox",
+            "--non-interactive",
+            "observe where you run",
+        ])
+        .current_dir(&repo)
+        .env("AH_BRANCH_ID", "unverifiable-probe")
+        .env("AH_BRANCH_PATH", &repo)
+        .env(
+            "AH_BRANCH_EXEC_PATH",
+            base.join("clone-that-is-not-visible/repo"),
+        )
+        .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+        .env("AH_CLAUDE_BINARY", &agent)
+        .env("AH_SOCKET_DIR", &base)
+        .env_remove("IN_AGENT_SHELL")
+        .output()
+        .expect("run ah claude");
+    log.output("unverifiable launch", &out);
+
+    assert!(
+        !observed.exists(),
+        "the agent must not start when the launch cannot confirm it is in the branch; it ran \
+         and observed: {:?}",
+        std::fs::read_to_string(&observed)
+    );
+    assert!(!out.status.success(), "the launch must fail");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("refusing to launch in branch unverifiable-probe")
+            && stderr.contains("clone-that-is-not-visible"),
+        "the refusal names the branch and the working copy it could not see:\n{stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Launchers in a ZFS cow-overlay branch (needs the delegated ZFS test dataset)
+// ---------------------------------------------------------------------------
+
+/// The ZFS test dataset, its mount point and a fresh repository inside it, or
+/// the reason this host cannot provide them. Gated exactly like
+/// [`branch_exec_runs_in_zfs_cow_overlay_branch`].
+fn zfs_test_repository(test: &str) -> anyhow::Result<Option<(String, PathBuf, RemoveOnDrop)>> {
+    use anyhow::Context as _;
+    if which::which("zfs").is_err() {
+        return Ok(None);
+    }
+    let mount = ah_cli::test_config::get_zfs_test_mount_point()
+        .context("the ZFS launcher cells need a mounted ZFS test dataset")?;
+    let dataset = ah_cli::test_config::zfs::dataset_path();
+    ah_cli::test_config::require_zfs_test_delegation(&dataset)?;
+    let repo = mount.join(format!("{test}_{}_{}", std::process::id(), nanos()));
+    std::fs::create_dir_all(&repo)?;
+    let guard = RemoveOnDrop(repo.clone());
+    Ok(Some((dataset, repo, guard)))
+}
+
+/// `ah branch create --fs-snapshots zfs --working-copy cow-overlay` of `cwd`.
+fn create_zfs_branch(
+    cwd: &Path,
+    name: &str,
+    log: &mut FailureLog,
+) -> anyhow::Result<(PathBuf, BranchGuard)> {
+    let created = ah()
+        .args([
+            "branch",
+            "create",
+            "--json",
+            "--fs-snapshots",
+            "zfs",
+            "--working-copy",
+            "cow-overlay",
+            "--cwd",
+            cwd.to_str().expect("utf-8 path"),
+            "--name",
+            name,
+        ])
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .output()?;
+    log.output("branch create zfs", &created);
+    anyhow::ensure!(
+        created.status.success(),
+        "`ah branch create --fs-snapshots zfs` failed; the privileged ah-fs-snapshots-daemon \
+         must be running (`just start-ah-fs-snapshots-daemon`):\n{}",
+        stderr_of(&created)
+    );
+    let json = parse_json(&created);
+    let exec_path = PathBuf::from(field(&json, "exec_path"));
+    anyhow::ensure!(
+        exec_path.starts_with("/tmp/ah-zfs-clones/"),
+        "a cow-overlay ZFS branch must be a clone under /tmp/ah-zfs-clones, got {}",
+        exec_path.display()
+    );
+    Ok((
+        exec_path,
+        BranchGuard {
+            id: field(&json, "branch_id"),
+        },
+    ))
+}
+
+/// **`ah claude --branch <zfs branch>` runs the agent at the original path,
+/// on the clone — and a nested `ah sandbox` stays on the clone.**
+///
+/// Before: `attach_to_branch` handed the launcher the clone path as its
+/// working directory, so every agent session in a branch ran under
+/// `/tmp/ah-zfs-clones/…` and the dev shell's path-keyed cargo target directory
+/// was cold for every session. And a nested `ah sandbox` trusted
+/// `AH_BRANCH_PATH` — run outside the view, that is the live dataset.
+///
+/// The fake agent records its `pwd`, the mount source of its working
+/// directory, and the mount source a nested `ah sandbox` sees. The test itself
+/// then runs `ah sandbox` *outside* the view with the branch's variables, the
+/// shape of a process the daemon starts on the host.
+///
+/// @tag ah-cli
+/// @tag integration
+/// @tag zfs
+#[test]
+#[serial_test::file_serial(zfs_snapshot_lifecycle)]
+fn launcher_in_zfs_branch_runs_at_the_original_path_and_nested_sandbox_stays_in_the_clone()
+-> anyhow::Result<()> {
+    let Some((dataset, repo, _repo_guard)) = zfs_test_repository("launcher_zfs")? else {
+        ci_skip_tracker::skip!(
+            "no ZFS userland on this host (`zfs` is not on PATH), so the ZFS test dataset \
+             cannot be provisioned. Runs with OpenZFS, the test dataset provisioned \
+             (`just create-test-filesystems`) and the ah-fs-snapshots-daemon running."
+        );
+    };
+    let mut log = FailureLog::new(SUITE, "launcher-zfs-branch");
+    init_git_repo(&repo);
+    let (exec_path, guard) = create_zfs_branch(&repo, &unique_name("launcher-zfs"), &mut log)?;
+
+    // Outside the dataset, so the agent's report is the same file inside and
+    // outside the view.
+    let bin = TempDir::new()?;
+    let observed = bin.path().join("observed.txt");
+    let agent = fake_agent(
+        bin.path(),
+        &observed,
+        r#"echo "source=$(findmnt -n -o SOURCE -T . | tail -1)"
+echo "nested_sandbox=$("$AH" sandbox -- findmnt -n -o SOURCE -T . 2>&1 | tail -1)"
+echo agent > launcher_zfs_marker"#,
+    );
+    let out = ah()
+        .args([
+            "claude",
+            "--branch",
+            &guard.id,
+            "--no-record",
+            "--no-sandbox",
+            "--non-interactive",
+            "observe where you run",
+        ])
+        .current_dir(&repo)
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+        .env("AH_CLAUDE_BINARY", &agent)
+        .env("AH", ah_bin())
+        .env_remove("IN_AGENT_SHELL")
+        .output()?;
+    log.output("ah claude --branch zfs", &out);
+    let seen = observations(&observed);
+    anyhow::ensure!(
+        out.status.success(),
+        "`ah claude --branch` failed (observed {seen:?}):\n{}",
+        stderr_of(&out)
+    );
+
+    assert_eq!(
+        seen.get("pwd").map(PathBuf::from),
+        Some(repo.canonicalize()?),
+        "PATH PRESERVATION: the agent runs at the original repository path, not at the clone \
+         {} ({seen:?})",
+        exec_path.display()
+    );
+    let source = seen.get("source").cloned().unwrap_or_default();
+    assert!(
+        source.starts_with(&dataset)
+            && !source.starts_with(&format!("{dataset}["))
+            && source != dataset,
+        "the agent's working directory is the clone dataset, not {dataset}: {source:?}"
+    );
+    let nested = seen.get("nested_sandbox").cloned().unwrap_or_default();
+    assert!(
+        !nested.is_empty() && !nested.starts_with(&format!("{dataset}[")) && nested != dataset,
+        "a nested `ah sandbox` stays on the clone, never on {dataset}: {nested:?}"
+    );
+    assert!(
+        exec_path.join("launcher_zfs_marker").is_file(),
+        "the write lands in the clone"
+    );
+    assert!(
+        !repo.join("launcher_zfs_marker").exists(),
+        "ISOLATION: the write must not reach the source repository"
+    );
+
+    // The daemon-started shape: the branch's variables, no view.
+    let outside = ah()
+        .args(["sandbox", "--", "findmnt", "-n", "-o", "SOURCE", "-T", "."])
+        .current_dir(&repo)
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .env("AH_BRANCH_ID", &guard.id)
+        .env("AH_BRANCH_PATH", &repo)
+        .env("AH_BRANCH_EXEC_PATH", &exec_path)
+        .output()?;
+    log.output("ah sandbox outside the view", &outside);
+    let landed = stdout_of(&outside).lines().last().unwrap_or_default().trim().to_string();
+    assert!(
+        outside.status.success()
+            && !landed.is_empty()
+            && landed != dataset
+            && !landed.starts_with(&format!("{dataset}[")),
+        "THE HOLE: `ah sandbox` with the branch's variables but outside its view must run in \
+         the branch, never on {dataset}; it ran on {landed:?}:\n{}",
+        stderr_of(&outside)
+    );
+    drop(guard);
+    Ok(())
+}
+
+/// **A repository whose `.git` lies outside the launch directory works inside
+/// `ah sandbox` on ZFS, and its git directory is the snapshot's.**
+///
+/// `issues/2026-10-12-a-sandbox-snapshots-only-its-launch-directory-…`: the
+/// sandbox bound only the launch directory, so `.git ->
+/// ../.repo/projects/<repo>.git` resolved to the live host repository (or, in
+/// a branch, to nothing). The snapshot is now bound at its dataset root.
+///
+/// @tag ah-cli
+/// @tag integration
+/// @tag zfs
+#[test]
+#[serial_test::file_serial(zfs_snapshot_lifecycle)]
+fn sandbox_on_zfs_sees_a_git_dir_outside_the_launch_directory_in_the_snapshot() -> anyhow::Result<()>
+{
+    let Some((_dataset, workspace, _guard)) = zfs_test_repository("sandbox_gitdir")? else {
+        ci_skip_tracker::skip!(
+            "no ZFS userland on this host (`zfs` is not on PATH), so the ZFS test dataset \
+             cannot be provisioned. Runs with OpenZFS, the test dataset provisioned \
+             (`just create-test-filesystems`) and the ah-fs-snapshots-daemon running."
+        );
+    };
+    let mut log = FailureLog::new(SUITE, "sandbox-zfs-gitdir-outside");
+    let member = workspace.join("member");
+    init_git_repo(&member);
+    std::fs::create_dir_all(workspace.join(".repo/projects"))?;
+    std::fs::rename(
+        member.join(".git"),
+        workspace.join(".repo/projects/member.git"),
+    )?;
+    std::os::unix::fs::symlink("../.repo/projects/member.git", member.join(".git"))?;
+    std::fs::create_dir_all(workspace.join("sibling"))?;
+    let head_before =
+        Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&member).output()?;
+
+    let out = ah()
+        .args([
+            "sandbox",
+            "--fs-snapshots",
+            "zfs",
+            "--",
+            "sh",
+            "-c",
+            "git rev-parse --short HEAD && ls -d ../sibling && \
+             git -c user.name=s -c user.email=s@example.invalid commit -q --allow-empty -m in-sandbox",
+        ])
+        .current_dir(&member)
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .output()?;
+    log.output("ah sandbox --fs-snapshots zfs", &out);
+    assert!(
+        out.status.success(),
+        "git and the sibling must both work inside the sandbox:\n{}",
+        stderr_of(&out)
+    );
+    let head_after =
+        Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&member).output()?;
+    assert_eq!(
+        stdout_of(&head_before),
+        stdout_of(&head_after),
+        "ISOLATION: the sandbox's commit went to the snapshot's .repo, not the live one"
     );
     Ok(())
 }
