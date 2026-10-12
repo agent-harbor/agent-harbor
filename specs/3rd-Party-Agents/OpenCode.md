@@ -250,6 +250,62 @@ OpenCode implements the Agent Client Protocol with JSON-RPC 2.0 over stdin/stdou
 
 **Source Reference**: `vendor/opencode/packages/opencode/src/acp/agent.ts`
 
+### Turn Completion Over ACP
+
+ACP ends a prompt turn with the `session/prompt` response, sent after the
+turn's `session/update` notifications
+([Prompt Turn](https://agentclientprotocol.com/protocol/prompt-turn)), so a
+client reads a reply as the `agent_message_chunk` updates that precede the
+response. opencode releases before **1.18.14** break that order, including
+1.14.31, the version the Agent Harbor dev shell pins:
+
+- The adapter relays text deltas from a background loop over its own HTTP
+  server's event stream, and fetches the whole message over HTTP before
+  forwarding each delta. `prompt` answers as soon as its HTTP prompt call
+  returns and does not wait for that loop, so the last deltas of a reply can
+  reach the client **after** the response (`packages/opencode/src/acp/agent.ts`
+  at `v1.14.31`: `runEventSubscription`, the `message.part.delta` case of
+  `handleEvent`, and `prompt`; `src/acp/service.ts` and `src/acp/event.ts`
+  from the 1.17 line). In a traced run of `e2e_agent_fork_acp_capability_probe`
+  the reply `FORK-ANSWER-oc` arrived as `F` and `OR` before the response and
+  `K` after it.
+- Nothing in those releases marks the end of a reply. The loop forwards only
+  model-driven events (text and reasoning deltas, tool parts, permission
+  requests); the `usage_update` is sent by `prompt` itself; and the history
+  replays of `session/load` and `session/fork` are sent by their request
+  handlers. No message, and nothing a client can send, is ordered after the
+  last delta.
+- 1.18.14 fixed it: `prompt` runs inside `runUntilIdle` (`src/acp/event.ts`)
+  and answers only once the same loop has handled the session's
+  `session.status` idle event, which is queued after the turn's deltas.
+
+**Agent Harbor's mitigation.** The agent-fork ACP host
+(`crates/ah-agents/src/agent_fork/acp_host.rs`) identifies opencode by
+`agentInfo.name` `OpenCode` from `initialize`. For a release before 1.18.14,
+or a version that is not a plain `MAJOR.MINOR.PATCH` release (a source build
+reports `local`), it keeps collecting the session's updates after the
+`session/prompt` response until the session has sent nothing for one second,
+bounded by the request timeout. opencode 1.18.14 and later, and every other
+agent, get the exact ACP rule with no added latency.
+
+**Limit.** The quiet window is a heuristic, not a guarantee. The largest gap
+measured between two deltas of one reply across fifteen runs of
+`e2e_agent_fork_acp_capability_probe` was 86 ms, so one second leaves an
+order of magnitude of headroom. But if the host stalls the adapter's relay for
+longer than a second after the response (for example, a heavily overloaded
+machine), the reply is cut short, and the late deltas are then read as the
+start of the session's next turn, if one follows soon enough. Each opencode
+turn also costs one extra second. Neither limit applies from 1.18.14, so
+moving the dev-shell pin to 1.18.14 or later removes the mitigation from use
+entirely.
+
+Two deterministic workarounds exist for the affected releases, and Agent
+Harbor uses neither. Forking the session again after each turn and reading
+the fork's history replay would persist an extra opencode session per turn in
+the user's session store, which opencode cannot close over ACP. Reading the
+reply from opencode's HTTP API (`opencode acp --port`) would couple the
+generic ACP host to a second, opencode-specific interface.
+
 ### Configuring OpenCode to Use LLM API Proxy
 
 OpenCode's provider system allows pointing to a custom LLM endpoint. Create an `opencode.jsonc`

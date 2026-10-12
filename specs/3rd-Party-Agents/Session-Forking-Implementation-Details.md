@@ -915,6 +915,10 @@ impl SessionForkingTestHarness {
   `opencode run --session <id> --fork` also exists but persists the fork. An
   opencode parent run outside ACP cannot be forked: every session lives in one
   database, so it is not reconstructed
+- **Turn completion**: before 1.18.14 the end of a reply can follow the
+  `session/prompt` response, so the ACP host waits for the session to fall
+  silent before taking a fork's answer as complete
+  ([OpenCode → Turn Completion Over ACP](OpenCode.md#turn-completion-over-acp))
 - **Path structure**: Platform-specific config directories
 - **Challenges**: Limited session format documentation
 
