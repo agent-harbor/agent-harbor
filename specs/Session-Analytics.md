@@ -413,12 +413,18 @@ Claude's per-session `Stop` hook emits `SessionAwaitingInput` with source
 human. The hook uses recorder IPC independently of filesystem snapshots, so a
 missing snapshot provider does not suppress the lifecycle signal.
 
-For Codex recordings without a native turn-end hook, the recorder may estimate a
-boundary only after a nonempty assistant message and five seconds without further
-native work. It labels the resulting wait `settle-heuristic:codex`. A subsequent
-native event resumes the session. Silence alone, including model or proxy waits,
-is insufficient. This estimate is not completion proof and does not end a
-session or release its resources.
+For Codex recordings, the native `task_complete` event is turn-end evidence.
+The recorder labels the resulting wait `codex-task-complete`. Assistant
+preambles, silent reasoning and model/proxy waits are insufficient, regardless
+of their duration. A subsequent native work event resumes the session.
+
+Native activity forwarding uses a bounded queue so a slow daemon cannot block
+PTY or recorder IPC handling. Queue overflow is counted and logged; the native
+recording retains the durable activity when live projection is unavailable.
+
+Launch VCS metadata must remove URL credentials before storage. Session failure
+reasons preserve the first causal error, not later cleanup diagnostics. Exported
+agent text is labelled external and rendered as literal Markdown content.
 
 Session inspection projects these durable boundaries as `awaiting_input` and
 `awaiting_input_source`. The last three events populate `recent_events`; activity

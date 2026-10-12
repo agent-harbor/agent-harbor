@@ -296,10 +296,27 @@ impl GooseAgent {
             })
     }
 
-    fn provider(config: &AgentLaunchConfig, has_openai_config: bool) -> Option<String> {
+    pub(crate) fn native_setting(config: &AgentLaunchConfig, key: &str) -> Option<String> {
+        let path = config.home_dir.join(".config/goose/config.yaml");
+        let path = if path.exists() || !config.copy_credentials {
+            path
+        } else {
+            ah_core::resolve_real_user_home()?.join(".config/goose/config.yaml")
+        };
+        let text = std::fs::read_to_string(path).ok()?;
+        let value: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
+        value
+            .get(key)?
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+    }
+
+    pub(crate) fn provider(config: &AgentLaunchConfig, has_openai_config: bool) -> Option<String> {
         Self::config_env(config, "GOOSE_PROVIDER")
-            .or_else(|| has_openai_config.then(|| "openai".to_string()))
             .or_else(|| Self::process_env("GOOSE_PROVIDER"))
+            .or_else(|| Self::native_setting(config, "GOOSE_PROVIDER"))
+            .or_else(|| has_openai_config.then(|| "openai".to_string()))
     }
 
     fn model(config: &AgentLaunchConfig, provider: Option<&str>) -> Option<String> {
@@ -309,10 +326,22 @@ impl GooseAgent {
             .filter(|value| !value.trim().is_empty())
             .or_else(|| Self::config_env(config, "GOOSE_MODEL"))
             .or_else(|| Self::process_env("GOOSE_MODEL"))
+            .or_else(|| Self::native_setting(config, "GOOSE_MODEL"))
             .or_else(|| {
                 provider
-                    .is_some_and(|name| name == "openai")
-                    .then(|| ah_domain_types::model_defaults::provider_model("openai"))
+                    .filter(|name| {
+                        matches!(
+                            *name,
+                            "openai"
+                                | "anthropic"
+                                | "google"
+                                | "gemini"
+                                | "xai"
+                                | "grok"
+                                | "openrouter"
+                        )
+                    })
+                    .map(ah_domain_types::model_defaults::provider_model)
             })
     }
 
@@ -490,15 +519,15 @@ impl AgentExecutor for GooseAgent {
             cmd.env("OPENAI_API_KEY", api_key);
         }
 
+        for (key, value) in &config.env_vars {
+            cmd.env(key, value);
+        }
+        // The resolved pair includes explicit AH choices, which outrank env.
         if let Some(provider) = &provider {
             cmd.env("GOOSE_PROVIDER", provider);
         }
         if let Some(model) = &model {
             cmd.env("GOOSE_MODEL", model);
-        }
-
-        for (key, value) in &config.env_vars {
-            cmd.env(key, value);
         }
 
         // State isolation is an invariant of `AgentLaunchConfig::home_dir`, not
@@ -752,6 +781,37 @@ mod tests {
             GooseAgent::split_openai_endpoint("https://proxy.example.test/api/openai/v1").unwrap();
         assert_eq!(endpoint.host, "https://proxy.example.test");
         assert_eq!(endpoint.base_path, "api/openai/v1/chat/completions");
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn goose_policy_model_matches_provider_and_preserves_explicit_choice() {
+        let _model = crate::test_support::EnvVarGuard::remove("GOOSE_MODEL");
+        let _provider = crate::test_support::EnvVarGuard::remove("GOOSE_PROVIDER");
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join("goose-policy.log");
+        std::fs::write(&log, "provider pairing and explicit precedence").unwrap();
+        let config = AgentLaunchConfig::new(home.path()).copy_credentials(false);
+        assert_eq!(
+            GooseAgent::model(&config, Some("anthropic")),
+            Some(ah_domain_types::model_defaults::provider_model("anthropic"))
+        );
+        assert_eq!(GooseAgent::model(&config, Some("ollama")), None);
+        let config = config.env("GOOSE_PROVIDER", "anthropic");
+        assert_eq!(
+            crate::native_policy_model(ah_domain_types::AgentSoftware::Goose, &config),
+            Some(ah_domain_types::model_defaults::provider_model("anthropic"))
+        );
+        let config = config.env("GOOSE_MODEL", "user-model");
+        assert_eq!(
+            GooseAgent::model(&config, Some("anthropic")).as_deref(),
+            Some("user-model")
+        );
+        let config = config.model("explicit-model");
+        assert_eq!(
+            GooseAgent::model(&config, Some("anthropic")).as_deref(),
+            Some("explicit-model")
+        );
     }
 
     #[tokio::test]

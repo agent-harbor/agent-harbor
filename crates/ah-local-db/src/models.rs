@@ -2080,6 +2080,35 @@ impl SessionStore {
         Ok(rows_affected)
     }
 
+    /// Persist a reported model without changing launch identity or lifecycle fields.
+    pub async fn update_selected_model(&self, session_id: &str, model: &str) -> crate::Result<()> {
+        if let Some(record) = self.get(session_id).await? {
+            if let Some(raw) = record.agent_config.as_deref() {
+                let mut choice: ah_domain_types::AgentChoice = serde_json::from_str(raw)?;
+                choice.model = model.to_owned();
+                self.update_agent_config(session_id, &serde_json::to_string(&choice)?).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Update agent metadata without overwriting concurrent lifecycle changes.
+    pub async fn update_agent_config(&self, session_id: &str, config: &str) -> crate::Result<()> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET agent_config = ? WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        sqlx::query(&sql)
+            .bind(config)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Update a session record with all fields.
     ///
     /// Only updates the session if it belongs to the current tenant.

@@ -1031,7 +1031,7 @@ async fn launch_vcs(workspace: &std::path::Path) -> ah_rest_api_contract::VcsInf
         field(workspace, &["rev-parse", "--verify", "HEAD"]),
     );
     ah_rest_api_contract::VcsInfo {
-        repo_url,
+        repo_url: repo_url.and_then(|value| ah_rest_api_contract::redact_remote_url(&value)),
         branch,
         commit,
     }
@@ -1117,6 +1117,36 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn selected_model_metadata_survives_database_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = std::env::temp_dir().join(format!(
+            "selected-model-metadata-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let path = directory.path().join("daemon.sqlite");
+        let run_id = "selected-model-metadata";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        runs.register_run("model test", directory.path(), AgentSoftware::Acp, &[]).await;
+        let tenant = TenantContext::default();
+        ah_local_db::SessionStore::new(runs.db.database().pool(), &tenant)
+            .update_selected_model(run_id, "explicit-account-model")
+            .await
+            .unwrap();
+        let db =
+            ah_local_db::Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+                .await
+                .unwrap();
+        let tenant = TenantContext::default();
+        let store = ah_local_db::SessionStore::new(db.pool(), &tenant);
+        let row = store.get(run_id).await.unwrap().unwrap();
+        std::fs::write(&log, row.agent_config.as_deref().unwrap()).unwrap();
+        let choice: AgentChoice =
+            serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
+        assert_eq!(choice.model, "explicit-account-model", "{}", log.display());
+        assert_eq!(choice.agent.software, AgentSoftware::Acp);
+    }
+
+    #[tokio::test]
     async fn launch_metadata_records_git_origin_branch_and_commit() {
         let log_path = std::env::temp_dir().join(format!(
             "launch_metadata_records_git_origin_branch_and_commit-{}.log",
@@ -1135,7 +1165,7 @@ mod tests {
                 "remote",
                 "add",
                 "origin",
-                "https://example.invalid/project.git",
+                "https://user:secret-token@example.invalid/project.git",
             ],
             vec![
                 "-c",
@@ -1167,6 +1197,43 @@ mod tests {
             vcs.repo_url.as_deref(),
             Some("https://example.invalid/project.git")
         );
+        for (remote, expected) in [
+            (
+                "https://user:p%40ss@example.invalid/repo?token=secret#secret",
+                Some("https://example.invalid/repo"),
+            ),
+            (
+                "ssh://user:secret@example.invalid/repo",
+                Some("ssh://example.invalid/repo"),
+            ),
+            (
+                "git@example.invalid:repo.git",
+                Some("git@example.invalid:repo.git"),
+            ),
+            ("https://user:secret@/repo", None),
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["remote", "set-url", "origin", remote])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(launch_vcs(repo).await.repo_url.as_deref(), expected);
+            let legacy = ah_rest_api_contract::VcsInfo {
+                repo_url: Some(remote.into()),
+                branch: None,
+                commit: None,
+            };
+            let json = serde_json::to_value(legacy).unwrap();
+            assert_eq!(
+                json["repo_url"].as_str(),
+                expected,
+                "legacy responses must also be sanitized"
+            );
+        }
         assert_eq!(vcs.branch.as_deref(), Some("activity-test"));
         assert_eq!(vcs.commit.as_ref().map(String::len), Some(40));
         let plain = tempfile::tempdir().unwrap();

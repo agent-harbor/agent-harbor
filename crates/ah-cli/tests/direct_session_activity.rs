@@ -403,9 +403,10 @@ async fn acp_model_error_finishes_session_and_publishes_report_and_monitor_event
     let trace = tmp.path().join("acp-requests.jsonl");
     let script = format!(
         r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 if '--version' in sys.argv:
     print('2.1.272 (Claude Code)'); sys.exit(0)
+assert not any(key in os.environ for key in ('AH_HOME', 'AH_DAEMON_PID_FILE', 'AH_DAEMON_CONTROL_SOCK', 'AH_DAEMON_DB_PATH', 'AH_TASK_MANAGER_DIRECT_SOCKET'))
 for line in sys.stdin:
     request = json.loads(line)
     with open({trace:?}, 'a') as trace: trace.write(line)
@@ -572,6 +573,31 @@ for line in sys.stdin:
         String::from_utf8_lossy(&show.stderr)
     );
     let show: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
+    assert_eq!(
+        show["agent"]["model"],
+        ah_domain_types::model_defaults::provider_model("claude"),
+        "{show}"
+    );
+    let db = ah_local_db::Database::open_sqlite_path(
+        &home.join("daemon.sqlite"),
+        &ah_local_db::PoolConfig::default(),
+    )
+    .await
+    .unwrap();
+    let tenant = ah_local_db::TenantContext::default();
+    let row = ah_local_db::SessionStore::new(db.pool(), &tenant)
+        .get(id)
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: serde_json::Value =
+        serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        stored["model"],
+        ah_domain_types::model_defaults::provider_model("claude"),
+        "persisted metadata; log={}",
+        log.display()
+    );
     assert_eq!(show["status"], "failed", "{show}");
     assert!(show["failure_reason"].as_str().unwrap().contains("404 not_found_error"));
     assert_eq!(show["task"]["prompt"], "First prompt title");

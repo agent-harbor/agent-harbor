@@ -1784,9 +1784,9 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         agents: vec![AgentChoice {
             agent: ah_domain_types::AgentSoftwareBuild {
                 software: ah_domain_types::AgentSoftware::Claude,
-                version: "sonnet".into(),
+                version: "latest".into(),
             },
-            model: "claude-3.5-sonnet".into(),
+            model: ah_domain_types::model_defaults::provider_model("claude"),
             count: 1,
             settings: Default::default(),
             display_name: None,

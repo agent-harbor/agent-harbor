@@ -3144,10 +3144,37 @@ pub struct DevcontainerInfo {
     pub workspace_folder: String,
 }
 
+/// Never retain credentials, including malformed URLs that cannot be safely
+/// parsed. Git's scp-style SSH remotes carry a username but no password.
+pub fn redact_remote_url(remote: &str) -> Option<String> {
+    if !remote.contains("://") {
+        return Some(remote.to_owned());
+    }
+    let mut url = url::Url::parse(remote).ok()?;
+    if url.password().is_some() {
+        url.set_password(None).ok()?;
+    }
+    if !url.username().is_empty() {
+        url.set_username("").ok()?;
+    }
+    // Query/fragment authentication tokens are not repository identity either.
+    url.set_query(None);
+    url.set_fragment(None);
+    Some(url.into())
+}
+
+fn serialize_repo_url<S: serde::Serializer>(
+    value: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    value.as_deref().and_then(redact_remote_url).serialize(serializer)
+}
+
 /// VCS information
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct VcsInfo {
+    #[serde(serialize_with = "serialize_repo_url")]
     pub repo_url: Option<String>,
     pub branch: Option<String>,
     pub commit: Option<String>,

@@ -189,7 +189,11 @@ impl AntiGravityAgent {
             let settings = serde_json::json!({
                 "enableTelemetry": false,
                 "enableTerminalSandbox": false,
-                "model": "Gemini 3.5 Flash (Medium)",
+                "model": config.model.clone().or_else(|| {
+                    std::fs::read(gemini_cli_dir.join("settings.json")).ok()
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                        .and_then(|settings| settings["model"].as_str().map(str::to_owned))
+                }).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("antigravity")),
                 "toolPermission": "always-proceed",
                 "trustedWorkspaces": [config.working_dir.to_string_lossy()],
             });

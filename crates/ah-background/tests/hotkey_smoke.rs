@@ -744,13 +744,16 @@ fn task_toolbar_shows_workspace_and_manager_model() {
     let controller = LauncherController::new_for_test().expect("create launcher");
     assert_eq!(
         controller.task_toolbar_for_test(),
-        ("~/ah/dev".to_owned(), "Claude Opus".to_owned())
+        ("~/ah/dev".to_owned(), "Claude".to_owned())
     );
 
     controller.invoke_panel_toggle_for_test("manager");
     assert_eq!(controller.panel_kind_for_test(), "manager");
-    controller.invoke_panel_activate_for_test("manager:gpt-codex");
-    assert_eq!(controller.task_toolbar_for_test().1, "GPT Codex");
+    controller.invoke_panel_activate_for_test(&format!(
+        "manager:{}",
+        ah_domain_types::model_defaults::provider_model("openai")
+    ));
+    assert_eq!(controller.task_toolbar_for_test().1, "GPT");
     assert_eq!(controller.panel_kind_for_test(), "");
 
     controller.invoke_panel_toggle_for_test("workspace");

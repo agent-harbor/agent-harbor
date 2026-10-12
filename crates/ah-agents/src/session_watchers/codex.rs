@@ -200,6 +200,21 @@ impl CodexSessionWatcher {
                         .collect(),
                 );
             }
+            Some("event_msg")
+                if raw_value.pointer("/payload/type").and_then(serde_json::Value::as_str)
+                    == Some("task_complete") =>
+            {
+                let mut event = SessionFileEvent::new(
+                    format!("turn-complete-{line_offset}"),
+                    SessionEntryType::Unknown {
+                        description: "Codex task_complete".into(),
+                    },
+                    line_offset,
+                    AgentType::Codex,
+                );
+                event.raw_json = Some(json_line.to_owned());
+                return Ok(vec![event]);
+            }
             Some("response_item") => {
                 return Self::parse_response_item_entry(line_offset, json_line, &raw_value);
             }
@@ -975,6 +990,25 @@ mod tests {
     // ========================================================================
     // Basic Tests
     // ========================================================================
+
+    #[test]
+    fn codex_native_task_complete_is_preserved_for_turn_tracking() {
+        let log =
+            std::env::temp_dir().join(format!("codex-task-complete-{}.log", uuid::Uuid::new_v4()));
+        let mut parser = CodexSessionEventParser::new(0);
+        let raw = b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"task_complete\"}}\n";
+        let events = parser.parse_new_content(raw);
+        std::fs::write(&log, format!("{events:?}")).unwrap();
+        assert_eq!(events.len(), 1, "{}", log.display());
+        let event = events[0].as_ref().unwrap();
+        assert_eq!(
+            event.len(),
+            1,
+            "task_complete must not be discarded: {}",
+            log.display()
+        );
+        assert!(event[0].raw_json.as_deref().unwrap().contains("task_complete"));
+    }
 
     #[test]
     fn test_watcher_creation() {

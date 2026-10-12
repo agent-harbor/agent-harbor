@@ -962,9 +962,8 @@ fn feed_session_file_event_into_fusion(
     }
 }
 
-/// Codex has no Claude Stop hook. An assistant message followed by five
-/// seconds without further native work is only an estimate of turn completion;
-/// never infer a turn end from silent PTY/model/proxy waits alone.
+/// Codex preambles and silent reasoning are not turn boundaries. Only a native
+/// task_complete record is sufficient evidence to report awaiting input.
 #[derive(Default)]
 struct NativeTurnSettle {
     pending_tools: std::collections::HashSet<String>,
@@ -984,11 +983,12 @@ impl NativeTurnSettle {
                 is_thinking: false,
                 content,
             } if !content.trim().is_empty() => {
-                self.candidate = self.pending_tools.is_empty().then_some(now);
+                self.candidate = None;
             }
             SessionEntryType::ToolUse { tool_id, .. } => {
-                self.pending_tools
-                    .insert(tool_id.clone().unwrap_or_else(|| event.event_id.clone()));
+                if let Some(tool_id) = tool_id {
+                    self.pending_tools.insert(tool_id.clone());
+                }
                 self.candidate = None;
             }
             SessionEntryType::ToolResult { tool_id, .. } => {
@@ -997,6 +997,20 @@ impl NativeTurnSettle {
             }
             SessionEntryType::UserMessage { .. } | SessionEntryType::AgentMessage { .. } => {
                 self.candidate = None;
+            }
+            SessionEntryType::Unknown { .. }
+                if event
+                    .raw_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .is_some_and(|value| {
+                        value.pointer("/payload/type").and_then(serde_json::Value::as_str)
+                            == Some("task_complete")
+                    }) =>
+            {
+                self.pending_tools.clear();
+                self.candidate = Some(now);
+                return None;
             }
             _ => return None,
         }
@@ -1015,14 +1029,11 @@ impl NativeTurnSettle {
     }
 
     fn settled(&mut self, now: std::time::Instant) -> Option<SessionEvent> {
-        if self
-            .candidate
-            .is_some_and(|candidate| now.duration_since(candidate) >= Duration::from_secs(5))
-        {
+        if self.candidate.is_some_and(|candidate| now >= candidate) {
             self.candidate = None;
             self.awaiting = true;
             Some(SessionEvent::session_awaiting_input(
-                "settle-heuristic:codex",
+                "codex-task-complete",
                 chrono::Utc::now().timestamp_millis() as u64,
             ))
         } else {
@@ -1088,9 +1099,19 @@ mod native_turn_settle_tests {
         );
         settle.observe(&assistant, now);
         assert!(settle.settled(now + Duration::from_secs(4)).is_none());
-        let awaiting = settle.settled(now + Duration::from_secs(5)).unwrap();
         assert!(
-            matches!(awaiting, SessionEvent::SessionAwaitingInput(wait) if wait.request == b"settle-heuristic:codex")
+            settle.settled(now + Duration::from_secs(300)).is_none(),
+            "preamble plus long reasoning is still working"
+        );
+        let mut complete = event(SessionEntryType::Unknown {
+            description: "complete".into(),
+        });
+        complete.raw_json =
+            Some(r#"{"type":"event_msg","payload":{"type":"task_complete"}}"#.into());
+        settle.observe(&complete, now);
+        let awaiting = settle.settled(now).unwrap();
+        assert!(
+            matches!(awaiting, SessionEvent::SessionAwaitingInput(wait) if wait.request == b"codex-task-complete")
         );
         assert!(
             settle.settled(now + Duration::from_secs(10)).is_none(),
@@ -1111,7 +1132,7 @@ async fn feed_direct_session_file_event(
     session: &mut RecordingSession,
     tool_names: &mut HashMap<String, String>,
     projector: &mut ah_agents::NativeSessionApiProjector,
-    client: &mut Option<ah_server::recorder::DaemonSessionClient>,
+    client: &mut Option<DaemonEventForwarder>,
     event: &ah_agents::SessionFileEvent,
 ) {
     feed_session_file_event_into_fusion(session, tool_names, event);
@@ -3548,18 +3569,71 @@ fn absolute_runtime_path(path: PathBuf) -> Result<PathBuf> {
     }
 }
 
+/// A bounded live projection queue. The AHR writer remains the durable source
+/// when a slow daemon cannot keep up. Dropped projections are counted and logged.
+struct DaemonEventForwarder {
+    tx: tokio::sync::mpsc::Sender<SessionEvent>,
+    worker: tokio::task::JoinHandle<()>,
+    dropped: u64,
+}
+
+impl DaemonEventForwarder {
+    fn new(mut client: ah_server::recorder::DaemonSessionClient) -> Self {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1024);
+        let worker = tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                // Retry the queued event before accepting another, keeping the
+                // client's replay queue bounded too. This worker may wait on
+                // the daemon; the PTY producer never does. close() bounds drain.
+                if let Err(error) = client.send(event).await {
+                    warn!(%error, "Daemon projection paused; retrying pending event");
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        if client.flush_pending().await.is_ok() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), client.close()).await;
+        });
+        Self {
+            tx,
+            worker,
+            dropped: 0,
+        }
+    }
+
+    fn send(&mut self, event: SessionEvent) {
+        if self.tx.try_send(event).is_err() {
+            self.dropped += 1;
+            if self.dropped.is_power_of_two() {
+                warn!(
+                    dropped = self.dropped,
+                    "Daemon live projection backpressure; events remain in AHR"
+                );
+            }
+        }
+    }
+
+    async fn close(self) -> Result<()> {
+        drop(self.tx);
+        let mut worker = self.worker;
+        if tokio::time::timeout(Duration::from_secs(6), &mut worker).await.is_err() {
+            worker.abort();
+            let _ = worker.await;
+            warn!("Daemon projection drain timed out");
+        }
+        Ok(())
+    }
+}
+
 async fn send_sse_event(
-    daemon_client: &mut Option<ah_server::recorder::DaemonSessionClient>,
+    daemon_client: &mut Option<DaemonEventForwarder>,
     event: SessionEvent,
 ) -> Result<()> {
     if let Some(client) = daemon_client {
-        // M9 client owns reconnect-with-resume; surface non-fatal errors at
-        // warn level rather than failing the whole recorder pipeline.
-        if let Err(err) = client.send(event).await {
-            warn!(error = %err, "DaemonSessionClient::send failed");
-        }
-    } else {
-        debug!("send_sse_event: no daemon client available, event not sent");
+        client.send(event);
     }
     Ok(())
 }
@@ -6023,14 +6097,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // PtyData/PtyResize/ExitStatus framing fanned out by the REST
     // server's TaskSocketHub for terminal followers, plus inbound
     // InjectInput / Signal messages from the task manager.
-    let mut daemon_client: Option<ah_server::recorder::DaemonSessionClient> =
-        if args.task_manager_socket.is_some() {
-            let session_id =
-                args.session_id.as_ref().cloned().unwrap_or_else(|| "unknown".to_string());
-            Some(open_daemon_session_client(&session_id))
-        } else {
-            None
-        };
+    let mut daemon_client: Option<DaemonEventForwarder> = if args.task_manager_socket.is_some() {
+        let session_id = args.session_id.as_ref().cloned().unwrap_or_else(|| "unknown".to_string());
+        Some(DaemonEventForwarder::new(open_daemon_session_client(
+            &session_id,
+        )))
+    } else {
+        None
+    };
 
     if let Some(event) = session_metadata_event(&args) {
         if let Err(error) = send_sse_event(&mut daemon_client, event).await {
@@ -12317,7 +12391,9 @@ mod daemon_session_client_migration_tests {
         use ah_recorder::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
         let env = InProcDaemon::new();
         let session_id = "sess-direct-fusion";
-        let mut client = Some(make_inproc_client(&env, session_id));
+        let mut client = Some(super::DaemonEventForwarder::new(make_inproc_client(
+            &env, session_id,
+        )));
         let writer = AhrWriter::create(
             env._tmp.path().join("recording.ahr"),
             WriterConfig::default(),
@@ -12387,11 +12463,35 @@ mod daemon_session_client_migration_tests {
         );
     }
 
+    /// A deliberately unread bounded channel models a stalled socket writer;
+    /// the producer's real queue path must stay nonblocking and count overflow.
+    #[tokio::test]
+    async fn recorder_daemon_backpressure_never_blocks_the_producer() {
+        let log = std::env::temp_dir().join(format!(
+            "recorder-backpressure-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut client = super::DaemonEventForwarder {
+            tx,
+            worker: tokio::spawn(async {}),
+            dropped: 0,
+        };
+        for _ in 0..100 {
+            client.send(SessionEvent::status(SessionStatus::Running, 1));
+        }
+        std::fs::write(&log, format!("dropped={}\n", client.dropped)).unwrap();
+        assert_eq!(client.dropped, 99, "{}", log.display());
+        client.close().await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn record_send_sse_event_routes_status_into_daemon_events_ahr() {
         let env = InProcDaemon::new();
         let session_id = "sess-record-1";
-        let mut client = Some(make_inproc_client(&env, session_id));
+        let mut client = Some(super::DaemonEventForwarder::new(make_inproc_client(
+            &env, session_id,
+        )));
 
         let status_event =
             SessionEvent::status(SessionStatus::Running, Utc::now().timestamp_millis() as u64);

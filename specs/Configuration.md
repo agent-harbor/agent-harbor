@@ -2588,12 +2588,14 @@ system and org scopes, where it is pinned. See
 
 ## Quality-first model defaults
 
-When a launch omits a model, Agent Harbor explicitly selects the quality-first
-model from `ah-domain-types::model_defaults`. Direct launchers, ACP bridges,
+When both AH and native agent configuration omit a model/provider choice, Agent
+Harbor selects the quality-first model from `ah-domain-types::model_defaults`. Direct launchers, ACP bridges,
 implementation supervisors, local `ah ask` queries (also used by planning and
 research), the fallback agent catalog, and proxy model mappings share this
-policy. An explicit model selection wins. The `default` sentinel means this
-policy, not the third-party adapter's bundled default. Custom ACP commands whose
+policy. Precedence is explicit AH model flags/configuration, then native agent
+configuration (including provider/profile choices), then this policy. Native
+choices must not be displaced by a policy `--model` argument. The `default`
+sentinel requests that precedence chain. Custom ACP commands whose
 provider is unknown retain their own policy unless an explicit model is supplied.
 
 The source of truth is
@@ -2605,7 +2607,7 @@ Deployment overrides are inherited environment configuration:
 | Claude Code, including its ACP bridge | `fable` (rolling CLI alias)                  | `AH_MODEL_DEFAULT_CLAUDE`     |
 | Anthropic API/proxy                   | `claude-fable-5-1`                           | `AH_MODEL_DEFAULT_ANTHROPIC`  |
 | OpenAI/Codex                          | `gpt-6-astra`                                | `AH_MODEL_DEFAULT_OPENAI`     |
-| Google/Gemini                         | `gemini-3.8-flash`                           | `AH_MODEL_DEFAULT_GOOGLE`     |
+| Google/Gemini                         | `gemini-3.1-pro-preview`                     | `AH_MODEL_DEFAULT_GOOGLE`     |
 | xAI/Grok                              | `grok-4.7`                                   | `AH_MODEL_DEFAULT_XAI`        |
 | Native Qwen                           | `qwen3.7-max`                                | `AH_MODEL_DEFAULT_QWEN`       |
 | GitHub Copilot                        | OpenAI quality default                       | `AH_MODEL_DEFAULT_GITHUB`     |
@@ -2624,21 +2626,45 @@ Verified on 2026-10-12: the host's `claude --help` advertises `fable`, `opus`, a
 identifies [GPT-6 Astra](https://developers.openai.com/api/docs/models/gpt-6-astra)
 as OpenAI's most capable model, [Claude Fable 5.1](https://platform.claude.com/docs/en/models/overview)
 for demanding reasoning and long-horizon work,
-[Gemini 3.8 Flash](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash)
-as the current stable agentic coding model, and
-[Grok 4.7](https://docs.x.ai/developers/models) as xAI's flagship.
+[Gemini 3.1 Pro](https://deepmind.google/models/model-cards/gemini-3-1-pro)
+as Google's most advanced model for complex tasks. The
+[API ID](https://ai.google.dev/gemini-api/docs/models/gemini-3.1-pro-preview)
+is a preview: capability takes precedence over release stability; no requirement
+for a stable-only model has been established. This replaces the Flash default.
+xAI identifies [Grok 4.7](https://docs.x.ai/developers/models) as its flagship.
 [Copilot's model catalog](https://docs.github.com/en/copilot/reference/ai-models/supported-models)
 lists GPT-6 Astra; availability still depends on account policy.
 [Qwen3.7-Max](https://qwen.ai/blog?id=qwen3.7&locale=en) is Qwen's flagship
 agent model. A Qwen client routed through the OpenAI proxy uses that proxy
 provider's quality default.
 
+ACP emits a durable `model_selected` orchestration event for an acknowledged
+or bridge-reported selection. The daemon persists that model in session agent
+metadata; REST also recovers it from event history. Agent children do not need
+the daemon database location or credentials to publish their selection.
+
 ACP startup waits for model-selection acknowledgement before sending a prompt.
 Bridges advertising a model in `configOptions` use `session/set_config_option`;
 older bridges use `session/set_model`. The pinned Claude bridge 0.52.0 uses the
 config-option interface.
-A rejected model selection or prompt preserves the provider's error message and
-fails the session. A surviving bridge or recorder process does not override that
-failure. The source audit test `default_model_ids_have_one_source_of_truth`
-rejects hard-coded provider model IDs in production default declarations outside
-the shared policy.
+A rejected model selection preserves the provider's error message and fails the
+session. A retryable prompt failure ends only the interactive turn; a successful
+retry clears the failure. Process exit or a non-retryable error ends the session.
+An implicit policy selection may defer to a bridge returning method-not-found;
+an explicit choice cannot. Model selection has a 15-second timeout.
+The source audit test `default_model_ids_have_one_source_of_truth`
+rejects model-ID-shaped literals in production code outside the shared source,
+with explicit exceptions for test fixtures and non-model identifiers.
+
+AntiGravity uses `gemini-3.1-pro-high`, including reasoning effort, with
+`AH_MODEL_DEFAULT_ANTIGRAVITY` as its override. `agy models` on 2026-10-12
+required sign-in in the review environment; availability is therefore an
+unverified assumption based on the documented native ID format. A rejection
+must be surfaced, never silently downgraded. Goose resolves native
+`GOOSE_PROVIDER` and `GOOSE_MODEL` before applying a policy for that provider;
+unknown/custom providers retain their own model configuration.
+
+OpenCode's native config and remembered recent/favorite model selection also
+precede policy. If stored credentials identify one known provider but no model
+was selected, AH uses that provider's policy model; custom or ambiguous
+credential sets retain native resolution.

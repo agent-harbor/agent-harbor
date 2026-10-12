@@ -1071,6 +1071,7 @@ struct LegacySessionEventSummary {
     workspace_provider: Option<String>,
     activity: ah_rest_api_contract::types::SessionActivity,
     first_prompt_title: Option<String>,
+    selected_model: Option<String>,
 }
 
 impl LegacySessionEventSummary {
@@ -1107,12 +1108,23 @@ impl LegacySessionEventSummary {
                 self.activity.awaiting_input_source = None;
             }
             SessionEvent::Error(error) => {
-                self.activity.failure_reason =
-                    Some(String::from_utf8_lossy(&error.message).into_owned());
+                self.activity
+                    .failure_reason
+                    .get_or_insert_with(|| String::from_utf8_lossy(&error.message).into_owned());
             }
             SessionEvent::Log(log) if log.level == SessionLogLevel::Error => {
-                self.activity.failure_reason =
-                    Some(String::from_utf8_lossy(&log.message).into_owned());
+                self.activity
+                    .failure_reason
+                    .get_or_insert_with(|| String::from_utf8_lossy(&log.message).into_owned());
+            }
+            SessionEvent::Status(status)
+                if matches!(
+                    status.status,
+                    SessionStatus::Running | SessionStatus::Paused
+                ) =>
+            {
+                // A recovered turn must not supply the cause of a later failure.
+                self.activity.failure_reason = None;
             }
             SessionEvent::Status(status) if status.status.is_terminal() => {
                 self.activity.awaiting_input = false;
@@ -1136,6 +1148,19 @@ impl LegacySessionEventSummary {
                 if current_key.is_none_or(|current| candidate_key > current) {
                     self.status = Some(status.status.clone());
                     self.status_at = Some(timestamp);
+                }
+            }
+            SessionEvent::Orchestration(orchestration)
+                if orchestration.kind.as_slice() == b"model_selected" =>
+            {
+                if let Some(payload) = orchestration.payload.as_deref() {
+                    if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(payload) {
+                        if let Some(model) =
+                            payload["model"].as_str().filter(|model| !model.trim().is_empty())
+                        {
+                            self.selected_model = Some(model.to_owned());
+                        }
+                    }
                 }
             }
             SessionEvent::Orchestration(orchestration)
@@ -1471,7 +1496,19 @@ fn placeholder_session_prompt(prompt: &str) -> bool {
     prompt.trim().is_empty()
         || prompt == "Unknown task"
         || [
-            "claude", "codex", "gemini", "grok", "opencode", "copilot", "acp",
+            "claude",
+            "codex",
+            "gemini",
+            "grok",
+            "opencode",
+            "copilot",
+            "acp",
+            "goose",
+            "cursor",
+            "cursor-cli",
+            "amp",
+            "qwen",
+            "agy",
         ]
         .iter()
         .any(|agent| {
@@ -1550,6 +1587,11 @@ fn reconcile_session_with_event_summary(
         (agent_config_authority, summary.agent.clone())
     {
         session.agent = agent;
+    }
+    // Acknowledged runtime selection supersedes the launch placeholder, even
+    // when replaying durable events without the original daemon database.
+    if let Some(model) = &summary.selected_model {
+        session.agent.model = model.clone();
     }
     if session.task.prompt.trim().is_empty() {
         if let Some(task_prompt) = summary.task_prompt.clone() {
@@ -11999,6 +12041,26 @@ mod tests {
     }
 
     #[test]
+    fn empty_native_launch_titles_are_recognized_for_every_agent() {
+        let log = std::env::temp_dir().join(format!(
+            "native-placeholder-titles-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&log, "checking native placeholders").unwrap();
+        for agent in ["goose", "cursor", "cursor-cli", "amp", "qwen", "agy"] {
+            assert!(
+                placeholder_session_prompt(&format!("{agent} session")),
+                "{}",
+                log.display()
+            );
+            assert!(placeholder_session_prompt(&format!(
+                "ah {agent}: {agent} session"
+            )));
+        }
+        assert!(!placeholder_session_prompt("Fix the goose session issue"));
+    }
+
+    #[test]
     fn session_summary_projects_activity_metadata() {
         let log_path = std::env::temp_dir().join(format!(
             "session_summary_projects_activity_metadata-{}.log",
@@ -12072,6 +12134,32 @@ mod tests {
     }
 
     #[test]
+    fn session_summary_preserves_acknowledged_model() {
+        let log = std::env::temp_dir().join(format!("model-summary-{}.log", uuid::Uuid::new_v4()));
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut session = test_session("selected-model", SessionStatus::Running, start);
+        session.agent.model = "default".into();
+        let event =
+            SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
+                kind: b"model_selected".to_vec(),
+                target_session_id: None,
+                description: None,
+                payload: Some(
+                    serde_json::to_vec(&serde_json::json!({"model":"acknowledged-choice"}))
+                        .unwrap(),
+                ),
+                timestamp: 1_800_000_001_000,
+            });
+        std::fs::write(&log, serde_json::to_string(&event).unwrap()).unwrap();
+        reconcile_session_with_event_summary(
+            &mut session,
+            &legacy_session_summary_from_events(&[event]),
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(session.agent.model, "acknowledged-choice", "{log:?}");
+    }
+
+    #[test]
     fn session_summary_exposes_provider_failure() {
         let log_path = std::env::temp_dir().join(format!(
             "session_summary_exposes_provider_failure-{}.log",
@@ -12090,6 +12178,7 @@ mod tests {
                 1_800_000_001_000,
             ),
             SessionEvent::status(SessionStatus::Failed, 1_800_000_002_000),
+            SessionEvent::error("cleanup failed".into(), 1_800_000_003_000),
         ];
         reconcile_session_with_event_summary(
             &mut session,

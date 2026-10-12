@@ -1149,15 +1149,25 @@ impl LocalAgentCatalog {
         // Create display name based on model
         let display_name = match software {
             AgentSoftware::Claude => match model.as_str() {
-                "sonnet" => "Claude Sonnet 4.5".to_string(),
-                "haiku" => "Claude Haiku 4.5".to_string(),
+                ah_domain_types::model_defaults::identifiers::SONNET => {
+                    "Claude Sonnet 4.5".to_string()
+                }
+                ah_domain_types::model_defaults::identifiers::HAIKU => {
+                    "Claude Haiku 4.5".to_string()
+                }
                 // claude-code-acp returns "default" as the model ID for the most
                 // capable model (currently Opus 4.6).
-                "fable" | "default" => "Claude Fable".to_string(),
-                "opus" => "Claude Opus".to_string(),
+                ah_domain_types::model_defaults::identifiers::FABLE | "default" => {
+                    "Claude Fable".to_string()
+                }
+                ah_domain_types::model_defaults::identifiers::OPUS => "Claude Opus".to_string(),
                 // Older generations using full model identifiers
-                "claude-3-5-sonnet-20241022" => "Claude Sonnet 3.5".to_string(),
-                "claude-3-5-haiku-20241022" => "Claude Haiku 3.5".to_string(),
+                ah_domain_types::model_defaults::identifiers::CLAUDE_3_5_SONNET_20241022 => {
+                    "Claude Sonnet 3.5".to_string()
+                }
+                ah_domain_types::model_defaults::identifiers::CLAUDE_3_5_HAIKU_20241022 => {
+                    "Claude Haiku 3.5".to_string()
+                }
                 _ => format!("{} {}", base_display_name, model),
             },
             AgentSoftware::Codex => {
@@ -1167,17 +1177,33 @@ impl LocalAgentCatalog {
                     .unwrap_or((model.as_str(), None));
 
                 let base_display = match base {
-                    "gpt-5.4" => "GPT-5.4".to_string(),
-                    "gpt-5.3-codex" => "GPT-5.3 Codex".to_string(),
-                    "gpt-5.2-codex" => "GPT-5.2 Codex".to_string(),
-                    "gpt-5.1-codex-max" => "GPT-5.1 Codex (Max)".to_string(),
-                    "gpt-5.1-codex" => "GPT-5.1 Codex (Optimized)".to_string(),
-                    "gpt-5.1-codex-mini" => "GPT-5.1 Codex (Mini)".to_string(),
-                    "gpt-5.1" => "GPT-5.1".to_string(),
-                    "gpt-5.2" => "GPT-5.2".to_string(),
-                    "gpt-5.1-codex-high" => "GPT-5.1 Codex (High)".to_string(),
-                    "gpt-5.1-codex-medium" => "GPT-5.1 Codex (Medium)".to_string(),
-                    "gpt-5.1-codex-low" => "GPT-5.1 Codex (Low)".to_string(),
+                    ah_domain_types::model_defaults::identifiers::GPT_5_4 => "GPT-5.4".to_string(),
+                    ah_domain_types::model_defaults::identifiers::GPT_5_3_CODEX => {
+                        "GPT-5.3 Codex".to_string()
+                    }
+                    ah_domain_types::model_defaults::identifiers::GPT_5_2_CODEX => {
+                        "GPT-5.2 Codex".to_string()
+                    }
+                    ah_domain_types::model_defaults::identifiers::GPT_5_1_CODEX_MAX => {
+                        "GPT-5.1 Codex (Max)".to_string()
+                    }
+                    ah_domain_types::model_defaults::identifiers::GPT_5_1_CODEX => {
+                        "GPT-5.1 Codex (Optimized)".to_string()
+                    }
+                    ah_domain_types::model_defaults::identifiers::GPT_5_1_CODEX_MINI => {
+                        "GPT-5.1 Codex (Mini)".to_string()
+                    }
+                    ah_domain_types::model_defaults::identifiers::GPT_5_1 => "GPT-5.1".to_string(),
+                    ah_domain_types::model_defaults::identifiers::GPT_5_2 => "GPT-5.2".to_string(),
+                    ah_domain_types::model_defaults::identifiers::GPT_5_1_CODEX_HIGH => {
+                        "GPT-5.1 Codex (High)".to_string()
+                    }
+                    ah_domain_types::model_defaults::identifiers::GPT_5_1_CODEX_MEDIUM => {
+                        "GPT-5.1 Codex (Medium)".to_string()
+                    }
+                    ah_domain_types::model_defaults::identifiers::GPT_5_1_CODEX_LOW => {
+                        "GPT-5.1 Codex (Low)".to_string()
+                    }
                     _ => format!("{} {}", base_display_name, base),
                 };
 
@@ -1192,14 +1218,30 @@ impl LocalAgentCatalog {
                 }
             }
             AgentSoftware::Copilot => match model.as_str() {
-                "claude-sonnet-4.5" => "GitHub Copilot (Claude Sonnet 4.5)".to_string(),
-                "claude-sonnet-4" => "GitHub Copilot (Claude Sonnet 4)".to_string(),
-                "claude-haiku-4.5" => "GitHub Copilot (Claude Haiku 4.5)".to_string(),
-                "gpt-5" => "GitHub Copilot (GPT-5)".to_string(),
-                "gpt-5.1" => "GitHub Copilot (GPT-5.1)".to_string(),
-                "gpt-5.1-codex-mini" => "GitHub Copilot (GPT-5.1 Codex Mini)".to_string(),
-                "gpt-5.1-codex" => "GitHub Copilot (GPT-5.1 Codex)".to_string(),
-                "gemini-3-pro-preview" => "GitHub Copilot (Gemini 3 Pro Preview)".to_string(),
+                ah_domain_types::model_defaults::identifiers::CLAUDE_SONNET_4_5 => {
+                    "GitHub Copilot (Claude Sonnet 4.5)".to_string()
+                }
+                ah_domain_types::model_defaults::identifiers::CLAUDE_SONNET_4 => {
+                    "GitHub Copilot (Claude Sonnet 4)".to_string()
+                }
+                ah_domain_types::model_defaults::identifiers::CLAUDE_HAIKU_4_5 => {
+                    "GitHub Copilot (Claude Haiku 4.5)".to_string()
+                }
+                ah_domain_types::model_defaults::identifiers::GPT_5 => {
+                    "GitHub Copilot (GPT-5)".to_string()
+                }
+                ah_domain_types::model_defaults::identifiers::GPT_5_1 => {
+                    "GitHub Copilot (GPT-5.1)".to_string()
+                }
+                ah_domain_types::model_defaults::identifiers::GPT_5_1_CODEX_MINI => {
+                    "GitHub Copilot (GPT-5.1 Codex Mini)".to_string()
+                }
+                ah_domain_types::model_defaults::identifiers::GPT_5_1_CODEX => {
+                    "GitHub Copilot (GPT-5.1 Codex)".to_string()
+                }
+                ah_domain_types::model_defaults::identifiers::GEMINI_3_PRO_PREVIEW => {
+                    "GitHub Copilot (Gemini 3 Pro Preview)".to_string()
+                }
                 _ => format!("{} {}", base_display_name, model),
             },
             AgentSoftware::Opencode => {
@@ -1207,8 +1249,12 @@ impl LocalAgentCatalog {
                 format!("{} {}", base_display_name, model_name).trim().to_string()
             }
             AgentSoftware::Grok => match model.as_str() {
-                "grok-build" => "Grok Build".to_string(),
-                "grok-composer-2.5-fast" => "Grok Composer 2.5 Fast".to_string(),
+                ah_domain_types::model_defaults::identifiers::GROK_BUILD => {
+                    "Grok Build".to_string()
+                }
+                ah_domain_types::model_defaults::identifiers::GROK_COMPOSER_2_5_FAST => {
+                    "Grok Composer 2.5 Fast".to_string()
+                }
                 _ => format!("{} {}", base_display_name, model),
             },
             AgentSoftware::AntiGravity => format!("{} {}", base_display_name, model),

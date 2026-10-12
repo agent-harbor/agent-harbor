@@ -111,6 +111,36 @@ fn resolve_acp_file_path(workspace_dir: &Option<PathBuf>, path_str: &str) -> Pat
     }
 }
 
+/// ACP bridges wrap provider status codes in either message or data. Unknown
+/// failures remain terminal; only recognizable transient/cancel diagnostics
+/// leave an interactive session available for a deliberate retry.
+fn retryable_prompt_error(value: &Value) -> bool {
+    let error = value.get("error").map(Value::to_string).unwrap_or_default().to_lowercase();
+    [
+        "429",
+        "529",
+        "503",
+        "rate limit",
+        "rate_limit",
+        "overloaded",
+        "temporarily unavailable",
+        "network",
+        "connection reset",
+        "econnreset",
+        "econnrefused",
+        "enotfound",
+        "fetch failed",
+        "socket hang up",
+        "connection closed",
+        "timed out",
+        "timeout",
+        "cancelled",
+        "canceled",
+    ]
+    .iter()
+    .any(|marker| error.contains(marker))
+}
+
 fn jsonrpc_error_summary(value: &Value) -> Option<String> {
     let error = value.get("error")?;
     let message = error.get("message").and_then(|v| v.as_str()).unwrap_or("unknown error");
@@ -648,6 +678,8 @@ pub struct AcpAgentSession {
     pending_model_requests: PendingModelRequests,
     turn_failure: Arc<Mutex<Option<String>>>,
     initial_model: Option<String>,
+    initial_model_is_policy: bool,
+    selected_model: Option<String>,
     model_config_id: Option<String>,
 
     /// Whether the session has ended
@@ -764,6 +796,8 @@ impl AcpAgentSession {
             pending_model_requests: Arc::new(Mutex::new(HashMap::new())),
             turn_failure: Arc::new(Mutex::new(None)),
             initial_model: None,
+            initial_model_is_policy: false,
+            selected_model: None,
             model_config_id: None,
             ended: Arc::new(Mutex::new(false)),
             shared_process: None,
@@ -839,6 +873,8 @@ impl AcpAgentSession {
             pending_model_requests: Arc::new(Mutex::new(HashMap::new())),
             turn_failure: Arc::new(Mutex::new(None)),
             initial_model: None,
+            initial_model_is_policy: false,
+            selected_model: None,
             model_config_id: None,
             ended: Arc::new(Mutex::new(false)),
             shared_process: Some(shared_process),
@@ -881,10 +917,22 @@ impl AcpAgentSession {
         self.initial_model = model;
     }
 
+    /// A policy fallback may defer to bridges without model-selection support;
+    /// explicit requests must always be acknowledged or rejected visibly.
+    pub fn set_initial_model_is_policy(&mut self, is_policy: bool) {
+        self.initial_model_is_policy = is_policy;
+    }
+
     async fn configure_initial_model(&mut self) -> Result<()> {
         if let Some(model) = self.initial_model.clone() {
             if let Err(error) = self.set_model(&model).await {
                 let message = format!("{error:#}");
+                if self.initial_model_is_policy && message.contains("-32601") {
+                    warn!(%message, "ACP bridge has no model selection method; retaining native selection");
+                    self.initial_model = None;
+                    self.emit_selected_model().await;
+                    return Ok(());
+                }
                 *self.turn_failure.lock().await = Some(message.clone());
                 Self::emit_event_static(
                     SessionEvent::Log {
@@ -913,8 +961,32 @@ impl AcpAgentSession {
                 self.mark_start_failed().await;
                 return Err(error);
             }
+        } else {
+            self.emit_selected_model().await;
         }
         Ok(())
+    }
+
+    async fn emit_selected_model(&self) {
+        let Some(model) = self.selected_model() else {
+            return;
+        };
+        let event = SessionEvent::Orchestration {
+            kind: ah_domain_types::OrchestrationKind::ModelSelected,
+            target_session_id: Some(self.entry.session_id().to_owned()),
+            description: Some("Agent acknowledged its selected model".into()),
+            payload: Some(serde_json::json!({"model": model})),
+            ts: Utc::now(),
+        };
+        self.entry.add_event(event.clone()).await;
+        Self::emit_event_static(
+            event,
+            &self.event_buffer,
+            &self.sinks,
+            &self.event_notify,
+            self.entry.session_id(),
+        )
+        .await;
     }
 
     /// Select one-turn process lifetime semantics for the next turn boundary.
@@ -1403,6 +1475,17 @@ impl AcpAgentSession {
             }
 
             if let Some(result) = response_val.get("result") {
+                self.selected_model = result
+                    .get("configOptions")
+                    .and_then(Value::as_array)
+                    .and_then(|options| {
+                        options
+                            .iter()
+                            .find(|option| option["category"] == "model" || option["id"] == "model")
+                    })
+                    .and_then(|option| option["currentValue"].as_str())
+                    .or_else(|| result.pointer("/models/currentModelId").and_then(Value::as_str))
+                    .map(str::to_owned);
                 self.model_config_id = result
                     .get("configOptions")
                     .and_then(Value::as_array)
@@ -1586,7 +1669,7 @@ impl AcpAgentSession {
         }
         let result = async {
             self.send_to_agent(&set_model_request.to_string()).await?;
-            tokio::time::timeout(ACP_HANDSHAKE_TIMEOUT, receiver)
+            tokio::time::timeout(Duration::from_secs(15), receiver)
                 .await
                 .with_context(|| format!("ACP {method} timed out"))?
                 .with_context(|| format!("ACP {method} response channel closed"))?
@@ -1598,7 +1681,16 @@ impl AcpAgentSession {
         if let Some(shared) = &self.shared_process {
             let _ = shared.take_request_session(&key).await;
         }
+        if result.is_ok() {
+            self.selected_model = Some(model_id.to_owned());
+            self.emit_selected_model().await;
+        }
         result
+    }
+
+    /// Model reported by the bridge or acknowledged by a selection request.
+    pub fn selected_model(&self) -> Option<&str> {
+        self.selected_model.as_deref()
     }
 
     pub async fn send_prompt(&mut self, prompt: &str) -> Result<()> {
@@ -2517,7 +2609,17 @@ impl AcpAgentSession {
         let mut val: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(_) => {
-                warn!(session_id = %session_id, "Received non-JSON line from agent: {}", line);
+                // Preserve diagnostics without parsing them a second time.
+                entry.add_to_backlog(line.to_owned()).await;
+                entry.broadcast(line);
+                let event = SessionEvent::Log {
+                    level: ah_domain_types::LogLevel::Info,
+                    message: format!("[bridge stdout] {line}"),
+                    tool_execution_id: None,
+                    ts: Utc::now(),
+                };
+                entry.add_event(event.clone()).await;
+                Self::emit_event_static(event, event_buffer, sinks, event_notify, session_id).await;
                 return;
             }
         };
@@ -2526,13 +2628,15 @@ impl AcpAgentSession {
 
         // Use the unified helper to add message to backlog and translate to SessionEvents
         // This replaces the inline backlog + translation code that was here
-        let mut translated_events = entry.add_message_with_translation(line).await;
-        // Publish a correlated prompt response once, below, with its provider
-        // diagnostic before the terminal status. Otherwise a consumer can see
-        // Failed and exit before the error text arrives.
-        if prompt_status.is_some() {
-            translated_events.retain(|event| !matches!(event, SessionEvent::Status { .. }));
-        }
+        let mut translated_events = if prompt_status.is_some() {
+            // Correlated prompt responses have lifecycle policy below. Do not
+            // cache the generic translator's terminal Failed before deciding
+            // whether this is merely a retryable interactive turn failure.
+            entry.add_to_backlog(line.to_owned()).await;
+            Vec::new()
+        } else {
+            entry.add_message_with_translation(line).await
+        };
 
         // A permission request is a transient same-turn gate, not a turn
         // boundary. The generic translation emits `Status: Paused`, which
@@ -2574,8 +2678,12 @@ impl AcpAgentSession {
             if let Some(key) = val.get("id").and_then(jsonrpc_id_key) {
                 if let Some(sender) = pending_model_requests.lock().await.remove(&key) {
                     let result = if val.get("error").is_some_and(|error| !error.is_null()) {
-                        Err(jsonrpc_error_summary(&val)
-                            .unwrap_or_else(|| "model selection failed".into()))
+                        Err(format!(
+                            "{} (JSON-RPC code {})",
+                            jsonrpc_error_summary(&val)
+                                .unwrap_or_else(|| "model selection failed".into()),
+                            val.pointer("/error/code").unwrap_or(&Value::Null),
+                        ))
                     } else {
                         Ok(())
                     };
@@ -2584,27 +2692,38 @@ impl AcpAgentSession {
             }
         }
 
-        if let Some(prompt_status) = prompt_status {
+        if let Some(mut prompt_status) = prompt_status {
             if prompt_status == ah_domain_types::TaskState::Failed {
                 let message = jsonrpc_error_summary(&val)
                     .unwrap_or_else(|| "agent reported a failed turn".into());
                 {
-                    *turn_failure.lock().await = Some(message.clone());
-                    Self::emit_event_static(
-                        SessionEvent::Log {
-                            level: ah_domain_types::LogLevel::Error,
-                            message,
-                            tool_execution_id: None,
-                            ts: Utc::now(),
-                        },
-                        event_buffer,
-                        sinks,
-                        event_notify,
-                        session_id,
-                    )
-                    .await;
+                    let retryable = retryable_prompt_error(&val);
+                    if retryable && !terminate_after_turn.load(Ordering::SeqCst) {
+                        // Paused ends this turn without ending the interactive session.
+                        prompt_status = ah_domain_types::TaskState::Paused;
+                    } else {
+                        *turn_failure.lock().await = Some(message.clone());
+                    }
+                    let event = SessionEvent::Log {
+                        level: ah_domain_types::LogLevel::Error,
+                        message,
+                        tool_execution_id: None,
+                        ts: Utc::now(),
+                    };
+                    entry.add_event(event.clone()).await;
+                    Self::emit_event_static(event, event_buffer, sinks, event_notify, session_id)
+                        .await;
                 }
             }
+            if val.get("error").is_none_or(Value::is_null) {
+                *turn_failure.lock().await = None;
+            }
+            entry
+                .add_event(SessionEvent::Status {
+                    status: prompt_status,
+                    ts: Utc::now(),
+                })
+                .await;
             // A prompt response indicates the active turn reached a stable state.
             // Emit an explicit status update so task cards can transition from Interrupt -> Clear
             // even if providers omit stopReason in translated ACP events.
@@ -5318,7 +5437,7 @@ for line in sys.stdin:
     if method == 'initialize':
         reply['result'] = {'protocolVersion': 1, 'agentCapabilities': {}, 'authMethods': []}
     elif method == 'session/new':
-        reply['result'] = {'sessionId': 'provider-session', 'configOptions': [{'id': 'model', 'category': 'model'}]}
+        reply['result'] = {'sessionId': 'provider-session', 'configOptions': [{'id': 'model', 'category': 'model', 'currentValue': 'native-choice'}]}
     elif method == 'session/set_config_option' and request['params']['configId'] == 'model' and request['params']['value'] == 'configured-quality':
         reply['result'] = {}
     else:
@@ -5334,7 +5453,14 @@ for line in sys.stdin:
         };
         let mut session = AcpAgentSession::new("model-handshake".into(), config).unwrap();
         session.start().await.unwrap();
+        assert_eq!(session.selected_model(), Some("native-choice"));
         session.set_model("configured-quality").await.unwrap();
+        assert_eq!(session.selected_model(), Some("configured-quality"));
+        assert!(session.event_buffer.lock().await.iter().any(|event| matches!(
+            event,
+            SessionEvent::Orchestration { kind: ah_domain_types::OrchestrationKind::ModelSelected, payload: Some(payload), .. }
+                if payload["model"] == "configured-quality"
+        )), "acknowledged model must reach the recorder channel; log={}", log.display());
         let error = session
             .set_model("unavailable-model")
             .await
@@ -5365,6 +5491,137 @@ for line in sys.stdin:
             .expect("failed turn must not wait for process exit")
             .unwrap_err();
         assert!(format!("{failed:#}").contains("404 not_found_error"));
+        session.stop().await.unwrap();
+    }
+
+    /// The deterministic peer models a bridge without optional model methods;
+    /// real process pipes and the startup request/response handshake run.
+    #[tokio::test]
+    async fn unsupported_policy_model_retains_native_but_explicit_selection_fails() {
+        let log = unique_acp_test_log("unsupported-policy-model");
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    r = json.loads(line)
+    reply = {'jsonrpc': '2.0', 'id': r.get('id')}
+    if r.get('method') == 'initialize':
+        reply['result'] = {'protocolVersion': 1, 'agentCapabilities': {}, 'authMethods': []}
+    elif r.get('method') == 'session/new':
+        reply['result'] = {'sessionId': 'native-session', 'models': {'currentModelId': 'native-choice'}}
+    else:
+        reply['error'] = {'code': -32601, 'message': 'Method not found'}
+    print(json.dumps(reply), flush=True)
+"#;
+        for is_policy in [true, false] {
+            let config = AcpSessionConfig {
+                agent_command: AcpLaunchCommand {
+                    binary: "python3".into(),
+                    args: vec!["-u".into(), "-c".into(), script.into()],
+                },
+                ..Default::default()
+            };
+            let mut session =
+                AcpAgentSession::new(format!("unsupported-{is_policy}"), config).unwrap();
+            session.set_initial_model(Some("requested-choice".into()));
+            session.set_initial_model_is_policy(is_policy);
+            let result = session.start().await;
+            append_test_log(&log, format!("is_policy={is_policy}, result={result:?}"));
+            assert_eq!(result.is_ok(), is_policy, "{}", log.display());
+            if is_policy {
+                assert_eq!(session.selected_model(), Some("native-choice"));
+            }
+            session.stop().await.unwrap();
+        }
+    }
+
+    /// The peer replaces the paid provider only; real ACP pipes and lifecycle run.
+    #[tokio::test]
+    async fn retryable_turn_error_allows_a_successful_reprompt() {
+        let log = unique_acp_test_log("retryable-turn-reprompt");
+        let script = r#"
+import json, sys
+turn = 0
+for line in sys.stdin:
+    r = json.loads(line)
+    method = r.get('method')
+    reply = {'jsonrpc': '2.0', 'id': r.get('id')}
+    if method == 'initialize':
+        reply['result'] = {'protocolVersion': 1, 'agentCapabilities': {}, 'authMethods': []}
+    elif method == 'session/new':
+        reply['result'] = {'sessionId': 'retry-session'}
+        print('bridge diagnostic', flush=True)
+    elif method == 'session/prompt':
+        turn += 1
+        if turn == 1:
+            reply['error'] = {'code': -32000, 'message': '429 rate limit'}
+        else:
+            reply['result'] = {'stopReason': 'end_turn'}
+    else:
+        reply['result'] = {}
+    print(json.dumps(reply), flush=True)
+"#;
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), script.into()],
+            },
+            event_cache_size: 32,
+            backlog_size: 32,
+            ..Default::default()
+        };
+        let mut session = AcpAgentSession::new("retry-turn".into(), config).unwrap();
+        session.start().await.unwrap();
+        session.send_prompt("first").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session.pending_prompt_request_ids.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        append_test_log(&log, format!("state={:?}", session.state()));
+        assert_eq!(
+            session.state(),
+            SessionState::WaitingForInput,
+            "{}",
+            log.display()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), session.run_until_ended())
+                .await
+                .is_err()
+        );
+        session.send_prompt("retry").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session.pending_prompt_request_ids.lock().await.is_empty()
+                    && session.state() == SessionState::WaitingForInput
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(session.turn_failure.lock().await.is_none());
+        assert!(
+            !session.entry.get_events().await.iter().any(|event| matches!(
+                event,
+                SessionEvent::Status {
+                    status: ah_domain_types::TaskState::Failed,
+                    ..
+                }
+            ))
+        );
+        assert!(session.get_backlog().await.iter().any(|line| line == "bridge diagnostic"));
+        assert!(
+            session.event_buffer.lock().await.iter().any(|event| matches!(event,
+            SessionEvent::Log { message, .. } if message.contains("bridge diagnostic")))
+        );
         session.stop().await.unwrap();
     }
 

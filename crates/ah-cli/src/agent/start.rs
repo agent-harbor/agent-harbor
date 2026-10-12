@@ -5807,6 +5807,14 @@ impl AgentStartArgs {
         #[cfg(target_os = "linux")]
         let inherited_session_fork_socket = crate::session_fork::endpoint_from_env();
 
+        // The outer recorder already owns the daemon's sequence counter.
+        // Give the Harbor ACP wrapper its supplied direct route so metadata
+        // joins that recording without a second sequenced producer. The wrapper
+        // strips this capability before spawning the vendor process.
+        if agent_software == AgentSoftware::Acp && socket_from_recorder_env {
+            std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
+        }
+
         scrub_internal_env_vars();
 
         // If ACP with socket forwarding, use the special path
@@ -7593,7 +7601,13 @@ impl AgentStartArgs {
         let provider = provider_kind.name();
         let patterns: &[&str] = match provider_kind {
             ProxyProviderKind::OpenAi => &["gpt", "qwen"],
-            ProxyProviderKind::Anthropic => &["claude", "haiku", "opus", "sonnet", "fable"],
+            ProxyProviderKind::Anthropic => &[
+                "claude",
+                ah_domain_types::model_defaults::identifiers::HAIKU,
+                ah_domain_types::model_defaults::identifiers::OPUS,
+                ah_domain_types::model_defaults::identifiers::SONNET,
+                ah_domain_types::model_defaults::CLAUDE,
+            ],
             ProxyProviderKind::Google => &["gemini"],
             ProxyProviderKind::GitHub => &["copilot"],
             ProxyProviderKind::Cursor => &["cursor", "gpt"],
@@ -8897,8 +8911,7 @@ impl AgentStartArgs {
             config = config.task_manager_socket(socket_path.clone());
         }
 
-        // Explicit per-agent flags win; otherwise use the shared quality-first
-        // policy instead of inheriting an adapter's potentially retired default.
+        // Explicit AH choices win, followed by native configuration, then policy.
         let model = match agent_software {
             AgentSoftware::Codex => {
                 // codex-model takes precedence over model.
@@ -8929,7 +8942,7 @@ impl AgentStartArgs {
 
         if let Some(model) = model
             .filter(|model| !model.trim().is_empty() && model != "default")
-            .or_else(|| ah_domain_types::model_defaults::agent_model(agent_software))
+            .or_else(|| ah_agents::native_policy_model(agent_software, &config))
         {
             config = config.model(model);
         }
@@ -10562,12 +10575,31 @@ impl AgentStartArgs {
         // make its first completed turn terminal; interactive launches retain
         // the process for durable follow-up delivery.
         session.set_terminate_after_turn(self.non_interactive && config.prompt.is_some());
+        session.set_initial_model_is_policy(
+            [
+                &self.model,
+                &self.claude_model,
+                &self.codex_model,
+                &self.gemini_model,
+                &self.grok_model,
+                &self.copilot_model,
+            ]
+            .iter()
+            .all(|model| {
+                model
+                    .as_deref()
+                    .is_none_or(|value| value.trim().is_empty() || value == "default")
+            }),
+        );
         session.set_initial_model(
             config
                 .model
                 .clone()
                 .filter(|model| !model.trim().is_empty() && model != "default")
-                .or_else(|| ah_domain_types::model_defaults::acp_model(&acp_command)),
+                .or_else(|| {
+                    ah_domain_types::model_defaults::acp_agent(&acp_command)
+                        .and_then(|agent| ah_agents::native_policy_model(agent, &config))
+                }),
         );
 
         // Drive the session's terminal/fs routing via the single `CommandRedirect`
@@ -16607,10 +16639,56 @@ mod tests {
         );
     }
 
+    /// Exercise launch resolution, not just the native-policy helper.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn native_codex_configuration_wins_unless_ah_model_is_explicit() {
+        let _log = create_test_log("native-codex-launch-precedence");
+        use super::super::account_resolution::ResolvedCredentials;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+        let home = tempfile::tempdir().unwrap();
+        let _codex_home = EnvVarGuard::set_path("CODEX_HOME", home.path());
+        std::fs::write(
+            home.path().join("config.toml"),
+            "model_provider = 'ollama'\nmodel = 'user-selected'\n",
+        )
+        .unwrap();
+        for explicit in [false, true] {
+            let mut args = vec!["cmd", "--agent", "codex", "--non-interactive"];
+            if explicit {
+                args.extend(["--model", "explicit-choice"]);
+            }
+            let config = Wrapper::parse_from(args)
+                .args
+                .build_agent_config(
+                    AgentSoftware::Codex,
+                    &ResolvedCredentials::EnvironmentFallback,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                config.model.as_deref(),
+                explicit.then_some("explicit-choice")
+            );
+        }
+    }
+
     /// Every native launch without an explicit model uses the shared policy.
     #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
     async fn agent_start_uses_shared_quality_model_defaults() {
         let _log = create_test_log("agent-start-quality-model-defaults");
+        let home = tempfile::tempdir().unwrap();
+        let _home = EnvVarGuard::set_path("HOME", home.path());
+        let _codex_home = EnvVarGuard::set_path("CODEX_HOME", home.path());
+        let _codex_model = EnvVarGuard::remove("CODEX_MODEL");
+        let _claude_model = EnvVarGuard::remove("ANTHROPIC_MODEL");
+        let _gemini_model = EnvVarGuard::remove("GEMINI_MODEL");
+        let _copilot_model = EnvVarGuard::remove("COPILOT_MODEL");
         use super::super::account_resolution::ResolvedCredentials;
 
         #[derive(Parser)]
@@ -16645,6 +16723,77 @@ mod tests {
                 "AH must select the shared default model for {agent_arg}"
             );
         }
+    }
+
+    /// Real native configuration must take precedence over the shared policy.
+    #[test]
+    #[serial_test::serial(custom_llm_api_env)]
+    fn native_model_policy_preserves_configured_provider_and_model() {
+        let _log = create_test_log("native-model-precedence");
+        let home = tempfile::tempdir().unwrap();
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _codex_model = EnvVarGuard::remove("CODEX_MODEL");
+        let _opencode_model = EnvVarGuard::remove("OPENCODE_MODEL");
+        let _opencode_content = EnvVarGuard::remove("OPENCODE_CONFIG_CONTENT");
+        let _opencode_config = EnvVarGuard::remove("OPENCODE_CONFIG");
+        let config = AgentLaunchConfig::new(home.path())
+            .working_dir(home.path())
+            .copy_credentials(false);
+        assert_eq!(
+            ah_agents::native_policy_model(AgentSoftware::Codex, &config),
+            ah_domain_types::model_defaults::agent_model(AgentSoftware::Codex)
+        );
+        std::fs::create_dir_all(home.path().join(".codex")).unwrap();
+        for content in [
+            "model = 'user-selected'",
+            "model_provider = 'ollama'",
+            "profile = 'custom'",
+        ] {
+            std::fs::write(home.path().join(".codex/config.toml"), content).unwrap();
+            assert_eq!(
+                ah_agents::native_policy_model(AgentSoftware::Codex, &config),
+                None
+            );
+        }
+        assert!(ah_agents::native_policy_model(AgentSoftware::Opencode, &config).is_some());
+        for (relative, content) in [
+            (
+                ".local/state/opencode/model.json",
+                r#"{"recent":[{"providerID":"anthropic","modelID":"account-choice"}]}"#,
+            ),
+            (
+                ".opencode/opencode.jsonc",
+                r#"{"model":"anthropic/account-choice"}"#,
+            ),
+        ] {
+            let path = home.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, content).unwrap();
+            assert_eq!(
+                ah_agents::native_policy_model(AgentSoftware::Opencode, &config),
+                None,
+                "{relative}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+        let auth = home.path().join(".local/share/opencode/auth.json");
+        std::fs::create_dir_all(auth.parent().unwrap()).unwrap();
+        std::fs::write(
+            &auth,
+            r#"{"anthropic":{"type":"oauth","access":"test-only"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            ah_agents::native_policy_model(AgentSoftware::Opencode, &config),
+            Some(format!(
+                "anthropic/{}",
+                ah_domain_types::model_defaults::provider_model("anthropic")
+            ))
+        );
+        assert_eq!(
+            ah_agents::native_policy_model(AgentSoftware::Goose, &config),
+            None
+        );
     }
 
     /// Verifies custom LLM API launches do not depend on ambient stored credentials.

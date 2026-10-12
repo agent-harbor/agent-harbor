@@ -28,7 +28,7 @@
 
 *** Deliverables
     - Direct FM1 projection feeds daemon events alongside recording fusion.
-    - Claude Stop/UserPromptSubmit and labelled Codex settle estimate.
+    - Claude Stop/UserPromptSubmit and native Codex task-complete evidence.
     - Session awaiting state, activity timestamp, recent events, failure reason,
       launch VCS, and first-prompt title.
     - Explicit ACP model acknowledgement and failed-turn propagation.
@@ -44,7 +44,7 @@
       file: crates/ah-tui/src/record.rs
 
     - test_name: codex_settle_requires_assistant_output_and_no_outstanding_tool
-      description: Silence alone and outstanding tools cannot signal turn completion.
+      description: A preamble followed by long silence cannot signal turn completion; native task-complete does.
       status: passing
       file: crates/ah-tui/src/record.rs
 
@@ -74,12 +74,12 @@
       file: crates/ah-rest-server/src/handlers/sessions.rs
 
     - test_name: native_assistant_logs_survive_conversation_export
-      description: Both export renderers retain native assistant replies and escape HTML.
+      description: Exports retain native replies with literal external-text framing in Markdown and escaped HTML.
       status: passing
       file: crates/ah-rest-server/src/conversation_export.rs
 
     - test_name: launch_metadata_records_git_origin_branch_and_commit
-      description: A real Git checkout supplies launch VCS identity.
+      description: A real Git checkout supplies launch VCS identity with credentials removed; legacy API values are redacted.
       status: passing
       file: crates/ah-cli/src/run_sessions.rs
 
@@ -259,15 +259,13 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
 *** Outstanding Tasks
     The leading --config recorder re-exec failure is recorded in
     issues/2026-10-12-global-config-breaks-recorded-session-launch.org and belongs
-    to the parallel recorder-channel work. The selected model is still persisted
-    as the registration sentinel "default" in agent metadata; see
-    issues/2026-10-12-selected-acp-model-is-not-reflected-in-session-metadata.org.
-    The acknowledged ACP selection is verified independently by the fake peer.
+    to the parallel recorder-channel work. The follow-up replaces the model
+    registration sentinel with the bridge-reported or acknowledged selection;
+    verification is recorded below.
     The development-shell clippy skip is separately recorded in
     issues/2026-10-12-nix-develop-silently-skips-clippy-hook.org; no hook is
     disabled for this validation.
-    Native turn boundaries and Codex's
-    labelled estimate do not add a new monitor notification kind; that is a
+    Native turn boundaries do not add a new monitor notification kind; that is a
     separate notification-channel spec decision. Live provider entitlement has
     not been tested with paid requests. Configuration.md records the provider
     documentation, host CLI evidence and account overrides.
@@ -277,3 +275,118 @@ exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p a
     the final successful WebUI type check, including the visible estimated label.
     Three fixed issue files are removed in the fixing commit: the 2026-10-07
     failed-turn issue, and the 2026-10-12 direct-activity and turn-end issues.
+
+*** Adversarial review b6f326a2 follow-up
+    Branch: fix/session-review-followup, based on the reviewed ab6e9407b tip.
+    Fetching origin/agents failed because HTTPS credentials were unavailable;
+    branch creation used the cached origin/agents and fast-forwarded the reviewed
+    branch. No push is authorized or performed.
+
+    The follow-up preserves explicit AH and native model/provider configuration,
+    makes Goose policy provider-specific, uses Google's Pro tier and an
+    effort-qualified AntiGravity ID, and expands the production literal audit.
+    ACP persists its acknowledged or bridge-reported model. Retryable prompt
+    failures preserve the interactive process; raw bridge stdout is retained.
+    Git URL credentials are removed before storage and on legacy serialization.
+    Failure summaries keep the causal error. Markdown exports frame agent text
+    as external literal content. Codex requires native task-complete evidence;
+    recorder projection uses a bounded queue with dropped-event accounting.
+    All supported empty-start agent names participate in title replacement.
+
+    Mutation run: /tmp/ah-review-mutation.log, six tests run, six assertion
+    failures, zero passes. /tmp/ah-review-mutate.py restored every changed file
+    in its finally block; no mutation is part of the committed source.
+    - Native precedence: replace native_policy_model with unconditional
+      agent_model. native_codex_configuration_wins_unless_ah_model_is_explicit
+      rejected Some(gpt-6-astra) where native config required no model argument.
+    - Policy audit: add an uncompiled production source file with a struct
+      model field, vec literal and match arms containing sonnet, gpt-4o and
+      grok-build. default_model_ids_have_one_source_of_truth rejected all three.
+    - Selected metadata: store the default sentinel instead of the acknowledged
+      model. selected_model_metadata_survives_database_reopen rejected default
+      in place of explicit-account-model after reopening real SQLite storage.
+    - URL credentials: bypass launch_vcs redaction.
+      launch_metadata_records_git_origin_branch_and_commit rejected the real
+      Git remote containing user:secret-token rather than the sanitized URL.
+    - Retryable turn: disable the interactive retry branch.
+      retryable_turn_error_allows_a_successful_reprompt rejected terminal
+      failure after the subprocess peer returned a 429 rate-limit error.
+    - Causal failure: replace first-error preservation with last-error assignment.
+      session_summary_exposes_provider_failure rejected cleanup failed in place
+      of the provider's 404 not_found_error.
+
+    The initial focused run passed 16 of 18 tests. The two remaining
+    failures caught loss of the JSON-RPC model-error code and non-model names
+    in the stricter audit; both were fixed and passed a two-test corrective run
+    (/tmp/ah-review-corrections.log). Final restored validation follows below.
+
+    Direct Clippy validation passed (exit 0, 8m25s); this is separate from the
+    hook's known NIX_BUILD_TOP skip. Log: /tmp/ah-review-clippy.log.
+    #+begin_src sh
+    AH_HOME=$(mktemp -d) CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 nix develop --command bash -c 'scripts/check-cargo-subcommand-toolchain.sh clippy && cargo clippy --locked -p ah-cli -p ah-agents -p ah-rest-server -p ah-tui -p ah-domain-types -p llm-api-proxy -p ah-tier1 -p ah-local-db -p ah-core -p ah-rest-api-contract -p ah-server --lib --test direct_session_activity --test hotkey_smoke --bin llm-api-proxy --no-deps -- -D warnings'
+    #+end_src
+
+    Full =just lint-specs= still fails on unchanged Glossary.md:464 MD049
+    emphasis. Filed issues/2026-10-12-glossary-emphasis-blocks-spec-lint.org.
+    Both changed specifications pass the focused lint-specs hook. Prettier
+    reformatted the Configuration.md table; no formatting assertion was waived.
+    The first all-file hook run was stopped during its milestone binary build
+    so its eventual ah invocation could be rerun with a temporary AH_HOME.
+
+    Final source review additionally narrowed selected-model persistence to the
+    agent_config column, preserving concurrent lifecycle updates, and covered
+    OpenCode's native config, remembered model state and stored provider choice.
+    The first combined restored build stopped on a missing enum qualification
+    in the extended Goose test; no assertions ran in that attempt. The test
+    compilation error was corrected before rerunning the suite.
+
+    The 29-case restored run passed 25 checks; four direct CLI cells initially
+    failed because this container's root inode is owned by UID 65534. The
+    existing private-root bwrap setup from the original verification preserved
+    the ownership guard and brought three of those cells to passing. The
+    remaining failure was the new model assertion: session show still returned
+    default despite ACP acknowledgement (/tmp/ah-review-green-ns-2.log: 28 pass,
+    one fail). This exposed a missing transport path: recorded launches use the
+    TUI ACP runner rather than the direct CLI ACP branch.
+
+    The final fix emits a typed model_selected orchestration event from the ACP
+    session, persists it through the daemon's existing recorder connection, and
+    recovers it from durable event history in REST. The agent-side database
+    lookup was removed; no daemon database path needs to survive environment
+    cleanup. The integration cell now asserts both public metadata and the
+    SQLite agent_config value. The existing database-reopen test exercises the
+    shared SessionStore update used by the daemon.
+
+    Disk preflight later refused at 9 GiB, then below 2 GiB, on the workspace
+    and /var temporary volumes. One cached test run used the documented
+    AH_TEST_MIN_FREE_DISK_GB=2 override. The final setup instead binds a private
+    directory on the Cargo-cache volume (194 GiB free) at /var/tmp and restores
+    the ordinary 20 GiB threshold. No cache artifacts were deleted. The
+    report-only dependency sweep found nothing older than 14 days. Its
+    documented --dry-run flag is rejected; filed
+    issues/2026-10-12-cargo-deps-sweep-rejects-documented-dry-run.org.
+
+    The next run passed 29 of 30 checks and exposed one final forwarding gap:
+    the TUI runner emitted model_selected, but task_event_to_session_event
+    discarded all orchestration events. The converter now forwards this typed
+    metadata event using the recording session ID. The original real-launch
+    assertions remain unchanged (/tmp/ah-review-model-event-green-2.log).
+
+    A further unchanged assertion failure isolated the transport configuration:
+    the launch scrub removes daemon PID/control coordinates before exec of the
+    Harbor ACP wrapper. Giving that wrapper a second sequenced producer would
+    also conflict with the outer recorder's sequence counter. Recorded ACP
+    wrappers now use their supplied direct socket route. No daemon coordinates
+    need to be restored; the vendor subprocess strips the route capability and
+    protected state variables, checked by the integration peer.
+    Log of the preceding failure: /tmp/ah-review-model-event-green-3.log.
+
+    Restored pre-commit verification: 30 tests passed across 10 binaries,
+    zero failures (66.026s test execution), normal resource threshold.
+    Log: /tmp/ah-review-model-event-green-5.log. This includes the unchanged
+    real ACP metadata assertion, persisted SQLite check and vendor environment
+    isolation assertion. The selected-ACP-model issue is deleted in the fix.
+    The four direct_session_activity cells and hotkey_smoke cell are integration
+    tests; the proxy main.rs cells are binary tests. These need coordinator CI
+    wiring beyond the current --lib shard. Other new regressions are library
+    tests included by that shard.

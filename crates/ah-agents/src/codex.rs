@@ -1857,12 +1857,6 @@ impl AgentExecutor for CodexAgent {
         // account-compatible model is configured there.
         if let Some(requested_model) = config.model.as_deref() {
             let mut model = requested_model.strip_prefix("openai/").unwrap_or(requested_model);
-            model = match model {
-                // Back-compat: older Agent Harbor versions used this alias. Newer Codex
-                // backends may resolve it to unsupported variants for ChatGPT auth.
-                "gpt-5-codex" => "gpt-5.2-codex",
-                other => other,
-            };
 
             let normalized_model = normalize_model_id_for_launch(model);
             if normalized_model != model {

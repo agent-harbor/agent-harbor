@@ -722,12 +722,33 @@ async fn start_session_and_configure_model(
         .model_id
         .clone()
         .filter(|model| !model.trim().is_empty() && model != "default")
-        .or_else(|| ah_domain_types::model_defaults::acp_model(&config.acp_command));
+        .or_else(|| {
+            let agent = ah_domain_types::model_defaults::acp_agent(&config.acp_command)?;
+            let home = config.session_home.clone().or_else(ah_core::resolve_real_user_home)?;
+            ah_agents::native_policy_model(
+                agent,
+                &ah_agents::AgentLaunchConfig::new(home).copy_credentials(false),
+            )
+        });
     if let Some(model_id) = model {
-        session
-            .set_model(normalize_model_id(&model_id))
-            .await
-            .with_context(|| format!("ACP model selection failed for {model_id}"))?;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            session.set_model(normalize_model_id(&model_id)),
+        )
+        .await
+        .context("ACP model selection timed out")?;
+        if let Err(error) = result {
+            let implicit = config
+                .model_id
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty() || value == "default");
+            if implicit && format!("{error:#}").contains("-32601") {
+                tracing::warn!(%error, "ACP bridge has no model selection method; retaining native selection");
+            } else {
+                return Err(error)
+                    .with_context(|| format!("ACP model selection failed for {model_id}"));
+            }
+        }
     }
 
     Ok(())
@@ -1198,10 +1219,7 @@ fn classify_session_event_for_timing(event: &SessionEvent) -> (&'static str, Opt
     }
 }
 
-fn task_event_to_session_event(
-    _session_id: &str,
-    event: &CoreSessionEvent,
-) -> Option<SessionEvent> {
+fn task_event_to_session_event(session_id: &str, event: &CoreSessionEvent) -> Option<SessionEvent> {
     match event {
         CoreSessionEvent::Thought {
             thought,
@@ -1304,6 +1322,19 @@ fn task_event_to_session_event(
         } => raw_acp_terminal_session_status(raw_json, method.as_deref())
             .map(|status| SessionEvent::status(status, ts.timestamp_millis() as u64)),
         CoreSessionEvent::WorkspacePrepared { .. } => None,
+        CoreSessionEvent::Orchestration {
+            kind: ah_domain_types::OrchestrationKind::ModelSelected,
+            description,
+            payload,
+            ts,
+            ..
+        } => Some(SessionEvent::orchestration(
+            "model_selected".to_owned(),
+            Some(session_id.to_owned()),
+            description.clone(),
+            payload.as_ref().map(serde_json::Value::to_string),
+            ts.timestamp_millis() as u64,
+        )),
         // Harness events are handled by the REST API conversion in executor.rs
         CoreSessionEvent::SubAgent { .. }
         | CoreSessionEvent::Delegation { .. }
@@ -4455,6 +4486,7 @@ mod tests {
             "Running claude_acp_selects_explicit_default_before_first_prompt\n",
         )
         .unwrap();
+        let home = tempfile::tempdir().unwrap();
         let mut session = RecordingSession::default();
         let config = AcpClientConfig {
             acp_command: AcpLaunchCommand::from_command_string("claude-code-acp")
@@ -4463,7 +4495,7 @@ mod tests {
             prompt: Some("hello".to_string()),
             non_interactive: false,
             output_format: ah_domain_types::OutputFormat::Text,
-            session_home: None,
+            session_home: Some(home.path().to_path_buf()),
             task_manager_socket: None,
         };
 
@@ -4482,6 +4514,17 @@ mod tests {
                 "prompt:hello".to_string()
             ]
         );
+        std::fs::create_dir(home.path().join(".claude")).unwrap();
+        std::fs::write(
+            home.path().join(".claude/settings.json"),
+            r#"{"model":"native-account-choice"}"#,
+        )
+        .unwrap();
+        let mut session = RecordingSession::default();
+        start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
+            .await
+            .expect("native model runner");
+        assert_eq!(session.calls, vec!["start", "prompt:hello"], "{log_path:?}");
     }
 
     #[tokio::test(flavor = "current_thread")]

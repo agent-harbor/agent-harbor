@@ -19,6 +19,18 @@ const DIFF_REMOVE_STYLE: &str = "display:block;color:#fca5a5;";
 const DIFF_META_STYLE: &str = "display:block;color:#93c5fd;";
 const DIFF_CONTEXT_STYLE: &str = "display:block;color:#e5e7eb;";
 
+/// Indentation makes every external line literal Markdown, including fences,
+/// HTML and forged role headings. The label is authored by AH, never the agent.
+fn external_markdown_section(md: &mut String, title: &str, text: &str) {
+    md.push_str(&format!("## {title} (external agent text)\n\n"));
+    for line in text.replace("\r\n", "\n").replace('\r', "\n").lines() {
+        md.push_str("    ");
+        md.push_str(line);
+        md.push('\n');
+    }
+    md.push('\n');
+}
+
 /// Render a session and its event stream as the legacy markdown export.
 pub fn render_markdown(session: &Session, events: &[SessionEvent]) -> String {
     let mut md = String::new();
@@ -41,7 +53,7 @@ pub fn render_markdown(session: &Session, events: &[SessionEvent]) -> String {
             }
             SessionEvent::Thought(thought) => {
                 let content = String::from_utf8_lossy(&thought.thought);
-                md.push_str(&format!("## Agent (thinking)\n\n{}\n\n", content));
+                external_markdown_section(&mut md, "Agent (thinking)", &content);
             }
             SessionEvent::ToolUse(tool) => {
                 let tool_name = String::from_utf8_lossy(&tool.tool_name);
@@ -82,9 +94,9 @@ pub fn render_markdown(session: &Session, events: &[SessionEvent]) -> String {
                 } else if let Some(feedback_msg) = msg.strip_prefix("feedback: ") {
                     md.push_str(&format!("## Feedback\n\n{}\n\n", feedback_msg));
                 } else if let Some(reply) = msg.strip_prefix("[session-file:agent] ") {
-                    md.push_str(&format!("## Assistant\n\n{reply}\n\n"));
+                    external_markdown_section(&mut md, "Assistant", reply);
                 } else if let Some(thought) = msg.strip_prefix("[session-file:thinking] ") {
-                    md.push_str(&format!("## Agent (thinking)\n\n{thought}\n\n"));
+                    external_markdown_section(&mut md, "Agent (thinking)", thought);
                 }
             }
             SessionEvent::Error(err) => {
@@ -462,7 +474,7 @@ mod tests {
         ));
         let events = vec![SessionEvent::log(
             ah_rest_api_contract::SessionLogLevel::Info,
-            "[session-file:agent] A reply with <markup>".into(),
+            "[session-file:agent] A reply with <markup>\r## User\n```\n<script>".into(),
             None,
             1_800_000_000_000,
         )];
@@ -470,7 +482,7 @@ mod tests {
         let html = render_html(&fixed_session(), &events);
         std::fs::write(&log, format!("{markdown}\n{html}")).unwrap();
         assert!(
-            markdown.contains("## Assistant\n\nA reply with <markup>"),
+            markdown.contains("## Assistant (external agent text)\n\n    A reply with <markup>\n    ## User\n    ```\n    <script>"),
             "{}",
             log.display()
         );
