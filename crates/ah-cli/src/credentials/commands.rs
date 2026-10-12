@@ -5,6 +5,7 @@
 #![allow(clippy::disallowed_methods)] // CLI is allowed to print to stdout/stderr
 
 use crate::config::{self, ConfigResult};
+use crate::credentials::vault_bridge;
 use ah_agents::{
     AcquisitionOptions, CredentialAcquirer, antigravity::AntiGravityAgent, claude::ClaudeAgent,
     codex::CodexAgent, cursor::CursorAgent, gemini::GeminiAgent, grok::GrokAgent,
@@ -43,28 +44,43 @@ pub struct CredentialsArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum CredentialCommands {
-    /// Mint a long-lived issued token through an already-authenticated browser
-    /// and seal it in the vault (CM1). For Claude this runs `claude setup-token`
-    /// (which brings its own browser/OAuth), captures the minted
-    /// `CLAUDE_CODE_OAUTH_TOKEN`, and stores it as a shared `LongLivedIssuedToken`.
-    /// See `specs/Credential-Minting-and-Sync.md`.
+    /// Mint a provider credential through the provider's own login and store it
+    /// as an account (CM1, G7). `claude` runs `claude setup-token` (a ~1-year
+    /// `CLAUDE_CODE_OAUTH_TOKEN`, stored as a shared `LongLivedIssuedToken`);
+    /// `codex` runs `codex login` and `gemini` runs the Gemini CLI's
+    /// "Login with Google", each in an isolated temporary HOME so your own
+    /// profile is untouched. When this device has a vault the credential is also
+    /// sealed for `ah credentials push`. See `specs/Credential-Minting-and-Sync.md`.
     Mint {
-        /// Provider to mint for (currently: `claude`).
+        /// Provider to mint for: `claude`, `codex` or `gemini`.
         #[arg(long, default_value = "claude")]
         provider: String,
         /// Account name/label to store the credential under.
         #[arg(long, default_value = "default")]
         account: String,
-        /// Vault passphrase (flag → `AH_VAULT_PASSPHRASE` → prompt).
+        /// Vault passphrase (flag → `AH_VAULT_PASSPHRASE` → prompt on a terminal).
         #[arg(long)]
         vault_passphrase: Option<String>,
         /// Path to the Claude Code binary (defaults to `claude` on PATH).
         #[arg(long, default_value = "claude")]
         claude_bin: String,
-        /// Read a pre-minted token from stdin instead of running `claude
-        /// setup-token` (deterministic path: run the mint yourself, pipe the token).
+        /// Read an already-minted credential from stdin instead of running the
+        /// provider login: a setup token for claude, `auth.json` content for
+        /// codex, `oauth_creds.json` content for gemini.
+        #[arg(long, visible_alias = "token-stdin", conflicts_with = "from_file")]
+        from_stdin: bool,
+        /// Read an already-minted credential from a file: a token file for
+        /// claude; `auth.json` or a `CODEX_HOME` directory for codex;
+        /// `oauth_creds.json` or a `.gemini` directory for gemini.
         #[arg(long)]
-        token_stdin: bool,
+        from_file: Option<PathBuf>,
+        /// Store the account's key file encrypted at rest with the vault
+        /// passphrase. Note: `ah agent start` cannot read encrypted accounts yet.
+        #[arg(long)]
+        encrypted: bool,
+        /// Browser command for the provider login (passed as `$BROWSER`).
+        #[arg(long)]
+        browser_cmd: Option<String>,
     },
     /// Acquire and store credentials for an agent, or (with `--service`) seal a
     /// named service credential — a secret beyond the agent logins, e.g. a Figma
@@ -410,10 +426,22 @@ pub enum CredentialCommands {
         /// unlock the vault so pulled objects can be decrypted/verified.
         #[arg(long)]
         passphrase: Option<String>,
+        /// Also seal rotating OAuth accounts that were never opted into sync
+        /// (see `ah credentials push --help`).
+        #[arg(long)]
+        include_rotating: bool,
     },
     /// Push the local vault's sealed objects to a server — the discoverable
     /// one-command form of `sync --push` ("upload my credentials to this
     /// server"). Ciphertext only; the server never sees the unseal key.
+    ///
+    /// Before uploading, every registry account whose sealed object is missing
+    /// or out of date is (re)sealed, so credentials minted, imported or
+    /// refreshed since are included. Rotating OAuth accounts (refresh-token
+    /// based, e.g. an imported Claude/Codex login) are only re-sealed once
+    /// opted in — by `mint`/`add`/`import` on a device with a vault, or by
+    /// `--include-rotating` — because two machines refreshing one such token
+    /// can invalidate it.
     Push {
         /// Server (NAME from the `[servers.<name>]` catalog or a raw http(s)
         /// URL); defaults to the same resolution `ah login` uses.
@@ -425,10 +453,16 @@ pub enum CredentialCommands {
         /// Preview the push without changing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Also seal rotating OAuth accounts that were never opted into sync.
+        #[arg(long)]
+        include_rotating: bool,
     },
     /// Pull sealed objects from a server into the local vault — the
-    /// discoverable one-command form of `sync --pull`. The objects stay
-    /// ciphertext until the vault is unlocked on this device.
+    /// discoverable one-command form of `sync --pull` — and add the pulled
+    /// accounts to this device's credential registry, so `ah credentials list`
+    /// shows them and `ah agent start --account` can use them. A local account
+    /// changed since the last sync is only replaced when the pulled copy is
+    /// fresher (last-writer-wins on `last_refresh` → expiry → mtime).
     Pull {
         /// Server (NAME from the `[servers.<name>]` catalog or a raw http(s) URL).
         #[arg(long)]
@@ -659,15 +693,23 @@ impl CredentialsArgs {
                 account,
                 vault_passphrase,
                 claude_bin,
-                token_stdin,
+                from_stdin,
+                from_file,
+                encrypted,
+                browser_cmd,
             } => {
                 crate::credentials::mint::run_mint(
                     &credentials_config,
-                    &provider,
-                    &account,
-                    vault_passphrase,
-                    &claude_bin,
-                    token_stdin,
+                    crate::credentials::mint::MintArgs {
+                        provider,
+                        account,
+                        vault_passphrase,
+                        claude_bin,
+                        from_stdin,
+                        from_file,
+                        encrypted,
+                        browser_cmd,
+                    },
                 )
                 .await?;
                 Ok(())
@@ -705,7 +747,15 @@ impl CredentialsArgs {
                     })?;
                     let pass =
                         maybe_prompt_passphrase(passphrase, encrypted, "Enter passphrase: ")?;
-                    add_account(agent, name, encrypted, pass.as_deref(), &credentials_config).await
+                    add_account(
+                        agent,
+                        name,
+                        encrypted,
+                        pass.as_deref(),
+                        vault_passphrase,
+                        &credentials_config,
+                    )
+                    .await
                 }
             }
             CredentialCommands::Import {
@@ -747,6 +797,7 @@ impl CredentialsArgs {
                         name,
                         encrypted,
                         pass.as_deref(),
+                        vault_passphrase,
                         &credentials_config,
                         self.json,
                     )
@@ -952,6 +1003,7 @@ impl CredentialsArgs {
                 dry_run,
                 server,
                 passphrase,
+                include_rotating,
             } => {
                 crate::credentials::sync::run_sync_command(
                     config,
@@ -964,6 +1016,7 @@ impl CredentialsArgs {
                         server,
                         passphrase,
                         json: self.json,
+                        include_rotating,
                     },
                 )
                 .await
@@ -972,6 +1025,7 @@ impl CredentialsArgs {
                 server,
                 passphrase,
                 dry_run,
+                include_rotating,
             } => {
                 crate::credentials::sync::run_sync_command(
                     config,
@@ -984,6 +1038,7 @@ impl CredentialsArgs {
                         server,
                         passphrase,
                         json: self.json,
+                        include_rotating,
                     },
                 )
                 .await
@@ -1004,6 +1059,7 @@ impl CredentialsArgs {
                         server,
                         passphrase,
                         json: self.json,
+                        include_rotating: false,
                     },
                 )
                 .await
@@ -2062,6 +2118,7 @@ async fn add_account(
     name: Option<String>,
     encrypted: bool,
     passphrase: Option<&str>,
+    vault_passphrase: Option<String>,
     config: &CredentialsConfig,
 ) -> Result<()> {
     let registry = AccountRegistry::new(config.clone());
@@ -2152,6 +2209,15 @@ async fn add_account(
     };
 
     print_add_output(&acquisition.account, &acquisition.credential_file, false);
+    let seal = vault_bridge::seal_after_store(
+        config,
+        &acquisition.account.name,
+        &acquisition.account.agent,
+        vault_passphrase,
+        passphrase,
+    )
+    .await;
+    eprintln!("  {}", vault_bridge::seal_after_store_note(&seal));
     Ok(())
 }
 
@@ -2201,11 +2267,13 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
 ///
 /// This reads credentials from the user's home directory, keychain, or environment
 /// variables (depending on the agent) and stores them in AH's credential storage.
+#[allow(clippy::too_many_arguments)]
 async fn import_account(
     agent: AgentKind,
     name: Option<String>,
     encrypted: bool,
     passphrase: Option<&str>,
+    vault_passphrase: Option<String>,
     config: &CredentialsConfig,
     json_output: bool,
 ) -> Result<()> {
@@ -2326,7 +2394,23 @@ async fn import_account(
     let credential_file =
         write_account_credentials(config, &account, &credentials, passphrase, kdf).await?;
 
+    // Seal the imported credential for sync when this device has a vault. An
+    // import is the user's explicit opt-in, so a rotating OAuth login imported
+    // here is included in later `push` reconciles.
+    let seal = vault_bridge::seal_after_store(
+        config,
+        &account.name,
+        &account.agent,
+        vault_passphrase,
+        passphrase,
+    )
+    .await;
+
     if json_output {
+        let vault_object = match &seal {
+            vault_bridge::SealAfterStore::Sealed(id) => Some(id.clone()),
+            _ => None,
+        };
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
@@ -2334,11 +2418,13 @@ async fn import_account(
                 "account": account_name,
                 "agent": format!("{:?}", agent),
                 "encrypted": encrypted,
-                "credential_file": credential_file.display().to_string()
+                "credential_file": credential_file.display().to_string(),
+                "vault_object": vault_object,
             }))?
         );
     } else {
         print_add_output(&account, &credential_file, true);
+        eprintln!("  {}", vault_bridge::seal_after_store_note(&seal));
     }
 
     Ok(())
