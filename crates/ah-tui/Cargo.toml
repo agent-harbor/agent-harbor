@@ -32,6 +32,7 @@ ah-logging = { workspace = true }
 ah-mux = { workspace = true }
 ah-mux-ah = { workspace = true }
 ah-mux-core = { workspace = true }
+ah-plugin-host = { workspace = true }
 # Experimental Plugin Framework: composite a plugin's ANSI terminal frame into a
 # host-allocated Rect (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-plugin-protocol = { workspace = true }

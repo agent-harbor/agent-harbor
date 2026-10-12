@@ -67,6 +67,12 @@ static ANSWER_CANCELLED: AtomicBool = AtomicBool::new(false);
 static HANGING: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
 fn main() {
+    #[cfg(unix)]
+    if let Some(code) =
+        ah_plugin_host::process::command_supervisor::run_if_requested().expect("command supervisor")
+    {
+        std::process::exit(code);
+    }
     // First thing: this binary serves as the reaper of the hosts the tests
     // (and its own `--owner` mode) start.
     ah_plugin_host::reaper::main_if_requested();

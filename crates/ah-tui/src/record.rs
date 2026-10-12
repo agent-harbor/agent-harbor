@@ -2753,8 +2753,21 @@ fn arm_recorded_child_termination(
     ));
 }
 
-fn force_recorded_child_termination(session: &mut RecordingSession, agent_pid: Option<u32>) {
-    if let Err(error) = deliver_recorded_child_signal(session, agent_pid, 9) {
+fn force_recorded_child_termination(
+    session: &mut RecordingSession,
+    agent_pid: Option<u32>,
+    supervised: bool,
+) {
+    // Keep the subreaper alive until it confirms retirement. Killing the
+    // supervisor itself would orphan exactly the descendants it must reap.
+    #[cfg(unix)]
+    let signal = if supervised { libc::SIGUSR1 as u32 } else { 9 };
+    #[cfg(not(unix))]
+    let signal = {
+        let _ = supervised;
+        9
+    };
+    if let Err(error) = deliver_recorded_child_signal(session, agent_pid, signal) {
         error!(%error, "Failed to deliver SIGKILL to recorded process tree");
         if let Err(kill_error) = session.kill_child() {
             error!(error = %kill_error, "Fallback child kill failed");
@@ -6634,6 +6647,20 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         None => (args.command.clone(), args.args.clone()),
     };
 
+    // Keep process ownership even when an adapter changes groups or double-forks.
+    // The dedicated supervisor inherits the PTY and owns only this execution.
+    #[cfg(unix)]
+    let (spawn_command, spawn_args) = (
+        std::env::current_exe()?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("supervisor executable path is not UTF-8"))?,
+        std::iter::once(ah_plugin_host::process::command_supervisor::ARGUMENT.to_owned())
+            .chain(std::iter::once(spawn_command))
+            .chain(spawn_args)
+            .collect::<Vec<_>>(),
+    );
+
     // Spawn command in PTY
     let (mut recorder, rx) = PtyRecorder::spawn(&spawn_command, &spawn_args, pty_config.clone())
         .context("Failed to spawn command in PTY")?;
@@ -7386,7 +7413,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // Check for shutdown signal first
         if !running.load(Ordering::SeqCst) {
             info!("Received shutdown signal, terminating session");
-            force_recorded_child_termination(&mut session, agent_pid);
+            force_recorded_child_termination(&mut session, agent_pid, true);
             break;
         }
 
@@ -7427,7 +7454,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             } => {
                 let graceful_signal = termination_deadline.map(|(_, signal)| signal);
                 warn!(agent_pid = ?agent_pid, ?graceful_signal, "Recorded process tree ignored graceful signal; escalating to SIGKILL");
-                force_recorded_child_termination(&mut session, agent_pid);
+                force_recorded_child_termination(&mut session, agent_pid, true);
                 termination_deadline = None;
             }
             // Handle user input events when input reading is enabled.
@@ -9427,7 +9454,7 @@ mod recorded_child_termination_tests {
         );
 
         tokio::time::sleep_until(first_deadline.0).await;
-        force_recorded_child_termination(&mut session, Some(pid));
+        force_recorded_child_termination(&mut session, Some(pid), false);
         let exit_code = timeout(Duration::from_secs(3), async {
             loop {
                 match session.next_event().await {

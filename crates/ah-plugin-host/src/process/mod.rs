@@ -168,6 +168,9 @@ mod reaper;
 #[cfg(unix)]
 mod walk;
 
+#[cfg(unix)]
+pub mod command_supervisor;
+
 /// Serve as a reaper: the process was started with
 /// [`crate::reaper::REAPER_ARGUMENT`]. Never returns.
 #[cfg(unix)]

@@ -418,6 +418,7 @@ ah-native-root = { workspace = true }
 ah-notification-routing = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-project-materializer = { workspace = true }
+ah-plugin-host = { workspace = true }
 ah-recorder = { workspace = true }
 # SSH-Remote-Sessions (`ah task --remote`): SSH transport + remote-session
 # orchestrator (M4).

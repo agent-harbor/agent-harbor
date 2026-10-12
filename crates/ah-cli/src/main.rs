@@ -120,6 +120,10 @@ fn terminate_for_broken_stdout() -> ! {
 /// configuration below is exactly what `#[tokio::main]` builds, so nothing
 /// about scheduling changes; only the stack under it does.
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    if let Some(code) = ah_plugin_host::process::command_supervisor::run_if_requested()? {
+        std::process::exit(code);
+    }
     // The built-in plain Git project materializer: `ah` re-executes itself to
     // serve one protocol request, so the adapter exists wherever `ah` is
     // installed. Dispatched before the runtime, Clap, configuration and
