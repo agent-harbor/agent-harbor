@@ -19,26 +19,34 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-# DISABLED on GitHub (`disabled_manually`), deliberately.
+# These jobs run on the EPHEMERAL Incus runners, not the persistent bare-metal
+# ones, and that is load-bearing.
 #
-# Both jobs pass by hand on runner-class hardware — `just ci-fuse-harness` is
-# 7/7 and `just ci-pjdfstest` reaches "Baseline comparison successful" on
-# gpu-server-002 — but they cannot pass *as this workflow*. The `bare-metal`
-# runners are systemd services with `ProtectSystem=strict`, and FUSE mounting is
-# refused inside that sandbox no matter where the harness mounts (/tmp, the work
-# directory and /dev/shm were all measured, all `Permission denied`). It is not
-# sudo (the runner user has NOPASSWD: ALL) and not `user_allow_other`.
+# The bare-metal runners are systemd services with `ProtectSystem=strict`, and
+# FUSE mounting is refused inside that sandbox no matter where the harness
+# mounts — /tmp, the runner work directory and /dev/shm were all measured, all
+# `Permission denied`. So these jobs used to fail at their first mount while the
+# identical harness passed by hand on the same machine. It was not sudo (that
+# user has NOPASSWD: ALL) and not `user_allow_other`.
+#
+# The ephemeral guests have none of that hardening: the in-guest runner service
+# is `User=runner` with no ProtectSystem/PrivateTmp/ProtectHome, `/dev/fuse` is
+# present, `fusermount3` is setuid root, and `runner` has passwordless sudo.
+# Measured on the vmh-linux-runner image, the runner user can mount FUSE; the
+# one thing missing is `user_allow_other` in /etc/fuse.conf, which the
+# prerequisite step below adds with that sudo. (Enabling it in the image recipe
+# would be the better long-term home.)
+#
+# The old `bare-metal` comment claimed FUSE "is not possible in an ephemeral
+# container". That is disproven — it is the only place it IS possible today.
 #
 # See issues/2026-10-12-fuse-mounts-are-impossible-inside-the-systemd-runners-sandbox.md
-# for the measurements and the three ways out. Do not re-enable without fixing
-# the runner configuration, or moving the jobs to the ephemeral runners — it
-# would fail on every pull request into `dev`.
 jobs:
   fuse-harness:
     name: FUSE harness
-    # `bare-metal`: FUSE kernel mounts via sudo modprobe/mknod are not possible in an ephemeral container. (Was `microvm`, served by no agent-harbor runner.)
-    runs-on: [self-hosted, linux, x64, bare-metal]
-    timeout-minutes: 60
+    # `ephemeral`: the only runner class where FUSE can mount (see header).
+    runs-on: [self-hosted, linux, x64, ephemeral]
+    timeout-minutes: 180
 
     steps:
       - uses: actions/checkout@v5
@@ -50,6 +58,13 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
+
+      # Adds `user_allow_other` to /etc/fuse.conf with the runner's passwordless
+      # sudo, then proves this runner can actually mount FUSE as this user
+      # before any harness tries. The last check is a real mount, so a runner
+      # that cannot mount fails here with one line instead of inside a harness.
+      - name: Provide and check FUSE prerequisites
+        run: ./scripts/check-fuse-prereqs.sh --provision
 
       - name: Build AgentHarborFS FUSE binaries
         run: |
@@ -108,9 +123,9 @@ jobs:
   pjdfstest:
     name: pjdfstest suite
     needs: fuse-harness
-    # `bare-metal`: FUSE kernel mounts via sudo modprobe/mknod are not possible in an ephemeral container. (Was `microvm`, served by no agent-harbor runner.)
-    runs-on: [self-hosted, linux, x64, bare-metal]
-    timeout-minutes: 90
+    # `ephemeral`: the only runner class where FUSE can mount (see header).
+    runs-on: [self-hosted, linux, x64, ephemeral]
+    timeout-minutes: 180
 
     steps:
       - name: Test passwordless `sudo`
@@ -125,6 +140,13 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
+
+      # Adds `user_allow_other` to /etc/fuse.conf with the runner's passwordless
+      # sudo, then proves this runner can actually mount FUSE as this user
+      # before any harness tries. The last check is a real mount, so a runner
+      # that cannot mount fails here with one line instead of inside a harness.
+      - name: Provide and check FUSE prerequisites
+        run: ./scripts/check-fuse-prereqs.sh --provision
 
       - name: Build FUSE test binaries
         run: just build-fuse-test-binaries
