@@ -335,6 +335,18 @@ pub struct SessionReport {
     /// (`issues/2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The agent's **own final message**, for a session with no workers — a
+    /// direct agent launch — when its log held one.
+    ///
+    /// External content, exactly like [`ReportWorker::narrative`]: rendered only
+    /// under `--detail`, and only beneath [`EXTERNAL_SECTION_BANNER`]. A
+    /// direct launch's outcome is its agent's exit status, which says nothing
+    /// about whether the work is done; this is what qualifies it. Before this
+    /// field such a report said "nothing — every worker passed" of a session
+    /// with no workers, and its `--detail` read "(no worker left an account)"
+    /// (`issues/2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion.org`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
     /// Artifact paths, behind `--artifacts`.
     pub artifacts: Vec<ReportArtifact>,
 }
@@ -494,6 +506,9 @@ impl SessionReport {
                         );
                     }
                 }
+                if self.tally.workers == 0 {
+                    return self.single_agent_next_action();
+                }
                 let unresolved = self.tally.failed + self.tally.cancelled;
                 let has_narrative = self.workers.iter().any(|worker| worker.narrative.is_some());
                 if unresolved > 0 && has_narrative {
@@ -551,6 +566,51 @@ impl SessionReport {
 }
 
 impl SessionReport {
+    /// The next action of a finished run with **no workers** — a direct agent
+    /// launch, or a command that did its work itself.
+    ///
+    /// No clause about workers, because there are none: "every worker passed"
+    /// of an empty set is true and tells a reader there is nothing to do, which
+    /// is the opposite of what a single agent's own last words may say. Its
+    /// outcome is its exit status, so the answer is the agent's final message
+    /// when the report holds one, and the log when it does not — never a
+    /// `--detail` that would read empty.
+    fn single_agent_next_action(&self) -> String {
+        if let Some(steps) = self.unresolved_run_step_names() {
+            return format!(
+                "next: the run's own {steps} did not succeed — ah session report {} \
+                 --artifacts has the paths",
+                self.subject_id,
+            );
+        }
+        if let Some(clause) = self.disposition_clause() {
+            return format!(
+                "next: {clause} — ah session report {} --artifacts names the run directory \
+                 to clean up",
+                self.subject_id,
+            );
+        }
+        if self.conclusion.is_some() {
+            return format!(
+                "next: ah session report {} --detail — the agent's own final message; its \
+                 exit status does not say whether the work is done",
+                self.subject_id,
+            );
+        }
+        if !self.artifacts.is_empty() {
+            return format!(
+                "next: nothing beyond the exit status was recorded — ah session report {} \
+                 --artifacts has the run's log",
+                self.subject_id,
+            );
+        }
+        if self.outcome.as_deref() == Some(TerminalOutcome::Succeeded.as_str()) {
+            "next: nothing — it succeeded and recorded nothing more".to_string()
+        } else {
+            "next: nothing to read — it recorded nothing beyond its outcome".to_string()
+        }
+    }
+
     /// `merge failed, collection failed`, or `None` when every run-owned step
     /// succeeded (or the run had none).
     fn unresolved_run_step_summary(&self) -> Option<String> {
@@ -726,6 +786,7 @@ pub fn start_report(
         disposition: None,
         attempts: Vec::new(),
         failure: None,
+        conclusion: None,
         artifacts: artifacts
             .iter()
             .map(|(label, path)| ReportArtifact {
@@ -758,6 +819,9 @@ pub struct ReportProgress<'a> {
     /// Why the run failed, when it ended with an error. See
     /// [`SessionReport::failure`].
     pub failure: Option<&'a str>,
+    /// A worker-less session's agent's own final message. External content;
+    /// see [`SessionReport::conclusion`].
+    pub conclusion: Option<&'a str>,
 }
 
 /// Update the phase and the retry counts on the report of a run that is **still
@@ -897,6 +961,7 @@ fn assemble_report(
         disposition: progress.disposition.map(ToOwned::to_owned),
         attempts: progress.attempts.to_vec(),
         failure: progress.failure.map(ToOwned::to_owned),
+        conclusion: progress.conclusion.map(ToOwned::to_owned),
         artifacts: artifacts
             .iter()
             .map(|(label, path)| ReportArtifact {
@@ -950,7 +1015,20 @@ pub fn render(report: &SessionReport, detail: bool, artifacts: bool) -> String {
         out.push(EXTERNAL_SECTION_BANNER.to_string());
         let with_words: Vec<&ReportWorker> =
             report.workers.iter().filter(|worker| worker.narrative.is_some()).collect();
-        if with_words.is_empty() {
+        if let Some(conclusion) = report.conclusion.as_deref() {
+            out.push(String::new());
+            out.push(format!(
+                "[external] {}'s final message ({}):",
+                report.unit,
+                report.outcome.as_deref().unwrap_or("running"),
+            ));
+            for line in conclusion.lines() {
+                out.push(format!("  {line}"));
+            }
+        } else if report.workers.is_empty() {
+            out.push(String::new());
+            out.push("(no final message was recovered from the run's log)".to_string());
+        } else if with_words.is_empty() {
             out.push(String::new());
             out.push("(no worker left an account)".to_string());
         }
@@ -1068,6 +1146,104 @@ mod tests {
                 report.next_action()
             );
         }
+    }
+
+    /// A session with no workers — a direct agent launch — is not told that
+    /// "every worker passed". With the agent's final message stored, the next
+    /// action sends a reader to it, and `--detail` shows it beneath the
+    /// external banner and nowhere else; with none, the next action names the
+    /// log rather than a `--detail` that would read empty
+    /// (`issues/2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion.org`).
+    #[test]
+    fn a_single_agent_session_s_report_carries_its_conclusion_not_a_worker_tally() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = FinishedRun::session(
+            "ses_single",
+            "codex",
+            TerminalOutcome::Succeeded,
+            std::time::Duration::from_secs(186),
+        );
+        let log = [(
+            "detached log",
+            PathBuf::from("/runs/ses_single/detached-run.log"),
+        )];
+        let conclusion = "Committed 7eef5e6.\nThe sandbox-visibility limitation remains unfixed.";
+
+        let report = finish_report_with_progress(
+            dir.path(),
+            &run,
+            &BTreeMap::new(),
+            &log,
+            None,
+            None,
+            &ReportProgress {
+                conclusion: Some(conclusion),
+                ..Default::default()
+            },
+        )
+        .expect("store the report");
+        let concise = render(&report, false, false);
+        assert!(
+            !concise.contains("worker"),
+            "no workers, no worker clause: {concise}"
+        );
+        assert!(
+            report.next_action().starts_with("next: ah session report ses_single --detail"),
+            "{}",
+            report.next_action()
+        );
+        assert!(
+            !concise.contains("remains unfixed"),
+            "the agent's words are behind --detail: {concise}"
+        );
+        let detailed = render(&report, true, false);
+        let banner_at = detailed.find(EXTERNAL_SECTION_BANNER).expect("the banner");
+        let words_at = detailed
+            .find("  The sandbox-visibility limitation remains unfixed.")
+            .unwrap_or_else(|| panic!("the final message, indented: {detailed}"));
+        assert!(words_at > banner_at, "{detailed}");
+        assert!(
+            detailed.contains("[external] codex's final message (succeeded):"),
+            "{detailed}"
+        );
+        assert!(
+            !detailed.contains("no worker left an account"),
+            "{detailed}"
+        );
+        // And it survives the store: what `--json` and a later reader see.
+        assert_eq!(
+            load_report(dir.path(), "ses_single").expect("load").conclusion.as_deref(),
+            Some(conclusion)
+        );
+
+        // No final message recovered: the log, not an empty --detail.
+        let report = finish_report_with_progress(
+            dir.path(),
+            &run,
+            &BTreeMap::new(),
+            &log,
+            None,
+            None,
+            &ReportProgress::default(),
+        )
+        .expect("store the report");
+        assert_eq!(
+            report.next_action(),
+            "next: nothing beyond the exit status was recorded — ah session report ses_single \
+             --artifacts has the run's log"
+        );
+        assert!(
+            render(&report, true, false)
+                .contains("(no final message was recovered from the run's log)")
+        );
+
+        // And with nothing at all to point at, "nothing" — without a worker
+        // clause.
+        let report = finish_report(dir.path(), &run, &BTreeMap::new(), &[]).expect("finish");
+        assert_eq!(
+            report.next_action(),
+            "next: nothing — it succeeded and recorded nothing more"
+        );
     }
 
     /// An id is validated, not sanitised: traversal is refused rather than

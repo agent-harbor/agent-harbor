@@ -725,6 +725,7 @@ impl PlanNewArgs {
             agent: None,
             json,
             branch: None,
+            final_message: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }

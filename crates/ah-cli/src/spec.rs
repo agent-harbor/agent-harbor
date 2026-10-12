@@ -1032,6 +1032,7 @@ impl SpecNewArgs {
                 .and_then(ah_domain_types::AgentSoftware::from_str_flexible),
             json,
             branch: None,
+            final_message: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }

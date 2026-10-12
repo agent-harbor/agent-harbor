@@ -55,11 +55,14 @@ following one: `ah session report <id> --artifacts`, or `ah review --verbose`. W
 a run failed, the concise report already quotes the first error its detached log
 recorded.
 
-**For a single-agent session the report is currently thin**: it can say "every
-worker passed" for a session with no workers, and it does not carry the agent's own
-conclusion (Agent Harbor issue
-`2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion`).
-Read the agent's result from its branch's commits or its recording.
+**A single-agent session has no workers.** For a direct agent launch
+(`ah codex … --detach`, `ah claude … --detach`), `succeeded` is only the agent's
+exit status: an agent that exits 0 after saying half the work is left still
+"succeeded". Its `--detail` is the agent's own final message instead, and the
+next action sends you there. That message is recovered for `codex exec` and
+`claude --print` output (pass `--non-interactive`); an interactive TUI's screen
+is not read, and for that run the next action points at the log,
+`ah session report <id> --artifacts`.
 
 ## Logs
 

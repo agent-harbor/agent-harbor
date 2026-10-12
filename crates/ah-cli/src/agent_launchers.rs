@@ -1988,8 +1988,40 @@ impl AgentLaunch {
             // dropped.
             json,
             branch: self.common.branch.clone(),
+            final_message: self.final_message_format(),
         };
         crate::detach::run_detachable(work, self.run_in_this_process()).await
+    }
+
+    /// Where this launch's agent leaves its final message in the detached log,
+    /// when its output has a readable one.
+    ///
+    /// Mirrors the launch-mode choice each agent makes: Codex runs `exec` when
+    /// non-interactive or asked for a non-TUI format (`ah-agents` `codex.rs`),
+    /// and Claude Code runs `--print` when non-interactive or asked for
+    /// `basic-text` (`claude.rs`). Everything else — either agent's
+    /// interactive TUI, `codex exec --json`'s event stream, an ACP launch — is
+    /// `None`. See [`crate::detach::FinalMessageFormat`].
+    fn final_message_format(&self) -> Option<crate::detach::FinalMessageFormat> {
+        use crate::detach::FinalMessageFormat;
+        use ah_domain_types::OutputFormat;
+        if self.common.acp {
+            return None;
+        }
+        let format = self.common.output_format;
+        let non_interactive = self.common.non_interactive;
+        match self.agent {
+            AgentSoftware::Codex
+                if matches!(format, OutputFormat::BasicText)
+                    || (non_interactive && matches!(format, OutputFormat::Text)) =>
+            {
+                Some(FinalMessageFormat::CodexExec)
+            }
+            AgentSoftware::Claude if non_interactive || format == OutputFormat::BasicText => {
+                Some(FinalMessageFormat::ClaudePrint)
+            }
+            _ => None,
+        }
     }
 
     async fn run_in_this_process(self) -> anyhow::Result<()> {

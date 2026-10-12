@@ -1337,6 +1337,7 @@ impl TaskCreateArgs {
                 .and_then(ah_domain_types::AgentSoftware::from_str_flexible),
             json,
             branch: None,
+            final_message: None,
         };
         crate::detach::run_detachable(
             work,

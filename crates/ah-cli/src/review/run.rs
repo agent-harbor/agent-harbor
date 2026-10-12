@@ -282,6 +282,7 @@ impl ReviewRun {
                     disposition: progress.disposition().map(ReviewDisposition::as_str),
                     attempts,
                     failure: None,
+                    conclusion: None,
                 },
             )
             .map(|_| ())
@@ -308,6 +309,7 @@ impl ReviewRun {
                                 disposition: None,
                                 attempts: &attempts,
                                 failure: None,
+                                conclusion: None,
                             },
                         );
                     }
@@ -504,6 +506,7 @@ impl ReviewRun {
                     disposition: progress.disposition().map(ReviewDisposition::as_str),
                     attempts: &attempts,
                     failure: None,
+                    conclusion: None,
                 },
             )
         }) {
@@ -578,6 +581,7 @@ impl ReviewRun {
                         disposition: None,
                         attempts: &attempts,
                         failure: None,
+                        conclusion: None,
                     },
                 ) {
                     tracing::warn!(

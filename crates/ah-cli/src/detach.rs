@@ -640,6 +640,36 @@ pub struct DetachableWork {
     /// checkout
     /// (`issues/2026-10-07-session-show-reports-the-live-checkout-for-a-branch-session.md`).
     pub branch: Option<String>,
+    /// Where the agent's own final message is in the detached log, for a
+    /// direct agent launch whose output has a readable one; `None` for every
+    /// other command. See [`FinalMessageFormat`].
+    pub final_message: Option<FinalMessageFormat>,
+}
+
+/// How a direct agent launch's **final message** appears in its detached log,
+/// so the settlement can copy it into the session's report.
+///
+/// A direct launch has no workers, and its outcome is the agent's exit status,
+/// which says nothing about whether the work is done: Codex exits 0 after
+/// reporting that half of it remains unfixed. The agent's own last message is
+/// the conclusion that qualifies the outcome, and the log is the only place it
+/// is.
+///
+/// Only output shapes with a readable boundary are listed. An interactive TUI
+/// (Codex's or Claude Code's) repaints a screen through cursor addressing, so
+/// its byte stream has no "last message" without a terminal emulator, and an
+/// ACP launch's log is Agent Harbor's own rendering; for those the launcher
+/// passes `None`, and the report sends a reader to the log instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalMessageFormat {
+    /// `codex exec` with human-readable output: sections headed by a bare
+    /// `codex`, `exec`, `user`, `thinking` line, the run closed by
+    /// `tokens used`. The final message is the last `codex` section.
+    CodexExec,
+    /// `claude --print`: stdout is the final message — plain text, or one
+    /// `{"type":"result", "result": …}` object with `--output-format json` or
+    /// `stream-json`.
+    ClaudePrint,
 }
 
 /// Run `body` in this process, or hand the whole invocation to a detached child
@@ -677,7 +707,8 @@ where
     if detach_requested(&work.command, work.flags, work.repo_root.as_deref()) {
         return hand_off(work).await;
     }
-    let settlement = DetachedChildSettlement::for_this_process(work.command.name).await;
+    let settlement =
+        DetachedChildSettlement::for_this_process(work.command.name, work.final_message).await;
     let result = body.await;
     if let Some(settlement) = settlement {
         settlement.settle(&result).await;
@@ -842,6 +873,7 @@ async fn hand_off(work: DetachableWork) -> Result<()> {
                 TerminalDetail {
                     failure: Some(&failure),
                     run_dir: Some(&run_dir),
+                    conclusion: None,
                 },
             )
             .await;
@@ -882,13 +914,17 @@ pub struct DetachedChildSettlement {
     run_dir: Option<PathBuf>,
     started: Instant,
     sessions: Option<crate::run_sessions::RunSessions>,
+    final_message: Option<FinalMessageFormat>,
 }
 
 impl DetachedChildSettlement {
     /// `Some` when this process is the detached child of a [`run_detachable`]
     /// launch, and `None` in every other process — including the launcher
     /// itself and a foreground invocation.
-    pub async fn for_this_process(unit: &'static str) -> Option<Self> {
+    pub async fn for_this_process(
+        unit: &'static str,
+        final_message: Option<FinalMessageFormat>,
+    ) -> Option<Self> {
         let session_id = detached_child_session_id()?;
         let run_dir = detached_run_dir(&session_id).ok();
         let sessions = crate::run_sessions::RunSessions::open(&session_id).await;
@@ -898,6 +934,7 @@ impl DetachedChildSettlement {
             run_dir,
             started: Instant::now(),
             sessions,
+            final_message,
         })
     }
 
@@ -905,6 +942,15 @@ impl DetachedChildSettlement {
     /// ended.
     pub async fn settle(self, result: &Result<()>) {
         let (outcome, failure) = detached_terminal_outcome(result, self.run_dir.as_deref());
+        // The agent's own final message, on the success path, where nothing
+        // else says what the work came to. External content: it goes into the
+        // stored report, under the `--detail` banner, and never into the
+        // `session.finished` event.
+        let conclusion = self
+            .final_message
+            .filter(|_| result.is_ok())
+            .zip(self.run_dir.as_deref())
+            .and_then(|(format, dir)| final_message(&dir.join(DETACHED_LOG_NAME), format));
         publish_terminal_state(
             self.sessions.as_ref(),
             &self.session_id,
@@ -915,6 +961,7 @@ impl DetachedChildSettlement {
             TerminalDetail {
                 failure: failure.as_deref(),
                 run_dir: self.run_dir.as_deref(),
+                conclusion: conclusion.as_deref(),
             },
         )
         .await;
@@ -934,6 +981,8 @@ struct TerminalDetail<'a> {
     failure: Option<&'a str>,
     /// The run directory, whose log stays an artifact of the finished report.
     run_dir: Option<&'a Path>,
+    /// The agent's own final message, read from the log. External content.
+    conclusion: Option<&'a str>,
 }
 
 async fn publish_terminal_state(
@@ -964,36 +1013,9 @@ async fn publish_terminal_state(
     };
     let finished =
         FinishedRun::session(session_id, unit, outcome, elapsed).with_run_steps(run_steps.to_vec());
-    // The detached log stays an artifact of the finished report: it is where
-    // the whole of a failure is, and the report is where a reader is sent.
-    let artifacts: Vec<(&str, PathBuf)> = detail
-        .run_dir
-        .map(|dir| vec![("detached log", dir.join(DETACHED_LOG_NAME))])
-        .unwrap_or_default();
-    if let Err(error) = crate::session_report::reports_dir().and_then(|dir| {
-        // The FIRST failure recorded for a session wins. A detached launch is
-        // two processes that both settle it — the outer one wrapping the
-        // recorder, and the inner one doing the work under it — and the inner
-        // one settles first with the real cause, after which the outer one's
-        // error is only "the process it recorded exited 1".
-        let earlier = crate::session_report::load_report(&dir, session_id)
-            .ok()
-            .and_then(|report| report.failure);
-        let failure = earlier.as_deref().or(detail.failure);
-        crate::session_report::finish_report_with_progress(
-            &dir,
-            &finished,
-            &std::collections::BTreeMap::new(),
-            &artifacts,
-            None,
-            None,
-            &crate::session_report::ReportProgress {
-                failure,
-                ..Default::default()
-            },
-        )
-        .map(|_| ())
-    }) {
+    if let Err(error) = crate::session_report::reports_dir()
+        .and_then(|dir| finish_detached_report(&dir, &finished, detail))
+    {
         tracing::warn!("could not finish the detached run's report: {error:#}");
     }
     // `sessions` is `Some` exactly when this launch opened the session database
@@ -1062,6 +1084,52 @@ fn background_wait_termination_tail(log: &Path) -> Option<String> {
         .map(|line| line.trim().to_string())
 }
 
+/// Store a detached launch's finished report in `dir`, merged with what an
+/// earlier settlement of the same session already stored there.
+///
+/// A detached launch is two processes that both settle it — the outer one
+/// wrapping the recorder, and the inner one doing the work under it — and the
+/// inner one settles first. Two fields merge across them, in opposite
+/// directions:
+///
+/// - the FIRST failure wins: the inner process has the real cause, after which
+///   the outer one's error is only "the process it recorded exited 1";
+/// - the LAST conclusion wins: the inner process settles as soon as its agent
+///   exits, possibly before the recorder has copied the agent's last bytes into
+///   the log, while the outer one settles after the recorder and reads all of
+///   it.
+fn finish_detached_report(
+    dir: &Path,
+    finished: &FinishedRun,
+    detail: TerminalDetail<'_>,
+) -> Result<()> {
+    // The detached log stays an artifact of the finished report: it is where
+    // the whole of a failure is, and the report is where a reader is sent.
+    let artifacts: Vec<(&str, PathBuf)> = detail
+        .run_dir
+        .map(|dir| vec![("detached log", dir.join(DETACHED_LOG_NAME))])
+        .unwrap_or_default();
+    let earlier = crate::session_report::load_report(dir, &finished.subject_id).ok();
+    let failure = earlier.as_ref().and_then(|report| report.failure.as_deref()).or(detail.failure);
+    let conclusion = detail
+        .conclusion
+        .or(earlier.as_ref().and_then(|report| report.conclusion.as_deref()));
+    crate::session_report::finish_report_with_progress(
+        dir,
+        finished,
+        &std::collections::BTreeMap::new(),
+        &artifacts,
+        None,
+        None,
+        &crate::session_report::ReportProgress {
+            failure,
+            conclusion,
+            ..Default::default()
+        },
+    )
+    .map(|_| ())
+}
+
 /// The first fatal error a detached run's log recorded, flattened onto one line
 /// (`headline: cause: cause`), or `None` when it recorded none.
 ///
@@ -1121,6 +1189,107 @@ fn is_background_wait_termination(line: &str) -> bool {
         .map(|(_, rest)| rest)
         .and_then(|rest| rest.split_once("; terminating."))
         .is_some_and(|(duration, _)| !duration.trim().is_empty())
+}
+
+/// The agent's own final message in a detached run's log, or `None` when the
+/// log holds none in the shape `format` names.
+///
+/// The log is a recorded terminal — `\r\n` line ends, colour escapes, the
+/// terminal reset the recorder writes as it exits — so each line is cleaned
+/// before it is read. A message longer than [`FINAL_MESSAGE_LINES`] keeps its
+/// tail, which is where an agent says what is left; the whole of it stays in
+/// the log, an artifact of the same report.
+fn final_message(log: &Path, format: FinalMessageFormat) -> Option<String> {
+    let contents = std::fs::read(log).ok()?;
+    parse_final_message(&String::from_utf8_lossy(&contents), format)
+}
+
+/// How many lines of a final message the report keeps.
+const FINAL_MESSAGE_LINES: usize = 200;
+
+fn parse_final_message(text: &str, format: FinalMessageFormat) -> Option<String> {
+    let lines: Vec<String> = text.lines().map(terminal_text).collect();
+    let message: Vec<&str> = match format {
+        FinalMessageFormat::CodexExec => {
+            // `codex exec`'s section headers. A header is a line that is
+            // nothing but the word; the message itself is prose and Markdown.
+            const HEADERS: [&str; 5] = ["codex", "exec", "user", "thinking", "tokens used"];
+            let start = lines.iter().rposition(|line| line.trim() == "codex")? + 1;
+            let end = lines[start..]
+                .iter()
+                .position(|line| HEADERS.contains(&line.trim()))
+                .map_or(lines.len(), |offset| start + offset);
+            lines[start..end].iter().map(String::as_str).collect()
+        }
+        FinalMessageFormat::ClaudePrint => {
+            // `--output-format json|stream-json`: the result object is the
+            // message, and the last one is the run's.
+            let result = lines.iter().rev().find_map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+                (value.get("type")?.as_str()? == "result")
+                    .then(|| value.get("result")?.as_str().map(str::to_string))
+                    .flatten()
+            });
+            if let Some(result) = result {
+                return non_empty(Some(result));
+            }
+            // Plain text: stdout is the message. What else reaches the log is
+            // Agent Harbor's own diagnostics, which are not the agent's words.
+            lines.iter().map(String::as_str).filter(|line| !is_ah_log_line(line)).collect()
+        }
+    };
+    let start = message.len().saturating_sub(FINAL_MESSAGE_LINES);
+    non_empty(Some(message[start..].join("\n")))
+}
+
+/// Whether `line` is one of Agent Harbor's own `tracing` lines
+/// (`2026-10-12T05:14:37Z  WARN ah_cli::…: …`) rather than the agent's output.
+fn is_ah_log_line(line: &str) -> bool {
+    let mut words = line.split_whitespace();
+    let (Some(stamp), Some(level)) = (words.next(), words.next()) else {
+        return false;
+    };
+    stamp.len() >= 20
+        && stamp.as_bytes()[..4].iter().all(u8::is_ascii_digit)
+        && stamp.as_bytes()[10] == b'T'
+        && ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"].contains(&level)
+}
+
+/// One recorded terminal line as text: every escape sequence removed (CSI,
+/// OSC, and the two-byte ones such as save/restore cursor), and a carriage
+/// return treated as what it does on a terminal — the text after the last one
+/// is what was left on the line.
+fn terminal_text(line: &str) -> String {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let line = line.rsplit('\r').find(|part| !part.is_empty()).unwrap_or("");
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            if !c.is_control() || c == '\t' {
+                out.push(c);
+            }
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Remove CSI sequences (including colour, erase-line and cursor movement).
@@ -1315,6 +1484,134 @@ mod tests {
                 Some("agent aborted: connection closed".to_string())
             ),
         );
+    }
+
+    /// The measured log of a detached `ah codex --non-interactive` run, cut
+    /// down: a recorded terminal (CRLF, colour, the terminal reset the recorder
+    /// writes on exit), earlier `codex` sections, tool output between them, and
+    /// the final message closed by `tokens used`
+    /// (`issues/2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion.org`).
+    const CODEX_EXEC_LOG: &str = "OpenAI Codex v0.159.2\r\n--------\r\n\
+        workdir: /tmp/work\r\n--------\r\n\
+        \u{1b}[36muser\u{1b}[0m\r\n# Task: fix two fixtures\r\n\r\n\
+        \u{1b}[35m\u{1b}[3mcodex\u{1b}[0m\u{1b}[0m\r\n\
+        I'll read the instructions first.\r\n\
+        \u{1b}[35m\u{1b}[3mexec\u{1b}[0m\u{1b}[0m\r\n\
+        /bin/zsh -lc 'git status --short --branch'\r\n\
+        ## agents...origin/agents [ahead 2]\r\n\r\n\
+        \u{1b}[35m\u{1b}[3mcodex\u{1b}[0m\u{1b}[0m\r\n\
+        Committed on `agents`, without pushing:\r\n\r\n\
+        - `7eef5e6`: resolve foreign-owned candidates.\r\n\r\n\
+        This separate sandbox-visibility limitation remains unfixed.\r\n\
+        \u{1b}[2mtokens used\u{1b}[0m\r\n79,344\r\n\
+        \u{1b}[?1049l\u{1b}[?1006l\u{1b}[r";
+
+    /// Codex's final message is its last `codex` section, cleaned of the
+    /// terminal, and nothing after it: not the token count, not the reset.
+    #[test]
+    fn a_codex_exec_log_yields_its_last_codex_section() {
+        assert_eq!(
+            parse_final_message(CODEX_EXEC_LOG, FinalMessageFormat::CodexExec).as_deref(),
+            Some(
+                "Committed on `agents`, without pushing:\n\n\
+                 - `7eef5e6`: resolve foreign-owned candidates.\n\n\
+                 This separate sandbox-visibility limitation remains unfixed."
+            )
+        );
+        // A run that never reached its final message — killed mid-tool, or a
+        // log read before the recorder copied the last bytes — has a last
+        // `codex` section that a tool call follows, and only that section is
+        // taken.
+        let cut = CODEX_EXEC_LOG
+            .split("\u{1b}[35m\u{1b}[3mcodex\u{1b}[0m\u{1b}[0m\r\nCommitted")
+            .next();
+        assert_eq!(
+            parse_final_message(cut.expect("a prefix"), FinalMessageFormat::CodexExec).as_deref(),
+            Some("I'll read the instructions first.")
+        );
+        assert_eq!(
+            parse_final_message(
+                "OpenAI Codex v0.159.2\r\nuser\r\nhi\r\n",
+                FinalMessageFormat::CodexExec
+            ),
+            None,
+            "no `codex` section, no message"
+        );
+    }
+
+    /// `claude --print`'s stdout is the message. In text mode Agent Harbor's
+    /// own diagnostics are left out and the terminal's escapes cleaned; with a
+    /// JSON output format the `result` object is the message.
+    #[test]
+    fn a_claude_print_log_yields_its_output() {
+        let text = "\u{1b}]0;\u{2733} Claude Code\u{7}\
+                    \u{1b}[2m2026-10-12T05:14:37Z\u{1b}[0m  WARN ah_cli::agent: slow start\r\n\
+                    Fixed the parser.\r\n\r\nThe Windows leg is still unverified.\r\n\
+                    \u{1b}[?25h\u{1b}7\u{1b}8";
+        assert_eq!(
+            parse_final_message(text, FinalMessageFormat::ClaudePrint).as_deref(),
+            Some("Fixed the parser.\n\nThe Windows leg is still unverified.")
+        );
+
+        let stream = "{\"type\":\"system\",\"subtype\":\"init\"}\r\n\
+                      {\"type\":\"assistant\",\"message\":{}}\r\n\
+                      {\"type\":\"result\",\"subtype\":\"success\",\"result\":\"Done; one test left.\"}\r\n";
+        assert_eq!(
+            parse_final_message(stream, FinalMessageFormat::ClaudePrint).as_deref(),
+            Some("Done; one test left.")
+        );
+
+        assert_eq!(
+            parse_final_message("\u{1b}[?25h\r\n\r\n", FinalMessageFormat::ClaudePrint),
+            None,
+            "an agent that printed nothing has no message"
+        );
+    }
+
+    /// A message longer than the report keeps is cut from the front: the end is
+    /// where an agent says what is left.
+    #[test]
+    fn a_long_final_message_keeps_its_tail() {
+        let log: String = (0..FINAL_MESSAGE_LINES + 50).map(|i| format!("line {i}\r\n")).collect();
+        let message =
+            parse_final_message(&log, FinalMessageFormat::ClaudePrint).expect("a message");
+        assert_eq!(message.lines().count(), FINAL_MESSAGE_LINES);
+        assert!(message.ends_with(&format!("line {}", FINAL_MESSAGE_LINES + 49)));
+    }
+
+    /// The two settlements of one detached launch merge: the inner one's
+    /// failure is kept over the outer one's, and the outer one's conclusion —
+    /// read from the whole log — replaces the inner one's partial read. And a
+    /// settlement that read none keeps what the other read.
+    #[test]
+    fn the_outer_settlement_s_conclusion_replaces_the_inner_one_s() {
+        let store = tempfile::tempdir().expect("store");
+        let run = FinishedRun::session(
+            "ses_two",
+            "codex",
+            TerminalOutcome::Succeeded,
+            Duration::ZERO,
+        );
+        let settle = |conclusion: Option<&str>| {
+            finish_detached_report(
+                store.path(),
+                &run,
+                TerminalDetail {
+                    conclusion,
+                    ..TerminalDetail::default()
+                },
+            )
+            .expect("store the report");
+            crate::session_report::load_report(store.path(), "ses_two")
+                .expect("load")
+                .conclusion
+        };
+        assert_eq!(settle(Some("I'll read")).as_deref(), Some("I'll read"));
+        assert_eq!(
+            settle(Some("Committed; one thing left")).as_deref(),
+            Some("Committed; one thing left")
+        );
+        assert_eq!(settle(None).as_deref(), Some("Committed; one thing left"));
     }
 
     fn inputs() -> DetachInputs {
