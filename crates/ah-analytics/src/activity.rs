@@ -249,6 +249,25 @@ mod tests {
     }
 
     #[test]
+    fn unknown_resume_does_not_claim_manager_work() {
+        let activity = reconstruct(&[
+            started(0),
+            awaiting(10),
+            resumed(SessionDeliverer::Unknown, 30),
+            ended(40),
+        ]);
+        assert_eq!(activity.idle, vec![Interval { start: 10, end: 30 }]);
+        assert_eq!(
+            activity.turns,
+            vec![
+                Interval { start: 0, end: 10 },
+                Interval { start: 30, end: 40 }
+            ]
+        );
+        assert_eq!(activity.non_idle_secs(), 20);
+    }
+
+    #[test]
     fn manager_wait_stays_non_idle_single_turn() {
         // start@0 → await@10 → Manager-resume@30 → end@40
         // The Manager resolved the question: no idle, the turn spans the whole

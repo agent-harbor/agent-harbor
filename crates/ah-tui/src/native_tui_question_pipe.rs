@@ -82,7 +82,7 @@ pub type SharedPtyWriter = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
 const ROLLING_WINDOW_BYTES: usize = 32 * 1024;
 
 /// How long the pipe waits for the agent's redraw to confirm an injected answer
-/// landed before it gives up on the current park (the real agent repaints
+/// landed before it makes the current park retryable (the real agent repaints
 /// asynchronously after receiving the keystrokes).
 const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -291,10 +291,7 @@ impl RecorderQuestionPipe {
     fn on_settled_at(&mut self, now: u64) -> Vec<SessionEvent> {
         match std::mem::replace(&mut self.state, PipeState::Idle) {
             PipeState::Idle => self.settle_idle(now),
-            PipeState::Parked {
-                request,
-                recognized,
-            } => self.settle_parked(request, recognized, now),
+            PipeState::Parked { request, .. } => self.settle_parked(request, now),
             PipeState::Confirming {
                 recognized,
                 spec,
@@ -383,17 +380,11 @@ impl RecorderQuestionPipe {
     /// pipe is waiting for an answer. A local human viewing the recorder's
     /// session UI answers the agent's TUI directly with their own keyboard
     /// (input → PTY), so on a settle where the question has advanced off screen
-    /// the pipe records the human continuation. When the question is still on
-    /// screen the park is re-armed unchanged; an out-of-band answer can still
+    /// the pipe records an unattributed continuation. When the question is still on
+    /// screen the park is refreshed from the current focus and visible options; an out-of-band answer can still
     /// arrive through [`Self::deliver_answer`].
-    fn settle_parked(
-        &mut self,
-        request: String,
-        recognized: RecognizedQuestion,
-        now: u64,
-    ) -> Vec<SessionEvent> {
-        let driver = QuestionDriver::new(self.agent);
-        if driver.detect(screen_from_bytes(&self.buffer, self.size).screen()).is_none() {
+    fn settle_parked(&mut self, request: String, now: u64) -> Vec<SessionEvent> {
+        let Some(recognized) = recognize_from_bytes(self.agent, &self.buffer, self.size) else {
             // Disappearance alone does not prove a human answered: the agent
             // may cancel the question or redraw ordinary output over it. Retire
             // the park with unknown attribution: a direct terminal answer and
@@ -405,7 +396,7 @@ impl RecorderQuestionPipe {
                 SessionDeliverer::Unknown,
                 now,
             )];
-        }
+        };
         self.state = PipeState::Parked {
             request,
             recognized,
@@ -434,10 +425,13 @@ impl RecorderQuestionPipe {
         if Instant::now() >= deadline {
             warn!(
                 prompt = %recognized.prompt,
-                "native-TUI answer not confirmed before deadline; dropping park"
+                "native-TUI answer not confirmed before deadline; allowing retry"
             );
-            self.buffer.clear();
-            self.state = PipeState::Idle;
+            self.state = PipeState::Parked {
+                request: format!("{}:native-question:{}", self.session_id, self.request_seq),
+                recognized: recognize_from_bytes(self.agent, &self.buffer, self.size)
+                    .unwrap_or(recognized),
+            };
             return Vec::new();
         }
         // Not yet confirmed and still within the deadline: keep waiting.
@@ -456,9 +450,9 @@ impl RecorderQuestionPipe {
     /// Returns `true` when a question was parked and the keystrokes were
     /// injected; `false` when nothing was parked.
     pub fn deliver_answer(&mut self, answer: &str) -> bool {
-        let PipeState::Parked { recognized, .. } =
-            std::mem::replace(&mut self.state, PipeState::Idle)
-        else {
+        let state = std::mem::replace(&mut self.state, PipeState::Idle);
+        let PipeState::Parked { recognized, .. } = state else {
+            self.state = state;
             return false;
         };
         match self.inject_answer(&recognized, answer) {
@@ -492,6 +486,16 @@ impl RecorderQuestionPipe {
         answer: &str,
     ) -> std::io::Result<QuestionSpec> {
         let spec = answer_to_question_spec(recognized, answer);
+        if let Some(labels) = &spec.expected_answer.option_labels {
+            if labels.is_empty()
+                || labels.iter().any(|label| target_focus_index(recognized, label).is_none())
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "the requested option is no longer visible; retry from the terminal",
+                ));
+            }
+        }
         let bytes = keystrokes_to_bytes(&drive(recognized, &spec));
         self.write_pty(&bytes)?;
         Ok(spec)

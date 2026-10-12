@@ -1234,7 +1234,31 @@ fn codex_menu_survives_transcript_numbers() {
         let expected = recognize(QuestionAgent::Codex, baseline.screen()).unwrap();
         assert_eq!(question.prompt, expected.prompt);
         if let RecognizedKind::Choice { options, .. } = question.kind {
-            assert_eq!(options.len(), 2, "{name}");
+            let RecognizedKind::Choice {
+                options: expected_options,
+                ..
+            } = expected.kind
+            else {
+                panic!("choice")
+            };
+            assert_eq!(
+                options.iter().map(|o| (&o.label, o.focused, o.selected)).collect::<Vec<_>>(),
+                expected_options
+                    .iter()
+                    .map(|o| (&o.label, o.focused, o.selected))
+                    .collect::<Vec<_>>(),
+                "{name}"
+            );
+            let first_row = match name {
+                "codex_menu_trailing_number" => 2,
+                "codex_menu_wrapped_output" => 4,
+                _ => 5,
+            };
+            assert_eq!(
+                options.iter().map(|o| o.row).collect::<Vec<_>>(),
+                vec![first_row, first_row + 1],
+                "{name}"
+            );
         } else {
             panic!("expected choice");
         }
@@ -1249,7 +1273,105 @@ fn codex_upstream_and_scrolled_menus() {
         let RecognizedKind::Choice { options, .. } = question.kind else {
             panic!("choice");
         };
-        assert_eq!(options.len(), 3);
-        assert_eq!(options.iter().filter(|option| option.focused).count(), 1);
+        let expected = if name == "codex_upstream_options" {
+            vec![
+                (4, "Option 1  First choice.", true),
+                (5, "Option 2  Second choice.", false),
+                (6, "Option 3  Third choice.", false),
+            ]
+        } else {
+            vec![
+                (3, "Review", false),
+                (4, "Refactor", true),
+                (5, "Ship", false),
+            ]
+        };
+        assert_eq!(
+            options.iter().map(|o| (o.row, o.label.as_str(), o.focused)).collect::<Vec<_>>(),
+            expected,
+            "{name}"
+        );
     }
+}
+
+#[test]
+fn codex_rejects_transcript_only_cursor_rows() {
+    for number in [1, 3, 42] {
+        let mut parser = Parser::new(24, 80, 0);
+        parser.process(
+            format!("Previous discussion\r\n› {number}. Ship it after the tests pass\r\n")
+                .as_bytes(),
+        );
+        let result = recognize(QuestionAgent::Codex, parser.screen());
+        let log = write_unique_test_log("transcript_only", &format!("{result:#?}"));
+        assert!(result.is_none(), "{}", log_hint(&log));
+    }
+}
+
+#[test]
+fn codex_decimal_neighbors_do_not_suppress_menu() {
+    for neighbor in ["2.5 seconds elapsed", "3.14.0 installed"] {
+        let mut parser = Parser::new(24, 80, 0);
+        parser.process(
+            format!("Which database?\r\n› 1. Postgres\r\n  2. SQLite\r\n{neighbor}\r\n").as_bytes(),
+        );
+        let result = recognize(QuestionAgent::Codex, parser.screen());
+        let log = write_unique_test_log("decimal_neighbor", &format!("{result:#?}"));
+        let question = result.unwrap_or_else(|| panic!("{}", log_hint(&log)));
+        assert_eq!(question.prompt, "Which database?");
+        assert_eq!(question.focused_index(), Some(0));
+        let RecognizedKind::Choice { options, .. } = question.kind else {
+            panic!("choice")
+        };
+        assert_eq!(
+            options.iter().map(|o| (o.row, o.label.as_str())).collect::<Vec<_>>(),
+            vec![(1, "Postgres"), (2, "SQLite")]
+        );
+    }
+}
+
+#[test]
+fn codex_wrapped_options_keep_labels_rows_and_focus() {
+    for (focus, cols) in [(1, 36), (2, 36), (1, 40), (2, 40)] {
+        let mut parser = Parser::new(24, cols, 0);
+        parser.process(format!("Which provider?\r\n{} 1. Use the existing authentication provider (Recommended)\r\n{} 2. New provider\r\n  3. Other\r\n", if focus == 1 { "›" } else { " " }, if focus == 2 { "›" } else { " " }).as_bytes());
+        let result = recognize(QuestionAgent::Codex, parser.screen());
+        let log = write_unique_test_log("wrapped_options", &format!("{result:#?}"));
+        let question = result.unwrap_or_else(|| panic!("{}", log_hint(&log)));
+        assert_eq!(question.prompt, "Which provider?", "{}", log_hint(&log));
+        assert_eq!(question.focused_index(), Some(focus - 1));
+        let RecognizedKind::Choice { options, .. } = question.kind else {
+            panic!("choice")
+        };
+        assert_eq!(
+            options.iter().map(|o| (o.row, o.label.as_str())).collect::<Vec<_>>(),
+            vec![
+                (1, "Use the existing authentication provider (Recommended)"),
+                (3, "New provider"),
+                (4, "Other")
+            ]
+        );
+    }
+}
+
+#[test]
+fn codex_description_rows_and_trailing_composer_preserve_menu() {
+    let mut parser = Parser::new(24, 80, 0);
+    parser.process("Which provider?\r\n  1. Existing authentication\r\n     provider (Recommended)\r\n› 2. New provider\r\n  3. Other\r\n\r\n› 7. Ship it\r\n".as_bytes());
+    let result = recognize(QuestionAgent::Codex, parser.screen());
+    let log = write_unique_test_log("description_rows", &format!("{result:#?}"));
+    let question = result.unwrap_or_else(|| panic!("{}", log_hint(&log)));
+    assert_eq!(question.prompt, "Which provider?");
+    assert_eq!(question.focused_index(), Some(1));
+    let RecognizedKind::Choice { options, .. } = question.kind else {
+        panic!("choice")
+    };
+    assert_eq!(
+        options.iter().map(|o| (o.row, o.label.as_str())).collect::<Vec<_>>(),
+        vec![
+            (1, "Existing authentication provider (Recommended)"),
+            (3, "New provider"),
+            (4, "Other")
+        ]
+    );
 }

@@ -1,0 +1,35 @@
+#+TITLE: Native question answers cannot navigate to an option outside the visible window
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :area: crates/ah-tui/src/native_tui_question_pipe.rs
+  :END:
+
+* Observed
+
+  A parked Codex question can be scrolled locally from options [1, 2] to
+  [2, 3]. The web card still offers the original question. The recorder now
+  refreshes the recognized window and safely rejects an answer for option 1
+  without injecting Enter on a different option. It cannot yet navigate back
+  to that option automatically. The owner must use the terminal to restore
+  the option to view and retry.
+
+* Expected
+
+  Agent-Question-Automation.md, native-TUI model: "the model must tolerate
+  redraws, scrolling option lists, and partial repaints" and driving
+  "re-reads the screen after each input to confirm progress".
+
+  Preserve the authoritative complete question and navigate by observed
+  option identity across settled windows, with a bounded search and explicit
+  failure if the target disappears. Do not guess relative arrow counts from
+  an old window.
+
+* Regression evidence
+
+  crates/ah-tui/tests/native_question_answer_followups.rs:
+  human_answer_rejects_an_option_scrolled_out_of_view proves the safe refusal
+  through the real recorder pipe and vt100 parser. Extend it with successive
+  screen redraws to prove navigation before changing that refusal.
