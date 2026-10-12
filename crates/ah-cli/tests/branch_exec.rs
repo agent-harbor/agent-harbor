@@ -2000,6 +2000,10 @@ fn sandbox_on_zfs_sees_a_git_dir_outside_the_launch_directory_in_the_snapshot() 
              (`just create-test-filesystems`) and the ah-fs-snapshots-daemon running."
         );
     };
+    let daemon_socket = match reachable_daemon_socket() {
+        Ok(socket) => socket,
+        Err(reason) => ci_skip_tracker::skip!(reason.as_str()),
+    };
     let mut log = FailureLog::new(SUITE, "sandbox-zfs-gitdir-outside");
     let member = workspace.join("member");
     std::fs::create_dir_all(&member)?;
@@ -2034,6 +2038,7 @@ fn sandbox_on_zfs_sees_a_git_dir_outside_the_launch_directory_in_the_snapshot() 
         ])
         .current_dir(&member)
         .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &daemon_socket)
         .output()?;
     log.output("ah sandbox --fs-snapshots zfs", &out);
     assert!(
@@ -2081,6 +2086,10 @@ fn a_sigterm_to_a_launch_in_its_own_zfs_clone_stops_the_agent_and_removes_the_cl
              (`just create-test-filesystems`) and the ah-fs-snapshots-daemon running."
         );
     };
+    let daemon_socket = match reachable_daemon_socket() {
+        Ok(socket) => socket,
+        Err(reason) => ci_skip_tracker::skip!(reason.as_str()),
+    };
     let mut log = FailureLog::new(SUITE, "sigterm-zfs-launch-cleanup");
     init_git_repo(&repo);
     let datasets_before = zfs_datasets_mentioning(&dataset)?;
@@ -2116,6 +2125,7 @@ wait"#,
         .current_dir(&repo)
         .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
         .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+        .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &daemon_socket)
         .env("AH_CLAUDE_BINARY", &agent)
         .env_remove("IN_AGENT_SHELL")
         .stdin(Stdio::null())
@@ -2165,6 +2175,29 @@ wait"#,
         "the clone the launch prepared must be removed after a SIGTERM: {leaked:?}"
     );
     Ok(())
+}
+
+/// The ah-fs-snapshots-daemon socket this test process resolves, if a daemon
+/// answers on it.
+///
+/// In dev mode the socket is scoped to the git worktree of the *current
+/// directory*. A child started inside a per-test repository would resolve a
+/// socket named after that repository, which no daemon serves, so cells that
+/// launch `ah` from such a directory pass this path in
+/// `AH_FS_SNAPSHOTS_DAEMON_SOCKET`. It is resolved from the test's own
+/// directory — the checkout the daemon was started for — exactly as the cells
+/// that run `ah` with `--cwd` resolve it.
+fn reachable_daemon_socket() -> Result<PathBuf, String> {
+    let socket = ah_domain_types::get_default_socket_path();
+    match std::os::unix::net::UnixStream::connect(&socket) {
+        Ok(_) => Ok(socket),
+        Err(error) => Err(format!(
+            "no ah-fs-snapshots-daemon is reachable at {} ({error}). Runs with OpenZFS, the \
+             test dataset provisioned (`just create-test-filesystems`) and the daemon \
+             running (`just start-ah-fs-snapshots-daemon`).",
+            socket.display()
+        )),
+    }
 }
 
 /// `$XDG_RUNTIME_DIR` as the test process sees it, so a child resolves the same
