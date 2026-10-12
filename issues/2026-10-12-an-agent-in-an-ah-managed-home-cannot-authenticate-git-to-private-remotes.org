@@ -52,6 +52,21 @@
   =sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries=
   asserts that =SSH_AUTH_SOCK= does not leak.
 
+  *The git identity is not carried either (measured 2026-10-12, same host).*
+  The two managed homes disagree, and neither is the caller's identity
+  (=Zahary Karadjov <zahary@agent-harbor.com>= in =~/.gitconfig=):
+
+  - Claude sessions commit as the identity the agent invented,
+    =zahary <zahary@agent-harbor.dev>=. Every commit of sessions =22996810=
+    and =41e7df4d= carries it, and four of them reached =agents= through
+    cherry-picks that keep the author (=d097abef2=, =96f3e01d3=,
+    =b98da1379=, =e13746a5d=).
+  - Codex session =2a2a1655= had no identity at all: its =git commit= stopped
+    with "Author identity unknown", so a finished, tested change was left
+    staged and uncommitted. Other codex sessions on the same day committed as
+    the caller's real identity, so which identity a session gets depends on
+    what an agent happened to write into its managed home earlier.
+
 * Expected
 
   Not decided by the spec. Two documents point in opposite directions:
