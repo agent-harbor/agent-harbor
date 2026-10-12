@@ -649,6 +649,19 @@ ah session diff <SESSION_ID> [PATH] [--snapshot <SNAPSHOT_ID>] [--context <N>] [
 These commands use snapshot-backed REST file and diff endpoints. The CLI prints
 server unified diffs; split and HTML renderers remain planned UI work.
 
+For local Git fallback inspection, each session records its working-tree baseline
+at launch and freezes its endpoint before terminal status publication. Repositories
+created during the session contribute all their files as additions. An unavailable
+repository is omitted with a server warning; it does not prevent inspection of the
+other repositories. Live responses may reuse a capture for up to two seconds.
+
+Concurrent in-place sessions share attribution: both include changes made during
+their overlapping interval, regardless of which session wrote them. A session
+launched during another run includes that run's in-flight work in its baseline.
+Sessions on isolated branches do not share this attribution. Per-writer attribution
+for overlapping in-place sessions remains open in
+[the tracking issue](../../issues/2026-10-12-overlapping-in-place-session-attribution.org).
+
 ### ah session timeline/time travel/branching
 
 ```text

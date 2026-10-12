@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Hand the committed fix to adversarial review; wire the integration targets into PR CI. Do not push from this fix session.
+  :next_steps: Resolve overlapping in-place attribution; review follow-up fixes and wire integration targets into PR CI. Do not push.
   :last_updated: 2026-10-12
-  :executive_summary: All four minimized regressions failed at 65cd9e60a; the fixed focused suite passed 72 tests. All four regressions failed again with the production fix reverted. Explicit Clippy and changed-file hooks passed.
+  :executive_summary: Adversarial review reopened M1. Follow-up implements per-repository failures, repository discovery, cached filtered captures, state cleanup, tenant settlement and conditional task updates. Overlapping in-place attribution remains open. Validation has 84 distinct passing tests, four caught mutations and explicit Clippy success; one socket test is environment-blocked.
   :current_milestone: M1
   :END:
 
@@ -24,17 +24,17 @@
 
 ** M1: Reconcile CLI tasks and anchor Git session inspection
    :PROPERTIES:
-   :status: completed
+   :status: in_progress
    :depends_on:
    :END:
 
 *** Deliverables
     - [X] Reconcile terminal CLI sessions into stored task status using the executor's rule and live-loop guard.
     - [X] Project terminal sessions from a stored pending task.
-    - [X] Capture per-repository launch HEADs and immutable start/end trees in the session workspace.
+    - [X] Capture per-repository launch HEADs and immutable start/end trees in Agent Harbor state.
     - [X] Exclude nested repository boundaries from parent-repository staging.
     - [X] Preserve prior dirty files, the user's index, duplicate registration, and terminal inspection.
-    - [X] Close the two reported issue files after verification.
+    - [ ] Resolve overlapping in-place session attribution (issues/2026-10-12-overlapping-in-place-session-attribution.org).
 
 *** Verification
     - test_name: pending_task_projects_terminal_sessions_without_finishing_live_loop
@@ -84,7 +84,7 @@
     Git inspection returns an explicit missing-baseline error. Per-session
     snapshots separate sequential sessions sharing a directory; overlapping
     writers in a single shared directory still share the interval's changes.
-    Start/end trees are retained by private Git refs and workspace manifests.
+    Start/end trees are retained by private Git refs and Agent Harbor state manifests.
 
     The existing symlink test now creates its malicious link after launch:
     only a link introduced during the session belongs in its changed files.
@@ -96,7 +96,7 @@
     changing its live-loop guard. No recorder protocol or path resolution is
     changed.
 
-*** Mutation Evidence
+*** Original Mutation Evidence
     After the 72-test passing run, restored the original seven production
     files while keeping the regression tests. Rebuilt after refreshing their
     modification timestamps, then ran the four-regression selection above:
@@ -107,7 +107,7 @@
     immediately afterward. An earlier timestamp-preserving restore reused
     cached fixed binaries and is excluded from the evidence.
 
-*** Lint and Hook Evidence
+*** Original Lint and Hook Evidence
     The explicit Clippy run completed successfully in 13m 48s:
     #+begin_src sh
     env -u NIX_BUILD_TOP CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --locked -p ah-rest-server -p ah-cli --lib --tests --no-deps -- -D warnings
@@ -121,3 +121,139 @@
     shell is separately recorded in
     [[file:../issues/2026-10-12-clippy-hook-reports-passed-without-running-in-nix-develop.org][the Clippy hook issue]];
     the explicit Clippy command above bypassed that skip.
+
+*** Adversarial Review Follow-up
+    M1 is reopened. Per-writer attribution for overlapping in-place sessions
+    remains open in
+    [[file:../issues/2026-10-12-overlapping-in-place-session-attribution.org][the overlap issue]].
+    The CLI specification explicitly describes shared overlap and inherited
+    in-flight baselines. Isolated branches do not share those changes.
+
+    Unavailable repositories are omitted with warnings; capture and diff errors
+    do not discard healthy members. New repositories receive an empty baseline.
+    Terminal replay preserves the first complete manifest, including membership.
+    Live responses are cached for two seconds; terminal capture bypasses the
+    cache. Temporary indexes copy the real index and preserve its timestamp,
+    retaining the stat cache and Git's racy-clean checks. Clean/process filters
+    remain enabled. Manifests and locks now live under AH_HOME/session-git and
+    are removed by session deletion.
+
+    CLI capture and status updates resolve the session's tenant. Parent task
+    settlement compares the observed status atomically before updating it.
+    Recorder publication uses SessionStore::update_session and its capture
+    hooks without adding a duplicate terminal event.
+
+*** Follow-up Verification Commands
+    Initial focused draft: 73 tests passed (including tenant capture).
+    Log: /tmp/ah-review-tests.log.
+
+    Expanded final-source selection:
+    #+begin_src sh
+    just test-rust-package-focused ah-rest-server -p ah-cli -p ah-local-db --lib --test session_report --test complete_rest_m11_session_files '-E "test(handlers::tasks::tests) | test(run_sessions::tests) | test(detach::tests) | test(a_task_) | test(test_cli_launch_terminal_task_status) | binary(complete_rest_m11_session_files) | test(session_git::tests) | test(task_status_compare_and_set) | test(legacy_terminal_event) | test(rest_executor_publishes_terminal_status_before_prompt_subscriber_teardown) | test(truncated_recorder_stream) | test(terminal_status_persistence_failure)"'
+    #+end_src
+    Log: /tmp/ah-review-expanded.log. 85 tests ran: 77 passed and 8 failed.
+    Seven new Git tests initially failed at fixture initialization because the
+    capture command wrapper sets GIT_WORK_TREE, which =git init= rejects. The
+    fixture now removes that variable for initialization only; production Git
+    commands keep their worktree isolation. Focused rerun: 10 passed, 0 failed (/tmp/ah-review-boundaries.log).
+
+    The remaining existing test,
+    =rest_executor_publishes_terminal_status_before_prompt_subscriber_teardown=,
+    failed before publication in =ensure_task_manager_listener=. An isolated
+    backtrace run reproduced it (1 run, 1 failed): this execution environment
+    reports / as uid 65534, while the scoped Unix socket validator requires
+    every ancestor to be root-owned or owned by the effective uid (1003).
+    It fails closed through /dev/null, and bind returns ENOTDIR. The security
+    check is unchanged. Log: /tmp/ah-review-recorder-failure.log.
+
+    Tenant capture, task compare-and-set, and the expanded legacy recorder
+    test (frozen content, one terminal event, state deletion) passed.
+
+    =just lint-specs= ran and failed on two pre-existing MD049 emphasis errors
+    at specs/Glossary.md:464. The changed session spec passed the changed-file
+    Markdown hook. Log: /tmp/ah-review-specs.log.
+
+    =git fetch origin= failed: HTTPS credentials were unavailable
+    ("could not read Username for 'https://github.com'"). The cached
+    origin/agents is 65cd9e60a. No push is authorized for this follow-up.
+
+*** Follow-up Regression Tests
+    - test_name: session_git_removed_member_preserves_other_diffs
+      description: Removed members do not break live or frozen inspection; terminal replay excludes later repositories.
+      status: passing
+    - test_name: session_git_bad_member_does_not_block_start
+      description: An escaped symlinked member cannot abort launch baselines for healthy members.
+      status: passing
+    - test_name: session_git_missing_member_metadata_does_not_capture_parent
+      description: Removing member Git metadata never redirects capture into a parent repository.
+      status: passing
+    - test_name: session_git_new_nested_repository_is_all_added
+      description: Newly created repositories contribute their files as additions in live and terminal diffs.
+      status: passing
+    - test_name: session_git_overlapping_in_place_sessions_share_attribution
+      description: Pins the documented overlap limitation and inherited in-flight baseline.
+      status: passing
+    - test_name: session_git_live_cache_and_state_cleanup
+      description: Live captures are throttled, terminal capture is fresh, and state deletion removes manifests and locks.
+      status: passing
+    - test_name: session_git_respects_clean_filters_and_preserves_index
+      description: A real clean filter stores its output, while the user's index remains byte-identical.
+      status: passing
+    - test_name: terminal_capture_uses_session_tenant
+      description: Non-default tenant settlement freezes the endpoint and updates the correct row.
+      status: passing
+    - test_name: task_status_compare_and_set_preserves_intervening_terminal_status
+      description: A stale reconciler cannot overwrite an intervening terminal task status.
+      status: passing
+    - test_name: legacy_terminal_event_publishes_status_without_ack_or_duplicate_event
+      description: Recorder publication uses capture hooks, freezes content, avoids duplicate terminal events, and cleans state on deletion.
+      status: passing
+
+    Focused corrected-fixture command (10 passed, 0 failed):
+    #+begin_src sh
+    just test-rust-package-focused ah-rest-server --lib '-E "test(session_git::tests) | test(legacy_terminal_event) | test(truncated_recorder_stream) | test(terminal_status_persistence_failure)"'
+    #+end_src
+    Together with the expanded run, 84 distinct selected tests have passed.
+    The separate socket-ownership test remains blocked in this environment.
+
+*** Follow-up Mutation Evidence
+    Four independent production mutations were compiled together; assertions
+    were unchanged. The focused run compiled successfully and failed all four
+    tests for their intended behavior, not for compilation or setup failures.
+    Command (exit 100):
+    #+begin_src sh
+    just test-rust-package-focused ah-rest-server --lib '-E "test(session_git_removed_member) | test(session_git_bad_member) | test(session_git_new_nested) | test(session_git_overlapping)"'
+    #+end_src
+    Log: /tmp/ah-review-mutants.log.
+
+    - Removed-member mutation: propagate capture errors with =?= in refresh.
+      =session_git_removed_member_preserves_other_diffs= failed with ENOENT.
+    - Bad-member mutation: remove the discovery containment filter.
+      =session_git_bad_member_does_not_block_start= failed with prefix not found.
+    - New-member mutation: replace rediscovery with an empty iterator.
+      =session_git_new_nested_repository_is_all_added= failed because the new
+      repository's file was absent from the added-files list.
+    - Concurrent-baseline mutation: use committed HEAD instead of the launch
+      worktree tree. =session_git_overlapping_in_place_sessions_share_attribution=
+      failed because the second session incorrectly included =before_second=.
+      This proves the documented inherited-baseline behavior, not per-writer
+      attribution; the overlap issue remains open.
+
+    A shell EXIT trap restored the production source. SHA-256 checks of all
+    five changed Rust files matched their pre-mutation contents.
+
+*** Follow-up Lint Evidence
+    Explicit Clippy passed (exit 0), with the hook's NIX_BUILD_TOP skip removed:
+    #+begin_src sh
+    ./scripts/nix-env.sh -c 'export AH_HOME=$(mktemp -d /tmp/ah-review-clippy-final.XXXXXX); env -u NIX_BUILD_TOP CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --locked -p ah-local-db -p ah-rest-server -p ah-cli --lib --tests --no-deps -- -D warnings'
+    #+end_src
+    Log: /tmp/ah-review-clippy-final.log. The earlier Clippy invocation found
+    a disallowed eprintln in the new test fixture; it was replaced with the
+    repository's failure-only persistent-log reporting convention. No lint
+    suppression was added. Cargo also reported the existing sqlx-postgres
+    future incompatibility warning.
+
+    Restored-source boundary run: 10 tests passed, 0 failed (exit 0), using
+    the focused corrected-fixture command above. Log: /tmp/ah-review-restored.log.
+    The restored run includes all four mutation-sensitive tests, plus metadata
+    loss, live cache/state cleanup, clean filters, and recorder failure paths.

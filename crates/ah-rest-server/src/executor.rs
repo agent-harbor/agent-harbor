@@ -50,7 +50,7 @@ use ah_local_db::starting_point_selection::{
 };
 use ah_local_db::{
     Database, SessionRecord, SessionStore as DbSessionStore, StartingPointRecord,
-    StartingPointStore, TaskId, TaskStore, TenantContext, TenantId, UpdateTaskParams,
+    StartingPointStore, TaskId, TaskStore, TenantContext, TenantId,
 };
 use ah_repo::VcsRepo;
 use ah_rest_api_contract::{
@@ -845,15 +845,7 @@ pub async fn reconcile_parent_task_after_session_terminal(
         }
     }
 
-    task_store
-        .update(
-            &task_id,
-            &UpdateTaskParams {
-                status: Some(final_status.to_string()),
-                workspace_path: None,
-            },
-        )
-        .await?;
+    task_store.compare_and_set_status(&task_id, &task.status, final_status).await?;
     Ok(())
 }
 
@@ -6986,23 +6978,10 @@ async fn publish_terminal_recorder_status(
         return Ok(());
     }
 
-    // The recorder event was already appended above. Use the durable status-only
-    // update so changing the lifecycle projection does not synthesize a second
-    // terminal history event through SessionStore::update_session.
-    let pool = session_store.session_delivery_pool().ok_or_else(|| {
-        anyhow::anyhow!("terminal recorder status requires a durable session store")
-    })?;
-    let tenant = match session.session.org_id.as_deref() {
-        Some(org_id) => TenantContext::new(
-            TenantId::new(org_id)
-                .map_err(|error| anyhow::anyhow!("invalid terminal session tenant: {error}"))?,
-        ),
-        None => TenantContext::default(),
-    };
-    let ended_at = chrono::Utc::now().to_rfc3339();
-    DbSessionStore::new(&pool, &tenant)
-        .update_status(session_id, &status.to_string(), Some(&ended_at))
-        .await?;
+    let mut session = session;
+    session.session.status = status.clone();
+    session.session.ended_at = Some(chrono::Utc::now());
+    session_store.update_session(session_id, &session).await?;
 
     let refreshed = session_store
         .get_session(session_id)
@@ -12203,7 +12182,7 @@ mod tests {
             task_store
                 .update(
                     &TaskId(task_id.clone()),
-                    &UpdateTaskParams {
+                    &ah_local_db::UpdateTaskParams {
                         status: Some(task_status.to_string()),
                         workspace_path: None,
                     },
@@ -14277,8 +14256,22 @@ mod tests {
         let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let session_id = store.create_session(&make_request()).await?.pop().unwrap();
         let mut session = store.get_session(&session_id).await?.unwrap();
+        let workspace = tempfile::tempdir()?;
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace.path())
+            .args(["init", "-q"])
+            .output()?;
+        writeln!(log.file, "git init: {git:?}")?;
+        assert!(git.status.success());
+        session.session.workspace.mount_path = workspace.path().to_string_lossy().into_owned();
+        session.session.workspace.host = None;
+        session.session.workspace.snapshot_provider = "git".into();
+        session.session.base_snapshot = None;
         session.session.status = SessionStatus::Running;
         store.update_session(&session_id, &session).await?;
+
+        std::fs::write(workspace.path().join("recorded"), "recorder change\n")?;
 
         let (mut client, server) = tokio::io::duplex(1024);
         let handler = tokio::spawn(handle_recorder_connection(
@@ -14335,6 +14328,19 @@ mod tests {
         );
         assert_eq!(session.session.status, SessionStatus::Completed);
         assert_eq!(terminal_events, 1);
+        let inspection =
+            crate::session_git::load(workspace.path(), &session_id)?.expect("recorded launch");
+        assert_eq!(
+            inspection.diff(workspace.path(), true)?.files[0].path,
+            "recorded"
+        );
+        std::fs::write(workspace.path().join("recorded"), "later writer\n")?;
+        assert_eq!(
+            inspection.terminal_content("recorded")?.unwrap(),
+            b"recorder change\n"
+        );
+        store.delete_session(&session_id).await?;
+        assert!(crate::session_git::load(workspace.path(), &session_id)?.is_none());
         result_log.complete();
         Ok(())
     }

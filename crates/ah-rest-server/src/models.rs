@@ -3258,6 +3258,9 @@ impl SessionStore for DatabaseSessionStore {
         // Every persisted write is a mutation, so stamp `updated_at` here: this
         // is the single choke point that all status transitions, workspace
         // metadata edits and executor progress updates funnel through.
+        if self.deleted_sessions.read().await.contains(session_id) {
+            return Ok(());
+        }
         crate::session_git::record_session(&session.session).await;
         let mut stamped = session.clone();
         stamped.touch();
@@ -3360,16 +3363,24 @@ impl SessionStore for DatabaseSessionStore {
             session_store.update(&record).await?;
         }
 
-        // If status changed, emit event
+        // Recorder publication has already persisted its terminal event. Use
+        // the same lifecycle hooks without synthesizing a duplicate event.
         if previous_status
             .as_ref()
             .is_some_and(|previous| previous != &session.session.status)
         {
-            let evt = SessionEvent::status(
-                session.session.status.clone(),
-                Utc::now().timestamp_millis() as u64,
-            );
-            self.push_event(session_id, evt).await?;
+            let events = self.get_session_events(session_id).await?;
+            let last_status = events.iter().rev().find_map(|event| match event {
+                SessionEvent::Status(event) => Some(&event.status),
+                _ => None,
+            });
+            if last_status != Some(&session.session.status) {
+                let evt = SessionEvent::status(
+                    session.session.status.clone(),
+                    Utc::now().timestamp_millis() as u64,
+                );
+                self.push_event(session_id, evt).await?;
+            }
         }
 
         Ok(())
@@ -3397,6 +3408,7 @@ impl SessionStore for DatabaseSessionStore {
             .await?;
         let session_store = self.db_session_store(&tenant);
         session_store.delete(session_id).await?;
+        crate::session_git::remove(session_id)?;
         Ok(())
     }
 

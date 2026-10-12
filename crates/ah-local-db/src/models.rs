@@ -531,6 +531,31 @@ impl<'a> TaskStore<'a> {
         Ok(updated)
     }
 
+    /// Settle only the status observed by the reconciler. An intervening
+    /// operator/driver transition wins over this stale computation.
+    pub async fn compare_and_set_status(
+        &self,
+        id: &TaskId,
+        expected: &str,
+        status: &str,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status = ?",
+        );
+        let result = sqlx::query(&sql)
+            .bind(status)
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(&id.0)
+            .bind(self.tenant.org_id().as_str())
+            .bind(expected)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// List tasks with optional filtering.
     ///
     /// Only returns tasks belonging to the current tenant.
@@ -6240,6 +6265,21 @@ mod tests {
             })
             .await
             .expect("Failed to insert test task");
+    }
+
+    #[tokio::test]
+    async fn task_status_compare_and_set_preserves_intervening_terminal_status() {
+        let mut log = TestLog::new("task-status-compare-and-set");
+        let db = Database::open_in_memory().await.unwrap();
+        insert_test_task(&db, "cas").await;
+        let tenant = TenantContext::default();
+        let store = TaskStore::new(db.pool(), &tenant);
+        let id = TaskId("cas".into());
+        let observed = store.get(&id).await.unwrap().unwrap().status;
+        assert!(store.compare_and_set_status(&id, &observed, "failed").await.unwrap());
+        assert!(!store.compare_and_set_status(&id, &observed, "completed").await.unwrap());
+        assert_eq!(store.get(&id).await.unwrap().unwrap().status, "failed");
+        log.record("stale terminal reconciliation did not overwrite operator outcome");
     }
 
     #[tokio::test]
