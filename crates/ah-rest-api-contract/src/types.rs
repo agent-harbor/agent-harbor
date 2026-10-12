@@ -1586,6 +1586,12 @@ pub struct ResourceLimits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct WorkspaceConfig {
+    /// The enrolled workspace the task runs for: its `ws_<ULID>` catalog
+    /// identity, which must name a workspace of the caller's team. Recorded
+    /// on the task and its sessions, so session configuration resolution
+    /// merges that workspace's DB workspace layer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     #[serde(rename = "snapshotPreference", default)]
     pub snapshot_preference: Vec<String>,
 }
@@ -6188,6 +6194,67 @@ pub struct EnrollWorkspaceRequest {
     pub revision: Option<String>,
 }
 
+/// One named fragment of a database configuration layer
+/// (`specs/Configuration.md` "Named fragments").
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigurationFragment {
+    /// The owning subsystem's fragment name (e.g. `extras`).
+    pub fragment_name: String,
+    /// The fragment's configuration document.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    pub document: serde_json::Value,
+    /// The fragment's non-overridable pins: dotted key paths.
+    #[serde(default)]
+    pub enforced: Vec<String>,
+}
+
+/// `GET /api/v1/workspaces/{id}/configuration`: a workspace of the caller's
+/// team and its **DB workspace configuration layer**, which a client merges at
+/// the DB workspace scope (`specs/Configuration.md` "Merge integration").
+///
+/// The catalog entry rides along so a client that resolves configuration
+/// against this server also learns whether the workspace is still enrolled,
+/// at which revision: a revocation made from another machine then reaches the
+/// next resolution, not only the next `ah workspace show`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceConfiguration {
+    /// The workspace, as `GET /api/v1/workspaces/{id}` answers it.
+    pub workspace: Workspace,
+    /// The fragments of its DB workspace layer, keyed by its identity.
+    pub fragments: Vec<ConfigurationFragment>,
+}
+
+/// `GET /api/v1/sessions/{id}/configuration`: the database configuration a
+/// session resolves — its organization's layer, its team's and its
+/// workspace's, merged at their precedence positions — with each key's
+/// origin. This is the resolution the server's own session consumers (the
+/// Extensions materialized at launch) read.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionConfiguration {
+    pub session_id: String,
+    /// The session's team, whose DB team layer applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    /// The session's workspace identity, whose DB workspace layer applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    /// The merged configuration document.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Object))]
+    pub document: serde_json::Value,
+    /// For each dotted key, the scope whose value won: `db-org`, `db-team` or
+    /// `db-workspace`.
+    pub origins: std::collections::BTreeMap<String, String>,
+    /// For each dotted key a database fragment set, the fragment's name.
+    #[serde(default)]
+    pub fragments: std::collections::BTreeMap<String, String>,
+}
+
 /// Session info response
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -7074,9 +7141,9 @@ pub struct ExtraEnablementEntry {
 pub struct ExtraDefaultsResponse {
     /// The scope that was read.
     pub scope: ExtraOptionsScope,
-    /// The workspace id, when the scope is `workspace`.
+    /// The workspace identity (`ws_<ULID>`), when the scope is `workspace`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<i64>,
+    pub workspace_id: Option<String>,
     /// The repo id, when the scope is `repo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_id: Option<i64>,
@@ -7098,9 +7165,9 @@ pub struct ExtraDefaultsResponse {
 pub struct SetExtraDefaultsRequest {
     /// The scope the edit lands in.
     pub scope: ExtraOptionsScope,
-    /// The workspace id, when the scope is `workspace`.
+    /// The workspace identity (`ws_<ULID>`), when the scope is `workspace`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<i64>,
+    pub workspace_id: Option<String>,
     /// The repo id, when the scope is `repo`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_id: Option<i64>,

@@ -1,0 +1,425 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The **DB workspace configuration layer** of client-side resolution
+//! (`specs/Configuration.md` §"Database Configuration Source" → "Merge
+//! integration"; `specs/Workspace-Repositories.md` §"Configuration source and
+//! precedence"; campaign milestone WA1).
+//!
+//! An enrolled workspace's DB workspace layer is keyed by its `ws_<ULID>`
+//! identity — never by the catalog's internal integer id or by a path — and
+//! merges at [`Scope::DbWorkspace`]: above the User scope and the workspace
+//! file, below the repository scopes. It is the whole configuration of a
+//! `db-only` source, which has no workspace file.
+//!
+//! # Where the layer comes from
+//!
+//! Exactly one place, the server sessions of this resolution would run on:
+//!
+//! - **No server configured** (the local, single-user deployment): this
+//!   machine's database, which the local server shares.
+//! - **A server the invoking user named** (`--api-base-url`,
+//!   `AH_REMOTE_SERVER`, the user's configuration, or a workspace file at its
+//!   enrolled revision): that server, through
+//!   `GET /api/v1/workspaces/{id}/configuration`. Its answer also carries the
+//!   catalog entry, and this machine's enrollment record is brought in line
+//!   with it before the workspace file's trust is decided — so an unenrollment
+//!   made from another machine reaches this one at its next resolution.
+//! - **A server named only by the checkout's own configuration**: not asked,
+//!   and no layer is merged. A DB layer carries the configured trust tier, and
+//!   the server answering for it could vouch for any revision (the rule
+//!   `ah workspace enroll`, `register`, `unenroll` and `show` follow).
+//!
+//! A provisional identity is not registered with any server, so its layer is
+//! the local database's even when a server is configured. A layer that cannot
+//! be read is reported (once per process) and contributes nothing.
+//!
+//! The selection runs after a first resolution without any DB workspace layer,
+//! because which server applies is itself configuration.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use ah_core::workspace::WorkspaceIdKind;
+use ah_local_db::{ConfigFragmentsStore, DEFAULT_TENANT_ID, Database, FragmentScope};
+use ah_rest_api_contract::WorkspaceConfiguration;
+use anyhow::{Context as _, Result};
+use config_core::{InjectedLayer, Scope};
+
+use crate::config::{ConfigResult, WorkspaceResolution};
+use crate::rest_cli::{RestTargetArgs, TargetEndpoint, resolve_target_endpoint};
+use crate::workspace_enrollment as enrollment;
+
+/// How long a server may take to answer for the layer. Configuration is
+/// resolved at the start of every `ah` command, so a server that does not
+/// answer at all (a dropped connection rather than a refused one) costs every
+/// command in an enrolled workspace this long. A read that times out merges
+/// nothing and leaves this machine's enrollment record as it was, which is the
+/// same outcome as an unreachable server; the bound keeps that outcome cheap
+/// while leaving a healthy server, which answers this small read in
+/// milliseconds, ample room.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Where a resolution's DB workspace layer came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbLayerSource {
+    /// This machine's database.
+    LocalDatabase(PathBuf),
+    /// A server, by base URL.
+    Server(String),
+}
+
+/// What came of reading the layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DbLayerOutcome {
+    /// Read; the names of the fragments merged (none is a valid answer).
+    Loaded(Vec<String>),
+    /// Deliberately not read, and why.
+    NotRead(String),
+    /// Could not be read, and why. Nothing was merged.
+    Failed(String),
+}
+
+/// A resolution's DB workspace layer, for `ah config --explain` and
+/// `ah workspace show`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbWorkspaceLayer {
+    /// The workspace identity the layer is keyed by.
+    pub workspace_id: String,
+    pub source: DbLayerSource,
+    pub outcome: DbLayerOutcome,
+}
+
+impl DbWorkspaceLayer {
+    /// Where the layer came from, as the layer listing names a location.
+    pub fn origin(&self) -> String {
+        match &self.source {
+            DbLayerSource::LocalDatabase(path) => {
+                format!(
+                    "local database {} (workspace {})",
+                    path.display(),
+                    self.workspace_id
+                )
+            }
+            DbLayerSource::Server(url) => format!("server {url} (workspace {})", self.workspace_id),
+        }
+    }
+
+    /// One line: where it came from and what came of it.
+    pub fn describe(&self) -> String {
+        let outcome = match &self.outcome {
+            DbLayerOutcome::Loaded(fragments) if fragments.is_empty() => {
+                "loaded (no fragments)".to_string()
+            }
+            DbLayerOutcome::Loaded(fragments) => format!("loaded ({})", fragments.join(", ")),
+            DbLayerOutcome::NotRead(reason) => format!("NOT READ — {reason}"),
+            DbLayerOutcome::Failed(reason) => format!("NOT LOADED — {reason}"),
+        };
+        format!("{} {outcome}", self.origin())
+    }
+}
+
+/// The DB workspace layer a resolution merges.
+pub(crate) struct Selection {
+    pub layer: DbWorkspaceLayer,
+    /// The layers to merge at [`Scope::DbWorkspace`], one per fragment.
+    pub injected: Vec<InjectedLayer>,
+    /// The workspace, re-resolved when this machine's enrollment record changed
+    /// (so the workspace file's trust follows the server's answer).
+    pub workspace: Option<WorkspaceResolution>,
+}
+
+/// Select the DB workspace layer for `first`, a resolution without one.
+/// `None` when the workspace has no enrolled identity: the DB workspace scope
+/// is keyed by identity, so an unenrolled workspace has no such layer.
+pub(crate) fn select(first: &ConfigResult) -> Option<Selection> {
+    let resolution = first.workspace.as_ref()?;
+    let workspace = &resolution.workspace;
+    if workspace.id_kind != WorkspaceIdKind::Enrolled {
+        return None;
+    }
+    let uid = workspace.id.clone();
+    let provisional = workspace.config.as_ref().is_some_and(|config| config.provisional);
+    let target = RestTargetArgs::default();
+    let server = match resolve_target_endpoint(&target, &first.config) {
+        TargetEndpoint::LocalDaemon => None,
+        TargetEndpoint::DirectRemote(url) | TargetEndpoint::Configured(url) => Some(url),
+    };
+    let Some(server) = server.filter(|_| !provisional) else {
+        return Some(from_local_database(&uid));
+    };
+    if let Some(scope) =
+        enrollment::checkout_named_server(&target, &first.config, &first.provenance)
+    {
+        return Some(Selection {
+            layer: DbWorkspaceLayer {
+                workspace_id: uid,
+                source: DbLayerSource::Server(server),
+                outcome: DbLayerOutcome::NotRead(format!(
+                    "the server is named by the checkout's own configuration ({scope} scope), \
+                     which could vouch for any revision; name it yourself (--api-base-url, \
+                     AH_REMOTE_SERVER or your user configuration)"
+                )),
+            },
+            injected: Vec::new(),
+            workspace: None,
+        });
+    }
+    Some(from_server(
+        first,
+        &target,
+        &server,
+        &resolution.workspace.root,
+        &uid,
+    ))
+}
+
+/// The layer from this machine's database.
+fn from_local_database(uid: &str) -> Selection {
+    let path = Database::default_daemon_path().unwrap_or_default();
+    let read = run_blocking({
+        let uid = uid.to_string();
+        move || async move { local_fragments(&uid).await }
+    });
+    let (outcome, injected) = match read {
+        Ok(fragments) => (
+            DbLayerOutcome::Loaded(fragments.iter().map(|f| f.0.clone()).collect()),
+            injected_layers(fragments),
+        ),
+        Err(error) => {
+            warn_once(&format!(
+                "warning: the DB workspace layer of workspace {uid} could not be read from the \
+                 local database: {error}"
+            ));
+            (DbLayerOutcome::Failed(error), Vec::new())
+        }
+    };
+    Selection {
+        layer: DbWorkspaceLayer {
+            workspace_id: uid.to_string(),
+            source: DbLayerSource::LocalDatabase(path),
+            outcome,
+        },
+        injected,
+        workspace: None,
+    }
+}
+
+/// A fragment as merged: its name, document and pins.
+type Fragment = (String, serde_json::Value, Vec<String>);
+
+/// The workspace-scope fragments of `uid` in this machine's database. A
+/// machine without a database has none, and reading never creates one.
+async fn local_fragments(uid: &str) -> Result<Vec<Fragment>> {
+    let path = Database::default_daemon_path().context("locate the local database")?;
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let db = Database::open_sqlite_path(&path, &Default::default())
+        .await
+        .with_context(|| format!("open the local database {}", path.display()))?;
+    let fragments = ConfigFragmentsStore::for_database(&db)
+        .list_fragments(DEFAULT_TENANT_ID, FragmentScope::Workspace, uid)
+        .await?;
+    Ok(fragments
+        .into_iter()
+        .map(|fragment| (fragment.fragment_name, fragment.document, fragment.enforced))
+        .collect())
+}
+
+/// The layer from a server the user named, refreshing this machine's
+/// enrollment record from the same answer.
+fn from_server(
+    first: &ConfigResult,
+    target: &RestTargetArgs,
+    server: &str,
+    root: &Path,
+    uid: &str,
+) -> Selection {
+    let answer = fetch_cached(first, target, server, uid);
+    let layer = |outcome| DbWorkspaceLayer {
+        workspace_id: uid.to_string(),
+        source: DbLayerSource::Server(server.to_string()),
+        outcome,
+    };
+    match answer {
+        Ok(Some(configuration)) => {
+            let changed = run_blocking({
+                let uid = uid.to_string();
+                let entry = configuration.workspace.clone();
+                move || async move { sync_record(&uid, &entry).await }
+            });
+            let changed = match changed {
+                Ok(changed) => changed,
+                Err(error) => {
+                    warn_once(&format!(
+                        "warning: this machine's enrollment record of workspace {uid} could not \
+                         be brought in line with {server}: {error}"
+                    ));
+                    false
+                }
+            };
+            let fragments: Vec<Fragment> = configuration
+                .fragments
+                .into_iter()
+                .map(|f| (f.fragment_name, f.document, f.enforced))
+                .collect();
+            let names = fragments.iter().map(|f| f.0.clone()).collect();
+            Selection {
+                layer: layer(DbLayerOutcome::Loaded(names)),
+                injected: injected_layers(fragments),
+                workspace: changed.then(|| WorkspaceResolution::detect(root)).flatten(),
+            }
+        }
+        Ok(None) => {
+            // The server has no such workspace for the caller's team: deleted,
+            // never registered there, or another team's. Nothing it vouched
+            // for stays trusted here.
+            let revoked = run_blocking({
+                let uid = uid.to_string();
+                move || async move {
+                    enrollment::revoke_local_enrollment(&uid, &enrollment::local_principal()).await
+                }
+            })
+            .unwrap_or(false);
+            Selection {
+                layer: layer(DbLayerOutcome::Failed(format!(
+                    "{server} has no workspace {uid} for your team"
+                ))),
+                injected: Vec::new(),
+                workspace: revoked.then(|| WorkspaceResolution::detect(root)).flatten(),
+            }
+        }
+        Err(error) => {
+            warn_once(&format!(
+                "warning: the DB workspace layer of workspace {uid} could not be read from \
+                 {server}: {error}"
+            ));
+            Selection {
+                layer: layer(DbLayerOutcome::Failed(error)),
+                injected: Vec::new(),
+                workspace: None,
+            }
+        }
+    }
+}
+
+/// Bring this machine's record of `uid` in line with the server's `entry`.
+/// Returns whether it changed. A record that already agrees is not rewritten,
+/// so resolving configuration does not write on every invocation.
+async fn sync_record(uid: &str, entry: &ah_rest_api_contract::Workspace) -> Result<bool> {
+    let record = enrollment::local_record(uid).await?;
+    if enrollment::record_matches_entry(record.as_ref(), entry) {
+        return Ok(false);
+    }
+    enrollment::refresh_from_server_entry(uid, entry, &enrollment::local_principal()).await?;
+    Ok(true)
+}
+
+/// The server's answer for `uid`: `Ok(None)` when it has no such workspace for
+/// the caller's team. One request per server and workspace per process, so the
+/// several resolutions one command performs agree.
+fn fetch_cached(
+    first: &ConfigResult,
+    target: &RestTargetArgs,
+    server: &str,
+    uid: &str,
+) -> std::result::Result<Option<WorkspaceConfiguration>, String> {
+    type Cache = Vec<(
+        (String, String),
+        std::result::Result<Option<WorkspaceConfiguration>, String>,
+    )>;
+    static CACHE: Mutex<Cache> = Mutex::new(Vec::new());
+    let key = (server.to_string(), uid.to_string());
+    if let Some((_, answer)) = lock(&CACHE).iter().find(|(cached, _)| *cached == key) {
+        return answer.clone();
+    }
+    let answer =
+        match target.client(&first.config) {
+            Ok(client) => run_blocking({
+                let uid = uid.to_string();
+                move || async move {
+                    match tokio::time::timeout(
+                        FETCH_TIMEOUT,
+                        client.rest_client().get_workspace_configuration(&uid),
+                    )
+                    .await
+                    {
+                        Err(_) => Err(anyhow::anyhow!(
+                            "no answer within {} seconds",
+                            FETCH_TIMEOUT.as_secs()
+                        )),
+                        Ok(Ok(configuration)) => Ok(Some(configuration)),
+                        Ok(Err(ah_rest_client::RestClientError::ServerError {
+                            status, ..
+                        })) if status == reqwest::StatusCode::NOT_FOUND => Ok(None),
+                        Ok(Err(error)) => Err(anyhow::Error::new(error)),
+                    }
+                }
+            }),
+            Err(error) => Err(format!("{error:#}")),
+        };
+    lock(&CACHE).push((key, answer.clone()));
+    answer
+}
+
+/// One [`InjectedLayer`] per fragment, so `--explain` names the owning one.
+fn injected_layers(fragments: Vec<Fragment>) -> Vec<InjectedLayer> {
+    fragments
+        .into_iter()
+        .map(|(name, document, enforced)| {
+            InjectedLayer::with_fragment_and_pins(Scope::DbWorkspace, document, name, enforced)
+        })
+        .collect()
+}
+
+/// Run `make()`'s future to completion on a short-lived thread with its own
+/// runtime: configuration resolution is synchronous and may itself run inside
+/// a runtime. The error is rendered, because it is reported, not handled.
+fn run_blocking<T, F, Fut>(make: F) -> std::result::Result<T, String>
+where
+    T: Send,
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    std::thread::scope(|scope| {
+        scope
+            .spawn(move || -> Result<T> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("build a runtime to read the DB workspace layer")?;
+                runtime.block_on(make())
+            })
+            .join()
+    })
+    .map_err(|_| "the reader panicked".to_string())?
+    .map_err(|error| format!("{error:#}"))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Report `message` once per process. Standard error, because configuration is
+/// resolved before logging exists.
+fn warn_once(message: &str) {
+    use std::io::Write as _;
+    static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let fresh = {
+        let mut reported = lock(&REPORTED);
+        if reported.iter().any(|seen| seen == message) {
+            false
+        } else {
+            reported.push(message.to_string());
+            true
+        }
+    };
+    if fresh {
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    }
+}

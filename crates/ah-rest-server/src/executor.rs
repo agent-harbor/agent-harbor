@@ -3386,6 +3386,31 @@ impl TaskExecutor {
             .org_id
             .clone()
             .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        // The session's own configuration scopes (WA1): its team's and its
+        // workspace's DB layers apply on top of the organization's. An
+        // unreadable scope falls back to the organization alone, logged —
+        // this path is best-effort as a whole.
+        let scope = match crate::config::session_config_scope(&self.db, &org_id, session_id).await {
+            Ok(Some(scope)) => scope,
+            Ok(None) => ah_local_db::SessionConfigScope {
+                org_id: org_id.clone(),
+                team_id: None,
+                workspace_uid: None,
+            },
+            Err(error) => {
+                warn!(
+                    session_id = %session_id,
+                    error = %error,
+                    "could not read the session's configuration scope; resolving the \
+                     organization's layer only"
+                );
+                ah_local_db::SessionConfigScope {
+                    org_id: org_id.clone(),
+                    team_id: None,
+                    workspace_uid: None,
+                }
+            }
+        };
         let agent = internal_session.session.agent.agent.software;
         let version = agent.extra_translation_capability().verified_version.to_string();
         let store = ah_extras::store::DirExtraStore::new(ah_extras::store::extras_store_roots());
@@ -3401,7 +3426,7 @@ impl TaskExecutor {
         // where the daemon-synced team vault lives. See `SecretRefResolver`.
         match crate::extras_consume::consume_task_extras(
             &self.db,
-            &org_id,
+            &scope,
             request,
             &store,
             agent,

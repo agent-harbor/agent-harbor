@@ -11,10 +11,11 @@
 Commands for managing [Workspaces](../Workspaces.md). Workspaces are typically auto-detected, but these commands allow explicit management.
 
 Commands that reach the workspace catalog (`list`, `show`, `enroll`,
-`register`, `unenroll`) use the server when one is configured and this
-machine's local catalog otherwise. `enroll`, `register` and `unenroll` refuse a
-server named only by the checkout's own configuration (its repository scopes),
-which could vouch for any revision. They accept the common REST target options:
+`register`, `unenroll`, `delete`) use the server when one is configured and this
+machine's local catalog otherwise. `enroll`, `register`, `unenroll` and `delete`
+refuse a server named only by the checkout's own configuration (its repository
+scopes), which could vouch for any revision. They accept the common REST target
+options:
 
 ```text
   --remote-server <URL>      Server to use (default: the `remote-server` setting,
@@ -50,6 +51,7 @@ DESCRIPTION
   repository, revision, path, and the workspace file's load outcome and
   trust tier), the enrollment (state, accepted source and revision, who
   enrolled or revoked it and when), unread legacy .ah/config.toml files,
+  the DB workspace layer (where it came from, and the fragments merged),
   repos and memory files. With a server configured and a registered
   identity, this machine's enrollment record is first refreshed from the
   server, so a revocation made elsewhere takes effect here. A server named
@@ -149,15 +151,45 @@ OPTIONS
   --name <NAME>              Friendly name for the workspace
 ```
 
-### ah workspace delete (planned)
+### ah workspace delete
 
 ```text
-ah workspace delete [--clean]
+ah workspace delete [PATH] [OPTIONS]
 
 DESCRIPTION
-  Planned with the catalog's delete endpoint (campaign WA1): remove a
-  registered workspace from the server's catalog and this machine's record
-  of it; --clean also removes .ah/ and .ah-workspace. Not yet available.
+  Delete the workspace from the server's catalog (DELETE
+  /api/v1/workspaces/{id}; needs workspace-administration permission, and
+  the server emits a workspace-deleted event) and this machine's record of
+  it. A provisional identity was never registered, so only this machine's
+  record is deleted. Tasks and sessions that referenced the workspace
+  remain. No file on disk is touched unless --clean is given.
+
+OPTIONS
+  --clean                    Also remove the workspace's .ah/ directory and
+                             its .ah-workspace marker
+```
+
+### ah workspace migrate
+
+```text
+ah workspace migrate [OPTIONS]
+
+DESCRIPTION
+  Reconcile the workspace references stored in this machine's database with
+  workspace identities: paths (tasks, sessions, manager channels, scheduled
+  task payloads) map to the identity of the enrolled workspace detected at
+  the path; sessions' integer workspace ids map through the catalog; free-form
+  names (chat bindings, chat RBAC mappings, delegated agents) map by an exact
+  identity, or by an exact name within the owning team; DB workspace
+  configuration keys that are integer ids move to the identity. Unresolvable
+  and ambiguous references, and rows whose references disagree, are reported
+  and never written; no workspace is created. Rows keep their original
+  values: the identity is recorded in their workspace_uid column.
+
+OPTIONS
+  --dry-run                  Print the full mapping and conflict report;
+                             write nothing
+  --format <text|json>       Report format (default: text)
 ```
 
 ### ah workspace delta apply

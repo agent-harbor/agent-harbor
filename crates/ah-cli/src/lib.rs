@@ -123,7 +123,9 @@ pub mod vm;
 pub mod voice;
 pub mod webui;
 pub mod workspace_cmd;
+pub mod workspace_db_layer;
 pub mod workspace_enrollment;
+pub mod workspace_migrate;
 
 pub trait SubcommandOverrides {
     fn config_path(&self) -> &'static str;

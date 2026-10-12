@@ -23,12 +23,15 @@
 //!   checkout's own configuration (the untrusted repository scopes) is never
 //!   used for either: it could answer that any revision is enrolled.
 //!
-//! Configuration resolution reads only the local record ([`local_enrollment`]),
-//! keyed by the `ws_<ULID>` identity in `.ah-workspace`. It never contacts a
-//! server: resolution runs before the configuration that names a server is
-//! known, and a server named by the checkout itself could vouch for any
-//! revision. The record is outside the checkout, so a repository cannot enroll
-//! itself by committing a file.
+//! Configuration resolution reads the local record ([`local_enrollment`]),
+//! keyed by the `ws_<ULID>` identity in `.ah-workspace`. Which server applies
+//! is itself configuration, so the first resolution never contacts one; when
+//! that resolution names a server the invoking user chose, the DB workspace
+//! layer is fetched from it and its answer refreshes this record before the
+//! final resolution ([`crate::workspace_db_layer`]). A server named by the
+//! checkout itself is never asked: it could vouch for any revision. The record
+//! is outside the checkout, so a repository cannot enroll itself by committing
+//! a file.
 
 use ah_core::workspace::{Workspace, WorkspaceIdKind};
 use ah_local_db::{
@@ -89,6 +92,66 @@ pub async fn local_records() -> Result<Vec<CatalogWorkspace>> {
     let records = WorkspaceCatalog::list(tx.as_mut(), LOCAL_ORG, None).await?;
     tx.commit().await?;
     Ok(records)
+}
+
+/// The principal a local, offline enrollment records: the local user.
+pub fn local_principal() -> String {
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|user| !user.is_empty())
+        .unwrap_or_else(|| "local-user".to_string());
+    format!("local:{user}")
+}
+
+/// The configuration scope that named the catalog server, when it is a scope
+/// the checkout supplies (the untrusted tier). `None` when the invoking user
+/// named it (a flag or an environment variable) or administratively authored
+/// configuration did. Follows the precedence of
+/// [`crate::rest_cli::resolve_target_endpoint`]; a configured server whose
+/// provenance is unknown counts as named by the checkout (fail closed).
+///
+/// Such a server is never asked to vouch for an enrollment, nor to supply the
+/// DB workspace layer: it could answer that any revision is enrolled, and a
+/// DB layer carries the configured trust tier.
+pub fn checkout_named_server(
+    target: &crate::rest_cli::RestTargetArgs,
+    config: &crate::config::Config,
+    provenance: &config_core::provenance::Provenance,
+) -> Option<&'static str> {
+    use ah_config_types::policy_floor::ConfigScopeTier;
+    if crate::rest_cli::direct_api_base_url_for(target).is_some() || target.remote_server.is_some()
+    {
+        return None;
+    }
+    let key = if config.startup().remote_server.is_some() {
+        "remote-server"
+    } else if config.network().service_base_url.is_some() {
+        "service-base-url"
+    } else {
+        // `AH_REMOTE_SERVER` / `AH_REST_BASE_URL`: the invoking user's environment.
+        return None;
+    };
+    match provenance.winner.get(key) {
+        Some(scope) if provenance.trust_tier(*scope) != ConfigScopeTier::Untrusted => None,
+        Some(scope) => Some(scope.policy_tag()),
+        None => Some("unknown"),
+    }
+}
+
+/// Whether this machine's record of `uid` already says what the server's
+/// `entry` says: the same enrollment state in force (or none in force) at the
+/// same accepted source and revision.
+pub fn record_matches_entry(record: Option<&CatalogWorkspace>, entry: &CatalogEntry) -> bool {
+    let enrolled_on_server = entry.enrollment.state == WorkspaceEnrollmentState::Enrolled;
+    let answered = accepted_source_of(entry).ok().flatten();
+    match record {
+        Some(record) if record.enrollment.state == EnrollmentState::Enrolled => {
+            enrolled_on_server && record.enrollment.source.as_ref() == answered.as_ref()
+        }
+        Some(record) if record.enrollment.state.is_active() => false,
+        _ => !enrolled_on_server,
+    }
 }
 
 /// The enrolled source recorded for `workspace` on this machine, for the
@@ -224,6 +287,18 @@ pub async fn revoke_local_enrollment(uid: &str, principal: &str) -> Result<bool>
     let outcome = WorkspaceCatalog::unenroll(tx.as_mut(), LOCAL_ORG, uid, principal).await?;
     tx.commit().await?;
     Ok(matches!(outcome, UnenrollOutcome::Unenrolled(_)))
+}
+
+/// Delete this machine's record of workspace `uid`. Returns whether there was
+/// one. Sessions that referenced it keep naming it by identity.
+pub async fn delete_local_record(uid: &str) -> Result<bool> {
+    let Some(db) = open_existing_local_db().await? else {
+        return Ok(false);
+    };
+    let mut tx = db.begin_tenant_tx(LOCAL_ORG).await?;
+    let deleted = WorkspaceCatalog::delete(tx.as_mut(), LOCAL_ORG, uid).await?;
+    tx.commit().await?;
+    Ok(deleted.is_some())
 }
 
 /// The accepted source a catalog entry from the server describes.

@@ -6,11 +6,8 @@
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
 use crate::config::{ConfigResult, WorkspaceResolution};
-use crate::rest_cli::{
-    RestTarget, RestTargetArgs, TargetEndpoint, direct_api_base_url_for, resolve_target_endpoint,
-};
+use crate::rest_cli::{RestTarget, RestTargetArgs, TargetEndpoint, resolve_target_endpoint};
 use crate::workspace_enrollment as enrollment;
-use ah_config_types::policy_floor::ConfigScopeTier;
 use ah_core::workspace::{self, WorkspaceConfig, WorkspaceUid};
 use ah_core::workspace_source::{SourceOutcome, WorkspaceSourceDecl, WorkspaceSourceKind};
 use ah_local_db::{AcceptedSource, CatalogWorkspace, EnrollmentState, SourceKind};
@@ -68,6 +65,12 @@ pub enum WorkspaceCommands {
     Register(RegisterArgs),
     /// Revoke the workspace's enrollment; its identity and history remain
     Unenroll(UnenrollArgs),
+    /// Delete the workspace from the catalog (the server's, and this machine's
+    /// record of it); its tasks and sessions remain
+    Delete(DeleteArgs),
+    /// Reconcile the workspace references stored in this machine's database
+    /// (paths, catalog ids, names) with workspace identities
+    Migrate(crate::workspace_migrate::MigrateArgs),
     /// Import a legacy `.ah/config.toml`, which is never loaded, into the
     /// workspace file of the workspace's root configuration source
     #[command(name = "import-legacy-config")]
@@ -125,6 +128,19 @@ pub struct UnenrollArgs {
     pub target: RestTargetArgs,
 }
 
+/// `ah workspace delete`.
+#[derive(Args)]
+pub struct DeleteArgs {
+    /// Workspace path (default: the workspace of the current directory)
+    pub path: Option<PathBuf>,
+    /// Also remove the workspace's `.ah/` directory and its `.ah-workspace`
+    /// marker (by default no file on disk is touched)
+    #[arg(long)]
+    pub clean: bool,
+    #[command(flatten)]
+    pub target: RestTargetArgs,
+}
+
 #[derive(Subcommand)]
 pub enum WorkspaceDeltaCommands {
     /// Apply a serialized ah-workspace-delta payload to a workspace
@@ -158,6 +174,8 @@ pub async fn run(args: &WorkspaceArgs, cwd: &Path, config: &ConfigResult) -> any
         WorkspaceCommands::Enroll(enroll) => run_enroll(enroll, cwd, config).await,
         WorkspaceCommands::Register(register) => run_register(register, cwd, config).await,
         WorkspaceCommands::Unenroll(unenroll) => run_unenroll(unenroll, cwd, config).await,
+        WorkspaceCommands::Delete(delete) => run_delete(delete, cwd, config).await,
+        WorkspaceCommands::Migrate(migrate) => crate::workspace_migrate::run(migrate).await,
         WorkspaceCommands::ImportLegacyConfig { from, dry_run } => {
             run_import_legacy_config(from.as_deref(), *dry_run, cwd)
         }
@@ -271,7 +289,7 @@ impl CatalogTarget {
             TargetEndpoint::Configured(_) | TargetEndpoint::DirectRemote(_) => {
                 Self::Server(Box::new(CatalogServer {
                     client: target.client(&config.config)?,
-                    named_by_checkout: checkout_named_server(
+                    named_by_checkout: enrollment::checkout_named_server(
                         target,
                         &config.config,
                         &config.provenance,
@@ -279,35 +297,6 @@ impl CatalogTarget {
                 }))
             }
         })
-    }
-}
-
-/// The configuration scope that named the catalog server, when it is a scope
-/// the checkout supplies (the untrusted tier). `None` when the invoking user
-/// named it (a flag or an environment variable) or administratively authored
-/// configuration did. Follows the precedence of
-/// [`crate::rest_cli::resolve_target_endpoint`]; a configured server whose
-/// provenance is unknown counts as named by the checkout (fail closed).
-fn checkout_named_server(
-    target: &RestTargetArgs,
-    config: &crate::config::Config,
-    provenance: &config_core::provenance::Provenance,
-) -> Option<&'static str> {
-    if direct_api_base_url_for(target).is_some() || target.remote_server.is_some() {
-        return None;
-    }
-    let key = if config.startup().remote_server.is_some() {
-        "remote-server"
-    } else if config.network().service_base_url.is_some() {
-        "service-base-url"
-    } else {
-        // `AH_REMOTE_SERVER` / `AH_REST_BASE_URL`: the invoking user's environment.
-        return None;
-    };
-    match provenance.winner.get(key) {
-        Some(scope) if provenance.trust_tier(*scope) != ConfigScopeTier::Untrusted => None,
-        Some(scope) => Some(scope.policy_tag()),
-        None => Some("unknown"),
     }
 }
 
@@ -324,16 +313,6 @@ fn server_error(action: &str, error: ah_rest_client::RestClientError) -> anyhow:
         }
         other => anyhow::Error::new(other).context(format!("{action} failed")),
     }
-}
-
-/// The principal a local, offline enrollment records: the local user.
-fn local_principal() -> String {
-    let user = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .ok()
-        .filter(|user| !user.is_empty())
-        .unwrap_or_else(|| "local-user".to_string());
-    format!("local:{user}")
 }
 
 /// Detect the workspace at `path`, refusing an `.ah-workspace` that does not
@@ -468,7 +447,7 @@ async fn run_enroll(args: &EnrollArgs, cwd: &Path, config: &ConfigResult) -> any
                 uid.as_str(),
                 &name,
                 &source,
-                &local_principal(),
+                &enrollment::local_principal(),
                 EnrollmentState::Provisional,
             )
             .await?;
@@ -583,7 +562,9 @@ async fn run_unenroll(
     let offline = declaration.provisional;
     match CatalogTarget::resolve(&args.target, config, offline)? {
         CatalogTarget::Local => {
-            if !enrollment::revoke_local_enrollment(uid.as_str(), &local_principal()).await? {
+            if !enrollment::revoke_local_enrollment(uid.as_str(), &enrollment::local_principal())
+                .await?
+            {
                 bail!("workspace {uid} is not enrolled on this machine");
             }
         }
@@ -596,12 +577,68 @@ async fn run_unenroll(
                 .await
                 .map_err(|error| server_error("unenrolling the workspace", error))?;
             // The server revoked it; whatever this machine recorded goes too.
-            enrollment::revoke_local_enrollment(uid.as_str(), &local_principal()).await?;
+            enrollment::revoke_local_enrollment(uid.as_str(), &enrollment::local_principal())
+                .await?;
         }
     }
     println!("Workspace: {}", resolution.workspace.root.display());
     println!("ID: {uid}");
     println!("Enrollment: unenrolled (the identity and history remain)");
+    Ok(())
+}
+
+/// `ah workspace delete`: remove the workspace from the catalog — the
+/// server's, through `DELETE /api/v1/workspaces/{id}` (which needs
+/// workspace-administration permission and emits a workspace-deleted event),
+/// and this machine's record of it. A provisional identity was never
+/// registered, so only this machine's record exists. The workspace's tasks and
+/// sessions remain. No file on disk is touched unless `--clean` asks for the
+/// `.ah/` directory and the `.ah-workspace` marker to go too.
+async fn run_delete(args: &DeleteArgs, cwd: &Path, config: &ConfigResult) -> anyhow::Result<()> {
+    let resolution = workspace_at(args.path.as_deref().unwrap_or(cwd))?;
+    let declaration = resolution.workspace.config.clone().unwrap_or_default();
+    let Some(uid) = declaration.id.clone() else {
+        bail!("the workspace has no identity, so no catalog has it; there is nothing to delete");
+    };
+    let deleted_from = match CatalogTarget::resolve(&args.target, config, declaration.provisional)?
+    {
+        CatalogTarget::Local => {
+            if !enrollment::delete_local_record(uid.as_str()).await? {
+                bail!("workspace {uid} is not recorded on this machine");
+            }
+            "this machine's catalog".to_string()
+        }
+        CatalogTarget::Server(server) => {
+            server.require_user_named("deleting the workspace")?;
+            server
+                .client
+                .rest_client()
+                .delete_workspace(uid.as_str())
+                .await
+                .map_err(|error| server_error("deleting the workspace", error))?;
+            // The server deleted it; this machine's record of it goes too.
+            enrollment::delete_local_record(uid.as_str()).await?;
+            format!("{} and this machine's record", server.client.base_url())
+        }
+    };
+    println!("Workspace: {}", resolution.workspace.root.display());
+    println!("ID: {uid}");
+    println!("Deleted from {deleted_from}; its tasks and sessions remain");
+    if args.clean {
+        let root = &resolution.workspace.root;
+        let state = root.join(".ah");
+        if state.is_dir() {
+            std::fs::remove_dir_all(&state)
+                .with_context(|| format!("remove {}", state.display()))?;
+            println!("Removed {}", state.display());
+        }
+        let marker = root.join(workspace::WORKSPACE_MARKER);
+        if marker.is_file() {
+            std::fs::remove_file(&marker)
+                .with_context(|| format!("remove {}", marker.display()))?;
+            println!("Removed {}", marker.display());
+        }
+    }
     Ok(())
 }
 
@@ -751,13 +788,19 @@ async fn refresh_from(
 ) -> anyhow::Result<()> {
     match server.rest_client().get_workspace(uid.as_str()).await {
         Ok(entry) => {
-            enrollment::refresh_from_server_entry(uid.as_str(), &entry, &local_principal()).await?;
+            enrollment::refresh_from_server_entry(
+                uid.as_str(),
+                &entry,
+                &enrollment::local_principal(),
+            )
+            .await?;
             let _ = writeln!(out, "Server: {} (record refreshed)", server.base_url());
         }
         Err(ah_rest_client::RestClientError::ServerError { status, .. })
             if status == reqwest::StatusCode::NOT_FOUND =>
         {
-            enrollment::revoke_local_enrollment(uid.as_str(), &local_principal()).await?;
+            enrollment::revoke_local_enrollment(uid.as_str(), &enrollment::local_principal())
+                .await?;
             let _ = writeln!(
                 out,
                 "Server: {} has no workspace {uid} for your team",
@@ -801,6 +844,19 @@ async fn run_show(
     let ws = &resolution.workspace;
 
     print!("{}", render_workspace_source(&resolution));
+    // The DB workspace layer, as configuration resolution in this workspace
+    // merges it — after the enrollment refresh above, so it reflects the
+    // record that refresh wrote.
+    let start_text = start.to_string_lossy().into_owned();
+    match crate::config::load_config(Some(&start_text), None, None) {
+        Ok(resolved) => match resolved.db_workspace {
+            Some(layer) => println!("  DB workspace layer: {}", layer.describe()),
+            None => println!(
+                "  DB workspace layer: none (the workspace has no enrolled identity to key it by)"
+            ),
+        },
+        Err(error) => println!("  DB workspace layer: not resolved ({error:#})"),
+    }
     print!("{enrollment_section}");
     println!();
 
@@ -1227,6 +1283,7 @@ async fn run_create(path: &Path, name: Option<&str>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_config_types::policy_floor::ConfigScopeTier;
     use ah_workspace_delta::{DeltaConfig, compute_workspace_delta};
     use config_core::provenance::{Provenance, Scope};
     use std::fs::File;
@@ -1370,7 +1427,7 @@ mod tests {
             if let Some(scope) = scope {
                 provenance.winner.insert("remote-server".to_string(), scope);
             }
-            checkout_named_server(&RestTargetArgs::default(), &config, &provenance)
+            enrollment::checkout_named_server(&RestTargetArgs::default(), &config, &provenance)
         };
         assert_eq!(named_by(Some(Scope::Repo)), Some("repo"));
         assert_eq!(named_by(Some(Scope::RepoUser)), Some("repo-user"));
@@ -1388,7 +1445,7 @@ mod tests {
         enrolled.winner.insert("remote-server".to_string(), Scope::WorkspaceFile);
         enrolled.layer_tiers.insert(Scope::WorkspaceFile, ConfigScopeTier::Configured);
         assert_eq!(
-            checkout_named_server(&RestTargetArgs::default(), &config, &enrolled),
+            enrollment::checkout_named_server(&RestTargetArgs::default(), &config, &enrolled),
             None
         );
         // An explicit --remote-server overrides whatever the checkout said.
@@ -1398,6 +1455,9 @@ mod tests {
             remote_server: Some("http://mine.example".to_string()),
             ..Default::default()
         };
-        assert_eq!(checkout_named_server(&flag, &config, &repo), None);
+        assert_eq!(
+            enrollment::checkout_named_server(&flag, &config, &repo),
+            None
+        );
     }
 }

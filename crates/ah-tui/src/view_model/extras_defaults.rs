@@ -303,12 +303,13 @@ impl From<ah_rest_client::RestClientError> for ExtrasApiError {
 #[async_trait]
 pub trait ExtrasApi: Send + Sync {
     /// Read a scope's effective enabled set + per-scope option overrides (+ the
-    /// computed effective UNION). `scope_key` is the workspace/repo id for the
-    /// finer scopes (`None` for org/team, which carry no numeric key).
+    /// computed effective UNION). `scope_key` selects the entity of the finer
+    /// scopes: the workspace identity (`ws_<ULID>`) or the repo id (`None` for
+    /// org/team, which carry no key).
     async fn get_extra_defaults(
         &self,
         scope: ExtraDefaultsScope,
-        scope_key: Option<i64>,
+        scope_key: Option<String>,
     ) -> Result<ExtraDefaultsResponse, ExtrasApiError>;
 
     /// Add/remove Extras at a scope (removals win), each add carrying its
@@ -318,18 +319,27 @@ pub trait ExtrasApi: Send + Sync {
         add: Vec<ExtrasWithEntry>,
         remove: Vec<String>,
         scope: ExtraDefaultsScope,
-        scope_key: Option<i64>,
+        scope_key: Option<String>,
     ) -> Result<ExtraDefaultsResponse, ExtrasApiError>;
 }
 
 /// Split a scope key into the `(workspace_id, repo_id)` pair the REST client takes:
-/// the key is the workspace id at `Workspace`, the repo id at `Repo`, and unused at
-/// the `Org`/`Team` tiers.
-fn split_scope_key(scope: ExtraDefaultsScope, key: Option<i64>) -> (Option<i64>, Option<i64>) {
+/// the key is the workspace identity at `Workspace`, the numeric repo id at `Repo`,
+/// and unused at the `Org`/`Team` tiers.
+fn split_scope_key(
+    scope: ExtraDefaultsScope,
+    key: Option<String>,
+) -> Result<(Option<String>, Option<i64>), ExtrasApiError> {
     match scope {
-        ExtraDefaultsScope::Workspace => (key, None),
-        ExtraDefaultsScope::Repo => (None, key),
-        _ => (None, None),
+        ExtraDefaultsScope::Workspace => Ok((key, None)),
+        ExtraDefaultsScope::Repo => match key {
+            Some(key) => key
+                .parse::<i64>()
+                .map(|id| (None, Some(id)))
+                .map_err(|_| ExtrasApiError::Other(format!("invalid repo id {key:?}"))),
+            None => Ok((None, None)),
+        },
+        _ => Ok((None, None)),
     }
 }
 
@@ -338,13 +348,13 @@ impl ExtrasApi for ah_rest_client::RestClient {
     async fn get_extra_defaults(
         &self,
         scope: ExtraDefaultsScope,
-        scope_key: Option<i64>,
+        scope_key: Option<String>,
     ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
-        let (workspace_id, repo_id) = split_scope_key(scope, scope_key);
+        let (workspace_id, repo_id) = split_scope_key(scope, scope_key)?;
         Ok(ah_rest_client::RestClient::get_extra_defaults(
             self,
             scope.to_rest(),
-            workspace_id,
+            workspace_id.as_deref(),
             repo_id,
         )
         .await?)
@@ -355,9 +365,9 @@ impl ExtrasApi for ah_rest_client::RestClient {
         add: Vec<ExtrasWithEntry>,
         remove: Vec<String>,
         scope: ExtraDefaultsScope,
-        scope_key: Option<i64>,
+        scope_key: Option<String>,
     ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
-        let (workspace_id, repo_id) = split_scope_key(scope, scope_key);
+        let (workspace_id, repo_id) = split_scope_key(scope, scope_key)?;
         let request = SetExtraDefaultsRequest {
             scope: scope.to_rest(),
             workspace_id,
@@ -565,7 +575,7 @@ mod tests {
         async fn get_extra_defaults(
             &self,
             scope: ExtraDefaultsScope,
-            _scope_key: Option<i64>,
+            _scope_key: Option<String>,
         ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
             self.calls.lock().unwrap().push("get".to_string());
             if self.unavailable {
@@ -579,7 +589,7 @@ mod tests {
             add: Vec<ExtrasWithEntry>,
             remove: Vec<String>,
             scope: ExtraDefaultsScope,
-            _scope_key: Option<i64>,
+            _scope_key: Option<String>,
         ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
             self.calls.lock().unwrap().push("set".to_string());
             if self.unavailable {

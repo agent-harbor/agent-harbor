@@ -3021,7 +3021,7 @@ impl ExtrasApi for FakeExtrasApi {
     async fn get_extra_defaults(
         &self,
         scope: ExtraDefaultsScope,
-        _scope_key: Option<i64>,
+        _scope_key: Option<String>,
     ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
         self.calls.lock().unwrap().push("get".to_string());
         if self.unavailable {
@@ -3035,7 +3035,7 @@ impl ExtrasApi for FakeExtrasApi {
         add: Vec<ExtrasWithEntry>,
         remove: Vec<String>,
         scope: ExtraDefaultsScope,
-        _scope_key: Option<i64>,
+        _scope_key: Option<String>,
     ) -> Result<ExtraDefaultsResponse, ExtrasApiError> {
         self.calls.lock().unwrap().push("set".to_string());
         if self.unavailable {

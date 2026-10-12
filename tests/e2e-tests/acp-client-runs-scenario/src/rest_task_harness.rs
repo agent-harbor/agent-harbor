@@ -1212,6 +1212,7 @@ impl RestTaskHarness {
                 resources: None,
             },
             workspace: (!self.snapshot_preference.is_empty()).then(|| WorkspaceConfig {
+                id: None,
                 snapshot_preference: self.snapshot_preference.clone(),
             }),
             // Pass the working directory as workspace_path so the server can provision

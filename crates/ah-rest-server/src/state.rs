@@ -2403,6 +2403,10 @@ pub struct AppState {
     /// Tenant-scoped in-memory editor window focus broker.
     pub editor_windows: Arc<EditorWindowRegistry>,
 
+    /// Workspace catalog events (WA1): a workspace deleted from the catalog.
+    /// Subscribers retire server state keyed by the workspace.
+    pub workspace_events: Arc<crate::workspace_events::WorkspaceEvents>,
+
     /// Bounded store for server-side always-on voice VAD sessions.
     pub voice_always_on: Arc<VoiceAlwaysOnStore>,
 

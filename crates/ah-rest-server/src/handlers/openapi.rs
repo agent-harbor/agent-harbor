@@ -81,6 +81,9 @@ use utoipa::OpenApi;
         crate::handlers::workspaces::create_workspace,
         crate::handlers::workspaces::enroll_workspace,
         crate::handlers::workspaces::unenroll_workspace,
+        crate::handlers::workspaces::delete_workspace,
+        crate::handlers::workspaces::get_workspace_configuration,
+        crate::handlers::workspaces::get_session_configuration,
     ),
     components(
         schemas(
@@ -124,6 +127,9 @@ use utoipa::OpenApi;
             ah_rest_api_contract::WorkspaceSourceRef,
             ah_rest_api_contract::CreateWorkspaceRequest,
             ah_rest_api_contract::EnrollWorkspaceRequest,
+            ah_rest_api_contract::ConfigurationFragment,
+            ah_rest_api_contract::WorkspaceConfiguration,
+            ah_rest_api_contract::SessionConfiguration,
             ErrorResponse,
             UnauthorizedError,
             ForbiddenError,

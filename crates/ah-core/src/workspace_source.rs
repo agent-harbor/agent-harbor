@@ -176,9 +176,10 @@ pub enum SourceOutcome {
     Absent,
     /// The DB-only source has no file.
     ///
-    /// The DB workspace scope is where its configuration lives; injecting that
-    /// layer into client-side resolution, keyed by the workspace ID, is the
-    /// DB-workspace-scope deliverable and is not done here.
+    /// The DB workspace scope is where its configuration lives: client-side
+    /// resolution merges that layer, keyed by the workspace's enrolled identity,
+    /// at `Scope::DbWorkspace` (`ah_cli::workspace_db_layer`). Nothing is read
+    /// here.
     DatabaseOnly,
     /// The source could not be read. Nothing is merged for it, and the reason is
     /// reported rather than replaced by another source.

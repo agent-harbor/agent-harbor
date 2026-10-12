@@ -302,6 +302,7 @@ fn test_codetracer_worktree_file_contract_openapi_fields() {
 #[test]
 fn test_workspace_config_public_contract_omits_execution_host_id() {
     let workspace = WorkspaceConfig {
+        id: None,
         snapshot_preference: vec!["zfs".to_string(), "btrfs".to_string()],
     };
     let workspace_json = serde_json::to_value(&workspace).expect("serialize workspace config");

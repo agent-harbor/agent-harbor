@@ -133,6 +133,7 @@ import type {
   MeResponse,
   MoveWorkspaceRequest,
   OrgWorkspace,
+  SessionConfiguration,
   TeamExecutor,
   OrgConfigFragment,
   OrgDeletionJob,
@@ -252,6 +253,7 @@ import type {
   MemorySearchResult,
   SearchResponse,
   Workspace,
+  WorkspaceConfiguration,
   ManagerNotification,
   NotificationListResponse,
   NotificationChannel,
@@ -3135,6 +3137,42 @@ export class ApiClient {
   }
 
   /**
+   * Deletes a workspace of the caller's team from the catalog
+   * (`DELETE /api/v1/workspaces/{id}`). Requires workspace-administration
+   * permission; the tasks and sessions that referenced it remain.
+   *
+   * @param id - Workspace identity (`ws_<ULID>`)
+   * @returns The deleted workspace, as it was
+   */
+  async deleteWorkspace(id: string): Promise<CatalogWorkspace> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * Reads a workspace of the caller's team and its DB workspace configuration
+   * layer (`GET /api/v1/workspaces/{id}/configuration`).
+   *
+   * @param id - Workspace identity (`ws_<ULID>`)
+   * @returns The workspace and the fragments of its DB workspace layer
+   */
+  async getWorkspaceConfiguration(id: string): Promise<WorkspaceConfiguration> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/configuration`);
+  }
+
+  /**
+   * Reads the database configuration a session resolves
+   * (`GET /api/v1/sessions/{id}/configuration`).
+   *
+   * @param sessionId - Session id
+   * @returns The merged document with each key's origin
+   */
+  async getSessionConfiguration(sessionId: string): Promise<SessionConfiguration> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/configuration`);
+  }
+
+  /**
    * Switches the active workspace context.
    *
    * @param id - Workspace ID to switch to
@@ -5172,7 +5210,7 @@ export class ApiClient {
    */
   async getExtraDefaults(
     scope: ExtraOptionsScope,
-    options?: { workspaceId?: number; repoId?: number },
+    options?: { workspaceId?: string; repoId?: number },
   ): Promise<ExtraDefaultsResponse> {
     const searchParams = new URLSearchParams({ scope });
     if (options?.workspaceId !== undefined)

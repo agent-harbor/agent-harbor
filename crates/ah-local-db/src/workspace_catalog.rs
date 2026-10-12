@@ -511,6 +511,53 @@ impl WorkspaceCatalog {
             None => UnenrollOutcome::NotFound,
         })
     }
+
+    /// Delete workspace `uid` from the catalog and answer the row as it was,
+    /// or `None` when organization `org_id` has no such workspace. Team
+    /// authorization is the caller's.
+    ///
+    /// History stays: a task or session that references the workspace keeps
+    /// its row. `sessions.workspace_id` is a foreign key into this table, so a
+    /// session that references the row by its integer id is first given the
+    /// workspace's identity in `workspace_uid` (when it has none yet) and then
+    /// released from the integer reference; tasks and the free-form references
+    /// carry no foreign key and are not touched. The integer id is never
+    /// issued again (`AUTOINCREMENT` on SQLite, a sequence on PostgreSQL), so
+    /// nothing that still names it can be attached to another workspace.
+    pub async fn delete(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        uid: &str,
+    ) -> crate::Result<Option<CatalogWorkspace>> {
+        // The write comes first, so a deferred SQLite transaction is a writer
+        // from its first statement (see the module documentation).
+        let release = portable_conn(
+            conn,
+            "UPDATE sessions SET workspace_uid = COALESCE(workspace_uid, ?), workspace_id = NULL \
+             WHERE workspace_id IN (SELECT id FROM workspaces \
+                                     WHERE CAST(org_id AS TEXT) = ? AND uid = ?)",
+        );
+        sqlx::query(&release)
+            .bind(uid)
+            .bind(org_id)
+            .bind(uid)
+            .execute(&mut *conn)
+            .await?;
+        let Some(existing) = Self::get(conn, org_id, uid).await? else {
+            return Ok(None);
+        };
+        let sql = portable_conn(
+            conn,
+            "DELETE FROM workspaces WHERE CAST(org_id AS TEXT) = ? AND uid = ?",
+        );
+        let deleted = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(uid)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+        Ok((deleted == 1).then_some(existing))
+    }
 }
 
 #[cfg(test)]
@@ -634,5 +681,87 @@ mod tests {
         let missing =
             WorkspaceCatalog::unenroll(conn, ORG, "ws_none", "admin").await.expect("none");
         assert_eq!(missing, UnenrollOutcome::NotFound);
+    }
+
+    /// Deleting a workspace removes its row, keeps the session that referenced
+    /// it (now by identity), and never lets its integer id be issued again —
+    /// not even when it was the largest one.
+    #[tokio::test]
+    async fn delete_keeps_history_and_never_reissues_the_id() {
+        let db = Database::open_in_memory().await.expect("db");
+        let mut tx = db.begin_tenant_tx(ORG).await.expect("tx");
+        let conn = tx.as_mut();
+
+        let CreateOutcome::Created(kept) =
+            WorkspaceCatalog::create(conn, ORG, None, "ws_KEPT", "kept")
+                .await
+                .expect("create")
+        else {
+            panic!("kept not created");
+        };
+        let CreateOutcome::Created(doomed) =
+            WorkspaceCatalog::create(conn, ORG, None, "ws_DOOMED", "doomed")
+                .await
+                .expect("create")
+        else {
+            panic!("doomed not created");
+        };
+        assert!(
+            doomed.id > kept.id,
+            "vacuity: the deleted row holds the largest id"
+        );
+        sqlx::query(
+            "INSERT INTO sessions (id, status, started_at, workspace_id) \
+             VALUES ('s-doomed', 'completed', 'now', ?), ('s-kept', 'completed', 'now', ?)",
+        )
+        .bind(doomed.id)
+        .bind(kept.id)
+        .execute(&mut *conn)
+        .await
+        .expect("sessions referencing both workspaces");
+
+        let deleted = WorkspaceCatalog::delete(conn, ORG, "ws_DOOMED")
+            .await
+            .expect("delete")
+            .expect("found");
+        assert_eq!(deleted.uid, "ws_DOOMED");
+        assert_eq!(
+            WorkspaceCatalog::get(conn, ORG, "ws_DOOMED").await.expect("get"),
+            None
+        );
+        assert_eq!(
+            WorkspaceCatalog::delete(conn, ORG, "ws_DOOMED").await.expect("again"),
+            None,
+            "a second delete finds nothing"
+        );
+
+        let sessions: Vec<(String, Option<i64>, Option<String>)> =
+            sqlx::query_as("SELECT id, workspace_id, workspace_uid FROM sessions ORDER BY id")
+                .fetch_all(&mut *conn)
+                .await
+                .expect("sessions");
+        assert_eq!(
+            sessions,
+            vec![
+                ("s-doomed".to_string(), None, Some("ws_DOOMED".to_string())),
+                ("s-kept".to_string(), Some(kept.id), None),
+            ],
+            "the deleted workspace's session remains and names it by identity; the other is \
+             untouched"
+        );
+
+        let CreateOutcome::Created(next) =
+            WorkspaceCatalog::create(conn, ORG, None, "ws_NEXT", "next")
+                .await
+                .expect("create")
+        else {
+            panic!("next not created");
+        };
+        assert!(
+            next.id > doomed.id,
+            "the deleted id {} must not be issued again (got {})",
+            doomed.id,
+            next.id
+        );
     }
 }

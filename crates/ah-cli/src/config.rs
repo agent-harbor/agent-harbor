@@ -375,6 +375,11 @@ pub struct ConfigResult {
     /// none was. `None` outside any workspace. Reported by `ah config --explain`
     /// and `ah workspace show`.
     pub workspace: Option<WorkspaceResolution>,
+    /// The DB workspace layer merged at the DB workspace scope, keyed by the
+    /// workspace's enrolled identity: where it came from (this machine's
+    /// database, or the server sessions would run on) and what came of reading
+    /// it. `None` when the workspace has no enrolled identity.
+    pub db_workspace: Option<crate::workspace_db_layer::DbWorkspaceLayer>,
 }
 
 /// The workspace a configuration resolution ran in, and its selected
@@ -498,7 +503,49 @@ pub fn load_config_with_injected(
 /// The one resolution path. The workspace file of the selected source — and only
 /// that source's — is merged at the workspace-file scope, with the trust tier its
 /// loaded revision earned when `workspace` was resolved.
+///
+/// An enrolled workspace's **DB workspace layer** is merged too, keyed by its
+/// identity ([`crate::workspace_db_layer`]). Which server supplies it is
+/// itself configuration, so the layers are first resolved without it; the
+/// layer is then selected from that resolution and everything resolved again
+/// with it — and with the workspace re-resolved when the server's answer
+/// changed this machine's enrollment record.
 pub fn load_config_in_workspace(
+    repo_path: Option<&str>,
+    cli_config: Option<&str>,
+    cli_overrides: Option<&serde_json::Value>,
+    injected: &[InjectedLayer],
+    workspace: Option<WorkspaceResolution>,
+) -> Result<ConfigResult> {
+    let first = resolve_layers(
+        repo_path,
+        cli_config,
+        cli_overrides,
+        injected,
+        workspace.clone(),
+    )?;
+    let Some(selection) = crate::workspace_db_layer::select(&first) else {
+        return Ok(first);
+    };
+    if selection.injected.is_empty() && selection.workspace.is_none() {
+        return Ok(ConfigResult {
+            db_workspace: Some(selection.layer),
+            ..first
+        });
+    }
+    let mut layers = injected.to_vec();
+    layers.extend(selection.injected);
+    let workspace = selection.workspace.or(workspace);
+    let second = resolve_layers(repo_path, cli_config, cli_overrides, &layers, workspace)?;
+    Ok(ConfigResult {
+        db_workspace: Some(selection.layer),
+        ..second
+    })
+}
+
+/// One resolution of every layer: [`load_config_in_workspace`] without the DB
+/// workspace layer selection.
+fn resolve_layers(
     repo_path: Option<&str>,
     cli_config: Option<&str>,
     cli_overrides: Option<&serde_json::Value>,
@@ -601,6 +648,7 @@ pub fn load_config_in_workspace(
         clamped_keys,
         sandbox_clamp,
         workspace,
+        db_workspace: None,
     })
 }
 

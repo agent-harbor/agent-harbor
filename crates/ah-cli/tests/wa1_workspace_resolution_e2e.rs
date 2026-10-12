@@ -618,3 +618,158 @@ fn e2e_wa1_legacy_ah_config_reported_not_loaded() {
         "no longer unread:\n{show}"
     );
 }
+
+/// Serve the production `ah-rest-server` in its local, single-user shape on
+/// `database` (this machine's database, as the local daemon does), run
+/// `work` against its base URL, and stop it.
+async fn with_local_server<F, Fut>(database: &Path, work: F)
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let config = ah_rest_server::ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("loopback"),
+        database_path: database.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let server = ah_rest_server::Server::new(config).await.expect("the local server boots");
+    let bound = server.bind().await.expect("bind the local server");
+    let base_url = format!("http://{}", bound.local_addr());
+    let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let serving = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await
+    });
+    work(base_url).await;
+    let _ = shutdown.send(());
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), serving).await;
+}
+
+/// A `db-only` source has no workspace file: its configuration is the DB
+/// workspace layer, keyed by the workspace's identity. In a local deployment
+/// (no server configured) a value set through the local server's configuration
+/// API at the workspace scope resolves in `ah config --explain` with its
+/// `db-workspace` origin, from this machine's database, and `ah workspace
+/// show` reports the layer it loaded.
+///
+/// Negative control: a second `db-only` workspace on the same machine does not
+/// see the value, and an unenrolled `db-only` workspace has no DB workspace
+/// layer at all — the scope is keyed by identity.
+///
+/// Vacuity guard: the value is asserted stored, keyed by the first workspace's
+/// identity, and both enrolled workspaces have identities.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_wa1_db_only_source_loads_the_db_workspace_layer() {
+    let mut log = FailureLog::new("wa1", "e2e_wa1_db_only_source_loads_the_db_workspace_layer");
+    let first = WorkspaceFixture::builder().build().expect("fixture");
+    let second = WorkspaceFixture::builder().build().expect("fixture");
+    let unenrolled = WorkspaceFixture::builder().build().expect("fixture");
+    for fixture in [&first, &second, &unenrolled] {
+        declare_source(fixture, Some(WorkspaceSourceDecl::DbOnly));
+    }
+    let user = IsolatedUser::new(&first);
+    for (fixture, name) in [(&first, "first"), (&second, "second")] {
+        user.ah_ok(
+            &fixture.root,
+            &["workspace", "enroll", "--name", name],
+            &mut log,
+        );
+    }
+    let identity = |fixture: &WorkspaceFixture| -> String {
+        let text = std::fs::read_to_string(fixture.root.join(".ah-workspace")).expect("marker");
+        let table: toml::Table = text.parse().expect("marker parses");
+        table.get("id").and_then(toml::Value::as_str).expect("identity").to_string()
+    };
+    let (uid_first, uid_second) = (identity(&first), identity(&second));
+
+    let database = user.home.join("ah/daemon.sqlite");
+    let mut stored = Vec::new();
+    with_local_server(&database, |base_url| {
+        let uid = uid_first.clone();
+        let stored = &mut stored;
+        async move {
+            let response = reqwest::Client::new()
+                .put(format!("{base_url}/api/v1/extras/defaults"))
+                .json(&serde_json::json!({
+                    "scope": "workspace",
+                    "workspaceId": uid,
+                    "add": [{ "name": "wa1-db-only" }],
+                }))
+                .send()
+                .await
+                .expect("PUT extras defaults");
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            assert!(status.is_success(), "PUT extras defaults: {status} {body}");
+            stored.push(body);
+        }
+    })
+    .await;
+    let keys: Vec<String> = {
+        let db = ah_local_db::Database::open_sqlite_path(&database, &Default::default())
+            .await
+            .expect("open the machine's database");
+        sqlx::query_scalar(
+            "SELECT scope_key FROM config_fragments WHERE scope = 'workspace' ORDER BY scope_key",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("read the DB workspace keys")
+    };
+
+    let key = "extras.wa1-db-only.enabled";
+    let explain_first = user.ah_ok(&first.root, &["config", key, "--explain"], &mut log);
+    let layers_first = user.ah_ok(&first.root, &["config", "--explain"], &mut log);
+    let show_first = user.ah_ok(&first.root, &["workspace", "show"], &mut log);
+    let explain_second = user.ah_ok(&second.root, &["config", key, "--explain"], &mut log);
+    let layers_unenrolled = user.ah_ok(&unenrolled.root, &["config", "--explain"], &mut log);
+
+    // Vacuity guard.
+    assert!(
+        uid_first.starts_with("ws_") && uid_second.starts_with("ws_") && uid_first != uid_second
+    );
+    assert_eq!(
+        keys,
+        vec![uid_first.clone()],
+        "vacuity: stored by identity ({stored:?})"
+    );
+
+    assert_eq!(
+        field(&explain_first, "Winning scope"),
+        "db-workspace",
+        "{explain_first}"
+    );
+    assert_eq!(
+        field(&explain_first, "Owning fragment"),
+        "extras",
+        "{explain_first}"
+    );
+    assert!(
+        field(&explain_first, "Winning layer").starts_with("local database "),
+        "{explain_first}"
+    );
+    assert!(
+        field(&layers_first, "db-workspace").contains("loaded (extras)"),
+        "{layers_first}"
+    );
+    assert!(
+        field(&show_first, "Workspace file").starts_with("none (db-only"),
+        "{show_first}"
+    );
+    assert!(
+        field(&show_first, "DB workspace layer")
+            .contains(&format!("(workspace {uid_first}) loaded (extras)")),
+        "{show_first}"
+    );
+    assert!(
+        explain_second.contains(&format!("Configuration key '{key}' not found")),
+        "negative control: another workspace's DB layer does not apply:\n{explain_second}"
+    );
+    assert!(
+        field(&layers_unenrolled, "db-workspace").starts_with("(none"),
+        "an unenrolled workspace has no DB workspace layer:\n{layers_unenrolled}"
+    );
+}

@@ -53,8 +53,8 @@ use crate::state::AppState;
 pub struct ExtraDefaultsQuery {
     /// The scope to read (`org` | `team` | `workspace` | `repo`).
     pub scope: String,
-    /// The workspace id, when the scope is `workspace`.
-    pub workspace_id: Option<i64>,
+    /// The workspace identity (`ws_<ULID>`), when the scope is `workspace`.
+    pub workspace_id: Option<String>,
     /// The repo id, when the scope is `repo`.
     pub repo_id: Option<i64>,
 }
@@ -83,11 +83,15 @@ fn principal_is_admin(principal: &AuthenticatedTenantPrincipal) -> bool {
 /// Map a contract scope + the `workspaceId` / `repoId` selectors onto the CFG3
 /// fragment scope + scope_key. The org scope key is empty; the team scope key is
 /// the caller's active team (from the OT2 [`TeamContext`], `None` ⇒ org-level);
-/// the workspace/repo keys are the numeric ids stringified.
-fn resolve_scope(
+/// the workspace key is the workspace's `ws_<ULID>` catalog identity, which must
+/// name a workspace of the caller's team (`404` otherwise — the DB workspace
+/// scope is keyed by identity, never by the catalog's internal integer id); the
+/// repo key is the numeric repo id stringified.
+async fn resolve_scope(
+    state: &AppState,
     scope: ExtraOptionsScope,
     team_ctx: &TeamContext,
-    workspace_id: Option<i64>,
+    workspace_id: Option<&str>,
     repo_id: Option<i64>,
 ) -> ServerResult<(FragmentScope, String)> {
     match scope {
@@ -97,10 +101,13 @@ fn resolve_scope(
             team_ctx.team().map(|t| t.as_str().to_string()).unwrap_or_default(),
         )),
         ExtraOptionsScope::Workspace => {
-            let id = workspace_id.ok_or_else(|| {
+            let uid = workspace_id.ok_or_else(|| {
                 ServerError::BadRequest("scope=workspace requires workspaceId".to_string())
             })?;
-            Ok((FragmentScope::Workspace, id.to_string()))
+            let workspace =
+                crate::handlers::workspaces::workspace_in_caller_scope(state, team_ctx, uid)
+                    .await?;
+            Ok((FragmentScope::Workspace, workspace.uid))
         }
         ExtraOptionsScope::Repo => {
             let id = repo_id
@@ -193,14 +200,16 @@ fn db_only_paths() -> config_core::paths::Paths {
 /// (from the single scope fragment) + the computed effective UNION (from the
 /// merged database configuration). Shared by GET (read) and PUT (re-read).
 async fn build_defaults_response(
-    db: &Database,
+    state: &AppState,
     team_ctx: &TeamContext,
     scope: ExtraOptionsScope,
-    workspace_id: Option<i64>,
+    workspace_id: Option<&str>,
     repo_id: Option<i64>,
 ) -> ServerResult<ExtraDefaultsResponse> {
+    let db: &Database = state.db.as_ref();
     let org_id = team_ctx.org_id().as_str().to_string();
-    let (frag_scope, scope_key) = resolve_scope(scope, team_ctx, workspace_id, repo_id)?;
+    let (frag_scope, scope_key) =
+        resolve_scope(state, scope, team_ctx, workspace_id, repo_id).await?;
 
     // The enabled set AT this scope: the single scope fragment, read directly.
     let store = ConfigFragmentsStore::for_database(db);
@@ -216,12 +225,14 @@ async fn build_defaults_response(
     // fragment layers for the selectors in play (org always; team/workspace/repo
     // when selected) and read the merged `extras` subtree by construction.
     let paths = db_only_paths();
-    let workspace_key = workspace_id.map(|id| id.to_string());
+    // The workspace layer applies only when the scope read is the workspace's:
+    // `scope_key` is then its validated identity.
+    let workspace_key = matches!(scope, ExtraOptionsScope::Workspace).then_some(scope_key.as_str());
     let repo_key = repo_id.map(|id| id.to_string());
     let selectors = DbLayerSelectors {
         org_id: &org_id,
         team_key: team_ctx.team().map(|t| t.as_str()),
-        workspace_key: workspace_key.as_deref(),
+        workspace_key,
         repo_key: repo_key.as_deref(),
     };
     let resolved = resolve_session_config(db, &selectors, &paths, None).await.map_err(|err| {
@@ -231,9 +242,7 @@ async fn build_defaults_response(
 
     Ok(ExtraDefaultsResponse {
         scope,
-        workspace_id: matches!(scope, ExtraOptionsScope::Workspace)
-            .then_some(workspace_id)
-            .flatten(),
+        workspace_id: matches!(scope, ExtraOptionsScope::Workspace).then(|| scope_key.clone()),
         repo_id: matches!(scope, ExtraOptionsScope::Repo).then_some(repo_id).flatten(),
         enabled,
         effective: Some(effective),
@@ -250,7 +259,7 @@ async fn build_defaults_response(
     path = "/api/v1/extras/defaults",
     params(
         ("scope" = String, Query, description = "The scope to read: org | team | workspace | repo"),
-        ("workspaceId" = Option<i64>, Query, description = "The workspace id, when scope=workspace"),
+        ("workspaceId" = Option<String>, Query, description = "The workspace identity (`ws_<ULID>`), when scope=workspace"),
         ("repoId" = Option<i64>, Query, description = "The repo id, when scope=repo")
     ),
     responses(
@@ -266,10 +275,10 @@ pub async fn get_extra_defaults(
 ) -> ServerResult<Json<ExtraDefaultsResponse>> {
     let scope = parse_scope(&query.scope)?;
     let resp = build_defaults_response(
-        &state.db,
+        &state,
         &team_ctx,
         scope,
-        query.workspace_id,
+        query.workspace_id.as_deref(),
         query.repo_id,
     )
     .await?;
@@ -322,8 +331,14 @@ pub async fn set_extra_defaults(
     }
 
     let org_id = team_ctx.org_id().as_str().to_string();
-    let (frag_scope, scope_key) =
-        resolve_scope(req.scope, &team_ctx, req.workspace_id, req.repo_id)?;
+    let (frag_scope, scope_key) = resolve_scope(
+        &state,
+        req.scope,
+        &team_ctx,
+        req.workspace_id.as_deref(),
+        req.repo_id,
+    )
+    .await?;
 
     // Read-modify-write the scope fragment: start from the existing document +
     // pins (or an empty `extras` document), mutate only the touched per-extra
@@ -377,10 +392,10 @@ pub async fn set_extra_defaults(
         .map_err(|err| ServerError::Internal(format!("failed to write extras fragment: {err}")))?;
 
     let resp = build_defaults_response(
-        &state.db,
+        &state,
         &team_ctx,
         req.scope,
-        req.workspace_id,
+        req.workspace_id.as_deref(),
         req.repo_id,
     )
     .await?;

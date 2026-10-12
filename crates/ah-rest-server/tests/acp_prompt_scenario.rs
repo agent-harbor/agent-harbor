@@ -199,6 +199,7 @@ async fn spawn_terminal_test_server(controller: TestTaskController) -> (String, 
         onboarding: None,
         sdk_tokens: Arc::new(ah_rest_server::sdk_auth::SdkTokenIssuer::new_ephemeral()),
         editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
+        workspace_events: Default::default(),
         voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
         voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
         manager_thinking_assistants: Arc::new(

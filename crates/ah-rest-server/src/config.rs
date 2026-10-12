@@ -1134,6 +1134,94 @@ pub struct DbLayerSelectors<'a> {
     pub repo_key: Option<&'a str>,
 }
 
+impl<'a> DbLayerSelectors<'a> {
+    /// The layers session `scope` resolves: its organization's, its team's
+    /// (when it ran under one) and its workspace's (when it names one, by the
+    /// workspace's `ws_<ULID>` identity — never the catalog's integer id or a
+    /// path). Repository layers are not selected: a session does not record a
+    /// repository key yet.
+    pub fn for_session(scope: &'a ah_local_db::SessionConfigScope) -> Self {
+        Self {
+            org_id: &scope.org_id,
+            team_key: scope.team_id.as_deref(),
+            workspace_key: scope.workspace_uid.as_deref(),
+            repo_key: None,
+        }
+    }
+}
+
+/// The configuration scopes session `session_id` of organization `org_id`
+/// resolves (its team and workspace identity), read in the org's signed
+/// tenant transaction. `None` when the organization has no such session.
+pub async fn session_config_scope(
+    db: &Database,
+    org_id: &str,
+    session_id: &str,
+) -> ah_local_db::Result<Option<ah_local_db::SessionConfigScope>> {
+    let mut tx = db.begin_tenant_tx(org_id).await?;
+    let scope = ah_local_db::WorkspaceReferences::session_scope(tx.as_mut(), session_id).await?;
+    tx.commit().await?;
+    Ok(scope)
+}
+
+/// Resolve only the **database** configuration layers `selectors` name: the
+/// server has no client files, so the file layers point at paths that do not
+/// exist and contribute nothing. This is the session resolution the server's
+/// own consumers read (Extensions materialized at launch,
+/// `GET /api/v1/sessions/{id}/configuration`).
+pub async fn resolve_database_configuration(
+    db: &Database,
+    selectors: &DbLayerSelectors<'_>,
+) -> anyhow::Result<config_core::Resolved> {
+    let paths = config_core::paths::Paths {
+        system: std::path::PathBuf::from("/nonexistent/ah-server-db-only-system.toml"),
+        user: std::path::PathBuf::from("/nonexistent/ah-server-db-only-user.toml"),
+        repo: None,
+        repo_user: None,
+        cli_config: None,
+    };
+    resolve_session_config(db, selectors, &paths, None).await
+}
+
+/// The part of `resolved` the database layers set: every leaf value whose
+/// winning scope is a database scope, at its dotted path. The server process's
+/// own file and environment layers (its `AH_*` variables among them) are
+/// merged by the resolution too, and must never be answered as a session's
+/// configuration.
+pub fn database_values(resolved: &config_core::Resolved) -> serde_json::Value {
+    let mut out = serde_json::Value::Object(serde_json::Map::new());
+    for (key, scope) in &resolved.provenance.winner {
+        if !scope.is_database() {
+            continue;
+        }
+        let path: Vec<&str> = key.split('.').collect();
+        let Some(value) = path.iter().try_fold(&resolved.json, |node, part| node.get(*part)) else {
+            continue;
+        };
+        if value.is_object() {
+            // Its leaves are listed under their own keys.
+            continue;
+        }
+        let Some((leaf, parents)) = path.split_last() else {
+            continue;
+        };
+        let mut node = &mut out;
+        for part in parents {
+            let map = match node {
+                serde_json::Value::Object(map) => map,
+                _ => break,
+            };
+            node = map
+                .entry(part.to_string())
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        }
+        if let serde_json::Value::Object(map) = node {
+            map.insert(leaf.to_string(), value.clone());
+        }
+    }
+    out
+}
+
 /// Map a database [`FragmentScope`] to the `config_core` precedence position it
 /// is injected at. Org and team fragments occupy **distinct** tiers (OT6): the
 /// org fragment injects at the broader, lower-precedence [`Scope::DbOrg`] tier
@@ -1303,6 +1391,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A session's configuration answers what the database layers set and
+    /// nothing the server process's own environment or files set.
+    #[test]
+    fn database_values_keeps_only_database_layers() {
+        let mut provenance = config_core::provenance::Provenance::default();
+        for (key, scope) in [
+            ("extras", Scope::DbWorkspace),
+            ("extras.probe", Scope::DbWorkspace),
+            ("extras.probe.enabled", Scope::DbWorkspace),
+            ("extras.probe.label", Scope::DbOrg),
+            ("daemon-pid-file", Scope::Env),
+            ("ui", Scope::User),
+        ] {
+            provenance.winner.insert(key.to_string(), scope);
+        }
+        let resolved = config_core::Resolved {
+            json: serde_json::json!({
+                "extras": {"probe": {"enabled": true, "label": "org"}},
+                "daemon-pid-file": "/run/ah/server.pid",
+                "ui": "tui",
+            }),
+            provenance,
+            conflicts: Vec::new(),
+            layer_errors: Vec::new(),
+        };
+        assert_eq!(
+            database_values(&resolved),
+            serde_json::json!({"extras": {"probe": {"enabled": true, "label": "org"}}})
+        );
     }
 
     /// Verifies AcpConfig defaults are secure and ACP is opt-in.

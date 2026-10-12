@@ -2202,12 +2202,13 @@ async fn hosted_server_refuses_drifted_org_resource_ledger_clear_function() {
 }
 
 /// `workspaces` (the workspace catalog) is forced-RLS by ah-migrate
-/// convergence only, keyed by `org_id`, with request SELECT and INSERT, UPDATE
-/// of `team_id` and the enrollment columns alone, and exactly USAGE on its id
-/// sequence, so the product boot posture check is the only thing that notices
-/// drift. Independent drifts, one at a time, each reverted exactly: RLS no
-/// longer FORCED, RLS disabled, the request INSERT taken away, a request
-/// DELETE, table-wide request UPDATE, the `team_id` UPDATE taken away, an
+/// convergence only, keyed by `org_id`, with request SELECT, INSERT and DELETE
+/// (catalog deletion), UPDATE of `team_id` and the enrollment columns alone,
+/// and exactly USAGE on its id sequence, so the product boot posture check is
+/// the only thing that notices drift. Independent drifts, one at a time, each
+/// reverted exactly: RLS no longer FORCED, RLS disabled, the request INSERT
+/// taken away, the request DELETE taken away, request TRUNCATE, table-wide
+/// request UPDATE, the `team_id` UPDATE taken away, an
 /// enrollment-column UPDATE taken away, an extra request column UPDATE (a
 /// rename, an identity change), the `team_id` UPDATE made grantable, a
 /// platform worker SELECT, the request's sequence USAGE taken away, request
@@ -2260,8 +2261,12 @@ async fn hosted_server_refuses_drifted_workspaces_relation() {
             format!("GRANT INSERT ON TABLE {table} TO {request}"),
         ),
         (
-            format!("GRANT DELETE ON TABLE {table} TO {request}"),
             format!("REVOKE DELETE ON TABLE {table} FROM {request}"),
+            format!("GRANT DELETE ON TABLE {table} TO {request}"),
+        ),
+        (
+            format!("GRANT TRUNCATE ON TABLE {table} TO {request}"),
+            format!("REVOKE TRUNCATE ON TABLE {table} FROM {request}"),
         ),
         (
             format!("GRANT UPDATE ON TABLE {table} TO {request}"),

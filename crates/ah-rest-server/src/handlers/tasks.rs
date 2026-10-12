@@ -913,6 +913,17 @@ pub async fn create_task(
     })?;
     reject_tenant_supplied_acp_launch_commands(&request, state.config.deployment_mode)?;
     validate_sub_session_launch(&request, state.config.deployment_mode)?;
+    // The workspace the task runs for, by its catalog identity (WA1). It must
+    // be a workspace of the caller's team; its sessions then resolve that
+    // workspace's DB workspace configuration layer.
+    let workspace_uid = match request.workspace.as_ref().and_then(|w| w.id.as_deref()) {
+        Some(uid) => Some(
+            crate::handlers::workspaces::workspace_in_caller_scope(&state, &team_ctx, uid)
+                .await?
+                .uid,
+        ),
+        None => None,
+    };
 
     // Debug: log agent details for E2E test debugging
     for (i, agent) in request.agents.iter().enumerate() {
@@ -1927,6 +1938,20 @@ pub async fn create_task(
             tracing::error!(error = %e, session_id = %session_id, "Failed to create session record");
             ServerError::Internal(format!("Failed to create session record: {}", e))
         })?;
+
+        // Before the launch parameters below make the session runnable, so the
+        // executor never resolves its configuration without its workspace.
+        if let Some(uid) = &workspace_uid {
+            let mut tx = state.db.begin_tenant_tx(tenant_ctx.org_id().as_ref()).await?;
+            ah_local_db::WorkspaceReferences::record_task_workspace(
+                tx.as_mut(),
+                &task_id,
+                std::slice::from_ref(session_id),
+                uid,
+            )
+            .await?;
+            tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+        }
 
         if let Some(job) = hosted_byo_jobs.iter().find(|job| job.session_id == *session_id) {
             let executor_id = hosted_byo_executor_id.as_deref().ok_or_else(|| {

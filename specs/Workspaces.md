@@ -6,7 +6,7 @@ last_updated: 2026-10-11
 
 # Workspaces
 
-<!-- cspell:words unenroll -->
+<!-- cspell:words unenroll unenrollment -->
 
 ## Summary
 
@@ -167,11 +167,28 @@ tier ([Configuration](Configuration.md)); any other revision is untrusted.
   `unenroll` refuse it, and `show` does not ask it. The user names the server
   with `--remote-server`, `AH_REMOTE_SERVER` or their own configuration.
 
-Configuration resolution reads only the local record, keyed by the identity in
-`.ah-workspace`; it never contacts a server, because it runs before the
-configuration that names a server is known, and a server named by the checkout
-could vouch for any revision. The record lives outside the checkout, so a
-repository cannot enroll itself by committing a file.
+Configuration resolution reads the local record, keyed by the identity in
+`.ah-workspace`. It also merges the workspace's **DB workspace layer**, keyed by
+the same identity, from the one place sessions of this resolution would run:
+
+- with no server configured, this machine's database (which the local server
+  shares);
+- with a server the invoking user named (`--api-base-url`, `AH_REMOTE_SERVER`,
+  their own configuration, or a workspace file at its enrolled revision), that
+  server (`GET /api/v1/workspaces/{id}/configuration`). Its answer carries the
+  catalog entry too, and the local record is brought in line with it before the
+  workspace file's trust is decided, so an unenrollment made from another
+  machine reaches this one at its next resolution, not only at its next
+  `ah workspace show`;
+- with a server named only by the checkout's own configuration, nothing: that
+  server is not asked, because it could vouch for any revision and a DB layer
+  carries the configured trust tier. A provisional identity is registered with
+  no server, so its layer is the local database's.
+
+Which server applies is itself configuration, so resolution runs once without the
+DB workspace layer to learn it, then again with the layer. A layer that cannot be
+read is reported and contributes nothing. The record lives outside the checkout,
+so a repository cannot enroll itself by committing a file.
 
 ### Workspace reproduction on executors
 
@@ -222,7 +239,7 @@ The Semantic Index database is stored per repository (in each repo's `.ah/semant
 
 ### Manager lifecycle
 
-The Manager Agent is created the first time `ah manager` is invoked within a workspace. It is destroyed when the workspace is deleted from the server's catalog (planned: `ah workspace delete`).
+The Manager Agent is created the first time `ah manager` is invoked within a workspace. When the workspace is deleted from the server's catalog (`ah workspace delete`), the server emits the workspace-deleted event; destroying the Manager Agent on that event is planned.
 
 ## Relationship to Repository Selection
 
@@ -309,7 +326,7 @@ ah workspace create /home/user/projects/my-workspace
 
 ### `ah workspace show`
 
-Displays details for the current workspace (resolved via auto-detection or a path argument). Output includes the root path, the workspace ID and whether it is enrolled or path-derived, the detection method, the configuration source (kind, origin, repository, revision, path, and the workspace file's load outcome and trust tier), the enrollment (state, accepted source and revision, who enrolled or revoked it and when — refreshed from the server first when one is configured), any unread legacy `.ah/config.toml`, the name, the list of repositories, and Manager Agent state.
+Displays details for the current workspace (resolved via auto-detection or a path argument). Output includes the root path, the workspace ID and whether it is enrolled or path-derived, the detection method, the configuration source (kind, origin, repository, revision, path, and the workspace file's load outcome and trust tier), the DB workspace layer (where it came from and the fragments merged), the enrollment (state, accepted source and revision, who enrolled or revoked it and when — refreshed from the server first when one is configured), any unread legacy `.ah/config.toml`, the name, the list of repositories, and Manager Agent state.
 
 ```bash
 ah workspace show
@@ -343,14 +360,38 @@ ah workspace import-legacy-config [--from <PATH>] [--dry-run]
 
 ### `ah workspace delete`
 
-☐ Planned with the catalog's delete endpoint (campaign WA1): removes a
-registered workspace from the server's catalog, which emits a workspace-deleted
-event, and this machine's record of it. It does not delete any files on disk;
-`--clean` also removes the `.ah/` directory and the `.ah-workspace` marker.
+Deletes a registered workspace from the server's catalog
+(`DELETE /api/v1/workspaces/{id}`, which needs workspace-administration
+permission on the owning team and emits a workspace-deleted event), and this
+machine's record of it. A provisional identity was never registered, so only
+this machine's record is deleted. Every task and session that referenced the
+workspace remains, naming it by identity. It does not delete any files on disk;
+`--clean` also removes the `.ah/` directory and the `.ah-workspace` marker. A
+server named only by the checkout's own configuration is refused, as for
+`enroll`.
 
 ```bash
 ah workspace delete
 ah workspace delete --clean
+```
+
+### `ah workspace migrate`
+
+Reconciles the workspace references stored in this machine's database with
+workspace identities, following
+[Workspace Repositories → Identity → Migration](Workspace-Repositories.md#identity):
+paths map to the identity of the enrolled workspace detected there, the
+integer `sessions.workspace_id` maps through the catalog, free-form names map by
+an exact identity or name within the owning team, and the DB workspace
+configuration keys that are integer ids move to the identity. Unresolvable,
+ambiguous and conflicting references are reported, never guessed, and no
+workspace is created. `--dry-run` prints the full mapping and conflict report
+and writes nothing; `--format json` prints it as JSON. Tasks and sessions keep
+their rows: only their `workspace_uid` is filled.
+
+```bash
+ah workspace migrate --dry-run
+ah workspace migrate
 ```
 
 ## Configuration
@@ -400,5 +441,6 @@ implemented, and the proposal replaces them; see
   longer hold once project materialization and dedicated configuration repositories exist.
 
 The auto-detection algorithm, workspace identity, `.ah-workspace` format, the
-`.ah/config.toml` treatment, enrollment and the workspace catalog (apart from
-deletion) above already reflect the implemented part of the proposal.
+`.ah/config.toml` treatment, enrollment, the workspace catalog (including
+deletion), `ah workspace migrate` and the DB workspace layer above already
+reflect the implemented part of the proposal.

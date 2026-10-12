@@ -119,6 +119,8 @@ struct Principal {
 struct HostedServer {
     base_url: String,
     seed: AnyPool,
+    /// The server's workspace catalog events, subscribed to before it serves.
+    events: std::sync::Arc<ah_rest_server::workspace_events::WorkspaceEvents>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     serving: Option<tokio::task::JoinHandle<Result<(), ah_rest_server::ServerError>>>,
     fixture: HostedFixture,
@@ -187,6 +189,7 @@ impl HostedServer {
             ..Default::default()
         };
         let server = Server::new(config).await.expect("the real hosted server boots");
+        let events = server.workspace_events();
         let bound = server.bind().await.expect("bind the hosted server");
         let base_url = format!("http://{}", bound.local_addr());
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -200,6 +203,7 @@ impl HostedServer {
         Self {
             base_url,
             seed,
+            events,
             shutdown: Some(shutdown),
             serving: Some(serving),
             fixture,
@@ -278,14 +282,28 @@ impl HostedServer {
     /// A user who is an ordinary member (`viewer`) of the organization and
     /// holds `team_role` in `team`, with a token naming that team.
     async fn member(&self, label: &str, org_id: &str, team_id: &str, team_role: &str) -> Principal {
+        self.member_with_org_role(label, org_id, team_id, team_role, "viewer").await
+    }
+
+    /// A user who holds `org_role` in the organization and `team_role` in
+    /// `team`, with a token naming that team.
+    async fn member_with_org_role(
+        &self,
+        label: &str,
+        org_id: &str,
+        team_id: &str,
+        team_role: &str,
+        org_role: &str,
+    ) -> Principal {
         let user_id = self.create_user(label).await;
         sqlx::query(
             "INSERT INTO org_members (id, org_id, user_id, role) \
-             VALUES ($1, $2::uuid, $3, 'viewer')",
+             VALUES ($1, $2::uuid, $3, $4)",
         )
         .bind(uuid::Uuid::new_v4().to_string())
         .bind(org_id)
         .bind(&user_id)
+        .bind(org_role)
         .execute(&self.seed)
         .await
         .unwrap_or_else(|error| panic!("org membership of {label}: {error}"));
@@ -378,6 +396,19 @@ impl Machine {
         args: &[&str],
         log: &mut FailureLog,
     ) -> Output {
+        self.ah_with_env(cwd, principal, args, &[], log)
+    }
+
+    /// [`Self::ah`] with extra environment variables (the invoking user's
+    /// `AH_REMOTE_SERVER`, say).
+    fn ah_with_env(
+        &self,
+        cwd: &Path,
+        principal: Option<&Principal>,
+        args: &[&str],
+        env: &[(&str, &str)],
+        log: &mut FailureLog,
+    ) -> Output {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_ah"));
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("AH_") {
@@ -398,10 +429,13 @@ impl Machine {
         if let Some(principal) = principal {
             cmd.env("AH_JWT", &principal.token);
         }
+        for (key, value) in env {
+            cmd.env(key, value);
+        }
         let output = cmd.output().expect("run ah");
         log.output(
             &format!(
-                "ah {} (in {}, home {})",
+                "ah {} (in {}, home {}, env {env:?})",
                 args.join(" "),
                 cwd.display(),
                 self.home.display()
@@ -1085,4 +1119,680 @@ async fn e2e_wa1_offline_enrollment_reconciles_on_registration() {
     assert_ne!(fresh_uid, uid, "--new mints a new identity");
     assert!(!fresh_provisional);
     assert_eq!(fresh_rows, vec![format!("{team_b}:enrolled:{revision}")]);
+}
+
+/// Every workspace-deleted event the server published so far, by identity.
+fn drain_deleted_events(
+    events: &mut tokio::sync::broadcast::Receiver<ah_rest_server::workspace_events::WorkspaceEvent>,
+) -> Vec<String> {
+    let mut deleted = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            ah_rest_server::workspace_events::WorkspaceEvent::Deleted { workspace_id, .. } => {
+                deleted.push(workspace_id);
+            }
+        }
+    }
+    deleted
+}
+
+/// The integer catalog id of workspace `uid`, read as the database owner.
+async fn catalog_id(seed: &AnyPool, uid: &str) -> i64 {
+    sqlx::query_scalar("SELECT id FROM workspaces WHERE uid = $1")
+        .bind(uid)
+        .fetch_one(seed)
+        .await
+        .unwrap_or_else(|error| panic!("catalog id of {uid}: {error}"))
+}
+
+/// Real server. A workspace deleted through the catalog API, and through
+/// `ah workspace delete` for a registered workspace, is no longer read or
+/// listed; a subscriber to workspace-deleted events observes each deleted ID
+/// exactly once; the task and session that referenced the deleted workspace
+/// remain, the session now naming it by identity; and its integer id is never
+/// issued again. A provisional workspace is deleted from this machine's record
+/// alone, and `--clean` removes `.ah/` and `.ah-workspace`.
+///
+/// Negative control: a member of the owning team without
+/// workspace-administration permission, and an administrator of another team,
+/// cannot delete the workspace (through the API or `ah workspace delete`), and
+/// no event is published for a refused deletion.
+///
+/// Vacuity guard: the workspaces are listed, the history rows reference the
+/// workspace, and the CLI's workspace is recorded on the machine before the
+/// deletions.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_wa1_catalog_api_delete() {
+    let mut log = FailureLog::new("wa1-catalog", "e2e_wa1_catalog_api_delete");
+    let server = HostedServer::start(&log_dir()).await;
+    let mut events = server.events.subscribe();
+    let org = server.create_org("delete-org").await;
+    let team = server.create_team(&org, "team").await;
+    let other_team = server.create_team(&org, "other-team").await;
+    let admin = server.member("admin", &org, &team, "team_admin").await;
+    let member = server.member("member", &org, &team, "member").await;
+    let outsider = server.member("outsider", &org, &other_team, "team_admin").await;
+
+    // --- Through the catalog API ---------------------------------------------
+    let doomed = server
+        .client(&admin)
+        .create_workspace(&CreateWorkspaceRequest {
+            name: "doomed".to_string(),
+        })
+        .await
+        .expect("the administrator creates a workspace");
+    let doomed_row = catalog_id(&server.seed, &doomed.id).await;
+    let task_id = format!("wa1-delete-task-{}", uniq());
+    let session_id = format!("wa1-delete-session-{}", uniq());
+    sqlx::query(
+        "INSERT INTO tasks (id, org_id, team_id, prompt, status, workspace_path, workspace_uid) \
+         VALUES ($1, $2::uuid, $3, 'history', 'completed', '/history/checkout', $4)",
+    )
+    .bind(&task_id)
+    .bind(&org)
+    .bind(&team)
+    .bind(&doomed.id)
+    .execute(&server.seed)
+    .await
+    .expect("seed a task that references the workspace");
+    sqlx::query(
+        "INSERT INTO sessions (id, org_id, team_id, task_id, workspace_id, status, started_at) \
+         VALUES ($1, $2::uuid, $3, $4, $5, 'completed', now()::text)",
+    )
+    .bind(&session_id)
+    .bind(&org)
+    .bind(&team)
+    .bind(&task_id)
+    .bind(doomed_row)
+    .execute(&server.seed)
+    .await
+    .expect("seed a session that references the workspace by its catalog row");
+    let history = |label: &'static str| {
+        let seed = server.seed.clone();
+        let task_id = task_id.clone();
+        let session_id = session_id.clone();
+        async move {
+            let task: (String, Option<String>) =
+                sqlx::query_as("SELECT workspace_path, workspace_uid FROM tasks WHERE id = $1")
+                    .bind(&task_id)
+                    .fetch_one(&seed)
+                    .await
+                    .expect("read the task");
+            let session: (Option<i64>, Option<String>) = sqlx::query_as(
+                "SELECT CAST(workspace_id AS BIGINT), workspace_uid FROM sessions WHERE id = $1",
+            )
+            .bind(&session_id)
+            .fetch_one(&seed)
+            .await
+            .expect("read the session");
+            format!("{label}: task={task:?} session={session:?}")
+        }
+    };
+    let history_before = history("before").await;
+    let listed_before = ids(&server.client(&admin).list_workspaces().await.expect("list"));
+
+    let member_refused = server
+        .client(&member)
+        .delete_workspace(&doomed.id)
+        .await
+        .expect_err("a member without workspace-administration permission must be refused");
+    let outsider_refused = server
+        .client(&outsider)
+        .delete_workspace(&doomed.id)
+        .await
+        .expect_err("another team's administrator must be refused");
+    let events_after_refusals = drain_deleted_events(&mut events);
+    let listed_after_refusals = ids(&server.client(&admin).list_workspaces().await.expect("list"));
+
+    let deleted = server
+        .client(&admin)
+        .delete_workspace(&doomed.id)
+        .await
+        .expect("the administrator deletes the workspace");
+    let read_after = server
+        .client(&admin)
+        .get_workspace(&doomed.id)
+        .await
+        .expect_err("a deleted workspace is not read");
+    let listed_after = ids(&server.client(&admin).list_workspaces().await.expect("list"));
+    let deleted_again = server
+        .client(&admin)
+        .delete_workspace(&doomed.id)
+        .await
+        .expect_err("a deleted workspace cannot be deleted twice");
+    let events_after_api = drain_deleted_events(&mut events);
+    let history_after = history("after").await;
+
+    // --- Through `ah workspace delete`, for a registered workspace -------------
+    let (fixture, _revision) = relaxing_workspace();
+    let checkout = fixture.root.clone();
+    let machine = Machine::new(&fixture.base, "dev");
+    let remote = server.base_url.clone();
+    machine.ah_ok(
+        &checkout,
+        Some(&admin),
+        &["workspace", "enroll", "--remote-server", &remote],
+        &mut log,
+    );
+    let (registered, _) = declared_identity(&checkout).expect("enroll writes the identity");
+    let registered_row = catalog_id(&server.seed, &registered).await;
+    let local_ids = |log: &mut FailureLog| -> Vec<String> {
+        let out = machine.ah_ok(
+            &checkout,
+            None,
+            &["workspace", "list", "--format", "json"],
+            log,
+        );
+        let entries: Vec<Workspace> = serde_json::from_str(&out).expect("local list JSON");
+        ids(&entries)
+    };
+    let local_before = local_ids(&mut log);
+    let member_cli = machine.ah(
+        &checkout,
+        Some(&member),
+        &["workspace", "delete", "--remote-server", &remote],
+        &mut log,
+    );
+    let member_cli_stderr = String::from_utf8_lossy(&member_cli.stderr).into_owned();
+    let cli_deleted = machine.ah(
+        &checkout,
+        Some(&admin),
+        &["workspace", "delete", "--remote-server", &remote],
+        &mut log,
+    );
+    let cli_read_after = server
+        .client(&admin)
+        .get_workspace(&registered)
+        .await
+        .expect_err("the workspace `ah workspace delete` deleted is not read");
+    let local_after = local_ids(&mut log);
+    let identity_after = declared_identity(&checkout);
+    let events_after_cli = drain_deleted_events(&mut events);
+
+    // --- A provisional workspace, with --clean ---------------------------------
+    let (offline_fixture, _) = relaxing_workspace();
+    let offline = offline_fixture.root.clone();
+    let offline_machine = Machine::new(&offline_fixture.base, "offline");
+    offline_machine.ah_ok(&offline, None, &["workspace", "enroll"], &mut log);
+    let (provisional, is_provisional) =
+        declared_identity(&offline).expect("an offline enrollment writes the identity");
+    std::fs::create_dir_all(offline.join(".ah/memory")).expect("workspace runtime state");
+    let cleaned = offline_machine.ah(
+        &offline,
+        None,
+        &["workspace", "delete", "--clean"],
+        &mut log,
+    );
+    let offline_list = offline_machine.ah_ok(
+        &offline,
+        None,
+        &["workspace", "list", "--format", "json"],
+        &mut log,
+    );
+    let offline_entries: Vec<Workspace> =
+        serde_json::from_str(&offline_list).expect("offline list JSON");
+    let events_after_offline = drain_deleted_events(&mut events);
+
+    // A workspace created after the deletions gets a fresh id.
+    let next = server
+        .client(&admin)
+        .create_workspace(&CreateWorkspaceRequest {
+            name: "next".to_string(),
+        })
+        .await
+        .expect("create another workspace");
+    let next_row = catalog_id(&server.seed, &next.id).await;
+    server.stop().await;
+
+    // Vacuity guard.
+    assert!(listed_before.contains(&doomed.id), "vacuity: listed before");
+    assert_eq!(
+        history_before,
+        format!(
+            "before: task=(\"/history/checkout\", Some({:?})) session=(Some({doomed_row}), None)",
+            doomed.id
+        ),
+        "vacuity: the history references the workspace"
+    );
+    assert!(
+        local_before.contains(&registered),
+        "vacuity: the CLI's workspace is recorded on the machine"
+    );
+
+    // Negative control: refused deletions change nothing and publish nothing.
+    assert_eq!(refusal_status(&member_refused), 403, "{member_refused}");
+    assert_eq!(refusal_status(&outsider_refused), 404, "{outsider_refused}");
+    assert!(
+        events_after_refusals.is_empty(),
+        "{events_after_refusals:?}"
+    );
+    assert!(listed_after_refusals.contains(&doomed.id));
+    assert!(
+        !member_cli.status.success(),
+        "a member must not delete through the CLI"
+    );
+    assert!(
+        member_cli_stderr.contains("workspace-administration permission"),
+        "the refusal names the missing permission: {member_cli_stderr}"
+    );
+
+    // Deleted through the API.
+    assert_eq!(deleted.id, doomed.id);
+    assert_eq!(refusal_status(&read_after), 404, "{read_after}");
+    assert!(!listed_after.contains(&doomed.id), "{listed_after:?}");
+    assert_eq!(refusal_status(&deleted_again), 404, "{deleted_again}");
+    assert_eq!(
+        events_after_api,
+        vec![doomed.id.clone()],
+        "a subscriber observes the deleted ID exactly once"
+    );
+    assert_eq!(
+        history_after,
+        format!(
+            "after: task=(\"/history/checkout\", Some({:?})) session=(None, Some({:?}))",
+            doomed.id, doomed.id
+        ),
+        "the task and session remain; the session names the workspace by identity"
+    );
+
+    // Deleted through `ah workspace delete`.
+    assert!(
+        cli_deleted.status.success(),
+        "ah workspace delete: {}",
+        String::from_utf8_lossy(&cli_deleted.stderr)
+    );
+    assert_eq!(refusal_status(&cli_read_after), 404, "{cli_read_after}");
+    assert!(
+        !local_after.contains(&registered),
+        "this machine's record goes too: {local_after:?}"
+    );
+    assert_eq!(
+        identity_after.map(|(uid, _)| uid),
+        Some(registered.clone()),
+        "without --clean no file is touched"
+    );
+    assert_eq!(events_after_cli, vec![registered.clone()]);
+
+    // A provisional workspace, cleaned.
+    assert!(
+        is_provisional,
+        "vacuity: an offline enrollment is provisional"
+    );
+    assert!(
+        cleaned.status.success(),
+        "ah workspace delete --clean: {}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    assert!(
+        !ids(&offline_entries).contains(&provisional),
+        "the provisional record is deleted"
+    );
+    assert!(
+        !offline.join(".ah-workspace").exists(),
+        "--clean removes .ah-workspace"
+    );
+    assert!(!offline.join(".ah").exists(), "--clean removes .ah/");
+    assert!(
+        events_after_offline.is_empty(),
+        "a provisional workspace was never in the server's catalog"
+    );
+
+    // Ids are never reused.
+    assert!(
+        next_row > doomed_row.max(registered_row),
+        "a new workspace must not reuse a deleted id ({next_row} after {doomed_row} and \
+         {registered_row})"
+    );
+}
+
+/// A workspace checkout committing `files`; returns the fixture.
+fn workspace_with(files: &[(&str, &str)]) -> WorkspaceFixture {
+    let fixture = WorkspaceFixture::builder().build().expect("fixture");
+    fixture
+        .commit_files(&fixture.root, files, "workspace configuration")
+        .expect("commit the files");
+    fixture
+}
+
+/// Real server and CLI. A DB workspace value set through the configuration API
+/// (`PUT /api/v1/extras/defaults` at the workspace scope, keyed by the
+/// workspace's identity) appears in a session's resolved configuration
+/// (`GET /api/v1/sessions/{id}/configuration`, the resolution the server's
+/// Extensions consumption reads) and in `ah config --explain` with its
+/// `db-workspace` origin, when the invoking user names the server.
+///
+/// Negative control: the value set for another workspace does not appear in
+/// either; and a server named only by the checkout's own configuration is not
+/// asked, so the value does not appear there.
+///
+/// Vacuity guard: both values are asserted to be stored, each keyed by its own
+/// workspace's identity, and each session to record its workspace.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_wa1_db_workspace_scope_reaches_sessions() {
+    let mut log = FailureLog::new("wa1-catalog", "e2e_wa1_db_workspace_scope_reaches_sessions");
+    let server = HostedServer::start(&log_dir()).await;
+    let org = server.create_org("scope-org").await;
+    let team = server.create_team(&org, "team").await;
+    // An organization administrator (the extras defaults are admin-gated) who
+    // administers the team's workspaces.
+    let admin = server.member_with_org_role("admin", &org, &team, "team_admin", "admin").await;
+    let remote = server.base_url.clone();
+
+    let fixture_a = workspace_with(&[("README.md", "a\n")]);
+    let fixture_b = workspace_with(&[("README.md", "b\n")]);
+    let machine = Machine::new(&fixture_a.base, "dev");
+    for (checkout, name) in [(&fixture_a.root, "alpha"), (&fixture_b.root, "beta")] {
+        machine.ah_ok(
+            checkout,
+            Some(&admin),
+            &[
+                "workspace",
+                "enroll",
+                "--name",
+                name,
+                "--remote-server",
+                &remote,
+            ],
+            &mut log,
+        );
+    }
+    let (uid_a, _) = declared_identity(&fixture_a.root).expect("identity a");
+    let (uid_b, _) = declared_identity(&fixture_b.root).expect("identity b");
+
+    // The values, through the configuration API.
+    for (uid, extra) in [(&uid_a, "wa1-probe-a"), (&uid_b, "wa1-probe-b")] {
+        server
+            .client(&admin)
+            .set_extra_defaults(&ah_rest_api_contract::SetExtraDefaultsRequest {
+                scope: ah_rest_api_contract::ExtraOptionsScope::Workspace,
+                workspace_id: Some(uid.clone()),
+                repo_id: None,
+                add: vec![ah_rest_api_contract::ExtrasWithEntry {
+                    name: extra.to_string(),
+                    version: None,
+                    options: None,
+                }],
+                remove: Vec::new(),
+            })
+            .await
+            .unwrap_or_else(|error| panic!("set the DB workspace value of {uid}: {error}"));
+    }
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT scope_key || ':' || CAST(document AS TEXT) FROM config_fragments \
+         WHERE scope = 'workspace' AND CAST(org_id AS TEXT) = $1 ORDER BY scope_key",
+    )
+    .bind(&org)
+    .fetch_all(&server.seed)
+    .await
+    .expect("read the stored DB workspace values");
+
+    // A session of each workspace.
+    let mut sessions = Vec::new();
+    for uid in [&uid_a, &uid_b] {
+        let task_id = format!("wa1-scope-task-{}", uniq());
+        let session_id = format!("wa1-scope-session-{}", uniq());
+        sqlx::query(
+            "INSERT INTO tasks (id, org_id, team_id, prompt, status, workspace_uid) \
+             VALUES ($1, $2::uuid, $3, 'scope', 'completed', $4)",
+        )
+        .bind(&task_id)
+        .bind(&org)
+        .bind(&team)
+        .bind(uid)
+        .execute(&server.seed)
+        .await
+        .expect("seed a task of the workspace");
+        sqlx::query(
+            "INSERT INTO sessions (id, org_id, team_id, task_id, workspace_uid, status, started_at) \
+             VALUES ($1, $2::uuid, $3, $4, $5, 'completed', now()::text)",
+        )
+        .bind(&session_id)
+        .bind(&org)
+        .bind(&team)
+        .bind(&task_id)
+        .bind(uid)
+        .execute(&server.seed)
+        .await
+        .expect("seed a session of the workspace");
+        sessions.push(session_id);
+    }
+    let mut resolved = Vec::new();
+    for session_id in &sessions {
+        resolved.push(
+            server
+                .client(&admin)
+                .get_session_configuration(session_id)
+                .await
+                .unwrap_or_else(|error| panic!("resolve session {session_id}: {error}")),
+        );
+    }
+
+    // `ah config --explain` in each checkout, with the server the user named.
+    let user_named = [("AH_REMOTE_SERVER", remote.as_str())];
+    let explain = |checkout: &Path, key: &str, env: &[(&str, &str)], log: &mut FailureLog| {
+        let output = machine.ah_with_env(
+            checkout,
+            Some(&admin),
+            &["config", key, "--explain"],
+            env,
+            log,
+        );
+        assert!(
+            output.status.success(),
+            "ah config {key} --explain: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let explain_a = explain(
+        &fixture_a.root,
+        "extras.wa1-probe-a.enabled",
+        &user_named,
+        &mut log,
+    );
+    let explain_a_other = explain(
+        &fixture_a.root,
+        "extras.wa1-probe-b.enabled",
+        &user_named,
+        &mut log,
+    );
+    let explain_b = explain(
+        &fixture_b.root,
+        "extras.wa1-probe-b.enabled",
+        &user_named,
+        &mut log,
+    );
+
+    // The checkout names the server itself (its repository scope): not asked.
+    let named_by_checkout = fixture_a.base.join("named-by-checkout");
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(&fixture_a.root)
+        .arg(&named_by_checkout)
+        .status()
+        .expect("copy the checkout");
+    assert!(copied.success(), "cp -a failed");
+    std::fs::create_dir_all(named_by_checkout.join(".agents")).expect(".agents");
+    std::fs::write(
+        named_by_checkout.join(".agents/config.toml"),
+        format!("remote-server = \"{remote}\"\n"),
+    )
+    .expect("the checkout names the server");
+    let explain_named = explain(
+        &named_by_checkout,
+        "extras.wa1-probe-a.enabled",
+        &[],
+        &mut log,
+    );
+    let explain_named_layers = machine.ah_ok(
+        &named_by_checkout,
+        Some(&admin),
+        &["config", "--explain"],
+        &mut log,
+    );
+    server.stop().await;
+
+    // Vacuity guard.
+    assert_eq!(
+        stored.len(),
+        2,
+        "vacuity: one DB workspace value per workspace: {stored:?}"
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|row| row.starts_with(&format!("{uid_a}:")) && row.contains("wa1-probe-a"))
+            && stored
+                .iter()
+                .any(|row| row.starts_with(&format!("{uid_b}:")) && row.contains("wa1-probe-b")),
+        "vacuity: each value is keyed by its workspace's identity: {stored:?}"
+    );
+    assert_eq!(resolved[0].workspace_id.as_deref(), Some(uid_a.as_str()));
+    assert_eq!(resolved[1].workspace_id.as_deref(), Some(uid_b.as_str()));
+
+    // The session's resolved configuration.
+    let enabled = |configuration: &ah_rest_api_contract::SessionConfiguration, extra: &str| {
+        configuration
+            .document
+            .pointer(&format!("/extras/{extra}/enabled"))
+            .and_then(serde_json::Value::as_bool)
+    };
+    let key_a = "extras.wa1-probe-a.enabled";
+    let key_b = "extras.wa1-probe-b.enabled";
+    assert_eq!(
+        enabled(&resolved[0], "wa1-probe-a"),
+        Some(true),
+        "{:?}",
+        resolved[0]
+    );
+    assert_eq!(
+        resolved[0].origins.get(key_a).map(String::as_str),
+        Some("db-workspace"),
+        "{:?}",
+        resolved[0].origins
+    );
+    assert_eq!(
+        enabled(&resolved[0], "wa1-probe-b"),
+        None,
+        "negative control: another workspace's value does not reach the session"
+    );
+    assert_eq!(enabled(&resolved[1], "wa1-probe-b"), Some(true));
+    assert_eq!(
+        resolved[1].origins.get(key_b).map(String::as_str),
+        Some("db-workspace")
+    );
+    assert_eq!(enabled(&resolved[1], "wa1-probe-a"), None);
+
+    // `ah config --explain`.
+    assert!(
+        explain_a.contains("Winning scope: db-workspace")
+            && explain_a.contains("Owning fragment: extras")
+            && explain_a.contains(&format!("server {remote}")),
+        "the value resolves at the DB workspace scope, from the server:\n{explain_a}"
+    );
+    assert!(
+        explain_a_other.contains("Configuration key 'extras.wa1-probe-b.enabled' not found"),
+        "negative control: another workspace's value does not resolve here:\n{explain_a_other}"
+    );
+    assert!(
+        explain_b.contains("Winning scope: db-workspace"),
+        "{explain_b}"
+    );
+    assert!(
+        explain_named.contains("Configuration key 'extras.wa1-probe-a.enabled' not found"),
+        "a server the checkout names is not asked for the layer:\n{explain_named}"
+    );
+    assert!(
+        explain_named_layers.contains("NOT READ")
+            && explain_named_layers.contains("named by the checkout"),
+        "the layer listing says why:\n{explain_named_layers}"
+    );
+}
+
+/// Real server. An unenrollment made from one machine reaches another machine
+/// through configuration resolution alone: machine B, whose user names the
+/// server, trusts the enrolled revision of its copy of the workspace at its
+/// next `ah config --explain` and stops trusting it at the first one after
+/// machine A unenrolled — without running `ah workspace show` in between.
+///
+/// Negative control: machine C, whose copy is identical but whose user names
+/// no server, never trusts the revision: the trust it gains on B comes from
+/// the server's answer, not from the checkout.
+///
+/// Vacuity guard: machine B has no enrollment record before its first
+/// resolution, and the workspace file is the loaded layer in every state.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_wa1_unenroll_reaches_other_machines_through_resolution() {
+    let mut log = FailureLog::new(
+        "wa1-catalog",
+        "e2e_wa1_unenroll_reaches_other_machines_through_resolution",
+    );
+    let server = HostedServer::start(&log_dir()).await;
+    let org = server.create_org("live-org").await;
+    let team = server.create_team(&org, "team").await;
+    let admin = server.member("admin", &org, &team, "team_admin").await;
+    let developer = server.member("developer", &org, &team, "member").await;
+    let remote = server.base_url.clone();
+    let (fixture, revision) = relaxing_workspace();
+    let machine_a = Machine::new(&fixture.base, "a");
+    machine_a.ah_ok(
+        &fixture.root,
+        Some(&admin),
+        &["workspace", "enroll", "--remote-server", &remote],
+        &mut log,
+    );
+    let copy = fixture.base.join("machine-b-copy");
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(&fixture.root)
+        .arg(&copy)
+        .status()
+        .expect("copy the checkout");
+    assert!(copied.success(), "cp -a failed");
+    let machine_b = Machine::new(&fixture.base, "b");
+    let machine_c = Machine::new(&fixture.base, "c");
+    let user_named = [("AH_REMOTE_SERVER", remote.as_str())];
+    let trust = |machine: &Machine, env: &[(&str, &str)], log: &mut FailureLog| {
+        let output =
+            machine.ah_with_env(&copy, Some(&developer), &["config", "--explain"], env, log);
+        assert!(
+            output.status.success(),
+            "ah config --explain: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        reported_trust(&String::from_utf8_lossy(&output.stdout))
+    };
+    let b_record_before = machine_b.home.join("ah/daemon.sqlite").exists();
+    let b_before = trust(&machine_b, &user_named, &mut log);
+    let c_before = trust(&machine_c, &[], &mut log);
+
+    machine_a.ah_ok(
+        &fixture.root,
+        Some(&admin),
+        &["workspace", "unenroll", "--remote-server", &remote],
+        &mut log,
+    );
+    let b_after = trust(&machine_b, &user_named, &mut log);
+    let c_after = trust(&machine_c, &[], &mut log);
+    let rows = server.catalog_rows(&declared_identity(&copy).expect("identity").0).await;
+    server.stop().await;
+
+    assert!(
+        !b_record_before,
+        "vacuity: machine B has no enrollment record yet"
+    );
+    assert_eq!(rows, vec![format!("{team}:unenrolled:{revision}")]);
+    assert_eq!(
+        b_before, "configured",
+        "machine B trusts the enrolled revision the server it named vouches for"
+    );
+    assert_eq!(
+        b_after, "untrusted",
+        "machine B's next resolution reflects the unenrollment made on machine A"
+    );
+    assert_eq!(
+        c_before, "untrusted",
+        "negative control: no server, no trust"
+    );
+    assert_eq!(c_after, "untrusted");
 }
