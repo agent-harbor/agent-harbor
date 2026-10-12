@@ -66,6 +66,13 @@ fn ah_bin() -> PathBuf {
 /// path. `AH_CACHE_HOME` keeps git worktrees out of the developer's real cache.
 fn ah() -> Command {
     let mut command = Command::new(ah_bin());
+    insulate(&mut command);
+    command
+}
+
+/// The environment [`ah`] gives every child, for commands that run `ah`
+/// indirectly (through `unshare`, from inside a fake agent).
+fn insulate(command: &mut Command) {
     command
         .env("AH_HOME", ah_home())
         .env("HOME", ah_home())
@@ -76,6 +83,7 @@ fn ah() -> Command {
         .env_remove("AH_BRANCH_ID")
         .env_remove("AH_BRANCH_PATH")
         .env_remove("AH_BRANCH_EXEC_PATH")
+        .env_remove("AH_BRANCH_EXEC_INODE")
         .env_remove("AH_BRANCH_PROVIDER")
         .env_remove("AH_BRANCH_TASK_ID")
         .env_remove("AH_SNAPSHOT_PROVIDER")
@@ -84,7 +92,6 @@ fn ah() -> Command {
         .env_remove("AH_BRANCH_PRE_CREATE")
         .env_remove("AH_BRANCH_POST_CREATE")
         .env_remove("AH_BRANCH_TRUST_REPO_HOOKS");
-    command
 }
 
 fn run_ah(args: &[&str]) -> Output {
@@ -116,13 +123,39 @@ fn create_temp_git_repo() -> TempDir {
     dir
 }
 
+/// `git`, resolved once from the test process's `PATH`.
+///
+/// A spawn error from `Command::new("git").current_dir(dir)` does not say
+/// which of the two was missing: Rust reports a failed `chdir` in the child
+/// exactly like a missing program (`No such file or directory`). Resolving the
+/// program up front, and naming the directory in [`init_git_repo`], keeps the
+/// two apart — a host run once reported "git not found" for a directory the
+/// test had never created.
+fn git() -> Command {
+    static GIT: OnceLock<PathBuf> = OnceLock::new();
+    let program = GIT.get_or_init(|| {
+        which::which("git").unwrap_or_else(|error| {
+            panic!(
+                "`git` is not on the test process's PATH ({error}); PATH={:?}",
+                std::env::var_os("PATH")
+            )
+        })
+    });
+    Command::new(program)
+}
+
 fn init_git_repo(path: &Path) {
+    assert!(
+        path.is_dir(),
+        "init_git_repo: {} is not a directory (create it first)",
+        path.display()
+    );
     let run = |args: &[&str]| {
-        let out = Command::new("git")
+        let out = git()
             .args(args)
             .current_dir(path)
             .output()
-            .unwrap_or_else(|error| panic!("git {args:?}: {error}"));
+            .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", path.display()));
         assert!(
             out.status.success(),
             "git {args:?} failed: {}",
@@ -139,7 +172,7 @@ fn init_git_repo(path: &Path) {
 }
 
 fn git_worktree_count(repo: &Path) -> usize {
-    let out = Command::new("git")
+    let out = git()
         .args(["worktree", "list"])
         .current_dir(repo)
         .output()
@@ -316,6 +349,40 @@ fn branch_exec_propagates_exit_status_and_signals() {
         signaled.status.signal(),
         Some(libc::SIGTERM),
         "a signal death must be propagated as a signal death, not flattened to an exit code"
+    );
+}
+
+/// `ah branch exec` stops nothing the command leaves running: the command is
+/// the user's, and so is its background process
+/// (`specs/Task-Resource-Management.md`, "Processes a session leaves behind" —
+/// unlike an agent launch, which stops what it left in its view; see
+/// `a_finished_launch_leaves_no_process_holding_the_branch_view`).
+#[test]
+fn branch_exec_leaves_the_commands_background_processes_running() {
+    let mut log = FailureLog::new(SUITE, "leaves-background-processes-running");
+    let repo = create_temp_git_repo();
+    let name = unique_name("background");
+    let (_json, guard) = create_git_branch(repo.path(), &name, &mut log);
+    let pid_file = repo.path().join("background.pid");
+    let script = format!(
+        "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'",
+        pid_file.display()
+    );
+    let out = run_ah(&["branch", "exec", &guard.id, "--", "sh", "-c", &script]);
+    log.output("sh -c 'sleep 30 &'", &out);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("the command wrote its background pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    // SAFETY: clean up the process this test started.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert!(
+        alive,
+        "the command's background process was stopped with it"
     );
 }
 
@@ -1026,6 +1093,1342 @@ fn branch_exec_runs_in_zfs_cow_overlay_branch() -> anyhow::Result<()> {
         "the branch left ZFS datasets or snapshots behind: {leaked:?}"
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Launchers inside a branch view, on real mounts (no ZFS needed)
+// ---------------------------------------------------------------------------
+
+/// A fake `claude` (the production `AH_CLAUDE_BINARY` seam) that writes what it
+/// observes to `observed` and then runs `extra` — the observable is therefore
+/// where the agent ran and what it saw there.
+fn fake_agent(dir: &Path, observed: &Path, extra: &str) -> PathBuf {
+    let script = dir.join("fake-claude");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"--version\" ]; then echo '1.2.3 (Claude Code)'; exit 0; fi\n\
+             {{\n\
+             echo \"pwd=$(pwd -P)\"\n\
+             echo \"branch_path=$AH_BRANCH_PATH\"\n\
+             {extra}\n\
+             }} > '{}' 2>&1\n\
+             exit 0\n",
+            observed.display()
+        ),
+    )
+    .expect("write the fake agent");
+    let mut permissions = std::fs::metadata(&script).expect("stat").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&script, permissions).expect("chmod");
+    script
+}
+
+/// `key=value` lines into a lookup.
+fn observations(path: &Path) -> std::collections::HashMap<String, String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// Whether this host can build the unprivileged user + mount namespace the
+/// portable cells stage their two "datasets" in. Probed with the real tool.
+fn unshare_available() -> Result<(), String> {
+    let probe = Command::new("unshare")
+        .args(["-Urm", "--propagation", "private", "true"])
+        .output()
+        .map_err(|error| format!("`unshare` cannot be run: {error}"))?;
+    if probe.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "`unshare -Urm` failed: {}",
+            String::from_utf8_lossy(&probe.stderr).trim()
+        ))
+    }
+}
+
+/// The two "datasets" the portable cells stage, inside `unshare -Urm`: two
+/// tmpfs filesystems at `$BASE/src` (the source) and `$BASE/clone` (its
+/// branch), each holding the same workspace `ws` — a repository whose `.git`
+/// is a symlink to `../.repo/projects/repo.git` (the repo-tool layout), a
+/// sibling, and Agent Harbor's state directory. The clone has one extra commit
+/// (`clone-only`) and its own sibling marker. A tmpfs mounted below the source
+/// root stands for `~/.cache/agent-harbor/btrfs_mount`. `$BASE/src/home` is a
+/// home directory inside the dataset with no agent directories in it.
+///
+/// `launch ARGS…` runs `ah claude --no-record --no-sandbox ARGS…` with the branch's variables set as `ah <agent> --branch` exports
+/// them — the shape of a process that inherited them outside the view.
+/// `launch_in_background ARGS…` does the same with `$!` the launcher's PID.
+const STAGE_TWO_DATASETS: &str = r#"
+set -eu
+mkdir -p "$BASE/src" "$BASE/clone" "$BASE/home" "$BASE/sockets"
+mount -t tmpfs source-dataset "$BASE/src"
+mount -t tmpfs clone-dataset "$BASE/clone"
+ws="$BASE/src/ws"
+mkdir -p "$ws/repo" "$ws/sibling" "$ws/.repo/projects" "$ws/cache-mount" "$BASE/src/state" "$BASE/src/home"
+git init -q "$ws/repo"
+mv "$ws/repo/.git" "$ws/.repo/projects/repo.git"
+ln -s ../.repo/projects/repo.git "$ws/repo/.git"
+git -C "$ws/repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m initial
+echo source > "$ws/sibling/marker"
+echo host-state > "$BASE/src/state/marker"
+cp -a "$BASE/src/." "$BASE/clone/"
+echo clone > "$BASE/clone/ws/sibling/marker"
+git -C "$BASE/clone/ws/repo" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m clone-only
+mount -t tmpfs host-submount "$ws/cache-mount"
+echo host-submount > "$ws/cache-mount/marker"
+
+launch() {
+  ${LAUNCH_EXEC:-} env \
+  AH_BRANCH_ID=nested-probe \
+  AH_BRANCH_PATH="$ws/repo" \
+  AH_BRANCH_EXEC_PATH="$BASE/clone/ws/repo" \
+  AH_HOME="$BASE/src/state" STATE_DIR="$BASE/src/state" HOME="$BASE/home" \
+  AH_SOCKET_DIR="$BASE/sockets" \
+  AH_DAEMON_PID_FILE="$BASE/src/state/server.pid" \
+  AH_DAEMON_CONTROL_SOCK="$BASE/src/state/control.sock" \
+  ANTHROPIC_API_KEY=sk-ant-not-a-real-key \
+  AH_CLAUDE_BINARY="$AGENT" \
+    "$AH" claude --no-record --no-sandbox "$@"
+}
+# `launch` in the background with `$!` the launcher's own PID (a backgrounded
+# function is a subshell, whose PID is not the launcher's).
+launch_in_background() {
+  (LAUNCH_EXEC=exec; launch "$@") &
+}
+"#;
+
+/// Stage [`STAGE_TWO_DATASETS`] in a fresh user and mount namespace and run
+/// `scenario` there. The mounts end with the namespace; `scenario` writes what
+/// the host side observed to `$AFTER` (`$BASE/after.txt`) before it does.
+fn staged_branch_launch(base: &Path, agent: &Path, scenario: &str) -> Output {
+    let mut command = Command::new("unshare");
+    insulate(&mut command);
+    command
+        .args(["-Urm", "--propagation", "private", "sh", "-c"])
+        .arg(format!("{STAGE_TWO_DATASETS}\n{scenario}"))
+        .env("BASE", base)
+        .env("AH", ah_bin())
+        .env("AGENT", agent)
+        .env("AFTER", base.join("after.txt"))
+        .env_remove("IN_AGENT_SHELL")
+        .output()
+        .expect("run the staged launch")
+}
+
+/// Skip unless the staged cells' namespace can be built here.
+macro_rules! require_unshare {
+    () => {
+        if let Err(reason) = unshare_available() {
+            let reason = format!(
+                "unprivileged user and mount namespaces are unavailable ({reason}); the cell \
+                 stages its source and clone filesystems inside one. Runs on any Linux host \
+                 with unprivileged user namespaces."
+            );
+            ci_skip_tracker::skip!(reason.as_str());
+        }
+    };
+}
+
+/// **A nested launch outside the branch's view enters the view — the whole
+/// dataset of it — instead of running on the source tree.**
+///
+/// The hole: `ah <agent> --branch` exports `AH_BRANCH_PATH=<original path>`
+/// and `AH_BRANCH_EXEC_PATH=<clone>`, every descendant inherits them, and a
+/// launcher that trusted them skipped workspace preparation and ran wherever
+/// `AH_BRANCH_PATH` pointed. Outside the view that is the *source* tree.
+///
+/// Staged on real mounts without ZFS: inside `unshare -Urm`, two tmpfs
+/// filesystems play the source dataset and its clone, each holding the same
+/// workspace — a repository whose `.git` is a symlink to
+/// `../.repo/projects/repo.git` (the repo-tool layout of
+/// `issues/2026-10-12-a-sandbox-snapshots-only-its-launch-directory-…`), a
+/// sibling, and Agent Harbor's state directory. The clone has one extra commit
+/// and its own sibling marker. A loop-style mount below the source root stands
+/// for `~/.cache/agent-harbor/btrfs_mount`.
+///
+/// One launch, `ah claude` with the branch variables set and the source as
+/// its working directory, and every claim of the fix observed by the agent:
+///
+/// - `pwd` is the **original** path (path preservation);
+/// - git works and `HEAD` is the clone's commit, though the git directory lies
+///   outside the launch directory, and the agent's commit lands in the clone's
+///   `.repo` — the dataset root is bound, not only the launch directory;
+/// - the sibling is the clone's; the host's submount is still there (carried);
+/// - Agent Harbor's state directory is the **host's**, and a write to it
+///   reaches the host (the launcher's own state is never sent into the branch);
+/// - the agent's write in the repository lands in the clone, never in the source.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_nested_launch_outside_the_branch_view_runs_in_the_branch_at_the_original_path()
+-> anyhow::Result<()> {
+    require_unshare!();
+    let mut log = FailureLog::new(SUITE, "nested-launch-enters-branch-view");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let observed = base.join("observed.txt");
+    let after = base.join("after.txt");
+    let agent = fake_agent(
+        &base,
+        &observed,
+        r#"echo "head=$(git log -1 --format=%s 2>&1)"
+echo "sibling=$(cat ../sibling/marker 2>&1)"
+echo "submount=$(cat ../cache-mount/marker 2>&1)"
+echo "state=$(cat "$STATE_DIR/marker" 2>&1)"
+git -c user.name=agent -c user.email=agent@example.invalid commit -q --allow-empty -m agent-commit
+echo agent > written-by-agent
+echo agent > "$STATE_DIR/written-by-agent""#,
+    );
+
+    let out = staged_branch_launch(
+        &base,
+        &agent,
+        r#"
+cd "$ws/repo"
+status=0
+launch --non-interactive "observe where you run" || status=$?
+{
+  echo "ah_status=$status"
+  echo "source_head=$(git -C "$ws/repo" log -1 --format=%s)"
+  echo "clone_head=$(git -C "$BASE/clone/ws/repo" log -1 --format=%s)"
+  echo "in_source=$(test -e "$ws/repo/written-by-agent" && echo yes || echo no)"
+  echo "in_clone=$(test -e "$BASE/clone/ws/repo/written-by-agent" && echo yes || echo no)"
+  echo "host_state_write=$(cat "$BASE/src/state/written-by-agent" 2>&1)"
+} > "$AFTER"
+"#,
+    );
+    log.output("staged nested launch", &out);
+    let seen = observations(&observed);
+    let host = observations(&after);
+    std::fs::write(
+        base.join("summary.txt"),
+        format!("observed={seen:?}\nafter={host:?}"),
+    )
+    .ok();
+    assert!(
+        out.status.success() && host.get("ah_status").map(String::as_str) == Some("0"),
+        "the staged launch failed (after={host:?}):\n{}",
+        stderr_of(&out)
+    );
+
+    let repo = base.join("src/ws/repo");
+    assert_eq!(
+        seen.get("pwd").map(PathBuf::from),
+        Some(repo.clone()),
+        "PATH PRESERVATION: the agent runs at the original repository path ({seen:?})"
+    );
+    assert_eq!(
+        seen.get("head").map(String::as_str),
+        Some("clone-only"),
+        "ISOLATION: the agent must see the branch, not the source tree its claim names — \
+         and git must work with its directory outside the launch directory ({seen:?})"
+    );
+    assert_eq!(
+        seen.get("sibling").map(String::as_str),
+        Some("clone"),
+        "DATASET ROOT: a sibling of the repository is the branch's copy ({seen:?})"
+    );
+    assert_eq!(
+        seen.get("submount").map(String::as_str),
+        Some("host-submount"),
+        "a mount below the dataset root is not part of the clone and is carried over the \
+         bind ({seen:?})"
+    );
+    assert_eq!(
+        seen.get("state").map(String::as_str),
+        Some("host-state"),
+        "Agent Harbor's state directory stays the host's ({seen:?})"
+    );
+    assert_eq!(
+        seen.get("branch_path").map(PathBuf::from),
+        Some(repo),
+        "AH_BRANCH_PATH is where the branch is visible"
+    );
+
+    assert_eq!(
+        host.get("in_clone").map(String::as_str),
+        Some("yes"),
+        "the agent's write lands in the clone ({host:?})"
+    );
+    assert_eq!(
+        host.get("in_source").map(String::as_str),
+        Some("no"),
+        "ISOLATION: the agent's write must NOT reach the source ({host:?})"
+    );
+    assert_eq!(
+        host.get("source_head").map(String::as_str),
+        Some("initial"),
+        "the source repository's git directory is untouched ({host:?})"
+    );
+    assert_eq!(
+        host.get("clone_head").map(String::as_str),
+        Some("agent-commit"),
+        "the agent's commit is in the clone's .repo ({host:?})"
+    );
+    assert_eq!(
+        host.get("host_state_write").map(String::as_str),
+        Some("agent"),
+        "a write to Agent Harbor's state reaches the host ({host:?})"
+    );
+    Ok(())
+}
+
+/// **A relative `--cwd` still runs in the branch.**
+///
+/// `self.cwd` was never made absolute, so the launch compared a relative path
+/// with the absolute branch path, did not recognise the branch, and prepared a
+/// workspace of its own; and the re-run inside the view, which starts at the
+/// repository path, would have resolved the same relative `--cwd` to
+/// `repo/repo`. Launched from the workspace directory with `--cwd repo`, the
+/// agent must run exactly as with an absolute one.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_relative_cwd_launch_outside_the_branch_view_runs_in_the_branch() -> anyhow::Result<()> {
+    require_unshare!();
+    let mut log = FailureLog::new(SUITE, "relative-cwd-enters-branch-view");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let observed = base.join("observed.txt");
+    let agent = fake_agent(
+        &base,
+        &observed,
+        r#"echo "head=$(git log -1 --format=%s 2>&1)"
+echo agent > written-by-agent"#,
+    );
+    let out = staged_branch_launch(
+        &base,
+        &agent,
+        r#"
+cd "$ws"
+status=0
+launch --cwd repo --non-interactive "observe where you run" || status=$?
+{
+  echo "ah_status=$status"
+  echo "in_source=$(test -e "$ws/repo/written-by-agent" && echo yes || echo no)"
+  echo "in_clone=$(test -e "$BASE/clone/ws/repo/written-by-agent" && echo yes || echo no)"
+} > "$AFTER"
+"#,
+    );
+    log.output("staged launch with a relative --cwd", &out);
+    let seen = observations(&observed);
+    let host = observations(&base.join("after.txt"));
+    assert!(
+        out.status.success() && host.get("ah_status").map(String::as_str) == Some("0"),
+        "the launch with a relative --cwd failed (observed={seen:?}, after={host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        seen.get("pwd").map(PathBuf::from),
+        Some(base.join("src/ws/repo")),
+        "the agent runs at the original repository path ({seen:?})"
+    );
+    assert_eq!(
+        seen.get("head").map(String::as_str),
+        Some("clone-only"),
+        "the agent runs in the branch, not the source ({seen:?})"
+    );
+    assert_eq!(
+        host.get("in_clone").map(String::as_str),
+        Some("yes"),
+        "{host:?}"
+    );
+    assert_eq!(
+        host.get("in_source").map(String::as_str),
+        Some("no"),
+        "{host:?}"
+    );
+    Ok(())
+}
+
+/// **A `SIGTERM` to the launcher reaches the agent, and the launcher outlives
+/// it.**
+///
+/// A launch in a branch view is two processes: the launcher callers know (a
+/// daemon stopping the session signals that PID) and its re-run inside the
+/// view. Nothing passed the signal on: the launcher died with the default
+/// action — skipping the removal of a clone it prepared — and the agent kept
+/// running. The fake agent traps `SIGTERM`; the launcher must pass the signal
+/// on and exit with the agent's status after it.
+///
+/// Interactive mode, where the launcher `exec`s the agent: with
+/// `--non-interactive` it `exec`s a stdin wrapper (`sh -c '… trap … TERM; "$@"
+/// < prompt'`) whose trap swallows `SIGTERM` without passing it on — with or
+/// without a branch view (filed separately).
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_sigterm_to_the_launcher_reaches_the_agent_in_the_branch_view() -> anyhow::Result<()> {
+    require_unshare!();
+    let mut log = FailureLog::new(SUITE, "sigterm-reaches-agent-in-view");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let observed = base.join("observed.txt");
+    let agent = fake_agent(
+        &base,
+        &observed,
+        r#"trap 'echo "term=received" >> "$BASE/agent-events"; exit 7' TERM
+echo started > "$BASE/agent-started"
+sleep 20 &
+wait"#,
+    );
+    let out = staged_branch_launch(
+        &base,
+        &agent,
+        r#"
+cd "$ws/repo"
+launch_in_background "observe where you run" </dev/null
+pid=$!
+i=0
+while [ ! -e "$BASE/agent-started" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+kill -TERM "$pid"
+status=0
+wait "$pid" || status=$?
+{
+  echo "agent_started=$(test -e "$BASE/agent-started" && echo yes || echo no)"
+  echo "ah_status=$status"
+  echo "agent_events=$(cat "$BASE/agent-events" 2>/dev/null | tr '\n' ' ')"
+} > "$AFTER"
+"#,
+    );
+    log.output("SIGTERM to the launcher", &out);
+    let host = observations(&base.join("after.txt"));
+    assert_eq!(
+        host.get("agent_started").map(String::as_str),
+        Some("yes"),
+        "the agent never started ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("agent_events").map(|v| v.trim()),
+        Some("term=received"),
+        "the SIGTERM sent to the launcher must reach the agent ({host:?})"
+    );
+    assert_eq!(
+        host.get("ah_status").map(String::as_str),
+        Some("7"),
+        "the launcher waits for the agent and exits with its status, instead of dying of the \
+         signal first (143) ({host:?})"
+    );
+    Ok(())
+}
+
+/// **A launcher killed outright does not leave its agent running in the
+/// branch.**
+///
+/// `SIGKILL` cannot be passed on, and the launcher it kills is the process
+/// whose death lets the resource reaper reclaim an ephemeral clone. The
+/// re-run inside the view is armed to die with it (`PR_SET_PDEATHSIG`), so
+/// nothing keeps working in a clone that is about to disappear.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_killed_launcher_takes_its_agent_in_the_branch_view_with_it() -> anyhow::Result<()> {
+    require_unshare!();
+    let mut log = FailureLog::new(SUITE, "sigkill-takes-agent-in-view");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let observed = base.join("observed.txt");
+    let agent = fake_agent(
+        &base,
+        &observed,
+        r#"echo $$ > "$BASE/agent-pid.tmp" && mv "$BASE/agent-pid.tmp" "$BASE/agent-pid"
+sleep 20"#,
+    );
+    let out = staged_branch_launch(
+        &base,
+        &agent,
+        r#"
+cd "$ws/repo"
+launch_in_background "observe where you run" </dev/null
+pid=$!
+i=0
+while [ ! -e "$BASE/agent-pid" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+agent=$(cat "$BASE/agent-pid" 2>/dev/null || echo none)
+kill -KILL "$pid"
+wait "$pid" || true
+# Alive means running: a killed agent may stay a zombie until whichever init
+# it was reparented to reaps it, and `kill -0` succeeds on a zombie.
+running() {
+  state=$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' "/proc/$1/status" 2>/dev/null || true)
+  [ -n "$state" ] && [ "$state" != Z ] && [ "$state" != X ]
+}
+i=0
+while [ "$agent" != none ] && running "$agent" && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done
+alive=no
+if [ "$agent" != none ] && running "$agent"; then alive=yes; kill -KILL "$agent"; fi
+{
+  echo "agent_pid=$agent"
+  echo "agent_alive_after_launcher_killed=$alive"
+} > "$AFTER"
+"#,
+    );
+    log.output("SIGKILL to the launcher", &out);
+    let host = observations(&base.join("after.txt"));
+    assert!(
+        host.get("agent_pid").is_some_and(|pid| pid != "none"),
+        "the agent never started ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("agent_alive_after_launcher_killed").map(String::as_str),
+        Some("no"),
+        "the agent must die with the launcher ({host:?})"
+    );
+    Ok(())
+}
+
+/// **When the agent's session ends, nothing it started is left holding the
+/// branch view.**
+///
+/// A clone cannot be destroyed while any process still lives in the view's
+/// mount namespace: on ZFS the launcher's teardown failed with "dataset is
+/// busy" and the clone leaked. An agent's exit does not end its tree — this
+/// one traps `SIGTERM` and exits, leaving its backgrounded `sleep` behind, as
+/// a shell agent, an MCP server or a detached `git gc` does. When the launcher
+/// returns, that process is gone and no process outside the host's mount
+/// namespace still has the clone's filesystem mounted — exactly the condition
+/// the destroy needs.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_finished_launch_leaves_no_process_holding_the_branch_view() -> anyhow::Result<()> {
+    require_unshare!();
+    let mut log = FailureLog::new(SUITE, "finished-launch-leaves-no-view-holder");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let observed = base.join("observed.txt");
+    let agent = fake_agent(
+        &base,
+        &observed,
+        r#"trap 'exit 7' TERM
+sleep 30 &
+echo $! > "$BASE/leftover-pid.tmp" && mv "$BASE/leftover-pid.tmp" "$BASE/leftover-pid"
+wait"#,
+    );
+    let out = staged_branch_launch(
+        &base,
+        &agent,
+        r#"
+cd "$ws/repo"
+launch_in_background "observe where you run" </dev/null
+pid=$!
+i=0
+while [ ! -e "$BASE/leftover-pid" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+leftover=$(cat "$BASE/leftover-pid" 2>/dev/null || echo none)
+kill -TERM "$pid"
+status=0
+wait "$pid" || status=$?
+running() {
+  state=$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' "/proc/$1/status" 2>/dev/null || true)
+  [ -n "$state" ] && [ "$state" != Z ] && [ "$state" != X ]
+}
+alive=no
+if [ "$leftover" != none ] && running "$leftover"; then alive=yes; fi
+# Every process, other than in this (the host's) mount namespace, that still
+# has the clone's filesystem mounted — matched by its device number, which no
+# other test's staged filesystem shares.
+clone_dev=$(awk -v mp="$BASE/clone" '$5 == mp { print $3 }' /proc/self/mountinfo)
+own_ns=$(readlink /proc/self/ns/mnt)
+holders=
+for proc in /proc/[0-9]*; do
+  ns=$(readlink "$proc/ns/mnt" 2>/dev/null) || continue
+  [ "$ns" = "$own_ns" ] && continue
+  if awk -v dev="$clone_dev" '$3 == dev { found = 1 } END { exit !found }' "$proc/mountinfo" 2>/dev/null; then
+    holders="$holders ${proc#/proc/}"
+  fi
+done
+[ "$alive" = yes ] && kill -KILL "$leftover"
+{
+  echo "leftover_pid=$leftover"
+  echo "ah_status=$status"
+  echo "leftover_alive=$alive"
+  echo "clone_dev=${clone_dev:-unknown}"
+  echo "view_holders=${holders:-none}"
+} > "$AFTER"
+"#,
+    );
+    log.output("ah claude, SIGTERM, then the view's holders", &out);
+    let host = observations(&base.join("after.txt"));
+    assert!(
+        host.get("leftover_pid").is_some_and(|pid| pid != "none"),
+        "the agent never started ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("ah_status").map(String::as_str),
+        Some("7"),
+        "the launcher exits with the agent's status ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("leftover_alive").map(String::as_str),
+        Some("no"),
+        "the process the agent left behind is stopped with the session ({host:?})"
+    );
+    assert!(
+        host.get("clone_dev").is_some_and(|dev| dev != "unknown"),
+        "the clone's filesystem was found in the mount table ({host:?})"
+    );
+    assert_eq!(
+        host.get("view_holders").map(String::as_str),
+        Some("none"),
+        "no process still holds the clone's filesystem ({host:?})"
+    );
+    Ok(())
+}
+
+/// **A second termination signal while the launcher stops what the agent left
+/// behind hurries the stop; it does not abandon it.**
+///
+/// The launcher passes its termination signals on to the agent only while the
+/// agent runs. Afterwards they were back to their default action, so a second
+/// Ctrl-C or a supervisor's repeated `SIGTERM` during the leftovers' `SIGTERM`
+/// grace killed the launcher (status 143). The process it was stopping lived
+/// on, re-parented to `init`, holding the clone for good.
+///
+/// The leftover here traps `SIGTERM` and keeps running. The flag file it writes
+/// from its trap is the synchronization: once it exists, the agent has exited
+/// and the launcher is in the grace period. Only then is the second `SIGTERM`
+/// sent.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_second_sigterm_while_stopping_leftovers_does_not_abandon_them() -> anyhow::Result<()> {
+    require_unshare!();
+    let mut log = FailureLog::new(SUITE, "second-sigterm-while-stopping-leftovers");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let observed = base.join("observed.txt");
+    let agent = fake_agent(
+        &base,
+        &observed,
+        r#"trap 'exit 7' TERM
+sh -c 'trap "touch \"$BASE/leftover-termed\"" TERM
+echo $$ > "$BASE/leftover-pid.tmp" && mv "$BASE/leftover-pid.tmp" "$BASE/leftover-pid"
+while :; do sleep 0.1; done' &
+wait"#,
+    );
+    let out = staged_branch_launch(
+        &base,
+        &agent,
+        r#"
+cd "$ws/repo"
+launch_in_background "observe where you run" </dev/null
+pid=$!
+i=0
+while [ ! -e "$BASE/leftover-pid" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+leftover=$(cat "$BASE/leftover-pid" 2>/dev/null || echo none)
+kill -TERM "$pid"
+# The leftover's trap ran: the launcher has started stopping it.
+i=0
+while [ ! -e "$BASE/leftover-termed" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+termed=no
+[ -e "$BASE/leftover-termed" ] && termed=yes
+kill -TERM "$pid" 2>/dev/null || true
+status=0
+wait "$pid" || status=$?
+running() {
+  state=$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' "/proc/$1/status" 2>/dev/null || true)
+  [ -n "$state" ] && [ "$state" != Z ] && [ "$state" != X ]
+}
+alive=no
+if [ "$leftover" != none ] && running "$leftover"; then alive=yes; kill -KILL "$leftover"; fi
+{
+  echo "leftover_pid=$leftover"
+  echo "leftover_termed=$termed"
+  echo "ah_status=$status"
+  echo "leftover_alive=$alive"
+} > "$AFTER"
+"#,
+    );
+    log.output(
+        "ah claude, SIGTERM, SIGTERM again while stopping leftovers",
+        &out,
+    );
+    let host = observations(&base.join("after.txt"));
+    assert!(
+        host.get("leftover_pid").is_some_and(|pid| pid != "none"),
+        "the agent never started ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("leftover_termed").map(String::as_str),
+        Some("yes"),
+        "the launcher started stopping the leftover ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("ah_status").map(String::as_str),
+        Some("7"),
+        "the second SIGTERM does not kill the launcher; it exits with the agent's status \
+         ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("leftover_alive").map(String::as_str),
+        Some("no"),
+        "the leftover is still stopped ({host:?})"
+    );
+    Ok(())
+}
+
+/// **An agent's first login inside a branch writes its tokens where the host
+/// reads them.**
+///
+/// The view carries the agent's configuration and credential directories
+/// across its bind — but only directories that exist. In a home inside the
+/// branched dataset with no `~/.claude` yet, the agent's first write there
+/// went into the clone and was lost with the branch. The launcher now creates
+/// the directory on the host before it builds the view.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_first_login_inside_a_branch_view_writes_to_the_host_home() -> anyhow::Result<()> {
+    require_unshare!();
+    let mut log = FailureLog::new(SUITE, "first-login-in-view-writes-host");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let observed = base.join("observed.txt");
+    let agent = fake_agent(
+        &base,
+        &observed,
+        r#"mkdir -p "$_AH_TEST_HOME/.claude" && echo first-login > "$_AH_TEST_HOME/.claude/.credentials.json""#,
+    );
+    let out = staged_branch_launch(
+        &base,
+        &agent,
+        r#"
+cd "$ws/repo"
+status=0
+_AH_TEST_HOME="$BASE/src/home" launch --non-interactive "observe where you run" || status=$?
+{
+  echo "ah_status=$status"
+  echo "host_token=$(cat "$BASE/src/home/.claude/.credentials.json" 2>&1)"
+  echo "clone_token=$(test -e "$BASE/clone/home/.claude/.credentials.json" && echo present || echo absent)"
+} > "$AFTER"
+"#,
+    );
+    log.output("first login inside the view", &out);
+    let host = observations(&base.join("after.txt"));
+    assert_eq!(
+        host.get("ah_status").map(String::as_str),
+        Some("0"),
+        "the launch failed ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("host_token").map(String::as_str),
+        Some("first-login"),
+        "the agent's first credential write must reach the host home ({host:?})"
+    );
+    assert_eq!(
+        host.get("clone_token").map(String::as_str),
+        Some("absent"),
+        "and must not be stranded in the clone ({host:?})"
+    );
+    Ok(())
+}
+
+/// **A branch claimed only by name is not trusted.**
+///
+/// `AH_BRANCH_PATH=<dir>` alone — what a hand-written environment, a hook or
+/// an older launcher passes on — used to count as "inside the branch", so the
+/// launch skipped workspace preparation and ran wherever the variable
+/// pointed: on the source tree, with snapshots disabled. A branch at its
+/// provider path is confirmed by the fingerprint its launcher exports
+/// (`AH_BRANCH_EXEC_INODE`); without it the launch refuses, with it the agent
+/// runs in place.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_branch_claimed_only_by_name_is_refused_and_a_fingerprinted_one_runs() {
+    let mut log = FailureLog::new(SUITE, "name-only-branch-claim");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let observed = base.join("observed.txt");
+    let agent = fake_agent(&base, &observed, "true");
+    let launch = |fingerprint: Option<&str>| {
+        let mut command = ah();
+        command
+            .args([
+                "claude",
+                "--no-record",
+                "--no-sandbox",
+                "--non-interactive",
+                "observe where you run",
+            ])
+            .current_dir(&repo)
+            .env("AH_BRANCH_ID", "name-only-probe")
+            .env("AH_BRANCH_PATH", &repo)
+            .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+            .env("AH_CLAUDE_BINARY", &agent)
+            .env("AH_SOCKET_DIR", &base)
+            .env_remove("IN_AGENT_SHELL");
+        if let Some(fingerprint) = fingerprint {
+            command.env("AH_BRANCH_EXEC_INODE", fingerprint);
+        }
+        command.output().expect("run ah claude")
+    };
+
+    let refused = launch(None);
+    log.output("name-only claim", &refused);
+    assert!(
+        !observed.exists(),
+        "the agent must not start on a branch claimed only by name; it observed {:?}",
+        std::fs::read_to_string(&observed)
+    );
+    assert!(!refused.status.success(), "the launch must fail");
+    let stderr = stderr_of(&refused);
+    assert!(
+        stderr.contains("refusing to launch in branch name-only-probe")
+            && stderr.contains("AH_BRANCH_EXEC_INODE"),
+        "the refusal names the branch and the missing fingerprint:\n{stderr}"
+    );
+
+    let fingerprint = dir_identity(&repo);
+    let accepted = launch(Some(&fingerprint));
+    log.output("fingerprinted claim", &accepted);
+    assert!(
+        accepted.status.success(),
+        "a fingerprinted branch runs:\n{}",
+        stderr_of(&accepted)
+    );
+    assert_eq!(
+        observations(&observed).get("pwd").map(PathBuf::from),
+        Some(repo),
+        "in place, in the branch's working copy"
+    );
+}
+
+/// **A launch that cannot confirm it is inside the branch refuses.**
+///
+/// `AH_BRANCH_EXEC_PATH` names a working copy this process cannot see — what a
+/// launch inside a sandbox whose private `/tmp` hid the clone, or one whose
+/// clone is gone, observes. The variables still claim a branch, and the old
+/// launcher trusted the claim and ran the agent in `AH_BRANCH_PATH`, which here
+/// is just a directory. Now it refuses, says why, and the agent never starts.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_launch_that_cannot_confirm_its_branch_view_refuses() {
+    let mut log = FailureLog::new(SUITE, "unverifiable-branch-view");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let observed = base.join("observed.txt");
+    let agent = fake_agent(&base, &observed, "true");
+
+    let out = ah()
+        .args([
+            "claude",
+            "--no-record",
+            "--no-sandbox",
+            "--non-interactive",
+            "observe where you run",
+        ])
+        .current_dir(&repo)
+        .env("AH_BRANCH_ID", "unverifiable-probe")
+        .env("AH_BRANCH_PATH", &repo)
+        .env(
+            "AH_BRANCH_EXEC_PATH",
+            base.join("clone-that-is-not-visible/repo"),
+        )
+        .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+        .env("AH_CLAUDE_BINARY", &agent)
+        .env("AH_SOCKET_DIR", &base)
+        .env_remove("IN_AGENT_SHELL")
+        .output()
+        .expect("run ah claude");
+    log.output("unverifiable launch", &out);
+
+    assert!(
+        !observed.exists(),
+        "the agent must not start when the launch cannot confirm it is in the branch; it ran \
+         and observed: {:?}",
+        std::fs::read_to_string(&observed)
+    );
+    assert!(!out.status.success(), "the launch must fail");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("refusing to launch in branch unverifiable-probe")
+            && stderr.contains("clone-that-is-not-visible"),
+        "the refusal names the branch and the working copy it could not see:\n{stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Launchers in a ZFS cow-overlay branch (needs the delegated ZFS test dataset)
+// ---------------------------------------------------------------------------
+
+/// The ZFS test dataset, its mount point and a fresh repository inside it, or
+/// the reason this host cannot provide them. Gated exactly like
+/// [`branch_exec_runs_in_zfs_cow_overlay_branch`].
+fn zfs_test_repository(test: &str) -> anyhow::Result<Option<(String, PathBuf, RemoveOnDrop)>> {
+    use anyhow::Context as _;
+    if which::which("zfs").is_err() {
+        return Ok(None);
+    }
+    let mount = ah_cli::test_config::get_zfs_test_mount_point()
+        .context("the ZFS launcher cells need a mounted ZFS test dataset")?;
+    let dataset = ah_cli::test_config::zfs::dataset_path();
+    ah_cli::test_config::require_zfs_test_delegation(&dataset)?;
+    let repo = mount.join(format!("{test}_{}_{}", std::process::id(), nanos()));
+    std::fs::create_dir_all(&repo)?;
+    let guard = RemoveOnDrop(repo.clone());
+    Ok(Some((dataset, repo, guard)))
+}
+
+/// `ah branch create --fs-snapshots zfs --working-copy cow-overlay` of `cwd`.
+fn create_zfs_branch(
+    cwd: &Path,
+    name: &str,
+    log: &mut FailureLog,
+) -> anyhow::Result<(PathBuf, BranchGuard)> {
+    let created = ah()
+        .args([
+            "branch",
+            "create",
+            "--json",
+            "--fs-snapshots",
+            "zfs",
+            "--working-copy",
+            "cow-overlay",
+            "--cwd",
+            cwd.to_str().expect("utf-8 path"),
+            "--name",
+            name,
+        ])
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .output()?;
+    log.output("branch create zfs", &created);
+    anyhow::ensure!(
+        created.status.success(),
+        "`ah branch create --fs-snapshots zfs` failed; the privileged ah-fs-snapshots-daemon \
+         must be running (`just start-ah-fs-snapshots-daemon`):\n{}",
+        stderr_of(&created)
+    );
+    let json = parse_json(&created);
+    let exec_path = PathBuf::from(field(&json, "exec_path"));
+    anyhow::ensure!(
+        exec_path.starts_with("/tmp/ah-zfs-clones/"),
+        "a cow-overlay ZFS branch must be a clone under /tmp/ah-zfs-clones, got {}",
+        exec_path.display()
+    );
+    Ok((
+        exec_path,
+        BranchGuard {
+            id: field(&json, "branch_id"),
+        },
+    ))
+}
+
+/// `(st_dev, st_ino)` of a directory as this process sees it, in the form
+/// `stat -c %d:%i` prints, so a probe run inside a view can be compared with it.
+fn dir_identity(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let meta =
+        std::fs::metadata(path).unwrap_or_else(|error| panic!("stat {}: {error}", path.display()));
+    format!("{}:{}", meta.dev(), meta.ino())
+}
+
+/// **`ah claude --branch <zfs branch>` runs the agent at the original path,
+/// on the clone — and a nested `ah sandbox` stays on the clone.**
+///
+/// Before: `attach_to_branch` handed the launcher the clone path as its
+/// working directory, so every agent session in a branch ran under
+/// `/tmp/ah-zfs-clones/…` and the dev shell's path-keyed cargo target directory
+/// was cold for every session. And a nested `ah sandbox` trusted
+/// `AH_BRANCH_PATH` — run outside the view, that is the live dataset.
+///
+/// Everything is decided **by effect**, never by mount names: the directory a
+/// command runs in is compared with the clone by `(st_dev, st_ino)` (a bind
+/// mount keeps both, and device numbers are not namespaced), and each command
+/// writes a marker that must land in the clone and not in the source. The
+/// first host run of this cell asserted `findmnt -T .` instead, and failed on a
+/// correct sandbox: `findmnt` picks the mountinfo row with the longest
+/// matching mount point, and `ah sandbox` self-binds its working directory
+/// (still the source) *before* the clone is bound over the dataset root, so a
+/// shadowed, unreachable row named the source dataset.
+///
+/// The test itself then runs `ah sandbox` *outside* the view with the branch's
+/// variables, the shape of a process the daemon starts on the host.
+///
+/// @tag ah-cli
+/// @tag integration
+/// @tag zfs
+#[test]
+#[serial_test::file_serial(zfs_snapshot_lifecycle)]
+fn launcher_in_zfs_branch_runs_at_the_original_path_and_nested_sandbox_stays_in_the_clone()
+-> anyhow::Result<()> {
+    let Some((_dataset, repo, _repo_guard)) = zfs_test_repository("launcher_zfs")? else {
+        ci_skip_tracker::skip!(
+            "no ZFS userland on this host (`zfs` is not on PATH), so the ZFS test dataset \
+             cannot be provisioned. Runs with OpenZFS, the test dataset provisioned \
+             (`just create-test-filesystems`) and the ah-fs-snapshots-daemon running."
+        );
+    };
+    let mut log = FailureLog::new(SUITE, "launcher-zfs-branch");
+    init_git_repo(&repo);
+    let (exec_path, guard) = create_zfs_branch(&repo, &unique_name("launcher-zfs"), &mut log)?;
+    let clone_id = dir_identity(&exec_path);
+    let source_id = dir_identity(&repo);
+    anyhow::ensure!(
+        clone_id != source_id,
+        "the clone and the source must be different directories ({clone_id})"
+    );
+
+    // Outside the dataset, so the agent's report is the same file inside and
+    // outside the view.
+    let bin = TempDir::new()?;
+    let observed = bin.path().join("observed.txt");
+    let agent = fake_agent(
+        bin.path(),
+        &observed,
+        r#"echo "cwd_id=$(stat -c %d:%i .)"
+echo "nested_id=$("$AH" sandbox -- sh -c 'stat -c %d:%i . && echo nested > nested_sandbox_marker' 2>"$AH_NESTED_STDERR" | tail -1)"
+echo agent > launcher_zfs_marker"#,
+    );
+    let nested_stderr = bin.path().join("nested-sandbox.stderr");
+    let out = ah()
+        .args([
+            "claude",
+            "--branch",
+            &guard.id,
+            "--no-record",
+            "--no-sandbox",
+            "--non-interactive",
+            "observe where you run",
+        ])
+        .current_dir(&repo)
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+        .env("AH_CLAUDE_BINARY", &agent)
+        .env("AH", ah_bin())
+        .env("AH_NESTED_STDERR", &nested_stderr)
+        .env_remove("IN_AGENT_SHELL")
+        .output()?;
+    log.output("ah claude --branch zfs", &out);
+    log.note(&format!(
+        "clone {} = {clone_id}, source {} = {source_id}, nested sandbox stderr: {}",
+        exec_path.display(),
+        repo.display(),
+        std::fs::read_to_string(&nested_stderr).unwrap_or_default()
+    ));
+    let seen = observations(&observed);
+    anyhow::ensure!(
+        out.status.success(),
+        "`ah claude --branch` failed (observed {seen:?}):\n{}",
+        stderr_of(&out)
+    );
+
+    assert_eq!(
+        seen.get("pwd").map(PathBuf::from),
+        Some(repo.canonicalize()?),
+        "PATH PRESERVATION: the agent runs at the original repository path, not at the clone \
+         {} ({seen:?})",
+        exec_path.display()
+    );
+    assert_eq!(
+        seen.get("cwd_id"),
+        Some(&clone_id),
+        "the agent's working directory IS the clone (source is {source_id}) ({seen:?})"
+    );
+    assert_eq!(
+        seen.get("nested_id"),
+        Some(&clone_id),
+        "a nested `ah sandbox` runs in the clone (source is {source_id}) ({seen:?}); its stderr \
+         is in the failure log"
+    );
+    for marker in ["launcher_zfs_marker", "nested_sandbox_marker"] {
+        assert!(
+            exec_path.join(marker).is_file(),
+            "{marker}: the write lands in the clone {}",
+            exec_path.display()
+        );
+        assert!(
+            !repo.join(marker).exists(),
+            "ISOLATION: {marker} must not reach the source repository"
+        );
+    }
+
+    // The daemon-started shape: the branch's variables, no view.
+    let outside = ah()
+        .args([
+            "sandbox",
+            "--",
+            "sh",
+            "-c",
+            "stat -c %d:%i . && echo outside > outside_sandbox_marker",
+        ])
+        .current_dir(&repo)
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .env("AH_BRANCH_ID", &guard.id)
+        .env("AH_BRANCH_PATH", &repo)
+        .env("AH_BRANCH_EXEC_PATH", &exec_path)
+        .output()?;
+    log.output("ah sandbox outside the view", &outside);
+    let landed = stdout_of(&outside).lines().last().unwrap_or_default().trim().to_string();
+    assert!(
+        outside.status.success(),
+        "`ah sandbox` with the branch's variables outside its view must run (in the branch):\n{}",
+        stderr_of(&outside)
+    );
+    assert_eq!(
+        landed, clone_id,
+        "THE HOLE: `ah sandbox` with the branch's variables but outside its view must run in \
+         the clone ({clone_id}), never in the source ({source_id})"
+    );
+    assert!(
+        exec_path.join("outside_sandbox_marker").is_file(),
+        "THE HOLE: the write of a sandbox started outside the view lands in the clone"
+    );
+    assert!(
+        !repo.join("outside_sandbox_marker").exists(),
+        "THE HOLE: the write of a sandbox started outside the view must NOT reach the source"
+    );
+    drop(guard);
+    Ok(())
+}
+
+/// **A repository whose `.git` lies outside the launch directory works inside
+/// `ah sandbox` on ZFS, and its git directory is the snapshot's.**
+///
+/// `issues/2026-10-12-a-sandbox-snapshots-only-its-launch-directory-…`: the
+/// sandbox bound only the launch directory, so `.git ->
+/// ../.repo/projects/<repo>.git` resolved to the live host repository (or, in
+/// a branch, to nothing). The snapshot is now bound at its dataset root.
+///
+/// @tag ah-cli
+/// @tag integration
+/// @tag zfs
+#[test]
+#[serial_test::file_serial(zfs_snapshot_lifecycle)]
+fn sandbox_on_zfs_sees_a_git_dir_outside_the_launch_directory_in_the_snapshot() -> anyhow::Result<()>
+{
+    let Some((_dataset, workspace, _guard)) = zfs_test_repository("sandbox_gitdir")? else {
+        ci_skip_tracker::skip!(
+            "no ZFS userland on this host (`zfs` is not on PATH), so the ZFS test dataset \
+             cannot be provisioned. Runs with OpenZFS, the test dataset provisioned \
+             (`just create-test-filesystems`) and the ah-fs-snapshots-daemon running."
+        );
+    };
+    let daemon_socket = match reachable_daemon_socket() {
+        Ok(socket) => socket,
+        Err(reason) => ci_skip_tracker::skip!(reason.as_str()),
+    };
+    let mut log = FailureLog::new(SUITE, "sandbox-zfs-gitdir-outside");
+    let member = workspace.join("member");
+    std::fs::create_dir_all(&member)?;
+    init_git_repo(&member);
+    std::fs::create_dir_all(workspace.join(".repo/projects"))?;
+    std::fs::rename(
+        member.join(".git"),
+        workspace.join(".repo/projects/member.git"),
+    )?;
+    std::os::unix::fs::symlink("../.repo/projects/member.git", member.join(".git"))?;
+    std::fs::create_dir_all(workspace.join("sibling"))?;
+    // A writable path beside the repository, inside the same dataset: a
+    // `--mount-rw` path persists to the host (Local-Sandboxing-on-Linux
+    // §5.4.1), so the snapshot's dataset-wide bind must not cover it.
+    let shared = workspace.join("shared-cache");
+    std::fs::create_dir_all(&shared)?;
+    let head_before = git().args(["rev-parse", "HEAD"]).current_dir(&member).output()?;
+
+    let out = ah()
+        .args([
+            "sandbox",
+            "--fs-snapshots",
+            "zfs",
+            "--mount-rw",
+            shared.to_str().expect("utf-8 path"),
+            "--",
+            "sh",
+            "-c",
+            "git rev-parse --short HEAD && ls -d ../sibling && \
+             git -c user.name=s -c user.email=s@example.invalid commit -q --allow-empty -m in-sandbox && \
+             echo rw > ../shared-cache/rw-marker && echo snap > ../sibling/snapshot-marker",
+        ])
+        .current_dir(&member)
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &daemon_socket)
+        .output()?;
+    log.output("ah sandbox --fs-snapshots zfs", &out);
+    assert!(
+        out.status.success(),
+        "git and the sibling must both work inside the sandbox:\n{}",
+        stderr_of(&out)
+    );
+    let head_after = git().args(["rev-parse", "HEAD"]).current_dir(&member).output()?;
+    assert_eq!(
+        stdout_of(&head_before),
+        stdout_of(&head_after),
+        "ISOLATION: the sandbox's commit went to the snapshot's .repo, not the live one"
+    );
+    assert!(
+        !workspace.join("sibling/snapshot-marker").exists(),
+        "ISOLATION: a write beside the repository goes to the snapshot"
+    );
+    assert_eq!(
+        std::fs::read_to_string(shared.join("rw-marker")).ok().as_deref(),
+        Some("rw\n"),
+        "a --mount-rw path persists to the host, even under the snapshot's dataset-wide bind"
+    );
+    Ok(())
+}
+
+/// **A `SIGTERM` to an agent launch that prepared its own ZFS clone stops the
+/// agent and removes the clone.**
+///
+/// The launch re-runs itself inside the clone's view and removes the clone
+/// when the re-run ends. A stop request reaches only the PID its caller knows
+/// — this outer process — which used to die of the signal on the spot: the
+/// agent kept running and the clone was left behind.
+///
+/// @tag ah-cli
+/// @tag integration
+/// @tag zfs
+#[test]
+#[serial_test::file_serial(zfs_snapshot_lifecycle)]
+fn a_sigterm_to_a_launch_in_its_own_zfs_clone_stops_the_agent_and_removes_the_clone()
+-> anyhow::Result<()> {
+    let Some((dataset, repo, _repo_guard)) = zfs_test_repository("sigterm_zfs")? else {
+        ci_skip_tracker::skip!(
+            "no ZFS userland on this host (`zfs` is not on PATH), so the ZFS test dataset \
+             cannot be provisioned. Runs with OpenZFS, the test dataset provisioned \
+             (`just create-test-filesystems`) and the ah-fs-snapshots-daemon running."
+        );
+    };
+    let daemon_socket = match reachable_daemon_socket() {
+        Ok(socket) => socket,
+        Err(reason) => ci_skip_tracker::skip!(reason.as_str()),
+    };
+    let mut log = FailureLog::new(SUITE, "sigterm-zfs-launch-cleanup");
+    init_git_repo(&repo);
+    let datasets_before = zfs_datasets_mentioning(&dataset)?;
+
+    let bin = TempDir::new()?;
+    let observed = bin.path().join("observed.txt");
+    let events = bin.path().join("events");
+    let started = bin.path().join("started");
+    let agent = fake_agent(
+        bin.path(),
+        &observed,
+        &format!(
+            r#"trap 'echo term >> "{events}"; exit 7' TERM
+echo "cwd_id=$(stat -c %d:%i .)"
+echo started > "{started}"
+sleep 30 &
+wait"#,
+            events = events.display(),
+            started = started.display()
+        ),
+    );
+    let mut launcher = ah()
+        .args([
+            "claude",
+            "--fs-snapshots",
+            "zfs",
+            "--working-copy",
+            "cow-overlay",
+            "--no-record",
+            "--no-sandbox",
+            "observe where you run",
+        ])
+        .current_dir(&repo)
+        .env("XDG_RUNTIME_DIR", xdg_runtime_dir())
+        .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+        .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &daemon_socket)
+        .env("AH_CLAUDE_BINARY", &agent)
+        .env_remove("IN_AGENT_SHELL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !started.exists() && std::time::Instant::now() < deadline {
+        if launcher.try_wait()?.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let was_started = started.exists();
+    if was_started {
+        // SAFETY: plain kill(2) on our own child.
+        unsafe { libc::kill(launcher.id() as i32, libc::SIGTERM) };
+    }
+    let out = launcher.wait_with_output()?;
+    log.output("ah claude in its own ZFS clone, then SIGTERM", &out);
+    let seen = observations(&observed);
+    anyhow::ensure!(
+        was_started,
+        "the agent never started (observed {seen:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_ne!(
+        seen.get("cwd_id"),
+        Some(&dir_identity(&repo)),
+        "the agent ran in the clone, not the source ({seen:?})"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&events).ok().as_deref(),
+        Some("term\n"),
+        "the SIGTERM sent to the launcher reaches the agent"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(7),
+        "the launcher waits for the agent and exits with its status:\n{}",
+        stderr_of(&out)
+    );
+    let mut leaked = zfs_datasets_mentioning(&dataset)?;
+    leaked.retain(|name| !datasets_before.contains(name));
+    assert!(
+        leaked.is_empty(),
+        "the clone the launch prepared must be removed after a SIGTERM: {leaked:?}"
+    );
+    Ok(())
+}
+
+/// The ah-fs-snapshots-daemon socket this test process resolves, if a daemon
+/// answers on it.
+///
+/// In dev mode the socket is scoped to the git worktree of the *current
+/// directory*. A child started inside a per-test repository would resolve a
+/// socket named after that repository, which no daemon serves, so cells that
+/// launch `ah` from such a directory pass this path in
+/// `AH_FS_SNAPSHOTS_DAEMON_SOCKET`. It is resolved from the test's own
+/// directory — the checkout the daemon was started for — exactly as the cells
+/// that run `ah` with `--cwd` resolve it.
+fn reachable_daemon_socket() -> Result<PathBuf, String> {
+    let socket = ah_domain_types::get_default_socket_path();
+    match std::os::unix::net::UnixStream::connect(&socket) {
+        Ok(_) => Ok(socket),
+        Err(error) => Err(format!(
+            "no ah-fs-snapshots-daemon is reachable at {} ({error}). Runs with OpenZFS, the \
+             test dataset provisioned (`just create-test-filesystems`) and the daemon \
+             running (`just start-ah-fs-snapshots-daemon`).",
+            socket.display()
+        )),
+    }
 }
 
 /// `$XDG_RUNTIME_DIR` as the test process sees it, so a child resolves the same

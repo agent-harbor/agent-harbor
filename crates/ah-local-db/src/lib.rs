@@ -45,6 +45,7 @@ pub mod schema;
 pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
+pub mod session_git_state;
 pub mod session_obligations;
 pub mod session_parentage;
 pub mod session_suggestions;
@@ -59,6 +60,7 @@ pub mod tenant;
 pub mod vault_storage;
 pub mod vm_lifecycle;
 pub mod workspace_catalog;
+pub mod workspace_references;
 
 /// Result type for database operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -223,6 +225,10 @@ pub use task_operations::{
 pub use workspace_catalog::{
     AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,
     EnrollmentRecord, EnrollmentState, SourceKind, UnenrollOutcome, WorkspaceCatalog,
+};
+pub use workspace_references::{
+    CatalogEntryRef, ConfigKeyReference, ReferenceFamily, ReferenceSite, SessionConfigScope,
+    StoredReference, WorkspaceReferences,
 };
 
 /// Independent safety-action store (Durable-Execution-State-and-HA M8 §4):

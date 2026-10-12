@@ -144,7 +144,7 @@ class MinimalReporter implements Reporter {
     }
   }
 
-  onEnd() {
+  async onEnd(): Promise<void | { status: 'failed' }> {
     const total =
       this.passedCount +
       this.failedCount +
@@ -167,6 +167,10 @@ class MinimalReporter implements Reporter {
       console.log(`   🔶 Other: ${this.otherCount}`);
     }
     console.log(`   📁 All logs saved to: ${this.logsDir}`);
+    if (this.passedCount + this.failedCount + this.timedOutCount + this.otherCount === 0) {
+      console.error('No tests ran: every selected test was skipped (or the selection was empty).');
+      return { status: 'failed' };
+    }
     if (this.failedCount > 0 || this.timedOutCount > 0) {
       console.log('   🔍 Failed/timed out test logs contain full error details and stack traces');
     }

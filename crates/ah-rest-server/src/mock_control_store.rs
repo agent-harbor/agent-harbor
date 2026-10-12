@@ -128,8 +128,57 @@ impl MockControlSessionStore {
     }
 }
 
+#[async_trait::async_trait]
+impl ah_local_db::session_git_state::Store for MockControlSessionStore {
+    async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
+        self.durable.inspection_load(id).await
+    }
+    async fn inspection_cas(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        self.durable.inspection_cas(id, expected, value).await
+    }
+}
+
 #[async_trait]
 impl SessionStore for MockControlSessionStore {
+    async fn publish_recorder_terminal_status(
+        &self,
+        id: &str,
+        status: ah_rest_api_contract::SessionStatus,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            status.is_terminal(),
+            "recorder publication requires terminal status"
+        );
+        let mut terminal = self
+            .get_session(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("unknown session {id}"))?
+            .session;
+        if terminal.status.is_terminal() {
+            return Ok(());
+        }
+        terminal.status = status;
+        crate::session_git::record_session(self, &terminal).await;
+        let status = self.durable.publish_recorder_terminal_status(&terminal).await?;
+        if let Some(key) = self.mock_state.get_tenant_key_for_session(id) {
+            if let Some(mut tenant) = self.mock_state.get_tenant_mut(&key) {
+                if let Some(session) = tenant.get_session_mut(id) {
+                    if !session.status.is_terminal() {
+                        session.status = status;
+                        session.ended_at = Some(chrono::Utc::now());
+                        session.updated_at = chrono::Utc::now();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // The mock control plane runs against a real (in-memory) database, so it
     // owns a real durable session-delivery inbox. Session-Lifecycle makes that
     // inbox a *precondition* of session-bound delivery: without these
@@ -739,6 +788,48 @@ mod tests {
     /// its durable session-delivery inbox.
     async fn test_db() -> anyhow::Result<Arc<ah_local_db::Database>> {
         Ok(Arc::new(ah_local_db::Database::open_in_memory().await?))
+    }
+
+    // Exercises the real mock-server store and SQLite, rather than substituting
+    // a fake lifecycle adapter. Recorder events must not be duplicated.
+    #[tokio::test]
+    async fn recorder_terminal_publication_works_for_mock_control() -> anyhow::Result<()> {
+        let mut log = TestLog::new("recorder-terminal-publication")?;
+        let db = test_db().await?;
+        let store = MockControlSessionStore::new(
+            MockControlState::new(),
+            DeploymentMode::SingleUser,
+            db.clone(),
+        );
+        let id = "recorder-publication";
+        let session = make_internal_session(id);
+        store.insert_session(session.clone(), None, None).await?;
+        ah_local_db::models::test_insert_minimal_session_row(db.pool(), id, DEFAULT_TENANT_ID)
+            .await?;
+        sqlx::query("UPDATE sessions SET status = ? WHERE id = ?")
+            .bind(
+                crate::models::DatabaseSessionStore::session_status_to_string(
+                    session.session.status.clone(),
+                ),
+            )
+            .bind(id)
+            .execute(db.pool())
+            .await?;
+        let before = store.get_session_events(id).await?.len();
+        store.publish_recorder_terminal_status(id, SessionStatus::Completed).await?;
+        let terminal = store.get_session(id).await?.unwrap();
+        assert_eq!(terminal.session.status, SessionStatus::Completed);
+        assert!(terminal.session.ended_at.is_some());
+        assert_eq!(terminal.session.task.prompt, session.session.task.prompt);
+        store.publish_recorder_terminal_status(id, SessionStatus::Failed).await?;
+        assert_eq!(
+            store.get_session(id).await?.unwrap().session.status,
+            SessionStatus::Completed
+        );
+        assert_eq!(store.get_session_events(id).await?.len(), before);
+        log.record("conditional recorder publication preserved fields and emitted no event")?;
+        log.finish();
+        Ok(())
     }
 
     async fn listed_ids(store: &MockControlSessionStore, filters: &FilterQuery) -> Vec<String> {

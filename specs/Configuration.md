@@ -87,7 +87,12 @@ Precedence order for **ordinary preferences** (highest to lowest):
 The database layers are absent in a purely local/OSS run with no server; there,
 the order collapses to the original file/env/CLI chain. When a `remote-server`
 (or hosted deployment) is in effect, the client fetches the applicable database
-layers and merges them at the positions above. See
+layers and merges them at the positions above. Today the client merges the DB
+workspace layer of an enrolled workspace — from this machine's database without
+a server, from a server the invoking user named otherwise, and never from a
+server only the checkout names ([Workspaces → Where enrollment state
+lives](Workspaces.md#where-enrollment-state-lives)); the org, team and repo
+layers are merged by the server's session resolution. See
 [Database Configuration Source](#database-configuration-source) for how the
 layers are keyed, stored, and injected.
 
@@ -340,7 +345,10 @@ The database contributes four layers, positioned in the precedence order in
   organization layer, so a team value refines (merges over) an org value, but an
   org pin still binds it (foundation-upward masking). See
   [Organizations-and-Teams.md](Organizations-and-Teams.md).
-- **Workspace layer** — values for one workspace. Below the repository tier.
+- **Workspace layer** — values for one workspace, keyed by its `ws_<ULID>`
+  identity (never by the catalog's internal integer id or a path; an
+  unenrolled workspace has no workspace layer). Below the repository tier. A
+  `db-only` workspace source's configuration is exactly this layer.
 - **Repo layer** — values for one repository, held in the database rather than
   in-tree. **Higher priority than the in-tree repo scope**, so an admin can
   override a repository's committed defaults without a commit; when a database
@@ -2318,12 +2326,14 @@ content therefore never overrides a developer's User configuration, and DB
 workspace values override it without pins. Its `Scope::trust_tier` is untrusted,
 like Repo scope, until a source revision is enrolled; the enrolled revision is
 configured. Keep repository config distinct, preserve pins/security policy, and
-migrate legacy DB workspace values explicitly. This change also wires the DB
-workspace scope into session configuration (today the server's session paths —
-Extensions consumption at task creation, plugin tenancy and
-`resolve_session_org_context` — select only the DB org layer, only the
-Extensions defaults endpoint selects the team, workspace and repository layers,
-and the client's `load_config` injects no DB layers). Add versioned
+migrate legacy DB workspace values explicitly (`ah workspace migrate` moves the
+keys that were the integer id to the identity). ✓ The DB workspace scope is
+wired into session configuration, keyed by the workspace identity: the server
+merges the session's team and workspace layers for the Extensions consumed at
+launch and for `GET /api/v1/sessions/{id}/configuration`, and the client's
+`load_config` merges the DB workspace layer of an enrolled workspace. Plugin
+tenancy and `resolve_session_org_context` are per organization and select the
+org layer only. Add versioned
 `[execution-profiles]` using this resolver for every task-launch source. See
 [Workspace Repositories](Workspace-Repositories.md#configuration-source-and-precedence) and
 [Execution Profiles](Execution-Profiles.md).

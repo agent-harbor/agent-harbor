@@ -29,6 +29,7 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 # Opaque cursor encoding for the F.4 audit-log pagination API.
 base64 = { workspace = true }
+cap-std = { workspace = true }
 chrono = { version = "0.4", features = ["serde"] }
 # M8.f: in-flight session counter for PerSessionAccount capacity gating.
 # DashMap gives lock-free increment/decrement and concurrent reads.
@@ -43,6 +44,9 @@ semver = { version = "1", features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+# Host-owned Git I/O also supports on-disk SQLite test fixtures.
+tempfile = { workspace = true }
+wait-timeout = { workspace = true }
 
 # Database abstraction layer with support for both SQLite and PostgreSQL
 sqlx = { version = "0.8", default-features = false, features = [
@@ -68,7 +72,3 @@ uuid = { workspace = true }
 # through `ExecutorFeaturesStore::replace_features` to prove end-to-end
 # round-trip including the canonical `feature_set_hash`.
 ah-connectivity = { workspace = true }
-# M8.d integration tests open a per-test on-disk SQLite database so each
-# test gets a fresh schema (avoids :memory: shared-cache cross-talk and
-# matches the wider workspace test pattern).
-tempfile = { workspace = true }

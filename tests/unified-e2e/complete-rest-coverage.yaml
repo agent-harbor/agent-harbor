@@ -228,6 +228,12 @@ endpoints:
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
   - endpoint: GET /api/v1/sessions/{id}
     scenarios: [complete-rest-m1-task-details-prompt-and-stop]
+  - endpoint: GET /api/v1/sessions/{id}/configuration
+    scenarios:
+      [
+        e2e_wa1_db_workspace_scope_reaches_sessions,
+        test_task_workspace_identity_reaches_session_configuration,
+      ]
   - endpoint: GET /api/v1/sessions/{id}/files
     scenarios: [complete-rest-m11-binary-file-preview]
   - endpoint: GET /api/v1/sessions/{id}/files/content/{path}
@@ -491,6 +497,14 @@ endpoints:
       ]
   - endpoint: DELETE /api/v1/workspaces/{id}/enrollment
     scenarios: [e2e_wa1_enrollment_requires_admin_and_unenroll_revokes]
+  - endpoint: DELETE /api/v1/workspaces/{id}
+    scenarios: [e2e_wa1_catalog_api_delete]
+  - endpoint: GET /api/v1/workspaces/{id}/configuration
+    scenarios:
+      [
+        e2e_wa1_db_workspace_scope_reaches_sessions,
+        e2e_wa1_unenroll_reaches_other_machines_through_resolution,
+      ]
   - endpoint: POST /api/v1/workspaces/prepare
     scenarios: [prepare_workspace_inplace_returns_remote_handle]
   - endpoint: POST /api/v1/workspaces/cleanup

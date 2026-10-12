@@ -13,6 +13,7 @@ pub mod service_credentials;
 pub mod share;
 pub mod sync;
 pub mod usage_refresh;
+pub mod vault_bridge;
 pub mod web_reauth;
 
 pub use acquisition_service::{AcquisitionService, StoredAcquisition};

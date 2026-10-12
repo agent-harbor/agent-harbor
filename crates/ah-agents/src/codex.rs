@@ -2043,6 +2043,7 @@ impl AgentExecutor for CodexAgent {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
+            crate::launcher_lifecycle::die_with_launcher_across_exec(cmd.as_std_mut());
             let err = cmd
                 .as_std_mut()
                 .stdin(Stdio::inherit())

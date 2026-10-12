@@ -507,15 +507,17 @@ const RESOURCE_BRANCHES_TENANT_COLUMN: &str = "owner_org_id";
 /// handlers (`ah-platform-api` `team_management_handlers`) list the org's rows
 /// and move one between teams (`UPDATE workspaces SET team_id`), and the
 /// product catalog API (`ah-rest-server` `handlers::workspaces`) creates a
-/// workspace, registers an enrolled identity, and records or revokes an
-/// enrollment. So the request role may read and insert its org's rows and use
-/// `workspaces_id_seq` (see the sequence grant in the convergence below), but
-/// never DELETE one: deleting a workspace is not a request operation yet. No
+/// workspace, registers an enrolled identity, records or revokes an
+/// enrollment, and deletes a workspace (`DELETE /api/v1/workspaces/{id}`,
+/// which needs workspace-administration permission on the owning team). So
+/// the request role may read, insert and delete its org's rows and use
+/// `workspaces_id_seq` (see the sequence grant in the convergence below); the
+/// tenant policy confines every one of those statements to the signed org. No
 /// tenant-global consumer exists, so neither worker principal gets any
 /// authority, and maintenance keeps its gated SELECT. The real-hosted boot
 /// posture check in `crates/ah-rest-server/src/dependencies.rs` asserts the
 /// same posture.
-const WORKSPACES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
+const WORKSPACES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, DELETE";
 
 /// Column-level request-role privileges on `workspaces`: the team move writes
 /// `team_id`, and an enrollment and its revocation write the enrollment
@@ -1924,11 +1926,11 @@ async fn converge_session_delivery_policy(
                 .await?;
 
                 // `workspaces` is read and moved between teams by the platform
-                // team-management handlers, and created, registered, enrolled
-                // and unenrolled by the product catalog API, all in the owning
-                // org's signed transaction. The request role may read and
-                // insert its own org's rows and write only `team_id` and the
-                // enrollment columns; the column grant comes after the
+                // team-management handlers, and created, registered, enrolled,
+                // unenrolled and deleted by the product catalog API, all in the
+                // owning org's signed transaction. The request role may read,
+                // insert and delete its own org's rows and write only `team_id`
+                // and the enrollment columns; the column grant comes after the
                 // helper's complete (table and column) revoke, so every run
                 // ends with exactly this ACL. An insert draws the id from the
                 // owned sequence, so the request role holds exactly USAGE on

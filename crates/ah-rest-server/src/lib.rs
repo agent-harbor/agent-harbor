@@ -94,6 +94,7 @@ pub mod server;
 pub mod service_activator;
 pub mod services;
 pub mod session_delivery;
+pub mod session_git;
 pub(crate) mod session_status_mirror;
 pub mod share_metering;
 pub mod slack_inbound;
@@ -133,6 +134,8 @@ pub mod tray_metrics;
 pub mod vm_session_launcher;
 pub mod webui_assets;
 pub mod whatsapp_inbound;
+/// WA1 — workspace catalog events (a workspace deleted from the catalog).
+pub mod workspace_events;
 pub mod zulip_inbound;
 
 pub use acp_bridge::{AcpAgentHandle, AcpAgentSpawnConfig, AcpBridge};

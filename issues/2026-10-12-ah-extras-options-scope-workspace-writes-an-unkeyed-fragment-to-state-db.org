@@ -1,0 +1,53 @@
+#+TITLE: ah extras options --scope workspace writes an unkeyed fragment that no resolution reads
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ 8f2b8d6e2 (with the WA1 slice-3 working tree)
+  :area: crates/ah-cli/src/extras/options.rs
+  :END:
+
+* Observed
+
+  `ah extras options <NAME> --set KEY=VALUE --scope workspace` (and `--scope
+  team` / `--scope repo`) writes the `extras` fragment with an empty
+  `scope_key` (`crates/ah-cli/src/extras/options.rs`, `apply_sets` and
+  `show_resolved` pass `""` for every scope), and it writes it to
+  `Database::open_default()` — `state.db` — not to the daemon database
+  (`daemon.sqlite`) that the local server and configuration resolution read.
+
+* Expected
+
+  `specs/Configuration.md` § Database layers: the workspace layer is keyed by
+  the workspace's `ws_<ULID>` identity, and the client merges the DB workspace
+  layer of an enrolled workspace from this machine's database
+  (`specs/Workspaces.md` § Where enrollment state lives). A value set at the
+  workspace scope should therefore be keyed by the detected workspace's
+  identity (refused for an unenrolled workspace) and stored where the local
+  server and `ah config --explain` read it.
+
+* Evidence
+
+  Read from source: both functions call `get_fragment`/`upsert_fragment` with
+  `scope_key` `""`, on a `ConfigFragmentsStore` over `Database::open_default()`.
+  Neither the local server's session resolution nor the client's DB workspace
+  layer (`crates/ah-cli/src/workspace_db_layer.rs`) ever reads a workspace
+  fragment keyed `""`.
+
+* Suggested direction
+
+  Resolve the scope key from the invocation: the enrolled workspace identity for
+  `workspace`, the active team for `team`, and refuse when there is none; write
+  through the daemon database (or the server's extras-defaults API when one is
+  configured). Regression test: `ah extras options NAME --set k=v --scope
+  workspace` in an enrolled workspace makes `ah config extras.NAME.options.k
+  --explain` report the `db-workspace` origin.
+
+* Related
+
+  - =milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org=,
+    WA1 (the DB workspace scope keyed by identity; found while completing it).
+  - =ah workspace migrate= (=crates/ah-cli/src/workspace_migrate.rs=) reports
+    a workspace-scope key =""= as unresolved and never moves it, because no
+    workspace can be inferred from it.

@@ -200,6 +200,23 @@ pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
     move_only_self_to_supervisor(&current)
 }
 
+/// Let a launcher that this process re-runs (inside a path-preserving branch
+/// view, see `crate::branch_context::reexec_in_bound_view`) recognise the
+/// delegated scope it is already in, instead of relaunching into a second one.
+///
+/// [`acquire_delegated_cgroup_root`] consumed the private marker; this restores
+/// it for the re-run, which consumes it again. The re-run inherits this
+/// process's `ah-supervisor` leaf, which is what the marker check accepts.
+#[cfg(target_os = "linux")]
+pub(crate) fn hand_delegated_scope_to_rerun(root: &Path) -> Result<()> {
+    let leaf = root.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
+        anyhow::anyhow!("delegated cgroup root {} has no scope name", root.display())
+    })?;
+    validate_scope_leaf(leaf)?;
+    std::env::set_var(DELEGATED_SCOPE_ENV, leaf);
+    Ok(())
+}
+
 /// The first systemd release whose `systemd-run` expands `$VAR`/`${VAR}` in
 /// the command it runs, and so the first that accepts
 /// `--expand-environment=`. Before v254, `systemd-run` passes argv through
@@ -1244,38 +1261,96 @@ impl SandboxRunArgs {
         let branch_id = branch_id.or_else(|| std::env::var("AH_BRANCH_ID").ok());
 
         // Branch stacking (M14): when we are launched *inside* an already-prepared
-        // branch, `ah branch create --exec` / `ah agent branch enter` export
-        // `AH_BRANCH_EXEC_PATH` pointing at that branch's isolated view. The
-        // branch view is itself the host-isolated working copy (an AgentHarborFS
-        // CoW branch, a git worktree, …), so the sandbox must run the agent
-        // *directly inside it* rather than preparing a SECOND nested workspace —
-        // which previously failed because the provider tried to resolve the
-        // logical `AH_BRANCH_ID` (`branch-<uuid>`) as a fresh worktree path
-        // ("Git worktree path 'branch-…' does not exist"). Running in-place in
-        // the branch view keeps the agent's writes in the branch (host-isolated)
-        // and, critically, does NOT create or tear down a branch we don't own.
-        // `AH_BRANCH_PATH` is the spec spelling and the one to prefer: inside a
-        // path-preserving branch view it names where the working copy is
-        // *visible* (the original repository path), which is where the agent must
-        // run, while `AH_BRANCH_EXEC_PATH` names where the provider created it.
-        if let Some(branch_exec_path) =
-            crate::branch_context::branch_path_from_env().filter(|p| p.is_dir())
+        // branch, `ah branch create --exec` / `ah branch exec` / `ah <agent>
+        // --branch` export `AH_BRANCH_PATH` (where the branch is visible) and
+        // `AH_BRANCH_EXEC_PATH` (where the provider made it). The branch view is
+        // itself the host-isolated working copy, so the sandbox must run the
+        // command *directly inside it* rather than preparing a SECOND nested
+        // workspace — `specs/CLI/snapshot.md`: a nested `ah sandbox` "runs inside
+        // the same branch, and does **not** prepare a second nested workspace".
+        // Running in place keeps the writes in the branch and does NOT create or
+        // tear down a branch we don't own.
+        //
+        // The variables are only a *claim*. Every descendant inherits them,
+        // including one that runs outside the branch's view (a process the
+        // daemon starts on the host), where `AH_BRANCH_PATH` names the source
+        // tree. Trusting them there ran the command on the live dataset with
+        // snapshots disabled (measured: `findmnt -T .` → `zfs_root/root/home`).
+        // So the path is checked against the working copy by inode:
+        // - inside the view: run in place, as before;
+        // - outside it: build the same view in this sandbox (the clone bound
+        //   over the source, see `branch_context::plan_view_binding`) and run
+        //   there — still in the branch, still no second workspace;
+        // - unknowable: refuse rather than risk the source tree.
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut, unused_variables))]
+        let mut inherited_view_binding: Option<crate::branch_context::ViewBinding> = None;
+        let mut keep_branch_copy_visible: Option<PathBuf> = None;
+        if let Some(view) = crate::branch_context::inherited_branch_view()
+            .filter(|view| view.visible_path().is_dir())
         {
-            tracing::info!(
-                branch_exec_path = %branch_exec_path.display(),
-                branch_id = ?branch_id,
-                "Sandbox launched inside an existing branch view; running the agent \
-                 directly in the branch (no nested workspace preparation)"
-            );
-            std::env::set_current_dir(&branch_exec_path).with_context(|| {
-                format!(
-                    "Failed to chdir into branch view {}",
-                    branch_exec_path.display()
-                )
+            use crate::branch_context::{BranchView, ViewPresence};
+            let branch_path = view.visible_path().to_path_buf();
+            match crate::branch_context::claim_presence(&view) {
+                ViewPresence::Inside => {
+                    tracing::info!(
+                        branch_path = %branch_path.display(),
+                        branch_id = ?branch_id,
+                        "Sandbox launched inside an existing branch view; running the command \
+                         directly in the branch (no nested workspace preparation)"
+                    );
+                    keep_branch_copy_visible =
+                        crate::branch_context::provider_path_to_keep_visible();
+                }
+                ViewPresence::Outside => {
+                    let BranchView::BoundOverSourcePath {
+                        exec_path,
+                        source_path,
+                    } = &view
+                    else {
+                        unreachable!("a view at its provider path is always inside itself");
+                    };
+                    #[cfg(target_os = "linux")]
+                    {
+                        let binding = plan_sandbox_view_binding(
+                            exec_path,
+                            source_path,
+                            &crate::branch_context::read_mount_table()?,
+                            &crate::branch_context::launcher_live_paths(),
+                            &effective_config,
+                        )?;
+                        tracing::info!(
+                            branch_path = %branch_path.display(),
+                            bind_source = %binding.bind_source.display(),
+                            bind_target = %binding.bind_target.display(),
+                            "Sandbox launched with a branch context but outside its view; \
+                             binding the branch over its source inside the sandbox"
+                        );
+                        inherited_view_binding = Some(binding);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    anyhow::bail!(
+                        "refusing to sandbox in branch {}: {} is the source tree here, not the \
+                         branch's working copy {}, and this platform cannot bind one over the \
+                         other",
+                        branch_id.as_deref().unwrap_or("(unnamed)"),
+                        source_path.display(),
+                        exec_path.display()
+                    );
+                }
+                ViewPresence::Unverifiable(reason) => anyhow::bail!(
+                    "refusing to sandbox in branch {}: cannot confirm that {} is the branch's \
+                     working copy {} and not the source tree ({reason})",
+                    branch_id.as_deref().unwrap_or("(unnamed)"),
+                    branch_path.display(),
+                    view.provider_path().display()
+                ),
+            }
+            std::env::set_current_dir(&branch_path).with_context(|| {
+                format!("Failed to chdir into branch view {}", branch_path.display())
             })?;
             // The branch view already provides isolation; disabling nested
             // snapshotting makes `prepare_writable_workspace` return the branch
-            // view in-place with a no-op cleanup token.
+            // path in-place with a no-op cleanup token.
             fs_snapshots = FsSnapshotsType::Disable;
         }
 
@@ -1296,7 +1371,14 @@ impl SandboxRunArgs {
         #[allow(unused_variables)]
         let seccomp = effective_config.mode == Some(SandboxMode::Dynamic);
         #[allow(unused_variables)]
-        let mount_rw: Vec<PathBuf> = effective_config.rw_paths.iter().map(PathBuf::from).collect();
+        let mount_rw: Vec<PathBuf> = effective_config
+            .rw_paths
+            .iter()
+            .map(PathBuf::from)
+            // Keep the branch's working copy reachable at its provider path, so
+            // launches inside this sandbox can confirm they are in the branch.
+            .chain(keep_branch_copy_visible)
+            .collect();
         #[allow(unused_variables)]
         let overlay: Vec<PathBuf> =
             effective_config.overlay_paths.iter().map(PathBuf::from).collect();
@@ -1586,70 +1668,129 @@ impl SandboxRunArgs {
             //
             // The key insight: if workspace_path != exec_dir, the working directory is
             // outside the snapshot mount, and we need to bind-mount the snapshot view.
-            let (sandbox_working_dir, agentharborfs_overlay_config) = if workspace_path != exec_dir
-            {
-                if provider_kind == SnapshotProviderKind::AgentHarborFs {
-                    tracing::info!(
-                        target: "ah::sandbox::agentharborfs",
-                        fuse_mount = %exec_dir.display(),
-                        working_dir = %workspace_path.display(),
-                        "Configuring AgentHarborFS bind-mount: {} -> {}",
-                        exec_dir.display(),
-                        workspace_path.display()
-                    );
-
-                    // Find the FUSE mount root by looking for .agentharborfs/control
-                    let fuse_mount_root = find_agentharborfs_mount_root(&exec_dir)
-                        .unwrap_or_else(|| exec_dir.clone());
-
-                    let config = Some(AgentHarborFsOverlayConfig {
-                        fuse_mount_path: fuse_mount_root.to_string_lossy().to_string(),
-                        branch_view_path: exec_dir.to_string_lossy().to_string(),
-                        branch_id: None, // Could extract from cleanup_token if needed
-                    });
-
-                    // Use original workspace path as working directory
-                    (workspace_path.clone(), config)
-                } else if provider_kind == SnapshotProviderKind::Git {
-                    // Git worktrees are self-contained directories with a .git file
-                    // pointing to the parent repo. Use the worktree directly as the
-                    // working directory — don't bind-mount, or the .git reference
-                    // chain breaks and snapshot_now can't find the common directory.
-                    tracing::info!(
-                        target: "ah::sandbox::snapshot",
-                        worktree = %exec_dir.display(),
-                        provider = ?provider_kind,
-                        "Using git worktree directly as working directory"
-                    );
-                    (exec_dir.clone(), None)
-                } else {
-                    tracing::info!(
-                        target: "ah::sandbox::snapshot",
-                        snapshot_mount = %exec_dir.display(),
-                        working_dir = %workspace_path.display(),
-                        provider = ?provider_kind,
-                        "Configuring snapshot bind-mount: {} -> {}",
-                        exec_dir.display(),
-                        workspace_path.display()
-                    );
-
-                    // For ZFS/Btrfs, use the bind-mount approach:
-                    // The snapshot mount is treated like a "branch view" that gets
-                    // bind-mounted to the original workspace path.
-                    let config = Some(AgentHarborFsOverlayConfig {
-                        fuse_mount_path: exec_dir.to_string_lossy().to_string(),
-                        branch_view_path: exec_dir.to_string_lossy().to_string(),
-                        branch_id: Some(cleanup_token.clone()),
-                    });
-
-                    // Use original workspace path as working directory
-                    (workspace_path.clone(), config)
+            // A ZFS/Btrfs snapshot is presented whole: its dataset root over the
+            // source dataset's mount point, so siblings of the launch directory
+            // (a `.repo` a `.git` link points into, sibling repositories) are the
+            // snapshot's copies rather than the live host's — or, under the
+            // private `/tmp`, missing. A sandbox launched outside a branch's
+            // view binds that branch instead (`inherited_view_binding`, above).
+            let snapshot_binding = match inherited_view_binding.take() {
+                Some(binding) => Ok(Some((binding, branch_id.clone()))),
+                None if workspace_path != exec_dir
+                    && matches!(
+                        provider_kind,
+                        SnapshotProviderKind::Zfs | SnapshotProviderKind::Btrfs
+                    ) =>
+                {
+                    crate::branch_context::read_mount_table()
+                        .and_then(|mounts| {
+                            plan_sandbox_view_binding(
+                                &exec_dir,
+                                &workspace_path,
+                                &mounts,
+                                &crate::branch_context::launcher_live_paths(),
+                                &effective_config,
+                            )
+                        })
+                        .map(|binding| Some((binding, Some(cleanup_token.clone()))))
                 }
-            } else {
-                // Workspace is already inside the snapshot mount
-                // (no bind mount needed - access the mount directly)
-                (exec_dir.clone(), None)
+                None => Ok(None),
+            }
+            .and_then(|planned| {
+                planned
+                    .map(|(binding, id)| {
+                        crate::branch_context::overlay_for_binding(&binding, id)
+                            .map(|overlay| (binding.working_dir.clone(), overlay))
+                    })
+                    .transpose()
+            });
+            let snapshot_binding = match snapshot_binding {
+                Ok(planned) => planned,
+                Err(error) => {
+                    // Nothing has run yet; the snapshot this launch made must not
+                    // outlive the refusal.
+                    let cleanup = prepared_workspace.cleanup(&workspace_path).await;
+                    return combine_sandbox_execution_and_workspace_cleanup(Err(error), cleanup);
+                }
             };
+
+            let (sandbox_working_dir, agentharborfs_overlay_config) =
+                if let Some((working_dir, overlay)) = snapshot_binding {
+                    tracing::info!(
+                        target: "ah::sandbox::snapshot",
+                        bind_source = %overlay.branch_view_path,
+                        bind_target = ?overlay.bind_target,
+                        working_dir = %working_dir.display(),
+                        carried = ?overlay.carried_host_paths,
+                        provider = ?provider_kind,
+                        "Configuring path-preserving snapshot bind-mount"
+                    );
+                    (working_dir, Some(overlay))
+                } else if workspace_path != exec_dir {
+                    if provider_kind == SnapshotProviderKind::AgentHarborFs {
+                        tracing::info!(
+                            target: "ah::sandbox::agentharborfs",
+                            fuse_mount = %exec_dir.display(),
+                            working_dir = %workspace_path.display(),
+                            "Configuring AgentHarborFS bind-mount: {} -> {}",
+                            exec_dir.display(),
+                            workspace_path.display()
+                        );
+
+                        // Find the FUSE mount root by looking for .agentharborfs/control
+                        let fuse_mount_root = find_agentharborfs_mount_root(&exec_dir)
+                            .unwrap_or_else(|| exec_dir.clone());
+
+                        let config = Some(AgentHarborFsOverlayConfig {
+                            fuse_mount_path: fuse_mount_root.to_string_lossy().to_string(),
+                            branch_view_path: exec_dir.to_string_lossy().to_string(),
+                            branch_id: None, // Could extract from cleanup_token if needed
+                            bind_target: None,
+                            carried_host_paths: Vec::new(),
+                        });
+
+                        // Use original workspace path as working directory
+                        (workspace_path.clone(), config)
+                    } else if provider_kind == SnapshotProviderKind::Git {
+                        // Git worktrees are self-contained directories with a .git file
+                        // pointing to the parent repo. Use the worktree directly as the
+                        // working directory — don't bind-mount, or the .git reference
+                        // chain breaks and snapshot_now can't find the common directory.
+                        tracing::info!(
+                            target: "ah::sandbox::snapshot",
+                            worktree = %exec_dir.display(),
+                            provider = ?provider_kind,
+                            "Using git worktree directly as working directory"
+                        );
+                        (exec_dir.clone(), None)
+                    } else {
+                        // ZFS and Btrfs were planned above; any other provider whose
+                        // copy sits elsewhere is bound over the launch directory.
+                        tracing::info!(
+                            target: "ah::sandbox::snapshot",
+                            snapshot_mount = %exec_dir.display(),
+                            working_dir = %workspace_path.display(),
+                            provider = ?provider_kind,
+                            "Configuring snapshot bind-mount: {} -> {}",
+                            exec_dir.display(),
+                            workspace_path.display()
+                        );
+                        let config = Some(AgentHarborFsOverlayConfig {
+                            fuse_mount_path: exec_dir.to_string_lossy().to_string(),
+                            branch_view_path: exec_dir.to_string_lossy().to_string(),
+                            branch_id: Some(cleanup_token.clone()),
+                            bind_target: None,
+                            carried_host_paths: Vec::new(),
+                        });
+
+                        // Use original workspace path as working directory
+                        (workspace_path.clone(), config)
+                    }
+                } else {
+                    // Workspace is already inside the snapshot mount
+                    // (no bind mount needed - access the mount directly)
+                    (exec_dir.clone(), None)
+                };
 
             tracing::info!(
                 workspace_path = %sandbox_working_dir.display(),
@@ -2830,16 +2971,28 @@ impl SandboxRunArgs {
             // session needs the daemon and the `AGENTHARBORFS_INTERPOSE_*`
             // environment, full stop.
             let needs_interpose_plumbing = agentharborfs_windows_mode;
-            // Host-side path of the workspace-scoped TMPDIR created below,
-            // remembered so teardown can remove it again.  The directory is
-            // created on the HOST workspace purely so the logical path
-            // exists for `CreateProcess`; the child's writes into it are
-            // routed through the overlay, so what is left behind on the host
-            // is an empty directory.  Leaving it there dirties the user's
-            // workspace (`.ah-tmp-<pid>/` shows up in `git status
-            // --ignored`, which the benchmark harness's post-run integrity
-            // check treats as a sandbox leak).
-            let mut scoped_tmp_to_cleanup: Option<PathBuf> = None;
+            // The session's TMP directory
+            // (`specs/Sandboxing/Local-Sandboxing-on-Windows.md` § 5.1 "The
+            // session's temporary directory"): a workspace path, so that
+            // what tools spool into `%TEMP%` (gcc's assembler intermediates,
+            // e.g. `ccBmzHIe.s`) is written where the session may write and
+            // not refused by the M4 outside-workspace write-deny. It is the
+            // logical workspace path the child names through the shim — not
+            // `exec_dir`, which the shim would treat as outside
+            // `AGENTHARBORFS_INTERPOSE_WORKDIR`.
+            //
+            // It is a directory of the BRANCH, never of the host: the daemon
+            // makes it in the branch before any process connects
+            // (`--branch-dir`). Until 2026-10-09 it was made here in the host
+            // workspace and removed after the child exited, so every host
+            // process saw it for the session's whole life, a killed session
+            // left it behind, and every session moved the host workspace
+            // root's `LastWriteTime` / `ChangeTime` (§ 1 "Isolate the branch
+            // from the host"; agent-harbor-pm
+            // `issues/2026-10-09-a-session-makes-its-temporary-directory-in-the-host-workspace.md`).
+            // In the branch it goes with the session's backstore, killed
+            // session included, and there is nothing to clean up here.
+            let session_tmp_dir = workspace_path.join(format!(".ah-tmp-{}", std::process::id()));
             if needs_interpose_plumbing {
                 let daemon = match spawn_windows_interpose_daemon(
                     &workspace_path,
@@ -2847,6 +3000,7 @@ impl SandboxRunArgs {
                     &overlay_paths_for_shim,
                     &effective_config.blacklist_paths,
                     &effective_config.rw_paths,
+                    std::slice::from_ref(&session_tmp_dir),
                 ) {
                     Ok(d) => d,
                     Err(e) => {
@@ -3058,54 +3212,41 @@ impl SandboxRunArgs {
                     "Configured AGENTHARBORFS_INTERPOSE_PIPE / WORKDIR / BACKSTORE for sandbox child"
                 );
 
-                // Milestone M4 follow-up: scope TMPDIR/TEMP/TMP into a
-                // workspace subdirectory so tools like gcc — which spool
-                // intermediate assembler files (e.g. `ccBmzHIe.s`) into
-                // `%TEMP%` — land INSIDE the workspace and pass the M4
-                // outside-workspace write-deny.  Mirrors the macOS block
-                // at ~line 1157-1181.
-                //
-                // Guard 1: only set the env vars when `create_dir_all`
-                // actually succeeded — otherwise MSYS bash, gcc, etc.
-                // would see a TMP that doesn't exist and fail in unrelated
-                // ways (this is what broke the M3/M4/M5 sandbox_path_classes
-                // tests in a prior attempt).
-                //
-                // Guard 2: use `workspace_path` (the logical host path the
-                // child sees through the shim), NOT `exec_dir` (the WinFsp
-                // backstore path).  Writes under `workspace_path` are
-                // routed through the shim to the AgentHarborFS branch — same as
-                // any other in-workspace file — and are therefore exempt
-                // from the M4 outside-workspace deny.  A path under
-                // `exec_dir` would be OUTSIDE `AGENTHARBORFS_INTERPOSE_WORKDIR`
-                // as far as the shim is concerned, which would defeat the
-                // whole point of this scoping.
-                let scoped_tmp = workspace_path.join(format!(".ah-tmp-{}", std::process::id()));
-                match std::fs::create_dir_all(&scoped_tmp) {
-                    Ok(()) => {
-                        let tmp_value = scoped_tmp.to_string_lossy().into_owned();
-                        for key in ["TMPDIR", "TEMP", "TMP"] {
-                            env_vars.retain(|(k, _)| k != key);
-                            env_vars.push((key.to_string(), tmp_value.clone()));
+                // Point TMP at the session's TMP directory, which the daemon
+                // has made in its branch (it refuses to start otherwise).
+                let tmp_value = session_tmp_dir.to_string_lossy().into_owned();
+                for key in ["TMPDIR", "TEMP", "TMP"] {
+                    env_vars.retain(|(k, _)| k != key);
+                    env_vars.push((key.to_string(), tmp_value.clone()));
+                }
+                // With the § 5.8 map installed, a call that reaches the
+                // workspace's drive without the shim resolves into the
+                // mounted WinFsp branch (`exec_dir` is the workspace there),
+                // not into the daemon's: give that branch the directory too,
+                // so both views of the workspace hold it, as both did when it
+                // was made on the host. Without a map `exec_dir` is the host
+                // workspace itself, and nothing is made.
+                if winfsp_overlay_map.is_some() && exec_dir != workspace_path {
+                    if let Some(name) = session_tmp_dir.file_name() {
+                        let mounted = exec_dir.join(name);
+                        if let Err(err) = std::fs::create_dir(&mounted) {
+                            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                                tracing::warn!(
+                                    target: "ah::sandbox::agentharborfs",
+                                    path = %mounted.display(),
+                                    error = %ErrorChain(&err),
+                                    "failed to make the session's TMP directory in the \
+                                     mounted branch; only calls the shim serves will find it"
+                                );
+                            }
                         }
-                        scoped_tmp_to_cleanup = Some(scoped_tmp.clone());
-                        tracing::debug!(
-                            target: "ah::sandbox::agentharborfs",
-                            tmp = %tmp_value,
-                            "Scoped TMPDIR/TEMP/TMP into workspace subdir for interpose child"
-                        );
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            path = %scoped_tmp.display(),
-                            error = %ErrorChain(&err),
-                            "failed to create workspace-scoped temp directory; \
-                             leaving TMPDIR/TEMP/TMP inherited from parent \
-                             (may trigger M4 outside-workspace write-deny for \
-                             tools that spool into %TEMP%)"
-                        );
                     }
                 }
+                tracing::debug!(
+                    target: "ah::sandbox::agentharborfs",
+                    tmp = %tmp_value,
+                    "Pointed TMPDIR/TEMP/TMP at the session's branch TMP directory"
+                );
 
                 _interpose_daemon = Some(daemon);
             }
@@ -3207,28 +3348,6 @@ impl SandboxRunArgs {
                     safety_net.as_ref(),
                 )
             };
-
-            // Remove the workspace-scoped TMPDIR we materialised on the host
-            // before launching.  Runs on BOTH the success and the
-            // launch-failure path so a failed spawn does not leave
-            // `.ah-tmp-<pid>/` behind in the user's workspace either.
-            if let Some(ref scoped_tmp) = scoped_tmp_to_cleanup {
-                match std::fs::remove_dir_all(scoped_tmp) {
-                    Ok(()) => tracing::debug!(
-                        target: "ah::sandbox::agentharborfs",
-                        path = %scoped_tmp.display(),
-                        "Removed workspace-scoped temp directory"
-                    ),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err) => tracing::warn!(
-                        target: "ah::sandbox::agentharborfs",
-                        path = %scoped_tmp.display(),
-                        error = %ErrorChain(&err),
-                        "failed to remove workspace-scoped temp directory; it \
-                         will show up as an untracked entry in the host workspace"
-                    ),
-                }
-            }
 
             let exit_code = launch_outcome.map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -4178,6 +4297,36 @@ async fn prepare_workspace_with_fallback_owned(
             cleanup_token: ah_fs_snapshots::generate_unique_id(),
         },
     ))
+}
+
+/// Plan the path-preserving bind of a snapshot or branch inside this sandbox
+/// ([`crate::branch_context::plan_view_binding`]), with the sandbox's own
+/// writable paths taken into account.
+///
+/// `--mount-rw`/`rw-paths` persist to the host
+/// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1). `sandbox-core`
+/// bind-mounts each of them onto itself before it binds the snapshot, so a
+/// snapshot bound over a whole dataset covered every one beside the
+/// repository, and their writes went into the snapshot and were lost with it.
+/// They are handed to the planner, which carries them across the bind (or
+/// keeps the bind narrow when one contains the repository). Each is made
+/// absolute and canonical the way the self-bind will resolve it: a carried
+/// path must be the real directory, not a symlink to it.
+#[cfg(target_os = "linux")]
+pub(crate) fn plan_sandbox_view_binding(
+    exec_path: &Path,
+    source_path: &Path,
+    mounts: &[crate::branch_context::MountEntry],
+    live_paths: &[PathBuf],
+    config: &SandboxConfig,
+) -> Result<crate::branch_context::ViewBinding> {
+    let rw_paths: Vec<PathBuf> = config
+        .rw_paths
+        .iter()
+        .filter_map(|path| std::path::absolute(path).ok())
+        .map(|path| path.canonicalize().unwrap_or(path))
+        .collect();
+    crate::branch_context::plan_view_binding(exec_path, source_path, mounts, live_paths, &rw_paths)
 }
 
 /// Create a sandbox instance configured from CLI parameters
@@ -6257,6 +6406,7 @@ fn spawn_windows_interpose_daemon(
     overlay_paths: &[String],
     blacklist_paths: &[String],
     carveout_paths: &[String],
+    branch_dirs: &[std::path::PathBuf],
 ) -> anyhow::Result<WindowsInterposeDaemon> {
     let daemon_path = find_agentharborfs_daemon_binary().ok_or_else(|| {
         anyhow::anyhow!(
@@ -6359,6 +6509,13 @@ fn spawn_windows_interpose_daemon(
     }
     for carveout in carveout_paths {
         cmd.arg("--carveout-path").arg(carveout);
+    }
+    // Directories the branch holds from its start — the session's TMP
+    // directory — made by the daemon in the branch before it listens, so
+    // never on the host workspace (`Local-Sandboxing-on-Windows.md` § 5.1
+    // "The session's temporary directory").
+    for dir in branch_dirs {
+        cmd.arg("--branch-dir").arg(dir);
     }
     // When AH_AGENTHARBORFS_DAEMON_DEBUG_LOG is set to a directory path, enable
     // verbose daemon logging into that directory.  This is a diagnostic-only
@@ -7982,6 +8139,56 @@ mod tests {
     }
 
     /// Tests parse_bool_flag handles yes/no, true/false, 1/0 values.
+    /// `--mount-rw` paths persist to the host
+    /// (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` §5.4.1). The sandbox
+    /// self-binds them before it binds a snapshot over the whole dataset, so
+    /// the planner must know them: beside the repository they are carried
+    /// across the bind, and one that contains the repository keeps the bind
+    /// narrow. Before, their writes went into the snapshot and were lost.
+    ///
+    /// @tag ah-cli
+    /// @tag unit
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandbox_rw_paths_are_handed_to_the_view_planner() {
+        use crate::branch_context::MountEntry;
+        let mount = |point: &str, source: &str| MountEntry {
+            mount_point: PathBuf::from(point),
+            root: PathBuf::from("/"),
+            fs_type: "zfs".to_string(),
+            source: source.to_string(),
+        };
+        let mounts = vec![
+            mount("/", "rpool/root"),
+            mount("/home", "rpool/home"),
+            mount("/tmp/ah-zfs-clones/c", "rpool/home-ah_branch"),
+        ];
+        let exec = Path::new("/tmp/ah-zfs-clones/c/u/repo");
+        let source = Path::new("/home/u/repo");
+        let config = |rw: &[&str]| SandboxConfig {
+            rw_paths: rw.iter().map(|p| p.to_string()).collect(),
+            ..SandboxConfig::default()
+        };
+
+        let binding =
+            plan_sandbox_view_binding(exec, source, &mounts, &[], &config(&["/home/u/.cargo"]))
+                .expect("plan");
+        assert_eq!(binding.bind_target, Path::new("/home"));
+        assert_eq!(
+            binding.carried_host_paths,
+            vec![PathBuf::from("/home/u/.cargo")],
+            "a writable path beside the repository keeps its host content"
+        );
+
+        let binding = plan_sandbox_view_binding(exec, source, &mounts, &[], &config(&["/home/u"]))
+            .expect("plan");
+        assert_eq!(
+            (binding.bind_source.as_path(), binding.bind_target.as_path()),
+            (exec, source),
+            "a writable path containing the repository keeps the bind narrow"
+        );
+    }
+
     #[test]
     fn test_parse_bool_flag() {
         assert!(parse_bool_flag("yes").unwrap());

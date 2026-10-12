@@ -1328,6 +1328,10 @@ impl Server {
                 get(handlers::sessions::download_session_recording),
             )
             .route("/sessions/:id", get(handlers::sessions::get_session))
+            .route(
+                "/sessions/:id/configuration",
+                get(handlers::workspaces::get_session_configuration),
+            )
             .route("/sessions/:id", put(handlers::sessions::update_session))
             .route("/sessions/:id", delete(handlers::sessions::delete_session))
             // Configurable Sudo Broker (M6): list a session's pending sudo
@@ -1666,7 +1670,15 @@ impl Server {
                 "/workspaces/cleanup",
                 post(handlers::workspaces::cleanup_workspace),
             )
-            .route("/workspaces/:id", get(handlers::workspaces::get_workspace))
+            .route(
+                "/workspaces/:id",
+                get(handlers::workspaces::get_workspace)
+                    .delete(handlers::workspaces::delete_workspace),
+            )
+            .route(
+                "/workspaces/:id/configuration",
+                get(handlers::workspaces::get_workspace_configuration),
+            )
             .route(
                 "/workspaces/:id/enrollment",
                 put(handlers::workspaces::enroll_workspace)
@@ -2851,6 +2863,13 @@ impl Server {
     /// Signal the tracked-ref branch-maintenance worker to shut down.
     pub fn shutdown_branch_maintenance_worker(&self) {
         shutdown_branch_maintenance_worker_from_state(&self.pending_state);
+    }
+
+    /// The server's workspace catalog events (WA1). An in-process consumer of
+    /// workspace deletions — the retirement of state keyed by a workspace —
+    /// subscribes here; see [`crate::workspace_events`].
+    pub fn workspace_events(&self) -> std::sync::Arc<crate::workspace_events::WorkspaceEvents> {
+        self.pending_state.workspace_events.clone()
     }
 }
 

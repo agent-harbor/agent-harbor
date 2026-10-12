@@ -209,7 +209,7 @@ impl RestClient {
     pub async fn get_extra_defaults(
         &self,
         scope: ExtraOptionsScope,
-        workspace_id: Option<i64>,
+        workspace_id: Option<&str>,
         repo_id: Option<i64>,
     ) -> RestClientResult<ExtraDefaultsResponse> {
         let mut url = self.base_url.join("/api/v1/extras/defaults")?;
@@ -217,7 +217,7 @@ impl RestClient {
             let mut qp = url.query_pairs_mut();
             qp.append_pair("scope", scope.as_str());
             if let Some(id) = workspace_id {
-                qp.append_pair("workspaceId", &id.to_string());
+                qp.append_pair("workspaceId", id);
             }
             if let Some(id) = repo_id {
                 qp.append_pair("repoId", &id.to_string());
@@ -2072,6 +2072,28 @@ impl RestClient {
     /// Revoke the enrollment of workspace `workspace_id`.
     pub async fn unenroll_workspace(&self, workspace_id: &str) -> RestClientResult<Workspace> {
         self.delete(&format!("/api/v1/workspaces/{workspace_id}/enrollment")).await
+    }
+
+    /// Delete workspace `workspace_id` from the catalog; answers the workspace
+    /// as it was. The tasks and sessions that referenced it remain.
+    pub async fn delete_workspace(&self, workspace_id: &str) -> RestClientResult<Workspace> {
+        self.delete(&format!("/api/v1/workspaces/{workspace_id}")).await
+    }
+
+    /// Read workspace `workspace_id` and its DB workspace configuration layer.
+    pub async fn get_workspace_configuration(
+        &self,
+        workspace_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::WorkspaceConfiguration> {
+        self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
+    }
+
+    /// Read the database configuration session `session_id` resolves.
+    pub async fn get_session_configuration(
+        &self,
+        session_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::SessionConfiguration> {
+        self.get(&format!("/api/v1/sessions/{session_id}/configuration")).await
     }
 
     /// Save a draft task

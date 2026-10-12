@@ -14,6 +14,8 @@
 //! | `POST /api/v1/workspaces`                   | `ManageTeamResources` on the team       |
 //! | `PUT /api/v1/workspaces/{id}/enrollment`    | `AdministerWorkspaces` on the team      |
 //! | `DELETE /api/v1/workspaces/{id}/enrollment` | `AdministerWorkspaces` on the team      |
+//! | `DELETE /api/v1/workspaces/{id}`            | `AdministerWorkspaces` on the team      |
+//! | `GET /api/v1/workspaces/{id}/configuration` | membership of the owning team           |
 //!
 //! Each workspace belongs to exactly one team: the caller's active team
 //! ([`TeamContext`], re-verified against live membership by the tenant
@@ -31,12 +33,31 @@
 //! an identity another team holds is the one exception: the conflict is the
 //! answer the client needs (`ah workspace enroll --new`), and it names no
 //! other team.
+//!
+//! # Deletion
+//!
+//! Deleting a workspace removes its catalog row and, once the deleting
+//! transaction committed, publishes [`WorkspaceEvent::Deleted`] on the server's
+//! [`crate::workspace_events::WorkspaceEvents`], so state keyed by the
+//! workspace can be retired. Its history stays: every task and session that
+//! referenced it keeps its row and names the workspace by identity
+//! ([`WorkspaceCatalog::delete`]).
+//!
+//! # The DB workspace configuration layer
+//!
+//! `GET /api/v1/workspaces/{id}/configuration` answers a workspace and the
+//! fragments of its DB workspace layer, keyed by its `ws_<ULID>` identity; a
+//! client merges them at the DB workspace scope. `GET
+//! /api/v1/sessions/{id}/configuration` answers the database configuration a
+//! session resolves — its organization's, team's and workspace's layers — which
+//! is what the server's own session consumers read.
 
 use crate::ServerResult;
 use crate::config::DeploymentMode;
 use crate::error::ServerError;
 use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
+use crate::workspace_events::WorkspaceEvent;
 use ah_core::task_manager_wire::socket_dir;
 use ah_core::workspace::WorkspaceUid;
 use ah_core::workspace_prep::{
@@ -44,13 +65,14 @@ use ah_core::workspace_prep::{
     cleanup_workspace_local, prepare_workspace_local,
 };
 use ah_local_db::{
-    AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,
-    EnrollmentState, SourceKind, TeamContext, TeamPermission, UnenrollOutcome, WorkspaceCatalog,
-    team_role_grants,
+    AcceptedSource, CatalogConflict, CatalogWorkspace, ConfigFragmentsStore, CreateOutcome,
+    EnrollOutcome, Enrollment, EnrollmentState, FragmentScope, SourceKind, TeamContext,
+    TeamPermission, TenantContext, UnenrollOutcome, WorkspaceCatalog, team_role_grants,
 };
 use ah_rest_api_contract::{
-    CreateWorkspaceRequest, EnrollWorkspaceRequest, Workspace, WorkspaceEnrollment,
-    WorkspaceEnrollmentState, WorkspaceSourceRef,
+    ConfigurationFragment, CreateWorkspaceRequest, EnrollWorkspaceRequest, SessionConfiguration,
+    Workspace, WorkspaceConfiguration, WorkspaceEnrollment, WorkspaceEnrollmentState,
+    WorkspaceSourceRef,
 };
 use axum::{
     Extension, Json,
@@ -505,6 +527,174 @@ pub async fn unenroll_workspace(
     );
     tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
     Ok(Json(to_contract(workspace)))
+}
+
+/// Delete a workspace of the caller's team from the catalog. Its tasks and
+/// sessions remain; subscribers to workspace events observe its deletion.
+#[utoipa::path(
+    delete,
+    path = "/api/v1/workspaces/{id}",
+    params(("id" = String, Path, description = "The workspace identity, `ws_<ULID>`")),
+    responses(
+        (status = 200, description = "The deleted workspace, as it was", body = Workspace),
+        (status = 403, description = "The caller lacks workspace-administration permission"),
+        (status = 404, description = "No such workspace in the caller's team")
+    ),
+    tag = "workspaces"
+)]
+pub async fn delete_workspace(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path(workspace_id): Path<String>,
+) -> ServerResult<Json<Workspace>> {
+    validate_uid(&workspace_id)?;
+    let mut tx = state.db.begin_tenant_tx(team_ctx.org_id().as_str()).await?;
+    let caller = CatalogCaller::resolve(tx.as_mut(), &team_ctx, &principal).await?;
+    caller.require(TeamPermission::AdministerWorkspaces, "deleting a workspace")?;
+    let not_found = || ServerError::NotFound(format!("workspace {workspace_id} not found"));
+    let existing = WorkspaceCatalog::get(tx.as_mut(), &caller.org_id, &workspace_id)
+        .await?
+        .filter(|workspace| caller.owns(workspace))
+        .ok_or_else(not_found)?;
+    let deleted = WorkspaceCatalog::delete(tx.as_mut(), &caller.org_id, &existing.uid)
+        .await?
+        .ok_or_else(not_found)?;
+    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+    tracing::info!(
+        target: "ah_audit",
+        event = "workspace_deleted",
+        org_id = %caller.org_id,
+        team_id = ?caller.team,
+        user_id = %caller.principal,
+        workspace_id = %workspace_id,
+        "workspace deleted from the catalog"
+    );
+    // Published only now that the deletion is durable, so no subscriber
+    // retires state for a deletion that was rolled back.
+    state.workspace_events.publish(WorkspaceEvent::Deleted {
+        org_id: caller.org_id.clone(),
+        team_id: deleted.team_id.clone(),
+        workspace_id: deleted.uid.clone(),
+    });
+    Ok(Json(to_contract(deleted)))
+}
+
+/// Read a workspace of the caller's team and its DB workspace configuration
+/// layer.
+#[utoipa::path(
+    get,
+    path = "/api/v1/workspaces/{id}/configuration",
+    params(("id" = String, Path, description = "The workspace identity, `ws_<ULID>`")),
+    responses(
+        (status = 200, description = "The workspace and its DB workspace layer", body = WorkspaceConfiguration),
+        (status = 404, description = "No such workspace in the caller's team")
+    ),
+    tag = "workspaces"
+)]
+pub async fn get_workspace_configuration(
+    Extension(team_ctx): Extension<TeamContext>,
+    Extension(principal): Extension<AuthenticatedTenantPrincipal>,
+    State(state): State<AppState>,
+    Path(workspace_id): Path<String>,
+) -> ServerResult<Json<WorkspaceConfiguration>> {
+    validate_uid(&workspace_id)?;
+    let mut tx = state.db.begin_tenant_tx(team_ctx.org_id().as_str()).await?;
+    let caller = CatalogCaller::resolve(tx.as_mut(), &team_ctx, &principal).await?;
+    caller.require(
+        TeamPermission::ViewTeam,
+        "reading a workspace's configuration",
+    )?;
+    let workspace = WorkspaceCatalog::get(tx.as_mut(), &caller.org_id, &workspace_id)
+        .await?
+        .filter(|workspace| caller.owns(workspace))
+        .ok_or_else(|| ServerError::NotFound(format!("workspace {workspace_id} not found")))?;
+    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+    let fragments = ConfigFragmentsStore::for_database(state.db.as_ref())
+        .list_fragments(&caller.org_id, FragmentScope::Workspace, &workspace.uid)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("failed to read the DB workspace layer: {error}"))
+        })?
+        .into_iter()
+        .map(|fragment| ConfigurationFragment {
+            fragment_name: fragment.fragment_name,
+            document: fragment.document,
+            enforced: fragment.enforced,
+        })
+        .collect();
+    Ok(Json(WorkspaceConfiguration {
+        workspace: to_contract(workspace),
+        fragments,
+    }))
+}
+
+/// The workspace `uid` names, when it is a workspace of the caller's scope
+/// (its active team, or the organization level without one); `400` for an
+/// identity that does not parse and `404` otherwise — another team's workspace
+/// is not found. Used where a request selects a workspace by identity: the
+/// DB workspace scope of the Extensions defaults, a task's workspace.
+pub(crate) async fn workspace_in_caller_scope(
+    state: &AppState,
+    team_ctx: &TeamContext,
+    uid: &str,
+) -> ServerResult<CatalogWorkspace> {
+    validate_uid(uid)?;
+    let org_id = team_ctx.org_id().as_str();
+    let mut tx = state.db.begin_tenant_tx(org_id).await?;
+    let workspace = WorkspaceCatalog::get(tx.as_mut(), org_id, uid).await?;
+    tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+    let team = team_ctx.team().map(|team| team.as_str());
+    workspace
+        .filter(|workspace| workspace.team_id.as_deref() == team)
+        .ok_or_else(|| ServerError::NotFound(format!("workspace {uid} not found")))
+}
+
+/// Read the database configuration a session resolves.
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{id}/configuration",
+    params(("id" = String, Path, description = "The session id")),
+    responses(
+        (status = 200, description = "The session's resolved database configuration", body = SessionConfiguration),
+        (status = 404, description = "No such session")
+    ),
+    tag = "sessions"
+)]
+pub async fn get_session_configuration(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Json<SessionConfiguration>> {
+    // The same visibility rule as reading the session itself.
+    crate::handlers::sessions::require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    let scope = crate::config::session_config_scope(&state.db, &org_id, &session_id)
+        .await?
+        .ok_or_else(|| ServerError::NotFound(format!("session {session_id} not found")))?;
+    let selectors = crate::config::DbLayerSelectors::for_session(&scope);
+    let resolved = crate::config::resolve_database_configuration(&state.db, &selectors)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!(
+                "failed to resolve the session's configuration: {error}"
+            ))
+        })?;
+    let origins = resolved
+        .provenance
+        .winner
+        .iter()
+        .filter(|(_, scope)| scope.is_database())
+        .map(|(key, scope)| (key.clone(), scope.policy_tag().to_string()))
+        .collect();
+    Ok(Json(SessionConfiguration {
+        session_id,
+        team_id: scope.team_id.clone(),
+        workspace_id: scope.workspace_uid.clone(),
+        document: crate::config::database_values(&resolved),
+        origins,
+        fragments: resolved.provenance.fragment.clone(),
+    }))
 }
 
 /// Prepare a writable workspace on this REST server's executor side.

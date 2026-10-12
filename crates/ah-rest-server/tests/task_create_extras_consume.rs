@@ -31,6 +31,15 @@ use ah_rest_server::extras_consume::consume_task_extras;
 
 const ORG: &str = "22222222-2222-2222-2222-222222222222";
 
+/// The configuration scope of a session of `ORG` with no team and no
+/// workspace: only the organization's database layer applies.
+static ORG_SCOPE: std::sync::LazyLock<ah_local_db::SessionConfigScope> =
+    std::sync::LazyLock::new(|| ah_local_db::SessionConfigScope {
+        org_id: ORG.to_string(),
+        team_id: None,
+        workspace_uid: None,
+    });
+
 /// Write a plain skill-only Extra `name` into the store root.
 fn write_plain_extra(root: &Path, name: &str) {
     let dir = root.join(name);
@@ -159,7 +168,7 @@ async fn verify_task_create_consumes_structured_extras_and_roles() {
 
     let consumed = consume_task_extras(
         &db,
-        ORG,
+        &ORG_SCOPE,
         &request,
         &store,
         agent,

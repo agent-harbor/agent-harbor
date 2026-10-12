@@ -77,10 +77,16 @@ impl ProcessManager {
             .as_ref()
             .map(|fs| fs.bind_mounts.iter().map(|(_, t)| PathBuf::from(t)).collect())
             .unwrap_or_default();
-        if self.config.agentharborfs_overlay.is_some() {
-            if let Some(wd) = &self.config.working_dir {
-                targets.push(PathBuf::from(wd));
+        if let Some(overlay) = &self.config.agentharborfs_overlay {
+            // The overlay is mounted at its bind target (the working directory
+            // unless a wider one was asked for), and the carried host paths are
+            // mounts of their own on top of it.
+            match (&overlay.bind_target, &self.config.working_dir) {
+                (Some(target), _) => targets.push(PathBuf::from(target)),
+                (None, Some(wd)) => targets.push(PathBuf::from(wd)),
+                (None, None) => {}
             }
+            targets.extend(overlay.carried_host_paths.iter().map(PathBuf::from));
         }
         targets.retain(|t| t.is_absolute());
         targets

@@ -37,6 +37,15 @@ use ah_rest_server::extras_consume::{SecretRefResolver, consume_task_extras};
 type SharedEntitlement = Arc<dyn EntitlementSource + Send + Sync>;
 
 const ORG: &str = "22222222-2222-2222-2222-222222222222";
+
+/// The configuration scope of a session of `ORG` with no team and no
+/// workspace: only the organization's database layer applies.
+static ORG_SCOPE: std::sync::LazyLock<ah_local_db::SessionConfigScope> =
+    std::sync::LazyLock::new(|| ah_local_db::SessionConfigScope {
+        org_id: ORG.to_string(),
+        team_id: None,
+        workspace_uid: None,
+    });
 const PAID_SKU: &str = "extra-figma-pro";
 
 /// Write a PAID skill-only Extra `name` declaring `[pricing]` sku `sku`.
@@ -146,7 +155,7 @@ async fn verify_server_extras_entitlement_gates_paid() {
     let deny: SharedEntitlement = Arc::new(InMemoryEntitlementSource::new());
     let refused = consume_task_extras(
         &db,
-        ORG,
+        &ORG_SCOPE,
         &request,
         &store,
         agent,
@@ -174,7 +183,7 @@ async fn verify_server_extras_entitlement_gates_paid() {
     let grant: SharedEntitlement = Arc::new(InMemoryEntitlementSource::new().grant(ORG, PAID_SKU));
     let consumed = consume_task_extras(
         &db,
-        ORG,
+        &ORG_SCOPE,
         &request,
         &store,
         agent,
@@ -253,7 +262,7 @@ async fn verify_server_extras_materializes_credentials() {
 
     let consumed = consume_task_extras(
         &db,
-        ORG,
+        &ORG_SCOPE,
         &request,
         &store,
         agent,
@@ -415,7 +424,7 @@ async fn verify_paid_entitlement_check_does_not_block_the_runtime() {
     let start = Instant::now();
     let results = futures::future::join_all(workspaces.iter().map(|ws| {
         consume_task_extras(
-            &db, ORG, &request, &store, agent, &version, ws, &entitled, None,
+            &db, &ORG_SCOPE, &request, &store, agent, &version, ws, &entitled, None,
         )
     }))
     .await;
@@ -474,7 +483,7 @@ async fn verify_paid_entitlement_check_does_not_block_the_runtime() {
     let ws_deny = tmp.path().join("ws-deny");
     std::fs::create_dir_all(&ws_deny).unwrap();
     let refused = consume_task_extras(
-        &db, ORG, &request, &store, agent, &version, &ws_deny, &deny, None,
+        &db, &ORG_SCOPE, &request, &store, agent, &version, &ws_deny, &deny, None,
     )
     .await;
     let err = refused.expect_err("an unentitled paid Extra must be refused fail-closed");

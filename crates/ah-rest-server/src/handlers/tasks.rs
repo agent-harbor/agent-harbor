@@ -913,6 +913,17 @@ pub async fn create_task(
     })?;
     reject_tenant_supplied_acp_launch_commands(&request, state.config.deployment_mode)?;
     validate_sub_session_launch(&request, state.config.deployment_mode)?;
+    // The workspace the task runs for, by its catalog identity (WA1). It must
+    // be a workspace of the caller's team; its sessions then resolve that
+    // workspace's DB workspace configuration layer.
+    let workspace_uid = match request.workspace.as_ref().and_then(|w| w.id.as_deref()) {
+        Some(uid) => Some(
+            crate::handlers::workspaces::workspace_in_caller_scope(&state, &team_ctx, uid)
+                .await?
+                .uid,
+        ),
+        None => None,
+    };
 
     // Debug: log agent details for E2E test debugging
     for (i, agent) in request.agents.iter().enumerate() {
@@ -1943,6 +1954,20 @@ pub async fn create_task(
             ServerError::Internal(format!("Failed to create session record: {}", e))
         })?;
 
+        // Before the launch parameters below make the session runnable, so the
+        // executor never resolves its configuration without its workspace.
+        if let Some(uid) = &workspace_uid {
+            let mut tx = state.db.begin_tenant_tx(tenant_ctx.org_id().as_ref()).await?;
+            ah_local_db::WorkspaceReferences::record_task_workspace(
+                tx.as_mut(),
+                &task_id,
+                std::slice::from_ref(session_id),
+                uid,
+            )
+            .await?;
+            tx.commit().await.map_err(|error| ServerError::Database(error.into()))?;
+        }
+
         if let Some(job) = hosted_byo_jobs.iter().find(|job| job.session_id == *session_id) {
             let executor_id = hosted_byo_executor_id.as_deref().ok_or_else(|| {
                 ServerError::Internal(
@@ -2900,8 +2925,10 @@ fn reconcile_task_status_with_session_statuses(
         .any(|session_status| matches!(session_status, SessionStatus::Paused))
     {
         ah_rest_api_contract::TaskStatus::Paused
-    } else if matches!(status, ah_rest_api_contract::TaskStatus::Running)
-        && !session_statuses.is_empty()
+    } else if matches!(
+        status,
+        ah_rest_api_contract::TaskStatus::Running | ah_rest_api_contract::TaskStatus::Pending
+    ) && !session_statuses.is_empty()
         && session_statuses.iter().all(is_terminal_session_status)
     {
         if session_statuses.iter().any(|session_status| {
@@ -5152,6 +5179,40 @@ mod tests {
         assert_eq!(
             response.loop_state["sessionIds"],
             serde_json::json!(["startup-session"])
+        );
+    }
+
+    #[test]
+    fn pending_task_projects_terminal_sessions_without_finishing_live_loop() {
+        use ah_rest_api_contract::TaskStatus;
+        let mut log = TestLog::new("pending-task-terminal-projection");
+        writeln!(
+            log.file,
+            "pending task: success/failure/stop/cancellation and live-loop guard"
+        )
+        .unwrap();
+        for (session, expected) in [
+            (SessionStatus::Completed, TaskStatus::Completed),
+            (SessionStatus::Failed, TaskStatus::Failed),
+            (SessionStatus::Stopped, TaskStatus::Failed),
+            (SessionStatus::Cancelled, TaskStatus::Cancelled),
+        ] {
+            assert_eq!(
+                reconcile_task_status_with_session_statuses(TaskStatus::Pending, &[session], None),
+                expected
+            );
+        }
+        assert_eq!(
+            reconcile_task_status_with_session_statuses(
+                TaskStatus::Pending,
+                &[SessionStatus::Completed],
+                Some("implementing")
+            ),
+            TaskStatus::Pending
+        );
+        assert_eq!(
+            reconcile_task_status_with_session_statuses(TaskStatus::Pending, &[], None),
+            TaskStatus::Pending
         );
     }
 

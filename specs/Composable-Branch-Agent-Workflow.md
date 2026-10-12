@@ -67,7 +67,9 @@ launcher prepared, not this branch.
 
 These commands launch the agent with AHR session recording enabled by
 default. When run inside a branch, they inherit the branch's snapshot
-provider.
+provider. When the agent exits, the launcher stops whatever the agent left
+running in its branch view before it removes the workspace it prepared
+([Task-Resource-Management.md § Processes a session leaves behind](Task-Resource-Management.md#processes-a-session-leaves-behind)).
 
 ```
 ah claude "prompt"                      # record session, use session viewer
@@ -116,10 +118,13 @@ This:
 2. Sets `AH_BRANCH_ID`, `AH_BRANCH_PATH`, `AH_SNAPSHOT_PROVIDER` (plus the
    compatibility aliases above)
 3. Sets CWD to the branch path. When the branch's working copy is a CoW clone
-   elsewhere, Linux builds a path-preserving view first — the clone is
-   bind-mounted over the original repository path in a private mount namespace —
-   so the branch path **is** the repository's usual path and absolute paths stay
-   valid. See
+   elsewhere, Linux builds a path-preserving view first — the clone's dataset
+   root is bind-mounted over the source dataset's mount point in a private
+   mount namespace — so the branch path **is** the repository's usual path,
+   absolute paths stay valid, and the repository's siblings in the dataset are
+   the branch's copies too. Agent launchers given `--branch` enter the same
+   view, and a nested launch confirms by inode that it is inside the view
+   before it trusts the branch variables. See
    [`ah branch exec` in the CLI spec](CLI/snapshot.md#ah-branch-exec) for the
    cases where that is not possible.
 4. Executes the command directly — no shell is involved, so use `-- sh -c '…'`
@@ -129,7 +134,9 @@ This:
    or `126` (not executable), as `sh` does
 
 `ah branch enter` is the same with the command defaulting to `$SHELL`, and its
-exit status is the shell's. Both are **local**: they enter branches created on
+exit status is the shell's. What the command leaves running in the branch is not stopped when
+it exits — unlike an agent launch, which stops everything it left in its view;
+see [Task-Resource-Management.md § Processes a session leaves behind](Task-Resource-Management.md#processes-a-session-leaves-behind). Both are **local**: they enter branches created on
 this host, and `--remote-server` is not implemented for them.
 
 ## Planning Entry Point: `ah plan`

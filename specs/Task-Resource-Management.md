@@ -106,6 +106,52 @@ means reaping the transitive closure of its resources, **children before
 parents** (e.g. a clone dataset before the snapshot it depends on; a mount
 before its backing device).
 
+### Processes a session leaves behind
+
+A session's processes are part of what the session owns, and a command's exit
+does not end its process tree: a backgrounded child, an MCP server, a
+`git gc --auto` that detached itself all outlive the agent that started them.
+While any of them runs inside a branch view, the view's mount namespace — and
+the clone bound in it — stays alive, and ZFS refuses to destroy the clone
+(`dataset is busy`). Two kinds of launch therefore differ:
+
+- **An agent launch stops everything it left in its branch view** before it
+  releases the session's resources. Once the agent has exited (or was stopped),
+  every descendant of the launcher that is still inside the view is sent
+  `SIGTERM` together with `SIGCONT` (a stopped process acts on `SIGTERM` only
+  once continued), given up to 5 s, then sent `SIGKILL` and given up to 5 s more.
+  Detached processes are included — the launcher is a child subreaper, so
+  `setsid` and double forks keep them its descendants — and so are processes
+  that appear during the stop. "Inside the view" means: in a mount namespace
+  other than the launcher's own, as far as the launcher can inspect it; a
+  process it cannot inspect is never signalled (it can only be a non-dumpable
+  helper in the launcher's own user namespace). While the session runs, the
+  launcher reaps the orphans it adopts as they exit, so they do not accumulate
+  as zombies.
+- **The teardown is not interrupted by the caller's impatience.** A `SIGHUP`,
+  `SIGINT` or `SIGTERM` the launcher receives after the agent exited only cuts
+  the `SIGTERM` grace short; the launcher still removes the clone and exits with
+  the agent's status. One received before the agent was started means the agent
+  is not started, and the launch ends as killed by that signal.
+- **The launch's status is the agent's**, even when the clone cannot be removed
+  afterwards. That failure is reported as a warning; the clone's intent is
+  already `terminating`, which is the reaper's authority to retry it (§4).
+  Because the view's mounts are released asynchronously after its last process
+  exits, the post-session destroy and unmount of the clone's _dataset_ are
+  retried while ZFS reports the target busy (100 ms doubling to 3.2 s, 6.3 s in
+  all). Nothing else waits out a busy target: not snapshots (a user hold also
+  reports `dataset is busy`, and waiting cannot cure it), not reaper sweeps, not
+  rollbacks of failed provisions.
+- **`ah branch exec` and `ah branch enter` stop nothing.** The command is the
+  user's, and so is whatever it leaves running in the branch, which keeps
+  running after the command exits — and keeps a ZFS clone busy, so
+  `ah branch rm` fails with `dataset is busy` until it ends.
+
+What a scan of the launcher's descendants cannot find — a process that was never
+a descendant but joined the view's namespaces (`nsenter`), or one holding the
+namespace through a file descriptor passed outside the tree — still pins the
+clone; for it the reaper (§4) is the backstop.
+
 ## 2. The three requirements (crash-tight resource creation)
 
 These generalise invariants I1–I3 of

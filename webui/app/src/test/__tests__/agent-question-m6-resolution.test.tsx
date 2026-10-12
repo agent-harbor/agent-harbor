@@ -14,7 +14,7 @@ import { sessionEventTimestampOrderKey } from '~/hooks/useActivityTimeline';
 import { AgentQuestionCard } from '@agent-harbor/webui-shared/components/task-details/cards/AgentQuestionCard';
 import { ActivityTimeline as SharedActivityTimeline } from '@agent-harbor/webui-shared/components/task-details/ActivityTimeline';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
 import { ActivityTimeline } from '~/components/task-details/ActivityTimeline';
 import type { SessionEvent, SessionStatus } from '~/lib/api';
@@ -62,6 +62,102 @@ describe('agent question resolution', () => {
     });
   }
 
+  it('keeps a delivered answer pending until a confirmed resume', async () => {
+    let receive!: (event: SessionEvent) => void;
+    render(() => (
+      <ActivityTimeline
+        sessionId="s"
+        initialEventsOwnerSessionId="s"
+        initialEvents={[question()]}
+        onAnswerQuestion={vi.fn().mockResolvedValue(undefined)}
+        subscribeToSessionEvents={(_id, callback) => {
+          receive = callback;
+          return () => {};
+        }}
+      />
+    ));
+    fireEvent.click(await screen.findByRole('radio', { name: 'Alpha' }));
+    fireEvent.click(screen.getByTestId('agent-question-submit'));
+    await screen.findByText('Answer sent; waiting for the agent to continue.');
+    expect(screen.getByText('AGENT QUESTION — PENDING')).toBeTruthy();
+    expect(screen.queryByText('Alpha — Chosen')).toBeNull();
+    receive(resumed);
+    await screen.findByText('Alpha — Chosen');
+  });
+
+  it('does not claim a submitted option was chosen on an unattributed resume', async () => {
+    let receive!: (event: SessionEvent) => void;
+    render(() => (
+      <ActivityTimeline
+        sessionId="s"
+        initialEventsOwnerSessionId="s"
+        initialEvents={[question()]}
+        onAnswerQuestion={vi.fn().mockResolvedValue(undefined)}
+        subscribeToSessionEvents={(_id, callback) => {
+          receive = callback;
+          return () => {};
+        }}
+      />
+    ));
+    fireEvent.click(await screen.findByRole('radio', { name: 'Alpha' }));
+    fireEvent.click(screen.getByTestId('agent-question-submit'));
+    await screen.findByText('Answer sent; waiting for the agent to continue.');
+    receive(JSON.parse('{"type":"session_resumed","deliverer":"unknown","timestamp":101}'));
+    await screen.findByText('AGENT QUESTION — RESOLVED');
+    expect(screen.queryByText('Alpha — Chosen')).toBeNull();
+    expect(screen.queryByText('Beta — Chosen')).toBeNull();
+  });
+
+  it('retains the confirmed choice when resume arrives before the POST response', async () => {
+    let receive!: (event: SessionEvent) => void;
+    let delivered!: () => void;
+    const delivery = new Promise<void>(resolve => {
+      delivered = resolve;
+    });
+    render(() => (
+      <ActivityTimeline
+        sessionId="s"
+        initialEventsOwnerSessionId="s"
+        initialEvents={[question()]}
+        onAnswerQuestion={() => delivery}
+        subscribeToSessionEvents={(_id, callback) => {
+          receive = callback;
+          return () => {};
+        }}
+      />
+    ));
+    fireEvent.click(await screen.findByRole('radio', { name: 'Alpha' }));
+    fireEvent.click(screen.getByTestId('agent-question-submit'));
+    receive(resumed);
+    await screen.findByText('AGENT QUESTION — RESOLVED');
+    delivered();
+    await screen.findByText('Alpha — Chosen');
+    expect(screen.queryByText('Beta — Chosen')).toBeNull();
+  });
+
+  it('retires dated questions on each undated live resume', async () => {
+    let receive!: (event: SessionEvent) => void;
+    render(() => (
+      <ActivityTimeline
+        sessionId="s"
+        initialEventsOwnerSessionId="s"
+        initialEvents={[question()]}
+        onAnswerQuestion={vi.fn()}
+        subscribeToSessionEvents={(_id, callback) => {
+          receive = callback;
+          return () => {};
+        }}
+      />
+    ));
+    await screen.findByTestId('agent-question-submit');
+    receive(JSON.parse('{"type":"session_resumed","deliverer":"unknown"}'));
+    await waitFor(() => expect(screen.queryByTestId('agent-question-submit')).toBeNull());
+    receive(question('second', 200));
+    await screen.findByTestId('agent-question-submit');
+    receive(JSON.parse('{"type":"session_resumed","deliverer":"unknown"}'));
+    await waitFor(() => expect(screen.queryByTestId('agent-question-submit')).toBeNull());
+  });
+
   it('deduplicates REST and SSE lifecycle copies by semantic identity', () => {
     const lifecycle = new AgentQuestionLifecycle(sessionEventTimestampOrderKey);
     expect(lifecycle.observe(question())).toBe(true);
@@ -98,9 +194,10 @@ describe('agent question resolution', () => {
       />
     ));
     await screen.findByRole('radiogroup', { name: 'Choose q1' });
+    expect(screen.getByRole('article', { name: /AGENT QUESTION — PENDING/i })).toBeTruthy();
     setStatus('completed');
     await waitFor(() => expect(screen.queryByRole('radio')).toBeNull());
-    expect(screen.queryByRole('article', { name: /Agent question pending/ })).toBeNull();
+    expect(screen.getByRole('article', { name: /AGENT QUESTION — RESOLVED/i })).toBeTruthy();
   });
 
   it('labels resolved options and reports the confirmed choice', () => {
@@ -121,6 +218,8 @@ describe('agent question resolution', () => {
     expect(screen.getByRole('list', { name: 'Choose storage' }).textContent).toContain(
       'Postgres — Chosen',
     );
+    expect(screen.queryByText('SQLite — Chosen')).toBeNull();
+    expect(screen.getByText('SQLite')).toBeTruthy();
     expect(screen.getByText('AGENT QUESTION — RESOLVED')).toBeTruthy();
     expect(screen.queryByText('⚠')).toBeNull();
   });
@@ -143,7 +242,9 @@ describe('agent question resolution', () => {
     screen.getAllByRole('radio')[0]!.focus();
     receive(resumed);
     await waitFor(() => expect(screen.queryByTestId('agent-question-submit')).toBeNull());
-    await waitFor(() => expect(document.activeElement).not.toBe(document.body));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByTestId('agent-question-card')),
+    );
     await waitFor(() =>
       expect(screen.getByTestId('activity-timeline-announcer').textContent).toContain('resolved'),
     );

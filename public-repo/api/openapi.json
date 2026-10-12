@@ -2532,6 +2532,31 @@
           }
         }
       },
+      "ConfigurationFragment": {
+        "type": "object",
+        "description": "One named fragment of a database configuration layer\n(`specs/Configuration.md` \"Named fragments\").",
+        "required": [
+          "fragmentName",
+          "document"
+        ],
+        "properties": {
+          "document": {
+            "type": "object",
+            "description": "The fragment's configuration document."
+          },
+          "enforced": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The fragment's non-overridable pins: dotted key paths."
+          },
+          "fragmentName": {
+            "type": "string",
+            "description": "The owning subsystem's fragment name (e.g. `extras`)."
+          }
+        }
+      },
       "ContextFile": {
         "type": "object",
         "description": "A single task-associated context file.\n\nTask-associated context files are files in (or near) a task's workspace\nthat the user is encouraged to inspect or edit while the task is running\n— for example a curated backlog, a dispatcher prompt template, a learned\ncontext cache, an audit checklist, or a user-instruction inbox. The\ndaemon exposes them via:\n\n- `GET    /api/v1/tasks/{taskId}/context-files`\n- `GET    /api/v1/tasks/{taskId}/context-files/{name}`\n- `PUT    /api/v1/tasks/{taskId}/context-files/{name}`\n- `POST   /api/v1/tasks/{taskId}/context-files/{name}/append`\n\nThe list returned by the listing endpoint includes both files explicitly\nregistered in `CreateTaskRequest.taskContextFiles` and files discovered\nby scanning the workspace's `.ah/` directory at request time. The API is\nintentionally agnostic about *what* the files mean — interpretation is\nthe responsibility of the manager agent (and the user).",
@@ -4640,11 +4665,10 @@
           },
           "workspaceId": {
             "type": [
-              "integer",
+              "string",
               "null"
             ],
-            "format": "int64",
-            "description": "The workspace id, when the scope is `workspace`."
+            "description": "The workspace identity (`ws_<ULID>`), when the scope is `workspace`."
           }
         }
       },
@@ -10363,6 +10387,58 @@
           }
         }
       },
+      "SessionConfiguration": {
+        "type": "object",
+        "description": "`GET /api/v1/sessions/{id}/configuration`: the database configuration a\nsession resolves — its organization's layer, its team's and its\nworkspace's, merged at their precedence positions — with each key's\norigin. This is the resolution the server's own session consumers (the\nExtensions materialized at launch) read.",
+        "required": [
+          "sessionId",
+          "document",
+          "origins"
+        ],
+        "properties": {
+          "document": {
+            "type": "object",
+            "description": "The merged configuration document."
+          },
+          "fragments": {
+            "type": "object",
+            "description": "For each dotted key a database fragment set, the fragment's name.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "origins": {
+            "type": "object",
+            "description": "For each dotted key, the scope whose value won: `db-org`, `db-team` or\n`db-workspace`.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "sessionId": {
+            "type": "string"
+          },
+          "teamId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's team, whose DB team layer applies."
+          },
+          "workspaceId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's workspace identity, whose DB workspace layer applies."
+          }
+        }
+      },
       "SessionContextFilesEvent": {
         "type": "object",
         "description": "Context files tracking event — reports which files are in the agent's context.",
@@ -14069,11 +14145,10 @@
           },
           "workspaceId": {
             "type": [
-              "integer",
+              "string",
               "null"
             ],
-            "format": "int64",
-            "description": "The workspace id, when the scope is `workspace`."
+            "description": "The workspace identity (`ws_<ULID>`), when the scope is `workspace`."
           }
         }
       },
@@ -16407,11 +16482,39 @@
         "type": "object",
         "description": "Workspace configuration",
         "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The enrolled workspace the task runs for: its `ws_<ULID>` catalog\nidentity, which must name a workspace of the caller's team. Recorded\non the task and its sessions, so session configuration resolution\nmerges that workspace's DB workspace layer."
+          },
           "snapshotPreference": {
             "type": "array",
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "WorkspaceConfiguration": {
+        "type": "object",
+        "description": "`GET /api/v1/workspaces/{id}/configuration`: a workspace of the caller's\nteam and its **DB workspace configuration layer**, which a client merges at\nthe DB workspace scope (`specs/Configuration.md` \"Merge integration\").\n\nThe catalog entry rides along so a client that resolves configuration\nagainst this server also learns whether the workspace is still enrolled,\nat which revision: a revocation made from another machine then reaches the\nnext resolution, not only the next `ah workspace show`.",
+        "required": [
+          "workspace",
+          "fragments"
+        ],
+        "properties": {
+          "fragments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigurationFragment"
+            },
+            "description": "The fragments of its DB workspace layer, keyed by its identity."
+          },
+          "workspace": {
+            "$ref": "#/components/schemas/Workspace",
+            "description": "The workspace, as `GET /api/v1/workspaces/{id}` answers it."
           }
         }
       },

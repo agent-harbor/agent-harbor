@@ -764,7 +764,7 @@ Earlier drafts of this request accepted a parallel `workspace.executionHostId` f
 - Single-repository workspaces (the common case) are implicit: the repo root is its own workspace. The `repo` field in this request body is sufficient. Multi-repository workspaces are auto-detected on the executor side per [Workspaces.md §Auto-Detection Algorithm](../Workspaces.md#auto-detection-algorithm); future revisions of this request will allow callers to declare the workspace explicitly when they want to override detection.
 - Within a workspace, the **semantic index** is maintained per-repository (a workspace-level search fans out across constituent repo indexes). Memory files and Manager Agent state are workspace-scoped.
 
-The `workspace` field on this request configures workspace-level _execution preferences_ such as snapshot backend selection rather than identifying the workspace itself — the workspace identity comes from the repo URL + the executor's local directory layout. Executor host pinning is configured through `fleet.requiredHosts`.
+The `workspace` field on this request configures workspace-level _execution preferences_ such as snapshot backend selection. Its optional `id` names the enrolled workspace the task runs for by its catalog identity (`ws_<ULID>`); it must be a workspace of the caller's team (`404` otherwise). The task and its sessions record it, and each session's configuration resolution then merges that workspace's DB workspace layer (see [Workspaces](#workspaces)). Without `id` the task names no workspace identity, and its sessions resolve the organization and team layers only. Executor host pinning is configured through `fleet.requiredHosts`.
 
 Notes:
 
@@ -1308,6 +1308,8 @@ ended; use the recording replay endpoints), `403 attach_forbidden`,
 the machine and its last-seen time).
 
 #### Get Session
+
+- `GET /api/v1/sessions/{id}/configuration` → `SessionConfiguration { sessionId, teamId?, workspaceId?, document, origins, fragments }`: the database configuration the session resolves — the organization's layer, the team layer of the team it runs under, and the DB workspace layer of the workspace its task named (`workspace.id` on task creation) — merged at their precedence positions. `origins` names, for each dotted key, the winning scope (`db-org`, `db-team`, `db-workspace`), and `fragments` the owning fragment. This is the resolution the server's own session consumers read (the Extensions materialized at launch). The session's visibility rule is `GET /api/v1/sessions/{id}`'s.
 
 - `GET /api/v1/sessions/{id}` → session details including current status, workspace summary, recent events, and change statistics.
 
@@ -3344,6 +3346,14 @@ Endpoints for querying a workspace's semantic index (hybrid BM25 + vector search
 
 > **Status: Implemented through M11 for snapshot-backed session diffs and file browsing, with durable terminal executor capture.** The session-scoped multi-file diff endpoint `GET /api/v1/sessions/{id}/diff` is implemented on AgentHarborFS snapshot anchors for Task Details. M11 adds session file listing, modified-file metadata, ranged raw file content, and per-path diff chunks. The file browsing endpoints read from the session's selected/head snapshot by default, or an explicit `snapshotId` query when supplied; they do not read from an unrelated host workspace. VM/devcontainer sessions whose workspace is executor-resident are pulled while live and are captured into the bounded server-owned bundle specified above before terminal teardown, so these same surfaces and their `ah session` CLI clients remain available after route removal and server restart. Workspace tree browsing endpoints remain planned.
 
+For local Git fallback, an incomplete terminal capture must not be reported as a
+successful empty diff. Files and diff requests return HTTP 500 with problem type
+`https://docs.example.com/errors/session-inspection-incomplete` when the ending
+manifest is not finalized or a repository capture failed. The public detail names
+the missing ending snapshot or reports `repository <path>: capture failed at end`;
+Git stderr remains in server diagnostics. Capture and retention rules are specified
+in [Session CLI](../CLI/session.md#ah-session-filesfilediff).
+
 Endpoints for TaskDetails page file browsing and diff viewing:
 
 - `GET /api/v1/sessions/{id}/files` → List all files modified during the session.
@@ -4327,7 +4337,8 @@ The workspace catalog ([Workspace Repositories → Identity](../Workspace-Reposi
 - `POST /api/v1/workspaces` (`CreateWorkspaceRequest { name }`) → `201` with a new, unenrolled workspace owned by the caller's team; the server mints its identity. Needs `ManageTeamResources` (team member). A name the team already uses is `409`.
 - `PUT /api/v1/workspaces/{id}/enrollment` (`EnrollWorkspaceRequest { name, source { kind, repository?, path? }, revision? }`) → Enroll the workspace for the caller's team at the given source and full commit revision, registering the identity when the catalog does not have it (an offline enrollment's provisional ID is adopted unchanged; an existing workspace keeps its name). Needs `AdministerWorkspaces` (team administrator); otherwise `403`. An identity another team holds — in this organization or another — is `409` and the message tells the client to enroll a new identity (`ah workspace enroll --new`).
 - `DELETE /api/v1/workspaces/{id}/enrollment` → Revoke the enrollment; the workspace, its accepted source and revision (as history), and every task and session that references it remain. Needs `AdministerWorkspaces`. A workspace that is not enrolled is `409`.
-- Deleting a workspace (`DELETE /api/v1/workspaces/{id}`, with a workspace-deleted event) is planned (campaign WA1).
+- `DELETE /api/v1/workspaces/{id}` → `200` with the deleted `Workspace` as it was. Removes the catalog row; needs `AdministerWorkspaces` (`403` otherwise); another team's workspace is `404`. Every task and session that referenced the workspace keeps its row and names the workspace by identity (`workspace_uid`; a session's integer `workspace_id` reference is released). Once the deletion has committed, the server emits a **workspace-deleted event** (`WorkspaceEvent::Deleted { org_id, team_id, workspace_id }`) to its in-process subscribers, so server state keyed by the workspace (EP5's owned schedules) is retired. The event is best-effort — a subscriber that lags, or another replica, misses it — so such state is also reconciled against the catalog periodically. The integer id is never issued again.
+- `GET /api/v1/workspaces/{id}/configuration` → `WorkspaceConfiguration { workspace, fragments: [{ fragmentName, document, enforced }] }`: a workspace of the caller's team and its DB workspace configuration layer, keyed by its identity. `ah` merges the fragments at the DB workspace scope when this server is the one the invoking user named, and records the `workspace` entry as this machine's enrollment record ([Workspaces → Where enrollment state lives](../Workspaces.md#where-enrollment-state-lives)). Any team member; another team's workspace is `404`.
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
 - `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
 
@@ -4719,6 +4730,10 @@ by an admin removal), surfaced here from the merged configuration.
 
   Repo-scope defaults propagate to every workspace that includes the repo; the
   effective default for a task is `UNION(tenant, workspace, repo)`.
+  `workspaceId` is the workspace's `ws_<ULID>` catalog identity and must name a
+  workspace of the caller's team (`404` otherwise): the DB workspace scope is
+  keyed by identity, never by the catalog's internal integer id. (The server
+  serves this pair as `/api/v1/extras/defaults` today.)
 
 - `POST /api/v1/extensions` (add-from-file / install) and `POST
 /api/v1/extensions/publish` (gated by `publication.approve`) — install a verified

@@ -84,6 +84,7 @@ fn test_prevented_halts_counting_rule() {
     let non_qualifying = vec![
         SessionEvent::session_resumed(SessionDeliverer::Human, 20),
         SessionEvent::session_resumed(SessionDeliverer::System, 21),
+        SessionEvent::session_resumed(SessionDeliverer::Unknown, 23),
         SessionEvent::session_ended(SessionEndOutcome::Completed, 22),
         SessionEvent::session_started(1),
         SessionEvent::session_awaiting_input("fr-1", 2),

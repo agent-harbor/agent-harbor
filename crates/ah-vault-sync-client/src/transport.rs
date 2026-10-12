@@ -36,6 +36,11 @@ pub struct VaultSyncTransport {
     http: Client,
     base_url: Url,
     bearer: String,
+    /// OSS-edition per-user API key. When set, requests authenticate with
+    /// `Authorization: ApiKey <key>` (single-user servers) instead of the
+    /// platform JWT `Authorization: Bearer <jwt>`. Mutually exclusive with a
+    /// non-empty `bearer` in practice; `authed` prefers the api-key when present.
+    api_key: Option<String>,
     org_id: Option<String>,
 }
 
@@ -51,6 +56,7 @@ impl std::fmt::Debug for VaultSyncTransport {
         f.debug_struct("VaultSyncTransport")
             .field("base_url", &self.base_url)
             .field("bearer", &"[REDACTED]")
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("org_id", &self.org_id)
             .finish()
     }
@@ -64,6 +70,7 @@ impl VaultSyncTransport {
             http: Client::new(),
             base_url,
             bearer: bearer.into(),
+            api_key: None,
             org_id: None,
         }
     }
@@ -71,6 +78,15 @@ impl VaultSyncTransport {
     /// Build from a base-URL string.
     pub fn from_url(base_url: &str, bearer: impl Into<String>) -> Result<Self> {
         Ok(Self::new(Url::parse(base_url)?, bearer))
+    }
+
+    /// Build a transport that authenticates with an OSS-edition per-user API
+    /// key (`Authorization: ApiKey <key>`), as a single-user `ah server`
+    /// expects. No platform JWT / `ah login` session is required.
+    pub fn from_url_api_key(base_url: &str, api_key: impl Into<String>) -> Result<Self> {
+        let mut t = Self::new(Url::parse(base_url)?, String::new());
+        t.api_key = Some(api_key.into());
+        Ok(t)
     }
 
     /// Attach a tenant id (sent as `X-Tenant-Id`), matching multi-tenant scoping.
@@ -81,7 +97,11 @@ impl VaultSyncTransport {
 
     /// Inject the bearer (+ optional tenant) headers onto a request builder.
     fn authed(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        let rb = rb.bearer_auth(&self.bearer);
+        // Prefer the OSS api-key scheme when present; otherwise the platform JWT.
+        let rb = match &self.api_key {
+            Some(key) => rb.header("authorization", format!("ApiKey {key}")),
+            None => rb.bearer_auth(&self.bearer),
+        };
         match &self.org_id {
             Some(t) => rb.header("x-tenant-id", t),
             None => rb,

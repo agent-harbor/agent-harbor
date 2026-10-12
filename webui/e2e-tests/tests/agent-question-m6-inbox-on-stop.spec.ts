@@ -15,12 +15,9 @@
  * endpoint). The blocked-bucket routing and the answer-shaping client path run
  * for real.
  *
- * ENV-GATED: this spec needs the mock control API + the SSR app server, which do
- * not launch in the CI sandbox. It is gated on `AH_E2E_WEBUI_LIVE=1`; the
- * load-bearing coverage is the Vitest store/scenario test
- * `webui/app/src/test/__tests__/agent-question-m6-inbox-on-stop.test.ts` (which
- * runs unconditionally and asserts the same blocked-bucket membership + answer
- * target).
+ * ENV-GATED: requires the mock control API and SSR server provided by
+ * start-servers.sh. The WebUI E2E CI job sets AH_E2E_WEBUI_LIVE=1; focused
+ * local runs must set it too. An all-skipped selection fails the harness.
  */
 
 import { expect, test } from '@playwright/test';
@@ -79,20 +76,37 @@ test.describe('AQA M6 — inbox-on-stop', () => {
       },
     );
 
-    await context.gotoWithMockData(page, '/', '[data-testid="input-required-indicator"]');
+    await page.route(`**/api/v1/sessions/${SESSION_ID}/events*`, route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'text/event-stream',
+        body: [
+          AGENT_QUESTION_EVENT,
+          { type: 'status', sessionId: SESSION_ID, status: 'stopped', ts: '2026-07-03T10:01:00Z' },
+        ]
+          .map(event => `event: session\ndata: ${JSON.stringify(event)}\n\n`)
+          .join(''),
+      }),
+    );
+    await page.goto(`/?${new URLSearchParams(context.getQueryParams())}`, {
+      waitUntil: 'domcontentloaded',
+    });
+    await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');
 
     // The Input-Required indicator surfaces the blocked (agent-stopped) session.
     const indicator = page.getByTestId('input-required-indicator');
     await expect(indicator).toBeVisible();
-    await indicator.click();
+    await page.getByTestId('input-required-trigger').click();
 
     // The inbox modal shows the blocked question ahead of async feedback.
     const modal = page.getByTestId('input-required-modal');
     await expect(modal).toBeVisible();
+    await expect(modal).toContainText(TASK_TITLE);
     await expect(modal).toContainText('Agent has stopped and is waiting for your input');
 
     // Answer the single-choice question from the inbox.
-    await modal.getByRole('button', { name: 'SQLite' }).click();
+    await modal.getByRole('radio', { name: 'SQLite' }).click();
+    await modal.getByTestId('agent-question-submit').click();
 
     // The answer reached the same respond/deliver seam.
     await expect.poll(() => answered).not.toBeNull();

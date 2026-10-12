@@ -141,26 +141,18 @@ pub struct ConsumedExtras {
     pub root: PathBuf,
 }
 
-/// Load the merged configuration document for `org_id` — its `extras` subtree is
-/// the EX11 key model (`extras.<name>.enabled` / `.disabled` / `.options`) the
-/// EX12 resolver reads. Only the database `extras` fragment layers feed this
-/// projection; the file layers point at non-existent paths so no stray on-disk
-/// config participates (mirrors [`crate::plugin_tenancy::projected_enablement`]).
-async fn merged_config_for_org(db: &Database, org_id: &str) -> Result<Json> {
-    let paths = config_core::paths::Paths {
-        system: PathBuf::from("/nonexistent/ah-extras-consume-system.toml"),
-        user: PathBuf::from("/nonexistent/ah-extras-consume-user.toml"),
-        repo: None,
-        repo_user: None,
-        cli_config: None,
-    };
-    let selectors = crate::config::DbLayerSelectors {
-        org_id,
-        team_key: None,
-        workspace_key: None,
-        repo_key: None,
-    };
-    let resolved = crate::config::resolve_session_config(db, &selectors, &paths, None).await?;
+/// Load the merged configuration document a session resolves — its `extras`
+/// subtree is the EX11 key model (`extras.<name>.enabled` / `.disabled` /
+/// `.options`) the EX12 resolver reads. Only the database layers feed it: the
+/// organization's, and the session's team and workspace layers when it has
+/// them ([`crate::config::DbLayerSelectors::for_session`]), so an Extra a DB
+/// workspace value enables reaches that workspace's sessions and no other's.
+async fn merged_config_for_session(
+    db: &Database,
+    scope: &ah_local_db::SessionConfigScope,
+) -> Result<Json> {
+    let selectors = crate::config::DbLayerSelectors::for_session(scope);
+    let resolved = crate::config::resolve_database_configuration(db, &selectors).await?;
     Ok(resolved.json)
 }
 
@@ -412,7 +404,7 @@ where
 #[allow(clippy::too_many_arguments)]
 pub async fn consume_task_extras(
     db: &Database,
-    org_id: &str,
+    scope: &ah_local_db::SessionConfigScope,
     request: &ExtrasRequest,
     // `Sync` so the store may be held across the merged-config await when this runs
     // inside the executor's spawned (Send) task future.
@@ -432,7 +424,8 @@ pub async fn consume_task_extras(
     // launch-time injection on the executor.
     secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
 ) -> Result<Option<ConsumedExtras>> {
-    let merged = merged_config_for_org(db, org_id).await?;
+    let merged = merged_config_for_session(db, scope).await?;
+    let org_id = scope.org_id.as_str();
 
     // Strict no-op only when there is genuinely nothing to resolve.
     let has_enabled = !ah_extras::fragment::enabled_flags(&merged).is_empty();

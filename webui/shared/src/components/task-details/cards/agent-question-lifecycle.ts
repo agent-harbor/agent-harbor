@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 import { isTerminalStatus } from '@agent-harbor/sse-client';
-import type { SessionEvent } from '../../../api.js';
+import type { SessionEvent, SessionAgentQuestionEvent } from '../../../api.js';
 import type { ActivityTimelineVM } from '../../../viewmodel/activity-timeline-vm.js';
 
 /**
@@ -21,10 +21,13 @@ type QuestionLifecycleEvent =
   | {
       type: 'session_resumed';
       timestamp?: number | string;
+      deliverer?: string;
     };
 
 export class AgentQuestionLifecycle {
-  private events = new Map<string, QuestionLifecycleEvent>();
+  private events = new Map<string, { event: QuestionLifecycleEvent; order: bigint | null }>();
+  private watermark: bigint | null = null;
+  private undatedSequence = 0;
 
   constructor(
     private readonly timestampOrderKey: (event: {
@@ -39,14 +42,21 @@ export class AgentQuestionLifecycle {
       event.type === 'session_resumed' ||
       (event.type === 'status' && isTerminalStatus(event.status))
     ) {
+      const timestamp = this.timestampOrderKey(event);
+      if (timestamp !== null && (this.watermark === null || timestamp > this.watermark)) {
+        this.watermark = timestamp;
+      }
+      // Without a timestamp a resume has no semantic replay identity. Keep
+      // each arrival and place it after the dated events already observed.
+      const undatedResume = timestamp === null && event.type !== 'agent_question';
       const key = JSON.stringify([
         event.type,
-        this.timestampOrderKey(event)?.toString() ?? null,
+        timestamp?.toString() ?? (undatedResume ? ++this.undatedSequence : null),
         event.type === 'agent_question' ? event.request : null,
         event.type === 'status' ? event.status : null,
       ]);
       if (this.events.has(key)) return false;
-      this.events.set(key, event);
+      this.events.set(key, { event, order: undatedResume ? this.watermark : timestamp });
       return true;
     }
     return false;
@@ -54,33 +64,59 @@ export class AgentQuestionLifecycle {
 
   clear(): void {
     this.events.clear();
+    this.watermark = null;
+    this.undatedSequence = 0;
   }
 
-  apply(timeline: ActivityTimelineVM): boolean {
+  private reconcile() {
     const events = [...this.events.values()].sort((a, b) => {
-      const left = this.timestampOrderKey(a);
-      const right = this.timestampOrderKey(b);
+      const left = a.order;
+      const right = b.order;
       if (left === right) return 0;
       if (left === null) return -1;
       if (right === null) return 1;
       return left < right ? -1 : 1;
     });
-    const pending = new Set<string>();
+    const pending = new Map<string, SessionAgentQuestionEvent>();
     const resolved = new Set<string>();
-    for (const event of events) {
+    const confirmed = new Set<string>();
+    for (const { event } of events) {
       if (event.type === 'agent_question') {
-        pending.add(event.request);
+        pending.set(event.request, event);
       } else {
-        for (const request of pending) resolved.add(request);
+        for (const request of pending.keys()) {
+          resolved.add(request);
+          if (event.type === 'session_resumed' && event.deliverer === 'human')
+            confirmed.add(request);
+        }
         pending.clear();
       }
     }
+    return { pending, resolved, confirmed };
+  }
+
+  pendingQuestions(): SessionAgentQuestionEvent[] {
+    return [...this.reconcile().pending.values()];
+  }
+
+  apply(timeline: ActivityTimelineVM): boolean {
+    const { resolved, confirmed } = this.reconcile();
     let changed = false;
     for (const card of timeline.cards) {
       if (card.type !== 'agent-question') continue;
       const content = card.content as Record<string, unknown>;
       if (resolved.has(content['request'] as string) && content['answered'] !== true) {
-        timeline.updateCard({ ...card, content: { ...content, answered: true } });
+        timeline.updateCard({
+          ...card,
+          content: {
+            ...content,
+            answered: true,
+            answerConfirmed: confirmed.has(content['request'] as string),
+            answer: confirmed.has(content['request'] as string)
+              ? content['submittedAnswer']
+              : undefined,
+          },
+        });
         changed = true;
       }
     }

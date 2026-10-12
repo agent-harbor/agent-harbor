@@ -70,6 +70,8 @@ pub struct Sandbox {
     filesystem_config: Option<sandbox_fs::FilesystemConfig>,
     filesystem_manager: Option<sandbox_fs::FilesystemManager>,
     mount_namespace_scope: process::MountNamespaceScope,
+    /// See [`Sandbox::with_launcher_lifecycle`].
+    launcher_lifecycle: bool,
 }
 
 impl Default for Sandbox {
@@ -129,6 +131,7 @@ impl Sandbox {
             filesystem_config: None,
             filesystem_manager: None,
             mount_namespace_scope: process::MountNamespaceScope::default(),
+            launcher_lifecycle: false,
         }
     }
 
@@ -162,6 +165,7 @@ impl Sandbox {
             filesystem_config: None,
             filesystem_manager: None,
             mount_namespace_scope: process::MountNamespaceScope::default(),
+            launcher_lifecycle: false,
         }
     }
 
@@ -280,6 +284,16 @@ impl Sandbox {
     /// isolation (`ah branch exec`) needs this.
     pub fn with_mount_namespace_scope(mut self, scope: process::MountNamespaceScope) -> Self {
         self.mount_namespace_scope = scope;
+        self
+    }
+
+    /// Run the command as this process's stand-in (see
+    /// [`process::ProcessManager::with_launcher_lifecycle`]): `SIGHUP`,
+    /// `SIGINT` and `SIGTERM` sent to this process reach the command while
+    /// [`Self::exec_process_status`] waits for it, and the command dies with
+    /// this process. For a transparent launcher such as `ah branch exec`.
+    pub fn with_launcher_lifecycle(mut self) -> Self {
+        self.launcher_lifecycle = true;
         self
     }
 
@@ -438,6 +452,16 @@ impl Sandbox {
     /// transparent launchers, so the status they exit with must be the status
     /// the command inside the branch view produced, signal deaths included.
     pub async fn exec_process_status(&mut self) -> Result<std::process::ExitStatus> {
+        self.exec_process_status_observed(&mut |_| {}).await
+    }
+
+    /// [`exec_process_status`](Self::exec_process_status), telling `started`
+    /// the host PID of the child it waits for as soon as it runs (see
+    /// [`process::ProcessManager::exec_as_pid1_status_observed`]).
+    pub async fn exec_process_status_observed(
+        &mut self,
+        started: &mut (dyn FnMut(u32) + Send),
+    ) -> Result<std::process::ExitStatus> {
         info!(
             "Executing process in sandbox (propagating its status): {:?}",
             self.process_config
@@ -450,7 +474,7 @@ impl Sandbox {
             debug!("Sandbox cgroups initialized and current process attached");
         }
 
-        self.build_process_manager().exec_as_pid1_status()
+        self.build_process_manager().exec_as_pid1_status_observed(started)
     }
 
     /// The process manager both exec paths run: namespace config, environment
@@ -461,6 +485,9 @@ impl Sandbox {
             .with_namespace_config(self.namespace_config.clone())
             .with_environment_policy(self.process_environment_policy)
             .with_mount_namespace_scope(self.mount_namespace_scope);
+        if self.launcher_lifecycle {
+            process_manager = process_manager.with_launcher_lifecycle();
+        }
 
         // Pass filesystem configuration to the process manager for bind mounts.
         // This is critical for ZFS/Btrfs/Git snapshot providers that create mounts

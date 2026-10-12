@@ -59,9 +59,12 @@ export interface AgentQuestionCardProps {
   answered?: boolean;
   /** Confirmed answer, when known (a focused radio is not evidence of an answer). */
   answer?: AgentQuestionAnswer;
+  /** Transport acknowledged this answer; agent confirmation is still pending. */
+  submittedAnswer?: AgentQuestionAnswer;
   /**
    * Called with the per-kind answer payload on submit. The host delivers it via
-   * `ApiClient.answerQuestion`; the agent unblocks.
+   * `ApiClient.answerQuestion`. Resolution is supplied separately after the
+   * agent confirms that it continued.
    */
   onSubmit?: (answer: AgentQuestionAnswer) => void | Promise<void>;
 }
@@ -99,7 +102,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
   });
   const [submittedAnswer, setSubmittedAnswer] = createSignal<AgentQuestionAnswer>();
   const chosen = (option: SessionAgentQuestionOption) => {
-    const answer = props.answer ?? submittedAnswer();
+    const answer = props.answer;
     return answer && 'optionIds' in answer && answer.optionIds.includes(optionKey(option));
   };
   const [submitError, setSubmitError] = createSignal<string | null>(null);
@@ -199,6 +202,9 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
           </div>
         </Show>
 
+        <Show when={(props.submittedAnswer ?? submittedAnswer()) && !props.answered}>
+          <p role="status">Answer sent; waiting for the agent to continue.</p>
+        </Show>
         <Show when={submitError()}>
           <p role="alert">{submitError()}</p>
         </Show>

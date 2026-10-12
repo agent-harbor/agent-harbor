@@ -1060,9 +1060,19 @@ fn e2e_branch_stacks_with_sandbox_and_agent() {
     reaper.track(&branch.internal_id);
 
     // Launch `ah sandbox` inside the branch: the branch env a real `ah
-    // branch create --exec` exports (AH_BRANCH_ID + AH_BRANCH_EXEC_PATH) is
+    // branch create --exec` exports (AH_BRANCH_ID + AH_BRANCH_EXEC_PATH, and
+    // the working copy's AH_BRANCH_EXEC_INODE fingerprint, without which a
+    // branch at its provider path cannot be confirmed and is refused) is
     // auto-detected by the sandbox (NO explicit --branch flag), which then runs
     // the agent DIRECTLY in the branch view.
+    #[cfg(unix)]
+    let exec_inode = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(&branch.exec_path).expect("stat the branch view");
+        format!("{}:{}", meta.dev(), meta.ino())
+    };
+    #[cfg(not(unix))]
+    let exec_inode = String::new();
     let sandbox = ah()
         .args(["sandbox"])
         .arg("--")
@@ -1074,6 +1084,7 @@ fn e2e_branch_stacks_with_sandbox_and_agent() {
         .env("AGENTHARBORFS_FSKIT_MOUNT_POINT", &mount)
         .env("AH_BRANCH_ID", &branch.branch_id)
         .env("AH_BRANCH_EXEC_PATH", &branch.exec_path)
+        .env("AH_BRANCH_EXEC_INODE", &exec_inode)
         .current_dir(&branch.exec_path)
         .output()
         .expect("spawn ah sandbox");

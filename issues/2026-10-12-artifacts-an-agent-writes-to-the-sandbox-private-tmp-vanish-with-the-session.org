@@ -1,0 +1,45 @@
+#+TITLE: Artifacts an agent writes to the sandbox's private /tmp vanish with the session, though its final report links to them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: installed ah 0.6.7 (/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7), `ah codex --branch <zfs branch> --detach --non-interactive`
+  :area: the sandbox's private /tmp (specs/Sandboxing/Local-Sandboxing-on-Linux.md §5.1), the session's final report, the agent bootstrap instructions
+  :END:
+
+* Observed
+
+  Codex session =2a2a1655-cb69-498b-b3ee-d92ded9fd66f= ended with a final
+  message whose evidence is entirely in files under =/tmp=:
+
+  #+begin_src text
+  [Exact commands, results, mutation evidence, and remaining work](/tmp/ah-stop-validation.md)
+  · [Staged patch](/tmp/ah-stop.patch) · [Proposed commit message with spec quotes](/tmp/ah-stop-commit-message)
+  #+end_src
+
+  and test logs =/tmp/ah-stop-supervisor-final.log=, =/tmp/ah-stop-cli-test.log=,
+  =/tmp/ah-stop-prek.log= and others. The sandbox's =/tmp= is private, so after
+  the session none of them exists anywhere a reader can open:
+
+  #+begin_src text
+  $ ls /tmp/ah-stop-validation.md /tmp/ah-stop.patch /tmp/ah-stop-commit-message
+  ls: cannot access '/tmp/ah-stop-validation.md': No such file or directory
+  …
+  #+end_src
+
+  The commit message with its spec quotations was lost; the validation had to
+  be reconstructed from the detached run log.
+
+* Expected
+
+  A private =/tmp= is right (Local-Sandboxing-on-Linux §5.1), but the session's
+  results must survive it. The agent should be told where durable artifacts go
+  (the branch's working copy or a per-session artifacts directory the report
+  can name), and the final report must not hand the reader links that cannot
+  resolve — rewrite or flag paths that point into the discarded private
+  =/tmp=, or keep that =/tmp= until the session is reaped.
+
+* Related
+
+  - =2026-10-12-the-sandbox-private-tmp-is-too-small-for-ordinary-dependency-installs.org=

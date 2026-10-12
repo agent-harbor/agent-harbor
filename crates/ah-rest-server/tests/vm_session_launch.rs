@@ -130,7 +130,30 @@ struct FailingInsertSessionStore {
 }
 
 #[async_trait::async_trait]
+impl ah_local_db::session_git_state::Store for FailingInsertSessionStore {
+    async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
+        self.inner.inspection_load(id).await
+    }
+    async fn inspection_cas(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        self.inner.inspection_cas(id, expected, value).await
+    }
+}
+
+#[async_trait::async_trait]
 impl SessionStore for FailingInsertSessionStore {
+    async fn publish_recorder_terminal_status(
+        &self,
+        id: &str,
+        status: ah_rest_api_contract::SessionStatus,
+    ) -> anyhow::Result<()> {
+        self.inner.publish_recorder_terminal_status(id, status).await
+    }
+
     async fn create_session(
         &self,
         request: &ah_rest_api_contract::CreateTaskRequest,
@@ -2417,7 +2440,30 @@ impl InsertHookSessionStore {
 }
 
 #[async_trait::async_trait]
+impl ah_local_db::session_git_state::Store for InsertHookSessionStore {
+    async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
+        self.inner.inspection_load(id).await
+    }
+    async fn inspection_cas(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        self.inner.inspection_cas(id, expected, value).await
+    }
+}
+
+#[async_trait::async_trait]
 impl SessionStore for InsertHookSessionStore {
+    async fn publish_recorder_terminal_status(
+        &self,
+        id: &str,
+        status: ah_rest_api_contract::SessionStatus,
+    ) -> anyhow::Result<()> {
+        self.inner.publish_recorder_terminal_status(id, status).await
+    }
+
     async fn create_session(
         &self,
         request: &ah_rest_api_contract::CreateTaskRequest,
@@ -2715,7 +2761,30 @@ impl ParentLookupNotifyingSessionStore {
 }
 
 #[async_trait::async_trait]
+impl ah_local_db::session_git_state::Store for ParentLookupNotifyingSessionStore {
+    async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
+        self.inner.inspection_load(id).await
+    }
+    async fn inspection_cas(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        self.inner.inspection_cas(id, expected, value).await
+    }
+}
+
+#[async_trait::async_trait]
 impl SessionStore for ParentLookupNotifyingSessionStore {
+    async fn publish_recorder_terminal_status(
+        &self,
+        id: &str,
+        status: ah_rest_api_contract::SessionStatus,
+    ) -> anyhow::Result<()> {
+        self.inner.publish_recorder_terminal_status(id, status).await
+    }
+
     async fn create_session(
         &self,
         request: &ah_rest_api_contract::CreateTaskRequest,

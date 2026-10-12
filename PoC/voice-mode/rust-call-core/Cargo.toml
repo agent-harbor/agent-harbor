@@ -1,0 +1,47 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Throwaway prototype: a local voice conversation on Agent Harbor's own
+# `ah_voice::VoiceCallSession`. Excluded from the main workspace (PoC/).
+
+[package]
+name = "voice-call"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "voice-call"
+path = "src/main.rs"
+
+[dependencies]
+ah-voice = { path = "../../../crates/ah-voice", features = [
+  "local-whisper",
+  "sherpa-onnx-runtime",
+] }
+anyhow = "1"
+async-trait = "0.1"
+clap = { version = "4", features = ["derive", "env"] }
+cpal = "0.17"
+hound = "3.5"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde_json = "1"
+# Same versions ah-voice uses; listed directly for the PoC-local Silero VAD,
+# keyword spotter and cached Kokoro wrapper.
+sherpa-onnx = { version = "1.13.2", default-features = false, features = [
+  "shared",
+] }
+tokio = { version = "1.47", features = ["full"] }
+# Feature unification: turns on Metal for ah-voice's whisper.cpp build.
+whisper-rs = { version = "0.16", optional = true }
+
+[features]
+default = ["metal"]
+metal = ["dep:whisper-rs", "whisper-rs/metal"]
+
+[profile.release]
+debug = false
+
+[workspace]

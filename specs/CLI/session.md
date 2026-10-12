@@ -75,6 +75,60 @@ SESSION IDENTIFIERS:
 - If the same branch exists in multiple repos, we use `<repo>/<branch_name>` as the session ID where `<repo>` is the VCS root directory name.
 - If still ambiguous (multiple sessions with same `<repo>/<branch_name>`), numeric suffix: `<repo>/<branch_name>.<N>` (N starts at 1).
 - `ah session list` includes repo name and creation time; output is sorted by creation time (most recent first).
+- Every `<SESSION_ID>` argument of the `ah session` commands (and
+  `ah agent monitor --session`) accepts a unique prefix of the id, as git
+  accepts an abbreviated sha — see [Session id prefixes](#session-id-prefixes).
+
+#### Session id prefixes
+
+The WebUI task feed shows the first eight characters of a session id, so a
+session id argument resolves git-style:
+
+- **An id that resolves as given is never rewritten.** The argument is first
+  looked up exactly as typed — the command's REST target is asked for it, the
+  report store for its report, this machine for its session socket — and is
+  expanded only when that lookup definitively says "not found". A server can
+  serve a session it does not list, so a longer listed id that merely starts
+  with the argument must not replace it. When the lookup cannot be answered
+  (no target, an unreachable server, a timeout) the argument is used as given.
+- Otherwise a **unique prefix** resolves to the full id it names.
+- An **ambiguous** prefix fails, listing the matching ids (at most 10, then a
+  count of the rest).
+- A prefix shorter than **4 characters** is refused unless it is an exact id:
+  unique today, it would silently name a different session once another is
+  created.
+- **No match** is the command's ordinary not-found error, naming what it
+  consulted.
+- **Case:** a parent segment spelled only in hex digits and `-` (an abbreviated
+  UUID) matches case-insensitively, as git matches an abbreviated sha. A child
+  suffix and every other id (`ses_1`, a branch name) are case-sensitive.
+- A child id is `<parent>.<suffix>` (an `ah review` reviewer is
+  `<uuid>.corner-cases`). An argument containing `.` matches segment-wise — the
+  head as a prefix of the parent id, the rest as a prefix of the suffix — so
+  `a7342e21.corner-cases` and `a7342e21-62c3.corner` resolve. An argument
+  without `.` prefers top-level sessions, so a parent's short id is not
+  ambiguous with its own children; only when it prefixes no top-level id is it
+  matched against child ids.
+
+Where candidates come from:
+
+- REST-backed commands list the sessions of their REST target, plus the local
+  report store when that target is this machine's daemon (a remote server's
+  sessions are not described by local reports).
+- `ah session report` resolves from the report store first and needs no server
+  or daemon; only when no stored report matches does it consult a configured
+  server or an already-running daemon, never starting one.
+- `ah session view` and `ah session attach` stay local-first: a session socket
+  on this machine for the argument as given is used with no network call.
+- `ah agent monitor --session` resolves against the session records of the
+  authenticated organization only.
+- Every candidate lookup is bounded by a short timeout, so an unreachable server
+  cannot stall a command before its normal path.
+
+An argument that is already a full id (a canonical UUID, optionally with a
+`.<suffix>`) is used as given, with no lookup — so the suffix after a full
+parent UUID is not abbreviated. `ah session join` does not resolve prefixes: its
+`<TARGET>` is classified as a URL, share link or local name first.
 
 ### ah session attach
 
@@ -633,6 +687,48 @@ ah session diff <SESSION_ID> [PATH] [--snapshot <SNAPSHOT_ID>] [--context <N>] [
 
 These commands use snapshot-backed REST file and diff endpoints. The CLI prints
 server unified diffs; split and HTML renderers remain planned UI work.
+
+For local Git fallback inspection, each session records its working-tree baseline
+at launch and freezes its endpoint before terminal status publication. Repositories
+created during the session contribute all their files as additions. A terminal
+session without a finalized manifest returns an explicit inspection error. An
+unavailable repository is reported as "capture failed at end" with its path; inspection never substitutes the launch tree for a failed end capture.
+Live responses may reuse a capture for up to two seconds, with capture locks scoped
+to the workspace and session.
+
+Inspection runs outside the agent sandbox and must never execute repository-selected
+clean or process filters. It hashes ordinary worktree bytes without filters and
+reads Git attributes as data. LFS-tracked content is represented by its SHA-256 OID
+and size in a native LFS pointer; full LFS content is never written to Git's object
+database. Existing valid LFS pointers are preserved. Index flags and split indexes
+must not hide worktree changes, and inspection must not modify the user's index.
+
+Inspection endpoints, finalization and capture errors are host-owned data stored
+on the session row in Agent Harbor's database. The CLI recorder and REST server
+use the same session store. Nothing the host trusts for inspection may live where
+the agent can write, including the workspace and its `.git` directories.
+Publication uses conditional database updates with bounded waits; capture runs
+outside transactions on the blocking pool. Host cache acquisition and Git child
+waits also have deadlines. No inspection locks or manifests are
+created in the workspace. Obsolete `.ah/session-git` artifacts are removed without
+reading or locking them; they are never imported as trusted endpoints.
+
+Private Git refs retain the objects, but are not the source of truth. Before
+inspection, their targets must match the host-stored tree ids. Replacement refs
+are disabled. Missing or altered refs/objects produce an explicit inspection
+error, never a successful empty diff. Session deletion removes the host record
+and releases private refs on the blocking pool.
+
+Capture batches Git attribute queries and object hashing rather than spawning
+Git per file. Agent-writable index flags and stat data cannot suppress inspection.
+Repository clean/process commands are never executed.
+
+Concurrent in-place sessions share attribution: both include changes made during
+their overlapping interval, regardless of which session wrote them. A session
+launched during another run includes that run's in-flight work in its baseline.
+Sessions on isolated branches do not share this attribution. Per-writer attribution
+for overlapping in-place sessions remains open in
+[the tracking issue](../../issues/2026-10-12-overlapping-in-place-session-attribution.org).
 
 ### ah session timeline/time travel/branching
 

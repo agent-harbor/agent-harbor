@@ -32,8 +32,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ah_access_pointd::inventory_snapshot;
-use ah_cli::agent::access_point::{ExecutorRegistry, handle_executor_connection};
+use ah_cli::agent::access_point::{
+    ExecutorConnectionContext, ExecutorRegistry, handle_executor_connection,
+};
 use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello};
 use ah_connectivity::install_default_crypto_provider;
 use ah_domain_types::executor_features::{
@@ -56,7 +57,6 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, Error as RustlsError, SignatureScheme};
 use tempfile::TempDir;
-use tokio::sync::RwLock;
 use tokio::time::timeout;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -352,24 +352,20 @@ async fn spawn_access_point_handler_with_router(
         .context("register test gateway node in server_nodes")?;
 
     let registry = ExecutorRegistry::new();
-    let registry_for_task = registry.clone();
-    let inventory = Arc::new(RwLock::new(inventory_snapshot("test-fleet", &Vec::new())));
+    let context = ExecutorConnectionContext {
+        registry: registry.clone(),
+        presence: None,
+        expected_tenant_id,
+        database: Some(database),
+        executor_router: router,
+        // Feature advertisement, not placement: no assignable host.
+        host_registry: None,
+    };
 
     let handle = tokio::spawn(async move {
         let connecting = endpoint.accept().await.context("endpoint closed before accept")?;
         let connection = connecting.await.context("complete handshake")?;
-        handle_executor_connection(
-            connection,
-            registry_for_task,
-            None,
-            inventory,
-            &expected_tenant_id,
-            Some(database),
-            router,
-            // Feature advertisement, not placement: no assignable host.
-            None,
-        )
-        .await
+        handle_executor_connection(connection, context).await
     });
 
     Ok((local_addr, handle, registry))

@@ -328,6 +328,7 @@ impl MockServerDependencies {
             onboarding: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
+            workspace_events: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -688,8 +689,54 @@ struct ActiveTool {
     execution_id: String,
 }
 
+#[async_trait::async_trait]
+impl ah_local_db::session_git_state::Store for ScenarioSessionStore {
+    async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
+        self.inner.durable.inspection_load(id).await
+    }
+    async fn inspection_cas(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        self.inner.durable.inspection_cas(id, expected, value).await
+    }
+}
+
 #[async_trait]
 impl SessionStore for ScenarioSessionStore {
+    async fn publish_recorder_terminal_status(
+        &self,
+        id: &str,
+        status: ah_rest_api_contract::SessionStatus,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            status.is_terminal(),
+            "recorder publication requires terminal status"
+        );
+        let mut terminal = self
+            .get_session(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("unknown session {id}"))?
+            .session;
+        if terminal.status.is_terminal() {
+            return Ok(());
+        }
+        terminal.status = status;
+        crate::session_git::record_session(self, &terminal).await;
+        let status = self.inner.durable.publish_recorder_terminal_status(&terminal).await?;
+        if let Some(mut entry) = self.inner.sessions.get_mut(id) {
+            let session = &mut entry.session.internal;
+            if !session.session.status.is_terminal() {
+                session.session.status = status;
+                session.session.ended_at = Some(Utc::now());
+                session.touch();
+            }
+        }
+        Ok(())
+    }
+
     // The scenario mock server runs against a real (in-memory) database, so it
     // owns a real durable session-delivery inbox. Session-Lifecycle makes that
     // inbox a *precondition* of session-bound delivery: without these
@@ -1729,8 +1776,31 @@ impl AcpBridgeSessionStore {
     }
 }
 
+#[async_trait::async_trait]
+impl ah_local_db::session_git_state::Store for AcpBridgeSessionStore {
+    async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
+        self.inner.store.inspection_load(id).await
+    }
+    async fn inspection_cas(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        self.inner.store.inspection_cas(id, expected, value).await
+    }
+}
+
 #[async_trait]
 impl SessionStore for AcpBridgeSessionStore {
+    async fn publish_recorder_terminal_status(
+        &self,
+        id: &str,
+        status: ah_rest_api_contract::SessionStatus,
+    ) -> anyhow::Result<()> {
+        self.inner.store.publish_recorder_terminal_status(id, status).await
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
         self.create_session_for_team(request, None).await
     }
@@ -2110,6 +2180,7 @@ impl RealAgentDependencies {
             onboarding: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
+            workspace_events: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

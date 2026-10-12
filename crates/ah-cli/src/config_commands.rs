@@ -445,12 +445,8 @@ fn layer_origin(
             .as_ref()
             .and_then(|workspace| workspace.source.layer())
             .map(|layer| layer.origin.clone()),
-        Scope::DbOrg
-        | Scope::DbTeam
-        | Scope::DbWorkspace
-        | Scope::DbRepo
-        | Scope::Env
-        | Scope::Flags => None,
+        Scope::DbWorkspace => resolved.db_workspace.as_ref().map(|layer| layer.origin()),
+        Scope::DbOrg | Scope::DbTeam | Scope::DbRepo | Scope::Env | Scope::Flags => None,
     }
 }
 
@@ -480,6 +476,12 @@ fn render_configuration_sources(resolved: &crate::config::ConfigResult) -> Strin
                     resolved.provenance.trust_tier(Scope::WorkspaceFile)
                 ),
                 (Scope::WorkspaceFile, None) => "(no workspace file loaded)".to_string(),
+                (Scope::DbWorkspace, _) => match &resolved.db_workspace {
+                    Some(layer) => layer.describe(),
+                    None => {
+                        "(none: the workspace has no enrolled identity to key it by)".to_string()
+                    }
+                },
                 (_, Some(origin)) => {
                     let present = std::path::Path::new(&origin).exists();
                     format!("{origin} ({})", if present { "loaded" } else { "absent" })

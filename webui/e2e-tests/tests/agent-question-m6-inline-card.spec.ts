@@ -16,11 +16,9 @@
  * derivation, per-kind controls, and the answer-shaping client path all run for
  * real.
  *
- * ENV-GATED: this spec needs the mock control API + the SSR app server, which do
- * not launch in the CI sandbox. It is gated on `AH_E2E_WEBUI_LIVE=1`; the
- * load-bearing coverage is the Vitest store/scenario test
- * `webui/app/src/test/__tests__/agent-question-m6-inline-card.test.ts` (which
- * runs unconditionally and asserts the same card derivation + answer target).
+ * ENV-GATED: requires the mock control API and SSR server provided by
+ * start-servers.sh. The WebUI E2E CI job sets AH_E2E_WEBUI_LIVE=1; focused
+ * local runs must set it too. An all-skipped selection fails the harness.
  */
 
 import { expect, test } from '@playwright/test';
@@ -113,7 +111,17 @@ test.describe('AQA M6 — inline AGENT QUESTION card', () => {
       },
     );
 
-    await context.gotoWithMockData(page, `/tasks/${SESSION_ID}`, '[data-testid="task-details"]');
+    await page.route(`**/api/v1/sessions/${SESSION_ID}/events*`, route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'text/event-stream',
+        body: `event: session\ndata: ${JSON.stringify(AGENT_QUESTION_EVENT)}\n\n`,
+      }),
+    );
+
+    await page.goto(`/tasks/${SESSION_ID}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');
+    await expect(page.getByTestId('task-details')).toBeVisible();
 
     // The inline card renders, distinct from a feedback card.
     const card = page.getByTestId('agent-question-card');
@@ -166,11 +174,11 @@ test.describe('AQA M6 — inline AGENT QUESTION card', () => {
               .join(''),
           }),
         );
-        await context.gotoWithMockData(
-          page,
-          `/shared/${SESSION_ID}`,
-          '[data-testid="shared-session-view"]',
-        );
+        await page.goto(`/shared/${SESSION_ID}?${new URLSearchParams(context.getQueryParams())}`, {
+          waitUntil: 'domcontentloaded',
+        });
+        await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');
+        await expect(page.getByTestId('shared-session-view')).toBeVisible();
         const card = page.getByTestId('agent-question-card');
         await expect(card).toBeVisible();
         await expect(card).toContainText('Postgres');

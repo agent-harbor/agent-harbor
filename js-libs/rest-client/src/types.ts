@@ -117,6 +117,12 @@ export interface Runtime {
  * Workspace-level execution preferences for task creation.
  */
 export interface WorkspaceConfig {
+  /**
+   * The enrolled workspace the task runs for: its `ws_<ULID>` catalog
+   * identity, which must name a workspace of the caller's team. Its sessions
+   * resolve that workspace's DB workspace configuration layer.
+   */
+  id?: string;
   /** Snapshot backends in preference order. */
   snapshotPreference?: string[];
 }
@@ -2229,8 +2235,8 @@ export interface MarketplaceBrowseResponse {
 export interface ExtraDefaultsResponse {
   /** The scope that was read. */
   scope: ExtraOptionsScope;
-  /** The workspace id, when the scope is `workspace`. */
-  workspaceId?: number;
+  /** The workspace identity (`ws_<ULID>`), when the scope is `workspace`. */
+  workspaceId?: string;
   /** The repo id, when the scope is `repo`. */
   repoId?: number;
   /** The Extras enabled AT this scope (with per-scope option overrides + state). */
@@ -2248,8 +2254,8 @@ export interface ExtraDefaultsResponse {
 export interface SetExtraDefaultsRequest {
   /** The scope the edit lands in. */
   scope: ExtraOptionsScope;
-  /** The workspace id, when the scope is `workspace`. */
-  workspaceId?: number;
+  /** The workspace identity (`ws_<ULID>`), when the scope is `workspace`. */
+  workspaceId?: string;
   /** The repo id, when the scope is `repo`. */
   repoId?: number;
   /** Extras to add to (or update in) the scope's enabled set. */
@@ -2765,6 +2771,48 @@ export interface EnrollWorkspaceRequest {
   source: WorkspaceSourceRef;
   /** Full commit id of the accepted revision */
   revision?: string;
+}
+
+/**
+ * One named fragment of a database configuration layer
+ * (`ConfigurationFragment` in the REST contract).
+ */
+export interface ConfigurationFragment {
+  /** The owning subsystem's fragment name (e.g. `extras`) */
+  fragmentName: string;
+  /** The fragment's configuration document */
+  document: Record<string, unknown>;
+  /** The fragment's non-overridable pins: dotted key paths */
+  enforced: string[];
+}
+
+/**
+ * `GET /api/v1/workspaces/{id}/configuration`: a workspace of the caller's
+ * team and the fragments of its DB workspace configuration layer
+ * (`WorkspaceConfiguration` in the REST contract).
+ */
+export interface WorkspaceConfiguration {
+  workspace: CatalogWorkspace;
+  fragments: ConfigurationFragment[];
+}
+
+/**
+ * `GET /api/v1/sessions/{id}/configuration`: the database configuration a
+ * session resolves — its organization's, team's and workspace's layers — with
+ * each key's origin (`SessionConfiguration` in the REST contract).
+ */
+export interface SessionConfiguration {
+  sessionId: string;
+  /** The session's team, whose DB team layer applies */
+  teamId?: string;
+  /** The session's workspace identity, whose DB workspace layer applies */
+  workspaceId?: string;
+  /** The merged configuration document */
+  document: Record<string, unknown>;
+  /** For each dotted key, the winning scope: `db-org`, `db-team` or `db-workspace` */
+  origins: Record<string, string>;
+  /** For each dotted key a database fragment set, the fragment's name */
+  fragments: Record<string, string>;
 }
 
 // =============================================================================

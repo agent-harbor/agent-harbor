@@ -13,6 +13,9 @@
 //!   the org scope, proving the read-modify-write persists to the fragment
 //!   (unrelated keys preserved), the subsequent `GET` reflects it, and a
 //!   pinned-disabled Extra (EX16) is NOT re-enabled by a higher-scope enable.
+//! - `verify_extras_defaults_workspace_scope_refuses_legacy_and_unknown_keys`
+//!   (WA1): the workspace scope is keyed by the `ws_<ULID>` identity, so a
+//!   legacy integer key is `400` and an unknown identity `404`.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -263,11 +266,23 @@ async fn verify_extras_defaults_put_writes_fragment() {
 
     // A higher-scope (workspace) enable of the pinned-disabled Extra does NOT
     // re-enable it: the org pin binds, so the effective union keeps it disabled.
+    // The workspace scope is keyed by a catalog workspace's identity.
+    let workspace: ah_rest_api_contract::Workspace = Client::new()
+        .post(format!("{base_url}/api/v1/workspaces"))
+        .json(&ah_rest_api_contract::CreateWorkspaceRequest {
+            name: "extras-defaults".to_string(),
+        })
+        .send()
+        .await
+        .expect("create workspace request")
+        .json()
+        .await
+        .expect("created workspace json");
     put_defaults(
         &base_url,
         &SetExtraDefaultsRequest {
             scope: ExtraOptionsScope::Workspace,
-            workspace_id: Some(42),
+            workspace_id: Some(workspace.id.clone()),
             repo_id: None,
             add: vec![ExtrasWithEntry {
                 name: "blocked".to_string(),
@@ -279,13 +294,87 @@ async fn verify_extras_defaults_put_writes_fragment() {
     )
     .await;
 
-    let ws_resp = get_defaults(&base_url, "scope=workspace&workspaceId=42").await;
+    let ws_resp = get_defaults(
+        &base_url,
+        &format!("scope=workspace&workspaceId={}", workspace.id),
+    )
+    .await;
     assert_eq!(ws_resp.scope, ExtraOptionsScope::Workspace);
-    assert_eq!(ws_resp.workspace_id, Some(42));
+    assert_eq!(ws_resp.workspace_id, Some(workspace.id.clone()));
     let effective = ws_resp.effective.as_ref().expect("effective union present");
     assert_eq!(
         entry(effective, "blocked").map(|e| e.state),
         Some(ExtraEnablementState::Disabled),
         "pinned-disabled Extra is not re-enabled by a higher-scope write"
     );
+}
+
+/// WA1: the workspace scope is keyed by the workspace's `ws_<ULID>` catalog
+/// identity. A legacy integer `workspaceId` (what clients sent before WA1) is
+/// refused with `400`, on read and on write, and a well-formed identity the
+/// catalog does not have is `404`; neither writes a fragment.
+///
+/// Vacuity guard: the same request with a catalog workspace's identity
+/// succeeds, so the refusals come from the key, not from the request shape.
+#[tokio::test]
+async fn verify_extras_defaults_workspace_scope_refuses_legacy_and_unknown_keys() {
+    let (base_url, _handle, state) = spawn_mock_server().await;
+    let org_id = TenantContext::default().org_id().as_str().to_string();
+    let client = Client::new();
+    let put = |workspace_id: &str| SetExtraDefaultsRequest {
+        scope: ExtraOptionsScope::Workspace,
+        workspace_id: Some(workspace_id.to_string()),
+        repo_id: None,
+        add: vec![ExtrasWithEntry {
+            name: "probe".to_string(),
+            version: None,
+            options: None,
+        }],
+        remove: Vec::new(),
+    };
+    let unknown = "ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6";
+    let mut statuses = Vec::new();
+    for key in ["42", unknown] {
+        let read = client
+            .get(format!(
+                "{base_url}/api/v1/extras/defaults?scope=workspace&workspaceId={key}"
+            ))
+            .send()
+            .await
+            .expect("get defaults request");
+        let write = client
+            .put(format!("{base_url}/api/v1/extras/defaults"))
+            .json(&put(key))
+            .send()
+            .await
+            .expect("put defaults request");
+        statuses.push((key, read.status().as_u16(), write.status().as_u16()));
+    }
+    assert_eq!(statuses, vec![("42", 400, 400), (unknown, 404, 404)]);
+    let stored = ConfigFragmentsStore::new(state.db.pool())
+        .list_fragments(&org_id, FragmentScope::Workspace, "42")
+        .await
+        .expect("list legacy-keyed fragments")
+        .len()
+        + ConfigFragmentsStore::new(state.db.pool())
+            .list_fragments(&org_id, FragmentScope::Workspace, unknown)
+            .await
+            .expect("list unknown-keyed fragments")
+            .len();
+    assert_eq!(stored, 0, "a refused key writes nothing");
+
+    // Vacuity guard: a catalog workspace's identity is accepted.
+    let workspace: ah_rest_api_contract::Workspace = client
+        .post(format!("{base_url}/api/v1/workspaces"))
+        .json(&ah_rest_api_contract::CreateWorkspaceRequest {
+            name: "extras-defaults-keys".to_string(),
+        })
+        .send()
+        .await
+        .expect("create workspace request")
+        .json()
+        .await
+        .expect("created workspace json");
+    let accepted = put_defaults(&base_url, &put(&workspace.id)).await;
+    assert_eq!(accepted.workspace_id, Some(workspace.id));
 }

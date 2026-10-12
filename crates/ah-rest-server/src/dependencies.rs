@@ -160,13 +160,12 @@ const REAL_HOSTED_RESOURCE_BRANCHES_REQUEST_COLUMN_PRIVILEGES: &str = "last_seen
 /// role's privileges on `workspaces_id_seq`, all held directly and without
 /// grant option by the request role. Its hosted accessors — the platform
 /// team-management workspace list and move, and the product catalog API that
-/// creates, registers, enrolls and unenrolls a workspace — run in the signed
-/// org transaction: they read and insert the org's rows, draw ids from the
-/// sequence, and write only `team_id` and the enrollment columns; nothing
-/// hosted deletes one, and no worker holds anything
-/// (`WORKSPACES_REQUEST_PRIVILEGES` and `WORKSPACES_REQUEST_COLUMN_PRIVILEGES`
-/// in `crates/ah-migrate/src/lib.rs`).
-const REAL_HOSTED_WORKSPACES_REQUEST_PRIVILEGES: &str = "INSERT,SELECT";
+/// creates, registers, enrolls, unenrolls and deletes a workspace — run in the
+/// signed org transaction: they read, insert and delete the org's rows, draw
+/// ids from the sequence, and write only `team_id` and the enrollment
+/// columns; no worker holds anything (`WORKSPACES_REQUEST_PRIVILEGES` and
+/// `WORKSPACES_REQUEST_COLUMN_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
+const REAL_HOSTED_WORKSPACES_REQUEST_PRIVILEGES: &str = "DELETE,INSERT,SELECT";
 const REAL_HOSTED_WORKSPACES_REQUEST_COLUMN_PRIVILEGES: &str = "enrolled_at:UPDATE,\
      enrolled_by:UPDATE,enrollment_state:UPDATE,source_kind:UPDATE,source_path:UPDATE,\
      source_repository:UPDATE,source_revision:UPDATE,team_id:UPDATE,unenrolled_at:UPDATE,\
@@ -1360,10 +1359,10 @@ async fn validate_real_hosted_session_delivery_posture(
     .await?;
 
     // `workspaces` is read and moved between teams by the platform
-    // team-management handlers, and created, registered, enrolled and
-    // unenrolled by the product catalog API, all in the signed org
+    // team-management handlers, and created, registered, enrolled,
+    // unenrolled and deleted by the product catalog API, all in the signed org
     // transaction. A drift back to unforced RLS, a widened policy, any worker
-    // authority, a request DELETE, any UPDATE beyond `team_id` and the
+    // authority, a lost request DELETE, any UPDATE beyond `team_id` and the
     // enrollment columns (a rename, an identity change or a re-homing), or any
     // sequence authority beyond USAGE refuses startup rather than expose or
     // let a request rewrite another organization's workspaces.
@@ -3566,6 +3565,7 @@ impl DefaultServerDependencies {
             onboarding: None,
             sdk_tokens: Arc::new(crate::sdk_auth::SdkTokenIssuer::new_ephemeral()),
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
+            workspace_events: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

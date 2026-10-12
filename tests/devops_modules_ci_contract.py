@@ -54,10 +54,10 @@ GC_COMMAND = "nix-collect-garbage"
 GC_ALLOWED_FLAGS = frozenset(
     {"--delete-old", "-d", "--delete-older-than", "--max-freed", "--dry-run"}
 )
-EXPECTED_PLATFORM_REV = "71e3f4227fc6f4183574b047df195262349ad09b"
+EXPECTED_PLATFORM_REV = "9d94e5178e585c17a4e7b490e63ded3989eec64b"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1791825358,
-    "narHash": "sha256-LK4ak9DWEIHFn+KE4PdOuN4Rd7Ww4i3huePkqXZK6rE=",
+    "lastModified": 1791838922,
+    "narHash": "sha256-mVhhVRawzy2y1dsznSIohsW40GDphx+Ax+6D1SesBBw=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,
@@ -70,11 +70,11 @@ EXPECTED_PLATFORM_ORIGINAL_IDENTITY = {
     "type": "github",
 }
 EXPECTED_LOCKED_IDENTITY = {
-    "lastModified": 1780549582,
-    "narHash": "sha256-u6tlcTJ8h8mygg8lrjMby22qIgjnJYvYGOa8hdm3Bb0=",
+    "lastModified": 1791708017,
+    "narHash": "sha256-s4penoPeF3ue7CYvkZErsBLencaUdApfAK2ml/mHgW8=",
     "owner": "metacraft-labs",
     "repo": "devops-modules",
-    "rev": "d78fb213e44a742c3c13f9a67203c15d354ebaf4",
+    "rev": "43536112b2ac7d4eced68a8104fd6f5cd7915dd9",
     "type": "github",
 }
 EXPECTED_ORIGINAL_IDENTITY = {

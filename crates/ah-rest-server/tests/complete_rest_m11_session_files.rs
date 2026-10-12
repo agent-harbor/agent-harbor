@@ -240,7 +240,6 @@ async fn test_git_worktree_session_file_content_rejects_symlink_escape() -> anyh
 
     let outside_secret = temp.path().join("outside-secret.txt");
     fs::write(&outside_secret, "outside secret must not be exposed\n")?;
-    symlink(&outside_secret, workspace.join("leak.txt"))?;
 
     let server = create_m11_server(temp.path()).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
@@ -251,6 +250,8 @@ async fn test_git_worktree_session_file_content_rejects_symlink_escape() -> anyh
         ))
         .await?;
     let session_id = task.session_ids.first().expect("session id").clone();
+    // The symlink must be a session change, after its launch baseline.
+    symlink(&outside_secret, workspace.join("leak.txt"))?;
     log.record(format!(
         "session {} workspace {} outside {}",
         session_id,
@@ -476,6 +477,343 @@ async fn test_session_file_browsing_range_and_path_safety() -> anyhow::Result<()
         .await?;
     assert_eq!(missing_diff.status(), StatusCode::NOT_FOUND);
 
+    server.stop().await;
+    Ok(())
+}
+
+/// Real Git repositories and REST handlers: a committed member-repository edit
+/// must remain a session change, and a later session must start from a new base.
+#[tokio::test]
+async fn test_session_files_include_member_commits_without_prior_session_changes()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("member-commits-session-baseline");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    let member = workspace.join("member");
+    fs::create_dir_all(&member)?;
+    for repo in [&workspace, &member] {
+        run_git(repo, &["init", "-q"])?;
+        run_git(repo, &["config", "user.email", "test@example.com"])?;
+        run_git(repo, &["config", "user.name", "Test User"])?;
+        fs::write(repo.join("tracked.txt"), "base\n")?;
+        run_git(repo, &["add", "tracked.txt"])?;
+        run_git(repo, &["commit", "-qm", "base"])?;
+    }
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let first = client.create_task(&sample_task_request(&workspace, "first session")).await?;
+    let first = first.session_ids.first().unwrap();
+    fs::write(member.join("first.txt"), "first session committed this\n")?;
+    run_git(&member, &["add", "first.txt"])?;
+    run_git(&member, &["commit", "-qm", "first session"])?;
+    let http = reqwest::Client::new();
+    let files: serde_json::Value = http
+        .get(format!("{}/api/v1/sessions/{first}/files", server.base_url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("first: {files}"));
+    assert_eq!(files["total"], 1);
+    assert_eq!(files["items"][0]["path"], "member/first.txt");
+    assert_eq!(files["items"][0]["status"], "added");
+    let diff = client.diff_session_file(first, "member/first.txt", None).await?;
+    assert!(diff.diff.contains("+first session committed this"));
+    assert!(!diff.diff.contains("Subproject commit"));
+
+    http.post(format!("{}/api/v1/sessions/{first}/stop", server.base_url))
+        .send()
+        .await?
+        .error_for_status()?;
+    let second = client.create_task(&sample_task_request(&workspace, "second session")).await?;
+    let second = second.session_ids.first().unwrap();
+    fs::write(member.join("second.txt"), "second session\n")?;
+    let files: serde_json::Value = http
+        .get(format!(
+            "{}/api/v1/sessions/{second}/files",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("second: {files}"));
+    assert_eq!(files["total"], 1);
+    assert_eq!(files["items"][0]["path"], "member/second.txt");
+    let first_after: serde_json::Value = http
+        .get(format!("{}/api/v1/sessions/{first}/files", server.base_url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        first_after["total"], 1,
+        "a terminal session must not absorb later writes"
+    );
+    assert_eq!(first_after["items"][0]["path"], "member/first.txt");
+    fs::write(
+        member.join("first.txt"),
+        "overwritten after first session\n",
+    )?;
+    let content = http
+        .get(format!(
+            "{}/api/v1/sessions/{first}/files/content/member/first.txt",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    assert_eq!(content, "first session committed this\n");
+
+    server.stop().await;
+    Ok(())
+}
+
+/// Real REST, SQLite and Git; emulate a crash/reaper terminal row by removing
+/// finalization from its otherwise valid manifest. No lifecycle adapter is mocked.
+#[tokio::test]
+async fn test_terminal_session_without_end_snapshot_returns_error() -> anyhow::Result<()> {
+    let mut log = TestLog::new("terminal-missing-end");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    run_git(&workspace, &["init", "-q"])?;
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client.create_task(&sample_task_request(&workspace, "missing end")).await?;
+    let session = &task.session_ids[0];
+    let http = reqwest::Client::new();
+    http.post(format!(
+        "{}/api/v1/sessions/{session}/stop",
+        server.base_url
+    ))
+    .send()
+    .await?
+    .error_for_status()?;
+    // Fault injection at the host database, modelling a terminal row whose
+    // capture never finalized. Workspace edits are tested separately below.
+    let db = ah_local_db::Database::open_sqlite_path(
+        &temp.path().join("rest.sqlite"),
+        &Default::default(),
+    )
+    .await?;
+    let saved: String = sqlx::query_scalar("SELECT git_inspection FROM sessions WHERE id = ?")
+        .bind(session)
+        .fetch_one(db.pool())
+        .await?;
+    let mut saved: serde_json::Value = serde_json::from_str(&saved)?;
+    saved["finalized"] = false.into();
+    for repo in saved["repositories"].as_array_mut().unwrap() {
+        repo["end"] = serde_json::Value::Null;
+    }
+    sqlx::query("UPDATE sessions SET git_inspection = ? WHERE id = ?")
+        .bind(serde_json::to_string(&saved)?)
+        .bind(session)
+        .execute(db.pool())
+        .await?;
+    for endpoint in ["files", "diff"] {
+        let response = http
+            .get(format!(
+                "{}/api/v1/sessions/{session}/{endpoint}",
+                server.base_url
+            ))
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        log.record(format!("{endpoint}: {status} {body}"));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("ending snapshot"), "{body}");
+    }
+    server.stop().await;
+    Ok(())
+}
+
+/// Agent-selected shell commands must stay inert across live HTTP inspection
+/// and terminal settlement. The marker would be created by either Git filter.
+#[tokio::test]
+async fn test_session_inspection_never_executes_repository_filters() -> anyhow::Result<()> {
+    let mut log = TestLog::new("repository-filter-security");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    run_git(&workspace, &["init", "-q"])?;
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client.create_task(&sample_task_request(&workspace, "unsafe filter")).await?;
+    let session = &task.session_ids[0];
+    run_git(
+        &workspace,
+        &["config", "filter.attack.clean", "touch executed-clean; cat"],
+    )?;
+    run_git(
+        &workspace,
+        &[
+            "config",
+            "filter.process.process",
+            "touch executed-process; exit 1",
+        ],
+    )?;
+    fs::write(
+        workspace.join(".gitattributes"),
+        "*.clean filter=attack\n*.process filter=process\n",
+    )?;
+    fs::write(workspace.join("file.clean"), "clean bytes\n")?;
+    fs::write(workspace.join("file.process"), "process bytes\n")?;
+    let http = reqwest::Client::new();
+    for endpoint in ["files", "diff"] {
+        let response = http
+            .get(format!(
+                "{}/api/v1/sessions/{session}/{endpoint}",
+                server.base_url
+            ))
+            .send()
+            .await?;
+        log.record(format!("{endpoint}: {}", response.status()));
+        response.error_for_status()?;
+    }
+    http.post(format!(
+        "{}/api/v1/sessions/{session}/stop",
+        server.base_url
+    ))
+    .send()
+    .await?
+    .error_for_status()?;
+    assert!(!workspace.join("executed-clean").exists());
+    assert!(!workspace.join("executed-process").exists());
+    server.stop().await;
+    Ok(())
+}
+
+/// The API must name an omitted repository, even though its end capture cannot
+/// be recovered after settlement. Uses real Git deletion and terminal capture.
+#[tokio::test]
+async fn test_session_files_report_repository_capture_failure() -> anyhow::Result<()> {
+    let mut log = TestLog::new("repository-capture-failure");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    let member = workspace.join("removed");
+    fs::create_dir_all(&member)?;
+    run_git(&member, &["init", "-q"])?;
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client
+        .create_task(&sample_task_request(&workspace, "removed repository"))
+        .await?;
+    let session = &task.session_ids[0];
+    fs::remove_dir_all(member)?;
+    let http = reqwest::Client::new();
+    http.post(format!(
+        "{}/api/v1/sessions/{session}/stop",
+        server.base_url
+    ))
+    .send()
+    .await?
+    .error_for_status()?;
+    for endpoint in ["files", "diff"] {
+        let response = http
+            .get(format!(
+                "{}/api/v1/sessions/{session}/{endpoint}",
+                server.base_url
+            ))
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        log.record(format!("{endpoint}: {status} {body}"));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("removed: capture failed at end"), "{body}");
+    }
+    server.stop().await;
+    Ok(())
+}
+
+/// Real HTTP, SQLite and Git. Agent edits target only workspace/Git state;
+/// the test reads the host row solely to construct the adversarial payload.
+#[tokio::test]
+async fn test_session_inspection_rejects_agent_forgery() -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut log = TestLog::new("agent-inspection-forgery");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    run_git(&workspace, &["init", "-q"])?;
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client.create_task(&sample_task_request(&workspace, "host state")).await?;
+    let session = &task.session_ids[0];
+    fs::write(workspace.join("evidence"), "cannot be hidden\n")?;
+    let http = reqwest::Client::new();
+    http.post(format!(
+        "{}/api/v1/sessions/{session}/stop",
+        server.base_url
+    ))
+    .send()
+    .await?
+    .error_for_status()?;
+    let db = ah_local_db::Database::open_sqlite_path(
+        &temp.path().join("rest.sqlite"),
+        &Default::default(),
+    )
+    .await?;
+    let saved: String = sqlx::query_scalar("SELECT git_inspection FROM sessions WHERE id = ?")
+        .bind(session)
+        .fetch_one(db.pool())
+        .await?;
+    let mut forged: serde_json::Value = serde_json::from_str(&saved)?;
+    for repo in forged["repositories"].as_array_mut().unwrap() {
+        repo["end"] = repo["start"].clone();
+        repo["capture_error"] = serde_json::Value::Null;
+    }
+    forged["finalized"] = true.into();
+    let legacy = workspace.join(".ah/session-git");
+    fs::create_dir_all(&legacy)?;
+    fs::write(
+        legacy.join(format!("{:x}.json", Sha256::digest(session.as_bytes()))),
+        serde_json::to_vec(&forged)?,
+    )?;
+    fs::write(workspace.join("evidence"), "later replacement\n")?;
+    fs::write(workspace.join(".git/info/attributes"), "* -diff\n")?;
+    let response = http
+        .get(format!(
+            "{}/api/v1/sessions/{session}/files",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?;
+    let files: serde_json::Value = response.json().await?;
+    log.record(format!("files after forgery: {files}"));
+    assert_eq!(files["total"], 1);
+    assert_eq!(files["items"][0]["path"], "evidence");
+    let diff = client.diff_session_file(session, "evidence", None).await?;
+    assert!(diff.diff.contains("+cannot be hidden"));
+    assert!(!diff.diff.contains("later replacement"));
+    let end_ref = format!(
+        "refs/ah/session-git/{}/end",
+        ah_local_db::session_git_state::ref_key(&std::fs::canonicalize(&workspace)?, session)
+    );
+    let start: &str = forged["repositories"][0]["start"].as_str().unwrap();
+    run_git(&workspace, &["update-ref", &end_ref, start])?;
+    for endpoint in ["files", "diff"] {
+        let response = http
+            .get(format!(
+                "{}/api/v1/sessions/{session}/{endpoint}",
+                server.base_url
+            ))
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        log.record(format!("{endpoint} after ref forgery: {status} {body}"));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("inspection"));
+    }
     server.stop().await;
     Ok(())
 }

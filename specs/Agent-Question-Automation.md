@@ -622,6 +622,10 @@ parsing (the `native_tui_*` harness) with a question-detection model:
 - **Detection** — from the vt100 screen model, recognize the agent's question UI (prompt text,
   the option list, the selection cursor, the input field) per agent. Each agent gets a small
   recognizer describing its question layout, validated against recorded real output.
+  Codex numbered menus require at least two consecutive options and exactly one focused
+  row; a lone `› N. text` transcript/composer row is not a question. Number prefixes require
+  a dot followed by a space, so adjacent decimal/version output is not an option. Wrapped
+  labels and indented descriptions belong to their option, preserving its physical row.
 - **Driving** — given the recognized question and the `expectedAnswer`, compute and inject the
   exact keystrokes (arrow/enter for choice lists, typed text + enter for free-form, y/n for
   confirmation) via `inject_message`, then confirm from the updated screen model that the

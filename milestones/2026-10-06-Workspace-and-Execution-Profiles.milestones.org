@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Finish WA1: workspace deletion (catalog DELETE, workspace-deleted event, =ah workspace delete=), which completes the catalog and CLI deliverables; =ah workspace migrate=; and the DB workspace scope in session resolution and client-side injection. WA2 follows; WA2b, WA3 and WA4 can then proceed in parallel.
-  :last_updated: 2026-10-11
-  :current_milestone: WA1
+  :next_steps: Start WA2: the materializer protocol (describe/resolve/plan/materialize), the plain Git adapter and the conformance suite with its broken fixture materializer; extend the multi-repository fixture with a project closure and both Git layouts. Callers that create tasks (=ah task= and the other launch paths) do not yet name the enrolled workspace in =CreateTaskRequest.workspace.id=; WA5 adapts them. WA2b, WA3 and WA4 can then proceed in parallel.
+  :last_updated: 2026-10-12
+  :current_milestone: WA2
   :executive_summary: Enrolled workspace identity and sources, project materializers, parked-repo session views, shared execution contracts.
   :END:
 
@@ -17,7 +17,7 @@
   WA1 and WA2 come first. WA2b, WA3 and WA4 then proceed in parallel: WA4
   needs WA1's catalog, because a profile names an enrolled workspace, and WA2's
   =plan=, because preview returns the dependency closure. WA5-WA8 build on
-  them. WA1 is in progress: coverage is claimed only for the deliverables
+  them. WA1 is completed; coverage is claimed only for the deliverables
   ticked and the tests marked passing; everything else below is planned.
 
   Revised 2026-10-09 after a review against the code. Main changes:
@@ -71,97 +71,134 @@
 
 ** WA1: Workspace identity and configuration source
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: large
    :END:
 
 *** Deliverables
     - [X] =ws_<ULID>= identity in =.ah-workspace=; =ah workspace enroll= (including =--new=) by a principal with workspace-administration permission, offline provisional IDs and their registration, =ah workspace unenroll= revoking the enrolled authority without deleting history.
-    - [ ] Workspace catalog API (create/read/list/enroll/delete) replacing the placeholder handlers; one team per workspace. Deletion, which =ah workspace delete= calls for a registered workspace, removes the catalog row and emits a workspace-deleted event, so server state keyed by the workspace (EP5's owned schedules) can be retired. A migration adds the =uid= column and replaces the global =UNIQUE(name)= on =workspaces= with uniqueness per owning team.
-    - [ ] Reconcile the existing =ah workspace create=/=list=/=show= commands, and the =repos=, =delete= and =register= commands =Workspaces.md= specifies but the CLI lacks, with enroll/unenroll.
-    - [ ] =ah workspace migrate [--dry-run]= reconciling =tasks.workspace_path=, =sessions.workspace_path=, the integer =workspaces.id= and the free-form string references, with a conflict report and no guessed mappings.
+    - [X] Workspace catalog API (create/read/list/enroll/delete) replacing the placeholder handlers; one team per workspace. Deletion, which =ah workspace delete= calls for a registered workspace, removes the catalog row and emits a workspace-deleted event, so server state keyed by the workspace (EP5's owned schedules) can be retired. A migration adds the =uid= column and replaces the global =UNIQUE(name)= on =workspaces= with uniqueness per owning team.
+    - [X] Reconcile the existing =ah workspace create=/=list=/=show= commands, and the =repos=, =delete= and =register= commands =Workspaces.md= specifies but the CLI lacks, with enroll/unenroll.
+    - [X] =ah workspace migrate [--dry-run]= reconciling =tasks.workspace_path=, =sessions.workspace_path=, the integer =workspaces.id= and the free-form string references, with a conflict report and no guessed mappings.
     - [X] Root, dedicated (pinned repo/rev/path) and DB-only sources; exactly one selected, with no discovery of siblings' workspace files; =.agents/config.toml= (repo scope) and =.agents/workspace.toml= (workspace scope) kept distinct; source and origin reported by =ah config --explain= and =ah workspace show=.
     - [X] A =.ah/config.toml= found on disk is reported as unread and offered for import, never loaded implicitly.
     - [X] =Scope::WorkspaceFile= between User and DB team. Its trust tier is carried per loaded layer, because =Scope::trust_tier()= depends on the scope alone: untrusted unless the loaded revision is the enrolled one.
-    - [ ] Wire the DB workspace scope into session configuration resolution and client-side DB-layer injection. Today only the extras-defaults endpoint selects it, keyed by the integer =workspaces.id=.
+    - [X] Wire the DB workspace scope into session configuration resolution and client-side DB-layer injection. Before this, only the extras-defaults endpoint selected it, keyed by the integer =workspaces.id=; it is now keyed by the =ws_= identity everywhere, merged into a session's resolution by the workspace the task named, and merged client-side from this machine's database or from a server the user named (never one only the checkout names), which also refreshes the enrollment record. A =db-only= source loads it.
     - [X] Fix auto-detection so a member repository's =.ah/= no longer becomes the workspace root (issue 2026-10-09), and correct =Workspaces.md= to match. An unenrolled workspace keeps the path-derived local ID.
 
 *** Verification
     - test_name: test_workspace_file_scope_precedence_property
       description: Property test in config-core over random layer contents. Workspace-file values beat DB team/org and System, lose to User, DB workspace and every repo layer, and are still bound by pins set below them.
       file: crates/config-core/tests/workspace_file_scope_precedence.rs
-      status: passing 2026-10-11
+      status: passing 2026-10-12
       falsifying_mutation: Placing the scope above User in the =Scope= order turns the test red.
     - test_name: test_workspace_file_scope_trust_tier
       description: Before enrollment the workspace file cannot set keys restricted to configured tiers; at the enrolled revision it can; a checkout of the same source at a different, unenrolled revision is untrusted again. Activating a newly fetched revision is WA6.
       file: crates/ah-cli/tests/wa1_workspace_file_trust.rs
-      status: passing 2026-10-11
+      status: passing 2026-10-12
       negative_control: The same keys in User scope are accepted in all three states.
       falsifying_mutation: Deriving the tier from the scope alone, as =Scope::trust_tier()= does today, accepts the keys at the unenrolled revision.
     - test_name: test_workspace_file_trust_follows_real_enrollment
       description: A real =ah workspace enroll= (no injected record) makes the enrolled revision trusted, both in the production in-process resolution and in =ah workspace show=; a later revision of the same source is untrusted and the enrolled one trusted again; after =ah workspace unenroll= it is untrusted, and the identity in =.ah-workspace= remains.
       file: crates/ah-cli/tests/wa1_workspace_file_trust.rs
-      status: passing 2026-10-11
+      status: passing 2026-10-12
       vacuity_guard: The workspace file is asserted to be the requesting layer in every state, and the enrollment is asserted to have written the identity and the local record.
       negative_control: The same keys in User scope are accepted in every state.
       falsifying_mutation: =enrollment_record()= answering =None= again leaves the enrolled revision untrusted.
     - test_name: e2e_wa1_resolution_from_any_working_directory
       description: Real Git fixture with an enrolled root workspace repo, members with their own committed and generated =.ah/= directories, and a nested submodule. =ah workspace show= from every directory yields one root and one ID, and moving the checkout keeps the ID.
       file: crates/ah-cli/tests/wa1_workspace_resolution_e2e.rs
-      status: passing 2026-10-11
+      status: passing 2026-10-12
       vacuity_guard: The fixture asserts each member actually contains =.ah/= before probing.
       negative_control: An unrelated sibling checkout outside the workspace resolves to a different ID.
     - test_name: e2e_wa1_unenrolled_detection_ignores_member_ah_directories
       description: The same fixture without =.ah-workspace=. =ah workspace show= from the root, from inside each member and its =.ah/=, and from the nested submodule reports the fixture root and one path-derived ID. Moving the checkout changes that ID, as specified for unenrolled workspaces.
       file: crates/ah-cli/tests/wa1_workspace_resolution_e2e.rs
-      status: passing 2026-10-11
+      status: passing 2026-10-12
       vacuity_guard: The fixture asserts that no =.ah-workspace= exists and that each member contains =.ah/=.
       falsifying_mutation: Restoring the =.ah/= step of =detect_workspace()= makes each member resolve as its own root.
     - test_name: e2e_wa1_catalog_api_create_read_list
       description: Real server. Workspaces are created, read and listed through the catalog API. Listing is scoped to the caller's team. Two teams may use the same name; a duplicate name within one team is refused.
       file: crates/ah-cli/tests/wa1_workspace_catalog_e2e.rs
-      status: passing 2026-10-11
+      status: passing 2026-10-12
       vacuity_guard: Both same-named workspaces are asserted to exist in the database, one per team, before the per-team listing is checked.
       negative_control: A member of another team cannot read the workspace (404), while another member of the owning team reads it.
     - test_name: e2e_wa1_catalog_api_delete
-      description: Real server. A workspace deleted through the catalog API, and through =ah workspace delete= for a registered workspace, is no longer read or listed; a subscriber to workspace-deleted events observes its ID once; tasks and sessions that referenced it remain readable.
-      status: pending
-      negative_control: A member of another team cannot delete the workspace.
+      description: Real server. A workspace deleted through the catalog API, and through =ah workspace delete= for a registered workspace, is no longer read or listed; a subscriber to workspace-deleted events observes its ID once; tasks and sessions that referenced it remain readable, the session naming the workspace by identity once its integer reference is released. A workspace created afterwards gets a fresh integer id. A provisional workspace is deleted from this machine's record only, and =--clean= removes =.ah/= and =.ah-workspace=.
+      file: crates/ah-cli/tests/wa1_workspace_catalog_e2e.rs
+      status: passing 2026-10-12
+      vacuity_guard: The workspaces are listed, the task and session are asserted to reference the deleted workspace, and the CLI's workspace is recorded on the machine, before the deletions.
+      negative_control: A member of another team cannot delete the workspace (404); a member of the owning team without workspace-administration permission is refused (403) through the API and through =ah workspace delete=; no event is published for a refused deletion.
+      falsifying_mutation: Dropping the event's publication from the delete handler leaves the subscriber without the ID; requiring only =ViewTeam= instead of =AdministerWorkspaces= lets the member delete. Each turns the test red.
     - test_name: e2e_wa1_enrollment_requires_admin_and_unenroll_revokes
       description: Real server. A team member without workspace-administration permission cannot enroll. After =ah workspace unenroll= the accepted revision loses the configured trust tier, and the tasks and sessions that reference the workspace remain.
       file: crates/ah-cli/tests/wa1_workspace_catalog_e2e.rs
-      status: passing 2026-10-11
+      status: passing 2026-10-12
       vacuity_guard: The member's refusal leaves no identity and no catalog row; the task and session are asserted to reference the workspace before the unenrollment.
       negative_control: An administrator of the team enrolls the same workspace, whose accepted revision is then trusted; the member is also refused unenrolling it. A server named only by the checkout's own workspace file is not asked by =ah workspace show= and refused by =ah workspace register= on a machine without a record, so the revision stays untrusted there, while the same server named with =--remote-server= refreshes the record and the revision is trusted.
       falsifying_mutation: Granting =AdministerWorkspaces= to the =member= team role lets the member enroll, which turns the test red.
     - test_name: test_workspace_catalog_migration_keeps_a_populated_database
       description: Migration =20261011000001_workspace_catalog= on a populated SQLite database keeps every workspace's id and values and every session's reference, gives each row a distinct =ws_<ULID>= identity, leaves exactly the catalog's indexes, and makes names unique per owning team (another team may reuse one; the same team, the organization level and a duplicate identity may not).
       file: crates/ah-local-db/tests/workspace_catalog_migration.rs
-      status: passing 2026-10-11
+      status: passing 2026-10-12
       vacuity_guard: The migration runner's connection is asserted to enforce foreign keys, and the seeded workspaces and sessions are counted before the upgrade.
     - test_name: e2e_wa1_db_workspace_scope_reaches_sessions
       description: Real server and CLI. A DB workspace value set through the configuration API appears in a session's resolved configuration and in =ah config --explain= with its =db-workspace= origin.
-      status: pending
-      negative_control: A value set for another workspace does not appear.
+      file: crates/ah-cli/tests/wa1_workspace_catalog_e2e.rs
+      status: passing 2026-10-12
+      vacuity_guard: Both values are asserted stored, each keyed by its own workspace's =ws_= identity, and each session to resolve its own workspace.
+      negative_control: A value set for another workspace does not appear, in the session's resolution or in =ah config --explain=; with the server named only by the checkout's repository scope, the layer is not read and the value does not appear.
+      falsifying_mutation: Passing =workspace_key: None= in =DbLayerSelectors::for_session= (the pre-WA1 session resolution) drops the value from the session's configuration; dropping the checkout-named-server check in =workspace_db_layer::select= makes that server's value appear. Each turns the test red.
+    - test_name: test_task_workspace_identity_reaches_session_configuration
+      description: A task created through the REST API with =workspace.id= records the workspace on the task and its session, and the session's resolved configuration merges that workspace's DB workspace value with its =db-workspace= origin and owning fragment.
+      file: crates/ah-rest-server/tests/wa1_task_workspace_scope.rs
+      status: passing 2026-10-12
+      allowed_mocks: =MockServerDependencies= keeps a created session from launching an agent; task creation and session resolution run in the production handlers over the real database.
+      vacuity_guard: Both workspaces' values are asserted stored under their identities.
+      negative_control: Another workspace's value does not reach the session; a task that names no workspace resolves neither; an unknown identity is refused with 404 and a malformed one with 400, creating no task.
+      falsifying_mutation: Passing =workspace_key: None= in =DbLayerSelectors::for_session= drops the value from the session's configuration.
+    - test_name: e2e_wa1_db_only_source_loads_the_db_workspace_layer
+      description: Local deployment. A =db-only= source's configuration is its DB workspace layer, keyed by the workspace identity: a value set through the local server's configuration API resolves in =ah config --explain= with its =db-workspace= origin from this machine's database, and =ah workspace show= reports the layer it loaded.
+      file: crates/ah-cli/tests/wa1_workspace_resolution_e2e.rs
+      status: passing 2026-10-12
+      vacuity_guard: The value is asserted stored under the first workspace's identity, and both enrolled workspaces have identities.
+      negative_control: A second =db-only= workspace on the same machine does not see the value, and an unenrolled =db-only= workspace has no DB workspace layer.
+      falsifying_mutation: Skipping the DB workspace layer selection in =load_config_in_workspace= (merging no DB workspace layer, as before) leaves the key unresolved.
+    - test_name: e2e_wa1_unenroll_reaches_other_machines_through_resolution
+      description: Real server. An unenrollment made from one machine reaches another machine through configuration resolution alone: the machine whose user names the server trusts the enrolled revision at its next =ah config --explain= and stops trusting it at the first one after the unenrollment, without =ah workspace show= in between.
+      file: crates/ah-cli/tests/wa1_workspace_catalog_e2e.rs
+      status: passing 2026-10-12
+      vacuity_guard: The second machine has no enrollment record before its first resolution.
+      negative_control: A third machine with the same checkout and no server named never trusts the revision.
+      falsifying_mutation: Treating any existing local record as matching the server's answer in =workspace_db_layer::sync_record= leaves the second machine trusting the revoked revision.
     - test_name: e2e_wa1_source_selection_and_origin_reported
       description: Root, dedicated and DB-only sources each resolve, and =ah config --explain= and =ah workspace show= report source repository, revision, path and origin. With a root source, a member's =.agents/workspace.toml= is not read. The root's =.agents/config.toml= and =.agents/workspace.toml= report different scopes, in a single-repo workspace too.
       file: crates/ah-cli/tests/wa1_workspace_resolution_e2e.rs
-      status: passing 2026-10-11
+      status: passing 2026-10-12
       vacuity_guard: The member's file sets a distinct value that would be visible if it were read.
     - test_name: e2e_wa1_legacy_ah_config_reported_not_loaded
       description: A =.ah/config.toml= in the workspace is reported as unread and offered for import; its values never appear in resolved configuration.
       file: crates/ah-cli/tests/wa1_workspace_resolution_e2e.rs
-      status: passing 2026-10-11
+      status: passing 2026-10-12
       negative_control: After an explicit import the values resolve with the import's origin.
     - test_name: e2e_wa1_migration_reconciles_reference_families
       description: Real local database seeded with path-keyed tasks and sessions, integer-keyed sessions and string references (including an unresolvable path and an ambiguous name). Dry run reports every mapping and conflict and writes nothing; the real run preserves all task and session rows.
-      status: pending
+      file: crates/ah-cli/tests/wa1_workspace_migrate_e2e.rs
+      status: passing 2026-10-12
       vacuity_guard: Seed counts are asserted non-zero for each family.
+      negative_control: Rows whose references are unresolvable, ambiguous or in conflict get no identity in the real run, and a second run writes nothing.
+      falsifying_mutation: Writing a row's first mapped identity when its references disagree reports the conflicting session as mapped.
+    - test_name: test_workspace_id_high_water_mark_survives_the_catalog_rebuild
+      description: Migration =20261012000001_workspace_references= restores the =workspaces= id high-water mark that the rebuild in =20261011000001_workspace_catalog= reset, so an id deleted before the rebuild and still named by a DB workspace configuration key is never issued to a new workspace.
+      file: crates/ah-local-db/tests/workspace_catalog_migration.rs
+      status: passing 2026-10-12
+      vacuity_guard: After the rebuild alone, the next id is the deleted one.
+      falsifying_mutation: Removing the =sqlite_sequence= update from the new migration issues the deleted id again.
     - test_name: e2e_wa1_offline_enrollment_reconciles_on_registration
       description: Real server. Offline enrollment registers with its provisional ID. A second team registering the same ID is refused and told to use =--new=; a copy registering with the same team is the same workspace.
       file: crates/ah-cli/tests/wa1_workspace_catalog_e2e.rs
-      status: passing 2026-10-11
+      status: passing 2026-10-12
       vacuity_guard: Before registration the provisional ID is in no catalog, and every copy carries it.
       negative_control: The refused team's =ah workspace enroll --new= enrolls its copy under a new identity.
 
@@ -171,6 +208,8 @@
     - =crates/config-core/src/provenance.rs=: =Scope=, =Scope::trust_tier()= (returns =ah_config_types::policy_floor::ConfigScopeTier=); =crates/ah-cli/src/config.rs=: =load_config()= / =load_config_with_injected()=.
     - =crates/ah-rest-server/src/config.rs= (DB workspace merge, =workspace_key=); =crates/ah-rest-server/src/handlers/extras_defaults.rs= (the one production selector of the DB workspace scope).
     - =crates/ah-local-db/migrations/20260921000001_genesis.up.sql= and its PostgreSQL twin (=workspaces= with =UNIQUE(name)=, =tasks.workspace_path=, =sessions.workspace_path=, =sessions.workspace_id=).
+    - =crates/ah-local-db/src/workspace_references.rs= (=WorkspaceReferences=: the reference sites and their =workspace_uid=, session configuration scope) and migration =20261012000001_workspace_references=; =crates/ah-cli/src/workspace_migrate.rs= (=ah workspace migrate=: the pure =plan()= and the report).
+    - =crates/ah-cli/src/workspace_db_layer.rs= (client-side DB workspace layer: local database, user-named server, refusal of a checkout-named server, enrollment-record refresh) and =crates/ah-rest-server/src/workspace_events.rs= (workspace-deleted events); =DbLayerSelectors::for_session= and =resolve_database_configuration= in =crates/ah-rest-server/src/config.rs=.
     - The 2026-10-09 detection issue (a member repository's =.ah/= became the workspace root) is fixed; its issue file was removed with the fix.
 
 ** WA2: Materializer protocol, plain Git adapter and conformance suite
@@ -382,7 +421,7 @@
 
 *** Deliverables
     - [ ] One admission path that authorizes the resolved contract against current grants, policy, closure, credential release, placement and spending rights, and persists =ResolvedExecutionContract= before dispatch. A session the executor claims from the live cache before its durable row exists (the =cached_task_binding= fallback) launches under that persisted contract.
-    - [ ] Adapt manual CLI/REST/SDK creation, scheduled tasks, delegated agents and conversation dispatch. SDK sub-sessions resolve their =workspace= isolation and =launchSlot= against the task's =sub_session_launch= envelope inside the contract.
+    - [ ] Adapt manual CLI/REST/SDK creation, scheduled tasks, delegated agents and conversation dispatch. SDK sub-sessions resolve their =workspace= isolation and =launchSlot= against the task's =sub_session_launch= envelope inside the contract. Every adapted caller names the enrolled workspace (=CreateTaskRequest.workspace.id= today, a field of the contract after WA4), so its sessions record it and resolve its DB workspace layer; WA1 made the server honor the field but no caller sets it yet.
     - [ ] Adapt GW1's session operations, which admit through =create_sub_session= today; each =task_operations= row records the contract its session launched under.
     - [ ] Move conversation dispatch onto task creation (=RealAgentHandler= no longer launches agents directly), keeping message ordering, draft approval and outbound receipts.
     - [ ] Binding-level budget ledger with child accounting; an exhausted budget leaves unfinished obligations visible.

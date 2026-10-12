@@ -32,6 +32,7 @@ pub mod storage;
 pub mod two_factor;
 pub mod types;
 pub mod validation;
+pub mod vault_payload;
 
 /// Re-export key types for convenience
 pub use config::{CredentialsConfig, SelectionStrategy, UsageRefreshConfig};
@@ -93,6 +94,7 @@ pub use types::{
     Account, AccountStatus, AgentSoftware, HealthTelemetry, RateLimitInfo, UsageModelBreakdown,
     UsageRecord, VerifyResult, supports_usage_reset,
 };
+pub use vault_payload::{REGISTRY_VAULT_PAYLOAD_FORMAT, RegistryAccountMeta, RegistryVaultPayload};
 
 /// Test utilities for logging and fixtures
 pub mod test_utils {

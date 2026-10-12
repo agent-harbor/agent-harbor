@@ -35,7 +35,7 @@ describe('verify_extras_defaults_and_reload_round_trip', () => {
   it('reads a scope enabled set + effective union with a workspaceId selector', async () => {
     const body: ExtraDefaultsResponse = {
       scope: 'workspace',
-      workspaceId: 7,
+      workspaceId: 'ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6',
       enabled: [
         { name: 'figma-wireframing', state: 'enabled', options: { project: 'storefront' } },
         {
@@ -50,13 +50,17 @@ describe('verify_extras_defaults_and_reload_round_trip', () => {
     const fetchMock = vi.fn(async () => jsonResponse(body));
     const client = makeClient(fetchMock);
 
-    const response = await client.getExtraDefaults('workspace', { workspaceId: 7 });
+    const response = await client.getExtraDefaults('workspace', {
+      workspaceId: 'ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6',
+    });
 
     expect(response).toEqual(body);
     // A disabled entry is surfaced (never omitted) with its remediation.
     expect(response.enabled[1]?.state).toBe('disabled');
     const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe('http://localhost:8080/api/v1/extras/defaults?scope=workspace&workspaceId=7');
+    expect(url).toBe(
+      'http://localhost:8080/api/v1/extras/defaults?scope=workspace&workspaceId=ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6',
+    );
     expect((init as RequestInit).method).toBeUndefined();
   });
 

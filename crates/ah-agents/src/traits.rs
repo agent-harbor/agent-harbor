@@ -396,6 +396,7 @@ pub trait AgentExecutor: Send + Sync {
         {
             // Convert tokio command to std command and replace the current process image.
             use std::os::unix::process::CommandExt;
+            crate::launcher_lifecycle::die_with_launcher_across_exec(cmd.as_std_mut());
             let err = cmd
                 .as_std_mut()
                 .stdin(Stdio::inherit())

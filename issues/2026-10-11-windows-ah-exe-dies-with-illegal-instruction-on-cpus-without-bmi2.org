@@ -59,7 +59,30 @@
   - infra `services/garm-incus-runners.nix`, the `win-release` provider whose
     VM CPU model lacks BMI2
 
-* Cause and fix
+* Cause (corrected 2026-10-12)
+
+  The faulting code is ONNX Runtime, not whisper.cpp. The code around the
+  fault offset in the v0.6.0 `ah.exe` references
+  `onnxruntime::logging::LoggingManager::DefaultLogger`, `OrtValue::Get`,
+  `onnxruntime::TensorSeq::*` and source paths under
+  `D:\a\ort-artifacts\ort-artifacts\onnxruntime\` -- the prebuilt static
+  ONNX Runtime that `ort-sys` downloads by default (pyke's ort-artifacts
+  builds), evidently compiled with AVX2/BMI2. ONNX Runtime registers its
+  kernels in static initializers, so the fault happens before `main`, which is
+  why even `--version` dies.
+
+  It reaches `ah.exe` twice: `fastembed` through ah-cli's default
+  `embeddings` feature (`ah-semantic-index`), and `ort` through the voice
+  feature's `neural-vad-onnx` (`ah-voice`).
+
+  The ggml change below (13d0083cb3, in v0.6.8) was based on an attribution
+  that was never proved, and v0.6.8 failed the same way: release run
+  38148718163 attempt 2, job 114661440798, "Verify Windows ah.exe serves the
+  embedded WebUI" -- server exited with no output and no log. The ggml
+  switches are still correct to keep (they make whisper.cpp portable), but
+  they did not fix this.
+
+* Earlier, incomplete fix (ggml)
 
   The faulting function is MSVC STL `unordered_map` rehashing (its data
   reference is the STL message "invalid hash bucket count"), compiled with

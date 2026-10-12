@@ -5,6 +5,7 @@
 import { RouteSectionProps } from '@solidjs/router';
 
 import { Navbar } from '../components/layout/Navbar';
+import { AgentQuestionInbox } from '../components/common/AgentQuestionInbox';
 import { Footer } from '../components/layout/Footer';
 import { HostedAuthGate } from '../components/platform/HostedAuthGate';
 
@@ -12,7 +13,7 @@ export default function AppLayout(props: RouteSectionProps) {
   return (
     <HostedAuthGate>
       <div class="flex h-screen flex-col bg-surface-page">
-        <Navbar />
+        <Navbar inputRequired={<AgentQuestionInbox />} />
         <main id="main" class="flex-1 overflow-hidden">
           {props.children}
         </main>

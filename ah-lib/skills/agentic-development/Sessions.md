@@ -123,6 +123,10 @@ the next one.
 | Fork it               | [Forking and Fan-Out](Forking-And-Fan-Out.md)                                                                                 |
 | Interrupt it          | `ah session stop <id>`                                                                                                        |
 
+`<id>` may be a unique prefix, such as the eight characters the WebUI shows, or
+`<short-parent>.<reviewer>` for a child; an ambiguous prefix fails and lists the
+candidates ([session id prefixes](../../../specs/CLI/session.md#session-id-prefixes)).
+
 Prefer `ah session report` over logs: the report is written for a reader, logs for
 a debugger ([Observing Runs](Observing-Runs.md)).
 

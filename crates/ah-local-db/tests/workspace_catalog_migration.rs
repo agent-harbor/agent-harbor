@@ -29,19 +29,21 @@ use std::path::Path;
 use test_log::TestLog;
 
 const CATALOG_VERSION: i64 = 20261011000001;
+const REFERENCES_VERSION: i64 = 20261012000001;
 
-/// The embedded migration set as it was before the catalog migration.
-fn before_catalog() -> Migrator {
+/// The embedded migration set up to, and excluding, `version`.
+fn migrations_before(version: i64) -> Migrator {
     Migrator {
         migrations: Cow::Owned(
-            SQLITE_MIGRATOR
-                .iter()
-                .filter(|m| m.version < CATALOG_VERSION)
-                .cloned()
-                .collect(),
+            SQLITE_MIGRATOR.iter().filter(|m| m.version < version).cloned().collect(),
         ),
         ..Migrator::DEFAULT
     }
+}
+
+/// The embedded migration set as it was before the catalog migration.
+fn before_catalog() -> Migrator {
+    migrations_before(CATALOG_VERSION)
 }
 
 async fn connect(path: &Path) -> SqliteConnection {
@@ -219,5 +221,81 @@ async fn test_workspace_catalog_migration_keeps_a_populated_database() {
         .expect("insert")
         .get(0);
     assert!(next > 9, "new ids continue after the kept ones, got {next}");
+    connection.close().await.expect("close");
+}
+
+/// The id a new workspace would get, probed inside a transaction that is
+/// rolled back (`sqlite_sequence` is transactional), so the probe consumes
+/// nothing.
+async fn probe_next_id(connection: &mut SqliteConnection) -> i64 {
+    let mut tx = connection.begin().await.expect("begin probe");
+    let next: i64 = sqlx::query("INSERT INTO workspaces (name) VALUES ('probe') RETURNING id")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("probe insert")
+        .get(0);
+    tx.rollback().await.expect("roll back probe");
+    next
+}
+
+/// Migration `20261012000001_workspace_references` restores the workspaces id
+/// high-water mark that the catalog rebuild reset, so an id deleted before the
+/// rebuild and still named somewhere — here a legacy DB-workspace
+/// configuration fragment keyed by the integer id — is never issued to a new
+/// workspace.
+///
+/// Vacuity guard: on the database as the catalog rebuild left it, the next id
+/// *is* the deleted one; the repair is what moves it past.
+#[tokio::test]
+async fn test_workspace_id_high_water_mark_survives_the_catalog_rebuild() {
+    let mut log = TestLog::new("workspace-id-high-water-mark");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("daemon.sqlite");
+
+    let mut connection = connect(&path).await;
+    run_sqlite_migrations(&mut connection, &before_catalog())
+        .await
+        .expect("apply the migrations before the catalog");
+    for statement in [
+        "INSERT INTO workspaces (id, name) VALUES (1, 'alpha')",
+        "INSERT INTO workspaces (id, name) VALUES (3, 'gamma')",
+        "INSERT INTO workspaces (id, name) VALUES (7, 'deleted-later')",
+        "DELETE FROM workspaces WHERE id = 7",
+        "INSERT INTO config_fragments (org_id, scope, scope_key, fragment_name, updated_at) \
+         VALUES ('00000000-0000-0000-0000-000000000000', 'workspace', '7', 'extras', 'now')",
+    ] {
+        sqlx::query(statement).execute(&mut connection).await.expect(statement);
+    }
+    let seq_before: i64 =
+        sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name = 'workspaces'")
+            .fetch_one(&mut connection)
+            .await
+            .expect("sequence before");
+    assert_eq!(seq_before, 7, "vacuity: id 7 was issued and deleted");
+    connection.close().await.expect("close");
+
+    let mut connection = connect(&path).await;
+    run_sqlite_migrations(&mut connection, &migrations_before(REFERENCES_VERSION))
+        .await
+        .expect("apply the catalog rebuild");
+    let after_rebuild = probe_next_id(&mut connection).await;
+    log.record(format!("next id after the rebuild alone: {after_rebuild}"));
+    assert_eq!(
+        after_rebuild, 4,
+        "vacuity: the catalog rebuild reset the high-water mark to the largest surviving id"
+    );
+    connection.close().await.expect("close");
+
+    let mut connection = connect(&path).await;
+    run_sqlite_migrations(&mut connection, &SQLITE_MIGRATOR)
+        .await
+        .expect("apply the references migration");
+    let repaired = probe_next_id(&mut connection).await;
+    log.record(format!("next id after the repair: {repaired}"));
+    assert!(
+        repaired > 7,
+        "id 7 is still named by a configuration fragment and must not be issued again \
+         (got {repaired})"
+    );
     connection.close().await.expect("close");
 }

@@ -424,7 +424,7 @@ export interface ApiClient {
    */
   readonly getExtraDefaults: (
     scope: ExtraOptionsScope,
-    options?: { workspaceId?: number; repoId?: number },
+    options?: { workspaceId?: string; repoId?: number },
   ) => Effect.Effect<ExtraDefaultsResponse, Error>;
 
   /**
@@ -719,7 +719,7 @@ export function createApiClientService(client: RestApiClient) {
 
     getExtraDefaults: (
       scope: ExtraOptionsScope,
-      options?: { workspaceId?: number; repoId?: number },
+      options?: { workspaceId?: string; repoId?: number },
     ) =>
       Effect.tryPromise({
         try: () => client.getExtraDefaults(scope, options),

@@ -10,7 +10,10 @@
 //! 2. loads the bearer token `ah login` stored in the
 //!    [`SessionStore`](crate::login::session::SessionStore) for that server;
 //! 3. opens the local [`ah_vault::Vault`] (unlocking it when a pull/verify needs
-//!    plaintext), and runs the requested push/pull/status/dry-run pass.
+//!    plaintext), and runs the requested push/pull/status/dry-run pass;
+//! 4. bridges the credential registry: a push first seals registry accounts
+//!    that have no up-to-date object, and a pull writes the pulled accounts back
+//!    into the registry (see [`crate::credentials::vault_bridge`]).
 //!
 //! The vault stays a pure blind-relay client: it only moves opaque ciphertext
 //! and decrypts locally under the unlocked UMK, so the platform never sees
@@ -26,6 +29,7 @@ use serde_json::json;
 use std::io::Write;
 
 use crate::config::ConfigResult;
+use crate::credentials::vault_bridge;
 use crate::login::session::SessionStore;
 
 /// Parsed `ah credentials sync` arguments.
@@ -45,6 +49,8 @@ pub struct SyncArgs {
     pub passphrase: Option<String>,
     /// Emit JSON.
     pub json: bool,
+    /// Also seal rotating OAuth credentials that were never opted into sync.
+    pub include_rotating: bool,
 }
 
 impl SyncArgs {
@@ -78,53 +84,142 @@ pub async fn run_sync_command(
         );
     }
 
-    // Resolve the platform server + the bearer token stored by `ah login`.
-    let server = crate::login::resolve_server(args.server.as_deref(), config)?;
-    let session_path = SessionStore::path_in(&credentials_dir);
-    let store = SessionStore::load(&session_path)?;
-    let entry = store.get(&server).ok_or_else(|| {
-        anyhow::anyhow!("no platform session for {server}; run `ah login --server {server}` first")
-    })?;
-
-    let transport = VaultSyncTransport::from_url(&server, entry.access_token.clone())
-        .with_context(|| format!("invalid platform server url: {server}"))?;
+    // Resolve the sync target. A `[servers.<name>]` catalog entry wins: an OSS
+    // `api_key` entry authenticates with `Authorization: ApiKey <key>` (no
+    // `ah login` session needed); otherwise fall back to the platform JWT that
+    // `ah login` stored in the SessionStore.
+    let (server, api_key) = resolve_sync_target(args.server.as_deref(), config)?;
+    let transport = match &api_key {
+        Some(key) => VaultSyncTransport::from_url_api_key(&server, key.clone())
+            .with_context(|| format!("invalid server url: {server}"))?,
+        None => {
+            let session_path = SessionStore::path_in(&credentials_dir);
+            let store = SessionStore::load(&session_path)?;
+            let entry = store.get(&server).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no session for {server}; run `ah login --server {server}` first, or \
+                     register an OSS server with `ah servers add <name> <url> --api-key <key>`"
+                )
+            })?;
+            VaultSyncTransport::from_url(&server, entry.access_token.clone())
+                .with_context(|| format!("invalid platform server url: {server}"))?
+        }
+    };
     let client = VaultSyncClient::new(transport);
 
     // --status: read-only report against the current local/remote versions.
     if args.status {
         let report = client.dry_run(&vault, SyncDirection::Both).await?;
-        return print_report(&report, &server, args.json, "status");
+        return print_report(&report, None, &server, args.json, "status");
     }
 
     // --dry-run: preview the actions in the requested direction.
     if args.dry_run {
         let report = client.dry_run(&vault, args.direction()).await?;
-        return print_report(&report, &server, args.json, "dry-run");
+        return print_report(&report, None, &server, args.json, "dry-run");
     }
 
-    // A real sync that pulls needs an unlocked vault so installed objects can be
-    // decrypted/verified. Unlock opportunistically; a push-only pass over
-    // already-sealed objects does not require plaintext, so unlock failures there
-    // are non-fatal.
+    // A real sync needs an unlocked vault on both sides of the registry bridge:
+    // a push first reconciles the credential registry into the vault (sealing
+    // anything minted/refreshed since the last seal — that needs the UMK), and a
+    // pull decrypts/verifies installed objects and materializes them back into
+    // the registry. A pull cannot proceed without plaintext; a push can still
+    // upload already-sealed objects, so there an unavailable passphrase only
+    // skips the reconcile (with a warning) instead of failing.
     let direction = args.direction();
-    let needs_plaintext = matches!(direction, SyncDirection::Pull | SyncDirection::Both);
-    if needs_plaintext || args.passphrase.is_some() {
-        match resolve_vault_passphrase(args.passphrase.clone()) {
-            Ok(pass) => {
-                vault.unlock(&pass).context("unlock vault for sync")?;
-            }
-            Err(e) if needs_plaintext => {
-                return Err(e).context("a passphrase is required to pull + verify objects");
-            }
-            Err(_) => {}
+    let pulls = matches!(direction, SyncDirection::Pull | SyncDirection::Both);
+    let pushes = matches!(direction, SyncDirection::Push | SyncDirection::Both);
+    let passphrase = if pulls {
+        Some(
+            resolve_vault_passphrase(args.passphrase.clone())
+                .context("a passphrase is required to pull + verify objects")?,
+        )
+    } else {
+        vault_bridge::resolve_optional_vault_passphrase(args.passphrase.clone())?
+    };
+    if let Some(pass) = &passphrase {
+        vault.unlock(pass).context("unlock vault for sync")?;
+    }
+
+    let mut bridge = vault_bridge::BridgeReport::default();
+    if pushes {
+        if vault.is_unlocked() {
+            bridge = vault_bridge::reconcile_registry_into_vault(
+                &mut vault,
+                credentials_config,
+                passphrase.as_deref(),
+                args.include_rotating,
+            )
+            .await
+            .context("seal registry credentials into the vault before pushing")?;
+        } else {
+            bridge.warnings.push(
+                "vault is locked, so credentials added or refreshed since they were last sealed \
+                 were not sealed; pass --passphrase or set AH_VAULT_PASSPHRASE to include them"
+                    .to_string(),
+            );
         }
     }
 
+    // What every personal agent-login object decrypted to before this pass —
+    // lets materialization tell an untouched local entry from a locally changed
+    // one. Taken after the reconcile, so the snapshot is the state being synced.
+    let previous = if pulls && vault.is_unlocked() {
+        vault_bridge::snapshot_registry_objects(&mut vault)?
+    } else {
+        Default::default()
+    };
+
     let report = client.sync_once(&mut vault, direction).await?;
-    print_report(&report, &server, args.json, "sync")
+
+    if pulls && vault.is_unlocked() {
+        let materialized = vault_bridge::materialize_into_registry(
+            &mut vault,
+            credentials_config,
+            &report.pulled,
+            &previous,
+            passphrase.as_deref(),
+        )
+        .await
+        .context("materialize pulled credentials into the registry")?;
+        bridge.materialized = materialized.materialized;
+        bridge.kept_local = materialized.kept_local;
+        bridge.skipped.extend(materialized.skipped);
+        bridge.warnings.extend(materialized.warnings);
+        bridge.unchanged.extend(materialized.unchanged);
+    }
+    vault.lock();
+
+    print_report(&report, Some(&bridge), &server, args.json, "sync")
 }
 
 /// Resolve the vault passphrase: explicit flag → `AH_VAULT_PASSPHRASE` → prompt.
+/// Resolve the sync target to `(base_url, api_key)`.
+///
+/// A `[servers.<name>]` catalog entry (written by `ah servers add`) takes
+/// precedence: an `api_key` entry returns its key so the transport uses the OSS
+/// `Authorization: ApiKey <key>` scheme; an `oauth2`/`header` entry returns its
+/// URL with no key (the SessionStore JWT path). A raw URL or an unknown name
+/// falls through to [`crate::login::resolve_server`].
+fn resolve_sync_target(
+    server_arg: Option<&str>,
+    config: &ConfigResult,
+) -> Result<(String, Option<String>)> {
+    use ah_config_types::server::ServerAuthMode;
+    if let Some(name) = server_arg {
+        let catalog = crate::server_catalog::load_catalog(&config.paths.user).unwrap_or_default();
+        if let Some(entry) = catalog.get(name) {
+            let api_key = match entry.auth_mode {
+                ServerAuthMode::ApiKey => entry.api_key.clone(),
+                _ => None,
+            };
+            return Ok((entry.url.clone(), api_key));
+        }
+    }
+    let url = crate::login::resolve_server(server_arg, config)?;
+    Ok((url, None))
+}
+
 fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
     if let Some(p) = provided {
         return Ok(p);
@@ -145,20 +240,28 @@ fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
     Ok(pass)
 }
 
-/// Print a [`SyncReport`] as human text or JSON.
-fn print_report(report: &SyncReport, server: &str, json: bool, action: &str) -> Result<()> {
+/// Print a [`SyncReport`] (plus the registry-bridge summary, when a real sync
+/// ran) as human text or JSON.
+fn print_report(
+    report: &SyncReport,
+    bridge: Option<&vault_bridge::BridgeReport>,
+    server: &str,
+    json: bool,
+    action: &str,
+) -> Result<()> {
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "action": action,
-                "server": server,
-                "pushed": report.pushed,
-                "pulled": report.pulled,
-                "conflicts": report.conflicts,
-                "unchanged": report.unchanged,
-            }))?
-        );
+        let mut value = json!({
+            "action": action,
+            "server": server,
+            "pushed": report.pushed,
+            "pulled": report.pulled,
+            "conflicts": report.conflicts,
+            "unchanged": report.unchanged,
+        });
+        if let Some(bridge) = bridge {
+            value["registry"] = serde_json::to_value(bridge)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         println!("{action} against {server}:");
         println!(
@@ -173,6 +276,23 @@ fn print_report(report: &SyncReport, server: &str, json: bool, action: &str) -> 
                 "  conflicts resolved (last-writer-wins): {}",
                 report.conflicts.join(", ")
             );
+        }
+        if let Some(bridge) = bridge {
+            for (label, items) in [
+                ("sealed from registry", &bridge.sealed),
+                ("added to registry", &bridge.materialized),
+                ("kept newer local entry", &bridge.kept_local),
+            ] {
+                if !items.is_empty() {
+                    println!("  {label}: {}", items.join(", "));
+                }
+            }
+            for skipped in &bridge.skipped {
+                eprintln!("  skipped {skipped}");
+            }
+            for warning in &bridge.warnings {
+                eprintln!("  warning: {warning}");
+            }
         }
     }
     Ok(())

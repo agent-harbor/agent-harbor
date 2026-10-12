@@ -197,6 +197,11 @@ impl ReportFixture {
             .env("AH_DAEMON_DB_PATH", &self.database)
             .env("AH_TENANT_ID", ORG)
             .env_remove("AH_SESSION_ID")
+            // "No server" must be guaranteed, not inherited: a developer's or a
+            // runner's ambient target would make a no-server cell talk to it.
+            .env_remove("AH_REMOTE_SERVER")
+            .env_remove("AH_API_BASE_URL")
+            .env_remove("AH_REST_BASE_URL")
             .arg("--config")
             .arg(&self.config)
             .stdin(Stdio::null());
@@ -1300,4 +1305,397 @@ async fn test_session_report_needs_no_run_id_special_case() {
             "{reviewer} must record the run as its parent: {child}"
         );
     }
+}
+
+/// A session id prefix — the eight characters the WebUI task feed shows — is
+/// accepted wherever a session id is (`specs/CLI/session.md` § "Session id
+/// prefixes"), through the real `ah` binary:
+///
+///   * `ah session report <prefix>` resolves from the report store alone, with
+///     no server or daemon reachable;
+///   * `ah session show <prefix>` and `<prefix>.<reviewer>` resolve through the
+///     REST target's session list, against the product's own server;
+///   * an ambiguous prefix fails naming the candidates, and an unmatched one
+///     keeps the command's ordinary not-found error;
+///   * `ah agent monitor --session <prefix>` resolves inside the organization.
+///
+/// @tag agent-notification-channel
+/// @tag integration
+/// @spec specs/CLI/session.md
+// Multi-threaded for the same reason as
+// `test_session_report_needs_no_run_id_special_case`: the in-process server
+// must keep being polled while the thread blocks on `Command::output()`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_a_session_id_prefix_resolves_like_a_git_sha() {
+    let mut fixture = ReportFixture::new("session-id-prefix").await;
+    let run_id = "a7342e21-62c3-45fc-9459-c1ae60dcfe47";
+    let short = &run_id[..8];
+    let reviewers = ["corner-cases".to_string()];
+    let sessions = RunSessions::with_database_path(&fixture.database, run_id)
+        .await
+        .expect("open the fixture's session database");
+    sessions
+        .register_run(
+            "Codebase review\nTracked files: 1",
+            &fixture.path("caller-repo"),
+            ah_domain_types::AgentSoftware::Claude,
+            &reviewers,
+        )
+        .await;
+    sessions
+        .register_reviewer(
+            &reviewers[0],
+            &fixture.path("workspaces/corner-cases"),
+            None,
+            ah_domain_types::AgentSoftware::Claude,
+        )
+        .await;
+    start_report(
+        &fixture.reports(),
+        run_id,
+        "review",
+        "reviewers",
+        &reviewers,
+        &BTreeMap::new(),
+        &[],
+    )
+    .expect("start the run's report");
+
+    // 1. The report store alone: no server, no daemon in this AH_HOME.
+    let report = stdout_of(&fixture.report(&[short]));
+    assert!(
+        report.starts_with(&format!("review {run_id} running")),
+        "{report}"
+    );
+
+    // 2. Through the REST target's session list, parent and child.
+    let server = serve(&fixture.database, fixture.path("recordings")).await;
+    let child_id = ah_cli::run_sessions::reviewer_child_session_id(run_id, &reviewers[0]);
+    for (argument, expected) in [
+        (short.to_string(), run_id.to_string()),
+        (format!("{short}.corner-cases"), child_id.clone()),
+        (format!("{}.corner", &run_id[..13]), child_id.clone()),
+    ] {
+        let mut command = fixture.command();
+        command.env("AH_API_BASE_URL", &server.base_url);
+        command.args(["--json", "session", "show", &argument]);
+        let output = command.output().expect("run ah session show --json");
+        fixture.log.record(format!(
+            "ah session show {argument} -> {:?}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        let shown: serde_json::Value =
+            serde_json::from_str(&stdout_of(&output)).expect("session show json");
+        assert_eq!(
+            shown["id"].as_str(),
+            Some(expected.as_str()),
+            "{argument}: {shown}"
+        );
+    }
+
+    // 3. Ambiguous: a second report sharing the first six characters.
+    let sibling = "a7342e99-0000-4000-8000-000000000000";
+    start_report(
+        &fixture.reports(),
+        sibling,
+        "review",
+        "reviewers",
+        &[],
+        &BTreeMap::new(),
+        &[],
+    )
+    .expect("start the sibling's report");
+    let ambiguous = fixture.report(&["a7342e"]);
+    assert!(!ambiguous.status.success());
+    let stderr = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(
+        stderr.contains("ambiguous") && stderr.contains(run_id) && stderr.contains(sibling),
+        "stderr: {stderr}"
+    );
+    // The longer prefix is unique again.
+    assert!(fixture.report(&[short]).status.success());
+
+    // 4. No match keeps the ordinary not-found error.
+    let missing = fixture.report(&["ffffffff"]);
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("no report for `ffffffff`"),
+        "stderr: {stderr}"
+    );
+
+    // 5. `ah agent monitor --session <prefix>`: an ended session drains and
+    //    exits 0, which it can only do once the prefix resolved.
+    let ended = "5e551011-0000-4000-8000-000000000001";
+    fixture.record_session(ended, "completed").await;
+    let monitored = fixture.monitor(&["--session", &ended[..8]]);
+    assert!(
+        monitored.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&monitored.stderr)
+    );
+}
+
+/// Resolution never makes a command worse than it was before prefixes
+/// existed, even when the configured server is unreachable
+/// (`specs/CLI/session.md` § "Session id prefixes"):
+///
+///   * `ah session report <prefix>` resolves from the report store without
+///     consulting the (dead) remote at all;
+///   * an unmatched `report` id keeps its ordinary not-found error;
+///   * `ah session show <prefix>` against the dead remote fails the way the
+///     command always did — on its own request, naming the id as given — not
+///     with a resolution error.
+///
+/// The "server" is a port that was bound and released, so connecting is
+/// refused at once rather than timing out.
+///
+/// @tag agent-notification-channel
+/// @tag integration
+/// @spec specs/CLI/session.md
+#[tokio::test]
+async fn test_an_unreachable_server_leaves_session_commands_as_they_were() {
+    let mut fixture = ReportFixture::new("session-id-prefix-dead-server").await;
+    let dead = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a port");
+        format!("http://{}", listener.local_addr().expect("local addr"))
+    };
+    let run_id = "c0ffee21-62c3-45fc-9459-c1ae60dcfe47";
+    start_report(
+        &fixture.reports(),
+        run_id,
+        "review",
+        "reviewers",
+        &[],
+        &BTreeMap::new(),
+        &[],
+    )
+    .expect("start the run's report");
+
+    let report = |fixture: &mut ReportFixture, id: &str| {
+        let mut command = fixture.command();
+        command.env("AH_API_BASE_URL", &dead);
+        command.args(["session", "report", id]);
+        let output = command.output().expect("run ah session report");
+        fixture.log.record(format!(
+            "ah session report {id} (dead server) -> {:?}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        ));
+        output
+    };
+
+    let resolved = stdout_of(&report(&mut fixture, "C0FFEE21"));
+    assert!(
+        resolved.starts_with(&format!("review {run_id}")),
+        "{resolved}"
+    );
+
+    let missing = report(&mut fixture, "ffffffff");
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("no report for `ffffffff`"),
+        "stderr: {stderr}"
+    );
+
+    let mut command = fixture.command();
+    command.env("AH_API_BASE_URL", &dead);
+    command.args(["session", "show", "c0ffee21"]);
+    let shown = command.output().expect("run ah session show");
+    let stderr = String::from_utf8_lossy(&shown.stderr);
+    fixture.log.record(format!("ah session show c0ffee21 (dead server): {stderr}"));
+    assert!(!shown.status.success());
+    assert!(
+        !stderr.contains("prefix") && !stderr.contains(run_id),
+        "the command must fail on its own request for the id as given: {stderr}"
+    );
+}
+
+/// Exercises the CLI registrar and terminal publisher against a real database
+/// and HTTP server; no agent is needed to reproduce the lost task transition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(ah_session_environment)]
+async fn test_cli_launch_terminal_task_status() {
+    use ah_cli::run_sessions::LaunchRunDescriptor;
+    let mut fixture = ReportFixture::new("cli-terminal-task-status").await;
+    let workspace = fixture.path("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let _environment = EnvironmentUnderTest::new(&fixture.database, None);
+    let _launch_environment = EnvironmentUnderTest(
+        ["AH_HOME", "AH_DETACHED_SESSION_ID"]
+            .into_iter()
+            .map(|name| (name, std::env::var(name).ok()))
+            .collect(),
+    );
+    std::env::set_var("AH_HOME", &fixture.ah_home);
+    let server = serve(&fixture.database, fixture.path("recordings")).await;
+    for (result, stopped, expected) in [
+        (Ok(()), false, "completed"),
+        (Err(anyhow::anyhow!("agent failed")), false, "failed"),
+        // The existing REST model maps a stopped session to a failed task.
+        (
+            Err(anyhow::anyhow!("interrupted by operator")),
+            true,
+            "failed",
+        ),
+    ] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let sessions = RunSessions::with_database_path(&fixture.database, &id).await.unwrap();
+        sessions
+            .register_launch(&LaunchRunDescriptor {
+                unit: "codex",
+                role: "detached-launch",
+                worker_noun: "workers",
+                prompt: "terminal status regression".into(),
+                workspace_path: &workspace,
+                workspace_provider: None,
+                agent: None,
+                workers: &[],
+            })
+            .await;
+        std::env::set_var("AH_DETACHED_SESSION_ID", &id);
+        if stopped {
+            reqwest::Client::new()
+                .post(format!("{}/api/v1/sessions/{id}/stop", server.base_url))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        ah_cli::detach::DetachedChildSettlement::for_this_process("codex", None)
+            .await
+            .unwrap()
+            .settle(&result)
+            .await;
+        let response = reqwest::Client::new()
+            .get(format!("{}/api/v1/tasks/{id}", server.base_url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        fixture.log.record(format!("{id}: {response}"));
+        assert_eq!(response["status"], expected);
+        let stored: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?")
+            .bind(&id)
+            .fetch_one(fixture.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            stored, expected,
+            "filters must see the same terminal status"
+        );
+        if stopped {
+            let status: String = sqlx::query_scalar("SELECT status FROM sessions WHERE id = ?")
+                .bind(&id)
+                .fetch_one(fixture.store.pool())
+                .await
+                .unwrap();
+            assert_eq!(
+                status, "stopped",
+                "terminal publication must preserve the operator's stop"
+            );
+        }
+    }
+}
+
+/// The real CLI registrar must capture member repositories even when the
+/// workspace root is not itself a repository. No agent or Git behavior is mocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_cli_launch_terminal_task_status_and_git_boundaries() {
+    use ah_cli::run_sessions::LaunchRunDescriptor;
+    let mut fixture = ReportFixture::new("cli-git-boundaries").await;
+    let workspace = fixture.path("workspace");
+    let member = workspace.join("member");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(member.join("tracked.txt"), "base\n").unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "tracked.txt"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    ] {
+        let output = Command::new("git").arg("-C").arg(&member).args(&args).output().unwrap();
+        fixture.log.record(format!("git {args:?}: {output:?}"));
+        assert!(output.status.success());
+    }
+    std::fs::write(
+        member.join("preexisting.txt"),
+        "already untracked before launch\n",
+    )
+    .unwrap();
+    std::fs::write(member.join("tracked.txt"), "staged before launch\n").unwrap();
+    let staged = Command::new("git")
+        .arg("-C")
+        .arg(&member)
+        .args(["add", "tracked.txt"])
+        .output()
+        .unwrap();
+    fixture.log.record(format!("stage initial change: {staged:?}"));
+    assert!(staged.status.success());
+    std::fs::write(member.join("tracked.txt"), "unstaged before launch\n").unwrap();
+    let original_index = std::fs::read(member.join(".git/index")).unwrap();
+    let server = serve(&fixture.database, fixture.path("recordings")).await;
+    let descriptor = LaunchRunDescriptor {
+        unit: "codex",
+        role: "detached-launch",
+        worker_noun: "workers",
+        prompt: "member diff regression".into(),
+        workspace_path: &workspace,
+        workspace_provider: None,
+        agent: None,
+        workers: &[],
+    };
+    let first_id = uuid::Uuid::new_v4().to_string();
+    let first = RunSessions::with_database_path(&fixture.database, &first_id).await.unwrap();
+    first.register_launch(&descriptor).await;
+    std::fs::write(member.join("first.txt"), "first session\n").unwrap();
+    // Detached launches register twice: the second registration must not reset
+    // the start point to the changes already made by this session.
+    first.register_launch(&descriptor).await;
+    first.finish_run(TerminalOutcome::Succeeded, true).await;
+
+    let second_id = uuid::Uuid::new_v4().to_string();
+    let second = RunSessions::with_database_path(&fixture.database, &second_id).await.unwrap();
+    second.register_launch(&descriptor).await;
+    std::fs::write(member.join("second.txt"), "second session\n").unwrap();
+    second.finish_run(TerminalOutcome::Succeeded, true).await;
+    let http = reqwest::Client::new();
+    for (id, expected) in [
+        (&first_id, "member/first.txt"),
+        (&second_id, "member/second.txt"),
+    ] {
+        let response = http
+            .get(format!("{}/api/v1/sessions/{id}/files", server.base_url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        fixture.log.record(format!("files {id}: {response}"));
+        assert_eq!(response["total"], 1);
+        assert_eq!(response["items"][0]["path"], expected);
+    }
+    assert_eq!(
+        std::fs::read(member.join(".git/index")).unwrap(),
+        original_index,
+        "inspection must preserve the user's staged/unstaged split"
+    );
 }

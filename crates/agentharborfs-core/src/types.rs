@@ -34,6 +34,26 @@ fn validate_canonical_lower_hex(
     Ok(())
 }
 
+/// 64 bits no other call, in this process or any other, returns: a BLAKE3
+/// hash of the process id, the current time in nanoseconds, a per-process
+/// counter, the thread and a stack address. Not cryptographic, and not
+/// meant to be: callers that must never collide (blob names) still create
+/// with `create_new` and retry.
+pub(crate) fn unique_random_u64() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let local = 0u8;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&nanos.to_le_bytes());
+    hasher.update(&COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    hasher.update(format!("{:?}", std::thread::current().id()).as_bytes());
+    hasher.update(&(std::ptr::addr_of!(local) as usize).to_le_bytes());
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+    u64::from_le_bytes(out)
+}
+
 /// Opaque snapshot identifier (ULID-like)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SnapshotId(pub [u8; 16]);
@@ -185,14 +205,12 @@ impl SnapshotId {
     fn generate_ulid() -> [u8; 16] {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
 
-        // Simple ULID-like generation: timestamp + random bytes
+        // ULID-like: a millisecond timestamp (so ids sort by creation time)
+        // and 64 unpredictable bits, so ids never repeat across processes
+        // and restarts (AgentHarborFS-Persistence.md § Identifiers).
         let mut bytes = [0u8; 16];
         bytes[0..8].copy_from_slice(&now.to_be_bytes());
-        // For simplicity, use a counter for the remaining bytes
-        // In production, this should use proper randomness
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-        bytes[8..16].copy_from_slice(&count.to_be_bytes());
+        bytes[8..16].copy_from_slice(&unique_random_u64().to_be_bytes());
         bytes
     }
 }
@@ -241,16 +259,15 @@ impl BranchId {
     }
 
     fn generate_id() -> u64 {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-
-        // Simple ID generation: timestamp in high bits + counter in low bits
-        // For simplicity, use a counter for uniqueness
-        // In production, this should use proper randomness
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-
-        // Combine timestamp (upper 32 bits) with counter (lower 32 bits)
-        ((now & 0xFFFFFFFF) << 32) | (count & 0xFFFFFFFF)
+        // Unpredictable, so ids never repeat across processes and restarts
+        // (AgentHarborFS-Persistence.md § Identifiers); never the default
+        // branch's 0.
+        loop {
+            let id = unique_random_u64();
+            if id != Self::DEFAULT.0 {
+                return id;
+            }
+        }
     }
 
     /// Special default branch ID for the initial branch

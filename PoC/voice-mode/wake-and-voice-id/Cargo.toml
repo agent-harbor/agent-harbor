@@ -1,0 +1,21 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "wakeid"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sherpa-onnx = { version = "1.13.2", default-features = false, features = [
+  "shared",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+debug = false
+
+# Standalone: PoC/ is excluded from the agent-harbor workspace.
+[workspace]

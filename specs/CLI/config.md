@@ -25,7 +25,9 @@ OPTIONS
   --explain                    Explain where configuration comes from: the
                                workspace configuration source (kind, origin,
                                repository, revision, path, trust), every layer's
-                               location and load outcome, unread legacy
+                               location and load outcome (the DB workspace
+                               layer's: this machine's database or the
+                               server it came from, and its fragments), unread legacy
                                .ah/config.toml files, and with KEY the layer
                                that set it
   --explain-security           Report every security-critical key's requested
