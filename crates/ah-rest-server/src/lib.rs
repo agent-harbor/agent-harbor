@@ -94,6 +94,7 @@ pub mod server;
 pub mod service_activator;
 pub mod services;
 pub mod session_delivery;
+pub mod session_git;
 pub(crate) mod session_status_mirror;
 pub mod share_metering;
 pub mod slack_inbound;

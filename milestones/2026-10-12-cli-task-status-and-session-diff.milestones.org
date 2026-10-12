@@ -1,0 +1,123 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: CLI Task Status and Session Git Inspection
+
+* Document
+  :PROPERTIES:
+  :next_steps: Hand the committed fix to adversarial review; wire the integration targets into PR CI. Do not push from this fix session.
+  :last_updated: 2026-10-12
+  :executive_summary: All four minimized regressions failed at 65cd9e60a; the fixed focused suite passed 72 tests. All four regressions failed again with the production fix reverted. Explicit Clippy and changed-file hooks passed.
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Persist CLI task outcomes and inspect each session's changes across its workspace repositories.
+  :related_specs: [[file:../specs/REST-Service/API.md][REST API]], [[file:../specs/CLI/session.md][Session CLI]], [[file:../specs/Workspaces.md][Workspaces]], [[file:../specs/Workspace-Repositories.md][Workspace repositories]], [[file:../specs/WebUI-PRD.md][WebUI PRD]]
+  :END:
+  REST requires a session diff between its starting and ending snapshots,
+  using the current head only while the session is running. Git fallback
+  inspection must preserve that boundary across commits and subsequent runs.
+
+* Milestones
+
+** M1: Reconcile CLI tasks and anchor Git session inspection
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] Reconcile terminal CLI sessions into stored task status using the executor's rule and live-loop guard.
+    - [X] Project terminal sessions from a stored pending task.
+    - [X] Capture per-repository launch HEADs and immutable start/end trees in the session workspace.
+    - [X] Exclude nested repository boundaries from parent-repository staging.
+    - [X] Preserve prior dirty files, the user's index, duplicate registration, and terminal inspection.
+    - [X] Close the two reported issue files after verification.
+
+*** Verification
+    - test_name: pending_task_projects_terminal_sessions_without_finishing_live_loop
+      description: Pending task outcomes and the live-loop guard.
+      status: passing
+    - test_name: test_cli_launch_terminal_task_status
+      description: Real CLI registration and child terminal publication, REST stop, task GET, and stored task status.
+      status: passing
+    - test_name: test_cli_launch_terminal_task_status_and_git_boundaries
+      description: CLI registration in a multi-repository workspace without a root Git repository; duplicate registration and sequential sessions.
+      status: passing
+    - test_name: test_session_files_include_member_commits_without_prior_session_changes
+      description: REST files, per-file diffs, and frozen content for committed member changes and sequential sessions sharing a directory.
+      status: passing
+
+*** Implementation Details
+    No agent adapter is mocked. Integration tests exercise real SQLite,
+    Git repositories, launch registration, terminal publication, and HTTP
+    handlers; an LLM process is unnecessary to reproduce these boundaries.
+    Integration targets do not currently run in the library-only PR CI job.
+
+*** Outstanding Tasks
+    Initial GitHub fetch failed because credentials are unavailable. The
+    cached origin/agents is the requested investigation commit, 65cd9e60a,
+    and both pinned submodules were successfully checked out from local data.
+
+    Baseline evidence: /tmp/ah-task-session-before.log reports four failures
+    (pending task projection, pending CLI task, rootless workspace 404, and
+    member gitlink instead of member/first.txt); zero tests passed.
+
+*** Verification Commands
+    Run inside the pinned Nix development shell. The Just wrapper assigns a
+    temporary AH_HOME and starts the test database in the foreground.
+
+    Fixed focused suite (72 passed, 0 failed):
+    #+begin_src sh
+    just test-rust-package-focused ah-rest-server -p ah-cli --lib --test session_report --test complete_rest_m11_session_files '-E "test(handlers::tasks::tests) | test(run_sessions::tests) | test(detach::tests) | test(a_task_) | test(test_cli_launch_terminal_task_status) | binary(complete_rest_m11_session_files)"'
+    #+end_src
+
+    Original implementation and mutation regression selection:
+    #+begin_src sh
+    just test-rust-package-focused ah-rest-server -p ah-cli --lib --test session_report --test complete_rest_m11_session_files '-E "test(pending_task_projects_terminal_sessions) | test(test_cli_launch_terminal_task_status) | test(test_session_files_include_member_commits)"'
+    #+end_src
+
+*** Compatibility and Scope
+    Historical sessions without launch captures cannot be reconstructed;
+    Git inspection returns an explicit missing-baseline error. Per-session
+    snapshots separate sequential sessions sharing a directory; overlapping
+    writers in a single shared directory still share the interval's changes.
+    Start/end trees are retained by private Git refs and workspace manifests.
+
+    The existing symlink test now creates its malicious link after launch:
+    only a link introduced during the session belongs in its changed files.
+    Its rejection and no-secret-disclosure assertions remain unchanged.
+
+    Shared launch edits are confined to RunSessions registration/settlement,
+    the operator-stopped terminal-publication branch, and three database
+    session-store capture calls. Executor reconciliation is extracted without
+    changing its live-loop guard. No recorder protocol or path resolution is
+    changed.
+
+*** Mutation Evidence
+    After the 72-test passing run, restored the original seven production
+    files while keeping the regression tests. Rebuilt after refreshing their
+    modification timestamps, then ran the four-regression selection above:
+    4 run, 0 passed, 4 failed (exit 100). The failures were Pending versus
+    Completed in projection and task GET, HTTP 404 for the rootless workspace,
+    and member versus member/first.txt for committed member changes.
+    Full output: /tmp/ah-task-session-mutant.log. Restored all fixed sources
+    immediately afterward. An earlier timestamp-preserving restore reused
+    cached fixed binaries and is excluded from the evidence.
+
+*** Lint and Hook Evidence
+    The explicit Clippy run completed successfully in 13m 48s:
+    #+begin_src sh
+    env -u NIX_BUILD_TOP CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --locked -p ah-rest-server -p ah-cli --lib --tests --no-deps -- -D warnings
+    #+end_src
+    Output: /tmp/ah-task-session-clippy.log. A narrower follow-up was stopped
+    as redundant after confirming that the full command had already finished.
+
+    Ran =prek run --files= with every changed and untracked path explicitly
+    supplied, in the pinned shell with a temporary AH_HOME; exit 0.
+    Output: /tmp/ah-task-session-checks.log. The hook's Clippy skip in this
+    shell is separately recorded in
+    [[file:../issues/2026-10-12-clippy-hook-reports-passed-without-running-in-nix-develop.org][the Clippy hook issue]];
+    the explicit Clippy command above bypassed that skip.

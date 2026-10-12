@@ -240,7 +240,6 @@ async fn test_git_worktree_session_file_content_rejects_symlink_escape() -> anyh
 
     let outside_secret = temp.path().join("outside-secret.txt");
     fs::write(&outside_secret, "outside secret must not be exposed\n")?;
-    symlink(&outside_secret, workspace.join("leak.txt"))?;
 
     let server = create_m11_server(temp.path()).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
@@ -251,6 +250,8 @@ async fn test_git_worktree_session_file_content_rejects_symlink_escape() -> anyh
         ))
         .await?;
     let session_id = task.session_ids.first().expect("session id").clone();
+    // The symlink must be a session change, after its launch baseline.
+    symlink(&outside_secret, workspace.join("leak.txt"))?;
     log.record(format!(
         "session {} workspace {} outside {}",
         session_id,
@@ -475,6 +476,99 @@ async fn test_session_file_browsing_range_and_path_safety() -> anyhow::Result<()
         .send()
         .await?;
     assert_eq!(missing_diff.status(), StatusCode::NOT_FOUND);
+
+    server.stop().await;
+    Ok(())
+}
+
+/// Real Git repositories and REST handlers: a committed member-repository edit
+/// must remain a session change, and a later session must start from a new base.
+#[tokio::test]
+async fn test_session_files_include_member_commits_without_prior_session_changes()
+-> anyhow::Result<()> {
+    let mut log = TestLog::new("member-commits-session-baseline");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    let member = workspace.join("member");
+    fs::create_dir_all(&member)?;
+    for repo in [&workspace, &member] {
+        run_git(repo, &["init", "-q"])?;
+        run_git(repo, &["config", "user.email", "test@example.com"])?;
+        run_git(repo, &["config", "user.name", "Test User"])?;
+        fs::write(repo.join("tracked.txt"), "base\n")?;
+        run_git(repo, &["add", "tracked.txt"])?;
+        run_git(repo, &["commit", "-qm", "base"])?;
+    }
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let first = client.create_task(&sample_task_request(&workspace, "first session")).await?;
+    let first = first.session_ids.first().unwrap();
+    fs::write(member.join("first.txt"), "first session committed this\n")?;
+    run_git(&member, &["add", "first.txt"])?;
+    run_git(&member, &["commit", "-qm", "first session"])?;
+    let http = reqwest::Client::new();
+    let files: serde_json::Value = http
+        .get(format!("{}/api/v1/sessions/{first}/files", server.base_url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("first: {files}"));
+    assert_eq!(files["total"], 1);
+    assert_eq!(files["items"][0]["path"], "member/first.txt");
+    assert_eq!(files["items"][0]["status"], "added");
+    let diff = client.diff_session_file(first, "member/first.txt", None).await?;
+    assert!(diff.diff.contains("+first session committed this"));
+    assert!(!diff.diff.contains("Subproject commit"));
+
+    http.post(format!("{}/api/v1/sessions/{first}/stop", server.base_url))
+        .send()
+        .await?
+        .error_for_status()?;
+    let second = client.create_task(&sample_task_request(&workspace, "second session")).await?;
+    let second = second.session_ids.first().unwrap();
+    fs::write(member.join("second.txt"), "second session\n")?;
+    let files: serde_json::Value = http
+        .get(format!(
+            "{}/api/v1/sessions/{second}/files",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    log.record(format!("second: {files}"));
+    assert_eq!(files["total"], 1);
+    assert_eq!(files["items"][0]["path"], "member/second.txt");
+    let first_after: serde_json::Value = http
+        .get(format!("{}/api/v1/sessions/{first}/files", server.base_url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(
+        first_after["total"], 1,
+        "a terminal session must not absorb later writes"
+    );
+    assert_eq!(first_after["items"][0]["path"], "member/first.txt");
+    fs::write(
+        member.join("first.txt"),
+        "overwritten after first session\n",
+    )?;
+    let content = http
+        .get(format!(
+            "{}/api/v1/sessions/{first}/files/content/member/first.txt",
+            server.base_url
+        ))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    assert_eq!(content, "first session committed this\n");
 
     server.stop().await;
     Ok(())

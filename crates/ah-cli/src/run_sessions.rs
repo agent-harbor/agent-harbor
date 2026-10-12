@@ -838,6 +838,15 @@ impl RunSessions {
     }
 
     async fn upsert(&self, record: &SessionRecord, what: &str) {
+        if let Some(workspace) = record.workspace_path.as_deref() {
+            if let Err(error) =
+                ah_rest_server::session_git::record_start(Path::new(workspace), &record.id).await
+            {
+                Self::complain(format_args!(
+                    "could not record the session's Git baseline: {error:#}"
+                ));
+            }
+        }
         if let Err(error) = self.db.create_session(record).await {
             Self::complain(format_args!(
                 "could not register {what} ({}): {error:#}",
@@ -847,6 +856,22 @@ impl RunSessions {
     }
 
     async fn set_status(&self, session_id: &str, status: &str, ended: bool) {
+        if ended {
+            let tenant = TenantContext::default();
+            let store = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+            if let Ok(Some(record)) = store.get(session_id).await {
+                if let Some(workspace) = record.workspace_path.as_deref() {
+                    if let Err(error) =
+                        ah_rest_server::session_git::record_end(Path::new(workspace), session_id)
+                            .await
+                    {
+                        Self::complain(format_args!(
+                            "could not freeze the session's Git diff: {error:#}"
+                        ));
+                    }
+                }
+            }
+        }
         let ended_at = ended.then(|| chrono::Utc::now().to_rfc3339());
         if let Err(error) =
             self.db.update_session_status(session_id, status, ended_at.as_deref()).await
@@ -858,6 +883,25 @@ impl RunSessions {
                 status,
                 "could not update the session's status: {error:#}"
             );
+            return;
+        }
+        if ended {
+            self.reconcile_parent_task(session_id).await;
+        }
+    }
+
+    /// Reconcile even when an operator already wrote the terminal session
+    /// status, so preserving that status does not leave its task pending.
+    pub async fn reconcile_parent_task(&self, session_id: &str) {
+        if let Err(error) = ah_rest_server::executor::reconcile_parent_task_after_session_terminal(
+            self.db.database(),
+            session_id,
+        )
+        .await
+        {
+            Self::complain(format_args!(
+                "could not settle task for session {session_id}: {error:#}"
+            ));
         }
     }
 

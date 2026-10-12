@@ -2910,8 +2910,10 @@ fn reconcile_task_status_with_session_statuses(
         .any(|session_status| matches!(session_status, SessionStatus::Paused))
     {
         ah_rest_api_contract::TaskStatus::Paused
-    } else if matches!(status, ah_rest_api_contract::TaskStatus::Running)
-        && !session_statuses.is_empty()
+    } else if matches!(
+        status,
+        ah_rest_api_contract::TaskStatus::Running | ah_rest_api_contract::TaskStatus::Pending
+    ) && !session_statuses.is_empty()
         && session_statuses.iter().all(is_terminal_session_status)
     {
         if session_statuses.iter().any(|session_status| {
@@ -5162,6 +5164,40 @@ mod tests {
         assert_eq!(
             response.loop_state["sessionIds"],
             serde_json::json!(["startup-session"])
+        );
+    }
+
+    #[test]
+    fn pending_task_projects_terminal_sessions_without_finishing_live_loop() {
+        use ah_rest_api_contract::TaskStatus;
+        let mut log = TestLog::new("pending-task-terminal-projection");
+        writeln!(
+            log.file,
+            "pending task: success/failure/stop/cancellation and live-loop guard"
+        )
+        .unwrap();
+        for (session, expected) in [
+            (SessionStatus::Completed, TaskStatus::Completed),
+            (SessionStatus::Failed, TaskStatus::Failed),
+            (SessionStatus::Stopped, TaskStatus::Failed),
+            (SessionStatus::Cancelled, TaskStatus::Cancelled),
+        ] {
+            assert_eq!(
+                reconcile_task_status_with_session_statuses(TaskStatus::Pending, &[session], None),
+                expected
+            );
+        }
+        assert_eq!(
+            reconcile_task_status_with_session_statuses(
+                TaskStatus::Pending,
+                &[SessionStatus::Completed],
+                Some("implementing")
+            ),
+            TaskStatus::Pending
+        );
+        assert_eq!(
+            reconcile_task_status_with_session_statuses(TaskStatus::Pending, &[], None),
+            TaskStatus::Pending
         );
     }
 

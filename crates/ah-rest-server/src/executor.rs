@@ -752,9 +752,9 @@ fn session_record_status_is_terminal(status: &str) -> bool {
 /// workflow task never triggers" was true only while no loop had ever spawned a
 /// session.
 ///
-/// A task that launched a session of its own is unaffected: that session has no
-/// SDK role, so the reconcile still runs and still counts every sub-session's
-/// status alongside it.
+/// A task that launched a session of its own still counts every sub-session's
+/// status alongside it. Its owner has no SDK role, or is a CLI run parent whose
+/// reserved role and session id identify the task that it owns.
 fn final_task_status_from_session_records(sessions: &[SessionRecord]) -> Option<&'static str> {
     if sessions.is_empty()
         || sessions
@@ -764,7 +764,15 @@ fn final_task_status_from_session_records(sessions: &[SessionRecord]) -> Option<
         return None;
     }
 
-    if sessions.iter().all(|session| session.role.is_some()) {
+    // CLI run parents have a role too; unlike SDK workers, they own the
+    // task's lifetime and explicitly publish its final outcome.
+    if sessions.iter().all(|session| {
+        session.role.is_some()
+            && !(matches!(
+                session.role.as_deref(),
+                Some("detached-launch" | "review-run")
+            ) && session.task_id.as_deref() == Some(session.id.as_str()))
+    }) {
         return None;
     }
 
@@ -778,6 +786,75 @@ fn final_task_status_from_session_records(sessions: &[SessionRecord]) -> Option<
     } else {
         Some("completed")
     }
+}
+
+/// Settle a task after a CLI or executor session ends, preserving the loop
+/// driver's authority between phases and SDK callers' ownership of their tasks.
+pub async fn reconcile_parent_task_after_session_terminal(
+    db: &ah_local_db::Database,
+    session_id: &str,
+) -> Result<()> {
+    let org_id = DbSessionStore::tenant_id_for_session(db.pool(), session_id).await?;
+    let tenant = org_id
+        .as_deref()
+        .and_then(|id| TenantId::new(id).ok())
+        .map(TenantContext::new)
+        .unwrap_or_default();
+    let session_store = DbSessionStore::new(db.pool(), &tenant);
+    let Some(session_record) = session_store.get(session_id).await? else {
+        return Ok(());
+    };
+    let Some(task_id) = session_record.task_id else {
+        return Ok(());
+    };
+
+    let task_id = TaskId(task_id);
+    let task_store = TaskStore::new(db.pool(), &tenant);
+    let Some(task) = task_store.get(&task_id).await? else {
+        return Ok(());
+    };
+    if task_status_is_terminal(&task.status) {
+        return Ok(());
+    }
+
+    let sessions = task_store.get_sessions(&task_id).await?;
+    let Some(final_status) = final_task_status_from_session_records(&sessions) else {
+        return Ok(());
+    };
+
+    // A loop-driver task is finished when its driver says so, never when its
+    // sessions happen to all be terminal. The driver runs one phase session
+    // at a time, so between two phases every session it has started is
+    // terminal and the next one does not exist yet — which is exactly the
+    // shape `final_task_status_from_session_records` reads as a final
+    // status. Writing it here ended tasks that were still working: the
+    // delayed-feedback editor suites caught a task reported `completed`
+    // while its supervisor was still blocked on an unanswered question, and
+    // because a terminal task keeps the status it reached, nothing later
+    // undoes it. See
+    // `issues/2026-10-07-a-live-loop-driver-task-is-reported-completed-between-phases.md`.
+    if let Some(workspace_path) = task.workspace_path.as_deref() {
+        let session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+        let loop_state = crate::handlers::tasks::read_loop_state_metadata(
+            workspace_path,
+            task_id.0.as_str(),
+            &session_ids,
+        );
+        if loop_state.is_live() {
+            return Ok(());
+        }
+    }
+
+    task_store
+        .update(
+            &task_id,
+            &UpdateTaskParams {
+                status: Some(final_status.to_string()),
+                workspace_path: None,
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 /// Parse a working copy mode string to the WorkingCopyMode enum.
@@ -5726,67 +5803,7 @@ impl TaskExecutor {
     }
 
     async fn reconcile_parent_task_after_session_terminal(&self, session_id: &str) -> Result<()> {
-        let org_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
-        let tenant = org_id
-            .as_deref()
-            .and_then(|id| TenantId::new(id).ok())
-            .map(TenantContext::new)
-            .unwrap_or_default();
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
-        let Some(session_record) = session_store.get(session_id).await? else {
-            return Ok(());
-        };
-        let Some(task_id) = session_record.task_id else {
-            return Ok(());
-        };
-
-        let task_id = TaskId(task_id);
-        let task_store = TaskStore::new(self.db.pool(), &tenant);
-        let Some(task) = task_store.get(&task_id).await? else {
-            return Ok(());
-        };
-        if task_status_is_terminal(&task.status) {
-            return Ok(());
-        }
-
-        let sessions = task_store.get_sessions(&task_id).await?;
-        let Some(final_status) = final_task_status_from_session_records(&sessions) else {
-            return Ok(());
-        };
-
-        // A loop-driver task is finished when its driver says so, never when its
-        // sessions happen to all be terminal. The driver runs one phase session
-        // at a time, so between two phases every session it has started is
-        // terminal and the next one does not exist yet — which is exactly the
-        // shape `final_task_status_from_session_records` reads as a final
-        // status. Writing it here ended tasks that were still working: the
-        // delayed-feedback editor suites caught a task reported `completed`
-        // while its supervisor was still blocked on an unanswered question, and
-        // because a terminal task keeps the status it reached, nothing later
-        // undoes it. See
-        // `issues/2026-10-07-a-live-loop-driver-task-is-reported-completed-between-phases.md`.
-        if let Some(workspace_path) = task.workspace_path.as_deref() {
-            let session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
-            let loop_state = crate::handlers::tasks::read_loop_state_metadata(
-                workspace_path,
-                task_id.0.as_str(),
-                &session_ids,
-            );
-            if loop_state.is_live() {
-                return Ok(());
-            }
-        }
-
-        task_store
-            .update(
-                &task_id,
-                &UpdateTaskParams {
-                    status: Some(final_status.to_string()),
-                    workspace_path: None,
-                },
-            )
-            .await?;
-        Ok(())
+        reconcile_parent_task_after_session_terminal(&self.db, session_id).await
     }
 
     /// Release a locally provisioned workspace after the task owner explicitly
@@ -9262,6 +9279,33 @@ mod tests {
             session_record_with("running", Some("implementation")),
         ];
         assert_eq!(final_task_status_from_session_records(&still_working), None);
+    }
+
+    #[test]
+    fn a_task_owned_by_a_cli_run_counts_its_role_without_closing_sdk_tasks() {
+        use std::io::Write as _;
+        let mut log = ExecutorFailureLog::new("cli-parent-task-outcomes");
+        for role in ["detached-launch", "review-run"] {
+            for (status, expected) in [
+                ("completed", "completed"),
+                ("failed", "failed"),
+                ("stopped", "failed"),
+                ("cancelled", "cancelled"),
+            ] {
+                let mut session = session_record_with(status, Some(role));
+                writeln!(log.file, "{role}: {status} -> {expected}").unwrap();
+                assert_eq!(
+                    final_task_status_from_session_records(&[session.clone()]),
+                    None,
+                    "an SDK worker cannot own a task merely by choosing a reserved role"
+                );
+                session.id = "task-1".into();
+                assert_eq!(
+                    final_task_status_from_session_records(&[session]),
+                    Some(expected)
+                );
+            }
+        }
     }
 
     struct M19FailureLog(PathBuf);

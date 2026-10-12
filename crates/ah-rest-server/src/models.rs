@@ -2899,6 +2899,7 @@ impl SessionStore for DatabaseSessionStore {
                     snapshot_provider = %internal_session.session.workspace.snapshot_provider,
                     "create_session: caching session with snapshot_provider"
                 );
+                crate::session_git::record_session(&internal_session.session).await;
                 let runtime_config_json = persisted_runtime_config_json(&internal_session.session);
                 // Publish the authoritative nullable team scope before the
                 // cache row. A concurrent team-scoped list can therefore never
@@ -3024,6 +3025,7 @@ impl SessionStore for DatabaseSessionStore {
         launch_params: Option<TaskLaunchParamsRecord>,
         team: Option<&ah_local_db::TeamId>,
     ) -> anyhow::Result<()> {
+        crate::session_git::record_session(&session.session).await;
         let session_id = session.session.id.clone();
         let mut record = Self::internal_session_to_record(&session)?;
         record.task_id = task_id.clone();
@@ -3256,6 +3258,7 @@ impl SessionStore for DatabaseSessionStore {
         // Every persisted write is a mutation, so stamp `updated_at` here: this
         // is the single choke point that all status transitions, workspace
         // metadata edits and executor progress updates funnel through.
+        crate::session_git::record_session(&session.session).await;
         let mut stamped = session.clone();
         stamped.touch();
         let session = &stamped;

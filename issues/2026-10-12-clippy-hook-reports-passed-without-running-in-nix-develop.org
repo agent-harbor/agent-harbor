@@ -1,0 +1,59 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Clippy hook reports Passed without running Clippy inside nix develop
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ 65cd9e60a
+  :area: .pre-commit-config.yaml (clippy hook)
+  :END:
+
+* Observed
+  Inside =nix develop --command bash --noprofile --norc=, the shell has
+  =NIX_BUILD_TOP=/tmp/nix-shell.rkOBdw=. The Clippy hook reports success in
+  zero seconds without invoking Clippy:
+
+  #+begin_example
+  clippy...................................................................Passed
+  - hook id: clippy
+  - duration: 0.00s
+
+    Skipping clippy in nix build.
+  #+end_example
+
+* Expected
+  =AGENTS.md=, Testing your changes, requires: "Once tests and lints pass,
+  run the single cross-platform hook configuration inside the development
+  environment". A development-shell invocation of the Clippy gate should
+  execute its lint command. The exact distinction between a Nix build and
+  development shell is not specified; proposed: only skip actual package
+  builds, and never label an unexecuted development lint as Passed.
+
+* Evidence
+  Measured during the task-status/session-diff fix, with the hook unchanged
+  from 65cd9e60a:
+
+  #+begin_src sh
+  prek run clippy --verbose --files crates/ah-rest-server/src/session_git.rs
+  #+end_src
+
+  Output is recorded at =/tmp/ah-task-session-clippy-hook.log=. The hook
+  tests only whether =NIX_BUILD_TOP= is nonempty, prints the skip message,
+  then exits 0. An explicit =env -u NIX_BUILD_TOP cargo clippy ...= starts
+  checking dependencies in the same shell.
+
+  No matching open issue or milestone was found for =NIX_BUILD_TOP= or the
+  skip message. The available history search found unrelated Clippy skips.
+  Fetching origin/agents failed for lack of credentials; the cached ref is
+  65cd9e60a. This issue is left for coordinator review under the instruction
+  not to push this branch.
+
+* Suggested direction
+  Distinguish a package build from a development shell explicitly, or remove
+  the skip and control hook invocation at the package-build caller.
+
+* Related
+  None.
