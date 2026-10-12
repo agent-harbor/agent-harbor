@@ -1999,7 +1999,8 @@ impl AgentLaunch {
     /// Mirrors the launch-mode choice each agent makes: Codex runs `exec` when
     /// non-interactive or asked for a non-TUI format (`ah-agents` `codex.rs`),
     /// and Claude Code runs `--print` when non-interactive or asked for
-    /// `basic-text` (`claude.rs`). Everything else — either agent's
+    /// `basic-text`, adding `--output-format` for `json` and `stream-json`
+    /// (`claude.rs`). Everything else — either agent's
     /// interactive TUI, `codex exec --json`'s event stream, an ACP launch — is
     /// `None`. See [`crate::detach::FinalMessageFormat`].
     fn final_message_format(&self) -> Option<crate::detach::FinalMessageFormat> {
@@ -2017,8 +2018,14 @@ impl AgentLaunch {
             {
                 Some(FinalMessageFormat::CodexExec)
             }
+            AgentSoftware::Claude
+                if non_interactive
+                    && matches!(format, OutputFormat::Json | OutputFormat::StreamJson) =>
+            {
+                Some(FinalMessageFormat::ClaudePrintJson)
+            }
             AgentSoftware::Claude if non_interactive || format == OutputFormat::BasicText => {
-                Some(FinalMessageFormat::ClaudePrint)
+                Some(FinalMessageFormat::ClaudePrintText)
             }
             _ => None,
         }

@@ -208,7 +208,11 @@ DESCRIPTION
   stream, `codex exec --json` and an ACP launch are not read. The next action
   sends a reader to `--detail` when the final message was recovered, and to
   the log (`--artifacts`) when it was not. The final message is never carried
-  in `session.finished`.
+  in `session.finished`. Only the last 256 KiB of the log are read, the
+  message keeps its last 200 lines and 16 KiB, and every escape sequence and
+  control character other than newline and tab is removed from it both when it
+  is stored and when it is rendered, so an agent's words cannot drive the
+  reader's terminal.
 
 ARGS
   ID   The session or run id the notification named
