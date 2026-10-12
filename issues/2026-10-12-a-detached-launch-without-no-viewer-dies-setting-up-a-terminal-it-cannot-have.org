@@ -1,0 +1,71 @@
+#+TITLE: `ah <agent> --detach` without `--no-viewer` dies in the child setting up a terminal it cannot have
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor 0.6.7 (installed `ah`); code read at 56b48ff9f
+  :area: `crates/ah-cli/src/agent_launchers.rs` (`AgentLaunch::run_in_this_process`); `crates/ah-cli/src/common_agent_flags.rs` (`CommonAgentFlags::recording_headless`); `crates/ah-tui/src/record.rs` (`terminal::setup_terminal`)
+  :END:
+
+* Observed
+
+  An interactive (no `--non-interactive`) detached launch with the default
+  viewer hands back session coordinates, exits 0, and the session never runs:
+
+  ```
+  $ ah codex --branch ws-a1 --detach --prompt-file p.md
+  session   …
+  logs      ah session logs … --tail 50
+  …
+  detached: pid …, output …/detached-runs/<id>/detached-run.log
+
+  $ cat ~/.local/share/agent-harbor/detached-runs/<id>/detached-run.log
+  Error: Failed to setup terminal: No such device or address (os error 6)
+  ```
+
+  Same for `ah claude`. Adding `--no-viewer` (or `--non-interactive`) makes the
+  same launch run.
+
+* Expected
+
+  Not specified. `specs/Composable-Branch-Agent-Workflow.md` § "`ah claude`,
+  `ah codex` …" says only that "The session viewer overlay is shown by default",
+  and `specs/Auto-Daemonization.md` § "Detached agent launches for agent callers"
+  says a detached launch "prints coordinates and exits, leaving the session
+  running", with nothing about the viewer. Proposed: a detached launch never
+  starts the viewer — there is nobody to show it to, and the section's own
+  premise is that the caller "has no terminal" — and, more generally, a
+  recorded launch with no terminal to draw on falls back to the headless
+  recorder rather than failing, because the viewer is a presentation choice
+  and the recording is the work.
+
+* Evidence
+
+  - `CommonAgentFlags::recording_headless` is `no_viewer || non_interactive`, so
+    an interactive launch asks the recorder for the viewer whether or not it is
+    detached.
+  - The detached child is spawned under `setsid` with null stdio
+    (`crates/ah-cli/src/detach.rs`), so it has no controlling terminal by
+    construction. `ah_tui::record::execute` then calls
+    `terminal::setup_terminal` whenever `!args.headless`; with no tty on stdin it
+    opens `/dev/tty`, which fails with `ENXIO` (os error 6) for a process with no
+    controlling terminal.
+  - The parent cannot see this: it returned once the child was spawned, so the
+    only trace is the detached run's log.
+
+* Suggested direction
+
+  - **Suppress the viewer in a detached child** (`AH_DETACHED_CHILD` is set):
+    the one case where its absence is known by construction.
+  - **Fall back to headless when no terminal can be opened** (no tty on stdin
+    and `/dev/tty` cannot be opened), which also covers a foreground launch from
+    cron or a service. Cost: an extra probe of `/dev/tty`; the alternative is
+    the crash above.
+  - Refusing `--detach` without `--no-viewer` would also be honest, but makes
+    callers spell out a flag whose only correct value is implied.
+
+* Related
+
+  - `issues/2026-10-03-a-global-config-flag-makes-every-recorded-direct-launch-fail.org`
+    — the other way a detached launch reports success and fails only in its log.
