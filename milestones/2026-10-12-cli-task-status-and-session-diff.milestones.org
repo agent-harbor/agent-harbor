@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Resolve overlapping in-place attribution; review follow-up fixes and wire integration targets into PR CI. Do not push.
+  :next_steps: Review the host-state fixes and resolve overlapping in-place attribution. HTTP inspection integration tests are wired into PR CI. Do not push.
   :last_updated: 2026-10-12
-  :executive_summary: Third re-review replaces agent-writable inspection manifests with host session-row state, conditional publication and verified Git object graphs. Both new workspace-forgery and lock regressions failed against the prior implementation. Final validation is in progress. The second re-review measured 29 focused tests plus one separate recorder teardown test; overlapping in-place attribution remains open.
+  :executive_summary: Third re-review replaces agent-writable inspection manifests with host session-row state, conditional publication and verified Git object graphs. Both new workspace-forgery and lock regressions failed against the prior implementation. Final code f6dcfc65f passed 43 focused tests, including seven HTTP inspection cases and a 50,000-file capture using 12 Git processes. The second re-review measured 29 focused tests plus one separate recorder teardown test; overlapping in-place attribution remains open.
   :current_milestone: M1
   :END:
 
@@ -54,7 +54,9 @@
     No agent adapter is mocked. Integration tests exercise real SQLite,
     Git repositories, launch registration, terminal publication, and HTTP
     handlers; an LLM process is unnecessary to reproduce these boundaries.
-    Integration targets do not currently run in the library-only PR CI job.
+    At initial implementation these integration targets were absent from PR CI.
+    The third re-review now explicitly runs the HTTP inspection target in Linux
+    PR CI; the ordinary library-only selection does not discover integration tests.
 
 *** Outstanding Tasks
     Initial GitHub fetch failed because credentials are unavailable. The
@@ -532,3 +534,55 @@
     The parent gitlink includes it. The locked metadata hook passed for both
     complete graphs and all supported target triples. This commit is local and
     must accompany the parent when the coordinator lands the branch.
+
+
+*** Third Re-review Final Verification
+    Final implementation: =f6dcfc65f0767588906b19e4860383989a1de1fc=.
+    Main host-state change: =4b279bc12eea784d80a24382af07ddfab41b3f66=.
+    The final follow-up applies the existing five-second deadline to every
+    host inspection cache acquisition, including the short process-wide maps.
+
+    Run in the pinned development shell, with temporary AH_HOME:
+    #+begin_src sh
+    export AH_HOME=$(mktemp -d /tmp/ah-host-final2.XXXXXX)
+    export AH_INSPECTION_FILE_COUNT=50000 CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+    just test-rust-package-focused ah-rest-server -p ah-local-db -p ah-cli --locked --lib --test complete_rest_m11_session_files --test migration_policy --test session_report '-E "test(session_git) | test(recorder_terminal_publication) | test(legacy_terminal_event) | test(truncated_recorder_stream) | test(terminal_status_persistence_failure) | test(terminal_capture_uses_session_tenant) | test(test_cli_launch_terminal_task_status) | binary(complete_rest_m11_session_files) | binary(migration_policy)"'
+    #+end_src
+    Result on =f6dcfc65f=: 43 run, 43 passed, 4064 skipped, exit 0;
+    test execution took 67.121 seconds. Log: /tmp/ah-host-final2.log.
+    The same selection previously passed all 43 tests on =4b279bc12=
+    (log: /tmp/ah-host-final.log). Counts refer to these explicit selections,
+    not the entire repository suite.
+
+    The 50,000-file capture used 12 Git processes and took 8.749 seconds on
+    the final commit. Measurement: /var/tmp/.aht-b78c21d0/run-72073/.tmp1g5PyQ.
+    Timing is fixture- and load-dependent; the assertion bounds process count.
+
+    Integration targets in this run: seven HTTP inspection cases in
+    =complete_rest_m11_session_files=, two CLI task-status cases in
+    =session_report=, and four migration-policy cases in =migration_policy=.
+    The migration checks include a real ephemeral PostgreSQL database.
+    The new adversarial HTTP test and the missing-end, filter-nonexecution,
+    and capture-failure cases run in Linux PR CI through the explicit
+    =complete_rest_m11_session_files= step. Library regressions remain selected
+    by the normal unit-test job. This change does not wire the other two
+    integration targets into the library-only job.
+
+    Strict Clippy for the three changed crates' libraries and tests passed
+    on the code committed as =4b279bc12= (command above). The final cache
+    follow-up also passed strict Clippy on the code committed as =f6dcfc65f=:
+    #+begin_src sh
+    AH_HOME=$(mktemp -d /tmp/ah-host-cache-clippy.XXXXXX) CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 ./scripts/nix-env.sh -c 'env -u NIX_BUILD_TOP cargo clippy --locked -p ah-rest-server --lib --no-deps -- -D warnings'
+    #+end_src
+    Log: /tmp/ah-host-cache-clippy.log, exit 0. Changed-file and commit hooks
+    passed for both implementation commits, including formatting, locked
+    metadata, and the milestone checks where applicable. Explicit Clippy
+    unsets NIX_BUILD_TOP to avoid the separately tracked hook skip defect.
+
+    Remaining scope: overlapping in-place writer attribution is still tracked
+    in =issues/2026-10-12-overlapping-in-place-session-attribution.org=; M1 stays
+    in progress. Legacy workspace-only endpoints are intentionally not imported
+    as trusted history. No .ah/session-git directory existed at the workspace
+    root or product checkout at final inspection. No review-specific issue
+    files existed to delete. No commits were pushed. The local platform lock
+    commit =4f816da= must accompany the parent branch when landed.
