@@ -82,8 +82,10 @@ fi
 
 # The decisive check: actually mount FUSE, as this user, with the options the
 # host passes. Everything above can look right and the mount still be refused —
-# the systemd sandbox on the persistent NixOS runners (ProtectSystem=strict)
-# denies it with EACCES no matter where the mountpoint lives. See
+# the systemd sandbox on the persistent NixOS runners denies it with EACCES no
+# matter where the mountpoint lives, because its
+# `CapabilityBoundingSet=CAP_SYS_ADMIN` strips the DAC bypass fusermount3
+# needs. See
 # issues/2026-10-12-fuse-mounts-are-impossible-inside-the-systemd-runners-sandbox.md
 if ! command -v python3 >/dev/null 2>&1; then
   # Never skip the decisive check silently: a green report that never tried to

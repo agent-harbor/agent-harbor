@@ -22,12 +22,16 @@ concurrency:
 # These jobs run on the EPHEMERAL Incus runners, not the persistent bare-metal
 # ones, and that is load-bearing.
 #
-# The bare-metal runners are systemd services with `ProtectSystem=strict`, and
-# FUSE mounting is refused inside that sandbox no matter where the harness
-# mounts — /tmp, the runner work directory and /dev/shm were all measured, all
-# `Permission denied`. So these jobs used to fail at their first mount while the
-# identical harness passed by hand on the same machine. It was not sudo (that
-# user has NOPASSWD: ALL) and not `user_allow_other`.
+# The bare-metal runners are systemd services whose sandbox sets
+# `CapabilityBoundingSet=CAP_SYS_ADMIN`. Restricting the bounding set to that
+# one capability strips the DAC bypass root normally relies on, so the setuid
+# `fusermount3` cannot open what it needs and the mount fails with EACCES —
+# everywhere, so relocating the mountpoint does not help. These jobs failed at
+# their first mount while the identical harness passed by hand on the same
+# machine. It was not sudo (that user has NOPASSWD: ALL), not
+# `user_allow_other`, and not `ProtectSystem` (with the rest of the sandbox in
+# place, `ProtectSystem=no` fails too). Adding `CAP_DAC_READ_SEARCH` to the
+# bounding set fixes it, but that is host configuration.
 #
 # The ephemeral guests have none of that hardening: the in-guest runner service
 # is `User=runner` with no ProtectSystem/PrivateTmp/ProtectHome, `/dev/fuse` is
@@ -148,9 +152,10 @@ jobs:
   #
   # pjdfstest has no runner class it can pass on today. It needs FUSE *and*
   # real POSIX ownership semantics, and the two available classes each supply
-  # only one: the bare-metal runners have real uids but cannot mount FUSE
-  # (ProtectSystem=strict), while the ephemeral guests mount FUSE but are
-  # unprivileged and id-mapped, so ownership behaves differently.
+  # only one: the bare-metal runners have real uids but cannot mount FUSE (their
+  # bounding set strips the DAC bypass fusermount3 needs), while the ephemeral
+  # guests mount FUSE but are unprivileged and id-mapped, so ownership behaves
+  # differently.
   #
   # Measured on an ephemeral runner: the suite ran all 237 files / 8784 tests,
   # but `chown/00.t` and `unlink/00.t` failed hundreds of subtests that pass on

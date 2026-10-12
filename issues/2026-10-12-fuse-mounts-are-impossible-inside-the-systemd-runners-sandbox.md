@@ -34,31 +34,47 @@ NoNewPrivileges=no
 CapabilityBoundingSet=CAP_SYS_ADMIN
 ```
 
-Reproduced locally with `systemd-run`, as the runner's own user, invoking
-`/run/wrappers/bin/fusermount3` with the option string the FUSE host uses:
+**The cause is `CapabilityBoundingSet=CAP_SYS_ADMIN`.** Reproduced with
+`systemd-run`, as the runner's own user, running
+`scripts/check-fuse-prereqs.sh --provision` (whose last check is a real mount):
 
-| environment                          | result                       |
-| ------------------------------------ | ---------------------------- |
-| runner user, **no** sandbox          | `rc=0` — mounts              |
-| runner user, **full** runner sandbox | `rc=1` — `Permission denied` |
-| `PrivateTmp=true` alone              | `rc=0` — mounts              |
-| `ProtectHome=true` alone             | `rc=0` — mounts              |
-| `ProtectSystem=strict` alone         | `/tmp` not even writable     |
+| property set                                       | mount      |
+| -------------------------------------------------- | ---------- |
+| the full runner sandbox                            | fails      |
+| the full sandbox **minus** `CapabilityBoundingSet` | **mounts** |
+| `CapabilityBoundingSet=CAP_SYS_ADMIN` alone        | fails      |
+| no sandboxing at all                               | mounts     |
 
-`ProtectSystem=strict` is the property that matters. With `PrivateTmp` the
-directory is writable, but mounting onto it is still refused.
+Restricting the bounding set to _only_ `CAP_SYS_ADMIN` strips the capability
+root normally relies on to bypass file permission checks, so the setuid
+`fusermount3` cannot open what it needs and the kernel answers **EACCES**. That
+is why the error is `Permission denied` rather than the `Operation not
+permitted` a missing mount privilege produces.
 
-**No mount location escapes it.** Under the full sandbox, all three fail
-identically:
+The minimal fix is one token — add a DAC capability back:
 
-| target                                          | result            |
-| ----------------------------------------------- | ----------------- |
-| `/tmp`                                          | Permission denied |
-| `/var/lib/github-runner-work/agent-harbor-001/` | Permission denied |
-| `/dev/shm`                                      | Permission denied |
+| bounding set                          | mount      |
+| ------------------------------------- | ---------- |
+| `CAP_SYS_ADMIN`                       | fails      |
+| `CAP_SYS_ADMIN CAP_SETUID CAP_SETGID` | fails      |
+| `CAP_SYS_ADMIN CAP_SETPCAP`           | fails      |
+| `CAP_SYS_ADMIN CAP_DAC_READ_SEARCH`   | **mounts** |
+| `CAP_SYS_ADMIN CAP_DAC_OVERRIDE`      | **mounts** |
 
-So this is **not** fixable by changing where the harness mounts, and not
-fixable in this repository at all.
+`CAP_DAC_READ_SEARCH` is the narrower of the two that work (read and traverse
+only, no write override) and is the recommended change. Every other hardening
+property — including `ProtectSystem=strict` — can stay exactly as it is.
+
+### Correction
+
+This document first claimed `ProtectSystem=strict` was the cause, on the
+strength of a bisection that varied one property at a time against a
+_different_ baseline. That was wrong: with the rest of the sandbox in place,
+`ProtectSystem=no` fails just as `ProtectSystem=strict` does. The earlier
+single-property runs each omitted `CapabilityBoundingSet`, which is what
+actually mattered, so they all passed and pointed at the wrong property. The
+mount location is likewise irrelevant — `/tmp`, the runner work directory and
+`/dev/shm` all fail together and all succeed together.
 
 ## What this is NOT
 
@@ -137,9 +153,21 @@ the closure cold.
 
 ### Still open for the bare-metal runners
 
-Nothing here fixes them. If they ever need to run FUSE, the sandbox has to
-change — drop `ProtectSystem=strict` in the NixOS `github-runner` module for
-those hosts, or give FUSE its own runner class with the sandbox relaxed. Both
-are host configuration, outside this repository. Since the direction is to
-decommission the systemd runners, the ephemeral route is preferred and this may
-never be worth doing.
+Nothing in this repository fixes them, but the fix is now known and narrow: in
+the NixOS `github-runner` module for these hosts, change
+
+```
+CapabilityBoundingSet=CAP_SYS_ADMIN
+```
+
+to
+
+```
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH
+```
+
+Host configuration, outside this repository, and it keeps every other hardening
+property. That is worth doing even though the direction is to decommission
+these runners, because it is the only thing standing between pjdfstest and a
+runner class with real uid semantics — see
+[2026-10-12-pjdfstest-has-no-runner-class-it-can-pass-on](2026-10-12-pjdfstest-has-no-runner-class-it-can-pass-on.md).
