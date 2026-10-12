@@ -1447,12 +1447,8 @@ fn run_init_command(
         );
     }
     let pass = resolve_vault_passphrase(passphrase)?;
-    let device = device_name.unwrap_or_else(|| {
-        gethostname::gethostname()
-            .to_string_lossy()
-            .trim()
-            .to_string()
-    });
+    let device = device_name
+        .unwrap_or_else(|| gethostname::gethostname().to_string_lossy().trim().to_string());
     let device = if device.is_empty() {
         "this-device".to_string()
     } else {
