@@ -19,6 +19,20 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# DISABLED on GitHub (`disabled_manually`), deliberately.
+#
+# Both jobs pass by hand on runner-class hardware — `just ci-fuse-harness` is
+# 7/7 and `just ci-pjdfstest` reaches "Baseline comparison successful" on
+# gpu-server-002 — but they cannot pass *as this workflow*. The `bare-metal`
+# runners are systemd services with `ProtectSystem=strict`, and FUSE mounting is
+# refused inside that sandbox no matter where the harness mounts (/tmp, the work
+# directory and /dev/shm were all measured, all `Permission denied`). It is not
+# sudo (the runner user has NOPASSWD: ALL) and not `user_allow_other`.
+#
+# See issues/2026-10-12-fuse-mounts-are-impossible-inside-the-systemd-runners-sandbox.md
+# for the measurements and the three ways out. Do not re-enable without fixing
+# the runner configuration, or moving the jobs to the ephemeral runners — it
+# would fail on every pull request into `dev`.
 jobs:
   fuse-harness:
     name: FUSE harness
