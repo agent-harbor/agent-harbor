@@ -16,7 +16,7 @@ zfs = []
 btrfs = []
 
 [dependencies]
-
+agentharborfs-cas = { workspace = true }
 agentharborfs-core = { workspace = true }
 agentharborfs-daemon = { workspace = true }
 agentharborfs-e2e-tests = { workspace = true }
@@ -65,6 +65,7 @@ path = "../ah-fs-snapshots-traits"
 ah-logging = { workspace = true, features = ["test-utils"] }
 ah-repo = { workspace = true }
 async-trait = "0.1"
+ci-skip-tracker = { workspace = true }
 libc = "0.2"
 regex = "1.10"
 serial_test = { version = "3", features = ["file_locks"] }

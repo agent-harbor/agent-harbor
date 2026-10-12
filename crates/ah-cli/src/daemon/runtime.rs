@@ -803,6 +803,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
     }
 
+    // AgentHarborFS durable-snapshot hosts: started (and whatever a previous
+    // daemon left cleaned up) before any work-serving surface; every host is
+    // stopped when this binding drops at daemon exit. See
+    // `specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md` § 4.
+    #[cfg(target_os = "linux")]
+    let _durable_hosts = match ah_server::recorder::default_daemon_db_path().parent() {
+        Some(state_root) => super::durable_hosts::start(state_root).await,
+        None => None,
+    };
+
     // Bind the REST listener once and retain it through server construction.
     // In particular, port 0 must remain an atomic OS allocation: reading the
     // assigned port and dropping the listener before `Server` re-binds would

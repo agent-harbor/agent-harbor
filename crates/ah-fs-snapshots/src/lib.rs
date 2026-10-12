@@ -51,6 +51,11 @@ mod agentharborfs;
 /// turns such a wedge into a prompt, named error instead of an anonymous hang.
 pub mod mount_probe;
 
+/// Daemon-supervised FUSE hosts serving branches of durable snapshots
+/// (`specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md` § 4).
+#[cfg(target_os = "linux")]
+pub mod durable_hosts;
+
 #[cfg(target_os = "windows")]
 pub mod winfsp_host;
 

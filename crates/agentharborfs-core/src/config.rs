@@ -548,11 +548,10 @@ fn same_volume(a: &Path, b: &Path) -> bool {
 ///
 /// **This fixed path is only a nominal default.** A HostFs backstore is
 /// process-scoped (see [`crate::session_backstore`]): two processes must
-/// never share one, and it must go away with its last user. The WinFsp
-/// host therefore does not use this directory; it allocates a leased
-/// `<base>/<leaf>-<hash>.host-<token>` session backstore instead, which is
-/// removed or swept once the host is gone. The Linux/macOS FUSE hosts still
-/// use this path directly (see
+/// never share one, and it must go away with its last user. The
+/// filesystem hosts (WinFsp and FUSE) therefore do not use this directory;
+/// each allocates a leased `<base>/<leaf>-<hash>.host-<token>` session
+/// backstore instead, which is removed or swept once the host is gone (see
 /// `specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md` § 7).
 pub fn default_backstore_root(workspace_root: &Path) -> PathBuf {
     backstore_placement_for_workspace(workspace_root)

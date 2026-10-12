@@ -13,12 +13,12 @@ mod adapter;
 #[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
 use adapter::AgentHarborFsFuse;
 use agentharborfs_core::FsConfig;
+use agentharborfs_core::session_backstore::{self, SessionBackstore};
 use anyhow::Result;
-#[cfg(all(feature = "fuse", any(target_os = "linux", target_os = "macos")))]
 use anyhow::anyhow;
 use clap::Parser;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::info;
 #[cfg(not(all(feature = "fuse", any(target_os = "linux", target_os = "macos"))))]
 use tracing::warn;
@@ -76,11 +76,21 @@ struct Args {
     #[arg(long, value_parser = ["hostfs", "in-memory"])]
     backstore: Option<String>,
 
-    /// Backstore root override (default:
-    /// `agentharborfs_core::config::default_backstore_root(<workspace>)`).
-    /// Only meaningful with `--backstore=hostfs` and no `--config`.
+    /// Backstore root override (no-`--config` path, `--backstore=hostfs`).
+    /// Used verbatim, unleased and never removed. Without it the host
+    /// allocates a leased session backstore of its own under the
+    /// workspace's backstore base, sweeps that base first, and removes its
+    /// backstore on clean exit (`specs/AgentHarborFS/AgentHarborFS-Backing-Storage-Lifecycle.md` § 7).
     #[arg(long)]
     backstore_root: Option<PathBuf>,
+
+    /// Ownership lease of `--backstore-root` (an
+    /// `agentharborfs_core::session_backstore` lease file) created by the
+    /// process that supervises this host. The host attaches to it before
+    /// touching the backstore and holds it for its whole life, and refuses
+    /// to start if it cannot.
+    #[arg(long, requires = "backstore_root")]
+    backstore_lease: Option<PathBuf>,
 
     /// Overlay mode override.  Default: `auto` (enabled, lower=workspace).
     #[arg(long, value_parser = ["auto", "disabled"])]
@@ -89,6 +99,14 @@ struct Args {
     /// Overlay lower-root override.  Default: workspace root.
     #[arg(long)]
     overlay_lower_root: Option<PathBuf>,
+
+    /// Lease of the durable snapshot used as `--overlay-lower-root`
+    /// (`specs/AgentHarborFS/AgentHarborFS-Snapshots-and-Branching.md`
+    /// § "Durable Snapshots"). The host holds it shared for its whole life,
+    /// so the snapshot cannot be deleted under it, and refuses to start if
+    /// it cannot.
+    #[arg(long, requires = "overlay_lower_root")]
+    overlay_lower_lease: Option<PathBuf>,
 }
 
 /// Parse materialization mode from CLI string
@@ -127,10 +145,10 @@ fn load_config_from_path(config_path: Option<PathBuf>) -> Result<FsConfig> {
 /// per-flag overrides via `FsConfig::for_workspace` (the new
 /// user-facing default — see `specs/Configuration.md`
 /// § "[agentharborfs]" and `agentharborfs_core::config::FsConfig::for_workspace`).
-fn load_config(args: &Args) -> Result<FsConfig> {
+fn load_config(args: &Args) -> Result<(FsConfig, Option<SessionBackstore>)> {
     if let Some(ref path) = args.config {
         let content = fs::read_to_string(path)?;
-        return Ok(serde_json::from_str(content.as_str())?);
+        return Ok((serde_json::from_str(content.as_str())?, None));
     }
 
     let workspace = match args.workspace_root.clone() {
@@ -140,6 +158,7 @@ fn load_config(args: &Args) -> Result<FsConfig> {
     };
 
     let mut config = FsConfig::for_workspace(&workspace);
+    let mut backstore_session = None;
 
     // --backstore / --backstore-root overrides
     let backstore_mode = args.backstore.as_deref().unwrap_or("hostfs");
@@ -148,10 +167,15 @@ fn load_config(args: &Args) -> Result<FsConfig> {
             config.backstore = agentharborfs_core::BackstoreMode::InMemory;
         }
         "hostfs" => {
-            let root = args
-                .backstore_root
-                .clone()
-                .unwrap_or_else(|| agentharborfs_core::config::default_backstore_root(&workspace));
+            let root = match args.backstore_root.clone() {
+                Some(root) => root,
+                None => {
+                    let session = allocate_host_backstore(&workspace)?;
+                    let root = session.root().to_path_buf();
+                    backstore_session = Some(session);
+                    root
+                }
+            };
             fs::create_dir_all(&root)?;
             config.backstore = agentharborfs_core::BackstoreMode::HostFs {
                 root,
@@ -178,7 +202,36 @@ fn load_config(args: &Args) -> Result<FsConfig> {
     // Materialization mode (clap already validated the value)
     config.overlay.materialization = args.overlay_materialization;
 
-    Ok(config)
+    // The synthesized directories (`/`, `/branches/`, each branch root) are
+    // owned like the tree they overlay, so its owner can create files at a
+    // branch root under the kernel's permission checks. (A supervisor that
+    // passes `--config` sets the owner explicitly.)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let overlaid = config.overlay.lower_root.clone().unwrap_or_else(|| workspace.clone());
+        if let Ok(metadata) = fs::metadata(&overlaid) {
+            config.security.default_uid = metadata.uid();
+            config.security.default_gid = metadata.gid();
+        }
+    }
+
+    Ok((config, backstore_session))
+}
+
+/// Sweep the workspace's backstore base for host sessions whose owner is
+/// gone, then allocate this host's own leased session backstore there.
+fn allocate_host_backstore(workspace: &Path) -> Result<SessionBackstore> {
+    let (session, report) = session_backstore::allocate_host_session(workspace)
+        .map_err(|err| anyhow!("allocating the host's session backstore: {err}"))?;
+    info!(
+        "agentharborfs-fuse-host: backstore sweep reclaimed {}, live {}, failed {}; session backstore {}",
+        report.reclaimed.len(),
+        report.live.len(),
+        report.failed.len(),
+        session.root().display()
+    );
+    Ok(session)
 }
 
 fn main() -> Result<()> {
@@ -189,7 +242,34 @@ fn main() -> Result<()> {
     info!("Starting AgentHarborFS FUSE Host");
     info!("Mount point: {}", args.mount_point.display());
 
-    let mut config = load_config(&args)?;
+    // Attach to a supervisor-created backstore's lease BEFORE anything can
+    // create or write under its root, and hold it for the whole run.
+    let _backstore_lease = match (&args.backstore_lease, &args.backstore_root) {
+        (Some(lease), Some(root)) => {
+            Some(session_backstore::attach(lease, root).map_err(|err| {
+                anyhow!(
+                    "refusing to start: cannot attach to the backstore lease {}: {err}",
+                    lease.display()
+                )
+            })?)
+        }
+        _ => None,
+    };
+    let _lower_lease = match (&args.overlay_lower_lease, &args.overlay_lower_root) {
+        (Some(lease), Some(lower)) => {
+            Some(session_backstore::attach(lease, lower).map_err(|err| {
+                anyhow!(
+                    "refusing to start: cannot hold the overlay lower's lease {}: {err}",
+                    lease.display()
+                )
+            })?)
+        }
+        _ => None,
+    };
+    // Kept alive until the filesystem is unmounted; dropping it removes
+    // this host's own session backstore (a killed host leaves it to the
+    // next sweep).
+    let (mut config, _backstore_session) = load_config(&args)?;
     if args.writeback_cache
         || std::env::var("AGENTHARBORFS_FUSE_WRITEBACK_CACHE")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
