@@ -21,7 +21,7 @@ use serde::Deserialize;
 use tracing::warn;
 
 use crate::observed_events::{ObservedEvent, ObservedEventKind, ObservedEventTimeline};
-use crate::task_manager::{ModalityTokenUsage, TokenUsage, TokenUsagePhase, TokenUsageSource};
+use crate::task_manager::{TokenUsage, TokenUsageSource};
 
 /// Known LLM API host suffixes used to filter mitmproxy captures.
 const LLM_API_HOSTS: &[&str] = &[
@@ -169,7 +169,7 @@ fn parse_single_dump(dir: &Path) -> crate::Result<Option<ObservedEvent>> {
     // Extract fields for LlmRequest event
     let model = extract_model(&response_body);
     let (response_summary, has_tool_calls) = extract_response_summary(&response_body);
-    let usage = extract_token_usage(&response_body);
+    let usage = extract_token_usage(&response_body, &req_meta.path);
     let message_count = extract_message_count(&request_body);
 
     // Timestamps
@@ -311,180 +311,18 @@ fn extract_response_summary(body: &Option<serde_json::Value>) -> (String, bool) 
 
 /// Extract the provider token-usage superset from a response body.
 ///
-/// Provider references:
-/// - OpenAI Chat/Responses usage fields:
-///   https://platform.openai.com/docs/api-reference/chat/object
-/// - Anthropic Messages usage fields:
-///   https://docs.anthropic.com/en/api/messages
-/// - Gemini `UsageMetadata` fields:
-///   https://ai.google.dev/api/generate-content#UsageMetadata
-fn extract_token_usage(body: &Option<serde_json::Value>) -> Option<TokenUsage> {
+/// Delegates to the one shared normaliser (`ah_llm_cost::normalize_usage`,
+/// EP14), keyed by the dialect the request path names so OpenAI Chat and
+/// Responses cache fields land in the same typed fields every other capture
+/// path fills. Provider references are on that function.
+fn extract_token_usage(body: &Option<serde_json::Value>, path: &str) -> Option<TokenUsage> {
     let response = body.as_ref()?;
-    let usage = response_usage_object(response)?;
-
-    let mut token_usage = TokenUsage {
-        source: TokenUsageSource::ProxyResponse,
-        raw_provider_usage_json: serde_json::to_string(usage).ok(),
-        ..TokenUsage::default()
-    };
-
-    token_usage.input_tokens = get_u64_any(
+    let usage = ah_llm_cost::usage_object(response)?;
+    Some(ah_llm_cost::normalize_usage(
+        ah_llm_cost::UsageDialect::from_path(path),
         usage,
-        &["input_tokens", "prompt_tokens", "promptTokenCount"],
-    );
-    token_usage.output_tokens = get_u64_any(
-        usage,
-        &["output_tokens", "completion_tokens", "candidatesTokenCount"],
-    );
-    token_usage.total_tokens =
-        get_u64_any(usage, &["total_tokens", "totalTokenCount"]).or_else(|| {
-            token_usage
-                .input_tokens
-                .zip(token_usage.output_tokens)
-                .map(|(input, output)| input.saturating_add(output))
-        });
-
-    token_usage.input_cached_tokens = get_nested_u64_any(
-        usage,
-        &[
-            &["input_tokens_details", "cached_tokens"],
-            &["prompt_tokens_details", "cached_tokens"],
-        ],
-    );
-    token_usage.cache_read_input_tokens = get_u64_any(usage, &["cache_read_input_tokens"]);
-    token_usage.cache_creation_input_tokens = get_u64_any(usage, &["cache_creation_input_tokens"]);
-    token_usage.cache_creation_ephemeral_5m_input_tokens = get_nested_u64_any(
-        usage,
-        &[
-            &["cache_creation", "ephemeral_5m_input_tokens"],
-            &[
-                "cache_creation_input_tokens_details",
-                "ephemeral_5m_input_tokens",
-            ],
-        ],
-    );
-    token_usage.cache_creation_ephemeral_1h_input_tokens = get_nested_u64_any(
-        usage,
-        &[
-            &["cache_creation", "ephemeral_1h_input_tokens"],
-            &[
-                "cache_creation_input_tokens_details",
-                "ephemeral_1h_input_tokens",
-            ],
-        ],
-    );
-    token_usage.cached_content_tokens = get_u64_any(usage, &["cachedContentTokenCount"]);
-
-    token_usage.input_audio_tokens = get_nested_u64_any(
-        usage,
-        &[
-            &["input_tokens_details", "audio_tokens"],
-            &["prompt_tokens_details", "audio_tokens"],
-        ],
-    );
-    token_usage.output_audio_tokens = get_nested_u64_any(
-        usage,
-        &[
-            &["output_tokens_details", "audio_tokens"],
-            &["completion_tokens_details", "audio_tokens"],
-        ],
-    );
-    token_usage.output_reasoning_tokens = get_nested_u64_any(
-        usage,
-        &[
-            &["output_tokens_details", "reasoning_tokens"],
-            &["completion_tokens_details", "reasoning_tokens"],
-        ],
-    );
-    token_usage.output_thoughts_tokens = get_u64_any(usage, &["thoughtsTokenCount"]);
-    token_usage.accepted_prediction_tokens = get_nested_u64_any(
-        usage,
-        &[&["completion_tokens_details", "accepted_prediction_tokens"]],
-    );
-    token_usage.rejected_prediction_tokens = get_nested_u64_any(
-        usage,
-        &[&["completion_tokens_details", "rejected_prediction_tokens"]],
-    );
-    token_usage.tool_use_prompt_tokens = get_u64_any(usage, &["toolUsePromptTokenCount"]);
-    token_usage.server_web_search_requests =
-        get_nested_u64_any(usage, &[&["server_tool_use", "web_search_requests"]]);
-
-    push_modality_details(
-        &mut token_usage.modality_details,
-        usage,
-        "promptTokensDetails",
-        TokenUsagePhase::Input,
-    );
-    push_modality_details(
-        &mut token_usage.modality_details,
-        usage,
-        "cacheTokensDetails",
-        TokenUsagePhase::Cache,
-    );
-    push_modality_details(
-        &mut token_usage.modality_details,
-        usage,
-        "candidatesTokensDetails",
-        TokenUsagePhase::Output,
-    );
-    push_modality_details(
-        &mut token_usage.modality_details,
-        usage,
-        "toolUsePromptTokensDetails",
-        TokenUsagePhase::ToolInput,
-    );
-
-    Some(token_usage)
-}
-
-fn response_usage_object(response: &serde_json::Value) -> Option<&serde_json::Value> {
-    response
-        .get("usage")
-        .or_else(|| response.get("usageMetadata"))
-        .or_else(|| response.get("message").and_then(|message| message.get("usage")))
-}
-
-fn get_u64_any(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
-    keys.iter().find_map(|key| value.get(*key).and_then(|value| value.as_u64()))
-}
-
-fn get_nested_u64(value: &serde_json::Value, path: &[&str]) -> Option<u64> {
-    let mut current = value;
-    for segment in path {
-        current = current.get(*segment)?;
-    }
-    current.as_u64()
-}
-
-fn get_nested_u64_any(value: &serde_json::Value, paths: &[&[&str]]) -> Option<u64> {
-    paths.iter().find_map(|path| get_nested_u64(value, path))
-}
-
-fn push_modality_details(
-    details: &mut Vec<ModalityTokenUsage>,
-    usage: &serde_json::Value,
-    field: &str,
-    phase: TokenUsagePhase,
-) {
-    let Some(items) = usage.get(field).and_then(|value| value.as_array()) else {
-        return;
-    };
-
-    for item in items {
-        let modality = item.get("modality").and_then(|value| value.as_str()).unwrap_or("unknown");
-        let tokens = item
-            .get("tokenCount")
-            .or_else(|| item.get("token_count"))
-            .and_then(|value| value.as_u64());
-
-        if let Some(tokens) = tokens {
-            details.push(ModalityTokenUsage {
-                phase,
-                modality: modality.to_string(),
-                tokens,
-            });
-        }
-    }
+        TokenUsageSource::ProxyResponse,
+    ))
 }
 
 /// Extract the number of messages from the request body.
@@ -501,6 +339,7 @@ fn extract_message_count(body: &Option<serde_json::Value>) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::task_manager::TokenUsagePhase;
     use std::fs;
     use tempfile::TempDir;
 

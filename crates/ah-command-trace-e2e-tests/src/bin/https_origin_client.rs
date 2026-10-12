@@ -11,7 +11,7 @@
 
 #![allow(clippy::print_stdout, clippy::disallowed_methods)]
 
-use std::{fs::File, io::BufReader, net::SocketAddr, sync::Arc};
+use std::{collections::BTreeMap, fs::File, io::BufReader, net::SocketAddr, sync::Arc};
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::{
@@ -45,7 +45,8 @@ async fn main() -> Result<()> {
         anyhow!("usage: https_origin_client <connect-addr> <origin-host> <ca-cert-pem> <path>")
     })?;
     let request_paths = args.collect::<Vec<_>>();
-    if request_paths.is_empty() {
+    let scripted = scripted_requests()?;
+    if request_paths.is_empty() && scripted.is_empty() {
         bail!(
             "usage: https_origin_client <connect-addr> <origin-host> <ca-cert-pem> <path> [path ...]"
         );
@@ -70,6 +71,18 @@ async fn main() -> Result<()> {
     for request_path in request_paths {
         send_request(&connector, connect_addr, &origin_host, &request_path).await?;
     }
+    for request in scripted {
+        let body = serde_json::to_vec(&request.body).context("encode scripted request body")?;
+        send_raw_request(
+            &connector,
+            connect_addr,
+            &origin_host,
+            &request.path,
+            &request.headers,
+            &body,
+        )
+        .await?;
+    }
 
     Ok(())
 }
@@ -80,14 +93,6 @@ async fn send_request(
     origin_host: &str,
     request_path: &str,
 ) -> Result<()> {
-    let stream = TcpStream::connect(connect_addr)
-        .await
-        .with_context(|| format!("connect to origin address {connect_addr}"))?;
-    let server_name = ServerName::try_from(origin_host.to_string())
-        .context("origin host is not a valid TLS name")?;
-    let mut stream =
-        connector.connect(server_name, stream).await.context("complete TLS handshake")?;
-
     // Outbound Secret Shielding e2e (M6): when the harness injects secret values
     // through the environment, weave them into the request body so the real
     // transparent-capture + shielding path tokenizes them before they reach the
@@ -130,18 +135,77 @@ async fn send_request(
         })
     };
     let body = serde_json::to_vec(&payload).context("encode request body")?;
+    send_raw_request(
+        connector,
+        connect_addr,
+        origin_host,
+        request_path,
+        &BTreeMap::new(),
+        &body,
+    )
+    .await
+}
+
+/// One request of a scripted sequence (`AH_HTTPS_ORIGIN_CLIENT_REQUESTS_FILE`).
+///
+/// The cost-accounting e2e tests (EP14) need provider-shaped bodies — a
+/// streaming flag, cache directives, a per-request API key that gives the
+/// scenario mock a fresh session — rather than the fixed probe body above.
+#[derive(Debug, serde::Deserialize)]
+struct ScriptedRequest {
+    path: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    body: serde_json::Value,
+}
+
+fn scripted_requests() -> Result<Vec<ScriptedRequest>> {
+    let Some(path) = std::env::var_os("AH_HTTPS_ORIGIN_CLIENT_REQUESTS_FILE") else {
+        return Ok(Vec::new());
+    };
+    let text = std::fs::read_to_string(&path).context("read scripted requests file")?;
+    let requests: Vec<ScriptedRequest> =
+        serde_json::from_str(&text).context("parse scripted requests file")?;
+    for request in &requests {
+        if !request.path.starts_with('/') {
+            bail!("scripted request path must start with '/'");
+        }
+    }
+    Ok(requests)
+}
+
+async fn send_raw_request(
+    connector: &TlsConnector,
+    connect_addr: SocketAddr,
+    origin_host: &str,
+    request_path: &str,
+    extra_headers: &BTreeMap<String, String>,
+    body: &[u8],
+) -> Result<()> {
+    let stream = TcpStream::connect(connect_addr)
+        .await
+        .with_context(|| format!("connect to origin address {connect_addr}"))?;
+    let server_name = ServerName::try_from(origin_host.to_string())
+        .context("origin host is not a valid TLS name")?;
+    let mut stream =
+        connector.connect(server_name, stream).await.context("complete TLS handshake")?;
+    let extra = extra_headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect::<String>();
     let request = format!(
         "POST {request_path} HTTP/1.1\r\n\
          host: {origin_host}\r\n\
          content-type: application/json\r\n\
          x-child-helper: https_origin_client\r\n\
+         {extra}\
          content-length: {}\r\n\
          connection: close\r\n\
          \r\n",
         body.len()
     );
     stream.write_all(request.as_bytes()).await?;
-    stream.write_all(&body).await?;
+    stream.write_all(body).await?;
     stream.flush().await?;
 
     let mut response = Vec::new();

@@ -48,10 +48,11 @@ fn llm_request(model: &str, input: u64, output: u64, ts: u64) -> SessionEvent {
         message_count: 2,
         response_summary: b"...".to_vec(),
         has_tool_calls: false,
-        usage: Some(usage(input, output)),
+        usage: Some(usage(input, output).into()),
         serving_credential_account: None,
         is_session_tied: true,
         timestamp: ts,
+        capture: None,
     })
 }
 

@@ -742,6 +742,7 @@ async fn t_binding_without_a_resolved_directory_creates_nothing() {
         plaintext_artifacts: None,
         credential_broker: None,
         request_record_tee: None,
+        capture_attribution: Default::default(),
         task_tracker: None,
     })
     .await
@@ -803,6 +804,7 @@ async fn t_binding_without_a_resolved_directory_creates_nothing() {
         ),
         credential_broker: None,
         request_record_tee: None,
+        capture_attribution: Default::default(),
         task_tracker: None,
     })
     .await

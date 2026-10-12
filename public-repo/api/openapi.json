@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.5"
+    "version": "0.6.8"
   },
   "servers": [
     {
@@ -1957,7 +1957,7 @@
       },
       "BudgetUnit": {
         "type": "string",
-        "description": "What a spend ceiling is counted in — `Task-Orchestration-SDK.md`\n§\"Spend budget\".\n\n`usd` is part of the wire contract and is therefore representable, but a\ndeployment without a per-model price table cannot ENFORCE one, and a blended\nrate invented server-side would report a spend figure nobody could reconcile\nagainst an invoice. The daemon refuses such a ceiling at task creation rather\nthan accepting it and mis-enforcing it.",
+        "description": "What a spend ceiling is counted in — `Task-Orchestration-SDK.md`\n§\"Spend budget\".\n\n`usd` is enforced from the versioned per-model price table (EP14,\n`crates/ah-llm-cost/data/price-table.toml`): spend is priced per request at\nthat table's rates, and work on a model the table does not price is refused\nadmission under a `usd` ceiling rather than priced at an invented rate.",
         "enum": [
           "tokens",
           "usd"
@@ -10528,7 +10528,8 @@
         "enum": [
           "human",
           "manager",
-          "system"
+          "system",
+          "unknown"
         ]
       },
       "SessionDeliveryReconciliationOutcome": {
@@ -12426,6 +12427,60 @@
           }
         }
       },
+      "SessionLlmRequestCapture": {
+        "type": "object",
+        "description": "Attribution and request-side cache facts of one captured LLM request\n(EP14; `specs/LLM-Request-Capture.md` § \"Planned Changes: Cost and Cache\nAccounting\").",
+        "properties": {
+          "cacheObservation": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Request-side prompt-cache facts (EP14): the cache directives the request\ncarried and its prefix fingerprint chain, as the JSON of\n`ah_llm_cost::CacheObservation`. Carried as JSON because the observation\nis versioned by its own `schemaVersion` and read by the cost reports,\nnot by the wire contract."
+          },
+          "providerHost": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The provider host the request was captured for (`api.anthropic.com`)."
+          },
+          "sessionId": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The Agent Harbor session this request was made by (EP14 attribution).\n\nThe capture used to record the PROVIDER HOST in its session field; this\nis the AH session id the capture process was launched for, or that the\nrecorder stamped. `None` on legacy recordings and paths that know no\nsession. UTF-8."
+          },
+          "taskId": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The Agent Harbor task the session belongs to, when the launcher knew it."
+          }
+        }
+      },
       "SessionLlmRequestEvent": {
         "type": "object",
         "description": "LLM API request event — captured when request tracking is enabled",
@@ -12438,6 +12493,17 @@
           "timestamp"
         ],
         "properties": {
+          "capture": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionLlmRequestCapture",
+                "description": "Who the request is attributed to and what it asked of the prompt cache\n(EP14). Behind an `Arc` so the attribution does not inflate every\n`SessionEvent` (the enum is sized by its largest variant, and this one\nis already the largest). `None` on legacy recordings and on paths that\ncapture nothing beyond the usage."
+              }
+            ]
+          },
           "hasToolCalls": {
             "type": "boolean"
           },
@@ -12488,7 +12554,8 @@
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/TokenUsage"
+                "$ref": "#/components/schemas/TokenUsage",
+                "description": "Behind an `Arc`: the usage superset is the bulk of this event, and\n`SessionEvent` is sized by its largest variant (EP14 grew it past\n`clippy::large_enum_variant`). SSZ encodes `Arc<T>` exactly as `T`."
               }
             ]
           }
@@ -15833,6 +15900,15 @@
               "null"
             ],
             "format": "int64",
+            "minimum": 0
+          },
+          "cacheWriteTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "OpenAI prompt-cache write tokens (Chat `prompt_tokens_details` /\nResponses `input_tokens_details` `cache_write_tokens`): a SUBSET of\n`inputTokens`, unlike Anthropic's `cacheCreationInputTokens`.",
             "minimum": 0
           },
           "cachedContentTokens": {

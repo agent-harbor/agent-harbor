@@ -95,6 +95,7 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
         plaintext_artifacts: None,
         credential_broker: None,
         request_record_tee: None,
+        capture_attribution: Default::default(),
         task_tracker: None,
     })
     .await
@@ -145,7 +146,10 @@ async fn shim_redirects_https_child_to_raw_tls_mitm_and_local_upstream() {
         .expect("MITM expected event");
     match event {
         ExpectedEventRequest::LlmApiCall(data) => {
-            assert_eq!(data.session_id_str().expect("session id"), origin_host);
+            // EP14: the provider host has its own field; the session field carries
+            // the AH session, which this capture was not given.
+            assert_eq!(data.provider_host.as_slice(), origin_host.as_bytes());
+            assert!(data.session_id.is_empty());
             assert_eq!(data.model_str().expect("model"), "shim-mitm-test-model");
             assert_eq!(data.message_count, 1);
             assert!(

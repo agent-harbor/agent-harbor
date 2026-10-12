@@ -202,6 +202,13 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
             credential_wait_ms: 100,
             rate_limit_wait_ms: 200,
             serving_credential_account: b"primary".to_vec(),
+            provider_host: b"api.openai.com".to_vec(),
+            task_id: b"task-1".to_vec(),
+            cache_read_tokens: 4,
+            cache_write_tokens: 2,
+            cache_write_5m_tokens: 0,
+            cache_write_1h_tokens: 0,
+            cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
         },
     );
 
@@ -223,6 +230,17 @@ fn proxy_llm_api_call_notification_decodes_with_core_client_wire_shape() {
     assert_eq!(decoded.serving_credential_account.as_slice(), b"primary");
     assert_eq!(decoded.proxy_wait_ms(), 300);
     assert_eq!(decoded.model_wait_ms(), 700);
+    // EP14 fields cross the wire in lockstep too.
+    assert_eq!(decoded.provider_host.as_slice(), b"api.openai.com");
+    assert_eq!(decoded.task_id.as_slice(), b"task-1");
+    assert_eq!(
+        (decoded.cache_read_tokens, decoded.cache_write_tokens),
+        (4, 2)
+    );
+    assert_eq!(
+        decoded.cache_observation_json.as_slice(),
+        br#"{"schemaVersion":1}"#
+    );
 }
 
 #[test]

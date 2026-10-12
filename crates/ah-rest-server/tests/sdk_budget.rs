@@ -38,7 +38,8 @@ use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
 use ah_local_db::TaskLaunchParamsRecord;
 use ah_rest_api_contract::{
     BudgetUnit, CreateTaskRequest, CreateTaskResponse, OutputConfig, RepoConfig, RepoMode,
-    RuntimeConfig, RuntimeType, SessionEvent, SessionStatus, TaskBudget,
+    RuntimeConfig, RuntimeType, SessionEvent, SessionLlmRequestCapture, SessionLlmRequestEvent,
+    SessionStatus, TaskBudget, TokenUsage, TokenUsageSource,
 };
 use ah_rest_api_contract::{FilterQuery, LogEntry, LogQuery, Session};
 use ah_rest_client::{AuthConfig, RestClient};
@@ -1579,11 +1580,14 @@ async fn an_unusable_ceiling_is_refused_at_task_creation() -> anyhow::Result<()>
         ("negative", json!({ "total": -5 })),
         ("unit-only", json!({ "unit": "tokens" })),
         ("unknown-unit", json!({ "total": 100, "unit": "credits" })),
-        // `usd` is representable in the wire contract and NOT enforceable here:
-        // there is no per-model price table, and a blended rate invented in the
-        // daemon would report a figure nobody could reconcile against an
-        // invoice. Refused explicitly rather than accepted and mis-enforced.
-        ("usd", json!({ "total": 100, "unit": "usd" })),
+        // `usd` is enforced from the price table (EP14), and this task's agent
+        // runs `sonnet` — an agent alias the table does not price, because what
+        // it resolves to depends on the agent's version. A dollar ceiling over
+        // spend it cannot price is refused rather than mis-enforced.
+        (
+            "usd-on-an-unpriced-model",
+            json!({ "total": 100, "unit": "usd" }),
+        ),
         // A misspelling INSIDE the budget object. `deny_unknown_fields` is what
         // makes this a refusal rather than a ceiling of nothing.
         ("inner-typo", json!({ "totl": 250_000 })),
@@ -1960,6 +1964,172 @@ async fn two_concurrent_spawns_against_room_for_one_admit_exactly_one() -> anyho
         reviewers, 1,
         "exactly one reviewer session exists: {sessions}"
     );
+
+    stop(server).await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// EP14: a `usd` ceiling, enforced from the versioned price table
+// ---------------------------------------------------------------------------
+
+/// The priced model the usd task runs: Claude Opus 5.5 at $4 input, $20
+/// output, $5 / $8 for 5-minute / 1-hour cache writes and $0.20 for cache reads
+/// per million tokens (`crates/ah-llm-cost/data/price-table.toml`).
+const USD_TASK_MODEL: &str = "claude-opus-5-5";
+
+fn agent_choice(model: &str) -> AgentChoice {
+    AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Claude,
+            version: "latest".to_string(),
+        },
+        model: model.to_string(),
+        count: 1,
+        settings: HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+        tier: None,
+    }
+}
+
+impl RunningServer {
+    /// Report one captured LLM request, as the recorder does from the proxy's
+    /// `LlmApiCall`: model plus typed usage with cache reads and tiered writes.
+    async fn report_llm_request(&self, session_id: &str, model: &str, usage: TokenUsage) {
+        self.session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::LlmRequest(SessionLlmRequestEvent {
+                    model: model.as_bytes().to_vec(),
+                    message_count: 3,
+                    response_summary: b"ok".to_vec(),
+                    has_tool_calls: false,
+                    usage: Some(usage.into()),
+                    serving_credential_account: None,
+                    is_session_tied: true,
+                    timestamp: chrono::Utc::now().timestamp() as u64,
+                    capture: Some(std::sync::Arc::new(SessionLlmRequestCapture {
+                        session_id: Some(session_id.as_bytes().to_vec()),
+                        provider_host: Some(b"api.anthropic.com".to_vec()),
+                        ..Default::default()
+                    })),
+                }),
+            )
+            .await
+            .expect("push llm_request");
+    }
+}
+
+/// EP14: a task with a `usd` ceiling admits sub-sessions while spend PRICED
+/// FROM THE TABLE leaves room, returns `budget_exhausted` once it does not, and
+/// refuses a sub-session on a model the table does not price.
+#[tokio::test]
+async fn e2e_cost_usd_budget_enforced_from_price_table() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = start_server(temp.path()).await?;
+    let workspace = temp.path().join("workspace");
+    std::fs::create_dir_all(&workspace)?;
+    let mut request = task_request(&workspace, None);
+    request.budget = Some(TaskBudget {
+        unit: BudgetUnit::Usd,
+        total: 0.5,
+    });
+    request.agents = vec![agent_choice(USD_TASK_MODEL)];
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let created: CreateTaskResponse = client.create_task(&request).await?;
+    settle_startup_sessions(&server, &created.task_id).await?;
+    let task_id = created.task_id;
+    let token = server.manager_token(&task_id);
+    let http = Client::new();
+
+    let budget = read_budget(&http, &server, &token, &task_id).await?;
+    assert_eq!(budget["unit"], "usd", "{budget}");
+    assert_eq!(budget["total"], 0.5, "{budget}");
+
+    // A sub-session on a model the table does not price is refused admission
+    // under the usd ceiling, even with the whole budget free.
+    let (status, refusal) = spawn_session(
+        &http,
+        &server,
+        &token,
+        &task_id,
+        json!({
+            "role": "reviewer",
+            "prompt": "Review the diff.",
+            "agent": serde_json::to_value(agent_choice("sonnet"))?,
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refusal}");
+    let text = refusal.to_string();
+    assert!(
+        text.contains("'sonnet'") && text.contains("price table"),
+        "{refusal}"
+    );
+
+    // A priced reviewer fits: its reservation is the 40k-token role estimate
+    // priced at the model's rates (90% base input, 10% output).
+    let reviewer_reservation = (36_000.0 * 4.0 + 4_000.0 * 20.0) / 1_000_000.0;
+    let (status, body) = spawn_session(
+        &http,
+        &server,
+        &token,
+        &task_id,
+        json!({ "role": "reviewer", "prompt": "Review the diff." }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let session_id = body["id"].as_str().expect("session id").to_string();
+    let budget = read_budget(&http, &server, &token, &task_id).await?;
+    let reserved = budget["reserved"].as_f64().expect("reserved");
+    assert!((reserved - reviewer_reservation).abs() < 1e-9, "{budget}");
+
+    // It spends $0.30 at table prices: 40k uncached input ($0.16), 100k cache
+    // reads ($0.02), 10k 5-minute writes ($0.05), 5k 1-hour writes ($0.04)
+    // and 1.5k output ($0.03).
+    server
+        .report_llm_request(
+            &session_id,
+            USD_TASK_MODEL,
+            TokenUsage {
+                source: TokenUsageSource::ProxyResponse,
+                input_tokens: Some(40_000),
+                output_tokens: Some(1_500),
+                cache_read_input_tokens: Some(100_000),
+                cache_creation_input_tokens: Some(15_000),
+                cache_creation_ephemeral_5m_input_tokens: Some(10_000),
+                cache_creation_ephemeral_1h_input_tokens: Some(5_000),
+                ..TokenUsage::default()
+            },
+        )
+        .await;
+    server.end_session(&session_id, SessionStatus::Completed).await;
+
+    let budget = read_budget(&http, &server, &token, &task_id).await?;
+    let spent = budget["spent"].as_f64().expect("spent");
+    assert!(
+        (spent - 0.30).abs() < 1e-9,
+        "spend is priced from the table: {budget}"
+    );
+    assert_eq!(budget["reserved"], 0.0, "{budget}");
+    let remaining = budget["remaining"].as_f64().expect("remaining");
+    assert!((remaining - 0.20).abs() < 1e-9, "{budget}");
+
+    // $0.20 left is less than a reviewer's $0.224 reservation: refused.
+    let (status, refusal) = spawn_session(
+        &http,
+        &server,
+        &token,
+        &task_id,
+        json!({ "role": "reviewer", "prompt": "Review it again." }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refusal}");
+    assert_eq!(refusal["error"], "budget_exhausted", "{refusal}");
+    assert_eq!(refusal["unit"], "usd", "{refusal}");
+    let required = refusal["required"].as_f64().expect("required");
+    assert!((required - reviewer_reservation).abs() < 1e-9, "{refusal}");
 
     stop(server).await;
     Ok(())

@@ -409,6 +409,31 @@ longer supported.
   - Agents that run inference server-side (`amp`) never send an LLM request, so
     there is no response for a `usage` block to ride on and the directive has no
     effect for them.
+  - **Prompt-cache fields** (cost and cache accounting; see
+    [LLM Request Capture](LLM-Request-Capture.md#planned-changes-cost-and-cache-accounting)
+    and [Prompt Caching](3rd-Party-Agents/Prompt-Caching.md)). All optional; a
+    turn that states none of them puts exactly the `usage` on the wire it always
+    did, so every existing scenario is unchanged:
+    - `cacheReadTokens`: input tokens read from the prompt cache.
+    - `cacheWrite5mTokens`, `cacheWrite1hTokens`: input tokens written to the
+      cache with a 5-minute or 1-hour lifetime.
+    - `cacheWriteTokens`: all cache writes; defaults to the sum of the two tier
+      fields.
+
+    With any cache field present, `inputTokens` is the **uncached** input, and
+    the mock renders each dialect's own convention:
+
+    | Dialect                 | Input count                                 | Cache reads                           | Cache writes                                                                                                                                         |
+    | ----------------------- | ------------------------------------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+    | Anthropic Messages      | `input_tokens` = `inputTokens`              | `cache_read_input_tokens`             | `cache_creation_input_tokens`, split by tier in `cache_creation.ephemeral_5m_input_tokens` / `ephemeral_1h_input_tokens` when a tier field is stated |
+    | OpenAI Chat Completions | `prompt_tokens` = input + reads + writes    | `prompt_tokens_details.cached_tokens` | `prompt_tokens_details.cache_write_tokens`                                                                                                           |
+    | OpenAI Responses        | `input_tokens` = input + reads + writes     | `input_tokens_details.cached_tokens`  | `input_tokens_details.cache_write_tokens`                                                                                                            |
+    | Gemini                  | `promptTokenCount` = input + reads + writes | `cachedContentTokenCount`             | not reported (Gemini reports no writes)                                                                                                              |
+
+    `totalTokens` defaults to the dialect's input count plus `outputTokens`.
+    Streaming responses carry the same counts: Anthropic on `message_start`,
+    OpenAI on the final chunk or `response.completed`, Gemini on its
+    `usageMetadata`.
 
   ```yaml
   - llmResponse:
@@ -418,6 +443,19 @@ longer supported.
       - usage:
           inputTokens: 41000
           outputTokens: 850
+  ```
+
+  ```yaml
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Mostly cached.'
+      - usage:
+          inputTokens: 1000 # uncached
+          outputTokens: 2000
+          cacheReadTokens: 100000
+          cacheWrite5mTokens: 20000
+          cacheWrite1hTokens: 10000
   ```
 
 #### Meta Fields in Timeline Events

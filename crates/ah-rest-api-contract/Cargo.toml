@@ -22,7 +22,7 @@ ethereum_ssz = { workspace = true }
 ethereum_ssz_derive = { workspace = true }
 regex = "1"
 schemars = { version = "0.8", features = ["chrono"] }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true, features = ["derive", "rc"] }
 serde_bytes = "0.11"
 serde_json = { workspace = true }
 sha2 = { workspace = true }

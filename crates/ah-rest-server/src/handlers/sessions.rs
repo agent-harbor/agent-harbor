@@ -3755,6 +3755,7 @@ async fn resolve_branch_envelope(
         tenant_ctx,
         task_id,
         &role,
+        &agent.model,
         "branched session",
     )
     .await?;

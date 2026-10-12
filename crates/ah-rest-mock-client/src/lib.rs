@@ -974,11 +974,15 @@ impl ah_core::RestApiClient for MockRestClient {
                                 message_count,
                                 response_summary: response_summary.into_bytes(),
                                 has_tool_calls,
-                                usage: usage.as_deref().map(ah_rest_api_contract::TokenUsage::from),
+                                usage: usage
+                                    .as_deref()
+                                    .map(ah_rest_api_contract::TokenUsage::from)
+                                    .map(std::sync::Arc::new),
                                 serving_credential_account: serving_credential_account
                                     .map(String::into_bytes),
                                 is_session_tied,
                                 timestamp,
+                                capture: None,
                             },
                         ),
                         ah_core::SessionEvent::ContextFiles {

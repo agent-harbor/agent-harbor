@@ -90,16 +90,17 @@ fn llm_request(model: &str, input: u64, output: u64, ts: u64) -> SessionEvent {
         message_count: 3,
         response_summary: b"...".to_vec(),
         has_tool_calls: false,
-        usage: Some(ah_rest_api_contract::TokenUsage {
+        usage: Some(std::sync::Arc::new(ah_rest_api_contract::TokenUsage {
             source: ah_rest_api_contract::TokenUsageSource::ProviderReported,
             input_tokens: Some(input),
             output_tokens: Some(output),
             total_tokens: Some(input + output),
             ..ah_rest_api_contract::TokenUsage::default()
-        }),
+        })),
         serving_credential_account: None,
         is_session_tied: true,
         timestamp: ts,
+        capture: None,
     })
 }
 

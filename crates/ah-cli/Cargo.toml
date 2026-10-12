@@ -404,6 +404,8 @@ ah-server = { workspace = true }
 flate2 = "1"
 
 # UI and TUI dependencies
+ah-analytics = { workspace = true }
+ah-llm-cost = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
 # TPWI M23: the native root of trust that gates credential unwrap on a local

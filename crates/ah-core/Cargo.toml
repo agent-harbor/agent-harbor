@@ -22,6 +22,7 @@ ah-command-trace-proto = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-ipc = { workspace = true }
+ah-llm-cost = { workspace = true }
 ah-local-db = { workspace = true }
 ah-proc-contain = { workspace = true }
 ah-repo = { workspace = true }

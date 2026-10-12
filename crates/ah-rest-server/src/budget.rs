@@ -219,11 +219,10 @@ pub const ASK_ROLE: &str = "ask";
 /// Re-exported from the wire contract rather than restated here: the unit a
 /// caller DECLARES and the unit `GET /budget` REPORTS must be the same type, or
 /// a third member added to one of them would compile against the other and mean
-/// something else. `usd` is representable because
-/// `Task-Orchestration-SDK.md` names it, but a task may not currently declare
-/// one — see [`BudgetCeiling::from_request`]. Enforcing a dollar ceiling needs
-/// per-model pricing this deployment does not have, and a blended rate invented
-/// here would report a spend figure nobody could reconcile against an invoice.
+/// something else. A `usd` ceiling is enforced from the versioned price table
+/// (EP14): spend is each request's cost at that table's rates, never a blended
+/// rate, and work on a model the table does not price is refused admission
+/// (see [`role_estimate`] and [`session_spend`]).
 pub use ah_rest_api_contract::BudgetUnit;
 
 /// The ceiling itself. `total: None` is uncapped.
@@ -258,17 +257,6 @@ impl BudgetCeiling {
         let Some(budget) = budget else {
             return Ok(None);
         };
-        match budget.unit {
-            BudgetUnit::Tokens => {}
-            BudgetUnit::Usd => {
-                return Err(
-                    "a usd spend ceiling is not enforceable on this deployment: there is no \
-                     per-model price table, and a blended rate invented here would report a \
-                     figure nobody could reconcile. Declare the ceiling in `tokens`"
-                        .to_string(),
-                );
-            }
-        }
         if !budget.total.is_finite() || budget.total < 0.0 {
             return Err(format!(
                 "budget total '{}' must be a finite, non-negative number of {}",
@@ -329,17 +317,10 @@ impl BudgetCeiling {
 
         let unit = match raw_unit {
             None | Some("tokens") => BudgetUnit::Tokens,
-            Some("usd") => {
-                return Err(
-                    "a usd spend ceiling is not enforceable on this deployment: there is no \
-                     per-model price table, and a blended rate invented here would report a \
-                     figure nobody could reconcile. Declare the ceiling in `tokens`"
-                        .to_string(),
-                );
-            }
+            Some("usd") => BudgetUnit::Usd,
             Some(other) => {
                 return Err(format!(
-                    "unknown budget unit '{other}'; the spend ceiling is declared in `tokens`"
+                    "unknown budget unit '{other}'; the spend ceiling is declared in `tokens` or `usd`"
                 ));
             }
         };
@@ -394,6 +375,15 @@ pub struct BudgetSnapshot {
     /// expected to spend beyond what they already have.
     pub reserved: f64,
     pub breakdown: BudgetBreakdown,
+    /// Sessions whose spend could not be priced under a `usd` ceiling (EP14).
+    /// Their cost is not in `spent`; while any exist the task admits nothing,
+    /// because spend that cannot be priced cannot be bounded.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unpriced_sessions: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl BudgetSnapshot {
@@ -408,6 +398,9 @@ impl BudgetSnapshot {
 
     /// May this task afford to start work costing `required`?
     pub fn admits(&self, required: f64) -> bool {
+        if self.unpriced_sessions > 0 {
+            return false;
+        }
         match self.available() {
             None => true,
             Some(available) => available >= required,
@@ -423,15 +416,24 @@ impl BudgetSnapshot {
             reserved: self.reserved,
             available: self.available().unwrap_or_default(),
             required,
-            detail: format!(
-                "{what} needs {required} {unit} and this task has {available} {unit} available \
-                 ({remaining} remaining, {reserved} reserved for work already admitted). The \
-                 ceiling is set at task creation; ask the user to raise it via feedback.ask",
-                unit = self.unit,
-                available = self.available().unwrap_or_default(),
-                remaining = self.remaining.unwrap_or_default(),
-                reserved = self.reserved,
-            ),
+            detail: if self.unpriced_sessions > 0 {
+                format!(
+                    "{what} cannot be admitted: {count} session(s) of this task spent on a model \
+                     the price table does not price, so the task's usd spend cannot be bounded",
+                    count = self.unpriced_sessions,
+                )
+            } else {
+                format!(
+                    "{what} needs {required} {unit} and this task has {available} {unit} \
+                     available ({remaining} remaining, {reserved} reserved for work already \
+                     admitted). The ceiling is set at task creation; ask the user to raise it via \
+                     feedback.ask",
+                    unit = self.unit,
+                    available = self.available().unwrap_or_default(),
+                    remaining = self.remaining.unwrap_or_default(),
+                    reserved = self.reserved,
+                )
+            },
         }
     }
 }
@@ -467,8 +469,16 @@ pub struct SessionSpend {
     /// Whether the session has reached a terminal status. A non-terminal
     /// session still holds a reservation.
     pub terminal: bool,
-    /// What it has already spent, read off its event log.
+    /// What it has already spent, read off its event log, in the ceiling's unit.
     pub actual: f64,
+    /// What it is expected to spend in all, in the ceiling's unit: the role
+    /// estimate, priced at its model's rates under a `usd` ceiling (see
+    /// [`role_estimate`]). Held as a reservation while the session runs.
+    pub estimate: f64,
+    /// Spend that could not be priced: under a `usd` ceiling, usage on a model
+    /// the price table does not price. Such spend is unbounded, so a task
+    /// carrying any admits nothing more (see [`BudgetSnapshot::admits`]).
+    pub unpriced: bool,
 }
 
 /// What one role is expected to spend, in tokens.
@@ -506,6 +516,138 @@ pub fn ask_estimate_tokens(providers: usize) -> f64 {
     DEFAULT_ASK_ESTIMATE_TOKENS * (providers.max(1) as f64)
 }
 
+/// The share of a role's token estimate reserved at the OUTPUT rate under a
+/// `usd` ceiling; the rest is reserved at the base (uncached) input rate.
+///
+/// A reservation is an estimate, and like [`role_estimate_tokens`] it errs
+/// generous: it assumes no cache reads at all (agents re-send their context
+/// every turn, so most real input is a cheap cache read) and an output share
+/// above what coding agents typically produce. Settlement on completion
+/// replaces it with the session's priced actual spend.
+pub const USD_ESTIMATE_OUTPUT_SHARE: f64 = 0.1;
+
+/// The price table `usd` ceilings are enforced from: the versioned table built
+/// into this binary (`crates/ah-llm-cost/data/price-table.toml`).
+pub fn price_table() -> Result<&'static ah_llm_cost::PriceTable, String> {
+    static TABLE: std::sync::OnceLock<Result<ah_llm_cost::PriceTable, String>> =
+        std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| ah_llm_cost::PriceTable::builtin().map_err(|error| error.to_string()))
+        .as_ref()
+        .map_err(|error| format!("the built-in price table is unusable: {error}"))
+}
+
+/// The refusal for work on a model the price table does not price.
+pub fn unpriced_model_refusal(model: &str, what: &str) -> String {
+    let version = price_table().map(|table| table.version.clone()).unwrap_or_default();
+    format!(
+        "{what} runs model '{model}', which the price table (version {version}) does not price, \
+         so under a usd ceiling its spend could not be bounded. Name a priced model (a full model \
+         id such as 'claude-opus-5-5' or 'gpt-5.5'; agent aliases like 'sonnet' are not priced \
+         because what they resolve to depends on the agent's version), or declare the ceiling \
+         in tokens"
+    )
+}
+
+/// What a session of `role` on `model` is expected to spend, in `unit`.
+///
+/// `Err` (with the refusal text) when the ceiling is in `usd` and the table
+/// does not price `model`: work whose cost cannot be bounded is not admitted
+/// under a dollar ceiling.
+pub fn role_estimate(unit: BudgetUnit, role: &str, model: &str) -> Result<f64, String> {
+    let tokens = role_estimate_tokens(role);
+    match unit {
+        BudgetUnit::Tokens => Ok(tokens),
+        BudgetUnit::Usd => {
+            let table = price_table()?;
+            let today = chrono::Utc::now().date_naive();
+            let output = tokens * USD_ESTIMATE_OUTPUT_SHARE;
+            let input = tokens - output;
+            let rates = table
+                .rates(model, input as u64, Some(today))
+                .ok_or_else(|| unpriced_model_refusal(model, &format!("a '{role}' session")))?;
+            Ok((input * rates.input + output * rates.output) / 1_000_000.0)
+        }
+    }
+}
+
+/// A session's spend read off its event log, in `unit`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SessionSpendReading {
+    pub actual: f64,
+    /// Some of the usage could not be priced (see [`SessionSpend::unpriced`]).
+    pub unpriced: bool,
+}
+
+/// A session's spend in the ceiling's unit.
+///
+/// Tokens: [`session_tokens`]. Usd: each `LlmRequest` is priced at its own
+/// model's rates, cache reads and writes by tier included. A request whose
+/// capture names no model, and a `turn_complete` (which never names one), are
+/// priced at the session's model. A request on a model the table does not
+/// price is NOT re-priced at the session's model — that would be a rate
+/// invented for it — so it marks the reading `unpriced`, as does any usage
+/// that no row prices, rather than being dropped or guessed.
+pub fn session_spend(
+    unit: BudgetUnit,
+    events: &[SessionEvent],
+    session_model: &str,
+) -> SessionSpendReading {
+    if unit == BudgetUnit::Tokens {
+        return SessionSpendReading {
+            actual: session_tokens(events) as f64,
+            unpriced: false,
+        };
+    }
+    let Ok(table) = price_table() else {
+        return SessionSpendReading {
+            actual: 0.0,
+            unpriced: true,
+        };
+    };
+    let mut actual = 0.0;
+    let mut unpriced = false;
+    for event in events {
+        let (model, tokens, day) = match event {
+            SessionEvent::LlmRequest(request) => {
+                let Some(usage) = request.usage.as_ref() else {
+                    continue;
+                };
+                let tokens = ah_llm_cost::UsageBreakdown::from_usage(
+                    &ah_domain_types::TokenUsage::from(usage.as_ref()),
+                );
+                let captured = String::from_utf8_lossy(&request.model).trim().to_string();
+                let day = chrono::DateTime::from_timestamp(request.timestamp as i64, 0)
+                    .map(|at| at.date_naive());
+                let model = if captured.is_empty() {
+                    session_model.to_string()
+                } else {
+                    captured
+                };
+                (model, tokens, day)
+            }
+            SessionEvent::TurnComplete(turn) => (
+                session_model.to_string(),
+                ah_llm_cost::UsageBreakdown {
+                    uncached_input: turn.input_tokens,
+                    output: turn.output_tokens,
+                    ..Default::default()
+                },
+                None,
+            ),
+            _ => continue,
+        };
+        if tokens == ah_llm_cost::UsageBreakdown::default() {
+            continue;
+        }
+        match table.cost(&model, &tokens, day) {
+            Some((_, cost)) => actual += cost.total(),
+            None => unpriced = true,
+        }
+    }
+    SessionSpendReading { actual, unpriced }
+}
+
 /// Fold a task's sessions into the budget the SDK reports.
 ///
 /// `reserved` is `estimate - already spent`, floored at zero. An in-flight
@@ -515,16 +657,19 @@ pub fn snapshot(ceiling: &BudgetCeiling, sessions: &[SessionSpend]) -> BudgetSna
     let mut asks = 0.0;
     let mut session_spend = 0.0;
     let mut reserved = 0.0;
+    let mut unpriced_sessions = 0;
 
     for session in sessions {
+        if session.unpriced {
+            unpriced_sessions += 1;
+        }
         if session.role == ASK_ROLE {
             asks += session.actual;
         } else {
             session_spend += session.actual;
         }
         if !session.terminal {
-            let estimate = role_estimate_tokens(&session.role);
-            reserved += (estimate - session.actual).max(0.0);
+            reserved += (session.estimate - session.actual).max(0.0);
         }
     }
 
@@ -539,6 +684,7 @@ pub fn snapshot(ceiling: &BudgetCeiling, sessions: &[SessionSpend]) -> BudgetSna
             asks,
             sessions: session_spend,
         },
+        unpriced_sessions,
     }
 }
 
@@ -615,13 +761,22 @@ mod tests {
                 "a total of {bad} must refuse the task, not uncap it: {parsed:?}"
             );
         }
-        // `usd` is refused explicitly rather than accepted and mis-enforced.
-        let err = BudgetCeiling::from_request(Some(&TaskBudget {
+        // EP14: a `usd` ceiling is enforced from the price table, so it is a
+        // ceiling like any other — and a non-finite one is refused the same way.
+        let usd = BudgetCeiling::from_request(Some(&TaskBudget {
             unit: BudgetUnit::Usd,
             total: 100.0,
         }))
-        .expect_err("a usd ceiling is not enforceable here");
-        assert!(err.contains("usd"), "{err}");
+        .expect("a usd ceiling parses")
+        .expect("declared");
+        assert_eq!(usd.unit, BudgetUnit::Usd);
+        assert!(
+            BudgetCeiling::from_request(Some(&TaskBudget {
+                unit: BudgetUnit::Usd,
+                total: f64::NAN,
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -831,13 +986,22 @@ mod tests {
         assert!(
             BudgetCeiling::from_labels(&labels(&[("agentHarbor.budgetUnit", "tokens")])).is_err()
         );
-        // `usd` is refused explicitly rather than accepted and mis-enforced.
-        let err = BudgetCeiling::from_labels(&labels(&[
+        // EP14: a stamped `usd` ceiling reads back as one.
+        let usd = BudgetCeiling::from_labels(&labels(&[
             ("agentHarbor.budgetTotal", "100"),
             ("agentHarbor.budgetUnit", "usd"),
         ]))
-        .expect_err("a usd ceiling is not enforceable here");
-        assert!(err.contains("usd"), "{err}");
+        .expect("a usd ceiling reads back")
+        .expect("declared");
+        assert_eq!(usd.unit, BudgetUnit::Usd);
+        assert_eq!(usd.total, Some(100.0));
+        assert!(
+            BudgetCeiling::from_labels(&labels(&[
+                ("agentHarbor.budgetTotal", "100"),
+                ("agentHarbor.budgetUnit", "credits"),
+            ]))
+            .is_err()
+        );
     }
 
     #[test]
@@ -850,6 +1014,8 @@ mod tests {
             role: "implementation".to_string(),
             terminal: false,
             actual: 0.0,
+            estimate: role_estimate_tokens("implementation"),
+            unpriced: false,
         };
         let in_flight = snapshot(&ceiling, std::slice::from_ref(&running));
         assert_eq!(in_flight.reserved, role_estimate_tokens("implementation"));
@@ -863,6 +1029,8 @@ mod tests {
                 role: "implementation".to_string(),
                 terminal: true,
                 actual: 12_000.0,
+                estimate: role_estimate_tokens("implementation"),
+                unpriced: false,
             }],
         );
         assert_eq!(settled.reserved, 0.0);
@@ -886,6 +1054,8 @@ mod tests {
                 role: "reviewer".to_string(),
                 terminal: false,
                 actual: role_estimate_tokens("reviewer") * 2.0,
+                estimate: role_estimate_tokens("reviewer"),
+                unpriced: false,
             }],
         );
         assert_eq!(over.reserved, 0.0, "the estimate is spent; nothing is held");
@@ -904,6 +1074,8 @@ mod tests {
                 role: "reviewer".to_string(),
                 terminal: false,
                 actual: 0.0,
+                estimate: role_estimate_tokens("reviewer"),
+                unpriced: false,
             }],
         );
         // 100k total, nothing spent, 40k reserved for the running reviewer.
@@ -934,16 +1106,110 @@ mod tests {
                     role: ASK_ROLE.to_string(),
                     terminal: true,
                     actual: 50_000.0,
+                    estimate: role_estimate_tokens(ASK_ROLE),
+                    unpriced: false,
                 },
                 SessionSpend {
                     role: "reviewer".to_string(),
                     terminal: true,
                     actual: 7_000.0,
+                    estimate: role_estimate_tokens("reviewer"),
+                    unpriced: false,
                 },
             ],
         );
         assert_eq!(snapshot.breakdown.asks, 50_000.0);
         assert_eq!(snapshot.breakdown.sessions, 7_000.0);
         assert_eq!(snapshot.spent, 57_000.0);
+    }
+
+    #[test]
+    fn a_usd_reservation_is_priced_at_the_sessions_model_and_an_unpriced_one_refused() {
+        // 40k reviewer tokens: 36k at Opus 5.5's $4 input, 4k at its $20 output.
+        let estimate =
+            role_estimate(BudgetUnit::Usd, "reviewer", "claude-opus-5-5").expect("priced");
+        assert!((estimate - (36_000.0 * 4.0 + 4_000.0 * 20.0) / 1_000_000.0).abs() < 1e-12);
+        // Tokens are untouched by the price table.
+        assert_eq!(
+            role_estimate(BudgetUnit::Tokens, "reviewer", "sonnet"),
+            Ok(40_000.0)
+        );
+        // An agent alias is not a priced model.
+        let refusal = role_estimate(BudgetUnit::Usd, "reviewer", "sonnet").expect_err("unpriced");
+        assert!(refusal.contains("'sonnet'"), "{refusal}");
+        assert!(refusal.contains("price table"), "{refusal}");
+    }
+
+    #[test]
+    fn usd_spend_prices_each_request_by_tier_and_flags_what_it_cannot_price() {
+        let request = |model: &str, usage: ah_rest_api_contract::TokenUsage| {
+            SessionEvent::LlmRequest(ah_rest_api_contract::SessionLlmRequestEvent {
+                model: model.as_bytes().to_vec(),
+                message_count: 1,
+                response_summary: Vec::new(),
+                has_tool_calls: false,
+                usage: Some(usage.into()),
+                serving_credential_account: None,
+                is_session_tied: true,
+                timestamp: 1_800_000_000,
+                capture: None,
+            })
+        };
+        let anthropic = ah_rest_api_contract::TokenUsage {
+            input_tokens: Some(1_000),
+            output_tokens: Some(100),
+            cache_read_input_tokens: Some(10_000),
+            cache_creation_input_tokens: Some(3_000),
+            cache_creation_ephemeral_5m_input_tokens: Some(1_000),
+            cache_creation_ephemeral_1h_input_tokens: Some(2_000),
+            ..Default::default()
+        };
+        let reading = session_spend(
+            BudgetUnit::Usd,
+            &[request("claude-opus-5-5", anthropic.clone())],
+            "claude-opus-5-5",
+        );
+        // 1000 x $4 + 10000 x $0.20 + 1000 x $5 + 2000 x $8 + 100 x $20, per million.
+        let expected = (4_000.0 + 2_000.0 + 5_000.0 + 16_000.0 + 2_000.0) / 1_000_000.0;
+        assert!((reading.actual - expected).abs() < 1e-12, "{reading:?}");
+        assert!(!reading.unpriced);
+
+        // A capture that names no model is priced at the session's model.
+        let fallback = session_spend(
+            BudgetUnit::Usd,
+            &[request("", anthropic.clone())],
+            "claude-opus-5-5",
+        );
+        assert!((fallback.actual - expected).abs() < 1e-12);
+        assert!(!fallback.unpriced);
+        // A captured model the table does not price is NOT re-priced at the
+        // session's model: the reading says so instead of guessing.
+        let unpriced = session_spend(
+            BudgetUnit::Usd,
+            &[request("unknown-model", anthropic.clone())],
+            "claude-opus-5-5",
+        );
+        assert!(unpriced.unpriced, "{unpriced:?}");
+        assert_eq!(unpriced.actual, 0.0);
+        let unpriced = session_spend(BudgetUnit::Usd, &[request("", anthropic)], "sonnet");
+        assert!(unpriced.unpriced);
+
+        let snapshot = snapshot(
+            &BudgetCeiling {
+                unit: BudgetUnit::Usd,
+                total: Some(100.0),
+            },
+            &[SessionSpend {
+                role: "reviewer".to_string(),
+                terminal: true,
+                actual: 0.0,
+                estimate: 0.0,
+                unpriced: true,
+            }],
+        );
+        assert!(
+            !snapshot.admits(0.0),
+            "spend that cannot be priced cannot be bounded, so nothing more is admitted"
+        );
     }
 }

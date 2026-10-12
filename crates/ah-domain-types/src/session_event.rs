@@ -211,6 +211,12 @@ pub struct TokenUsage {
     pub cache_creation_input_tokens: Option<u64>,
     pub cache_creation_ephemeral_5m_input_tokens: Option<u64>,
     pub cache_creation_ephemeral_1h_input_tokens: Option<u64>,
+    /// OpenAI prompt-cache write tokens (`cache_write_tokens` in Chat
+    /// `prompt_tokens_details` and Responses `input_tokens_details`). Unlike
+    /// Anthropic's `cache_creation_input_tokens`, these are a SUBSET of
+    /// `input_tokens`. See `specs/3rd-Party-Agents/Prompt-Caching.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
     pub cached_content_tokens: Option<u64>,
     pub input_audio_tokens: Option<u64>,
     pub output_audio_tokens: Option<u64>,

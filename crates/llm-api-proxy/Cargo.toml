@@ -25,6 +25,8 @@ ah-core = { workspace = true }
 ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
+# EP14: the shared usage normaliser, cache directives and prefix fingerprints.
+ah-llm-cost = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
 # SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor

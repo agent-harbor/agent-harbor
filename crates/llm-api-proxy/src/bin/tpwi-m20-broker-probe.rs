@@ -826,6 +826,7 @@ mod probe {
             plaintext_artifacts: None,
             credential_broker: Some(relay),
             request_record_tee: None,
+            capture_attribution: Default::default(),
             task_tracker: None,
         })
         .await

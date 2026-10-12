@@ -778,6 +778,7 @@ name = "ah-active-proxy"
 version = "0.6.8"
 dependencies = [
  "ah-domain-types",
+ "ah-llm-cost",
  "anthropic-ai-sdk",
  "async-openai",
  "blake3",
@@ -922,8 +923,11 @@ name = "ah-analytics"
 version = "0.6.8"
 dependencies = [
  "ah-command-trace-server",
+ "ah-domain-types",
  "ah-hang-diag",
+ "ah-llm-cost",
  "ah-rest-api-contract",
+ "chrono",
  "llm-api-proxy",
  "serde",
  "serde_json",
@@ -1165,6 +1169,7 @@ dependencies = [
  "ah-activation-store",
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
+ "ah-analytics",
  "ah-automation-sessions",
  "ah-bot-manager",
  "ah-browser-detect",
@@ -1195,6 +1200,7 @@ dependencies = [
  "ah-identity-provider",
  "ah-ipc",
  "ah-lib-loader",
+ "ah-llm-cost",
  "ah-local-db",
  "ah-logging",
  "ah-m15-substrate",
@@ -1448,10 +1454,13 @@ name = "ah-command-trace-e2e-tests"
 version = "0.6.8"
 dependencies = [
  "ah-agents",
+ "ah-analytics",
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-core",
+ "ah-credentials",
  "ah-ipc",
+ "ah-llm-cost",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-test-paths",
@@ -1473,6 +1482,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.4",
+ "toml 0.8.2",
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.60.2",
@@ -1618,6 +1628,7 @@ dependencies = [
  "ah-domain-types",
  "ah-fs-snapshots-traits",
  "ah-ipc",
+ "ah-llm-cost",
  "ah-local-db",
  "ah-proc-contain",
  "ah-repo",
@@ -2307,6 +2318,21 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
+]
+
+[[package]]
+name = "ah-llm-cost"
+version = "0.6.8"
+dependencies = [
+ "ah-domain-types",
+ "chrono",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml 0.8.2",
 ]
 
 [[package]]
@@ -3076,6 +3102,7 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-ipc",
  "ah-lib-loader",
+ "ah-llm-cost",
  "ah-local-db",
  "ah-logging",
  "ah-manager-agent",
@@ -3594,6 +3621,7 @@ dependencies = [
  "ah-egress-broker",
  "ah-fs-snapshots-traits",
  "ah-ipc",
+ "ah-llm-cost",
  "ah-logging",
  "ah-mux",
  "ah-mux-ah",
@@ -11747,6 +11775,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-ipc",
+ "ah-llm-cost",
  "ah-rest-api-contract",
  "ah-scenario-format",
  "ah-static-inject",

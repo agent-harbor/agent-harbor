@@ -2244,11 +2244,10 @@ pub struct AppendContextFileRequest {
 /// What a spend ceiling is counted in — `Task-Orchestration-SDK.md`
 /// §"Spend budget".
 ///
-/// `usd` is part of the wire contract and is therefore representable, but a
-/// deployment without a per-model price table cannot ENFORCE one, and a blended
-/// rate invented server-side would report a spend figure nobody could reconcile
-/// against an invoice. The daemon refuses such a ceiling at task creation rather
-/// than accepting it and mis-enforcing it.
+/// `usd` is enforced from the versioned per-model price table (EP14,
+/// `crates/ah-llm-cost/data/price-table.toml`): spend is priced per request at
+/// that table's rates, and work on a model the table does not price is refused
+/// admission under a `usd` ceiling rather than priced at an invented rate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
@@ -3829,6 +3828,15 @@ pub struct TokenUsage {
         skip_serializing_if = "Option::is_none"
     )]
     pub cache_creation_ephemeral_1h_input_tokens: Option<u64>,
+    /// OpenAI prompt-cache write tokens (Chat `prompt_tokens_details` /
+    /// Responses `input_tokens_details` `cache_write_tokens`): a SUBSET of
+    /// `inputTokens`, unlike Anthropic's `cacheCreationInputTokens`.
+    #[serde(
+        rename = "cacheWriteTokens",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_write_tokens: Option<u64>,
     #[serde(
         rename = "cachedContentTokens",
         skip_serializing_if = "Option::is_none"
@@ -3896,6 +3904,7 @@ impl Default for TokenUsage {
             cache_creation_input_tokens: None,
             cache_creation_ephemeral_5m_input_tokens: None,
             cache_creation_ephemeral_1h_input_tokens: None,
+            cache_write_tokens: None,
             cached_content_tokens: None,
             input_audio_tokens: None,
             output_audio_tokens: None,
@@ -3991,6 +4000,7 @@ impl From<&ah_domain_types::TokenUsage> for TokenUsage {
                 .cache_creation_ephemeral_5m_input_tokens,
             cache_creation_ephemeral_1h_input_tokens: usage
                 .cache_creation_ephemeral_1h_input_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
             cached_content_tokens: usage.cached_content_tokens,
             input_audio_tokens: usage.input_audio_tokens,
             output_audio_tokens: usage.output_audio_tokens,
@@ -4023,6 +4033,7 @@ impl From<&TokenUsage> for ah_domain_types::TokenUsage {
                 .cache_creation_ephemeral_5m_input_tokens,
             cache_creation_ephemeral_1h_input_tokens: usage
                 .cache_creation_ephemeral_1h_input_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
             cached_content_tokens: usage.cached_content_tokens,
             input_audio_tokens: usage.input_audio_tokens,
             output_audio_tokens: usage.output_audio_tokens,
@@ -4066,8 +4077,12 @@ pub struct SessionLlmRequestEvent {
     pub response_summary: Vec<u8>,
     #[serde(rename = "hasToolCalls")]
     pub has_tool_calls: bool,
+    /// Behind an `Arc`: the usage superset is the bulk of this event, and
+    /// `SessionEvent` is sized by its largest variant (EP14 grew it past
+    /// `clippy::large_enum_variant`). SSZ encodes `Arc<T>` exactly as `T`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<TokenUsage>,
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<TokenUsage>))]
+    pub usage: Option<std::sync::Arc<TokenUsage>>,
     /// The serving credentials-account name the proxy used for THIS request
     /// (Platform-Analytics **PM1**). The proxy tracks the active account
     /// internally (`active_credential_account` / `CredentialSwitchEvent`) and may
@@ -4088,6 +4103,77 @@ pub struct SessionLlmRequestEvent {
     #[serde(rename = "isSessionTied")]
     pub is_session_tied: bool,
     pub timestamp: u64,
+    /// Who the request is attributed to and what it asked of the prompt cache
+    /// (EP14). Behind an `Arc` so the attribution does not inflate every
+    /// `SessionEvent` (the enum is sized by its largest variant, and this one
+    /// is already the largest). `None` on legacy recordings and on paths that
+    /// capture nothing beyond the usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<SessionLlmRequestCapture>))]
+    pub capture: Option<std::sync::Arc<SessionLlmRequestCapture>>,
+}
+
+/// Attribution and request-side cache facts of one captured LLM request
+/// (EP14; `specs/LLM-Request-Capture.md` § "Planned Changes: Cost and Cache
+/// Accounting").
+#[derive(
+    Clone,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    ssz_derive::Encode,
+    ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionLlmRequestCapture {
+    /// The Agent Harbor session this request was made by (EP14 attribution).
+    ///
+    /// The capture used to record the PROVIDER HOST in its session field; this
+    /// is the AH session id the capture process was launched for, or that the
+    /// recorder stamped. `None` on legacy recordings and paths that know no
+    /// session. UTF-8.
+    #[serde(
+        rename = "sessionId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub session_id: Option<Vec<u8>>,
+    /// The Agent Harbor task the session belongs to, when the launcher knew it.
+    #[serde(
+        rename = "taskId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub task_id: Option<Vec<u8>>,
+    /// The provider host the request was captured for (`api.anthropic.com`).
+    #[serde(
+        rename = "providerHost",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub provider_host: Option<Vec<u8>>,
+    /// Request-side prompt-cache facts (EP14): the cache directives the request
+    /// carried and its prefix fingerprint chain, as the JSON of
+    /// `ah_llm_cost::CacheObservation`. Carried as JSON because the observation
+    /// is versioned by its own `schemaVersion` and read by the cost reports,
+    /// not by the wire contract.
+    #[serde(
+        rename = "cacheObservation",
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_json_bytes",
+        deserialize_with = "session_event_json::deserialize_option_json_bytes"
+    )]
+    pub cache_observation: Option<Vec<u8>>,
 }
 
 /// Context files tracking event — reports which files are in the agent's context.

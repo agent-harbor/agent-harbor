@@ -224,6 +224,45 @@ OPTIONS
                 interface)
 ```
 
+### ah session cost
+
+```text
+ah session cost <RECORDING> [OPTIONS]
+
+DESCRIPTION
+  The cost and prompt-cache report of a recorded session (EP14; see
+  LLM-Request-Capture.md § "Planned Changes: Cost and Cache Accounting").
+  It replays the recording's LlmRequest events and reports per request and
+  for the session:
+
+    * tokens by billing category: uncached input, cache reads, cache writes
+      by lifetime (5 minutes, 1 hour, the provider default), output;
+    * the cost at the versioned price table's rates, and the table version
+      used. A request on a model the table does not price has no cost (not a
+      zero one) and is counted as unpriced;
+    * the cache hit rate;
+    * each request's classification (hit, partial, miss, uncached) with the
+      reason for a miss, and the misses that should have been hits;
+    * each cached prefix's last write and read and its predicted expiry;
+    * per credentials account the requests were attributed to: the
+      API-equivalent cost beside the plan quota the account's plan-usage
+      telemetry recorded, or "unknown" when there is none. A quota is never
+      estimated from token counts.
+
+  Fork, alias and practice roll-ups are planned (EP15).
+
+ARGS
+  RECORDING   The session's AHR file
+
+OPTIONS
+  --price-table <PATH>    Price with this table (TOML) instead of the one
+                          built into the binary
+  --accounts-file <PATH>  The credentials registry (accounts.toml) to read
+                          plan-usage telemetry from; defaults to the
+                          configured registry
+  --json                  (global) Print the report as JSON
+```
+
 ### ah session logs
 
 ```text

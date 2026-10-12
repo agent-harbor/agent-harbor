@@ -1036,6 +1036,21 @@ pub async fn create_task(
             ServerError::BadRequest(format!("the task's spend ceiling is unusable: {detail}"))
         })?;
     if let Some(ceiling) = ceiling.as_ref() {
+        // A usd ceiling is enforced from the price table (EP14), so every
+        // agent the task creates sessions for must be on a model it prices —
+        // checked here, before any session exists, for the same reason the
+        // unreadable ceiling is: a task whose spend cannot be bounded must not
+        // start under a ceiling that claims to bound it.
+        if ceiling.unit == crate::budget::BudgetUnit::Usd {
+            for agent in &request.agents {
+                crate::budget::role_estimate(ceiling.unit, "implementation", &agent.model)
+                    .map_err(|detail| {
+                        ServerError::BadRequest(format!(
+                            "the task's spend ceiling is unusable: {detail}"
+                        ))
+                    })?;
+            }
+        }
         ceiling.stamp_into(&mut request.labels);
     }
 

@@ -27,6 +27,7 @@ ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-egress-broker = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+ah-llm-cost = { workspace = true }
 ah-logging = { workspace = true }
 ah-mux = { workspace = true }
 ah-mux-ah = { workspace = true }

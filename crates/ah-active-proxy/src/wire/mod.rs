@@ -94,50 +94,32 @@ pub(super) fn array_field<'a>(value: &'a Value, key: &str) -> &'a [Value] {
     value.get(key).and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[])
 }
 
-/// Read the first present numeric field of `usage` along each path.
-fn usage_number(usage: &Value, paths: &[&str]) -> Option<u64> {
-    paths.iter().find_map(|path| usage.pointer(path).and_then(Value::as_u64))
-}
-
-/// Normalize a usage object. Each slot lists the provider pointers that feed
-/// it, first match wins; unknown fields stay only in the verbatim copy.
+/// Normalize a usage object through the ONE shared normaliser
+/// (`ah_llm_cost::normalize_usage_as_reported`, EP14), so the Active Proxy and
+/// every capture path read the same provider fields — including OpenAI's
+/// `cache_write_tokens`, which this decoder knew and the capture did not.
+/// Nothing is estimated: a field the provider did not report stays `None`.
 pub(super) fn normalize_usage(format: WireFormat, usage: &Value) -> NormalizedUsage {
-    match format {
-        // https://platform.openai.com/docs/api-reference/chat/object#chat/object-usage
-        WireFormat::OpenAiChatCompletions => NormalizedUsage {
-            input_tokens: usage_number(usage, &["/prompt_tokens"]),
-            output_tokens: usage_number(usage, &["/completion_tokens"]),
-            cache_read_tokens: usage_number(usage, &["/prompt_tokens_details/cached_tokens"]),
-            cache_write_tokens: usage_number(usage, &["/prompt_tokens_details/cache_write_tokens"]),
-            reasoning_tokens: usage_number(usage, &["/completion_tokens_details/reasoning_tokens"]),
-            total_tokens: usage_number(usage, &["/total_tokens"]),
-        },
-        // https://platform.openai.com/docs/api-reference/responses/object#responses/object-usage
-        WireFormat::OpenAiResponses => NormalizedUsage {
-            input_tokens: usage_number(usage, &["/input_tokens"]),
-            output_tokens: usage_number(usage, &["/output_tokens"]),
-            cache_read_tokens: usage_number(usage, &["/input_tokens_details/cached_tokens"]),
-            cache_write_tokens: usage_number(usage, &["/input_tokens_details/cache_write_tokens"]),
-            reasoning_tokens: usage_number(usage, &["/output_tokens_details/reasoning_tokens"]),
-            total_tokens: usage_number(usage, &["/total_tokens"]),
-        },
-        // https://docs.anthropic.com/en/api/messages#response-usage
-        WireFormat::AnthropicMessages => NormalizedUsage {
-            input_tokens: usage_number(usage, &["/input_tokens"]),
-            output_tokens: usage_number(usage, &["/output_tokens"]),
-            cache_read_tokens: usage_number(usage, &["/cache_read_input_tokens"]),
-            cache_write_tokens: usage_number(usage, &["/cache_creation_input_tokens"]),
-            reasoning_tokens: None,
-            total_tokens: None,
-        },
-        // https://ai.google.dev/api/generate-content#UsageMetadata
-        WireFormat::GeminiGenerateContent => NormalizedUsage {
-            input_tokens: usage_number(usage, &["/promptTokenCount"]),
-            output_tokens: usage_number(usage, &["/candidatesTokenCount"]),
-            cache_read_tokens: usage_number(usage, &["/cachedContentTokenCount"]),
-            cache_write_tokens: None,
-            reasoning_tokens: usage_number(usage, &["/thoughtsTokenCount"]),
-            total_tokens: usage_number(usage, &["/totalTokenCount"]),
-        },
+    let dialect = match format {
+        WireFormat::OpenAiChatCompletions => ah_llm_cost::UsageDialect::OpenAiChatCompletions,
+        WireFormat::OpenAiResponses => ah_llm_cost::UsageDialect::OpenAiResponses,
+        WireFormat::AnthropicMessages => ah_llm_cost::UsageDialect::AnthropicMessages,
+        WireFormat::GeminiGenerateContent => ah_llm_cost::UsageDialect::GeminiGenerateContent,
+    };
+    let typed = ah_llm_cost::normalize_usage_as_reported(
+        dialect,
+        usage,
+        ah_domain_types::TokenUsageSource::ProxyResponse,
+    );
+    NormalizedUsage {
+        input_tokens: typed.input_tokens,
+        output_tokens: typed.output_tokens,
+        cache_read_tokens: typed
+            .cache_read_input_tokens
+            .or(typed.input_cached_tokens)
+            .or(typed.cached_content_tokens),
+        cache_write_tokens: typed.cache_creation_input_tokens.or(typed.cache_write_tokens),
+        reasoning_tokens: typed.output_reasoning_tokens.or(typed.output_thoughts_tokens),
+        total_tokens: typed.total_tokens,
     }
 }

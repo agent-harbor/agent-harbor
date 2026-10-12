@@ -155,7 +155,24 @@ impl Derivation for TokenAndModelDerivation {
                         store.add_counter(scope.clone(), Metric::Tokens, "output", t);
                     }
                     if let Some(t) = usage.input_cached_tokens {
-                        store.add_counter(scope, Metric::Tokens, "cached", t);
+                        store.add_counter(scope.clone(), Metric::Tokens, "cached", t);
+                    }
+                    // EP14: cache reads and writes by lifetime tier, in every
+                    // provider's convention. `cached` above stays as it was (the
+                    // OpenAI-style read count) for existing readers; these are
+                    // the dialect-independent billing categories.
+                    let breakdown = ah_llm_cost::UsageBreakdown::from_usage(
+                        &ah_domain_types::TokenUsage::from(usage.as_ref()),
+                    );
+                    for (bucket, tokens) in [
+                        ("cache_read", breakdown.cache_read),
+                        ("cache_write_5m", breakdown.cache_write_5m),
+                        ("cache_write_1h", breakdown.cache_write_1h),
+                        ("cache_write_default", breakdown.cache_write_default),
+                    ] {
+                        if tokens > 0 {
+                            store.add_counter(scope.clone(), Metric::Tokens, bucket, tokens);
+                        }
                     }
                 }
             }
@@ -228,10 +245,11 @@ mod tests {
             message_count: 3,
             response_summary: b"...".to_vec(),
             has_tool_calls: false,
-            usage: Some(usage(input, output)),
+            usage: Some(usage(input, output).into()),
             serving_credential_account: None,
             is_session_tied: true,
             timestamp: ts,
+            capture: None,
         })
     }
 
