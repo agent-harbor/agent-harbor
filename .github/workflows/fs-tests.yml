@@ -144,10 +144,27 @@ jobs:
           path: logs/
           if-no-files-found: warn
 
+  # MANUAL ONLY (`workflow_dispatch`), unlike `fuse-harness` above.
+  #
+  # pjdfstest has no runner class it can pass on today. It needs FUSE *and*
+  # real POSIX ownership semantics, and the two available classes each supply
+  # only one: the bare-metal runners have real uids but cannot mount FUSE
+  # (ProtectSystem=strict), while the ephemeral guests mount FUSE but are
+  # unprivileged and id-mapped, so ownership behaves differently.
+  #
+  # Measured on an ephemeral runner: the suite ran all 237 files / 8784 tests,
+  # but `chown/00.t` and `unlink/00.t` failed hundreds of subtests that pass on
+  # bare metal and are absent from specs/AgentHarborFS/pjdfstest.baseline.json
+  # — which was recorded on a privileged host. Those are environment
+  # divergence, not regressions, and the baseline cannot adjudicate them.
+  #
+  # So it stays dispatch-only rather than reporting red on every pull request.
+  # See issues/2026-10-12-pjdfstest-has-no-runner-class-it-can-pass-on.md.
   pjdfstest:
     name: pjdfstest suite
-    needs: fuse-harness
-    # `ephemeral`: the only runner class where FUSE can mount (see header).
+    if: github.event_name == 'workflow_dispatch'
+    # `ephemeral`: the only class where FUSE mounts; see the note above for why
+    # that is necessary but not sufficient here.
     runs-on: [self-hosted, linux, x64, ephemeral]
     timeout-minutes: 180
 
@@ -202,7 +219,11 @@ jobs:
       - name: Run full pjdfstest suite
         run: SKIP_FUSE_BUILD=1 just test-pjdfstest-full
 
+      # `if: always()`: this step existed to make a failing suite diagnosable and
+      # then did not run when the suite failed, so "Upload pjdfstest logs" had no
+      # path and failed too. Exactly backwards.
       - name: Capture pjdfstest logs path
+        if: always()
         run: |
           LOG_DIR=$(ls -td logs/pjdfstest-full-* 2>/dev/null | head -n 1 || true)
           if [ -z "$LOG_DIR" ]; then

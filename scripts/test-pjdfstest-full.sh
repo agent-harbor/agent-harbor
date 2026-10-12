@@ -15,6 +15,7 @@ MOUNTPOINT="${1:-/tmp/agentharborfs}"
 PJDFSTEST_DIR="$REPO_ROOT/resources/pjdfstest"
 SKIP_FUSE_BUILD="${SKIP_FUSE_BUILD:-}"
 HARNESS_OPTIONS="${HARNESS_OPTIONS:-j32}"
+JUST_BIN="$(command -v just || echo just)"
 mkdir -p "$RUN_DIR"
 export HARNESS_OPTIONS
 
@@ -79,11 +80,18 @@ mount_agentharborfs() {
     # nothing ever builds, and died with "No such file or directory". The
     # devshell honours an inherited value, so forwarding it is enough; it also
     # stops these sudo paths creating root-owned dirs under /root/.cache.
+    # `just` must be named by absolute path and PATH forwarded. Debian sets
+    # `Defaults secure_path="/usr/local/sbin:...:/bin"` in sudoers, which
+    # replaces PATH for the sudo'd command, so none of the Nix paths survive
+    # and a bare `just` dies with exit 127 — which is exactly how this phase
+    # failed on the ephemeral runners while working on NixOS, where no
+    # secure_path is set. Passing PATH lets the recipe's own tools resolve too.
     sudo env AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_LOG_FILE="$AGENTHARBORFS_FUSE_LOG_FILE" \
       AGENTHARBORFS_FUSE_PRIVILEGED=1 AGENTHARBORFS_FUSE_SKIP_AUTO_CHOWN=1 \
       CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}" \
       CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
-      just mount-fuse "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
+      PATH="$PATH" \
+      "$JUST_BIN" mount-fuse "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
   else
     AGENTHARBORFS_FUSE_ALLOW_OTHER=1 AGENTHARBORFS_FUSE_SKIP_AUTO_CHOWN=1 \
       just mount-fuse "$MOUNTPOINT" >>"$LOG_FILE" 2>&1
@@ -100,7 +108,8 @@ unmount_agentharborfs() {
     if [[ "$privileged" == "sudo" ]]; then
       sudo env CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}" \
         CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" \
-        just umount-fuse "$MOUNTPOINT" >>"$LOG_FILE" 2>&1 || true
+        PATH="$PATH" \
+        "$JUST_BIN" umount-fuse "$MOUNTPOINT" >>"$LOG_FILE" 2>&1 || true
     else
       just umount-fuse "$MOUNTPOINT" >>"$LOG_FILE" 2>&1 || true
     fi
