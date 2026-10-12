@@ -821,6 +821,7 @@ mod tests {
             starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
+            activity: Default::default(),
             links: ah_rest_api_contract::SessionLinks {
                 self_link: "self".into(),
                 events: "events".into(),

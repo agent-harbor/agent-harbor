@@ -1554,7 +1554,7 @@ fn configure_llm_provider_env_vars(
     Ok(())
 }
 
-fn opencode_model_parts(model: Option<&str>) -> (&str, &str) {
+fn opencode_model_parts(model: Option<&str>) -> (String, String) {
     let model = model.and_then(|model| {
         let trimmed = model.trim();
         (!trimmed.is_empty()).then_some(trimmed)
@@ -1562,10 +1562,18 @@ fn opencode_model_parts(model: Option<&str>) -> (&str, &str) {
 
     match model.and_then(|model| model.split_once('/')) {
         Some((provider, model_id)) if !provider.is_empty() && !model_id.is_empty() => {
-            (provider, model_id)
+            (provider.to_string(), model_id.to_string())
         }
-        Some(_) => (OPENCODE_REST_PROVIDER_ID, "gpt-4"),
-        None => (OPENCODE_REST_PROVIDER_ID, model.unwrap_or("gpt-4")),
+        Some(_) => (
+            OPENCODE_REST_PROVIDER_ID.to_string(),
+            ah_domain_types::model_defaults::provider_model("openai"),
+        ),
+        None => (
+            OPENCODE_REST_PROVIDER_ID.to_string(),
+            model
+                .map(str::to_string)
+                .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai")),
+        ),
     }
 }
 
@@ -1634,7 +1642,7 @@ fn opencode_llm_provider_env_vars(
                     "apiKey": api_key,
                 },
                 "models": {
-                    model_id: {
+                    model_id.clone(): {
                         "id": model_id,
                         "tool_call": true,
                         "limit": {

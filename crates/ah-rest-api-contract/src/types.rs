@@ -3038,7 +3038,28 @@ pub struct Session {
         default
     )]
     pub head_snapshot: Option<SnapshotReference>,
+    /// Bounded metadata reconstructed from the durable session events.
+    #[serde(flatten, default)]
+    pub activity: SessionActivity,
     pub links: SessionLinks,
+}
+
+/// Event-derived session metadata shared by show, list and REST clients.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionActivity {
+    /// Whether the session is waiting for user input.
+    #[serde(default)]
+    pub awaiting_input: bool,
+    /// Explicit hook/request identity or a clearly labelled heuristic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_input_source: Option<String>,
+    /// Last three public events, oldest first, for initial activity rendering.
+    #[serde(default)]
+    pub recent_events: Vec<serde_json::Value>,
+    /// Provider or execution error for a failed session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
 }
 
 /// A [`Session`] enriched with its authoritative [`SessionLiveness`] for the

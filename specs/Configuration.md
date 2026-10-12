@@ -1612,7 +1612,7 @@ name = "custom-anthropic"
 base-url = "https://api.anthropic.com"
 api-key-file = "~/.config/agent-harbor/keys/anthropic.key"
 api-style = "anthropic"
-model = "claude-3-opus-20240229"     # Optional default model
+model = "claude-fable-5-1"          # Optional explicit model override
 
 [[llm-provider]]
 name = "work-proxy"
@@ -2219,7 +2219,7 @@ supported-agents = "all" # or ["codex","claude","grok","cursor"]
 # Repository-specific review agents
 [[review_agents]]
 name = "migrations"
-model = "sonnet"
+# Omit model to inherit the quality-first default.
 blocking = true
 prompt_file = ".agents/reviewers/migrations.md"
 trigger = "path:migrations/**"
@@ -2585,3 +2585,60 @@ maximum artifact age, artifact directory, generic-profile aliases, fallback
 executors) that feeds the third-party grant router. It is settable only at the
 system and org scopes, where it is pinned. See
 [Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
+
+## Quality-first model defaults
+
+When a launch omits a model, Agent Harbor explicitly selects the quality-first
+model from `ah-domain-types::model_defaults`. Direct launchers, ACP bridges,
+implementation supervisors, local `ah ask` queries (also used by planning and
+research), the fallback agent catalog, and proxy model mappings share this
+policy. An explicit model selection wins. The `default` sentinel means this
+policy, not the third-party adapter's bundled default. Custom ACP commands whose
+provider is unknown retain their own policy unless an explicit model is supplied.
+
+The source of truth is
+[`model_defaults.rs`](../crates/ah-domain-types/src/model_defaults.rs).
+Deployment overrides are inherited environment configuration:
+
+| Route                                 | Built-in model                               | Override                      |
+| ------------------------------------- | -------------------------------------------- | ----------------------------- |
+| Claude Code, including its ACP bridge | `fable` (rolling CLI alias)                  | `AH_MODEL_DEFAULT_CLAUDE`     |
+| Anthropic API/proxy                   | `claude-fable-5-1`                           | `AH_MODEL_DEFAULT_ANTHROPIC`  |
+| OpenAI/Codex                          | `gpt-6-astra`                                | `AH_MODEL_DEFAULT_OPENAI`     |
+| Google/Gemini                         | `gemini-3.8-flash`                           | `AH_MODEL_DEFAULT_GOOGLE`     |
+| xAI/Grok                              | `grok-4.7`                                   | `AH_MODEL_DEFAULT_XAI`        |
+| Native Qwen                           | `qwen3.7-max`                                | `AH_MODEL_DEFAULT_QWEN`       |
+| GitHub Copilot                        | OpenAI quality default                       | `AH_MODEL_DEFAULT_GITHUB`     |
+| Cursor                                | OpenAI quality default                       | `AH_MODEL_DEFAULT_CURSOR`     |
+| OpenRouter/OpenCode                   | OpenAI quality default with `openai/` prefix | `AH_MODEL_DEFAULT_OPENROUTER` |
+
+Per-launch `--model` and agent-specific model flags override these defaults.
+Existing configured agent choices and deployment endpoint model selections remain
+explicit choices. Empty override variables are treated as unset. Provider access
+restrictions must be handled by configuring an available model, not by silently
+falling back to a cheaper model. Browser service model selectors and agents that
+do not expose model selection remain provider-owned.
+
+Verified on 2026-10-12: the host's `claude --help` advertises `fable`, `opus`, and
+`sonnet` aliases; its Codex config selects `gpt-6-astra`. Provider documentation
+identifies [GPT-6 Astra](https://developers.openai.com/api/docs/models/gpt-6-astra)
+as OpenAI's most capable model, [Claude Fable 5.1](https://platform.claude.com/docs/en/models/overview)
+for demanding reasoning and long-horizon work,
+[Gemini 3.8 Flash](https://ai.google.dev/gemini-api/docs/models/gemini-3.8-flash)
+as the current stable agentic coding model, and
+[Grok 4.7](https://docs.x.ai/developers/models) as xAI's flagship.
+[Copilot's model catalog](https://docs.github.com/en/copilot/reference/ai-models/supported-models)
+lists GPT-6 Astra; availability still depends on account policy.
+[Qwen3.7-Max](https://qwen.ai/blog?id=qwen3.7&locale=en) is Qwen's flagship
+agent model. A Qwen client routed through the OpenAI proxy uses that proxy
+provider's quality default.
+
+ACP startup waits for model-selection acknowledgement before sending a prompt.
+Bridges advertising a model in `configOptions` use `session/set_config_option`;
+older bridges use `session/set_model`. The pinned Claude bridge 0.52.0 uses the
+config-option interface.
+A rejected model selection or prompt preserves the provider's error message and
+fails the session. A surviving bridge or recorder process does not override that
+failure. The source audit test `default_model_ids_have_one_source_of_truth`
+rejects hard-coded provider model IDs in production default declarations outside
+the shared policy.

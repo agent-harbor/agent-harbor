@@ -102,7 +102,7 @@ REPORTING RULES:
 [code_review.performance]
 enabled = true
 blocking = "conditional"
-model = "haiku"
+# Omit model to use the configured quality default (specs/Configuration.md).
 # Threshold for "large collection" warnings
 large_collection_threshold = 1000
 ````

@@ -429,257 +429,49 @@ impl RemoteAgentCatalog {
         // agent selector. The display names match what build_local_catalog() produces
         // via discover_models(), ensuring a consistent UI before and after ACP probing.
         let agents = Self::sort_agent_metadata(vec![
-            // Claude Opus 4.6
+            // Claude Fable
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::Claude,
                     version: "latest".to_string(),
                 },
-                display_name: "Claude Opus 4.6".to_string(),
+                display_name: "Claude Fable".to_string(),
                 description: "Anthropic's Claude Code agent for software development".to_string(),
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["opus".to_string()],
+                    supported_models: vec![
+                        ah_domain_types::model_defaults::agent_model(AgentSoftware::Claude)
+                            .unwrap_or_else(|| "default".to_string()),
+                    ],
                     supports_multi_instance: true,
                     supports_custom_settings: true,
                     capabilities: claude_capabilities.clone(),
                 },
-                default_model: "opus".to_string(),
+                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Claude)
+                    .unwrap_or_else(|| "default".to_string()),
                 acp_stdio_launch_command: claude_acp_cmd.clone(),
             },
-            // Claude Sonnet 4.5
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Claude,
-                    version: "latest".to_string(),
-                },
-                display_name: "Claude Sonnet 4.5".to_string(),
-                description: "Anthropic's Claude Code agent for software development".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["sonnet".to_string()],
-                    supports_multi_instance: true,
-                    supports_custom_settings: true,
-                    capabilities: claude_capabilities.clone(),
-                },
-                default_model: "sonnet".to_string(),
-                acp_stdio_launch_command: claude_acp_cmd.clone(),
-            },
-            // Claude Haiku 4.5
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Claude,
-                    version: "latest".to_string(),
-                },
-                display_name: "Claude Haiku 4.5".to_string(),
-                description: "Anthropic's Claude Code agent for software development".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["haiku".to_string()],
-                    supports_multi_instance: true,
-                    supports_custom_settings: true,
-                    capabilities: claude_capabilities.clone(),
-                },
-                default_model: "haiku".to_string(),
-                acp_stdio_launch_command: claude_acp_cmd.clone(),
-            },
-            // Claude Sonnet 3.5
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Claude,
-                    version: "latest".to_string(),
-                },
-                display_name: "Claude Sonnet 3.5".to_string(),
-                description: "Anthropic's Claude Code — previous generation Sonnet".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["claude-3-5-sonnet-20241022".to_string()],
-                    supports_multi_instance: true,
-                    supports_custom_settings: true,
-                    capabilities: claude_capabilities.clone(),
-                },
-                default_model: "claude-3-5-sonnet-20241022".to_string(),
-                acp_stdio_launch_command: claude_acp_cmd.clone(),
-            },
-            // Claude Haiku 3.5
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Claude,
-                    version: "latest".to_string(),
-                },
-                display_name: "Claude Haiku 3.5".to_string(),
-                description: "Anthropic's Claude Code — previous generation Haiku".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["claude-3-5-haiku-20241022".to_string()],
-                    supports_multi_instance: true,
-                    supports_custom_settings: true,
-                    capabilities: claude_capabilities,
-                },
-                default_model: "claude-3-5-haiku-20241022".to_string(),
-                acp_stdio_launch_command: claude_acp_cmd,
-            },
-            // GPT-5.4 Codex (latest)
+            // Codex (quality default) (latest)
             ah_domain_types::AgentMetadata {
                 agent: ah_domain_types::AgentSoftwareBuild {
                     software: AgentSoftware::Codex,
                     version: "latest".to_string(),
                 },
-                display_name: "GPT-5.4 Codex".to_string(),
+                display_name: "Codex (quality default)".to_string(),
                 description: "OpenAI's Codex CLI agent for code assistance".to_string(),
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["gpt-5.4".to_string()],
+                    supported_models: vec![
+                        ah_domain_types::model_defaults::agent_model(AgentSoftware::Codex)
+                            .unwrap_or_else(|| "default".to_string()),
+                    ],
                     supports_multi_instance: true,
                     supports_custom_settings: true,
                     capabilities: codex_capabilities.clone(),
                 },
-                default_model: "gpt-5.4".to_string(),
+                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Codex)
+                    .unwrap_or_else(|| "default".to_string()),
                 acp_stdio_launch_command: codex_acp_cmd.clone(),
-            },
-            // GPT-5.3 Codex
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                display_name: "GPT-5.3 Codex".to_string(),
-                description: "OpenAI's Codex CLI agent for code assistance".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["gpt-5.3-codex".to_string()],
-                    supports_multi_instance: true,
-                    supports_custom_settings: true,
-                    capabilities: codex_capabilities.clone(),
-                },
-                default_model: "gpt-5.3-codex".to_string(),
-                acp_stdio_launch_command: codex_acp_cmd.clone(),
-            },
-            // GPT-5.2 Codex (default reasoning)
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                display_name: "GPT-5.2 Codex".to_string(),
-                description: "OpenAI's Codex CLI agent for code assistance".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["gpt-5.2-codex".to_string()],
-                    supports_multi_instance: true,
-                    supports_custom_settings: true,
-                    capabilities: codex_capabilities.clone(),
-                },
-                default_model: "gpt-5.2-codex".to_string(),
-                acp_stdio_launch_command: codex_acp_cmd.clone(),
-            },
-            // GPT-5.2 Codex — high reasoning effort
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                display_name: "GPT-5.2 Codex (high)".to_string(),
-                description: "OpenAI's Codex CLI — high reasoning effort".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["gpt-5.2-codex/high".to_string()],
-                    supports_multi_instance: true,
-                    supports_custom_settings: true,
-                    capabilities: codex_capabilities.clone(),
-                },
-                default_model: "gpt-5.2-codex/high".to_string(),
-                acp_stdio_launch_command: codex_acp_cmd.clone(),
-            },
-            // GPT-5.2 Codex — medium reasoning effort
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                display_name: "GPT-5.2 Codex (medium)".to_string(),
-                description: "OpenAI's Codex CLI — medium reasoning effort".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["gpt-5.2-codex/medium".to_string()],
-                    supports_multi_instance: true,
-                    supports_custom_settings: true,
-                    capabilities: codex_capabilities.clone(),
-                },
-                default_model: "gpt-5.2-codex/medium".to_string(),
-                acp_stdio_launch_command: codex_acp_cmd.clone(),
-            },
-            // GPT-5.2 Codex — low reasoning effort
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                display_name: "GPT-5.2 Codex (low)".to_string(),
-                description: "OpenAI's Codex CLI — low reasoning effort".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["gpt-5.2-codex/low".to_string()],
-                    supports_multi_instance: true,
-                    supports_custom_settings: true,
-                    capabilities: codex_capabilities.clone(),
-                },
-                default_model: "gpt-5.2-codex/low".to_string(),
-                acp_stdio_launch_command: codex_acp_cmd.clone(),
-            },
-            // GPT-5.1 Codex
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                display_name: "GPT-5.1 Codex".to_string(),
-                description: "OpenAI's Codex CLI agent for code assistance".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["gpt-5.1-codex".to_string()],
-                    supports_multi_instance: true,
-                    supports_custom_settings: true,
-                    capabilities: codex_capabilities.clone(),
-                },
-                default_model: "gpt-5.1-codex".to_string(),
-                acp_stdio_launch_command: codex_acp_cmd.clone(),
-            },
-            // GPT-5.1 Codex Mini
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                display_name: "GPT-5.1 Codex Mini".to_string(),
-                description: "OpenAI's Codex CLI agent for code assistance".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["gpt-5.1-codex-mini".to_string()],
-                    supports_multi_instance: true,
-                    supports_custom_settings: true,
-                    capabilities: codex_capabilities.clone(),
-                },
-                default_model: "gpt-5.1-codex-mini".to_string(),
-                acp_stdio_launch_command: codex_acp_cmd.clone(),
-            },
-            // GPT-5.1
-            ah_domain_types::AgentMetadata {
-                agent: ah_domain_types::AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                display_name: "GPT-5.1".to_string(),
-                description: "OpenAI's Codex CLI agent for code assistance".to_string(),
-                experimental: false,
-                capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["gpt-5.1".to_string()],
-                    supports_multi_instance: true,
-                    supports_custom_settings: true,
-                    capabilities: codex_capabilities,
-                },
-                default_model: "gpt-5.1".to_string(),
-                acp_stdio_launch_command: codex_acp_cmd,
             },
             // GitHub Copilot CLI
             ah_domain_types::AgentMetadata {
@@ -692,14 +484,8 @@ impl RemoteAgentCatalog {
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
                     supported_models: vec![
-                        "claude-sonnet-4.5".to_string(),
-                        "claude-sonnet-4".to_string(),
-                        "claude-haiku-4.5".to_string(),
-                        "gpt-5".to_string(),
-                        "gpt-5.1".to_string(),
-                        "gpt-5.1-codex-mini".to_string(),
-                        "gpt-5.1-codex".to_string(),
-                        "gemini-3-pro-preview".to_string(),
+                        ah_domain_types::model_defaults::agent_model(AgentSoftware::Copilot)
+                            .unwrap_or_else(|| "default".to_string()),
                     ],
                     supports_multi_instance: false,
                     supports_custom_settings: false,
@@ -708,7 +494,8 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::FileEditing,
                     ],
                 },
-                default_model: "claude-sonnet-4.5".to_string(),
+                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Copilot)
+                    .unwrap_or_else(|| "default".to_string()),
                 acp_stdio_launch_command: None,
             },
             // Google Gemini (experimental)
@@ -722,9 +509,8 @@ impl RemoteAgentCatalog {
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
                     supported_models: vec![
-                        "gemini-2.5-pro".to_string(),
-                        "gemini-2.5-flash".to_string(),
-                        "gemini-2.5-flash-lite".to_string(),
+                        ah_domain_types::model_defaults::agent_model(AgentSoftware::Gemini)
+                            .unwrap_or_else(|| "default".to_string()),
                     ],
                     supports_multi_instance: true,
                     supports_custom_settings: true,
@@ -734,7 +520,8 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::TerminalAccess,
                     ],
                 },
-                default_model: "gemini-2.5-pro".to_string(),
+                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Gemini)
+                    .unwrap_or_else(|| "default".to_string()),
                 acp_stdio_launch_command: None,
             },
             // OpenCode - native ACP agent (launches as `opencode-local acp`)
@@ -749,7 +536,10 @@ impl RemoteAgentCatalog {
                         .to_string(),
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["default".to_string()],
+                    supported_models: vec![
+                        ah_domain_types::model_defaults::agent_model(AgentSoftware::Opencode)
+                            .unwrap_or_else(|| "default".to_string()),
+                    ],
                     supports_multi_instance: false,
                     supports_custom_settings: true,
                     capabilities: vec![
@@ -758,7 +548,10 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::TerminalAccess,
                     ],
                 },
-                default_model: "default".to_string(),
+                default_model: ah_domain_types::model_defaults::agent_model(
+                    AgentSoftware::Opencode,
+                )
+                .unwrap_or_else(|| "default".to_string()),
                 acp_stdio_launch_command: Some(AcpLaunchCommand {
                     binary: "opencode-local".into(),
                     args: vec!["acp".to_string()],
@@ -774,7 +567,10 @@ impl RemoteAgentCatalog {
                 description: "Cursor's command-line agent for AI-assisted development".to_string(),
                 experimental: true,
                 capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["default".to_string()],
+                    supported_models: vec![
+                        ah_domain_types::model_defaults::agent_model(AgentSoftware::CursorCli)
+                            .unwrap_or_else(|| "default".to_string()),
+                    ],
                     supports_multi_instance: false,
                     supports_custom_settings: false,
                     capabilities: vec![
@@ -782,7 +578,10 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::FileEditing,
                     ],
                 },
-                default_model: "default".to_string(),
+                default_model: ah_domain_types::model_defaults::agent_model(
+                    AgentSoftware::CursorCli,
+                )
+                .unwrap_or_else(|| "default".to_string()),
                 acp_stdio_launch_command: None,
             },
             // Goose - native ACP agent (launches as `goose acp`)
@@ -797,7 +596,10 @@ impl RemoteAgentCatalog {
                         .to_string(),
                 experimental: true,
                 capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["default".to_string()],
+                    supported_models: vec![
+                        ah_domain_types::model_defaults::agent_model(AgentSoftware::Goose)
+                            .unwrap_or_else(|| "default".to_string()),
+                    ],
                     supports_multi_instance: false,
                     supports_custom_settings: true,
                     capabilities: vec![
@@ -807,7 +609,8 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::AutonomousExecution,
                     ],
                 },
-                default_model: "default".to_string(),
+                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Goose)
+                    .unwrap_or_else(|| "default".to_string()),
                 acp_stdio_launch_command: Some(AcpLaunchCommand {
                     binary: "goose".into(),
                     args: vec!["acp".to_string()],
@@ -825,8 +628,8 @@ impl RemoteAgentCatalog {
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
                     supported_models: vec![
-                        "grok-build".to_string(),
-                        "grok-composer-2.5-fast".to_string(),
+                        ah_domain_types::model_defaults::agent_model(AgentSoftware::Grok)
+                            .unwrap_or_else(|| "default".to_string()),
                     ],
                     supports_multi_instance: true,
                     supports_custom_settings: true,
@@ -837,7 +640,8 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::AutonomousExecution,
                     ],
                 },
-                default_model: "grok-build".to_string(),
+                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Grok)
+                    .unwrap_or_else(|| "default".to_string()),
                 acp_stdio_launch_command: None,
             },
             // Sourcegraph Amp Code
@@ -850,7 +654,10 @@ impl RemoteAgentCatalog {
                 description: "Sourcegraph's Amp Code agent for autonomous AI coding".to_string(),
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
-                    supported_models: vec!["default".to_string()],
+                    supported_models: vec![
+                        ah_domain_types::model_defaults::agent_model(AgentSoftware::Amp)
+                            .unwrap_or_else(|| "default".to_string()),
+                    ],
                     supports_multi_instance: false,
                     supports_custom_settings: true,
                     capabilities: vec![
@@ -860,7 +667,8 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::AutonomousExecution,
                     ],
                 },
-                default_model: "default".to_string(),
+                default_model: ah_domain_types::model_defaults::agent_model(AgentSoftware::Amp)
+                    .unwrap_or_else(|| "default".to_string()),
                 acp_stdio_launch_command: None,
             },
             // AntiGravity CLI
@@ -875,17 +683,8 @@ impl RemoteAgentCatalog {
                 experimental: false,
                 capabilities: ah_domain_types::AgentCapabilities {
                     supported_models: vec![
-                        "gemini-3.6-flash-high".to_string(),
-                        "gemini-3.6-flash-medium".to_string(),
-                        "gemini-3.6-flash-low".to_string(),
-                        "gemini-3.5-flash-high".to_string(),
-                        "gemini-3.5-flash-medium".to_string(),
-                        "gemini-3.5-flash-low".to_string(),
-                        "gemini-3.1-pro-high".to_string(),
-                        "gemini-3.1-pro-low".to_string(),
-                        "claude-sonnet-4-6".to_string(),
-                        "claude-opus-4-6-thinking".to_string(),
-                        "gpt-oss-120b-medium".to_string(),
+                        ah_domain_types::model_defaults::agent_model(AgentSoftware::AntiGravity)
+                            .unwrap_or_else(|| "default".to_string()),
                     ],
                     supports_multi_instance: true,
                     supports_custom_settings: true,
@@ -896,7 +695,10 @@ impl RemoteAgentCatalog {
                         ah_domain_types::AgentCapability::AutonomousExecution,
                     ],
                 },
-                default_model: "gemini-3.6-flash-medium".to_string(),
+                default_model: ah_domain_types::model_defaults::agent_model(
+                    AgentSoftware::AntiGravity,
+                )
+                .unwrap_or_else(|| "default".to_string()),
                 // agy exposes no ACP transport.
                 acp_stdio_launch_command: None,
             },
@@ -958,232 +760,6 @@ fn _capabilities_to_catalog(
     // Placeholder implementation - in practice, this would convert REST API capabilities
     // to domain types. For now, return empty catalog.
     ah_domain_types::AgentCatalog::empty()
-}
-
-/// Get the default built-in catalog
-fn _default_catalog() -> AgentCatalog {
-    let mut agents = Vec::new();
-
-    // Claude models
-    for model in &["sonnet", "haiku", "opus"] {
-        let display_name = match *model {
-            "sonnet" => "Claude Sonnet".to_string(),
-            "haiku" => "Claude Haiku".to_string(),
-            "opus" => "Claude Opus".to_string(),
-            _ => format!("Claude {}", model),
-        };
-
-        agents.push(AgentMetadata {
-            agent: AgentSoftwareBuild {
-                software: AgentSoftware::Claude,
-                version: "latest".to_string(),
-            },
-            display_name,
-            description: "Anthropic's Claude Code agent for software development".to_string(),
-            experimental: false,
-            capabilities: AgentCapabilities {
-                supported_models: vec![model.to_string()],
-                supports_multi_instance: true,
-                supports_custom_settings: true,
-                capabilities: vec![
-                    ah_domain_types::AgentCapability::CodeGeneration,
-                    ah_domain_types::AgentCapability::FileEditing,
-                    ah_domain_types::AgentCapability::TerminalAccess,
-                    ah_domain_types::AgentCapability::SearchReplace,
-                ],
-            },
-            default_model: model.to_string(),
-            acp_stdio_launch_command: None,
-        });
-    }
-
-    // Codex models
-    for model in &[
-        "gpt-5.4",
-        "gpt-5.3-codex",
-        "gpt-5.2-codex",
-        "gpt-5.1-codex",
-        "gpt-5.1-codex-mini",
-        "gpt-5.1",
-    ] {
-        let display_name = match *model {
-            "gpt-5.4" => "GPT-5.4".to_string(),
-            "gpt-5.3-codex" => "GPT-5.3 Codex".to_string(),
-            "gpt-5.2-codex" => "GPT-5.2 Codex".to_string(),
-            "gpt-5.1" => "GPT-5.1".to_string(),
-            "gpt-5.1-codex" => "GPT-5.1 Codex".to_string(),
-            "gpt-5.1-codex-mini" => "GPT-5.1 Codex (Mini)".to_string(),
-            "gpt-5.1-codex-low" => "GPT-5.1 Codex Low".to_string(),
-            "gpt-5.1-codex-medium" => "GPT-5.1 Codex Medium".to_string(),
-            "gpt-5.1-codex-high" => "GPT-5.1 Codex High".to_string(),
-            _ => format!("Codex {}", model),
-        };
-
-        agents.push(AgentMetadata {
-            agent: AgentSoftwareBuild {
-                software: AgentSoftware::Codex,
-                version: "latest".to_string(),
-            },
-            display_name,
-            description: "OpenAI's Codex CLI agent for code assistance".to_string(),
-            experimental: false,
-            capabilities: AgentCapabilities {
-                supported_models: vec![model.to_string()],
-                supports_multi_instance: true,
-                supports_custom_settings: true,
-                capabilities: vec![
-                    AgentCapability::CodeGeneration,
-                    AgentCapability::FileEditing,
-                    AgentCapability::TerminalAccess,
-                ],
-            },
-            default_model: model.to_string(),
-            acp_stdio_launch_command: None,
-        });
-    }
-
-    // Copilot
-    agents.push(AgentMetadata {
-        agent: AgentSoftwareBuild {
-            software: AgentSoftware::Copilot,
-            version: "latest".to_string(),
-        },
-        display_name: "GitHub Copilot".to_string(),
-        description: "GitHub Copilot CLI agent for AI-powered code assistance".to_string(),
-        experimental: false,
-        capabilities: AgentCapabilities {
-            supported_models: vec![
-                "claude-sonnet-4.5".to_string(),
-                "claude-sonnet-4".to_string(),
-                "claude-haiku-4.5".to_string(),
-                "gpt-5".to_string(),
-                "gpt-5.1".to_string(),
-                "gpt-5.1-codex-mini".to_string(),
-                "gpt-5.1-codex".to_string(),
-                "gemini-3-pro-preview".to_string(),
-            ],
-            supports_multi_instance: false,
-            supports_custom_settings: false,
-            capabilities: vec![
-                AgentCapability::CodeGeneration,
-                AgentCapability::FileEditing,
-            ],
-        },
-        default_model: "claude-sonnet-4.5".to_string(),
-        acp_stdio_launch_command: None,
-    });
-
-    // Experimental agents
-    for model in &[
-        "gemini-2.5-pro",
-        "gemini-2.5-flash",
-        "gemini-2.5-flash-lite",
-    ] {
-        agents.push(AgentMetadata {
-            agent: AgentSoftwareBuild {
-                software: AgentSoftware::Gemini,
-                version: "latest".to_string(),
-            },
-            display_name: format!("Google Gemini ({})", model),
-            description: "Google's Gemini CLI agent for code assistance".to_string(),
-            experimental: false,
-            capabilities: AgentCapabilities {
-                supported_models: vec![model.to_string()],
-                supports_multi_instance: true,
-                supports_custom_settings: true,
-                capabilities: vec![
-                    AgentCapability::CodeGeneration,
-                    AgentCapability::FileEditing,
-                    AgentCapability::TerminalAccess,
-                ],
-            },
-            default_model: model.to_string(),
-            acp_stdio_launch_command: None,
-        });
-    }
-
-    agents.push(AgentMetadata {
-        agent: AgentSoftwareBuild {
-            software: AgentSoftware::CursorCli,
-            version: "latest".to_string(),
-        },
-        display_name: "Cursor CLI".to_string(),
-        description: "Cursor's command-line agent for AI-assisted development".to_string(),
-        experimental: true,
-        capabilities: AgentCapabilities {
-            supported_models: vec!["default".to_string()],
-            supports_multi_instance: false,
-            supports_custom_settings: false,
-            capabilities: vec![
-                AgentCapability::CodeGeneration,
-                AgentCapability::FileEditing,
-            ],
-        },
-        default_model: "default".to_string(),
-        acp_stdio_launch_command: None,
-    });
-
-    agents.push(AgentMetadata {
-        agent: AgentSoftwareBuild {
-            software: AgentSoftware::Opencode,
-            version: "latest".to_string(),
-        },
-        display_name: "OpenCode (ACP)".to_string(),
-        description: "OpenCode agent acting as an ACP server".to_string(),
-        experimental: true,
-        capabilities: AgentCapabilities {
-            supported_models: vec!["default".to_string()],
-            supports_multi_instance: false,
-            supports_custom_settings: true,
-            capabilities: vec![
-                AgentCapability::CodeGeneration,
-                AgentCapability::FileEditing,
-                AgentCapability::TerminalAccess,
-            ],
-        },
-        default_model: "default".to_string(),
-        acp_stdio_launch_command: Some(AcpLaunchCommand {
-            binary: "opencode".into(),
-            args: vec!["acp".to_string()],
-        }),
-    });
-
-    agents.push(AgentMetadata {
-        agent: AgentSoftwareBuild {
-            software: AgentSoftware::Goose,
-            version: "latest".to_string(),
-        },
-        display_name: "Goose (ACP)".to_string(),
-        description: "Goose agent acting as an ACP server".to_string(),
-        experimental: false,
-        capabilities: AgentCapabilities {
-            supported_models: vec!["default".to_string()],
-            supports_multi_instance: false,
-            supports_custom_settings: true,
-            capabilities: vec![
-                AgentCapability::CodeGeneration,
-                AgentCapability::FileEditing,
-                AgentCapability::TerminalAccess,
-                AgentCapability::AutonomousExecution,
-            ],
-        },
-        default_model: "default".to_string(),
-        acp_stdio_launch_command: Some(AcpLaunchCommand {
-            binary: "goose".into(),
-            args: vec!["acp".to_string()],
-        }),
-    });
-
-    AgentCatalog {
-        agents: RemoteAgentCatalog::sort_agent_metadata(agents),
-        last_updated: Some(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64,
-        ),
-        source: Some("built-in".to_string()),
-    }
 }
 
 /// Local agent catalog that discovers agents by checking installed software
@@ -1314,242 +890,18 @@ impl LocalAgentCatalog {
             // Fall through to static defaults if probe fails
         }
 
-        // Return static default models for each agent type
-        match software {
-            AgentSoftware::Claude => (
-                vec![
-                    ModelInfo {
-                        model_id: "opus".to_string(),
-                        name: "Claude Opus 4.6".to_string(),
-                        description: Some("Claude Opus 4.6 — most capable".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "sonnet".to_string(),
-                        name: "Claude Sonnet 4.5".to_string(),
-                        description: Some("Claude Sonnet 4.5".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "haiku".to_string(),
-                        name: "Claude Haiku 4.5".to_string(),
-                        description: Some("Claude Haiku 4.5 — fastest".to_string()),
-                    },
-                    // Older generations
-                    ModelInfo {
-                        model_id: "claude-3-5-sonnet-20241022".to_string(),
-                        name: "Claude Sonnet 3.5".to_string(),
-                        description: Some("Previous generation Sonnet".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "claude-3-5-haiku-20241022".to_string(),
-                        name: "Claude Haiku 3.5".to_string(),
-                        description: Some("Previous generation Haiku".to_string()),
-                    },
-                ],
-                self.get_acp_launch_command(software),
-            ),
-            AgentSoftware::Codex => (
-                vec![
-                    // Base models
-                    ModelInfo {
-                        model_id: "gpt-5.4".to_string(),
-                        name: "GPT-5.4".to_string(),
-                        description: Some("GPT-5.4 — latest".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.3-codex".to_string(),
-                        name: "GPT-5.3 Codex".to_string(),
-                        description: Some("GPT-5.3 Codex".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.2-codex".to_string(),
-                        name: "GPT-5.2 Codex".to_string(),
-                        description: Some("GPT-5.2 Codex — default reasoning".to_string()),
-                    },
-                    // GPT-5.2 reasoning effort levels
-                    ModelInfo {
-                        model_id: "gpt-5.2-codex/high".to_string(),
-                        name: "GPT-5.2 Codex (high)".to_string(),
-                        description: Some("High reasoning effort".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.2-codex/medium".to_string(),
-                        name: "GPT-5.2 Codex (medium)".to_string(),
-                        description: Some("Medium reasoning effort".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.2-codex/low".to_string(),
-                        name: "GPT-5.2 Codex (low)".to_string(),
-                        description: Some("Low reasoning effort".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.1-codex".to_string(),
-                        name: "GPT-5.1 Codex".to_string(),
-                        description: Some("GPT-5.1 Codex".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.1-codex-mini".to_string(),
-                        name: "GPT-5.1 Codex Mini".to_string(),
-                        description: Some("Faster, lighter version".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.1".to_string(),
-                        name: "GPT-5.1".to_string(),
-                        description: Some("General purpose model".to_string()),
-                    },
-                ],
-                self.get_acp_launch_command(software),
-            ),
-            AgentSoftware::Opencode => {
-                let cmd = AcpLaunchCommand {
-                    binary: "opencode".into(),
-                    args: vec!["acp".to_string()],
-                };
-                (
-                    vec![ModelInfo {
-                        model_id: "default".to_string(),
-                        name: "Default".to_string(),
-                        description: None,
-                    }],
-                    Some(cmd),
-                )
-            }
-            AgentSoftware::Goose => {
-                let cmd = AcpLaunchCommand {
-                    binary: "goose".into(),
-                    args: vec!["acp".to_string()],
-                };
-                (
-                    vec![ModelInfo {
-                        model_id: "default".to_string(),
-                        name: "Default".to_string(),
-                        description: None,
-                    }],
-                    Some(cmd),
-                )
-            }
-            AgentSoftware::Gemini => (
-                vec![
-                    ModelInfo {
-                        model_id: "gemini-2.5-pro".to_string(),
-                        name: "Gemini 2.5 Pro".to_string(),
-                        description: None,
-                    },
-                    ModelInfo {
-                        model_id: "gemini-2.5-flash".to_string(),
-                        name: "Gemini 2.5 Flash".to_string(),
-                        description: None,
-                    },
-                    ModelInfo {
-                        model_id: "gemini-2.5-flash-lite".to_string(),
-                        name: "Gemini 2.5 Flash Lite".to_string(),
-                        description: None,
-                    },
-                ],
-                None,
-            ),
-            AgentSoftware::Grok => (
-                vec![
-                    ModelInfo {
-                        model_id: "grok-build".to_string(),
-                        name: "Grok Build".to_string(),
-                        description: Some("Default Grok Build coding model".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "grok-composer-2.5-fast".to_string(),
-                        name: "Grok Composer 2.5 Fast".to_string(),
-                        description: Some("Fast Grok composer model".to_string()),
-                    },
-                ],
-                None,
-            ),
-            AgentSoftware::Copilot => (
-                vec![
-                    ModelInfo {
-                        model_id: "claude-sonnet-4.5".to_string(),
-                        name: "claude-sonnet-4.5".to_string(),
-                        description: Some("Claude Sonnet 4.5".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "claude-sonnet-4".to_string(),
-                        name: "claude-sonnet-4".to_string(),
-                        description: Some("Claude Sonnet 4".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "claude-haiku-4.5".to_string(),
-                        name: "claude-haiku-4.5".to_string(),
-                        description: Some("Claude Haiku 4.5".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5".to_string(),
-                        name: "gpt-5".to_string(),
-                        description: Some("GPT-5".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.1".to_string(),
-                        name: "gpt-5.1".to_string(),
-                        description: Some("GPT-5.1".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.1-codex-mini".to_string(),
-                        name: "gpt-5.1-codex-mini".to_string(),
-                        description: Some("GPT-5.1 Codex Mini".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "gpt-5.1-codex".to_string(),
-                        name: "gpt-5.1-codex".to_string(),
-                        description: Some("GPT-5.1 Codex".to_string()),
-                    },
-                    ModelInfo {
-                        model_id: "gemini-3-pro-preview".to_string(),
-                        name: "gemini-3-pro-preview".to_string(),
-                        description: Some("Gemini 3 Pro Preview".to_string()),
-                    },
-                ],
-                None,
-            ),
-            AgentSoftware::Amp => (
-                vec![ModelInfo {
-                    model_id: "default".to_string(),
-                    name: "Default".to_string(),
-                    description: Some("Sourcegraph Amp Code agent".to_string()),
-                }],
-                None,
-            ),
-            AgentSoftware::AntiGravity => (
-                // Verified against `agy models` (agy 1.1.5). The reasoning
-                // effort is baked into the model id rather than a separate
-                // flag, so each tier is its own entry.
-                [
-                    "gemini-3.6-flash-high",
-                    "gemini-3.6-flash-medium",
-                    "gemini-3.6-flash-low",
-                    "gemini-3.5-flash-high",
-                    "gemini-3.5-flash-medium",
-                    "gemini-3.5-flash-low",
-                    "gemini-3.1-pro-high",
-                    "gemini-3.1-pro-low",
-                    "claude-sonnet-4-6",
-                    "claude-opus-4-6-thinking",
-                    "gpt-oss-120b-medium",
-                ]
-                .iter()
-                .map(|model| ModelInfo {
-                    model_id: (*model).to_string(),
-                    name: (*model).to_string(),
-                    description: None,
-                })
-                .collect(),
-                None,
-            ),
-            _ => (
-                vec![ModelInfo {
-                    model_id: "default".to_string(),
-                    name: "Default".to_string(),
-                    description: None,
-                }],
-                None,
-            ),
-        }
+        // Provider discovery supplies explicit choices; the offline fallback must
+        // use the same configurable policy as launches, never a stale model list.
+        let model = ah_domain_types::model_defaults::agent_model(*software)
+            .unwrap_or_else(|| "default".to_string());
+        (
+            vec![ModelInfo {
+                model_id: model.clone(),
+                name: model,
+                description: Some("Configured quality default".to_string()),
+            }],
+            self.get_acp_launch_command(software),
+        )
     }
 
     /// Get the ACP launch command for an agent, if available
@@ -1801,7 +1153,8 @@ impl LocalAgentCatalog {
                 "haiku" => "Claude Haiku 4.5".to_string(),
                 // claude-code-acp returns "default" as the model ID for the most
                 // capable model (currently Opus 4.6).
-                "opus" | "default" => "Claude Opus 4.6".to_string(),
+                "fable" | "default" => "Claude Fable".to_string(),
+                "opus" => "Claude Opus".to_string(),
                 // Older generations using full model identifiers
                 "claude-3-5-sonnet-20241022" => "Claude Sonnet 3.5".to_string(),
                 "claude-3-5-haiku-20241022" => "Claude Haiku 3.5".to_string(),
@@ -1996,11 +1349,10 @@ impl AgentsEnumerator for MockAgentsEnumerator {
 mod tests {
     use super::*;
 
-    /// Regression test: claude-code-acp (v0.13.1+) returns model ID "default"
-    /// for the most capable model (Opus 4.6), not "opus". The display name
-    /// mapping must handle both IDs.
+    /// The bridge's generic default uses the policy label; explicitly named
+    /// older model families keep their own labels.
     #[test]
-    fn acp_default_model_id_maps_to_claude_opus() {
+    fn acp_default_model_id_maps_to_claude_quality_default() {
         let config = LocalAgentCatalogConfig {
             executable_paths: vec![],
             health_check_timeout: Duration::from_secs(5),
@@ -2026,8 +1378,8 @@ mod tests {
             match *model_id {
                 "default" => {
                     assert_eq!(
-                        metadata.display_name, "Claude Opus 4.6",
-                        "ACP model ID 'default' must map to 'Claude Opus 4.6'"
+                        metadata.display_name, "Claude Fable",
+                        "ACP model ID 'default' must map to 'Claude Fable'"
                     );
                 }
                 "sonnet" => {
@@ -2043,14 +1395,14 @@ mod tests {
         // Also verify the static fallback model ID "opus" still works
         let opus_info = crate::acp_probing::ModelInfo {
             model_id: "opus".to_string(),
-            name: "Claude Opus 4.6".to_string(),
+            name: "Claude Fable".to_string(),
             description: None,
         };
         let metadata =
             catalog.create_agent_metadata_for_model(AgentSoftware::Claude, opus_info, None);
         assert_eq!(
-            metadata.display_name, "Claude Opus 4.6",
-            "Static fallback model ID 'opus' must still map to 'Claude Opus 4.6'"
+            metadata.display_name, "Claude Opus",
+            "Explicit model ID 'opus' must still map to 'Claude Opus'"
         );
     }
 }

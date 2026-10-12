@@ -141,7 +141,7 @@ VERIFICATION STEPS (for hallucination checks):
 [code_review.dependencies]
 enabled = true
 blocking = false  # Escalates to blocking for hallucinations/supply chain risks
-model = "haiku"
+# Omit model to use the configured quality default (specs/Configuration.md).
 # Known trusted registries
 trusted_registries = [
   "crates.io",

@@ -132,7 +132,7 @@ REPORTING RULES:
 [code_review.accessibility]
 enabled = true
 blocking = false
-model = "haiku"
+# Omit model to use the configured quality default (specs/Configuration.md).
 # Whether to attempt runtime validation
 runtime_validation = false  # Set true if agent can interact with running app
 

@@ -109,7 +109,6 @@ pub use session_writer::{
 };
 
 const DEFAULT_OPENAI_BASE_PATH: &str = "v1/chat/completions";
-const DEFAULT_OPENAI_MODEL: &str = "gpt-4o";
 
 /// Mark an isolated Goose store as already configured, so an interactive launch
 /// starts a session instead of goose's first-run onboarding wizard.
@@ -313,7 +312,7 @@ impl GooseAgent {
             .or_else(|| {
                 provider
                     .is_some_and(|name| name == "openai")
-                    .then(|| DEFAULT_OPENAI_MODEL.to_string())
+                    .then(|| ah_domain_types::model_defaults::provider_model("openai"))
             })
     }
 

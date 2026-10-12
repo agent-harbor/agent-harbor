@@ -1,0 +1,251 @@
+#+TITLE: CLI Session Activity and Metadata Plan
+
+* Document
+  :PROPERTIES:
+  :next_steps: Finish strict hook validation and committed-tree verification; record measured commits for coordinator review. Do not push.
+  :last_updated: 2026-10-12
+  :current_milestone: SAM1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Publish direct-launch activity, native turn boundaries and accurate ACP failure metadata with quality model defaults.
+  :related_specs: [[file:../specs/Auto-Daemonization.md][Auto-Daemonization]], [[file:../specs/Agent-Session-Supervision.md][Agent-Session-Supervision]], [[file:../specs/Session-Analytics.md][Session-Analytics]], [[file:../specs/Configuration.md][Configuration]]
+  :END:
+
+  Restore direct recorder activity, native turn boundaries, durable session
+  metadata, ACP failure settlement, and configurable quality model defaults.
+  Recorder/daemon opener and dispatch, executor injection, attach/view, task
+  files/diff, and path preservation are owned by parallel sessions.
+
+* Milestones
+** SAM1: Activity, metadata and ACP model selection
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :complexity: high
+   :END:
+
+*** Deliverables
+    - Direct FM1 projection feeds daemon events alongside recording fusion.
+    - Claude Stop/UserPromptSubmit and labelled Codex settle estimate.
+    - Session awaiting state, activity timestamp, recent events, failure reason,
+      launch VCS, and first-prompt title.
+    - Explicit ACP model acknowledgement and failed-turn propagation.
+    - One configurable model policy, audited consumers and reviewer templates.
+
+*** Verification
+    Tests under crates/ah-cli/tests are integration binaries and are not included
+    in the current CI --lib shard. The coordinator must add that binary to CI.
+
+    - test_name: record_direct_fusion_routes_tool_use_into_daemon_events_ahr
+      description: Real native watcher and daemon persist tools and logs with millisecond timestamps.
+      status: passing
+      file: crates/ah-tui/src/record.rs
+
+    - test_name: codex_settle_requires_assistant_output_and_no_outstanding_tool
+      description: Silence alone and outstanding tools cannot signal turn completion.
+      status: passing
+      file: crates/ah-tui/src/record.rs
+
+    - test_name: claude_hooks_signal_stop_and_prompt_resume
+      description: The installed settings contain both native turn hooks.
+      status: passing
+      file: crates/ah-agents/src/claude.rs
+
+    - test_name: session_summary_projects_activity_metadata
+      description: Session JSON exposes awaiting state, three recent events and moving activity time.
+      status: passing
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+
+    - test_name: session_summary_titles_empty_acp_session_from_first_prompt
+      description: The first prompt titles an empty session and later prompts preserve that title.
+      status: passing
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+
+    - test_name: session_summary_exposes_provider_failure
+      description: A provider error remains visible and a live recorder cannot resurrect failure.
+      status: passing
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+
+    - test_name: session_history_serializes_legacy_seconds_as_milliseconds
+      description: Historical second timestamps become milliseconds in public events.
+      status: passing
+      file: crates/ah-rest-server/src/handlers/sessions.rs
+
+    - test_name: native_assistant_logs_survive_conversation_export
+      description: Both export renderers retain native assistant replies and escape HTML.
+      status: passing
+      file: crates/ah-rest-server/src/conversation_export.rs
+
+    - test_name: launch_metadata_records_git_origin_branch_and_commit
+      description: A real Git checkout supplies launch VCS identity.
+      status: passing
+      file: crates/ah-cli/src/run_sessions.rs
+
+    - test_name: session_model_preserves_configured_override_and_ignores_default_sentinel
+      description: Both configured agent shapes preserve explicit account models.
+      status: passing
+      file: crates/ah-cli/src/session_cmd.rs
+
+    - test_name: acp_model_handshake_and_failed_turn_preserve_provider_error
+      description: A subprocess ACP peer advertises modern model options and rejects a turn without exiting.
+      status: passing
+      file: crates/ah-agents/src/acp_session.rs
+
+    - test_name: claude_acp_selects_explicit_default_before_first_prompt
+      description: Model selection precedes the prompt in the client lifecycle.
+      status: passing
+      file: crates/ah-tui/src/acp_client.rs
+
+    - test_name: persistent_acp_model_failure_ends_the_client
+      description: Persistent clients finish failed turns.
+      status: passing
+      file: crates/ah-tui/src/acp_client.rs
+
+    - test_name: arena_automatic_opponent_does_not_inherit_a_stale_catalog_model
+      description: Automatic opponents use the policy even with stale discovery results.
+      status: passing
+      file: crates/ah-tui/src/view_model/arena.rs
+
+    - test_name: default_model_ids_have_one_source_of_truth
+      description: An AST-filtered source audit rejects scattered production defaults and pinned reviewer templates.
+      status: passing
+      file: crates/ah-domain-types/src/model_defaults.rs
+
+    - test_name: direct_fm1_activity_reaches_history_logs_and_conversation
+      description: Integration: a real CLI recorder, daemon AHR and REST readers retain native activity.
+      status: passing
+      file: crates/ah-cli/tests/direct_session_activity.rs
+
+    - test_name: claude_stop_hook_projects_awaiting_input_into_session_show
+      description: Integration: the fake Claude executes actual installed hooks through recorder IPC.
+      status: passing
+      file: crates/ah-cli/tests/direct_session_activity.rs
+
+    - test_name: passthrough_claude_stop_hook_projects_awaiting_input_into_session_show
+      description: Integration: native hook lifecycle also reaches the passthrough recorder.
+      status: passing
+      file: crates/ah-cli/tests/direct_session_activity.rs
+
+    - test_name: acp_model_error_finishes_session_and_publishes_report_and_monitor_event
+      description: Integration: an empty detached session selects a model and settles a rejected turn across show, report and monitor.
+      status: passing
+      file: crates/ah-cli/tests/direct_session_activity.rs
+
+*** Implementation Details
+**** Evidence and limits
+    Local origin/agents is 65cd9e60a. Fetch failed because GitHub credentials
+    were unavailable. The pinned Nix bridge is claude-agent-acp 0.52.0, already
+    newer than the investigated 0.10.6; its legacy binary alias remains packaged.
+    Host Claude help advertises fable; host Codex config selects gpt-6-astra.
+    agy models refuses discovery without sign-in, so account availability there
+    is unverified. No paid provider request was sent.
+
+    Full just lint-specs currently fails at the pre-existing emphasis style in
+    specs/Glossary.md:464. The focused Markdown lint passed (23 files). The WebUI type check passed.
+    All four CLI integration cells passed in /tmp/ah-session-combined-green.log,
+    including report, first-prompt title and session.finished. That run passed
+    39/43 checks; four static catalog expectations still named old model lists.
+    Those expectations now assert the exact configured fallback and preserve
+    multiple discovered choices; all four passed in the subsequent mutation run.
+    The restored full suite passed 43/43 in 45.613 seconds. Strict clippy passed for the workspace, all targets and all features
+    (/tmp/ah-activity-clippy-strict-final.log). The complete hook pass also passed
+    (/tmp/ah-activity-hooks-clean.log), including actual WebUI type checking
+    with NIX_BUILD_TOP removed. Final committed-tree verification remains pending. The ah-lib TypeScript
+    suite passed all 347 tests in 30 files (just test-ah-lib).
+
+    The development shell sets NIX_BUILD_TOP, causing the normal clippy hook
+    to skip its work while reporting Passed. Validation removes that variable
+    from the hook subprocess environment. The strict all-targets pass caught an
+    erroneous activity initializer in a CreateSessionResponse test fixture;
+    removing that accidental addition restores the original fixture. This
+    strengthens coverage beyond the focused runtime selection. Clippy also
+    identified an unnecessary path borrow in the new recorder test; that borrow
+    was removed without changing its assertions.
+
+    The strengthened model-policy guard passed with the final Qwen policy and
+    failed when a claude-stale-probe default appeared after an inline cfg(test)
+    module. The probe was removed. Modern Claude bridge
+    inspection found model configuration uses session/set_config_option, which
+    is now negotiated from the session/new configOptions response.
+
+**** Mutation evidence
+    /tmp/ah-session-mutation.log: 43 tests, 31 passing and 12 expected failures.
+    Production mutations, with assertions unchanged:
+    - Disable direct native API projection: the daemon unit and CLI history
+      checks report missing tool_use events.
+    - Remove the Stop hook: settings assertion and both real hook integration
+      cells report missing awaiting-input state.
+    - Remove row activity projection: awaiting state and failure-reason checks fail.
+    - Restore raw seconds in public JSON: 1800000001 differs from 1800000001000.
+    - Disable failed-turn termination in both ACP owners: the detached session
+      never publishes its report (30-second bounded wait); the persistent-client
+      status unit also fails.
+    - Swallow a rejected model-selection acknowledgement: the subprocess peer
+      test fails with "must await the provider rejection".
+    - Inject a scattered default after a test module: the policy guard identifies
+      policy_guard_probe.rs and claude-stale-probe.
+
+    The five mutated source files were restored byte-for-byte from saved copies,
+    and the unreferenced probe was deleted before the restored run. No mutation
+    is part of the intended change.
+
+    An additional mutation put a scattered default in a second file named
+    model_defaults.rs after an inline test module. The guard rejected that
+    duplicate path (/tmp/ah-model-policy-duplicate-mutation.log); after removing
+    it, both model_defaults tests passed (/tmp/ah-model-policy-final-green.log).
+    Only the exact central policy path is exempt from the source scan.
+
+**** Reproducible commands
+    The foreground development shell was started with:
+    #+begin_src sh
+    nix develop --command bash --noprofile --norc
+    #+end_src
+
+    This workspace user namespace maps the host root owner to uid 65534. Direct
+    CLI tests correctly refused its socket ancestors. The following temporary
+    mount layout gives the test root trusted ownership without changing any
+    product security check. /var/tmp inside it maps to the owned directory below.
+    /tmp/ah-activity-ns contains:
+    #+begin_src sh
+#!/bin/sh
+exec bwrap --die-with-parent --tmpfs / --ro-bind /nix /nix --ro-bind /bin /bin --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --proc /proc --dev /dev --dir /var --bind /var/tmp/ah-activity-test-root /var/tmp --bind /tmp /tmp --bind /home /home --ro-bind /etc /etc --ro-bind /run /run -- "$@"
+    #+end_src
+    Its backing directory was created with mkdir -p /var/tmp/ah-activity-test-root.
+    /tmp/ah-activity-check contains the exact focused selection:
+    #+begin_src sh
+#!/bin/sh
+exec /tmp/ah-activity-ns just test-rust-package-focused ah-tui -p ah-agents -p ah-rest-server -p ah-cli -p ah-domain-types -p ah-core -p llm-api-proxy --lib --test direct_session_activity --test agent_catalog_tests --test converter_tests record_direct_fusion codex_settle claude_acp_selects persistent_acp_model acp_model_handshake claude_hooks_signal session_summary session_history_serializes native_assistant_logs launch_metadata_records session_model_preserves direct_fm1_activity claude_stop_hook_projects acp_model_error_finishes model_defaults arena_automatic_opponent agent_start_uses_shared test_default_model_for_agent test_agentic_launch_supplies_codex_default_model test_agent_cli_invocation_known_and_unknown a_proxied_codex_dispatch test_copilot_uses_standalone acp_default_model_id test_default_catalog test_agent_catalog_lists_grok test_copilot test_openai_request_to_anthropic test_anthropic_response_to_openai test_stream_event_conversions "$@"
+    #+end_src
+    Commands and logs (executed inside the development shell):
+    #+begin_src sh
+    /tmp/ah-activity-check --no-fail-fast > /tmp/ah-session-mutation.log 2>&1
+    /tmp/ah-activity-check > /tmp/ah-session-restored-green.log 2>&1
+    just webui-type-check > /tmp/ah-activity-ui-types-final.log 2>&1
+    just test-ah-lib > /tmp/ah-activity-ah-lib-tests.log 2>&1
+    /tmp/ah-activity-ns env -u NIX_BUILD_TOP CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 prek run clippy --files crates/ah-agents/src/acp_session.rs > /tmp/ah-activity-clippy-strict-final.log 2>&1
+    python3 scripts/hooks/run-node-tool.py markdownlint-cli2 --no-globs -- specs/Configuration.md specs/Session-Analytics.md ah-lib/agents/Implementation-Agent.md ah-lib/review-agents/*.md
+    #+end_src
+
+*** Outstanding Tasks
+    The leading --config recorder re-exec failure is recorded in
+    issues/2026-10-12-global-config-breaks-recorded-session-launch.org and belongs
+    to the parallel recorder-channel work. The selected model is still persisted
+    as the registration sentinel "default" in agent metadata; see
+    issues/2026-10-12-selected-acp-model-is-not-reflected-in-session-metadata.org.
+    The acknowledged ACP selection is verified independently by the fake peer.
+    The development-shell clippy skip is separately recorded in
+    issues/2026-10-12-nix-develop-silently-skips-clippy-hook.org; no hook is
+    disabled for this validation.
+    Native turn boundaries and Codex's
+    labelled estimate do not add a new monitor notification kind; that is a
+    separate notification-channel spec decision. Live provider entitlement has
+    not been tested with paid requests. Configuration.md records the provider
+    documentation, host CLI evidence and account overrides.
+
+    /tmp/ah-session-restored-green.log records 43 passing focused checks after
+    removing all runtime mutations. /tmp/ah-activity-ui-types-final.log records
+    the final successful WebUI type check, including the visible estimated label.
+    Three fixed issue files are removed in the fixing commit: the 2026-10-07
+    failed-turn issue, and the 2026-10-12 direct-activity and turn-end issues.

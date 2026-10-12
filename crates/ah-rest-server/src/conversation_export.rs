@@ -81,6 +81,10 @@ pub fn render_markdown(session: &Session, events: &[SessionEvent]) -> String {
                     md.push_str(&format!("## User\n\n{}\n\n", user_msg));
                 } else if let Some(feedback_msg) = msg.strip_prefix("feedback: ") {
                     md.push_str(&format!("## Feedback\n\n{}\n\n", feedback_msg));
+                } else if let Some(reply) = msg.strip_prefix("[session-file:agent] ") {
+                    md.push_str(&format!("## Assistant\n\n{reply}\n\n"));
+                } else if let Some(thought) = msg.strip_prefix("[session-file:thinking] ") {
+                    md.push_str(&format!("## Agent (thinking)\n\n{thought}\n\n"));
                 }
             }
             SessionEvent::Error(err) => {
@@ -233,6 +237,12 @@ pub fn render_html(session: &Session, events: &[SessionEvent]) -> String {
                     true
                 } else if let Some(feedback_msg) = msg.strip_prefix("feedback: ") {
                     push_text_section(&mut html, "feedback", "Feedback", feedback_msg);
+                    true
+                } else if let Some(reply) = msg.strip_prefix("[session-file:agent] ") {
+                    push_text_section(&mut html, "assistant", "Assistant", reply);
+                    true
+                } else if let Some(thought) = msg.strip_prefix("[session-file:thinking] ") {
+                    push_text_section(&mut html, "thinking", "Agent (thinking)", thought);
                     true
                 } else {
                     false
@@ -435,12 +445,40 @@ mod tests {
             starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
+            activity: Default::default(),
             links: SessionLinks {
                 self_link: "/api/v1/sessions/session-m5-html".to_string(),
                 events: "/api/v1/sessions/session-m5-html/events".to_string(),
                 logs: "/api/v1/sessions/session-m5-html/logs".to_string(),
             },
         }
+    }
+
+    #[test]
+    fn native_assistant_logs_survive_conversation_export() {
+        let log = std::env::temp_dir().join(format!(
+            "native-conversation-export-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let events = vec![SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            "[session-file:agent] A reply with <markup>".into(),
+            None,
+            1_800_000_000_000,
+        )];
+        let markdown = render_markdown(&fixed_session(), &events);
+        let html = render_html(&fixed_session(), &events);
+        std::fs::write(&log, format!("{markdown}\n{html}")).unwrap();
+        assert!(
+            markdown.contains("## Assistant\n\nA reply with <markup>"),
+            "{}",
+            log.display()
+        );
+        assert!(
+            html.contains("A reply with &lt;markup&gt;"),
+            "{}",
+            log.display()
+        );
     }
 
     #[test]

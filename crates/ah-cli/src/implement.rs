@@ -1775,27 +1775,10 @@ fn build_driver_task_prompt_with_guidance(
     prompt
 }
 
-/// Resolve a sensible default model for an implementation agent when the
-/// operator did not pass `--model`.
-///
-/// The loop driver defaults `--model` to `opencode/grok-code`; forwarding that
-/// to a non-opencode agent is a defect (codex rejects it with an HTTP 400
-/// "model is not supported when using Codex with a ChatGPT account", which makes
-/// every session fail instantly while the loop spins on empty iterations). We
-/// return the agent's own default so the opencode default never leaks:
-///
-/// - `codex` -> `gpt-5.4` (the top codex model in `ah-core`'s agent catalog;
-///   a valid ChatGPT-account codex model)
-/// - `claude` / `claude-code` -> `sonnet`
-/// - `opencode` (or anything unknown) -> `None`, i.e. keep the driver default
-///   (`opencode/grok-code`), which is correct for opencode and the safest
-///   fallback when we cannot map the agent.
-fn default_model_for_agent(agent: &str) -> Option<&'static str> {
-    match agent.trim().to_ascii_lowercase().as_str() {
-        "codex" => Some("gpt-5.4"),
-        "claude" | "claude-code" | "claudecode" => Some("sonnet"),
-        _ => None,
-    }
+/// Share launch policy with direct and ACP sessions; explicit overrides win.
+fn default_model_for_agent(agent: &str) -> Option<String> {
+    ah_domain_types::AgentSoftware::from_str_flexible(agent)
+        .and_then(ah_domain_types::model_defaults::agent_model)
 }
 
 /// Normalize a REST base URL for the loop driver's `--api-url`.
@@ -1819,10 +1802,9 @@ fn normalize_driver_api_url(api_url: &str) -> String {
 ///
 /// The supervisor runs non-interactive, no-sandbox, in the requested working
 /// copy, fed the rendered driver prompt via `--prompt-file`. When the operator
-/// did not pass `--model`, resolve an agent-appropriate default — without this,
-/// `ah codex` uses codex's own default (`gpt-5.3-codex`), which a ChatGPT
-/// account rejects with a 400 and the supervisor never starts. Mirrors the
-/// mapping the rigid loop-driver path uses (`default_model_for_agent`).
+/// did not pass `--model`, resolve the shared quality default explicitly so
+/// neither supervisor mode depends on a third-party adapter's bundled model.
+/// The rigid loop-driver path uses the same `default_model_for_agent` policy.
 pub(crate) fn build_agentic_launch_args(
     agent: &str,
     model: Option<&str>,
@@ -1836,9 +1818,7 @@ pub(crate) fn build_agentic_launch_args(
         "--working-copy".to_string(),
         working_copy.as_str().to_string(),
     ];
-    let effective_model = model
-        .map(str::to_string)
-        .or_else(|| default_model_for_agent(agent).map(str::to_string));
+    let effective_model = model.map(str::to_string).or_else(|| default_model_for_agent(agent));
     if let Some(m) = effective_model {
         args.push("--model".to_string());
         args.push(m);
@@ -1948,10 +1928,8 @@ fn build_loop_driver_args(
     // a 400: "model is not supported when using Codex with a ChatGPT account").
     // So when the operator did not specify `--model`, resolve an agent-
     // appropriate default and pass it explicitly; only fall back to the driver's
-    // default for opencode (or unknown agents, where we cannot do better).
-    let effective_model = model
-        .map(str::to_string)
-        .or_else(|| default_model_for_agent(agent).map(str::to_string));
+    // default for unknown agents, whose provider we cannot infer.
+    let effective_model = model.map(str::to_string).or_else(|| default_model_for_agent(agent));
     if let Some(m) = effective_model {
         args.push("--model".to_string());
         args.push(m);
@@ -3256,12 +3234,29 @@ mod tests {
     fn test_default_model_for_agent() {
         // codex/claude get an agent-appropriate default so the driver's
         // opencode/grok-code default never reaches them (which 400s codex).
-        assert_eq!(default_model_for_agent("codex"), Some("gpt-5.4"));
-        assert_eq!(default_model_for_agent("Codex"), Some("gpt-5.4"));
-        assert_eq!(default_model_for_agent("claude"), Some("sonnet"));
-        assert_eq!(default_model_for_agent("claude-code"), Some("sonnet"));
-        // opencode and unknown agents fall back to the driver default (None).
-        assert_eq!(default_model_for_agent("opencode"), None);
+        assert_eq!(
+            default_model_for_agent("codex"),
+            Some(ah_domain_types::model_defaults::provider_model("openai"))
+        );
+        assert_eq!(
+            default_model_for_agent("Codex"),
+            Some(ah_domain_types::model_defaults::provider_model("openai"))
+        );
+        assert_eq!(
+            default_model_for_agent("claude"),
+            Some(ah_domain_types::model_defaults::provider_model("claude"))
+        );
+        assert_eq!(
+            default_model_for_agent("claude-code"),
+            Some(ah_domain_types::model_defaults::provider_model("claude"))
+        );
+        // OpenCode also uses the shared policy; unknown agents retain their default.
+        assert_eq!(
+            default_model_for_agent("opencode"),
+            Some(ah_domain_types::model_defaults::provider_model(
+                "openrouter"
+            ))
+        );
         assert_eq!(default_model_for_agent("something-else"), None);
     }
 
@@ -3289,7 +3284,10 @@ mod tests {
             LoopMode::Rigid,
         );
         let pos = args.iter().position(|a| a == "--model").expect("must emit --model");
-        assert_eq!(args[pos + 1], "gpt-5.4");
+        assert_eq!(
+            args[pos + 1],
+            ah_domain_types::model_defaults::provider_model("openai")
+        );
         assert!(
             !args.iter().any(|a| a == "opencode/grok-code"),
             "the opencode default must never be forwarded to codex"
@@ -3438,9 +3436,9 @@ mod tests {
     #[test]
     fn test_agentic_launch_supplies_codex_default_model() {
         // Regression: the agentic supervisor launch must not let codex's own
-        // default (gpt-5.3-codex) reach a ChatGPT account (400 error). Without
-        // --model, codex gets gpt-5.4; the prompt is passed via --prompt-file
-        // with --no-sandbox --non-interactive.
+        // rejected bundled default reach a ChatGPT account (400 error). Without
+        // an explicit override, use the shared policy; the prompt is passed
+        // via --prompt-file with --no-sandbox --non-interactive.
         let args = build_agentic_launch_args(
             "codex",
             None,
@@ -3451,7 +3449,10 @@ mod tests {
         assert!(args.iter().any(|a| a == "--no-sandbox"));
         assert!(args.iter().any(|a| a == "--non-interactive"));
         let mpos = args.iter().position(|a| a == "--model").expect("must emit --model");
-        assert_eq!(args[mpos + 1], "gpt-5.4");
+        assert_eq!(
+            args[mpos + 1],
+            ah_domain_types::model_defaults::provider_model("openai")
+        );
         assert!(!args.iter().any(|a| a == "gpt-5.3-codex"));
         let wpos = args.iter().position(|a| a == "--working-copy").unwrap();
         assert_eq!(args[wpos + 1], "in-place");

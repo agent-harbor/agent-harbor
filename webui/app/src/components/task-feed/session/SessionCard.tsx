@@ -83,7 +83,14 @@ export const SessionCard = (props: SessionCardProps) => {
   const [shareDialog, setShareDialog] = createSignal<ShareDialogState | null>(null);
 
   const session = () => props.session;
-  const { sessionStatus, liveActivityLines, canStop, canCancel } = useSessionLiveActivity(session);
+  const {
+    sessionStatus,
+    awaitingInput,
+    awaitingInputSource,
+    liveActivityLines,
+    canStop,
+    canCancel,
+  } = useSessionLiveActivity(session);
   const shareableScopes = createMemo(() => {
     const current = session();
     return {
@@ -250,7 +257,11 @@ export const SessionCard = (props: SessionCardProps) => {
   // upstream signal changes, producing fresh view props.
   const viewProps = createMemo(() => {
     const vm = new SessionCardVM({
-      session: session(),
+      session: {
+        ...session(),
+        awaiting_input: awaitingInput(),
+        awaiting_input_source: awaitingInputSource(),
+      },
       isSelected: isSelected(),
       sessionStatus: sessionStatus(),
       activityLines: liveActivityLines(),

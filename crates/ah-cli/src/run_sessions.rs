@@ -346,13 +346,14 @@ impl RunSessions {
         // (launcher, then child) and an unguarded insert would leave two rows
         // for one session.
         if has_task && !already_recorded {
+            let vcs = launch_vcs(repo_root).await;
             let launch = TaskLaunchParamsRecord {
                 id: 0,
                 session_id: self.run_id.clone(),
                 prompt: prompt.clone(),
-                repo_url: None,
-                branch: None,
-                commit: None,
+                repo_url: vcs.repo_url,
+                branch: vcs.branch,
+                commit: vcs.commit,
                 delivery: Some("local".to_string()),
                 instances: Some(reviewers.len() as i64),
                 labels: None,
@@ -1008,6 +1009,34 @@ fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
     serde_json::Value::Object(map).to_string()
 }
 
+/// Capture launch-time VCS identity; later working-copy changes must not
+/// rewrite the historical session's branch or commit.
+async fn launch_vcs(workspace: &std::path::Path) -> ah_rest_api_contract::VcsInfo {
+    async fn field(workspace: &std::path::Path, args: &[&str]) -> Option<String> {
+        let mut command = tokio::process::Command::new("git");
+        let output = command.arg("-C").arg(workspace).args(args).kill_on_drop(true).output();
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), output)
+            .await
+            .ok()?
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let value = String::from_utf8(output.stdout).ok()?.trim().to_string();
+        (!value.is_empty()).then_some(value)
+    }
+    let (repo_url, branch, commit) = tokio::join!(
+        field(workspace, &["remote", "get-url", "origin"]),
+        field(workspace, &["symbolic-ref", "--short", "HEAD"]),
+        field(workspace, &["rev-parse", "--verify", "HEAD"]),
+    );
+    ah_rest_api_contract::VcsInfo {
+        repo_url,
+        branch,
+        commit,
+    }
+}
+
 /// The prompt the run's task row carries: substrate-authored, naming the scope
 /// and the reviewers, never quoting the material under review.
 fn review_task_prompt(summary: &str, reviewers: &[String]) -> String {
@@ -1086,6 +1115,63 @@ pub const DETACHED_CHILD_GRACE: Duration = Duration::from_millis(250);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn launch_metadata_records_git_origin_branch_and_commit() {
+        let log_path = std::env::temp_dir().join(format!(
+            "launch_metadata_records_git_origin_branch_and_commit-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running launch_metadata_records_git_origin_branch_and_commit\n",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        for args in [
+            vec!["init", "--initial-branch=activity-test"],
+            vec![
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/project.git",
+            ],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            ],
+        ] {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let vcs = launch_vcs(repo).await;
+        assert_eq!(
+            vcs.repo_url.as_deref(),
+            Some("https://example.invalid/project.git")
+        );
+        assert_eq!(vcs.branch.as_deref(), Some("activity-test"));
+        assert_eq!(vcs.commit.as_ref().map(String::len), Some(40));
+        let plain = tempfile::tempdir().unwrap();
+        assert_eq!(launch_vcs(plain.path()).await.commit, None);
+    }
 
     #[test]
     fn a_child_id_names_its_run_and_its_role() {

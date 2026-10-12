@@ -55,7 +55,7 @@ use anyhow::{Context, Result};
 use chrono::Utc;
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -93,6 +93,9 @@ const HEADLESS_AUTH_METHODS: &[(&str, &[&str])] = &[
 /// Type alias for the collection of event sinks.
 /// This simplifies the complex nested type used for push-mode event delivery.
 type SinkList = Arc<Mutex<Vec<Box<dyn AgentActivitySink<SessionEvent>>>>>;
+/// Model selection is a handshake, not a fire-and-forget notification.
+type PendingModelRequests =
+    Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<std::result::Result<(), String>>>>>;
 
 fn resolve_acp_file_path(workspace_dir: &Option<PathBuf>, path_str: &str) -> PathBuf {
     let path = std::path::Path::new(path_str);
@@ -642,6 +645,10 @@ pub struct AcpAgentSession {
     /// Tracks outstanding session/prompt request IDs so responses can drive
     /// turn-completion status updates even when stopReason is omitted.
     pending_prompt_request_ids: Arc<Mutex<HashSet<String>>>,
+    pending_model_requests: PendingModelRequests,
+    turn_failure: Arc<Mutex<Option<String>>>,
+    initial_model: Option<String>,
+    model_config_id: Option<String>,
 
     /// Whether the session has ended
     ended: Arc<Mutex<bool>>,
@@ -754,6 +761,10 @@ impl AcpAgentSession {
             shared_stdout_receiver: Arc::new(Mutex::new(None)),
             event_notify: Arc::new(Notify::new()),
             pending_prompt_request_ids: Arc::new(Mutex::new(HashSet::new())),
+            pending_model_requests: Arc::new(Mutex::new(HashMap::new())),
+            turn_failure: Arc::new(Mutex::new(None)),
+            initial_model: None,
+            model_config_id: None,
             ended: Arc::new(Mutex::new(false)),
             shared_process: None,
             terminate_after_turn: Arc::new(AtomicBool::new(false)),
@@ -825,6 +836,10 @@ impl AcpAgentSession {
             }))),
             event_notify: Arc::new(Notify::new()),
             pending_prompt_request_ids: Arc::new(Mutex::new(HashSet::new())),
+            pending_model_requests: Arc::new(Mutex::new(HashMap::new())),
+            turn_failure: Arc::new(Mutex::new(None)),
+            initial_model: None,
+            model_config_id: None,
             ended: Arc::new(Mutex::new(false)),
             shared_process: Some(shared_process),
             terminate_after_turn: Arc::new(AtomicBool::new(false)),
@@ -859,6 +874,47 @@ impl AcpAgentSession {
         if let Ok(mut guard) = self.command_redirect.lock() {
             *guard = redirect;
         }
+    }
+
+    /// Select a model after the handshake and before the initial prompt.
+    pub fn set_initial_model(&mut self, model: Option<String>) {
+        self.initial_model = model;
+    }
+
+    async fn configure_initial_model(&mut self) -> Result<()> {
+        if let Some(model) = self.initial_model.clone() {
+            if let Err(error) = self.set_model(&model).await {
+                let message = format!("{error:#}");
+                *self.turn_failure.lock().await = Some(message.clone());
+                Self::emit_event_static(
+                    SessionEvent::Log {
+                        level: ah_domain_types::LogLevel::Error,
+                        message,
+                        tool_execution_id: None,
+                        ts: Utc::now(),
+                    },
+                    &self.event_buffer,
+                    &self.sinks,
+                    &self.event_notify,
+                    self.entry.session_id(),
+                )
+                .await;
+                Self::emit_event_static(
+                    SessionEvent::Status {
+                        status: ah_domain_types::TaskState::Failed,
+                        ts: Utc::now(),
+                    },
+                    &self.event_buffer,
+                    &self.sinks,
+                    &self.event_notify,
+                    self.entry.session_id(),
+                )
+                .await;
+                self.mark_start_failed().await;
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     /// Select one-turn process lifetime semantics for the next turn boundary.
@@ -958,6 +1014,8 @@ impl AcpAgentSession {
 
             // Spawn background task to process routed messages from shared process
             self.spawn_shared_output_processor().await;
+
+            self.configure_initial_model().await?;
 
             // Send initial prompt if provided
             let initial_prompt = self.config.initial_prompt.clone();
@@ -1345,6 +1403,16 @@ impl AcpAgentSession {
             }
 
             if let Some(result) = response_val.get("result") {
+                self.model_config_id = result
+                    .get("configOptions")
+                    .and_then(Value::as_array)
+                    .and_then(|options| {
+                        options
+                            .iter()
+                            .find(|option| option["category"] == "model" || option["id"] == "model")
+                    })
+                    .and_then(|option| option["id"].as_str())
+                    .map(str::to_owned);
                 if let Some(agent_sid) = result.get("sessionId").and_then(|s| s.as_str()) {
                     if agent_sid != self.entry.session_id() {
                         // Agent is using a different session ID
@@ -1395,6 +1463,8 @@ impl AcpAgentSession {
                     &self.sinks,
                     &self.event_notify,
                     &self.pending_prompt_request_ids,
+                    &self.pending_model_requests,
+                    &self.turn_failure,
                     &self.entry,
                     &self.agent_process,
                     &Arc::new(AtomicBool::new(false)),
@@ -1404,6 +1474,8 @@ impl AcpAgentSession {
                 .await;
             }
         }
+
+        self.configure_initial_model().await?;
 
         // Send initial prompt if provided
         let initial_prompt = self.config.initial_prompt.clone();
@@ -1485,26 +1557,48 @@ impl AcpAgentSession {
             .unwrap_or_else(|| self.entry.session_id().to_string());
 
         let request_id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        let request_id_key = format!("{}:model:{request_id}", self.entry.session_id());
+        let (method, params) = match &self.model_config_id {
+            Some(config_id) => (
+                "session/set_config_option",
+                serde_json::json!({
+                    "sessionId": session_id, "configId": config_id, "value": model_id,
+                }),
+            ),
+            None => (
+                "session/set_model",
+                serde_json::json!({
+                    "sessionId": session_id, "modelId": model_id,
+                }),
+            ),
+        };
         let set_model_request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": request_id,
-            "method": "session/set_model",
-            "params": {
-                "sessionId": session_id,
-                "modelId": model_id
-            }
+            "jsonrpc": "2.0", "id": request_id_key, "method": method, "params": params,
         });
 
-        self.send_to_agent(&set_model_request.to_string()).await?;
-
-        debug!(
-            session_id = %self.entry.session_id(),
-            model_id = model_id,
-            request_id = request_id,
-            "Sent session/set_model request to agent"
-        );
-
-        Ok(())
+        let key = request_id_key;
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        self.pending_model_requests.lock().await.insert(key.clone(), sender);
+        if let Some(shared) = &self.shared_process {
+            shared
+                .register_request_session(key.clone(), self.entry.session_id().to_string())
+                .await;
+        }
+        let result = async {
+            self.send_to_agent(&set_model_request.to_string()).await?;
+            tokio::time::timeout(ACP_HANDSHAKE_TIMEOUT, receiver)
+                .await
+                .with_context(|| format!("ACP {method} timed out"))?
+                .with_context(|| format!("ACP {method} response channel closed"))?
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("ACP {method} rejected {model_id}"))
+        }
+        .await;
+        self.pending_model_requests.lock().await.remove(&key);
+        if let Some(shared) = &self.shared_process {
+            let _ = shared.take_request_session(&key).await;
+        }
+        result
     }
 
     pub async fn send_prompt(&mut self, prompt: &str) -> Result<()> {
@@ -1682,7 +1776,14 @@ impl AcpAgentSession {
         }
 
         *self.ended.lock().await = true;
-        self.entry.set_state(SessionState::Completed).await;
+        let failed = self.turn_failure.lock().await.is_some();
+        self.entry
+            .set_state(if failed {
+                SessionState::Failed
+            } else {
+                SessionState::Completed
+            })
+            .await;
         self.event_notify.notify_waiters();
 
         info!(session_id = %self.entry.session_id(), "ACP agent session stopped");
@@ -1708,6 +1809,9 @@ impl AcpAgentSession {
             tokio::pin!(notified);
             notified.as_mut().enable();
 
+            if let Some(reason) = self.turn_failure.lock().await.clone() {
+                anyhow::bail!("ACP turn failed: {reason}");
+            }
             if *self.ended.lock().await {
                 break;
             }
@@ -1768,6 +1872,8 @@ impl AcpAgentSession {
         let sinks = self.sinks.clone();
         let event_notify = self.event_notify.clone();
         let pending_prompt_request_ids = self.pending_prompt_request_ids.clone();
+        let pending_model_requests = self.pending_model_requests.clone();
+        let turn_failure = self.turn_failure.clone();
         let ended = self.ended.clone();
         let workspace_dir = self.config.workspace_dir.clone();
         let shared_stdout_receiver = self.shared_stdout_receiver.clone();
@@ -1807,6 +1913,8 @@ impl AcpAgentSession {
                     &sinks,
                     &event_notify,
                     &pending_prompt_request_ids,
+                    &pending_model_requests,
+                    &turn_failure,
                     &entry,
                     &agent_process,
                     &Arc::new(AtomicBool::new(false)),
@@ -1888,6 +1996,8 @@ impl AcpAgentSession {
         let sinks = self.sinks.clone();
         let event_notify = self.event_notify.clone();
         let pending_prompt_request_ids = self.pending_prompt_request_ids.clone();
+        let pending_model_requests = self.pending_model_requests.clone();
+        let turn_failure = self.turn_failure.clone();
         let ended = self.ended.clone();
         let agent_process = self.agent_process.clone();
         let workspace_dir = self.config.workspace_dir.clone();
@@ -1922,6 +2032,8 @@ impl AcpAgentSession {
                     &sinks,
                     &event_notify,
                     &pending_prompt_request_ids,
+                    &pending_model_requests,
+                    &turn_failure,
                     &entry,
                     &agent_process,
                     &terminate_after_turn,
@@ -1982,7 +2094,9 @@ impl AcpAgentSession {
             // This is a safety net for agents that don't send an explicit
             // completion signal (PromptResponse / stopReason) before exiting.
             let turn_end_was_terminal = turn_end_terminated.load(Ordering::Acquire);
-            let final_task_state = if exit_code == Some(0) || turn_end_was_terminal {
+            let succeeded = turn_failure.lock().await.is_none()
+                && (exit_code == Some(0) || turn_end_was_terminal);
+            let final_task_state = if succeeded {
                 ah_domain_types::TaskState::Completed
             } else {
                 ah_domain_types::TaskState::Failed
@@ -2000,7 +2114,7 @@ impl AcpAgentSession {
             .await;
 
             // Update state and notify (must agree with final_task_state above)
-            let final_state = if exit_code == Some(0) || turn_end_was_terminal {
+            let final_state = if succeeded {
                 SessionState::Completed
             } else {
                 SessionState::Failed
@@ -2365,6 +2479,8 @@ impl AcpAgentSession {
         sinks: &SinkList,
         event_notify: &Arc<Notify>,
         pending_prompt_request_ids: &Arc<Mutex<HashSet<String>>>,
+        pending_model_requests: &PendingModelRequests,
+        turn_failure: &Arc<Mutex<Option<String>>>,
         entry: &UnifiedSessionEntry,
         agent_process: &Arc<Mutex<Option<AgentProcessHandle>>>,
         terminate_after_turn: &Arc<AtomicBool>,
@@ -2398,9 +2514,25 @@ impl AcpAgentSession {
             "process_agent_line_static: received ACP message"
         );
 
+        let mut val: Value = match serde_json::from_str(line) {
+            Ok(value) => value,
+            Err(_) => {
+                warn!(session_id = %session_id, "Received non-JSON line from agent: {}", line);
+                return;
+            }
+        };
+        let prompt_status =
+            take_pending_prompt_response_status(&val, pending_prompt_request_ids).await;
+
         // Use the unified helper to add message to backlog and translate to SessionEvents
         // This replaces the inline backlog + translation code that was here
         let mut translated_events = entry.add_message_with_translation(line).await;
+        // Publish a correlated prompt response once, below, with its provider
+        // diagnostic before the terminal status. Otherwise a consumer can see
+        // Failed and exit before the error text arrives.
+        if prompt_status.is_some() {
+            translated_events.retain(|event| !matches!(event, SessionEvent::Status { .. }));
+        }
 
         // A permission request is a transient same-turn gate, not a turn
         // boundary. The generic translation emits `Status: Paused`, which
@@ -2437,18 +2569,42 @@ impl AcpAgentSession {
 
         // Broadcast raw JSON to subscribers (when broadcast enabled)
         entry.broadcast(line);
-        // Parse as JSON-RPC message
-        let mut val: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(_) => {
-                warn!(session_id = %session_id, "Received non-JSON line from agent: {}", line);
-                return;
-            }
-        };
 
-        if let Some(prompt_status) =
-            take_pending_prompt_response_status(&val, pending_prompt_request_ids).await
-        {
+        if val.get("result").is_some() || val.get("error").is_some() {
+            if let Some(key) = val.get("id").and_then(jsonrpc_id_key) {
+                if let Some(sender) = pending_model_requests.lock().await.remove(&key) {
+                    let result = if val.get("error").is_some_and(|error| !error.is_null()) {
+                        Err(jsonrpc_error_summary(&val)
+                            .unwrap_or_else(|| "model selection failed".into()))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = sender.send(result);
+                }
+            }
+        }
+
+        if let Some(prompt_status) = prompt_status {
+            if prompt_status == ah_domain_types::TaskState::Failed {
+                let message = jsonrpc_error_summary(&val)
+                    .unwrap_or_else(|| "agent reported a failed turn".into());
+                {
+                    *turn_failure.lock().await = Some(message.clone());
+                    Self::emit_event_static(
+                        SessionEvent::Log {
+                            level: ah_domain_types::LogLevel::Error,
+                            message,
+                            tool_execution_id: None,
+                            ts: Utc::now(),
+                        },
+                        event_buffer,
+                        sinks,
+                        event_notify,
+                        session_id,
+                    )
+                    .await;
+                }
+            }
             // A prompt response indicates the active turn reached a stable state.
             // Emit an explicit status update so task cards can transition from Interrupt -> Clear
             // even if providers omit stopReason in translated ACP events.
@@ -2470,10 +2626,12 @@ impl AcpAgentSession {
                 ah_domain_types::TaskState::Running => SessionState::Active,
                 ah_domain_types::TaskState::Completed
                 | ah_domain_types::TaskState::Paused
-                | ah_domain_types::TaskState::Cancelled
-                | ah_domain_types::TaskState::Failed => SessionState::WaitingForInput,
+                | ah_domain_types::TaskState::Cancelled => SessionState::WaitingForInput,
+                ah_domain_types::TaskState::Failed => SessionState::Failed,
                 _ => *session_state,
             };
+            drop(session_state);
+            event_notify.notify_waiters();
         }
 
         // Check for terminal/create interception using the shared module
@@ -4371,6 +4529,8 @@ done
             &Arc::new(Mutex::new(Vec::new())),
             &Arc::new(Notify::new()),
             &Arc::new(Mutex::new(HashSet::new())),
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(Mutex::new(None)),
             &entry,
             &agent_process,
             &Arc::new(AtomicBool::new(false)),
@@ -4471,6 +4631,8 @@ done
             &Arc::new(Mutex::new(Vec::new())),
             &Arc::new(Notify::new()),
             &Arc::new(Mutex::new(HashSet::new())),
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(Mutex::new(None)),
             &entry,
             &agent_process,
             &Arc::new(AtomicBool::new(false)),
@@ -5020,6 +5182,8 @@ done
             &Arc::new(Mutex::new(Vec::new())),
             &Arc::new(Notify::new()),
             &pending,
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(Mutex::new(None)),
             &entry,
             &agent_process,
             &Arc::new(AtomicBool::new(false)),
@@ -5140,6 +5304,70 @@ done
         assert_eq!(second, None);
     }
 
+    /// A deterministic ACP peer replaces only the paid provider; real process
+    /// pipes, initialization, model response correlation and event routing run.
+    #[tokio::test]
+    async fn acp_model_handshake_and_failed_turn_preserve_provider_error() {
+        let log = unique_acp_test_log("acp-model-handshake-provider-error");
+        let script = r#"
+import json, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get('method')
+    reply = {'jsonrpc': '2.0', 'id': request.get('id')}
+    if method == 'initialize':
+        reply['result'] = {'protocolVersion': 1, 'agentCapabilities': {}, 'authMethods': []}
+    elif method == 'session/new':
+        reply['result'] = {'sessionId': 'provider-session', 'configOptions': [{'id': 'model', 'category': 'model'}]}
+    elif method == 'session/set_config_option' and request['params']['configId'] == 'model' and request['params']['value'] == 'configured-quality':
+        reply['result'] = {}
+    else:
+        reply['error'] = {'code': -32000, 'message': '404 not_found_error', 'data': {'model': 'not available'}}
+    print(json.dumps(reply), flush=True)
+"#;
+        let config = AcpSessionConfig {
+            agent_command: AcpLaunchCommand {
+                binary: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), script.into()],
+            },
+            ..Default::default()
+        };
+        let mut session = AcpAgentSession::new("model-handshake".into(), config).unwrap();
+        session.start().await.unwrap();
+        session.set_model("configured-quality").await.unwrap();
+        let error = session
+            .set_model("unavailable-model")
+            .await
+            .expect_err("must await the provider rejection");
+        append_test_log(&log, format!("model error={error:#}"));
+        assert!(
+            format!("{error:#}").contains("404 not_found_error"),
+            "log={}",
+            log.display()
+        );
+        session.send_prompt("fail this turn").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session.state() == SessionState::Failed {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("failed turn must reach Failed, not WaitingForInput");
+        let events = session.event_buffer.lock().await.clone();
+        append_test_log(&log, format!("events={events:#?}"));
+        assert!(events.iter().any(|event| matches!(event, SessionEvent::Log { level: ah_domain_types::LogLevel::Error, message, .. }
+            if message.contains("404 not_found_error") && message.contains("not available"))), "log={}", log.display());
+        let failed = tokio::time::timeout(Duration::from_secs(2), session.run_until_ended())
+            .await
+            .expect("failed turn must not wait for process exit")
+            .unwrap_err();
+        assert!(format!("{failed:#}").contains("404 not_found_error"));
+        session.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn shared_prompt_registers_request_session_mapping() {
         let mut child = Command::new("sleep")
@@ -5226,6 +5454,8 @@ done
             &sinks,
             &event_notify,
             &pending_prompt_request_ids,
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(Mutex::new(None)),
             &entry,
             &agent_process,
             &Arc::new(AtomicBool::new(false)),
@@ -5319,6 +5549,8 @@ done
             &sinks,
             &event_notify,
             &pending_prompt_request_ids,
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(Mutex::new(None)),
             &entry,
             &agent_process,
             &Arc::new(AtomicBool::new(false)),
@@ -5483,6 +5715,8 @@ done
             &sinks,
             &event_notify,
             &pending,
+            &Arc::new(Mutex::new(HashMap::new())),
+            &Arc::new(Mutex::new(None)),
             entry,
             agent_process,
             &Arc::new(AtomicBool::new(false)),

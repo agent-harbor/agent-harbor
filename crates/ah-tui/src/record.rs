@@ -962,6 +962,168 @@ fn feed_session_file_event_into_fusion(
     }
 }
 
+/// Codex has no Claude Stop hook. An assistant message followed by five
+/// seconds without further native work is only an estimate of turn completion;
+/// never infer a turn end from silent PTY/model/proxy waits alone.
+#[derive(Default)]
+struct NativeTurnSettle {
+    pending_tools: std::collections::HashSet<String>,
+    candidate: Option<std::time::Instant>,
+    awaiting: bool,
+}
+
+impl NativeTurnSettle {
+    fn observe(
+        &mut self,
+        event: &ah_agents::SessionFileEvent,
+        now: std::time::Instant,
+    ) -> Option<SessionEvent> {
+        use ah_agents::session_watchers::SessionEntryType;
+        match &event.entry_type {
+            SessionEntryType::AgentMessage {
+                is_thinking: false,
+                content,
+            } if !content.trim().is_empty() => {
+                self.candidate = self.pending_tools.is_empty().then_some(now);
+            }
+            SessionEntryType::ToolUse { tool_id, .. } => {
+                self.pending_tools
+                    .insert(tool_id.clone().unwrap_or_else(|| event.event_id.clone()));
+                self.candidate = None;
+            }
+            SessionEntryType::ToolResult { tool_id, .. } => {
+                self.pending_tools.remove(tool_id);
+                self.candidate = None;
+            }
+            SessionEntryType::UserMessage { .. } | SessionEntryType::AgentMessage { .. } => {
+                self.candidate = None;
+            }
+            _ => return None,
+        }
+        if std::mem::take(&mut self.awaiting) {
+            let deliverer = if matches!(&event.entry_type, SessionEntryType::UserMessage { .. }) {
+                ah_rest_api_contract::SessionDeliverer::Human
+            } else {
+                ah_rest_api_contract::SessionDeliverer::System
+            };
+            return Some(SessionEvent::session_resumed(
+                deliverer,
+                chrono::Utc::now().timestamp_millis() as u64,
+            ));
+        }
+        None
+    }
+
+    fn settled(&mut self, now: std::time::Instant) -> Option<SessionEvent> {
+        if self
+            .candidate
+            .is_some_and(|candidate| now.duration_since(candidate) >= Duration::from_secs(5))
+        {
+            self.candidate = None;
+            self.awaiting = true;
+            Some(SessionEvent::session_awaiting_input(
+                "settle-heuristic:codex",
+                chrono::Utc::now().timestamp_millis() as u64,
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_turn_settle_tests {
+    use super::*;
+    use ah_agents::{SessionEntryType, SessionFileEvent};
+
+    #[test]
+    fn codex_settle_requires_assistant_output_and_no_outstanding_tool() {
+        let log_path = std::env::temp_dir().join(format!(
+            "codex_settle_requires_assistant_output_and_no_outstanding_tool-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running codex_settle_requires_assistant_output_and_no_outstanding_tool\n",
+        )
+        .unwrap();
+        let mut settle = NativeTurnSettle::default();
+        let now = std::time::Instant::now();
+        let event = |entry_type| {
+            SessionFileEvent::new(
+                "event".into(),
+                entry_type,
+                0,
+                ah_core::observed_events::AgentType::Codex,
+            )
+        };
+        let assistant = event(SessionEntryType::AgentMessage {
+            content: "Done".into(),
+            is_thinking: false,
+        });
+        assert!(
+            settle.settled(now + Duration::from_secs(30)).is_none(),
+            "silence alone is not turn end"
+        );
+        settle.observe(
+            &event(SessionEntryType::ToolUse {
+                tool_name: "shell".into(),
+                tool_id: Some("call".into()),
+                args: serde_json::json!({}),
+            }),
+            now,
+        );
+        settle.observe(&assistant, now);
+        assert!(
+            settle.settled(now + Duration::from_secs(30)).is_none(),
+            "tool still running"
+        );
+        settle.observe(
+            &event(SessionEntryType::ToolResult {
+                tool_id: "call".into(),
+                content: "ok".into(),
+                is_error: false,
+            }),
+            now,
+        );
+        settle.observe(&assistant, now);
+        assert!(settle.settled(now + Duration::from_secs(4)).is_none());
+        let awaiting = settle.settled(now + Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(awaiting, SessionEvent::SessionAwaitingInput(wait) if wait.request == b"settle-heuristic:codex")
+        );
+        assert!(
+            settle.settled(now + Duration::from_secs(10)).is_none(),
+            "one boundary per turn"
+        );
+        let resume = settle.observe(
+            &event(SessionEntryType::UserMessage {
+                content: "next".into(),
+            }),
+            now,
+        );
+        assert!(matches!(resume, Some(SessionEvent::SessionResumed(_))));
+    }
+}
+
+/// Ingest a native event on the direct recorder path, including final drain.
+async fn feed_direct_session_file_event(
+    session: &mut RecordingSession,
+    tool_names: &mut HashMap<String, String>,
+    projector: &mut ah_agents::NativeSessionApiProjector,
+    client: &mut Option<ah_server::recorder::DaemonSessionClient>,
+    event: &ah_agents::SessionFileEvent,
+) {
+    feed_session_file_event_into_fusion(session, tool_names, event);
+    // Match passthrough's bounded public projection, retaining its tool-name
+    // correlation for the entire watcher lifetime (including the final drain).
+    if let Some(event) = projector.project(event) {
+        if let Err(error) = send_sse_event(client, event).await {
+            warn!(%error, "Failed to forward direct native session activity");
+        }
+    }
+}
+
 #[cfg(test)]
 mod session_metadata_tests {
     use super::{
@@ -975,7 +1137,7 @@ mod session_metadata_tests {
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
+    pub(super) fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("system clock should be after epoch")
@@ -4612,6 +4774,25 @@ fn spawn_passthrough_lifecycle_shutdown(
     }))
 }
 
+async fn forward_passthrough_activity(
+    feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    events: Option<&mpsc::Sender<SessionEvent>>,
+    event: SessionEvent,
+) -> Result<()> {
+    feed.send(ah_recorder::passthrough_recorder::SessionEventFeed {
+        tool_use_id: None,
+        event_kind_tag: EVENT_TAG_AGENT_MESSAGE,
+        payload: serde_json::to_vec(&event)?,
+        expects_snapshot: false,
+    })
+    .await
+    .context("Passthrough activity feed closed")?;
+    if let Some(events) = events {
+        events.send(event).await.context("Passthrough daemon event feed closed")?;
+    }
+    Ok(())
+}
+
 pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     info!(
         "Using PassthroughRecorder API for headless passthrough recording, task_manager_socket={:?}, session_id={:?}",
@@ -4778,6 +4959,15 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     #[cfg(unix)]
     let parent_lifetime_bound = args.task_manager_socket.is_some();
 
+    // Hooks must reach the recorder even when its PTY loop is delegated to
+    // PassthroughRecorder. Publish the endpoint before spawning the child.
+    let (_hook_socket_owner, hook_socket, hook_server, mut hook_rx) =
+        setup_recorder_ipc_socket(Arc::new(std::sync::atomic::AtomicU64::new(0))).await?;
+    env_vars.push((
+        "AH_RECORDER_IPC_SOCKET".into(),
+        hook_socket.to_string_lossy().into_owned(),
+    ));
+
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
         command: args.command,
@@ -4868,6 +5058,38 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     // FM1 (passthrough): a local native watcher forwards parsed events into the
     // recorder's fusion buffer. The remote path never enters this branch.
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let feed_tx = recorder.session_event_feed_sender_with_source_stop(session_watcher_stop.clone());
+    let hook_feed = feed_tx.clone();
+    let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
+    let hook_stop = session_watcher_stop.clone();
+    let hook_task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => if hook_stop.load(std::sync::atomic::Ordering::SeqCst) { break; },
+                command = hook_rx.recv() => match command {
+                    Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
+                        let now = chrono::Utc::now().timestamp_millis() as u64;
+                        let event = if awaiting_input {
+                            SessionEvent::session_awaiting_input("claude-stop-hook", now)
+                        } else {
+                            SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)
+                        };
+                        let result = forward_passthrough_activity(&hook_feed, hook_events.as_ref(), event).await;
+                        let response = match result {
+                            Ok(()) => ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()),
+                            Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                        };
+                        let _ = response_tx.send(response);
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::Snapshot { response_tx, .. }) => {
+                        let _ = response_tx.send(ah_recorder::ipc::Response::error("Snapshot requests use the passthrough snapshot channel".into()));
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::Shutdown) | None => break,
+                }
+            }
+        }
+    });
     let mut watcher_forward_handle: Option<tokio::task::JoinHandle<()>> = None;
     if session_watcher_active {
         if let (Some(agent_type), Some(watcher_plan)) = (recorder_watcher_agent_type, watcher_plan)
@@ -4882,14 +5104,41 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                 watcher_plan,
                 session_watcher_stop.clone(),
             ) {
-                let feed_tx = recorder
-                    .session_event_feed_sender_with_source_stop(session_watcher_stop.clone());
+                let feed_tx = feed_tx.clone();
                 let structured_event_tx = event_forwarder.as_ref().map(|sink| sink.sender());
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
                     let mut api_projector = ah_agents::NativeSessionApiProjector::default();
                     let mut seen_codex_user_messages = HashSet::new();
-                    while let Some(ev) = session_file_event_rx.recv().await {
+                    let mut settle = (structured_agent_type
+                        == ah_core::observed_events::AgentType::Codex)
+                        .then(NativeTurnSettle::default);
+                    let mut tick = tokio::time::interval(Duration::from_millis(250));
+                    loop {
+                        let ev = tokio::select! {
+                            event = session_file_event_rx.recv() => match event { Some(event) => event, None => break },
+                            _ = tick.tick() => {
+                                if let Some(event) = settle.as_mut().and_then(|s| s.settled(std::time::Instant::now())) {
+                                    if let Err(error) = forward_passthrough_activity(&feed_tx, structured_event_tx.as_ref(), event).await {
+                                        warn!(%error, "Failed to forward native turn settlement");
+                                    }
+                                }
+                                continue;
+                            }
+                        };
+                        if let Some(event) =
+                            settle.as_mut().and_then(|s| s.observe(&ev, std::time::Instant::now()))
+                        {
+                            if let Err(error) = forward_passthrough_activity(
+                                &feed_tx,
+                                structured_event_tx.as_ref(),
+                                event,
+                            )
+                            .await
+                            {
+                                warn!(%error, "Failed to forward native turn resume");
+                            }
+                        }
                         let Some((event, tag, tool_use_id, expects_snapshot)) =
                             fusion_feed_from_session_file_event(&ev, &mut fusion_tool_names)
                         else {
@@ -4944,8 +5193,13 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
     let lifecycle_shutdown_task =
         spawn_passthrough_lifecycle_shutdown(recorder.shutdown_handle(), parent_lifetime_bound)?;
 
+    // Only the producers retain feed senders during finalization.
+    drop(feed_tx);
     // Run until completion.
     let recorder_result = recorder.run().await;
+    session_watcher_stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    hook_server.shutdown().await;
+    let _ = hook_task.await;
     #[cfg(unix)]
     {
         lifecycle_shutdown_task.abort();
@@ -6679,6 +6933,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         tokio::sync::mpsc::Receiver<ah_agents::SessionFileEvent>,
     > = None;
     let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
+    let mut direct_api_projector = ah_agents::NativeSessionApiProjector::default();
+    let use_settle_heuristic = args.agent_software.as_deref() == Some("codex");
+    let mut turn_settle = NativeTurnSettle::default();
     if session_watcher_active {
         if let (Some(agent_type), Some(session_watcher_plan)) =
             (recorder_watcher_agent_type, session_watcher_plan)
@@ -7712,17 +7969,37 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 }
             } => {
                 if let Some(ev) = session_file_event {
-                    feed_session_file_event_into_fusion(
+                    if use_settle_heuristic {
+                        if let Some(event) = turn_settle.observe(&ev, std::time::Instant::now()) {
+                            let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
+                            agent_event_idx = agent_event_idx.saturating_add(1);
+                            if let Err(error) = send_sse_event(&mut daemon_client, event).await {
+                                warn!(%error, "Failed to forward estimated turn resume");
+                            }
+                        }
+                    }
+                    feed_direct_session_file_event(
                         &mut session,
                         &mut fusion_tool_names,
+                        &mut direct_api_projector,
+                        &mut daemon_client,
                         &ev,
-                    );
+                    ).await;
                 }
             }
             // FM1: periodically flush fusion items whose correlation counterpart
             // never arrived (e.g. a ToolUse with no shim snapshot for a read-only
             // tool), so they are not stranded until session end.
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
+                if use_settle_heuristic {
+                    if let Some(event) = turn_settle.settled(std::time::Instant::now()) {
+                        let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
+                        agent_event_idx = agent_event_idx.saturating_add(1);
+                        if let Err(error) = send_sse_event(&mut daemon_client, event).await {
+                            warn!(%error, "Failed to forward estimated turn end");
+                        }
+                    }
+                }
                 if let Err(error) = session.flush_fusion_timed_out() {
                     warn!(%error, "Failed to flush timed-out fusion items");
                 }
@@ -8371,6 +8648,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             ts_ns,
                         )));
                     }
+                    Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
+                        let now = chrono::Utc::now().timestamp_millis() as u64;
+                        let event = if awaiting_input {
+                            SessionEvent::session_awaiting_input("claude-stop-hook", now)
+                        } else {
+                            SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)
+                        };
+                        let result = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
+                        agent_event_idx = agent_event_idx.saturating_add(1);
+                        let response = match result {
+                            Ok(()) => match send_sse_event(&mut daemon_client, event).await {
+                                Ok(()) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                                Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                            },
+                            Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                        };
+                        let _ = response_tx.send(response);
+                    }
                     Some(ah_recorder::ipc::IpcCommand::Shutdown) => {
                         info!("Received IPC shutdown command");
                         break;
@@ -8592,11 +8887,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             let mut closed = false;
             while std::time::Instant::now() < drain_deadline {
                 match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
-                    Ok(Some(ev)) => feed_session_file_event_into_fusion(
-                        &mut session,
-                        &mut fusion_tool_names,
-                        &ev,
-                    ),
+                    Ok(Some(ev)) => {
+                        feed_direct_session_file_event(
+                            &mut session,
+                            &mut fusion_tool_names,
+                            &mut direct_api_projector,
+                            &mut daemon_client,
+                            &ev,
+                        )
+                        .await
+                    }
                     Ok(None) => {
                         closed = true;
                         break;
@@ -12010,6 +12310,83 @@ mod daemon_session_client_migration_tests {
         }
     }
 
+    /// The fake child only supplies PTY ownership; watcher parsing, fusion,
+    /// IPC transport and the daemon AHR writer are real.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn record_direct_fusion_routes_tool_use_into_daemon_events_ahr() {
+        use ah_recorder::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
+        let env = InProcDaemon::new();
+        let session_id = "sess-direct-fusion";
+        let mut client = Some(make_inproc_client(&env, session_id));
+        let writer = AhrWriter::create(
+            env._tmp.path().join("recording.ahr"),
+            WriterConfig::default(),
+        )
+        .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<PtyEvent>();
+        drop(tx);
+        let mut session = RecordingSession::new(
+            None,
+            std::thread::spawn(|| Ok(())),
+            Box::new(super::fm1_recorder_fusion_tests::NoopChildKiller),
+            rx,
+            Some(writer),
+            None,
+        );
+        session.enable_fusion_buffer(super::FusionConfig::default());
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/dual_ui/codex.rollout.jsonl");
+        let events = super::fm1_recorder_fusion_tests::drain_codex_events(fixture).await;
+        assert!(!events.is_empty());
+        let mut tool_names = std::collections::HashMap::new();
+        let mut projector = ah_agents::NativeSessionApiProjector::default();
+        for event in &events {
+            super::feed_direct_session_file_event(
+                &mut session,
+                &mut tool_names,
+                &mut projector,
+                &mut client,
+                event,
+            )
+            .await;
+        }
+        session.flush_fusion_all().unwrap();
+        session.finalize().await.unwrap();
+        send_sse_event(
+            &mut client,
+            SessionEvent::status(
+                SessionStatus::Completed,
+                Utc::now().timestamp_millis() as u64,
+            ),
+        )
+        .await
+        .unwrap();
+        client.take().unwrap().close().await.unwrap();
+        let events_path = events_ahr_path(&env.recordings_dir, session_id);
+        let events = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let events = reconstruct_session_events(&events_path).unwrap_or_default();
+                if matches!(events.last(), Some(SessionEvent::Status(status)) if status.status == SessionStatus::Completed) { break events; }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("daemon must persist final status barrier");
+        let log = super::session_metadata_tests::write_test_log(
+            "record_direct_fusion_routes_tool_use_into_daemon_events_ahr",
+            &format!("{events:#?}"),
+        );
+        assert!(
+            events.iter().any(|event| matches!(event, SessionEvent::ToolUse(tool)
+            if tool.timestamp > 1_000_000_000_000)),
+            "tool_use in milliseconds missing; log={}",
+            log.display()
+        );
+        assert!(
+            events.iter().any(|event| matches!(event, SessionEvent::Log(_))),
+            "agent log missing; log={}",
+            log.display()
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn record_send_sse_event_routes_status_into_daemon_events_ahr() {
         let env = InProcDaemon::new();
@@ -12062,7 +12439,7 @@ mod fm1_recorder_fusion_tests {
     use std::time::Duration;
 
     #[derive(Debug)]
-    struct NoopChildKiller;
+    pub(super) struct NoopChildKiller;
     impl portable_pty::ChildKiller for NoopChildKiller {
         fn kill(&mut self) -> std::io::Result<()> {
             Ok(())
@@ -12072,7 +12449,9 @@ mod fm1_recorder_fusion_tests {
         }
     }
 
-    async fn drain_codex_events(path: std::path::PathBuf) -> Vec<ah_agents::SessionFileEvent> {
+    pub(super) async fn drain_codex_events(
+        path: std::path::PathBuf,
+    ) -> Vec<ah_agents::SessionFileEvent> {
         let mut watcher = CodexSessionWatcher::new(path);
         let mut rx = watcher.start(false).await.expect("start codex watcher");
         let mut events = Vec::new();

@@ -246,7 +246,11 @@ fn agent_cli_invocation(
     endpoint: Option<&AgentLlmEndpoint>,
 ) -> Option<(&'static str, Vec<String>)> {
     let q = question.to_string();
-    match agent_name {
+    let model = endpoint.and_then(|endpoint| endpoint.model.clone()).or_else(|| {
+        ah_domain_types::AgentSoftware::from_str_flexible(agent_name)
+            .and_then(ah_domain_types::model_defaults::agent_model)
+    });
+    let (binary, mut args) = match agent_name {
         "claude" => Some(("claude", vec!["--print".to_string(), q])),
         // Codex non-interactive one-shot is `codex exec <prompt>` (alias `e`);
         // the old top-level `codex --quiet <prompt>` was removed (codex 0.128
@@ -275,7 +279,7 @@ fn agent_cli_invocation(
             // a terminal to do and the wrong thing for a channel the caller
             // parses; JSONL is the channel GitHub provides for the latter.
             // `copilot_answer` below reads the `assistant.message` events back.
-            let mut args = vec![
+            let args = vec![
                 "--prompt".to_string(),
                 q,
                 "--allow-all-tools".to_string(),
@@ -284,14 +288,6 @@ fn agent_cli_invocation(
                 "--output-format".to_string(),
                 "json".to_string(),
             ];
-            // BYOK mode refuses to start without one; see
-            // `AgentLlmEndpoint::model`. The flag is only added when the
-            // deployment named a model, so an unproxied `ah ask` keeps
-            // Copilot's own default.
-            if let Some(model) = endpoint.and_then(|endpoint| endpoint.model.as_deref()) {
-                args.push("--model".to_string());
-                args.push(model.to_string());
-            }
             Some(("copilot", args))
         }
         "gemini" => Some(("gemini", vec!["--prompt".to_string(), q])),
@@ -303,7 +299,13 @@ fn agent_cli_invocation(
         // the binary was actually installed and run.
         "amp" => Some(("amp", vec!["--execute".to_string(), q])),
         _ => None,
+    }?;
+    if let Some(model) = model {
+        // Flags precede the positional prompt, including `codex exec`.
+        let offset = usize::from(agent_name == "codex");
+        args.splice(offset..offset, ["--model".to_string(), model]);
     }
+    Some((binary, args))
 }
 
 /// The `-c` overrides that route `codex` through `base_url`.
@@ -993,12 +995,28 @@ mod tests {
         // claude's one-shot is `--print <prompt>` (verified working in dogfooding).
         let (claude_cmd, claude_args) = agent_cli_invocation("claude", "q", None).unwrap();
         assert_eq!(claude_cmd, "claude");
-        assert_eq!(claude_args, vec!["--print".to_string(), "q".to_string()]);
+        assert_eq!(
+            claude_args,
+            vec![
+                "--model".to_string(),
+                ah_domain_types::model_defaults::provider_model("claude"),
+                "--print".to_string(),
+                "q".to_string()
+            ]
+        );
         // codex's one-shot is `codex exec <prompt>`; the removed `--quiet` must
         // never return (codex 0.128 rejects it as "unexpected argument").
         let (codex_cmd, codex_args) = agent_cli_invocation("codex", "q", None).unwrap();
         assert_eq!(codex_cmd, "codex");
-        assert_eq!(codex_args, vec!["exec".to_string(), "q".to_string()]);
+        assert_eq!(
+            codex_args,
+            vec![
+                "exec".to_string(),
+                "--model".to_string(),
+                ah_domain_types::model_defaults::provider_model("openai"),
+                "q".to_string()
+            ]
+        );
         assert!(
             !codex_args.iter().any(|a| a == "--quiet"),
             "removed codex flag"
@@ -1048,10 +1066,18 @@ mod tests {
             "a custom provider must name its wire API: {args:?}"
         );
 
-        // Unproxied, the argv is untouched: a developer running `ah ask` on
-        // their own machine keeps codex's own provider configuration.
+        // Unproxied dispatch keeps Codex's provider configuration and supplies
+        // the shared quality model.
         let (_, plain) = agent_cli_invocation("codex", "q", None).unwrap();
-        assert_eq!(plain, vec!["exec".to_string(), "q".to_string()]);
+        assert_eq!(
+            plain,
+            vec![
+                "exec".to_string(),
+                "--model".to_string(),
+                ah_domain_types::model_defaults::provider_model("openai"),
+                "q".to_string()
+            ]
+        );
     }
 
     /// An agent this dispatch can RUN is an agent this dispatch can PIN.

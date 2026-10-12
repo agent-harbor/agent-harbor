@@ -7590,33 +7590,24 @@ impl AgentStartArgs {
     }
 
     fn proxy_model_mappings(provider_kind: ProxyProviderKind) -> Vec<serde_json::Value> {
-        let provider_name = provider_kind.name();
-        match provider_kind {
-            ProxyProviderKind::OpenAi => vec![
-                json!({"source_pattern": "gpt-4", "provider": provider_name, "model": "gpt-4o"}),
-                json!({"source_pattern": "gpt-5", "provider": provider_name, "model": "gpt-5.5"}),
-                json!({"source_pattern": "qwen", "provider": provider_name, "model": "gpt-4o"}),
-            ],
-            ProxyProviderKind::Anthropic => vec![
-                json!({"source_pattern": "claude", "provider": provider_name, "model": "claude-opus-4-6"}),
-                json!({"source_pattern": "haiku", "provider": provider_name, "model": "claude-haiku-4-5-20251001"}),
-                json!({"source_pattern": "opus", "provider": provider_name, "model": "claude-opus-4-6"}),
-                json!({"source_pattern": "sonnet", "provider": provider_name, "model": "claude-sonnet-4-5-20250929"}),
-            ],
-            ProxyProviderKind::Google => vec![
-                json!({"source_pattern": "gemini", "provider": provider_name, "model": "gemini-2.5-pro"}),
-            ],
-            ProxyProviderKind::GitHub => vec![
-                json!({"source_pattern": "copilot", "provider": provider_name, "model": "claude-sonnet-4-5-20250929"}),
-            ],
-            ProxyProviderKind::Cursor => vec![
-                json!({"source_pattern": "cursor", "provider": provider_name, "model": "gpt-4o"}),
-                json!({"source_pattern": "gpt", "provider": provider_name, "model": "gpt-4o"}),
-            ],
-            ProxyProviderKind::OpenRouter => vec![
-                json!({"source_pattern": "gpt-4", "provider": provider_name, "model": "openai/gpt-4o"}),
-            ],
-        }
+        let provider = provider_kind.name();
+        let patterns: &[&str] = match provider_kind {
+            ProxyProviderKind::OpenAi => &["gpt", "qwen"],
+            ProxyProviderKind::Anthropic => &["claude", "haiku", "opus", "sonnet", "fable"],
+            ProxyProviderKind::Google => &["gemini"],
+            ProxyProviderKind::GitHub => &["copilot"],
+            ProxyProviderKind::Cursor => &["cursor", "gpt"],
+            ProxyProviderKind::OpenRouter => &["gpt"],
+        };
+        let model = ah_domain_types::model_defaults::provider_model(provider);
+        patterns
+            .iter()
+            .map(|pattern| {
+                json!({
+                    "source_pattern": pattern, "provider": provider, "model": model
+                })
+            })
+            .collect()
     }
 
     fn proxy_headers_for_credential(
@@ -8906,9 +8897,8 @@ impl AgentStartArgs {
             config = config.task_manager_socket(socket_path.clone());
         }
 
-        // Set model only when the user supplied a generic or agent-specific
-        // model flag. Otherwise preserve the third-party agent's own default
-        // and any model configured in that agent's native config files.
+        // Explicit per-agent flags win; otherwise use the shared quality-first
+        // policy instead of inheriting an adapter's potentially retired default.
         let model = match agent_software {
             AgentSoftware::Codex => {
                 // codex-model takes precedence over model.
@@ -8937,7 +8927,10 @@ impl AgentStartArgs {
             _ => self.model.clone(),
         };
 
-        if let Some(model) = model {
+        if let Some(model) = model
+            .filter(|model| !model.trim().is_empty() && model != "default")
+            .or_else(|| ah_domain_types::model_defaults::agent_model(agent_software))
+        {
             config = config.model(model);
         }
 
@@ -10543,7 +10536,7 @@ impl AgentStartArgs {
 
         // Create ACP session configuration
         let session_config = AcpSessionConfig {
-            agent_command: acp_command,
+            agent_command: acp_command.clone(),
             workspace_dir: Some(config.working_dir.clone()),
             session_socket_dir: ah_agents::default_session_socket_dir(),
             sandbox_config,
@@ -10568,7 +10561,14 @@ impl AgentStartArgs {
         // launch has deliberately disabled the reverse prompt subscriber, so
         // make its first completed turn terminal; interactive launches retain
         // the process for durable follow-up delivery.
-        session.set_terminate_after_turn(self.non_interactive);
+        session.set_terminate_after_turn(self.non_interactive && config.prompt.is_some());
+        session.set_initial_model(
+            config
+                .model
+                .clone()
+                .filter(|model| !model.trim().is_empty() && model != "default")
+                .or_else(|| ah_domain_types::model_defaults::acp_model(&acp_command)),
+        );
 
         // Drive the session's terminal/fs routing via the single `CommandRedirect`
         // DECISION rather than only the ambient env. The parent (`ah ssh` /
@@ -10951,11 +10951,9 @@ impl AgentStartArgs {
                     }
                 }
                 res = session.run_until_ended() => {
-                    // `run_until_ended` observes process termination, not an
-                    // ACP turn boundary. A live process remains pending here
-                    // and continues to accept prompts through the other select
-                    // branch. Once this future resolves, keeping the socket
-                    // registered would advertise a dead consumer.
+                    // Successful turns remain repromptable. Process termination
+                    // or a failed turn ends this consumer so the owner publishes
+                    // its terminal report and monitor notification.
                     break res.context("ACP session failed");
                 }
             }
@@ -16609,10 +16607,10 @@ mod tests {
         );
     }
 
-    /// Verifies AH preserves native third-party agent model defaults unless the
-    /// user explicitly provides `--model` or an agent-specific model flag.
+    /// Every native launch without an explicit model uses the shared policy.
     #[tokio::test]
-    async fn agent_start_does_not_invent_default_models() {
+    async fn agent_start_uses_shared_quality_model_defaults() {
+        let _log = create_test_log("agent-start-quality-model-defaults");
         use super::super::account_resolution::ResolvedCredentials;
 
         #[derive(Parser)]
@@ -16643,8 +16641,8 @@ mod tests {
                 .expect("config builds");
 
             assert!(
-                config.model.is_none(),
-                "AH must not synthesize a default model for {agent_arg}"
+                config.model == ah_domain_types::model_defaults::agent_model(software),
+                "AH must select the shared default model for {agent_arg}"
             );
         }
     }

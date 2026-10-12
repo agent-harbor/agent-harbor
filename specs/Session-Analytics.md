@@ -405,3 +405,22 @@ lifecycle events, `manager_reply`, and session-leadership migration.
 
 - [`crates/ah-analytics/tests/prevented_halts.rs`](../crates/ah-analytics/tests/prevented_halts.rs): Verification of prevented-halts metric calculation and telemetry emissions
 - [`crates/ah-analytics/tests/verification.rs`](../crates/ah-analytics/tests/verification.rs): Statistical accuracy and aggregation validation across recorded sessions
+
+### Native CLI turn boundaries
+
+Claude's per-session `Stop` hook emits `SessionAwaitingInput` with source
+`claude-stop-hook`. `UserPromptSubmit` emits `SessionResumed` attributed to the
+human. The hook uses recorder IPC independently of filesystem snapshots, so a
+missing snapshot provider does not suppress the lifecycle signal.
+
+For Codex recordings without a native turn-end hook, the recorder may estimate a
+boundary only after a nonempty assistant message and five seconds without further
+native work. It labels the resulting wait `settle-heuristic:codex`. A subsequent
+native event resumes the session. Silence alone, including model or proxy waits,
+is insufficient. This estimate is not completion proof and does not end a
+session or release its resources.
+
+Session inspection projects these durable boundaries as `awaiting_input` and
+`awaiting_input_source`. The last three events populate `recent_events`; activity
+advances `updatedAt`. Public event timestamps and history cursors use milliseconds,
+including when the underlying recording used legacy seconds.

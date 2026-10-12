@@ -373,25 +373,15 @@ fn map_finish_reason_to_stop(reason: openai::FinishReason) -> Option<anthropic::
 fn map_anthropic_model_to_openai(anthropic_model: &str) -> String {
     if anthropic_model.to_ascii_lowercase().contains("gpt") {
         anthropic_model.to_string()
-    } else if anthropic_model.contains("sonnet") {
-        "gpt-4o".to_string()
-    } else if anthropic_model.contains("opus") {
-        "gpt-4.1".to_string()
     } else {
-        "gpt-4o-mini".to_string()
+        ah_domain_types::model_defaults::provider_model("openai")
     }
 }
 
 fn map_openai_model_to_anthropic(openai_model: &str) -> String {
-    if openai_model.to_ascii_lowercase().contains("claude")
-        || openai_model.to_ascii_lowercase().contains("anthropic")
-    {
+    if openai_model.to_ascii_lowercase().contains("claude") {
         openai_model.to_string()
-    } else if openai_model.starts_with("gpt-4o") || openai_model.starts_with("gpt-4.1") {
-        "claude-3.5-sonnet-20241022".to_string()
-    } else if openai_model.starts_with("gpt-4") {
-        "claude-3-opus-20240229".to_string()
     } else {
-        "claude-3-haiku-20240307".to_string()
+        ah_domain_types::model_defaults::provider_model("anthropic")
     }
 }

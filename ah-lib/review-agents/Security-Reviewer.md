@@ -170,5 +170,5 @@ ACTION RULES:
 [code_review.security]
 enabled = true
 blocking = true
-model = "sonnet"
+# Omit model to use the configured quality default (specs/Configuration.md).
 ````

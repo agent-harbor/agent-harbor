@@ -31,7 +31,8 @@ use std::process::Stdio;
 use tokio::process::{Child, Command};
 use tracing::{debug, info};
 
-const DEFAULT_GROK_MODEL_ID: &str = "grok-build";
+#[cfg(test)]
+const DEFAULT_GROK_MODEL_ID: &str = ah_domain_types::model_defaults::XAI;
 const GROK_COMPOSER_TEST_MODEL_ID: &str = "grok-composer-2.5-fast";
 const DEFAULT_NONINTERACTIVE_MAX_TURNS: u32 = 2;
 const GROK_MAX_TURNS_ENV: &str = "AH_GROK_MAX_TURNS";
@@ -327,7 +328,7 @@ impl GrokAgent {
 
     fn proxy_model_ids(config: &AgentLaunchConfig) -> Vec<String> {
         let mut ids = vec![
-            DEFAULT_GROK_MODEL_ID.to_string(),
+            ah_domain_types::model_defaults::provider_model("xai"),
             GROK_COMPOSER_TEST_MODEL_ID.to_string(),
         ];
         if let Some(model) =

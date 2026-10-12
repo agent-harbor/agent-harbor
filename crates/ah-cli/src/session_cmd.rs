@@ -850,8 +850,12 @@ pub async fn handle_session_command(
     resolve_session_id_prefixes(&mut cmd, config).await?;
     match cmd {
         SessionCommands::New(args) => {
-            let args = *args;
+            let mut args = *args;
             let agent = resolve_session_new_agent(args.agent.as_deref(), repo_path, cli_config)?;
+            if args.common.model.is_none() {
+                let merged = crate::config::load_config(repo_path, cli_config, None)?;
+                args.common.model = configured_session_model(agent, &merged.resolved_json);
+            }
             crate::agent_launchers::AgentLaunch {
                 agent,
                 prompt: args.prompt,
@@ -875,7 +879,24 @@ pub async fn handle_session_command(
                 print_json(&response)
             } else {
                 for session in response.items {
-                    write_stdout_line(format!("{}\t{:?}", session.id, session.status))?;
+                    write_stdout_line(format!(
+                        "{}\t{:?}{}",
+                        session.id,
+                        session.status,
+                        if session.activity.awaiting_input
+                            && session
+                                .activity
+                                .awaiting_input_source
+                                .as_deref()
+                                .is_some_and(|source| source.starts_with("settle-heuristic:"))
+                        {
+                            "\tawaiting input (estimated)"
+                        } else if session.activity.awaiting_input {
+                            "\tawaiting input"
+                        } else {
+                            ""
+                        }
+                    ))?;
                 }
                 Ok(())
             }
@@ -3429,6 +3450,29 @@ fn resolve_session_new_agent(
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+/// Preserve a model override on the selected default agent, in either supported
+/// configuration shape. A CLI --model has already taken precedence.
+fn configured_session_model(agent: AgentSoftware, config: &serde_json::Value) -> Option<String> {
+    config.get("default-agents")?.as_array()?.iter().find_map(|entry| {
+        let software = entry
+            .get("agent")
+            .and_then(|value| value.get("software"))
+            .or_else(|| entry.get("software"))?
+            .as_str()?;
+        let configured = serde_json::from_value::<AgentSoftware>(serde_json::json!(software))
+            .ok()
+            .or_else(|| AgentSoftware::from_str_flexible(software))?;
+        if configured != agent {
+            return None;
+        }
+        entry
+            .get("model")
+            .and_then(|value| value.as_str())
+            .filter(|model| !model.trim().is_empty() && *model != "default")
+            .map(str::to_string)
+    })
+}
+
 fn read_prompt(message: Option<String>, message_file: Option<&PathBuf>) -> Result<String> {
     let prompt = if let Some(message) = message {
         message
@@ -3845,6 +3889,16 @@ fn format_session_detail(session: &Session) -> String {
     let mut out = String::new();
     out.push_str(&format!("ID:        {}\n", session.id));
     out.push_str(&format!("Status:    {}\n", session.status));
+    out.push_str(&format!(
+        "Awaiting input: {}\n",
+        session.activity.awaiting_input
+    ));
+    if let Some(source) = &session.activity.awaiting_input_source {
+        out.push_str(&format!("Input signal: {source}\n"));
+    }
+    if let Some(reason) = &session.activity.failure_reason {
+        out.push_str(&format!("Failure:   {reason}\n"));
+    }
     if let Some(tenant) = &session.org_id {
         out.push_str(&format!("Tenant:    {}\n", tenant));
     }
@@ -4026,6 +4080,32 @@ mod tests {
     };
     use chrono::TimeZone;
     use clap::FromArgMatches as _;
+
+    #[test]
+    fn session_model_preserves_configured_override_and_ignores_default_sentinel() {
+        let log =
+            std::env::temp_dir().join(format!("session-model-config-{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(log, "Checking layered session model overrides\n").unwrap();
+        for entry in [
+            serde_json::json!({"software": "claude", "model": "account-quality-model"}),
+            serde_json::json!({"agent": {"software": "claude"}, "model": "account-quality-model"}),
+        ] {
+            assert_eq!(
+                configured_session_model(
+                    AgentSoftware::Claude,
+                    &serde_json::json!({"default-agents": [entry]})
+                ),
+                Some("account-quality-model".into())
+            );
+        }
+        assert_eq!(
+            configured_session_model(
+                AgentSoftware::Claude,
+                &serde_json::json!({"default-agents": [{"software": "claude", "model": "default"}]})
+            ),
+            None
+        );
+    }
 
     /// `ah session new` runs the agent `default-agents` names, `--agent`
     /// overrides it, and nothing is hard-coded.
@@ -4443,6 +4523,7 @@ mod tests {
             starting_point_selection: None,
             starting_point_fallback_reason: None,
             head_snapshot: None,
+            activity: Default::default(),
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
                 events: "/api/v1/sessions/demo-repo/feature/events".to_string(),

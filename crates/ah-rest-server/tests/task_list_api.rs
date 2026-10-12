@@ -1221,6 +1221,7 @@ async fn seed_event_backed_session(
         starting_point_selection: None,
         starting_point_fallback_reason: None,
         head_snapshot: None,
+        activity: Default::default(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{session_id}"),
             events: format!("/api/v1/sessions/{session_id}/events"),

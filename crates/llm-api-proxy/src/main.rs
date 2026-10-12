@@ -6258,7 +6258,7 @@ fn openai_responses_failed_event(error_message: String, model: Option<&str>) -> 
             "id": format!("resp_{}", uuid::Uuid::new_v4()),
             "object": "response",
             "created_at": chrono::Utc::now().timestamp(),
-            "model": model.filter(|value| !value.is_empty()).unwrap_or("gpt-4o"),
+            "model": model.filter(|value| !value.is_empty()).map(str::to_owned).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai")),
             "status": "failed",
             "output": [],
             "error": {
@@ -6522,7 +6522,7 @@ async fn handle_openai_responses_websocket(
                     "model": payload
                         .get("model")
                         .and_then(|value| value.as_str())
-                        .unwrap_or("gpt-4o"),
+                        .map(str::to_owned).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai")),
                     "status": "in_progress"
                 }
             });
@@ -6784,7 +6784,7 @@ fn openai_responses_payload_to_ws_events(payload: &serde_json::Value) -> Vec<ser
             "model": payload
                 .get("model")
                 .and_then(|value| value.as_str())
-                .unwrap_or("gpt-4o"),
+                .map(str::to_owned).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("openai")),
             "status": "in_progress"
         }
     });

@@ -44,57 +44,28 @@ const OPPONENT_ORDER_GENERIC: &[AgentSoftware] = &[
     AgentSoftware::Acp,
 ];
 
-/// Preferred model IDs for each agent software, in decreasing priority.
-///
-/// claude-code-acp returns `"default"` as the model ID for the most capable
-/// model (currently Opus 4.6), while the static fallback catalog uses `"opus"`.
-/// We try both so that arena opponent selection works regardless of which
-/// catalog source was used.
-fn preferred_model_ids_for_software(software: AgentSoftware) -> &'static [&'static str] {
-    match software {
-        AgentSoftware::Codex => &["gpt-5.2-codex"],
-        AgentSoftware::Claude => &["opus", "default"],
-        _ => &[],
-    }
-}
-
+/// Automatic opponents use the launch policy even when discovery returned a
+/// stale catalog. A provider rejection is preferable to silently downgrading.
 fn pick_best_candidate_for_software(
     available_models: &[AgentChoice],
     software: AgentSoftware,
 ) -> Option<AgentChoice> {
-    let candidates: Vec<&AgentChoice> = available_models
+    let model = ah_domain_types::model_defaults::agent_model(software);
+    let candidates: Vec<_> = available_models
         .iter()
         .filter(|candidate| candidate.agent.software == software)
         .collect();
-
-    if candidates.is_empty() {
-        return None;
-    }
-
-    let preferred_models = preferred_model_ids_for_software(software);
-    for preferred_model in preferred_models {
-        if let Some(candidate) =
-            candidates.iter().find(|candidate| candidate.model == *preferred_model)
-        {
-            let mut opponent = (*candidate).clone();
-            opponent.count = 1;
-            return Some(opponent);
+    let candidate = candidates
+        .iter()
+        .find(|candidate| model.as_deref() == Some(candidate.model.as_str()))
+        .or_else(|| candidates.first())?;
+    let mut opponent = (**candidate).clone();
+    if let Some(model) = model {
+        if opponent.model != model {
+            opponent.model = model;
+            opponent.display_name = None;
         }
     }
-
-    // When multiple Codex variants exist (ACP reasoning effort suffixes, etc.), prefer the
-    // plain base id when possible. This avoids selecting models that are known to be rejected
-    // by ChatGPT-account Codex sessions (e.g. `gpt-5.2-codex/high`).
-    if software == AgentSoftware::Codex {
-        if let Some(candidate) = candidates.iter().find(|candidate| !candidate.model.contains('/'))
-        {
-            let mut opponent = (*candidate).clone();
-            opponent.count = 1;
-            return Some(opponent);
-        }
-    }
-
-    let mut opponent = (*candidates[0]).clone();
     opponent.count = 1;
     Some(opponent)
 }
@@ -163,5 +134,32 @@ pub(crate) fn refresh_arena_state(card: &mut TaskEntryViewModel, available_model
 
     if card.arena_mode_enabled && !card.arena_mode_available {
         card.arena_mode_enabled = false;
+    }
+}
+
+#[cfg(test)]
+mod model_policy_tests {
+    use super::*;
+
+    #[test]
+    fn arena_automatic_opponent_does_not_inherit_a_stale_catalog_model() {
+        let log =
+            std::env::temp_dir().join(format!("arena-model-policy-{}.log", uuid::Uuid::new_v4()));
+        let catalog = ah_core::agent_catalog::RemoteAgentCatalog::default_catalog();
+        let mut choice = catalog
+            .agents
+            .iter()
+            .find(|entry| entry.agent.software == AgentSoftware::Claude)
+            .unwrap()
+            .to_agent_choice();
+        choice.model = "stale-provider-model".into();
+        choice.display_name = Some("Stale model".into());
+        let selected = pick_best_candidate_for_software(&[choice], AgentSoftware::Claude).unwrap();
+        std::fs::write(log, format!("{selected:?}")).unwrap();
+        assert_eq!(
+            selected.model,
+            ah_domain_types::model_defaults::provider_model("claude")
+        );
+        assert_eq!(selected.display_name, None);
     }
 }

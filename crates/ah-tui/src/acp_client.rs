@@ -718,18 +718,16 @@ async fn start_session_and_configure_model(
 ) -> anyhow::Result<()> {
     session.start().await?;
 
-    if let Some(model_id) = config.model_id.as_deref() {
-        let normalized = normalize_model_id(model_id);
-        if !normalized.is_empty() {
-            if let Err(err) = session.set_model(normalized).await {
-                tracing::warn!(
-                    requested_model = %model_id,
-                    normalized_model = %normalized,
-                    error = %err,
-                    "ACP agent did not accept session/set_model; continuing without explicit model"
-                );
-            }
-        }
+    let model = config
+        .model_id
+        .clone()
+        .filter(|model| !model.trim().is_empty() && model != "default")
+        .or_else(|| ah_domain_types::model_defaults::acp_model(&config.acp_command));
+    if let Some(model_id) = model {
+        session
+            .set_model(normalize_model_id(&model_id))
+            .await
+            .with_context(|| format!("ACP model selection failed for {model_id}"))?;
     }
 
     Ok(())
@@ -1866,6 +1864,16 @@ fn non_interactive_final_status(event: &CoreSessionEvent) -> Option<TaskState> {
     }
 }
 
+fn client_final_status(event: &CoreSessionEvent, one_turn: bool) -> Option<TaskState> {
+    let status = non_interactive_final_status(event)?;
+    (one_turn
+        || matches!(
+            status,
+            TaskState::Failed | TaskState::Cancelled | TaskState::Stopped
+        ))
+    .then_some(status)
+}
+
 async fn spawn_task_event_forwarder(
     socket_path: String,
     session_id: String,
@@ -2812,6 +2820,18 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 
     tracing::debug!("Starting TuiAcpSession");
     if let Err(error) = start_session_and_configure_model(&mut session, &config).await {
+        if let Some(tx) = &socket_forwarder {
+            let _ = tx.send(CoreSessionEvent::Log {
+                level: LogLevel::Error,
+                message: format!("{error:#}"),
+                tool_execution_id: None,
+                ts: chrono::Utc::now(),
+            });
+            let _ = tx.send(CoreSessionEvent::Status {
+                status: TaskState::Failed,
+                ts: chrono::Utc::now(),
+            });
+        }
         let stop_result = session.stop().await;
         if let Some(bridge) = command_trace_bridge {
             bridge.shutdown().await;
@@ -2921,6 +2941,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Writer for basic-text mode that handles streaming output
     let mut basic_text_writer = BasicTextWriter::new();
     let mut final_status = None;
+    let mut provider_error = None;
     let mut prompt_dispatch_error = None;
 
     // Event processing loop
@@ -2962,6 +2983,9 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 
                 // Poll all available events
                 while let Some(event) = session.poll_event() {
+                    if let CoreSessionEvent::Log { level: LogLevel::Error, message, .. } = &event {
+                        provider_error = Some(message.clone());
+                    }
                     // Forward to task manager socket if recording
                     if let Some(tx) = socket_forwarder.as_ref() {
                         let _ = tx.send(event.clone());
@@ -3005,8 +3029,8 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
                         }
                     }
 
-                    if one_turn && final_status.is_none() {
-                        final_status = non_interactive_final_status(&event);
+                    if final_status.is_none() {
+                        final_status = client_final_status(&event, one_turn);
                     }
                 }
 
@@ -3182,6 +3206,12 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         return Err(error);
     }
     stop_result?;
+    if final_status == Some(TaskState::Failed) {
+        anyhow::bail!(
+            "{}",
+            provider_error.unwrap_or_else(|| "ACP agent turn failed".to_string())
+        );
+    }
 
     Ok(())
 }
@@ -4309,6 +4339,32 @@ mod tests {
         );
     }
 
+    #[test]
+    fn persistent_acp_model_failure_ends_the_client() {
+        let log_path = std::env::temp_dir().join(format!(
+            "persistent_acp_model_failure_ends_the_client-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running persistent_acp_model_failure_ends_the_client\n",
+        )
+        .unwrap();
+        let event = CoreSessionEvent::Status {
+            status: TaskState::Failed,
+            ts: chrono::Utc::now(),
+        };
+        assert_eq!(
+            super::client_final_status(&event, false),
+            Some(TaskState::Failed)
+        );
+        let idle = CoreSessionEvent::Status {
+            status: TaskState::Paused,
+            ts: chrono::Utc::now(),
+        };
+        assert_eq!(super::client_final_status(&idle, false), None);
+    }
+
     #[derive(Default)]
     struct RecordingSession {
         calls: Vec<String>,
@@ -4383,6 +4439,46 @@ mod tests {
             vec![
                 "start".to_string(),
                 "set_model:gpt-5.2-codex".to_string(),
+                "prompt:hello".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn claude_acp_selects_explicit_default_before_first_prompt() {
+        let log_path = std::env::temp_dir().join(format!(
+            "claude_acp_selects_explicit_default_before_first_prompt-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(
+            &log_path,
+            "Running claude_acp_selects_explicit_default_before_first_prompt\n",
+        )
+        .unwrap();
+        let mut session = RecordingSession::default();
+        let config = AcpClientConfig {
+            acp_command: AcpLaunchCommand::from_command_string("claude-code-acp")
+                .expect("mock agent cmd"),
+            model_id: None,
+            prompt: Some("hello".to_string()),
+            non_interactive: false,
+            output_format: ah_domain_types::OutputFormat::Text,
+            session_home: None,
+            task_manager_socket: None,
+        };
+
+        start_session_and_send_initial_prompt(&mut session, &config, config.non_interactive)
+            .await
+            .expect("runner");
+
+        assert_eq!(
+            session.calls,
+            vec![
+                "start".to_string(),
+                format!(
+                    "set_model:{}",
+                    ah_domain_types::model_defaults::provider_model("claude")
+                ),
                 "prompt:hello".to_string()
             ]
         );
