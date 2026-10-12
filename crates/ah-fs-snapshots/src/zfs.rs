@@ -22,7 +22,7 @@ use std::path::Component;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::run_zfs_cleanup_state_machine;
 // The cleanup-token derivation/parsing pair lives in a substrate-free module so
@@ -2501,11 +2501,81 @@ fn validate_zfs_snapshot_client_lifecycle(snap: &SnapshotRef) -> Result<()> {
     Ok(())
 }
 
+/// How long a teardown waits out a busy target, attempt by attempt (6.3 s in
+/// all). A dataset is busy while any mount namespace still holds it — a branch
+/// view whose last process has just exited releases its mounts asynchronously —
+/// so a destroy right after a session ends can race that release.
+const ZFS_BUSY_RETRY_DELAYS: [Duration; 6] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(800),
+    Duration::from_millis(1600),
+    Duration::from_millis(3200),
+];
+
+/// Whether a failed unmount or destroy failed only because the target is in
+/// use (`cannot destroy '…': dataset is busy`, `umount: …: target is busy`,
+/// `EBUSY`) — the one failure that waiting can cure.
+fn zfs_cleanup_error_is_busy(error: &impl std::fmt::Display) -> bool {
+    let message = error.to_string().to_ascii_lowercase();
+    message.contains("is busy") || message.contains("resource busy")
+}
+
+/// Run one cleanup action, retrying it after each of `delays` while it fails
+/// only because its target is busy. Any other outcome is returned at once.
+fn execute_zfs_cleanup_action_retrying_busy<E: ZfsCleanupExecutor + ?Sized>(
+    executor: &E,
+    action: &ZfsCleanupAction,
+    lifecycle: &str,
+    exact_identity: Option<(&str, &str)>,
+    delays: &[Duration],
+    sleep: &dyn Fn(Duration),
+) -> Result<()> {
+    let mut delays = delays.iter();
+    loop {
+        match executor.execute_zfs_cleanup_action(action, lifecycle, exact_identity) {
+            Err(error) if zfs_cleanup_error_is_busy(&error) => {
+                let Some(delay) = delays.next() else {
+                    return Err(error);
+                };
+                tracing::debug!(
+                    component = LOG_COMPONENT,
+                    action = ?action,
+                    retry_in_ms = delay.as_millis() as u64,
+                    error = %error,
+                    "ZFS cleanup target is busy; retrying"
+                );
+                sleep(*delay);
+            }
+            result => return result,
+        }
+    }
+}
+
 fn execute_zfs_cleanup_plan<E: ZfsCleanupExecutor + ?Sized>(
     executor: &E,
     actions: &[ZfsCleanupAction],
     lifecycle: &str,
     exact_identity: Option<(&str, &str)>,
+) -> Result<()> {
+    execute_zfs_cleanup_plan_with_busy_retry(
+        executor,
+        actions,
+        lifecycle,
+        exact_identity,
+        &ZFS_BUSY_RETRY_DELAYS,
+        &std::thread::sleep,
+    )
+}
+
+fn execute_zfs_cleanup_plan_with_busy_retry<E: ZfsCleanupExecutor + ?Sized>(
+    executor: &E,
+    actions: &[ZfsCleanupAction],
+    lifecycle: &str,
+    exact_identity: Option<(&str, &str)>,
+    busy_retry_delays: &[Duration],
+    sleep: &dyn Fn(Duration),
 ) -> Result<()> {
     let mut failures = Vec::new();
     for action in actions {
@@ -2520,7 +2590,14 @@ fn execute_zfs_cleanup_plan<E: ZfsCleanupExecutor + ?Sized>(
             executor.log_space_before_destroy(target);
         }
         if let Err(error) = timed_zfs_operation(operation, target, || {
-            executor.execute_zfs_cleanup_action(action, lifecycle, exact_identity)
+            execute_zfs_cleanup_action_retrying_busy(
+                executor,
+                action,
+                lifecycle,
+                exact_identity,
+                busy_retry_delays,
+                sleep,
+            )
         }) {
             failures.push(format!("{action:?}: {error}"));
             // The origin snapshot is authorized as part of the closure, but it
@@ -4398,6 +4475,100 @@ mod tests {
             "host directory cleanup must not run before exact deletion succeeds; log={}",
             log.display(),
         );
+    }
+
+    /// Fails every action on its target with the daemon's "dataset is busy"
+    /// until `busy_attempts` attempts have been made, then succeeds.
+    struct BusyZfsCleanupExecutor {
+        actions: Mutex<Vec<ZfsCleanupAction>>,
+        busy_attempts: usize,
+    }
+
+    impl ZfsCleanupExecutor for BusyZfsCleanupExecutor {
+        fn execute_zfs_cleanup_action(
+            &self,
+            action: &ZfsCleanupAction,
+            _lifecycle: &str,
+            _exact_identity: Option<(&str, &str)>,
+        ) -> Result<()> {
+            let mut actions = self.actions.lock().expect("cleanup actions mutex");
+            actions.push(action.clone());
+            if actions.len() <= self.busy_attempts {
+                let (ZfsCleanupAction::Delete(target) | ZfsCleanupAction::Unmount(target)) = action;
+                return Err(ah_fs_snapshots_traits::Error::snapshot_cleanup(format!(
+                    "failed to delete ZFS target {target}: Daemon error: Failed to delete ZFS \
+                     dataset {target}: cannot destroy '{target}': dataset is busy"
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    /// A clone that is still busy when its session ends — the view's mount
+    /// namespace is released asynchronously after its last process exits — is
+    /// destroyed once it is released, not reported as a failed teardown.
+    #[test]
+    fn zfs_cleanup_waits_out_a_busy_target() {
+        let clone = "pool/ds-ah_branch_cleanup_busy";
+        let executor = BusyZfsCleanupExecutor {
+            actions: Mutex::new(Vec::new()),
+            busy_attempts: 3,
+        };
+        let slept = Mutex::new(Vec::new());
+        let plan = vec![ZfsCleanupAction::Delete(clone.to_string())];
+        execute_zfs_cleanup_plan_with_busy_retry(
+            &executor,
+            &plan,
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+            Some(("branch", "lease")),
+            &ZFS_BUSY_RETRY_DELAYS,
+            &|delay| slept.lock().expect("slept mutex").push(delay),
+        )
+        .expect("a target that stops being busy is destroyed");
+        assert_eq!(executor.actions.lock().expect("actions").len(), 4);
+        assert_eq!(
+            *slept.lock().expect("slept"),
+            ZFS_BUSY_RETRY_DELAYS[..3].to_vec()
+        );
+    }
+
+    /// The wait is bounded: a target that stays busy fails the teardown with
+    /// the daemon's own reason after the last retry, and other failures are
+    /// never retried.
+    #[test]
+    fn zfs_cleanup_busy_retry_is_bounded_and_only_for_busy_targets() {
+        let clone = "pool/ds-ah_branch_cleanup_still_busy";
+        let executor = BusyZfsCleanupExecutor {
+            actions: Mutex::new(Vec::new()),
+            busy_attempts: usize::MAX,
+        };
+        let plan = vec![ZfsCleanupAction::Delete(clone.to_string())];
+        let error = execute_zfs_cleanup_plan_with_busy_retry(
+            &executor,
+            &plan,
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+            Some(("branch", "lease")),
+            &ZFS_BUSY_RETRY_DELAYS,
+            &|_| {},
+        )
+        .expect_err("a target busy throughout fails the teardown");
+        assert!(error.to_string().contains("dataset is busy"), "{error}");
+        assert_eq!(
+            executor.actions.lock().expect("actions").len(),
+            ZFS_BUSY_RETRY_DELAYS.len() + 1
+        );
+
+        let failing = FailingZfsCleanupExecutor::new(false, true);
+        execute_zfs_cleanup_plan_with_busy_retry(
+            &failing,
+            &plan,
+            ZFS_LIFECYCLE_EPHEMERAL_WORKSPACE,
+            Some(("branch", "lease")),
+            &ZFS_BUSY_RETRY_DELAYS,
+            &|_| panic!("a failure other than busy is not retried"),
+        )
+        .expect_err("the delete fails");
+        assert_eq!(failing.actions().len(), 1);
     }
 
     #[test]

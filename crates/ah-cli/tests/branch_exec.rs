@@ -1554,6 +1554,107 @@ if [ "$agent" != none ] && running "$agent"; then alive=yes; kill -KILL "$agent"
     Ok(())
 }
 
+/// **When the agent's session ends, nothing it started is left holding the
+/// branch view.**
+///
+/// A clone cannot be destroyed while any process still lives in the view's
+/// mount namespace: on ZFS the launcher's teardown failed with "dataset is
+/// busy" and the clone leaked. An agent's exit does not end its tree — this
+/// one traps `SIGTERM` and exits, leaving its backgrounded `sleep` behind, as
+/// a shell agent, an MCP server or a detached `git gc` does. When the launcher
+/// returns, that process is gone and no process outside the host's mount
+/// namespace still has the clone's filesystem mounted — exactly the condition
+/// the destroy needs.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_finished_launch_leaves_no_process_holding_the_branch_view() -> anyhow::Result<()> {
+    require_unshare!();
+    let mut log = FailureLog::new(SUITE, "finished-launch-leaves-no-view-holder");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let observed = base.join("observed.txt");
+    let agent = fake_agent(
+        &base,
+        &observed,
+        r#"trap 'exit 7' TERM
+sleep 30 &
+echo $! > "$BASE/leftover-pid.tmp" && mv "$BASE/leftover-pid.tmp" "$BASE/leftover-pid"
+wait"#,
+    );
+    let out = staged_branch_launch(
+        &base,
+        &agent,
+        r#"
+cd "$ws/repo"
+launch_in_background "observe where you run" </dev/null
+pid=$!
+i=0
+while [ ! -e "$BASE/leftover-pid" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+leftover=$(cat "$BASE/leftover-pid" 2>/dev/null || echo none)
+kill -TERM "$pid"
+status=0
+wait "$pid" || status=$?
+running() {
+  state=$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' "/proc/$1/status" 2>/dev/null || true)
+  [ -n "$state" ] && [ "$state" != Z ] && [ "$state" != X ]
+}
+alive=no
+if [ "$leftover" != none ] && running "$leftover"; then alive=yes; fi
+# Every process, other than in this (the host's) mount namespace, that still
+# has the clone's filesystem mounted — matched by its device number, which no
+# other test's staged filesystem shares.
+clone_dev=$(awk -v mp="$BASE/clone" '$5 == mp { print $3 }' /proc/self/mountinfo)
+own_ns=$(readlink /proc/self/ns/mnt)
+holders=
+for proc in /proc/[0-9]*; do
+  ns=$(readlink "$proc/ns/mnt" 2>/dev/null) || continue
+  [ "$ns" = "$own_ns" ] && continue
+  if awk -v dev="$clone_dev" '$3 == dev { found = 1 } END { exit !found }' "$proc/mountinfo" 2>/dev/null; then
+    holders="$holders ${proc#/proc/}"
+  fi
+done
+[ "$alive" = yes ] && kill -KILL "$leftover"
+{
+  echo "leftover_pid=$leftover"
+  echo "ah_status=$status"
+  echo "leftover_alive=$alive"
+  echo "clone_dev=${clone_dev:-unknown}"
+  echo "view_holders=${holders:-none}"
+} > "$AFTER"
+"#,
+    );
+    log.output("ah claude, SIGTERM, then the view's holders", &out);
+    let host = observations(&base.join("after.txt"));
+    assert!(
+        host.get("leftover_pid").is_some_and(|pid| pid != "none"),
+        "the agent never started ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("ah_status").map(String::as_str),
+        Some("7"),
+        "the launcher exits with the agent's status ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("leftover_alive").map(String::as_str),
+        Some("no"),
+        "the process the agent left behind is stopped with the session ({host:?})"
+    );
+    assert!(
+        host.get("clone_dev").is_some_and(|dev| dev != "unknown"),
+        "the clone's filesystem was found in the mount table ({host:?})"
+    );
+    assert_eq!(
+        host.get("view_holders").map(String::as_str),
+        Some("none"),
+        "no process still holds the clone's filesystem ({host:?})"
+    );
+    Ok(())
+}
+
 /// **An agent's first login inside a branch writes its tokens where the host
 /// reads them.**
 ///

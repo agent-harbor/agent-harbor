@@ -87,6 +87,9 @@ use std::process::Command;
 
 use anyhow::{Context, Result};
 
+#[cfg(target_os = "linux")]
+mod leftovers;
+
 /// `AH_BRANCH_ID` — the provider-agnostic branch id (spec).
 pub const ENV_BRANCH_ID: &str = "AH_BRANCH_ID";
 /// `AH_BRANCH_PATH` — where the branch working copy is visible (spec).
@@ -1017,6 +1020,12 @@ impl std::error::Error for SpawnFailure {
 /// path may resolve to the clone's copy of the binary, which is whatever was
 /// there when the branch was created. `args` are the re-run's arguments —
 /// this process's own, adjusted by the caller for where the re-run starts.
+///
+/// The agent's session ends when the agent does: whatever it left running in
+/// the view (a backgrounded child, a detached helper) is stopped before this
+/// returns, because it would keep the view — and the clone bound in it — alive
+/// (see `leftovers`). `ah branch exec` does not do this; what a user command
+/// leaves running in a branch is the user's.
 pub async fn reexec_in_bound_view(
     branch_id: &str,
     exec_path: &Path,
@@ -1036,7 +1045,26 @@ pub async fn reexec_in_bound_view(
             std::process::id().to_string(),
         )
     };
-    run_in_bound_view(branch_id, exec_path, source_path, &argv).await
+    #[cfg(target_os = "linux")]
+    leftovers::adopt_orphans();
+    let status = run_in_bound_view(branch_id, exec_path, source_path, &argv).await;
+    #[cfg(target_os = "linux")]
+    {
+        let remaining =
+            leftovers::stop_processes_left_in_view(leftovers::TERM_GRACE, leftovers::KILL_GRACE);
+        if !remaining.is_empty() {
+            // A user-facing report (`specs/Logging-Guidelines.md`, "CLI user
+            // interface output"); `leftovers` has already logged it.
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!(
+                    "warning: processes the agent left in branch {branch_id} are still running \
+                     after SIGKILL: {remaining:?}"
+                );
+            }
+        }
+    }
+    status
 }
 
 /// Run `argv` with the branch bound over its source, cwd `source_path`.

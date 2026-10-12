@@ -3250,8 +3250,34 @@ impl AgentStartArgs {
             .await;
         // This process prepared the clone, so it removes it, however the re-run
         // ended — a launch that could not start must not leave a dataset behind.
+        // The re-run has returned only once nothing is left running in the
+        // view, so the clone is no longer held by it.
         let cleanup = cleanup_prepared_workspace(&workspace).await;
-        let status = combine_agent_execution_and_workspace_cleanup(rerun, cleanup)?;
+        let status = match (rerun, cleanup) {
+            (Ok(status), Err(cleanup_error)) => {
+                // The agent's status is the launch's status: a clone that could
+                // not be destroyed is a separate problem, reported as one. Its
+                // ZFS intent was moved to `terminating` before the delete was
+                // attempted, which is the resource reaper's authority to retry.
+                tracing::warn!(
+                    error = %format!("{cleanup_error:#}"),
+                    clone = %workspace.exec_path.display(),
+                    "the launch's workspace could not be removed; left to the resource reaper"
+                );
+                // The user's report of the problem, not log noise: the
+                // "CLI user interface output" escape hatch of
+                // `specs/Logging-Guidelines.md`.
+                #[allow(clippy::disallowed_methods)]
+                {
+                    eprintln!(
+                        "warning: the workspace this launch prepared could not be removed and is \
+                         left to the resource reaper: {cleanup_error:#}"
+                    );
+                }
+                status
+            }
+            (rerun, cleanup) => combine_agent_execution_and_workspace_cleanup(rerun, cleanup)?,
+        };
         crate::branch_context::exit_like(status)
     }
 
