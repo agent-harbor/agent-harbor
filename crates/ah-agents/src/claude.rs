@@ -1337,6 +1337,10 @@ impl AgentExecutor for ClaudeAgent {
             || !config.interactive;
         if uses_print_mode {
             cmd.arg("--print");
+            // Let Agent Harbor's session timeout govern background work instead
+            // of Claude Code's independent print-mode ceiling. Explicit command
+            // env survives the sandbox's filtering of ambient CLAUDE_CODE_* vars.
+            cmd.env("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0");
         }
 
         if config.unrestricted {
@@ -2319,6 +2323,11 @@ mod tests {
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
+        assert!(cmd.as_std().get_envs().any(|(key, value)| {
+            key == "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+                && value == Some(std::ffi::OsStr::new("0"))
+        }));
+
         assert_eq!(
             cmd.as_std().get_program().to_string_lossy(),
             "sh",
@@ -2614,6 +2623,55 @@ mod tests {
             .get_envs()
             .any(|(k, _)| k == std::ffi::OsStr::new("CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(!injected);
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_print_background_ceiling() {
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let home = tempfile::tempdir().unwrap();
+        for (interactive, non_interactive, format, expected) in [
+            (false, false, OutputFormat::Text, Some("0")),
+            (true, true, OutputFormat::Text, Some("0")),
+            (true, false, OutputFormat::BasicText, Some("0")),
+            (true, false, OutputFormat::Text, Some("123")),
+        ] {
+            let config = AgentLaunchConfig {
+                home_dir: home.path().to_path_buf(),
+                working_dir: home.path().to_path_buf(),
+                prompt: Some("test".to_string()),
+                api_key: Some("test-key".to_string()),
+                api_key_is_placeholder: false,
+                api_server: None,
+                model: None,
+                interactive,
+                unrestricted: false,
+                web_search: false,
+                copy_credentials: false,
+                env_vars: vec![("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), "123".into())],
+                snapshot_cmd: None,
+                mcp_servers: vec![],
+                acp_binary: None,
+                acp_stdio_command: None,
+                output_config: ah_domain_types::AgentOutputConfig {
+                    non_interactive,
+                    output_format: format,
+                    ..Default::default()
+                },
+                task_manager_socket: None,
+                skill_files: vec![],
+                system_prompt: None,
+            };
+            let cmd = agent.prepare_launch(config).await.unwrap();
+            let value = cmd
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
+                .and_then(|(_, value)| value)
+                .and_then(|value| value.to_str());
+            assert_eq!(value, expected);
+        }
     }
 
     /// Verifies `--dangerously-skip-permissions` is added when `unrestricted=true`

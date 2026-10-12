@@ -217,6 +217,22 @@ EXAMPLES
   ah session prompt "$session" "Read the auth crate and summarize it."
 ```
 
+### Claude print-mode completion
+
+Claude launches using print mode (including prompted `--non-interactive`
+launches) MUST set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0` in the agent's
+explicit launch environment. This disables Claude Code's independent
+background-task wait ceiling: Agent Harbor's configured session timeout
+remains authoritative. Without a session timeout, background work may wait
+indefinitely.
+
+A detached run whose captured log contains Claude Code's
+`Background tasks still running after …; terminating.` diagnostic MUST
+settle as failed and include that diagnostic in its report, even if the
+child exits successfully. Recognised fatal error reports likewise take
+precedence over a successful child result. The child result remains a
+failure signal when no diagnostic is recognised.
+
 ### Starting empty
 
 `--non-interactive` with **no prompt** is a supported state and not an error

@@ -904,20 +904,7 @@ impl DetachedChildSettlement {
     /// Settle the session the launcher registered, whichever way the work
     /// ended.
     pub async fn settle(self, result: &Result<()>) {
-        let outcome = if result.is_ok() {
-            TerminalOutcome::Succeeded
-        } else {
-            TerminalOutcome::Failed
-        };
-        // The deepest cause the run's log recorded, when it recorded one, and
-        // otherwise this process's own error — `{:#}`, the whole chain on one
-        // line. See `first_recorded_error` for why the log is preferred.
-        let failure = result.as_ref().err().map(|error| {
-            self.run_dir
-                .as_deref()
-                .and_then(|dir| first_recorded_error(&dir.join(DETACHED_LOG_NAME)))
-                .unwrap_or_else(|| format!("{error:#}"))
-        });
+        let (outcome, failure) = detached_terminal_outcome(result, self.run_dir.as_deref());
         publish_terminal_state(
             self.sessions.as_ref(),
             &self.session_id,
@@ -1032,6 +1019,25 @@ async fn publish_terminal_state(
     }
 }
 
+/// Classify the child result together with the fatal diagnosis captured in its log.
+fn detached_terminal_outcome(
+    result: &Result<()>,
+    run_dir: Option<&Path>,
+) -> (TerminalOutcome, Option<String>) {
+    // A CLI can abort its turn yet exit zero. Its recorded fatal diagnosis
+    // therefore takes precedence over the process result, including success.
+    // Prefer the deepest recorded cause over an outer recorder's generic error.
+    let failure = run_dir
+        .and_then(|dir| first_recorded_error(&dir.join(DETACHED_LOG_NAME)))
+        .or_else(|| result.as_ref().err().map(|error| format!("{error:#}")));
+    let outcome = if failure.is_some() {
+        TerminalOutcome::Failed
+    } else {
+        TerminalOutcome::Succeeded
+    };
+    (outcome, failure)
+}
+
 /// The first fatal error a detached run's log recorded, flattened onto one line
 /// (`headline: cause: cause`), or `None` when it recorded none.
 ///
@@ -1047,7 +1053,8 @@ async fn publish_terminal_state(
 ///
 /// The shape read is the one every `ah` binary prints on a fatal error: an
 /// `Error: <headline>` line, then its causes — indented `N: <cause>` lines, or
-/// a `Caused by:` header followed by indented lines.
+/// a `Caused by:` header followed by indented lines. Claude Code's print-mode
+/// background-wait termination is also fatal, even when it exits with zero.
 fn first_recorded_error(log: &Path) -> Option<String> {
     let contents = std::fs::read(log).ok()?;
     let contents = String::from_utf8_lossy(&contents);
@@ -1056,7 +1063,12 @@ fn first_recorded_error(log: &Path) -> Option<String> {
 
 fn parse_first_error_report(text: &str) -> Option<String> {
     let lines: Vec<String> = text.lines().map(strip_ansi).collect();
-    let start = lines.iter().position(|line| line.starts_with("Error: "))?;
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with("Error: ") || is_background_wait_termination(line))?;
+    if is_background_wait_termination(&lines[start]) {
+        return Some(lines[start].trim().to_string());
+    }
     let mut parts = vec![lines[start]["Error: ".len()..].trim().to_string()];
     for line in &lines[start + 1..] {
         let trimmed = line.trim();
@@ -1076,6 +1088,14 @@ fn parse_first_error_report(text: &str) -> Option<String> {
     }
     parts.retain(|part| !part.is_empty());
     (!parts.is_empty()).then(|| parts.join(": "))
+}
+
+/// Match the CLI's diagnostic, not an incidental mention in surrounding prose.
+/// The duration and the optional advice belong to Claude Code and may vary.
+fn is_background_wait_termination(line: &str) -> bool {
+    line.strip_prefix("Background tasks still running after ")
+        .and_then(|rest| rest.split_once("; terminating."))
+        .is_some_and(|(duration, _)| !duration.trim().is_empty())
 }
 
 /// `line` without ANSI SGR escapes (`ESC [ … m`), which a recorded terminal
@@ -1151,6 +1171,70 @@ mod tests {
         );
 
         assert_eq!(parse_first_error_report("INFO nothing failed here\n"), None);
+    }
+
+    #[test]
+    fn background_ceiling_log_fails_a_successful_detached_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = "Background tasks still running after 600s; terminating. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely.";
+        std::fs::write(
+            dir.path().join(DETACHED_LOG_NAME),
+            format!("{line}\nThe full `just test` matrix and the consumer search are both still running in the background. I'll pick up once they report.\n"),
+        ).unwrap();
+        let (outcome, failure) = detached_terminal_outcome(&Ok(()), Some(dir.path()));
+        assert_eq!(outcome, TerminalOutcome::Failed);
+        assert_eq!(failure.as_deref(), Some(line));
+    }
+
+    #[test]
+    fn detached_terminal_result_preserves_success_and_error_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(DETACHED_LOG_NAME), "Work completed.\n").unwrap();
+        assert_eq!(
+            detached_terminal_outcome(&Ok(()), Some(dir.path())),
+            (TerminalOutcome::Succeeded, None),
+        );
+        assert_eq!(
+            detached_terminal_outcome(&Err(anyhow::anyhow!("launch failed")), Some(dir.path())),
+            (TerminalOutcome::Failed, Some("launch failed".to_string())),
+        );
+    }
+
+    #[test]
+    fn background_ceiling_diagnosis_preserves_order_and_ignores_prose() {
+        let line = "Background tasks still running after 42s; terminating.";
+        assert_eq!(
+            parse_first_error_report(&format!("\x1b[31m{line}\x1b[0m\r\nError: outer failure\n")),
+            Some(line.to_string()),
+        );
+        assert_eq!(
+            parse_first_error_report(&format!("Error: earlier failure\n{line}\n")),
+            Some("earlier failure".to_string()),
+        );
+        for text in [
+            "Background tasks still running after 42s",
+            "The diagnostic is: Background tasks still running after 42s; terminating.",
+            "Background tasks completed.",
+        ] {
+            assert_eq!(parse_first_error_report(text), None);
+        }
+    }
+
+    #[test]
+    fn detached_terminal_result_surfaces_recorded_fatal_error_on_zero_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(DETACHED_LOG_NAME),
+            "Error: agent aborted\n    1: connection closed\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detached_terminal_outcome(&Ok(()), Some(dir.path())),
+            (
+                TerminalOutcome::Failed,
+                Some("agent aborted: connection closed".to_string())
+            ),
+        );
     }
 
     fn inputs() -> DetachInputs {
