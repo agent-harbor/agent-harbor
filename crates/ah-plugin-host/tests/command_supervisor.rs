@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const FIXTURE: &str = r#"
-import os, signal, sys
+import os, signal, sys, time
 def report():
     with open(sys.argv[1], 'a') as f: f.write(str(os.getpid()) + '\n')
 def linger():
@@ -30,18 +30,27 @@ if intermediate == 0:
     if os.fork() != 0: os._exit(0)
     linger()
 os.waitpid(intermediate, 0)
+if len(sys.argv) > 2 and sys.argv[2] == 'internal':
+    while len(open(sys.argv[1]).readlines()) != 3: time.sleep(.01)
+    for sig in [signal.SIGTERM, signal.SIGHUP, signal.SIGUSR1]:
+        signal.signal(sig, signal.SIG_IGN)
+        os.killpg(os.getpgrp(), sig)
+    with open(sys.argv[1] + '.sent', 'w') as f: f.write('sent')
 sys.stdin.read(1)
+sys.exit(23)
 "#;
 
 #[test]
 fn command_supervisor_reaps_detached_descendants() {
-    for action in ["term", "force", "root-exit", "ctrl-c"] {
+    let logs = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-supervisor");
+    std::fs::create_dir_all(&logs).unwrap();
+    for action in ["internal", "term", "force", "root-exit", "ctrl-c"] {
         let temp = tempfile::tempdir().unwrap();
         let pid_file = temp.path().join("pids");
         let log = tempfile::Builder::new()
             .prefix("command-supervisor-")
             .suffix(".log")
-            .tempfile()
+            .tempfile_in(&logs)
             .unwrap();
         let (mut log, log_path) = log.keep().unwrap();
         writeln!(log, "action={action}").unwrap();
@@ -49,6 +58,7 @@ fn command_supervisor_reaps_detached_descendants() {
             .arg(ah_plugin_host::process::command_supervisor::ARGUMENT)
             .args(["python3", "-c", FIXTURE])
             .arg(&pid_file)
+            .arg(action)
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(log.try_clone().unwrap())
@@ -74,7 +84,19 @@ fn command_supervisor_reaps_detached_descendants() {
                 std::thread::sleep(Duration::from_millis(10));
             }
             writeln!(log, "pids={:?}", pids()).unwrap();
-            if action == "root-exit" {
+            if action == "internal" {
+                while !pid_file.with_extension("sent").exists() {
+                    assert!(Instant::now() < deadline, "internal signal readiness");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                std::thread::sleep(Duration::from_secs(3));
+                assert!(
+                    supervisor.try_wait().unwrap().is_none(),
+                    "internal group signal killed supervisor; log={}",
+                    log_path.display()
+                );
+                supervisor.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+            } else if action == "root-exit" {
                 supervisor.stdin.as_mut().unwrap().write_all(b"x").unwrap();
             } else {
                 if action == "ctrl-c" {
@@ -94,7 +116,20 @@ fn command_supervisor_reaps_detached_descendants() {
                 }
             }
             loop {
-                if supervisor.try_wait().unwrap().is_some() {
+                if let Some(status) = supervisor.try_wait().unwrap() {
+                    let expected = if action == "root-exit" || action == "internal" {
+                        23
+                    } else if action == "force" {
+                        137
+                    } else {
+                        143
+                    };
+                    assert_eq!(
+                        status.code(),
+                        Some(expected),
+                        "action={action}; log={}",
+                        log_path.display()
+                    );
                     break;
                 }
                 assert!(
@@ -151,4 +186,364 @@ fn cleanup_fixture(pid: i32) {
     unsafe {
         libc::close(fd);
     }
+}
+
+/// A real seccomp filter injects EPERM at the signal syscalls, reproducing an
+/// unkillable descendant without a privileged setuid helper or a D-state task.
+/// Only this fixture's supervisor inherits the filter; the test can clean up.
+#[test]
+fn command_supervisor_bounds_unkillable_retirement() {
+    unkillable_retirement(true);
+    unkillable_retirement(false);
+}
+
+fn unkillable_retirement(root_exits: bool) {
+    let logs = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-supervisor");
+    std::fs::create_dir_all(&logs).unwrap();
+    let temp = tempfile::tempdir_in(&logs).unwrap();
+    let pid_file = temp.path().join("pids");
+    let (log, log_path) = tempfile::Builder::new()
+        .prefix("unkillable-")
+        .suffix(".log")
+        .tempfile_in(&logs)
+        .unwrap()
+        .keep()
+        .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ah-plugin-host-fixture"));
+    command
+        .arg(ah_proc_contain::command_supervisor::ARGUMENT)
+        .args(["python3", "-c", FIXTURE])
+        .arg(&pid_file)
+        .process_group(0)
+        .stdin(Stdio::piped())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log);
+    unsafe {
+        command.pre_exec(|| {
+            // Load seccomp_data.nr; deny kill and pidfd_send_signal, allow all
+            // other syscalls. No architecture-dependent argument offsets.
+            let filter = [
+                libc::sock_filter {
+                    code: 0x20,
+                    jt: 0,
+                    jf: 0,
+                    k: 0,
+                },
+                libc::sock_filter {
+                    code: 0x15,
+                    jt: 1,
+                    jf: 0,
+                    k: libc::SYS_kill as u32,
+                },
+                libc::sock_filter {
+                    code: 0x15,
+                    jt: 0,
+                    jf: 1,
+                    k: libc::SYS_pidfd_send_signal as u32,
+                },
+                libc::sock_filter {
+                    code: 0x06,
+                    jt: 0,
+                    jf: 0,
+                    k: 0x00050000 | libc::EPERM as u32,
+                },
+                libc::sock_filter {
+                    code: 0x06,
+                    jt: 0,
+                    jf: 0,
+                    k: 0x7fff0000,
+                },
+            ];
+            let program = libc::sock_fprog {
+                len: filter.len() as _,
+                filter: filter.as_ptr().cast_mut(),
+            };
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1
+                || libc::prctl(libc::PR_SET_SECCOMP, 2, &program) == -1
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut supervisor = command.spawn().unwrap();
+    let pids = || {
+        std::fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.parse::<i32>().ok())
+            .collect::<Vec<_>>()
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pids().len() != 3 {
+            assert!(
+                Instant::now() < deadline,
+                "readiness; log={}",
+                log_path.display()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if root_exits {
+            supervisor.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+        } else {
+            unsafe {
+                libc::kill(supervisor.id() as i32, libc::SIGUSR1);
+            }
+        }
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = supervisor.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(7),
+                "retirement unbounded; log={}",
+                log_path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(if root_exits { 23 } else { 1 }));
+        assert!(started.elapsed() >= Duration::from_secs(if root_exits { 4 } else { 2 }));
+        let diagnostic = std::fs::read_to_string(&log_path).unwrap();
+        assert!(
+            diagnostic.contains("retirement deadline expired"),
+            "{diagnostic}"
+        );
+        for pid in pids().into_iter().skip(usize::from(root_exits)) {
+            assert!(
+                diagnostic.contains(&pid.to_string()),
+                "missing survivor {pid}: {diagnostic}"
+            );
+        }
+    }));
+    for pid in pids() {
+        cleanup_fixture(pid);
+    }
+    let _ = supervisor.kill();
+    let _ = supervisor.wait();
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
+fn command_supervisor_reexec_survives_unlinked_image() {
+    let logs = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-supervisor");
+    std::fs::create_dir_all(&logs).unwrap();
+    let temp = tempfile::tempdir_in(&logs).unwrap();
+    let executable = temp.path().join("upgraded-image");
+    std::fs::copy(env!("CARGO_BIN_EXE_ah-plugin-host-fixture"), &executable).unwrap();
+    let output = Command::new(&executable)
+        .arg("--test-deleted-supervisor-image")
+        .output()
+        .unwrap();
+    let (mut log, path) = tempfile::Builder::new()
+        .prefix("upgrade-")
+        .suffix(".log")
+        .tempfile_in(&logs)
+        .unwrap()
+        .keep()
+        .unwrap();
+    log.write_all(&output.stderr).unwrap();
+    assert_eq!(output.status.code(), Some(27), "log={}", path.display());
+    assert!(!executable.exists());
+}
+
+/// A controlling PTY exercises terminal-generated Ctrl-C and foreground job
+/// control, not merely kill(SIGINT). Python is only the terminal driver and
+/// the deterministic agent; both run as real OS processes.
+#[test]
+fn command_supervisor_preserves_pty_job_control_and_sleeps_when_idle() {
+    let script = r#"
+import os, pty, signal, subprocess, sys, time, select
+agent = '''
+import os, signal, sys
+assert os.tcgetpgrp(0) == os.getpgrp()
+def interrupt(*_):
+    print('INTERRUPTED', flush=True)
+signal.signal(signal.SIGINT, interrupt)
+signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+print('READY', flush=True)
+for line in sys.stdin:
+    if line.strip() == 'quit': sys.exit(29)
+    if line.strip() == 'job':
+        r, w = os.pipe()
+        job = os.fork()
+        if job == 0:
+            os.close(r)
+            os.setpgid(0, 0)
+            signal.signal(signal.SIGINT, lambda *_: sys.exit(42))
+            os.write(w, b'x')
+            signal.pause()
+            sys.exit(99)
+        os.close(w)
+        os.read(r, 1)
+        os.close(r)
+        os.tcsetpgrp(0, job)
+        print('JOB READY', flush=True)
+        _, status = os.waitpid(job, 0)
+        os.tcsetpgrp(0, os.getpgrp())
+        print('JOB EXIT', os.waitstatus_to_exitcode(status), flush=True)
+'''
+pid, master = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], [sys.argv[1], '__ah-supervise-command-tree', 'python3', '-c', agent])
+def read_until(marker):
+    output = b''
+    deadline = time.monotonic() + 5
+    while marker not in output:
+        assert time.monotonic() < deadline, (marker, output)
+        if select.select([master], [], [], .1)[0]: output += os.read(master, 4096)
+    print(repr(output), flush=True)
+def switches():
+    with open('/proc/%d/status' % pid) as f:
+        return int(next(line.split()[1] for line in f if line.startswith('voluntary_ctxt_switches:')))
+reaped = False
+job_fd = None
+try:
+    read_until(b'READY')
+    before = switches()
+    time.sleep(.5)
+    after = switches()
+    assert after - before <= 5, ('supervisor busy polls', before, after)
+    os.write(master, b'\x03')
+    read_until(b'INTERRUPTED')
+    assert os.tcgetpgrp(master) == pid
+    os.write(master, b'job\n')
+    read_until(b'JOB READY')
+    assert os.tcgetpgrp(master) != pid, 'foreground job handoff failed'
+    job_fd = os.pidfd_open(os.tcgetpgrp(master))
+    os.write(master, b'\x03')
+    read_until(b'JOB EXIT 42')
+    assert os.tcgetpgrp(master) == pid, 'foreground group was not restored'
+    # Stop and resume the foreground job exactly as an interactive shell does.
+    os.killpg(pid, signal.SIGSTOP)
+    time.sleep(.05)
+    os.killpg(pid, signal.SIGCONT)
+    os.write(master, b'quit\n')
+    deadline = time.monotonic() + 5
+    while True:
+        got, status = os.waitpid(pid, os.WNOHANG)
+        if got:
+            reaped = True
+            break
+        assert time.monotonic() < deadline, 'supervisor did not exit'
+        time.sleep(.02)
+    assert os.waitstatus_to_exitcode(status) == 29, status
+finally:
+    if job_fd is not None:
+        try: signal.pidfd_send_signal(job_fd, signal.SIGKILL)
+        except ProcessLookupError: pass
+        os.close(job_fd)
+    if not reaped:
+        try: os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+    try: os.waitpid(pid, 0)
+    except ChildProcessError: pass
+    os.close(master)
+"#;
+    let output = Command::new("python3")
+        .args(["-c", script, env!("CARGO_BIN_EXE_ah-plugin-host-fixture")])
+        .output()
+        .unwrap();
+    let logs = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-supervisor");
+    std::fs::create_dir_all(&logs).unwrap();
+    let (mut log, path) = tempfile::Builder::new()
+        .prefix("job-control-")
+        .suffix(".log")
+        .tempfile_in(&logs)
+        .unwrap()
+        .keep()
+        .unwrap();
+    log.write_all(&output.stdout).unwrap();
+    log.write_all(&output.stderr).unwrap();
+    assert!(output.status.success(), "log={}", path.display());
+}
+
+/// Closing the PTY master is a kernel hangup (no sending process). The
+/// supervisor must accept it even though it authenticates TERM/HUP/USR1
+/// senders, and retire a hangup-ignoring agent and its detached descendant.
+#[test]
+fn command_supervisor_retires_tree_on_terminal_hangup() {
+    let script = r#"
+import os, pty, signal, sys, time
+agent = '''
+import os, signal, sys
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+if os.fork() == 0:
+    os.setsid()
+    if os.fork() != 0: os._exit(0)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open(sys.argv[1], 'a') as f: f.write(str(os.getpid()) + '\\n')
+    while True: signal.pause()
+with open(sys.argv[1], 'a') as f: f.write(str(os.getpid()) + '\\n')
+print('READY', flush=True)
+while True: signal.pause()
+'''
+pids_path = sys.argv[2]
+pid, master = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], [sys.argv[1], '__ah-supervise-command-tree', 'python3', '-c', agent, pids_path])
+def pids():
+    try:
+        with open(pids_path) as f: return [int(line) for line in f if line.strip()]
+    except FileNotFoundError: return []
+reaped = False
+try:
+    deadline = time.monotonic() + 5
+    while len(pids()) != 2:
+        assert time.monotonic() < deadline, 'agent readiness'
+        time.sleep(.02)
+    print('pids', pids(), flush=True)
+    os.close(master)
+    master = None
+    deadline = time.monotonic() + 6
+    while True:
+        got, status = os.waitpid(pid, os.WNOHANG)
+        if got:
+            reaped = True
+            break
+        assert time.monotonic() < deadline, 'supervisor ignored the terminal hangup'
+        time.sleep(.02)
+    print('status', os.waitstatus_to_exitcode(status), flush=True)
+    assert os.waitstatus_to_exitcode(status) == 128 + signal.SIGKILL, status
+    for survivor in pids():
+        assert not os.path.exists('/proc/%d' % survivor), ('survivor', survivor)
+finally:
+    if master is not None: os.close(master)
+    if not reaped:
+        try: os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError: pass
+        os.waitpid(pid, 0)
+    for leftover in pids():
+        try:
+            fd = os.pidfd_open(leftover)
+        except ProcessLookupError:
+            continue
+        try:
+            with open('/proc/%d/cmdline' % leftover, 'rb') as f:
+                if agent.encode() in f.read(): signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except (FileNotFoundError, ProcessLookupError): pass
+        os.close(fd)
+"#;
+    let temp = tempfile::tempdir().unwrap();
+    let output = Command::new("python3")
+        .args(["-c", script, env!("CARGO_BIN_EXE_ah-plugin-host-fixture")])
+        .arg(temp.path().join("pids"))
+        .output()
+        .unwrap();
+    let logs = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("command-supervisor");
+    std::fs::create_dir_all(&logs).unwrap();
+    let (mut log, path) = tempfile::Builder::new()
+        .prefix("hangup-")
+        .suffix(".log")
+        .tempfile_in(&logs)
+        .unwrap()
+        .keep()
+        .unwrap();
+    log.write_all(&output.stdout).unwrap();
+    log.write_all(&output.stderr).unwrap();
+    assert!(output.status.success(), "log={}", path.display());
 }

@@ -7,6 +7,7 @@ import os
 import pathlib
 import select
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,7 +50,9 @@ for line in sys.stdin:
     print(json.dumps({'jsonrpc':'2.0', 'id':request['id'], 'result':result}), flush=True)
 """
 
+# Runtime sockets need a short path; diagnostics are copied to TREE_ARTIFACTS below.
 root = pathlib.Path(tempfile.mkdtemp(prefix='ah-stop-'))
+artifacts = pathlib.Path(tempfile.mkdtemp(prefix='ah-stop-', dir=os.environ['TREE_ARTIFACTS']))
 home = root / 'home'
 home.mkdir()
 bindir = root / 'bin'
@@ -173,3 +176,10 @@ finally:
                 pass
             finally:
                 os.close(fd)
+
+    for source in [root / 'pids', *root.rglob('*.log')]:
+        if source.is_file():
+            destination = artifacts / source.relative_to(root)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
+    print('retained artifacts', artifacts, flush=True)

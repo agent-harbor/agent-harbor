@@ -2767,8 +2767,19 @@ fn force_recorded_child_termination(
         let _ = supervised;
         9
     };
-    if let Err(error) = deliver_recorded_child_signal(session, agent_pid, signal) {
-        error!(%error, "Failed to deliver SIGKILL to recorded process tree");
+    #[cfg(unix)]
+    let delivered = if supervised {
+        agent_pid.context("recorded supervisor PID is unavailable").and_then(|pid| {
+            ah_recorder::pty_utils::signal_pty_supervisor(pid, signal as libc::c_int)
+                .map_err(Into::into)
+        })
+    } else {
+        deliver_recorded_child_signal(session, agent_pid, signal)
+    };
+    #[cfg(not(unix))]
+    let delivered = deliver_recorded_child_signal(session, agent_pid, signal);
+    if let Err(error) = delivered {
+        error!(%error, signal, "Failed to deliver forced stop to recorded process tree");
         if let Err(kill_error) = session.kill_child() {
             error!(error = %kill_error, "Fallback child kill failed");
         }
@@ -6651,7 +6662,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // The dedicated supervisor inherits the PTY and owns only this execution.
     #[cfg(unix)]
     let (spawn_command, spawn_args) = (
-        std::env::current_exe()?
+        ah_proc_contain::command_supervisor::executable()
+            .context("resolve command supervisor re-exec executable")?
             .into_os_string()
             .into_string()
             .map_err(|_| anyhow::anyhow!("supervisor executable path is not UTF-8"))?,
@@ -6663,7 +6675,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     // Spawn command in PTY
     let (mut recorder, rx) = PtyRecorder::spawn(&spawn_command, &spawn_args, pty_config.clone())
-        .context("Failed to spawn command in PTY")?;
+        .context(if cfg!(unix) {
+            "Failed to spawn command supervisor re-exec in PTY"
+        } else {
+            "Failed to spawn command in PTY"
+        })?;
 
     info!("Command spawned, starting capture");
 
@@ -9364,6 +9380,93 @@ mod recorded_child_termination_tests {
     fn log_hint(path: &std::path::Path) -> String {
         let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
         format!("log={} ({size} bytes)", path.display())
+    }
+
+    /// Python stands in only for the private control receiver: real PTY, fork,
+    /// signal handlers and the production recorder force-stop function remain.
+    /// The receiver delays retirement to make a wrongly broadcast USR1 visible.
+    #[tokio::test]
+    async fn forced_recorded_stop_signals_only_supervisor() {
+        let (mut log, log_path) = create_log("forced_recorded_stop_signals_only_supervisor");
+        let scratch = tempfile::tempdir().expect("fixture directory");
+        let marker = scratch.path().join("agent-received-usr1");
+        let script = r#"
+import os, signal, sys, time
+r, w = os.pipe()
+child = os.fork()
+if child == 0:
+    os.close(r)
+    signal.signal(signal.SIGUSR1, lambda *_: open(sys.argv[1], 'w').close())
+    os.write(w, b'x')
+    while True: signal.pause()
+os.close(w)
+os.read(r, 1)
+def stop(*_):
+    time.sleep(.3)
+    os.kill(child, signal.SIGKILL)
+    os.waitpid(child, 0)
+    sys.exit(37)
+signal.signal(signal.SIGUSR1, stop)
+print('READY', flush=True)
+while True: signal.pause()
+"#;
+        let (mut recorder, rx) = PtyRecorder::spawn(
+            "python3",
+            &[
+                "-c".into(),
+                script.into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn PTY control fixture");
+        let pid = recorder.child_pid().expect("PTY leader PID");
+        let mut guard = ProcessGroupGuard { pid, armed: true };
+        let writer = recorder.take_writer();
+        let (capture, killer, _) = recorder.start_capture_and_get_killer();
+        let mut session = RecordingSession::new(writer, capture, killer, rx, None, None);
+        let mut output = Vec::new();
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match session.next_event().await {
+                    Some(PtyEvent::Data(bytes)) => {
+                        output.extend_from_slice(&bytes);
+                        if output.windows(5).any(|part| part == b"READY") {
+                            break;
+                        }
+                    }
+                    other => panic!("fixture readiness: {other:?}; {}", log_hint(&log_path)),
+                }
+            }
+        })
+        .await
+        .expect("fixture readiness timeout");
+        force_recorded_child_termination(&mut session, Some(pid), true);
+        let code = timeout(Duration::from_secs(5), async {
+            loop {
+                match session.next_event().await {
+                    Some(PtyEvent::Exit { code }) => break code,
+                    Some(PtyEvent::Data(bytes)) => output.extend_from_slice(&bytes),
+                    Some(PtyEvent::Resize { .. }) => {}
+                    other => panic!("fixture exit: {other:?}; {}", log_hint(&log_path)),
+                }
+            }
+        })
+        .await
+        .expect("fixture exit timeout");
+        guard.armed = false;
+        writeln!(
+            log,
+            "code={code:?}, output={}",
+            String::from_utf8_lossy(&output)
+        )
+        .expect("log output");
+        assert_eq!(code, Some(37), "{}", log_hint(&log_path));
+        assert!(
+            !marker.exists(),
+            "USR1 reached the agent group; {}",
+            log_hint(&log_path)
+        );
     }
 
     /// Closing a tmux pane sends SIGHUP. A child that ignores it must keep the

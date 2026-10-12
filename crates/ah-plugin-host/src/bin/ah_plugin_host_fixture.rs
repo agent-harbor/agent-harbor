@@ -68,15 +68,41 @@ static HANGING: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
 fn main() {
     #[cfg(unix)]
-    if let Some(code) =
+    if let Some(exit) =
         ah_plugin_host::process::command_supervisor::run_if_requested().expect("command supervisor")
     {
-        std::process::exit(code);
+        // Test fixture: the supervisor tests read this diagnostic from stderr.
+        if let ah_proc_contain::retirement::RetirementState::TimedOut(survivors) = &exit.retirement
+        {
+            use std::io::Write;
+            let _ = writeln!(
+                std::io::stderr(),
+                "command supervisor: retirement deadline expired; unconfirmed survivors: {survivors:?}"
+            );
+        }
+        std::process::exit(exit.code);
     }
     // First thing: this binary serves as the reaper of the hosts the tests
     // (and its own `--owner` mode) start.
     ah_plugin_host::reaper::main_if_requested();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args.first().map(String::as_str) == Some("--test-deleted-supervisor-image") {
+        std::fs::remove_file(std::env::current_exe().expect("fixture image"))
+            .expect("unlink fixture copy");
+        let status = std::process::Command::new(
+            ah_proc_contain::command_supervisor::executable().expect("supervisor image"),
+        )
+        .args([
+            ah_proc_contain::command_supervisor::ARGUMENT,
+            "sh",
+            "-c",
+            "exit 27",
+        ])
+        .status()
+        .expect("re-exec deleted supervisor image");
+        std::process::exit(status.code().unwrap_or(1));
+    }
     match args.first().map(String::as_str) {
         Some("--grandchild") => {
             // `--hold-mib N`: first touch N MiB, so this process takes a

@@ -78,13 +78,58 @@
 //! tier-vocabulary argument, and `specs/Agent-Anti-Halting.md`,
 //! "macOS: Process-Tree Snapshot Termination", for the normative description.
 //!
-//! # Unix process-tree supervision
+//! # Dedicated Unix session launchers
 //!
-//! The Unix-only `walk` module provides the pidfd-pinned identity/ancestry
-//! guard and descendant walker; `command_supervisor` is the private re-exec
-//! that runs one recorded command under a dedicated subreaper. Plugin reapers,
-//! recorded commands and branch launchers share them without depending on
-//! `ah-plugin-host`.
+//! Three Unix-only modules supply the process-tree supervision shared by plugin
+//! reapers, recorded commands and branch launchers, so none of them depends on
+//! `ah-plugin-host` for it:
+//!
+//! - `walk`: the pidfd-pinned `walk::Guard` every signal passes through
+//!   (ancestry proven by parent links and start times, never the caller, its
+//!   ancestors or the anchor) and the `walk::Walker` that lists, remembers,
+//!   stops and kills an anchor's descendants. The `*_where` variants
+//!   (`walk::Walker::remember_where`, `walk::Walker::kill_tree_where`,
+//!   `walk::Guard::signal_members_where`) add a caller predicate — for
+//!   example "`/proc/<pid>/ns/mnt` is this branch's mount namespace" — which
+//!   only ever *narrows* the selection; it never replaces identity checks.
+//! - `retirement`: `retirement::Subreaper` (scoped `PR_SET_CHILD_SUBREAPER`
+//!   adoption of orphans, restored on drop; a no-op on macOS) and
+//!   `retirement::Retirement`, a bounded TERM → optional CONT → KILL
+//!   schedule whose `retirement::RetirementState::TimedOut` names the
+//!   unconfirmed survivors instead of claiming success.
+//! - `command_supervisor`: the private re-exec (`ARGUMENT`,
+//!   `run_if_requested`, `executable`) that runs one command under a
+//!   dedicated subreaper, plus `command_supervisor::DeferredSignals`, which
+//!   blocks TERM/HUP/USR1/CHLD on the calling thread while a launcher tears
+//!   down (with a `pre_exec` hook restoring the inherited mask in children).
+//!
+//! A branch launcher (a dedicated, single-threaded process per session — these
+//! are process-wide settings, never for a multi-session daemon) composes them:
+//!
+//! ```ignore
+//! let signals = DeferredSignals::new()?;          // before threads/children
+//! let _adoption = Subreaper::acquire()?;           // orphans re-parent to us
+//! let me = std::process::id() as i32;
+//! let mut guard = Guard::new(me, walk::start_time(me).unwrap()).unwrap();
+//! let mut walker = Walker::with_capacity(64);
+//! // spawn the session with `pre_exec(signals.child_restore_hook())` …
+//! let in_branch = |pid| mount_ns(pid) == Some(branch_ns); // fast, nonblocking
+//! let mut retirement = Retirement::new(grace, kill_budget, /* resume */ true);
+//! loop {
+//!     reap_children_with_waitpid();                // the caller owns reaping
+//!     match retirement.step(&mut walker, &mut guard, in_branch) {
+//!         RetirementState::Pending => wait_until(retirement.next_deadline()),
+//!         RetirementState::Complete => break,
+//!         RetirementState::TimedOut(survivors) => { report(survivors); break }
+//!     }
+//! }
+//! drop(signals);                                   // after resource teardown
+//! ```
+//!
+//! Use one guard per stable predicate. A partial listing (`hidepid`, unreadable
+//! state, a full member set) never yields `Complete`. Do not fall back to an
+//! unfiltered child kill (`walk::Walker::kill_children`) for a
+//! predicate-filtered selection: it cannot evaluate the predicate.
 //!
 //! # Usage
 //!
@@ -186,6 +231,8 @@ mod tests {
 
 #[cfg(unix)]
 pub mod command_supervisor;
+#[cfg(unix)]
+pub mod retirement;
 #[cfg(all(test, unix))]
 mod test_log;
 #[cfg(unix)]

@@ -8,6 +8,8 @@
 
 fn run(mode: &str) {
     use std::io::Write;
+    let logs = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("unsandboxed-stop");
+    std::fs::create_dir_all(&logs).unwrap();
     let output = std::process::Command::new("python3")
         .args([
             "-c",
@@ -15,12 +17,13 @@ fn run(mode: &str) {
             env!("CARGO_BIN_EXE_ah"),
             mode,
         ])
+        .env("TREE_ARTIFACTS", &logs)
         .output()
         .expect("run process-tree integration fixture");
     let log = tempfile::Builder::new()
         .prefix("unsandboxed-stop-")
         .suffix(".log")
-        .tempfile()
+        .tempfile_in(&logs)
         .unwrap();
     let (mut log, path) = log.keep().unwrap();
     log.write_all(&output.stdout).unwrap();

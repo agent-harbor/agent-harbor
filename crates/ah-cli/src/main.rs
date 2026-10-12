@@ -119,10 +119,35 @@ fn terminate_for_broken_stdout() -> ! {
 /// methodology, and what is and is not claimed per architecture. The runtime
 /// configuration below is exactly what `#[tokio::main]` builds, so nothing
 /// about scheduling changes; only the stack under it does.
+/// The supervisor's stderr is the agent's terminal, so an incomplete
+/// retirement goes to its own log file. Supervision has ended and lifecycle
+/// signals stay blocked, so starting the logging thread here is safe.
+#[cfg(unix)]
+fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Exit) {
+    use ah_proc_contain::retirement::RetirementState;
+    let RetirementState::TimedOut(survivors) = &exit.retirement else {
+        return;
+    };
+    if let Ok(_guard) = ah_logging::init_to_file(
+        "ah-command-supervisor",
+        ah_logging::Level::WARN,
+        ah_logging::LogFormat::Plaintext,
+        &get_standard_log_path_for_component("ah-command-supervisor"),
+        None,
+    ) {
+        tracing::warn!(
+            ?survivors,
+            code = exit.code,
+            "Command supervisor retirement deadline expired with unconfirmed survivors"
+        );
+    }
+}
+
 fn main() -> Result<()> {
     #[cfg(unix)]
-    if let Some(code) = ah_proc_contain::command_supervisor::run_if_requested()? {
-        std::process::exit(code);
+    if let Some(exit) = ah_proc_contain::command_supervisor::run_if_requested()? {
+        report_command_supervisor_exit(&exit);
+        std::process::exit(exit.code);
     }
     // The built-in plain Git project materializer: `ah` re-executes itself to
     // serve one protocol request, so the adapter exists wherever `ah` is
