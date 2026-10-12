@@ -452,6 +452,16 @@ impl Sandbox {
     /// transparent launchers, so the status they exit with must be the status
     /// the command inside the branch view produced, signal deaths included.
     pub async fn exec_process_status(&mut self) -> Result<std::process::ExitStatus> {
+        self.exec_process_status_observed(&mut |_| {}).await
+    }
+
+    /// [`exec_process_status`](Self::exec_process_status), telling `started`
+    /// the host PID of the child it waits for as soon as it runs (see
+    /// [`process::ProcessManager::exec_as_pid1_status_observed`]).
+    pub async fn exec_process_status_observed(
+        &mut self,
+        started: &mut (dyn FnMut(u32) + Send),
+    ) -> Result<std::process::ExitStatus> {
         info!(
             "Executing process in sandbox (propagating its status): {:?}",
             self.process_config
@@ -464,7 +474,7 @@ impl Sandbox {
             debug!("Sandbox cgroups initialized and current process attached");
         }
 
-        self.build_process_manager().exec_as_pid1_status()
+        self.build_process_manager().exec_as_pid1_status_observed(started)
     }
 
     /// The process manager both exec paths run: namespace config, environment

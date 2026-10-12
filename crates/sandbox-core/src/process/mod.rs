@@ -1397,6 +1397,20 @@ impl ProcessManager {
     /// this function performs — `sh -c 'exit 7'` is 7, and a SIGTERM death is a
     /// signal death.
     pub fn exec_as_pid1_status(&self) -> Result<std::process::ExitStatus> {
+        self.exec_as_pid1_status_observed(&mut |_| {})
+    }
+
+    /// [`exec_as_pid1_status`](Self::exec_as_pid1_status), telling `started`
+    /// the host PID of the child this call waits for as soon as it runs.
+    ///
+    /// For a caller that reaps other children of this process meanwhile — a
+    /// child subreaper reaping the orphans it adopts — and so must know the
+    /// one child it may never reap: this function's `waitpid` on it would
+    /// otherwise fail with `ECHILD` and the command's status would be lost.
+    pub fn exec_as_pid1_status_observed(
+        &self,
+        started: &mut dyn FnMut(u32),
+    ) -> Result<std::process::ExitStatus> {
         // Installed before the fork, so a signal that arrives while the
         // command is being launched is held for it rather than lost.
         let forwarding = if self.launch_options.forward_termination_signals {
@@ -1410,6 +1424,7 @@ impl ProcessManager {
         if let Some(forwarding) = &forwarding {
             forwarding.target(launched.child);
         }
+        started(launched.child.as_raw() as u32);
         let status = self.reap(launched);
         drop(forwarding);
         status
