@@ -35,6 +35,7 @@
  * EventSource per session.
  */
 
+import { answerOwnedQuestion } from '../../../lib/answer-owned-question';
 import {
   Show,
   For,
@@ -2293,24 +2294,30 @@ function TaskDetailsPageInner() {
                 <Show
                   when={centerView() === 'terminal'}
                   fallback={
-                    <ActivityTimeline
-                      sessionId={focusedSessionId()!}
-                      sessionStatus={focusedSessionStatus()!}
-                      initialEvents={initialActivityEvents}
-                      initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
-                      class="min-h-0 flex-1"
-                      onAnswerQuestion={async (request, answer) => {
-                        const sessionId = focusedSessionId();
-                        if (!sessionId || focusedSessionIsTerminal()) return;
-                        await apiClient.answerQuestion(sessionId, request, answer);
-                      }}
-                      onHeroStop={handleStopFocusedSession}
-                      onSessionTerminal={() =>
-                        setStreamTerminalSessionId(focusedSessionId() ?? null)
-                      }
-                      onBranch={handleTimelineBranch}
-                      onOpenFileLink={handleOpenFileLink}
-                    />
+                    <Show when={focusedSessionId()} keyed>
+                      {ownerSessionId => (
+                        <ActivityTimeline
+                          sessionId={ownerSessionId}
+                          sessionStatus={focusedSessionStatus()!}
+                          initialEvents={initialActivityEvents}
+                          initialEventsOwnerSessionId={initialActivityEventsOwnerSessionId}
+                          class="min-h-0 flex-1"
+                          onAnswerQuestion={answerOwnedQuestion(
+                            ownerSessionId,
+                            focusedSessionId,
+                            focusedSessionIsTerminal,
+                            (session, request, answer) =>
+                              apiClient.answerQuestion(session, request, answer),
+                          )}
+                          onHeroStop={handleStopFocusedSession}
+                          onSessionTerminal={() =>
+                            setStreamTerminalSessionId(focusedSessionId() ?? null)
+                          }
+                          onBranch={handleTimelineBranch}
+                          onOpenFileLink={handleOpenFileLink}
+                        />
+                      )}
+                    </Show>
                   }
                 >
                   <div

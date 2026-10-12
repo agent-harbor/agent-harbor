@@ -549,6 +549,8 @@ function renderCardContent(
         timestamp,
       };
       if (content['answer']) questionProps.answer = content['answer'] as AgentQuestionAnswer;
+      if (content['submittedAnswer'])
+        questionProps.submittedAnswer = content['submittedAnswer'] as AgentQuestionAnswer;
       if (isDimmed) questionProps.isDimmed = isDimmed;
       if (onAnswerQuestion) {
         questionProps.onSubmit = answer => onAnswerQuestion(request, answer);
@@ -583,11 +585,22 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
   const [answerVersion, setAnswerVersion] = createSignal(0);
   const handleAnswerQuestion = async (request: string, answer: AgentQuestionAnswer) => {
     const timeline = props.timeline;
-    await props.onAnswerQuestion?.(request, answer);
+    const deliver = props.onAnswerQuestion;
+    if (!deliver) throw new Error('Answer delivery is no longer available.');
+    await deliver(request, answer);
+    // POST acknowledges transport only. The lifecycle reconciler resolves the
+    // card on resume, including when SSE beats this HTTP response.
     for (const card of timeline.cards) {
       const content = card.content as Record<string, unknown>;
       if (card.type === 'agent-question' && content['request'] === request) {
-        timeline.updateCard({ ...card, content: { ...content, answered: true, answer } });
+        timeline.updateCard({
+          ...card,
+          content: {
+            ...content,
+            submittedAnswer: answer,
+            answer: content['answerConfirmed'] === true ? answer : content['answer'],
+          },
+        });
       }
     }
     setAnswerVersion(version => version + 1);

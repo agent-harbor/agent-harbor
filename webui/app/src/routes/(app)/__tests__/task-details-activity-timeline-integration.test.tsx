@@ -456,6 +456,8 @@ describe('TaskDetails durable activity timeline integration', () => {
         { optionIds: ['pg'] },
       ),
     );
+    expect(screen.queryByText('Postgres — Chosen')).toBeNull();
+    receive({ type: 'session_resumed', deliverer: 'human', timestamp: 1783293433000 });
     await screen.findByText('Postgres — Chosen');
     expect(apiClientMock.answerQuestion).toHaveBeenCalledTimes(2);
   });
