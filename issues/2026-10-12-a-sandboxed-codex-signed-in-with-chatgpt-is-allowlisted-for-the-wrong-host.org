@@ -147,4 +147,6 @@
     a different sandbox-egress failure that looks the same from outside
     (reconnect spam, no model).
   - b84ce1c29: the ACP half of "the agent's own provider", fixed 2026-10-08.
-  - =issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org=
+  - =issues/2026-10-12-failed-turns-outside-acp-launches-are-unreported.org=
+    (successor to the closed 2026-10-07 failed-turn issue; ACP launches now
+    settle a failed turn).

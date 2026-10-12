@@ -1,0 +1,61 @@
+#+TITLE: Failed turns outside ACP launches are still unreported
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ fix/session-review-followup (after 7112a97ac)
+  :area: crates/ah-agents/src/acp_session.rs (retryable turn handling), native PTY/passthrough recorder paths in crates/ah-tui/src/record.rs, crates/ah-rest-server/src/executor.rs
+  :END:
+
+* Observed
+
+  Successor to the closed
+  =issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org=,
+  whose ACP case is fixed on this branch. Measured in this session:
+  =crates/ah-cli/tests/direct_session_activity.rs=
+  =acp_model_error_finishes_session_and_publishes_report_and_monitor_event=
+  launches =ah session new --agent claude --non-interactive --detach= (empty
+  start), prompts it, and the fake bridge answers the prompt with
+  =-32000 404 not_found_error=. The session settles =failed= with that message as
+  =failure_reason=, the report is published and =ah agent monitor= prints
+  =session.finished= (repeat runs recorded in the W2 section of
+  =milestones/2026-10-12-session-activity-and-metadata.plan.org=).
+
+  Not covered by that fix:
+
+  - *Retryable error in an interactive ACP session.* By code
+    (=acp_session.rs=, the =prompt_status == Failed= branch): when
+    =retryable_prompt_error= holds and the session is not one-turn, the turn's
+    status becomes =Paused=, no =turn_failure= is recorded, and nothing is
+    published. Retryable now means ACP =-32800= or a bridge =errorKind= of
+    =rate_limit= / =server_error= (7112a97ac). A caller waiting on
+    =ah agent monitor= hears nothing until someone prompts again.
+  - *Native PTY and passthrough Claude/Codex sessions, and the REST executor.*
+    Reported by the independent host review of 81e2d50f8/521a7c521 as
+    unchanged by this branch; not re-measured in this session.
+
+* Expected
+
+  =specs/Agent-Notification-Channel.md= § "Delivery policy — what is admitted",
+  the =session.finished= table row: detected by "the session reaching a terminal
+  state (succeeded/failed/cancelled)"; why it beats silence: "The parent is
+  otherwise polling, or worse acting on the assumption that work is still
+  running". A turn that failed and
+  left the session waiting is the "assumption that work is still running" case
+  for a parent that is not polling. The spec does not say whether a paused-after-
+  error interactive session should publish anything; it should, because the
+  parent is the only party that can decide to retry.
+
+* Suggested direction
+
+  - Publish a turn-level notification (or settle =failed=) when an interactive
+    session pauses on a provider error, carrying the provider message.
+  - Give native PTY/passthrough sessions a failure signal (hook or native
+    session-file evidence, as =codex-task-complete= does for turn ends).
+  - Have the REST executor project a failed turn onto the session row.
+
+* Related
+
+  - The agentic-development skill states the current coverage in
+    § "When a failed turn is reported".
