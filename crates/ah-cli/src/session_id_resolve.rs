@@ -40,6 +40,18 @@
 //! Resolution is skipped entirely — no candidate listing, no network round
 //! trip — when the argument already has the shape of a full id
 //! ([`is_full_session_id`]).
+//!
+//! **An id that resolves as given is never rewritten.** Candidate lists are
+//! incomplete — a server can `get` a session it does not list (an owner-chased
+//! or share-visible one), and a listing can fail while the report store still
+//! holds a longer id — so matching alone could turn `ses_1` into `ses_12`.
+//! [`expand_unless_resolvable`] therefore asks about the argument itself first
+//! and expands only on a definitive not-found; an unanswerable question keeps
+//! the argument. Every lookup is bounded by [`CANDIDATE_LOOKUP_TIMEOUT`].
+//!
+//! A head spelled only in hex digits and `-` (an abbreviated UUID) is matched
+//! ASCII-case-insensitively, as git matches an abbreviated sha. The suffix and
+//! any other id are case-sensitive.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -134,10 +146,25 @@ enum PrefixMatch {
     Child,
 }
 
+/// Whether `arg_head` prefixes `candidate_head`. A head spelled only in hex
+/// digits and `-` — an abbreviated UUID — compares ASCII-case-insensitively, as
+/// git compares an abbreviated sha; any other head (`ses_1`, a branch name) is
+/// case-sensitive, because nothing says its case is insignificant.
+fn head_prefixes(arg_head: &str, candidate_head: &str) -> bool {
+    let is_hex = |c: char| c.is_ascii_hexdigit() || c == '-';
+    if arg_head.chars().all(is_hex) {
+        candidate_head
+            .get(..arg_head.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(arg_head))
+    } else {
+        candidate_head.starts_with(arg_head)
+    }
+}
+
 fn prefix_match(arg: &str, candidate: &str) -> PrefixMatch {
     let (arg_head, arg_suffix) = split_child(arg);
     let (candidate_head, candidate_suffix) = split_child(candidate);
-    if !candidate_head.starts_with(arg_head) {
+    if !head_prefixes(arg_head, candidate_head) {
         return PrefixMatch::No;
     }
     match (arg_suffix, candidate_suffix) {
@@ -220,35 +247,52 @@ pub fn stored_report_ids(dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Resolve a session id argument to the full id, consulting the local report
-/// store and, when given, the session list of `target`.
+/// How long a candidate lookup (the probe of the argument itself, or the
+/// session listing) may take before it is abandoned.
 ///
-/// A full id is returned unchanged without consulting anything. A failure to
-/// list sessions is logged and tolerated: the report store may still resolve
-/// the prefix, and if nothing does, the argument is returned unchanged so the
-/// command reports its usual not-found error.
-pub async fn resolve_session_id_arg(
+/// Resolution runs *before* the command's own request, so an unreachable or
+/// slow server must not stall the command longer than the command itself
+/// would have been stalled: past this, the argument is used as given and the
+/// command meets the server on its ordinary path.
+pub const CANDIDATE_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether the argument, exactly as given, names a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OriginalLookup {
+    /// It does: it is never rewritten, even if it also prefixes longer ids.
+    Resolves,
+    /// It definitively does not (a 404, no stored report): expansion may run.
+    NotFound,
+    /// The question could not be answered (no target, a network error, a
+    /// timeout). The argument is kept, so the command behaves as it did before
+    /// prefixes existed.
+    Unknown,
+}
+
+/// The resolution policy, independent of where candidates come from.
+///
+/// An argument that is a full id is returned without running either future.
+/// Otherwise `probe` asks whether the argument names a session as given; only
+/// a definitive [`OriginalLookup::NotFound`] goes on to `candidates` and
+/// [`match_session_id`]. This is what keeps an id the server can resolve — but
+/// does not list, or that the listing missed — from being rewritten into a
+/// longer id that merely starts with it.
+pub async fn expand_unless_resolvable<P, L>(
     arg: &str,
-    target: Option<&RestTarget>,
-) -> anyhow::Result<String> {
+    probe: P,
+    candidates: L,
+) -> Result<String, SessionIdMatchError>
+where
+    P: std::future::Future<Output = OriginalLookup>,
+    L: std::future::Future<Output = Vec<String>>,
+{
     if is_full_session_id(arg.trim()) {
         return Ok(arg.to_string());
     }
-    let mut candidates: Vec<String> = match crate::session_report::reports_dir() {
-        Ok(dir) => stored_report_ids(&dir),
-        Err(error) => {
-            tracing::debug!("no report store to resolve session id `{arg}` against: {error:#}");
-            Vec::new()
-        }
-    };
-    if let Some(target) = target {
-        match crate::session_cmd::list_all_session_ids(target).await {
-            Ok(ids) => candidates.extend(ids),
-            Err(error) => {
-                tracing::debug!("could not list sessions to resolve session id `{arg}`: {error:#}");
-            }
-        }
+    if probe.await != OriginalLookup::NotFound {
+        return Ok(arg.to_string());
     }
+    let candidates = candidates.await;
     let resolved = match_session_id(arg, candidates.iter().map(String::as_str))?;
     if let Some(full) = &resolved {
         if full != arg {
@@ -256,6 +300,67 @@ pub async fn resolve_session_id_arg(
         }
     }
     Ok(resolved.unwrap_or_else(|| arg.to_string()))
+}
+
+/// Whether the report store at `dir` holds a report for `id` exactly.
+///
+/// An id the store refuses as a path ([`crate::session_report::report_path`])
+/// is [`OriginalLookup::Unknown`], so the command reports that refusal itself.
+#[must_use]
+pub fn probe_report_store(dir: &Path, id: &str) -> OriginalLookup {
+    match crate::session_report::report_path(dir, id) {
+        Ok(path) if path.is_file() => OriginalLookup::Resolves,
+        Ok(_) => OriginalLookup::NotFound,
+        Err(_) => OriginalLookup::Unknown,
+    }
+}
+
+/// Whether `target` resolves `id` as given (`GET /api/v1/sessions/{id}`),
+/// bounded by [`CANDIDATE_LOOKUP_TIMEOUT`]. Only an HTTP 404 is
+/// [`OriginalLookup::NotFound`].
+pub async fn probe_rest_target(target: &RestTarget, id: &str) -> OriginalLookup {
+    match tokio::time::timeout(
+        CANDIDATE_LOOKUP_TIMEOUT,
+        target.rest_client().get_session(id),
+    )
+    .await
+    {
+        Ok(Ok(_)) => OriginalLookup::Resolves,
+        Ok(Err(ah_rest_client::RestClientError::ServerError { status, .. }))
+            if status == reqwest::StatusCode::NOT_FOUND =>
+        {
+            OriginalLookup::NotFound
+        }
+        Ok(Err(error)) => {
+            tracing::debug!("could not ask whether session `{id}` exists: {error}");
+            OriginalLookup::Unknown
+        }
+        Err(_) => {
+            tracing::debug!("asking whether session `{id}` exists timed out");
+            OriginalLookup::Unknown
+        }
+    }
+}
+
+/// Every session id `target` lists, bounded by [`CANDIDATE_LOOKUP_TIMEOUT`].
+/// A failure or timeout yields no candidates rather than an error.
+pub async fn list_rest_target(target: &RestTarget) -> Vec<String> {
+    match tokio::time::timeout(
+        CANDIDATE_LOOKUP_TIMEOUT,
+        crate::session_cmd::list_all_session_ids(target),
+    )
+    .await
+    {
+        Ok(Ok(ids)) => ids,
+        Ok(Err(error)) => {
+            tracing::debug!("could not list sessions to resolve a session id prefix: {error:#}");
+            Vec::new()
+        }
+        Err(_) => {
+            tracing::debug!("listing sessions to resolve a session id prefix timed out");
+            Vec::new()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -432,6 +537,85 @@ mod tests {
         assert!(!is_full_session_id("ses_1"));
         assert!(!is_full_session_id("a7342e2162c345fc9459c1ae60dcfe47"));
         assert!(!is_full_session_id("g7342e21-62c3-45fc-9459-c1ae60dcfe47"));
+    }
+
+    /// A future that fails the test if it is ever polled: proves a lookup the
+    /// policy must skip really is skipped.
+    async fn never<T>() -> T {
+        panic!("this lookup must not run")
+    }
+
+    #[tokio::test]
+    async fn an_id_that_resolves_as_given_is_never_rewritten() {
+        // `ses_1` names a session the server can `get` but does not list (or
+        // the listing failed and a longer stored id remains): kept, and the
+        // candidates are not even fetched.
+        let kept = expand_unless_resolvable("ses_1", async { OriginalLookup::Resolves }, never())
+            .await
+            .expect("kept");
+        assert_eq!(kept, "ses_1");
+        // An unanswerable probe keeps it too: the command meets the server on
+        // its own path, as before prefixes existed.
+        let kept = expand_unless_resolvable("ses_1", async { OriginalLookup::Unknown }, never())
+            .await
+            .expect("kept");
+        assert_eq!(kept, "ses_1");
+        // Only a definitive not-found expands.
+        let expanded =
+            expand_unless_resolvable("ses_1", async { OriginalLookup::NotFound }, async {
+                vec!["ses_12".to_string()]
+            })
+            .await
+            .expect("expanded");
+        assert_eq!(expanded, "ses_12");
+        // A failed listing (no candidates) leaves the argument as given.
+        let kept = expand_unless_resolvable("ses_1", async { OriginalLookup::NotFound }, async {
+            vec![]
+        })
+        .await
+        .expect("kept");
+        assert_eq!(kept, "ses_1");
+        // A full id runs neither lookup.
+        let kept = expand_unless_resolvable(PARENT, never(), never()).await.expect("full");
+        assert_eq!(kept, PARENT);
+    }
+
+    #[test]
+    fn a_hex_prefix_matches_case_insensitively_and_other_ids_do_not() {
+        assert_eq!(
+            resolve("A7342E21").expect("unique"),
+            Some(PARENT.to_string())
+        );
+        assert_eq!(
+            resolve("A7342E21.corner-cases").expect("child"),
+            Some(format!("{PARENT}.corner-cases"))
+        );
+        // The suffix and non-hex ids keep their case.
+        assert_eq!(resolve("a7342e21.CORNER-CASES").expect("none"), None);
+        let ids = ["ses_12"];
+        assert_eq!(match_session_id("SES_1", ids).expect("none"), None);
+        assert_eq!(
+            match_session_id("ses_1", ids).expect("unique"),
+            Some("ses_12".to_string())
+        );
+    }
+
+    #[test]
+    fn the_report_store_probe_distinguishes_present_absent_and_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("ses_1.json"), "{}").expect("write");
+        assert_eq!(
+            probe_report_store(dir.path(), "ses_1"),
+            OriginalLookup::Resolves
+        );
+        assert_eq!(
+            probe_report_store(dir.path(), "ses_2"),
+            OriginalLookup::NotFound
+        );
+        assert_eq!(
+            probe_report_store(dir.path(), "../../etc/passwd"),
+            OriginalLookup::Unknown
+        );
     }
 
     #[test]

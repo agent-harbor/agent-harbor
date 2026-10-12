@@ -197,6 +197,11 @@ impl ReportFixture {
             .env("AH_DAEMON_DB_PATH", &self.database)
             .env("AH_TENANT_ID", ORG)
             .env_remove("AH_SESSION_ID")
+            // "No server" must be guaranteed, not inherited: a developer's or a
+            // runner's ambient target would make a no-server cell talk to it.
+            .env_remove("AH_REMOTE_SERVER")
+            .env_remove("AH_API_BASE_URL")
+            .env_remove("AH_REST_BASE_URL")
             .arg("--config")
             .arg(&self.config)
             .stdin(Stdio::null());
@@ -1429,5 +1434,82 @@ async fn test_a_session_id_prefix_resolves_like_a_git_sha() {
         monitored.status.success(),
         "stderr: {}",
         String::from_utf8_lossy(&monitored.stderr)
+    );
+}
+
+/// Resolution never makes a command worse than it was before prefixes
+/// existed, even when the configured server is unreachable
+/// (`specs/CLI/session.md` § "Session id prefixes"):
+///
+///   * `ah session report <prefix>` resolves from the report store without
+///     consulting the (dead) remote at all;
+///   * an unmatched `report` id keeps its ordinary not-found error;
+///   * `ah session show <prefix>` against the dead remote fails the way the
+///     command always did — on its own request, naming the id as given — not
+///     with a resolution error.
+///
+/// The "server" is a port that was bound and released, so connecting is
+/// refused at once rather than timing out.
+///
+/// @tag agent-notification-channel
+/// @tag integration
+/// @spec specs/CLI/session.md
+#[tokio::test]
+async fn test_an_unreachable_server_leaves_session_commands_as_they_were() {
+    let mut fixture = ReportFixture::new("session-id-prefix-dead-server").await;
+    let dead = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a port");
+        format!("http://{}", listener.local_addr().expect("local addr"))
+    };
+    let run_id = "c0ffee21-62c3-45fc-9459-c1ae60dcfe47";
+    start_report(
+        &fixture.reports(),
+        run_id,
+        "review",
+        "reviewers",
+        &[],
+        &BTreeMap::new(),
+        &[],
+    )
+    .expect("start the run's report");
+
+    let report = |fixture: &mut ReportFixture, id: &str| {
+        let mut command = fixture.command();
+        command.env("AH_API_BASE_URL", &dead);
+        command.args(["session", "report", id]);
+        let output = command.output().expect("run ah session report");
+        fixture.log.record(format!(
+            "ah session report {id} (dead server) -> {:?}\nstdout: {}\nstderr: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        ));
+        output
+    };
+
+    let resolved = stdout_of(&report(&mut fixture, "C0FFEE21"));
+    assert!(
+        resolved.starts_with(&format!("review {run_id}")),
+        "{resolved}"
+    );
+
+    let missing = report(&mut fixture, "ffffffff");
+    assert!(!missing.status.success());
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("no report for `ffffffff`"),
+        "stderr: {stderr}"
+    );
+
+    let mut command = fixture.command();
+    command.env("AH_API_BASE_URL", &dead);
+    command.args(["session", "show", "c0ffee21"]);
+    let shown = command.output().expect("run ah session show");
+    let stderr = String::from_utf8_lossy(&shown.stderr);
+    fixture.log.record(format!("ah session show c0ffee21 (dead server): {stderr}"));
+    assert!(!shown.status.success());
+    assert!(
+        !stderr.contains("prefix") && !stderr.contains(run_id),
+        "the command must fail on its own request for the id as given: {stderr}"
     );
 }
