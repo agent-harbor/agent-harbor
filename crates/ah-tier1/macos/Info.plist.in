@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Copyright 2026 Schelling Point Labs Inc
+     SPDX-License-Identifier: AGPL-3.0-only
+
+     Agent Harbor Background Process.app: the resident Tier-1 launcher (ah-tier1),
+     embedded in Agent Harbor.app/Contents/Library/LoginItems. Its own bundle
+     gives it a notification identity, a microphone prompt of its own, and no
+     Dock icon (specs/Auto-Daemonization.md, "Tier 1"). Assembled by
+     make-app-bundle.sh; @VERSION@ is substituted there. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>Agent Harbor Background Process</string>
+	<key>CFBundleExecutable</key>
+	<string>ah-tier1</string>
+	<key>CFBundleIconFile</key>
+	<string>icon</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.agentharbor.AgentHarbor.BackgroundProcess</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Agent Harbor Background Process</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>12.0</string>
+	<!-- A menu-bar agent: no Dock icon, app switcher entry, or app menu. -->
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Agent Harbor listens while you hold the talk shortcut, to dictate prompts.</string>
+</dict>
+</plist>

@@ -3592,6 +3592,28 @@ webui-screenshot-stories *args:
 slint-tier1-screenshot-stories output="target/visual-captures/slint-tier1":
     ./scripts/capture-slint-tier1-visuals.sh "{{output}}"
 
+# Build "Agent Harbor Background Process.app" (Tier 1 in its macOS app bundle, ad hoc
+# signed) for development: notifications and the microphone prompt need the
+# bundle identity. Releases assemble it in electron-app/build-resources/afterPack.cjs.
+# Output: target/tier1-app/<profile>/Agent Harbor Background Process.app
+tier1-app profile="debug":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ "$(uname)" != Darwin ]]; then echo "tier1-app is macOS-only" >&2; exit 1; fi
+    flag=()
+    if [[ "{{profile}}" == release ]]; then flag=(--release); fi
+    cargo build "${flag[@]}" --package ah-tier1
+    meta=$(cargo metadata --format-version 1 --no-deps)
+    target_dir=$(jq -r .target_directory <<<"$meta")
+    version=$(jq -r '.packages[] | select(.name == "ah-tier1") | .version' <<<"$meta")
+    app=$(crates/ah-tier1/macos/make-app-bundle.sh "$target_dir/{{profile}}/ah-tier1" \
+      "target/tier1-app/{{profile}}" "$version" electron-app/assets/icon.icns)
+    # No hardened runtime: its library validation rejects the Nix-store
+    # dylibs a development build links (release builds are portable).
+    codesign --force --sign - \
+      --entitlements crates/ah-tier1/macos/entitlements.plist "$app"
+    echo "$app"
+
 # Build Storybook as a static site for deployment preview
 # Output: webui/app/storybook-static/
 webui-storybook-build: webui-build-libs

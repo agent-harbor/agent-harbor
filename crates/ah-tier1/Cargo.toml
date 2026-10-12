@@ -78,6 +78,13 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(feature, values("cargo-clippy"))',
 ] }
 
+# Feedback-request notifications elsewhere: the freedesktop D-Bus service on
+# Linux (zbus on the tokio runtime ashpd already uses), WinRT toasts on Windows.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify-rust = { version = "4.18", default-features = false, features = [
+  "z-with-tokio",
+] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # ashpd (the XDG desktop-portal client, D-Bus based) only builds on Linux; its
 # sole user `run_linux_global_shortcuts_portal` is already gated behind
@@ -91,5 +98,11 @@ libc = { workspace = true }
 x11rb = { workspace = true, features = ["xtest"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# Feedback-request notifications through UNUserNotificationCenter, under the
+# Agent Harbor Launcher.app bundle Tier 1 ships in (src/notifications.rs).
+block2 = "0.6"
 objc = "0.2"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-user-notifications = "0.3"
 raw-window-handle = { workspace = true }

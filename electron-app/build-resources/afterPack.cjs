@@ -55,6 +55,10 @@ exports.default = async function afterPack(context) {
   // pass so the rpath we add is covered by the final signature.
   await fixupOnnxRuntimeDylibs(appPath);
 
+  // Tier 1 runs from its own app bundle inside this one; see
+  // assembleTier1BackgroundApp. Independent of the FSKit extension below.
+  assembleTier1BackgroundApp(appPath, context.packager.appInfo.version);
+
   const extensionPath = path.join(
     appPath,
     'Contents',
@@ -290,6 +294,66 @@ async function fixupOnnxRuntimeDylibs(appPath) {
   );
   console.log('  Verifying ONNX Runtime dylib closure is resolvable...');
   execFileSync(verifyScript, [ahBin], { stdio: 'inherit' });
+}
+
+/**
+ * Move the resident Tier-1 launcher (`ah-tier1`, staged by extraResources at
+ * Contents/Resources/cli) into its own bundle,
+ * Contents/Library/LoginItems/Agent Harbor Background Process.app, and sign it.
+ *
+ * The bundle gives Tier 1 a notification identity (UNUserNotificationCenter
+ * refuses unbundled processes), its own microphone prompt for hold-to-talk,
+ * and no Dock icon (LSUIElement). It is signed here with its own entitlements
+ * (crates/ah-tier1/macos/entitlements.plist) and excluded from
+ * electron-builder's pass by signIgnore, like the FSKit extension; the host
+ * signature then seals it. See specs/Auto-Daemonization.md § "Tier 1".
+ */
+function assembleTier1BackgroundApp(appPath, version) {
+  const staged = path.join(appPath, 'Contents', 'Resources', 'cli', 'ah-tier1');
+  if (!fs.existsSync(staged)) {
+    console.log('  No ah-tier1 in the bundle, skipping Agent Harbor Background Process.app');
+    return;
+  }
+  const projectRoot = path.resolve(__dirname, '..', '..');
+  const tier1Dir = path.join(projectRoot, 'crates', 'ah-tier1', 'macos');
+  const loginItems = path.join(appPath, 'Contents', 'Library', 'LoginItems');
+  fs.mkdirSync(loginItems, { recursive: true });
+  execFileSync(
+    path.join(tier1Dir, 'make-app-bundle.sh'),
+    [staged, loginItems, version, path.join(__dirname, '..', 'assets', 'icon.icns')],
+    { stdio: 'inherit' },
+  );
+  fs.rmSync(staged);
+  const bundleApp = path.join(loginItems, 'Agent Harbor Background Process.app');
+
+  if (process.env.SKIP_CODESIGN === '1') {
+    console.log('  SKIP_CODESIGN=1, skipping Agent Harbor Background Process.app signing');
+    return;
+  }
+  const keychain = process.env.CODESIGN_KEYCHAIN || '';
+  configureKeychain(keychain);
+  const identity = discoverSigningIdentity(keychain);
+  if (!identity) {
+    // electron-builder leaves the host unsigned too in this case.
+    console.log('  No signing identity, leaving Agent Harbor Background Process.app unsigned');
+    return;
+  }
+  console.log('  Signing Agent Harbor Background Process.app...');
+  execFileSync(
+    'codesign',
+    codesignArgs(identity, keychain, [
+      '--entitlements',
+      path.join(tier1Dir, 'entitlements.plist'),
+      '--options',
+      'runtime',
+      '--timestamp',
+      bundleApp,
+    ]),
+    { stdio: 'inherit' },
+  );
+  execFileSync('codesign', ['--verify', '--deep', '--strict', bundleApp], {
+    stdio: 'inherit',
+  });
 }
 
 function configureKeychain(keychain) {

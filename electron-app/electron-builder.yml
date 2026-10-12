@@ -66,6 +66,8 @@ mac:
   # preventing macOS from activating it. The extension is signed in afterPack.cjs.
   signIgnore:
     - "AgentHarborFSKitExtension\\.appex"
+    # Tier 1's own bundle, signed with its entitlements in afterPack.cjs.
+    - "Agent Harbor Background Process\\.app"
   # Declare embedded FSKit extension so macOS can discover it
   extendInfo:
     NSSystemExtensionUsageDescription: 'Agent Harbor uses a filesystem extension to provide snapshot-based isolated workspaces'
@@ -95,7 +97,8 @@ mac:
       filter:
         - '**/*'
     # Resident Tier-1 launcher: owns the tray icon and launcher hotkeys;
-    # the app starts it (src/main/tier1-launcher.ts).
+    # the app starts it (src/main/tier1-launcher.ts). afterPack.cjs moves it
+    # into Contents/Library/LoginItems/Agent Harbor Background Process.app.
     - from: ../target/aarch64-apple-darwin/release/ah-tier1
       to: cli/ah-tier1
       filter:

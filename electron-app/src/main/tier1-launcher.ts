@@ -23,12 +23,26 @@ type Logger = Pick<Console, 'log' | 'warn' | 'error'>;
 /**
  * Resolve the `ah-tier1` binary.
  *
- * Packaged apps ship it next to `ah` in `resources/cli/`. During development
+ * Packaged apps ship it next to `ah` in `resources/cli/`, except on macOS,
+ * where it runs from its own bundle, `Contents/Library/LoginItems/Agent Harbor
+ * Launcher.app` (build-resources/afterPack.cjs). During development
  * `AH_TIER1_BIN` overrides, then the cargo target directory is searched.
  */
 export function getTier1BinaryPath(): string | null {
   const binaryName = process.platform === 'win32' ? 'ah-tier1.exe' : 'ah-tier1';
   if (app.isPackaged) {
+    if (process.platform === 'darwin') {
+      return join(
+        process.resourcesPath,
+        '..',
+        'Library',
+        'LoginItems',
+        'Agent Harbor Background Process.app',
+        'Contents',
+        'MacOS',
+        binaryName,
+      );
+    }
     return join(process.resourcesPath, 'cli', binaryName);
   }
   if (process.env.AH_TIER1_BIN) {

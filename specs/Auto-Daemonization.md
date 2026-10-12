@@ -1098,6 +1098,19 @@ A minimal long-lived process whose only jobs are:
 - Have no Dock or taskbar presence: on macOS Tier 1 runs as an
   accessory app (no Dock icon, app switcher entry, or app menu); the
   tray icon is its only indicator.
+- On macOS, ship as its own app bundle inside the GUI's:
+  `Agent Harbor.app/Contents/Library/LoginItems/Agent Harbor Background Process.app`
+  (bundle id `com.agentharbor.AgentHarbor.BackgroundProcess`, a UI
+  element app with no Dock icon). The bundle is Tier 1's identity for
+  notifications (UNUserNotificationCenter only serves bundled
+  processes) and for the microphone permission hold-to-talk needs, and
+  it is signed with its own entitlements (`crates/ah-tier1/macos/`;
+  assembled by the packager's `afterPack` hook, or `just tier1-app` for
+  development). A bare development binary runs without notifications.
+  The name is what users read in permission prompts, System Settings →
+  Notifications and Login Items; it follows macOS's own "background
+  item" wording rather than naming the launcher window, so a
+  notification from it does not look like it came from a launcher.
 - Render the _fast task-entry UI_ described below when the shortcut
   fires.
 - Spawn the full daemon (per _On-demand spawn_ above) when the user

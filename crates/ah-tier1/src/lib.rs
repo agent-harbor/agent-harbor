@@ -42,6 +42,7 @@ mod animation;
 mod audio;
 pub mod autostart;
 mod mentions;
+mod notifications;
 pub mod tray;
 pub mod tray_activity;
 pub mod tray_feedback;
@@ -230,6 +231,9 @@ pub enum Tier1Mode {
     /// Show the real launcher window with one visual-review scenario applied
     /// and keep it on screen, for checking it on the actual desktop.
     Preview { scenario: String },
+    /// Post a sample feedback-request notification through the real
+    /// notification path; clicking it opens `link`. Runs until quit.
+    PreviewNotification { link: String },
     /// Render every tray activity state into one PNG sprite sheet.
     CaptureTrayGallery { output: PathBuf },
     /// Install per-user login autostart for this Tier-1 binary.
@@ -555,6 +559,13 @@ impl Tier1Config {
                 config.set_mode(Tier1Mode::CaptureTrayGallery {
                     output: PathBuf::from(value),
                 })?;
+            } else if arg == "--preview-notification" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--preview-notification requires a link"))?
+                    .into_string()
+                    .map_err(|_| anyhow!("--preview-notification value must be valid UTF-8"))?;
+                config.set_mode(Tier1Mode::PreviewNotification { link: value })?;
             } else if arg == "--preview" {
                 let value = args
                     .next()
@@ -2051,6 +2062,7 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::MeasureTtfp { cycles, timeout } => measure_ttfp(config, cycles, timeout),
         Tier1Mode::CaptureVisuals { output_dir } => capture_visuals(output_dir),
         Tier1Mode::Preview { scenario } => preview_scenario(&scenario),
+        Tier1Mode::PreviewNotification { link } => preview_notification(link),
         Tier1Mode::CaptureTrayGallery { output } => capture_tray_gallery(&output),
         Tier1Mode::Install { binary_path } => {
             record_full_app_binary();
@@ -2184,13 +2196,17 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     let _activity_feed =
         activity_feed::spawn_activity_feed(tier1_daemon_pid_file_path(), tray_update_tx.clone())
             .context("failed to start the tray activity feed")?;
+    notifications::install(open_clicked_link);
     // Feedback requests delivered to the tray channel: listed in the menu and
     // announced with a notification.
     let _feedback_feed =
         activity_feed::spawn_feedback_feed(tier1_daemon_pid_file_path(), tray_update_tx, |entry| {
-            let notification =
-                tray_feedback::feedback_notification(entry, "Open it from the tray.");
-            post_notification(&notification.title, &notification.body);
+            let notification = tray_feedback::feedback_notification(entry, "Click to open it.");
+            notifications::post(
+                &notification.title,
+                &notification.body,
+                Some(entry.link.clone()),
+            );
         })
         .context("failed to start the tray feedback feed")?;
 
@@ -2474,6 +2490,30 @@ fn preview_scenario(slug: &str) -> anyhow::Result<()> {
                 let _ = slint::quit_event_loop();
             }
         }
+    });
+    slint::run_event_loop_until_quit().context("Slint event loop failed")?;
+    drop(controller);
+    Ok(())
+}
+
+fn preview_notification(link: String) -> anyhow::Result<()> {
+    select_resident_launcher_backend()?;
+    // macOS delivers notification clicks through the main run loop, which the
+    // Slint event loop drives.
+    let controller = LauncherController::new()?;
+    notifications::install(open_clicked_link);
+    slint::Timer::single_shot(Duration::from_millis(300), move || {
+        let entry = tray_feedback::FeedbackEntry {
+            feedback_id: "preview".to_owned(),
+            question: "Should the migration keep the old column?".to_owned(),
+            link: link.clone(),
+            missing: vec!["the diff view".to_owned()],
+            live: true,
+            derived_mockup: false,
+        };
+        let notification = tray_feedback::feedback_notification(&entry, "Click to open it.");
+        notifications::post(&notification.title, &notification.body, Some(link));
+        write_diagnostic(format_args!("ah-tier1 preview: notification posted"));
     });
     slint::run_event_loop_until_quit().context("Slint event loop failed")?;
     drop(controller);
@@ -2882,10 +2922,6 @@ fn apply_launcher_action(
     }
 }
 
-/// Bundle identifier of the Electron app (electron-app/electron-builder.yml).
-#[cfg(target_os = "macos")]
-const FULL_APP_BUNDLE_ID: &str = "com.agentharbor.AgentHarbor";
-
 /// Open a feedback request: in the Agent Harbor app when one is installed to
 /// handle `agent-harbor://` links (it serves the request in full,
 /// specs/Communication-Channels.md "Tray Channel"), otherwise on the WebUI
@@ -2970,46 +3006,50 @@ fn app_handles_url(url: &str) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// Show an OS notification for a newly announced feedback request.
-// TODO(tray-notifications): post through the platform notification center
-// (UNUserNotificationCenter on macOS needs the app bundle Tier 1 ships in;
-// a toast on Windows) instead of these command-line fallbacks.
-fn post_notification(title: &str, body: &str) {
-    #[cfg(target_os = "macos")]
-    let result = {
-        let quote = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
-        Command::new("osascript")
-            .arg("-e")
-            .arg(format!(
-                "display notification \"{}\" with title \"{}\"",
-                quote(body),
-                quote(title)
-            ))
-            .spawn()
-            .map(|_| ())
-    };
-    #[cfg(target_os = "linux")]
-    let result = Command::new("notify-send").arg(title).arg(body).spawn().map(|_| ());
-    #[cfg(windows)]
-    let result: std::io::Result<()> = {
-        let _ = (title, body);
-        Ok(())
-    };
-    if let Err(err) = result {
-        write_diagnostic(format_args!(
-            "ah-tier1 could not post a notification: {err}"
-        ));
+/// The app's identity, shared with Tier 1's notifications: its bundle id on
+/// macOS and its AppUserModelID on Windows (electron-builder `appId`).
+#[cfg(any(target_os = "macos", windows))]
+const FULL_APP_ID: &str = "com.agentharbor.AgentHarbor";
+
+fn open_clicked_link(link: &str) {
+    if let Err(err) = open_link(link) {
+        write_diagnostic(format_args!("ah-tier1 could not open {link}: {err:#}"));
     }
+}
+
+/// The Agent Harbor app that ships this process:
+/// `Agent Harbor.app/Contents/Library/LoginItems/`
+/// `Agent Harbor Background Process.app/Contents/MacOS/ah-tier1`.
+#[cfg(target_os = "macos")]
+fn enclosing_full_app() -> Option<PathBuf> {
+    enclosing_full_app_of(&env::current_exe().ok()?)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn enclosing_full_app_of(exe: &std::path::Path) -> Option<PathBuf> {
+    let launcher_app = exe.parent()?.parent()?.parent()?;
+    let login_items = launcher_app.parent()?;
+    let library = login_items.parent()?;
+    let full_app = library.parent()?.parent()?;
+    let shape_matches = launcher_app.extension().is_some_and(|ext| ext == "app")
+        && login_items.file_name().is_some_and(|name| name == "LoginItems")
+        && library.file_name().is_some_and(|name| name == "Library")
+        && full_app.extension().is_some_and(|ext| ext == "app");
+    shape_matches.then(|| full_app.to_path_buf())
 }
 
 /// Open (or bring forward) the full Agent Harbor app.
 fn open_full_app() -> anyhow::Result<()> {
     #[cfg(target_os = "macos")]
     {
-        Command::new("open")
-            .args(["-b", FULL_APP_BUNDLE_ID])
-            .spawn()
-            .context("failed to open the Agent Harbor app")?;
+        // The copy this launcher shipped in, else whichever copy Launch
+        // Services knows.
+        let mut command = Command::new("open");
+        match enclosing_full_app() {
+            Some(app) => command.arg(app),
+            None => command.args(["-b", FULL_APP_ID]),
+        };
+        command.spawn().context("failed to open the Agent Harbor app")?;
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
@@ -5144,6 +5184,29 @@ mod tests {
         // An uninstalled app is forgotten rather than launched.
         std::fs::remove_file(&app).expect("uninstall");
         assert_eq!(read_full_app_record(&record), None);
+    }
+
+    #[test]
+    fn finds_the_app_bundle_that_ships_the_launcher() {
+        let exe = std::path::Path::new(
+            "/Applications/Agent Harbor.app/Contents/Library/LoginItems/\
+             Agent Harbor Background Process.app/Contents/MacOS/ah-tier1",
+        );
+        assert_eq!(
+            enclosing_full_app_of(exe),
+            Some(PathBuf::from("/Applications/Agent Harbor.app"))
+        );
+        for elsewhere in [
+            "/Users/me/target/debug/ah-tier1",
+            "/Applications/Agent Harbor.app/Contents/Resources/cli/ah-tier1",
+            "/tmp/Agent Harbor Background Process.app/Contents/MacOS/ah-tier1",
+        ] {
+            assert_eq!(
+                enclosing_full_app_of(std::path::Path::new(elsewhere)),
+                None,
+                "{elsewhere}"
+            );
+        }
     }
 
     #[test]
