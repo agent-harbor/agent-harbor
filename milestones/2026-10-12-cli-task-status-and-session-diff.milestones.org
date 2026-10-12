@@ -404,3 +404,31 @@
     #+begin_src sh
     AH_HOME=$(mktemp -d /tmp/ah-review-two-clippy.XXXXXX) ./scripts/nix-env.sh -c 'env -u NIX_BUILD_TOP CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --locked -p ah-local-db -p ah-rest-server --lib --tests --no-deps -- -D warnings'
     #+end_src
+
+*** Second Re-review Commit and Hook Results
+    Implementation commit: =f19e15f91= (=fix(session): secure and retain complete
+    Git inspection endpoints=), branch =fix/session-diff-review-two=.
+    All 29 focused tests, the separately run recorder teardown test, and explicit
+    Clippy above measured the exact Rust source committed in =f19e15f91=.
+    The subsequent evidence commit changes only this milestone.
+
+    With a fresh temporary AH_HOME and =CARGO_PROFILE_DEV_DEBUG=0
+    =CARGO_INCREMENTAL=0=, =./scripts/nix-env.sh -c 'prek run'= passed all
+    applicable staged-file hooks (exit 0), and =nix develop --command git commit
+    -F /tmp/ah-review-two-commit.txt= passed them again. Logs:
+    /tmp/ah-review-two-hooks-final.log and /tmp/ah-review-two-commit.log.
+    The first preflight detected this documentation being edited during its
+    run; the stable rerun passed. Milestone lint reports zero errors and warns
+    about the existing title convention and narrative subsection headings.
+    No Rust formatter changes were needed after the successful test run.
+
+    Shared-function edits are confined to the session store's insert/delete and
+    terminal publication paths, the recorder publication helper, and the files/
+    diff error mapping. Three new tests under the HTTP integration target need
+    explicit PR CI wiring. The library regressions run in library-only CI.
+    No issue file corresponded to these inline review findings. The existing
+    overlapping in-place attribution issue remains open; its assertions and
+    milestone status were not weakened. The unrelated Glossary lint errors and
+    missing GitHub fetch credentials remain environmental/repository exceptions.
+    Both commits are local; no push was performed. All builds, tests and hooks
+    ran in the foreground, with temporary AH_HOME values.
