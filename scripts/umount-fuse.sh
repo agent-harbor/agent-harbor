@@ -5,6 +5,9 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/lib/fuse-host-processes.sh
 source "$SCRIPT_DIR/lib/fuse-host-processes.sh"
+# Unmounting needs the setuid fusermount3 for the same reason mounting does.
+# shellcheck source=scripts/lib/suid-wrappers-path.sh
+source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
 
 mountpoint="$1"
 
