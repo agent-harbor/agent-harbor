@@ -1900,7 +1900,12 @@ jobs:
       && needs.build-electron-linux-x64.result == 'success'
       && needs.verify-electron-linux.result == 'success' }}
     runs-on: [self-hosted, linux, x64]
-    timeout-minutes: 60
+    # 120, not 60: the v0.6.8 release run (38148718163, attempt 2) spent 33
+    # minutes downloading the Linux packages artifact on a slow runner and 10
+    # setting up Nix, so the APT/YUM installation checks (which install
+    # packages inside containers) and the R2 upload never ran; publish depends
+    # on this job, so the release could not publish.
+    timeout-minutes: 120
 
     steps:
       - uses: actions/checkout@v5
