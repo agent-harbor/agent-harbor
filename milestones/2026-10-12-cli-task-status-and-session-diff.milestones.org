@@ -257,3 +257,19 @@
     the focused corrected-fixture command above. Log: /tmp/ah-review-restored.log.
     The restored run includes all four mutation-sensitive tests, plus metadata
     loss, live cache/state cleanup, clean filters, and recorder failure paths.
+
+*** Follow-up Commit and Hook Results
+    Implementation commit: =d657a60ea= (fix(sessions): isolate capture failures
+    and unify terminal updates). All follow-up tests and mutation results above
+    apply to its Rust source tree; SHA-256 verification confirmed restoration
+    before commit. This follow-up leaves M1 in progress and the overlap issue open.
+
+    All applicable changed-file hooks passed, including the built =ah lint=
+    milestone validator (exit 0). Log: /tmp/ah-review-hooks-final.log.
+    #+begin_src sh
+    ./scripts/nix-env.sh -c 'export AH_HOME=$(mktemp -d /tmp/ah-review-hooks-final.XXXXXX); export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0; prek run --files crates/ah-cli/src/run_sessions.rs crates/ah-local-db/src/models.rs crates/ah-rest-server/src/executor.rs crates/ah-rest-server/src/models.rs crates/ah-rest-server/src/session_git.rs specs/CLI/session.md issues/2026-10-12-overlapping-in-place-session-attribution.org milestones/2026-10-12-cli-task-status-and-session-diff.milestones.org'
+    #+end_src
+    =git diff --check= passed. The commit's own pre-commit hooks also passed.
+    The Clippy hook skips under NIX_BUILD_TOP; the explicit Clippy success
+    above is the actual lint evidence. Built ah invocations used temporary
+    AH_HOME directories. No remote push was performed.
