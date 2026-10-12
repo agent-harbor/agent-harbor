@@ -103,6 +103,12 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah session report",
         argv: &["session", "report"],
     },
+    // EP14: the cost and cache report. Pinned so its documented options (the
+    // price table and the credentials registry) are the ones it accepts.
+    DocumentedCommand {
+        heading: "ah session cost",
+        argv: &["session", "cost"],
+    },
     DocumentedCommand {
         heading: "ah server autostart / ah server remote-tasks",
         argv: &["server", "autostart"],

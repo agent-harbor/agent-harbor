@@ -531,6 +531,31 @@ impl<'a> TaskStore<'a> {
         Ok(updated)
     }
 
+    /// Settle only the status observed by the reconciler. An intervening
+    /// operator/driver transition wins over this stale computation.
+    pub async fn compare_and_set_status(
+        &self,
+        id: &TaskId,
+        expected: &str,
+        status: &str,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status = ?",
+        );
+        let result = sqlx::query(&sql)
+            .bind(status)
+            .bind(chrono::Utc::now().to_rfc3339())
+            .bind(&id.0)
+            .bind(self.tenant.org_id().as_str())
+            .bind(expected)
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// List tasks with optional filtering.
     ///
     /// Only returns tasks belonging to the current tenant.
@@ -1384,6 +1409,42 @@ pub struct SessionStore {
     team: Option<crate::tenant::TeamId>,
 }
 
+#[async_trait::async_trait]
+impl crate::session_git_state::Store for SessionStore {
+    async fn inspection_load(&self, session_id: &str) -> anyhow::Result<Option<String>> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut tx = self.begin_operation().await?;
+            let sql = portable_conn(
+                tx.as_mut(),
+                "SELECT git_inspection FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+            );
+            let row = sqlx::query(&sql)
+                .bind(session_id)
+                .bind(self.tenant.org_id().as_str())
+                .fetch_optional(tx.as_mut())
+                .await?;
+            let value = row.map(|row| row.try_get::<Option<String>, _>(0)).transpose()?.flatten();
+            tx.commit().await?;
+            Ok(value)
+        })
+        .await?
+    }
+    async fn inspection_cas(
+        &self,
+        session_id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut tx = self.begin_operation().await?;
+            let sql = portable_conn(tx.as_mut(), "UPDATE sessions SET git_inspection = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND (git_inspection = ? OR (git_inspection IS NULL AND CAST(? AS TEXT) IS NULL))");
+            let result = sqlx::query(&sql).bind(value).bind(session_id).bind(self.tenant.org_id().as_str()).bind(expected).bind(expected).execute(tx.as_mut()).await?;
+            tx.commit().await?;
+            Ok(result.rows_affected() == 1)
+        }).await?
+    }
+}
+
 /// Database-native filters for the bounded session-list monitoring path.
 ///
 /// The REST contract owns pagination, while this type keeps the persistence
@@ -1903,6 +1964,38 @@ impl SessionStore {
         })
     }
 
+    /// Publish a terminal outcome without overwriting other session fields or
+    /// an outcome already published by another lifecycle owner.
+    pub async fn publish_terminal_status(
+        &self,
+        session_id: &str,
+        status: &str,
+        ended_at: &str,
+    ) -> crate::Result<bool> {
+        if !matches!(
+            status,
+            "completed" | "failed" | "cancelled" | "stopped" | "finished" | "reclaimed"
+        ) {
+            return Err(crate::Error::generic(
+                "terminal publication requires terminal status",
+            ));
+        }
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET status = ?, ended_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'stopped', 'finished', 'reclaimed')",
+        );
+        let result = sqlx::query(&sql)
+            .bind(status)
+            .bind(ended_at)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     pub async fn update_status(
         &self,
         session_id: &str,
@@ -2053,6 +2146,12 @@ impl SessionStore {
     ///
     /// Only deletes the session if it belongs to the current tenant.
     pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
+        use crate::session_git_state::Store;
+        let removed = self.get(session_id).await?;
+        let inspection = self
+            .inspection_load(session_id)
+            .await
+            .map_err(|e| crate::Error::generic(e.to_string()))?;
         let mut tx = self.begin_operation().await?;
         let sql = portable_conn(
             tx.as_mut(),
@@ -2064,6 +2163,20 @@ impl SessionStore {
             .execute(tx.as_mut())
             .await?;
         tx.commit().await?;
+        if let Some(workspace) = removed.and_then(|row| row.workspace_path) {
+            let id = session_id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::session_git_state::cleanup_legacy(std::path::Path::new(&workspace), &id)
+            })
+            .await
+            .map_err(|error| crate::Error::generic(error.to_string()))?
+            .map_err(|error| crate::Error::generic(error.to_string()))?;
+        }
+        if let Some(value) = inspection {
+            crate::session_git_state::remove_refs(value)
+                .await
+                .map_err(|e| crate::Error::generic(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -6240,6 +6353,21 @@ mod tests {
             })
             .await
             .expect("Failed to insert test task");
+    }
+
+    #[tokio::test]
+    async fn task_status_compare_and_set_preserves_intervening_terminal_status() {
+        let mut log = TestLog::new("task-status-compare-and-set");
+        let db = Database::open_in_memory().await.unwrap();
+        insert_test_task(&db, "cas").await;
+        let tenant = TenantContext::default();
+        let store = TaskStore::new(db.pool(), &tenant);
+        let id = TaskId("cas".into());
+        let observed = store.get(&id).await.unwrap().unwrap().status;
+        assert!(store.compare_and_set_status(&id, &observed, "failed").await.unwrap());
+        assert!(!store.compare_and_set_status(&id, &observed, "completed").await.unwrap());
+        assert_eq!(store.get(&id).await.unwrap().unwrap().status, "failed");
+        log.record("stale terminal reconciliation did not overwrite operator outcome");
     }
 
     #[tokio::test]

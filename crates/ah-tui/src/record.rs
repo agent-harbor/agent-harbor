@@ -1461,6 +1461,7 @@ fn llm_request_events_from_capture_artifacts(out_dir: &Path) -> Result<Vec<Sessi
         .with_context(|| format!("read request-capture log {}", captures_path.display()))?;
     let plaintext_dir = out_dir.join("plaintext");
     let mut events = Vec::new();
+    let mut encoder = capture_artifact_encoder(out_dir);
 
     for (idx, line) in captures.lines().enumerate() {
         let line = line.trim();
@@ -1474,7 +1475,9 @@ fn llm_request_events_from_capture_artifacts(out_dir: &Path) -> Result<Vec<Sessi
             .with_context(|| format!("read request body for capture {seq}"))?;
         let response_body = fs::read(plaintext_dir.join(format!("{seq}.response.body")))
             .with_context(|| format!("read response body for capture {seq}"))?;
-        if let Some(event) = session_event_from_capture(&capture, &request_body, &response_body) {
+        if let Some(event) =
+            session_event_from_capture(&capture, &request_body, &response_body, &mut encoder)
+        {
             events.push(event);
         }
     }
@@ -1490,6 +1493,7 @@ fn available_llm_request_events_from_capture_artifacts(
         .with_context(|| format!("read request-capture log {}", captures_path.display()))?;
     let plaintext_dir = out_dir.join("plaintext");
     let mut events = Vec::new();
+    let mut encoder = capture_artifact_encoder(out_dir);
 
     for (idx, line) in captures.lines().enumerate() {
         let line = line.trim();
@@ -1505,7 +1509,9 @@ fn available_llm_request_events_from_capture_artifacts(
         let Ok(response_body) = fs::read(plaintext_dir.join(format!("{seq}.response.body"))) else {
             continue;
         };
-        if let Some(event) = session_event_from_capture(&capture, &request_body, &response_body) {
+        if let Some(event) =
+            session_event_from_capture(&capture, &request_body, &response_body, &mut encoder)
+        {
             events.push(event);
         }
     }
@@ -1517,23 +1523,42 @@ fn session_event_from_capture(
     capture: &RequestCaptureRecord,
     request_body: &[u8],
     response_body: &[u8],
+    encoder: &mut ah_llm_cost::ObservationEncoder,
 ) -> Option<SessionEvent> {
     if capture.method.as_deref().is_some_and(|method| method != "POST") {
         return None;
     }
 
-    let data = llm_api_call_data_from_capture(capture, request_body, response_body)?;
-    Some(session_event_from_llm_api_call(data))
+    let data = llm_api_call_data_from_capture(capture, request_body, response_body, encoder)?;
+    Some(session_event_from_llm_api_call(data, None))
+}
+
+/// A fresh observation stream for one pass over a capture directory. The id
+/// is derived from the directory so re-reading the same artifacts numbers the
+/// same requests the same way.
+fn capture_artifact_encoder(out_dir: &Path) -> ah_llm_cost::ObservationEncoder {
+    ah_llm_cost::ObservationEncoder::new(format!("capture-artifacts:{}", out_dir.display()))
 }
 
 fn llm_api_call_data_from_capture(
     capture: &RequestCaptureRecord,
     request_body: &[u8],
     response_body: &[u8],
+    encoder: &mut ah_llm_cost::ObservationEncoder,
 ) -> Option<ah_core::expected_events_client::LlmApiCallData> {
     let request_json = serde_json::from_slice::<serde_json::Value>(request_body).ok();
     let response_json_values = response_json_values(response_body);
-    let usage = response_json_values.iter().find_map(response_usage_object).cloned();
+    // The shared normaliser (EP14): the path names the dialect, a streamed
+    // response's usage pieces are deep-merged.
+    let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
+    let usage = ah_llm_cost::response_usage(response_body);
+    let typed = usage.as_ref().map(|usage| {
+        ah_llm_cost::normalize_usage(
+            dialect,
+            usage,
+            ah_domain_types::TokenUsageSource::ProxyResponse,
+        )
+    });
     let model = request_json
         .as_ref()
         .and_then(|value| value.get("model"))
@@ -1546,30 +1571,23 @@ fn llm_api_call_data_from_capture(
         return None;
     }
     let has_tool_calls = response_json_values.iter().any(response_has_tool_calls);
+    let breakdown = typed.as_ref().map(ah_llm_cost::UsageBreakdown::from_usage).unwrap_or_default();
+    let cache_observation_json = request_json
+        .as_ref()
+        .and_then(|request| encoder.observe(dialect, &model, request))
+        .and_then(|observation| serde_json::to_vec(&observation).ok())
+        .unwrap_or_default();
 
     Some(ah_core::expected_events_client::LlmApiCallData {
-        session_id: capture.origin_host.as_bytes().to_vec(),
+        // The recorder stamps its own session on events it writes; this
+        // reconstruction knows only the provider host.
+        session_id: Vec::new(),
+        provider_host: capture.origin_host.as_bytes().to_vec(),
         model: model.into_bytes(),
         message_count,
         has_tool_calls,
-        input_tokens: usage
-            .as_ref()
-            .and_then(|usage| {
-                json_u64(
-                    usage,
-                    &["input_tokens", "prompt_tokens", "promptTokenCount"],
-                )
-            })
-            .unwrap_or(0),
-        output_tokens: usage
-            .as_ref()
-            .and_then(|usage| {
-                json_u64(
-                    usage,
-                    &["output_tokens", "completion_tokens", "candidatesTokenCount"],
-                )
-            })
-            .unwrap_or(0),
+        input_tokens: typed.as_ref().and_then(|usage| usage.input_tokens).unwrap_or(0),
+        output_tokens: typed.as_ref().and_then(|usage| usage.output_tokens).unwrap_or(0),
         raw_usage_json: usage.and_then(|usage| serde_json::to_vec(&usage).ok()).unwrap_or_default(),
         response_summary: response_json_values
             .iter()
@@ -1587,6 +1605,12 @@ fn llm_api_call_data_from_capture(
         // has no view of the proxy's active credential account, so it is left
         // unattributed here.
         serving_credential_account: Vec::new(),
+        task_id: Vec::new(),
+        cache_read_tokens: breakdown.cache_read,
+        cache_write_tokens: breakdown.cache_write(),
+        cache_write_5m_tokens: breakdown.cache_write_5m,
+        cache_write_1h_tokens: breakdown.cache_write_1h,
+        cache_observation_json,
     })
 }
 
@@ -1603,14 +1627,6 @@ fn response_json_values(response_body: &[u8]) -> Vec<serde_json::Value> {
         .filter(|data| !data.is_empty() && *data != "[DONE]")
         .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
         .collect()
-}
-
-fn response_usage_object(value: &serde_json::Value) -> Option<&serde_json::Value> {
-    value
-        .get("usage")
-        .or_else(|| value.get("usageMetadata"))
-        .or_else(|| value.get("message").and_then(|message| message.get("usage")))
-        .or_else(|| value.get("response").and_then(|response| response.get("usage")))
 }
 
 fn model_from_request_path(path: &str) -> Option<String> {
@@ -1745,47 +1761,6 @@ async fn wait_for_request_capture_artifact_events(
     }
 }
 
-fn json_u64(value: &serde_json::Value, keys: &[&str]) -> Option<u64> {
-    keys.iter().find_map(|key| value.get(*key).and_then(serde_json::Value::as_u64))
-}
-
-fn nested_json_u64(value: &serde_json::Value, path: &[&str]) -> Option<u64> {
-    let mut cursor = value;
-    for key in path {
-        cursor = cursor.get(*key)?;
-    }
-    cursor.as_u64()
-}
-
-fn append_modality_details(
-    usage: &mut ah_rest_api_contract::types::TokenUsage,
-    raw_usage: &serde_json::Value,
-    array_key: &str,
-    phase: ah_rest_api_contract::types::TokenUsagePhase,
-) {
-    let Some(details) = raw_usage.get(array_key).and_then(serde_json::Value::as_array) else {
-        return;
-    };
-
-    for detail in details {
-        let Some(modality) = detail.get("modality").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        let Some(tokens) = detail
-            .get("tokenCount")
-            .or_else(|| detail.get("tokens"))
-            .and_then(serde_json::Value::as_u64)
-        else {
-            continue;
-        };
-        usage.modality_details.push(ah_rest_api_contract::types::ModalityTokenUsage {
-            phase,
-            modality: modality.as_bytes().to_vec(),
-            tokens,
-        });
-    }
-}
-
 fn token_usage_from_llm_api_call(
     data: &ah_core::expected_events_client::LlmApiCallData,
 ) -> Option<ah_rest_api_contract::types::TokenUsage> {
@@ -1793,127 +1768,38 @@ fn token_usage_from_llm_api_call(
         return None;
     }
 
+    // The ONE usage normaliser (EP14). The capture already read the input and
+    // output counts in the dialect its request path names; the raw object
+    // fills every other typed field, cache reads and writes included.
     let raw_usage = (!data.raw_usage_json.is_empty())
         .then(|| serde_json::from_slice::<serde_json::Value>(&data.raw_usage_json).ok())
-        .flatten()
-        .map(|value| {
-            if let Some(usage) = value
-                .get("usage")
-                .or_else(|| value.get("usageMetadata"))
-                .or_else(|| value.get("message").and_then(|message| message.get("usage")))
-            {
-                usage.clone()
-            } else {
-                value
-            }
-        });
-    let mut usage = ah_rest_api_contract::types::TokenUsage {
-        source: ah_rest_api_contract::types::TokenUsageSource::ProxyResponse,
-        ..Default::default()
+        .flatten();
+    let mut usage = match raw_usage.as_ref() {
+        Some(raw) => ah_llm_cost::normalize_usage(
+            ah_llm_cost::UsageDialect::Unknown,
+            raw,
+            ah_domain_types::TokenUsageSource::ProxyResponse,
+        ),
+        None => ah_domain_types::TokenUsage {
+            source: ah_domain_types::TokenUsageSource::ProxyResponse,
+            ..Default::default()
+        },
     };
-
     if data.input_tokens > 0 {
         usage.input_tokens = Some(data.input_tokens);
     }
     if data.output_tokens > 0 {
         usage.output_tokens = Some(data.output_tokens);
     }
-
-    if let Some(raw_usage) = raw_usage.as_ref() {
-        usage.input_tokens = usage.input_tokens.or_else(|| {
-            json_u64(
-                raw_usage,
-                &["input_tokens", "prompt_tokens", "promptTokenCount"],
-            )
-        });
-        usage.output_tokens = usage.output_tokens.or_else(|| {
-            json_u64(
-                raw_usage,
-                &["output_tokens", "completion_tokens", "candidatesTokenCount"],
-            )
-        });
-        usage.total_tokens = json_u64(
-            raw_usage,
-            &["total_tokens", "totalTokens", "totalTokenCount"],
-        );
-        usage.input_cached_tokens = json_u64(raw_usage, &["input_cached_tokens"])
-            .or_else(|| nested_json_u64(raw_usage, &["prompt_tokens_details", "cached_tokens"]));
-        usage.cache_read_input_tokens = json_u64(raw_usage, &["cache_read_input_tokens"]);
-        usage.cache_creation_input_tokens = json_u64(raw_usage, &["cache_creation_input_tokens"]);
-        usage.cache_creation_ephemeral_5m_input_tokens =
-            nested_json_u64(raw_usage, &["cache_creation", "ephemeral_5m_input_tokens"]);
-        usage.cache_creation_ephemeral_1h_input_tokens =
-            nested_json_u64(raw_usage, &["cache_creation", "ephemeral_1h_input_tokens"]);
-        usage.cached_content_tokens = json_u64(raw_usage, &["cachedContentTokenCount"]);
-        usage.input_audio_tokens = json_u64(raw_usage, &["input_audio_tokens"])
-            .or_else(|| nested_json_u64(raw_usage, &["prompt_tokens_details", "audio_tokens"]));
-        usage.output_audio_tokens = json_u64(raw_usage, &["output_audio_tokens"])
-            .or_else(|| nested_json_u64(raw_usage, &["completion_tokens_details", "audio_tokens"]));
-        usage.output_reasoning_tokens =
-            json_u64(raw_usage, &["output_reasoning_tokens"]).or_else(|| {
-                nested_json_u64(
-                    raw_usage,
-                    &["completion_tokens_details", "reasoning_tokens"],
-                )
-            });
-        usage.output_thoughts_tokens =
-            json_u64(raw_usage, &["output_thoughts_tokens", "thoughtsTokenCount"]);
-        usage.accepted_prediction_tokens = json_u64(raw_usage, &["accepted_prediction_tokens"])
-            .or_else(|| {
-                nested_json_u64(
-                    raw_usage,
-                    &["completion_tokens_details", "accepted_prediction_tokens"],
-                )
-            });
-        usage.rejected_prediction_tokens = json_u64(raw_usage, &["rejected_prediction_tokens"])
-            .or_else(|| {
-                nested_json_u64(
-                    raw_usage,
-                    &["completion_tokens_details", "rejected_prediction_tokens"],
-                )
-            });
-        usage.tool_use_prompt_tokens = json_u64(
-            raw_usage,
-            &["tool_use_prompt_tokens", "toolUsePromptTokenCount"],
-        );
-        usage.server_web_search_requests = json_u64(raw_usage, &["server_web_search_requests"])
-            .or_else(|| nested_json_u64(raw_usage, &["server_tool_use", "web_search_requests"]));
-
-        append_modality_details(
-            &mut usage,
-            raw_usage,
-            "promptTokensDetails",
-            ah_rest_api_contract::types::TokenUsagePhase::Input,
-        );
-        append_modality_details(
-            &mut usage,
-            raw_usage,
-            "cacheTokensDetails",
-            ah_rest_api_contract::types::TokenUsagePhase::Cache,
-        );
-        append_modality_details(
-            &mut usage,
-            raw_usage,
-            "candidatesTokensDetails",
-            ah_rest_api_contract::types::TokenUsagePhase::Output,
-        );
-        append_modality_details(
-            &mut usage,
-            raw_usage,
-            "toolUsePromptTokensDetails",
-            ah_rest_api_contract::types::TokenUsagePhase::ToolInput,
-        );
-    }
-
     if usage.total_tokens.is_none() {
         if let (Some(input), Some(output)) = (usage.input_tokens, usage.output_tokens) {
             usage.total_tokens = Some(input.saturating_add(output));
         }
     }
-    if !data.raw_usage_json.is_empty() {
-        usage.raw_provider_usage_json = Some(data.raw_usage_json.clone());
-    }
-
+    let mut usage = ah_rest_api_contract::types::TokenUsage::from(&usage);
+    // Keep the provider's bytes verbatim rather than a re-serialisation.
+    usage.raw_provider_usage_json =
+        (!data.raw_usage_json.is_empty()).then(|| data.raw_usage_json.clone());
     Some(usage)
 }
 
@@ -2024,24 +1910,46 @@ fn session_event_from_shielding(
     })
 }
 
+/// The AHR `LlmRequest` for one captured LLM API call.
+///
+/// `recorder_session_id` is the session this recorder is recording. EP14
+/// attribution: a capture launched for a named session carries it already; one
+/// that was not (an older proxy, or the capture-artifact fallback) is stamped
+/// with the recorder's own, because every request this recorder receives was
+/// made by the process tree it records.
 fn session_event_from_llm_api_call(
     data: ah_core::expected_events_client::LlmApiCallData,
+    recorder_session_id: Option<&str>,
 ) -> SessionEvent {
     let usage = token_usage_from_llm_api_call(&data);
+    let non_empty = |bytes: &[u8]| (!bytes.is_empty()).then(|| bytes.to_vec());
+    let session_id = non_empty(&data.session_id)
+        .or_else(|| recorder_session_id.map(|id| id.as_bytes().to_vec()));
+    // Tied to the conversation when the capture attributed it to anything at
+    // all; before EP14 the session field always held the provider host, so a
+    // capture with a host and no session keeps reading as tied.
+    let is_session_tied = session_id.is_some() || !data.provider_host.is_empty();
     SessionEvent::LlmRequest(ah_rest_api_contract::types::SessionLlmRequestEvent {
         model: data.model,
         message_count: data.message_count,
         response_summary: data.response_summary,
         has_tool_calls: data.has_tool_calls,
-        usage,
+        usage: usage.map(std::sync::Arc::new),
         // Carry the per-request serving credentials account through to the
         // captured event so the platform-analytics layer can attribute the
         // served tokens (and equivalent API-rate cost) to the account. Empty →
         // None (unattributed).
-        serving_credential_account: (!data.serving_credential_account.is_empty())
-            .then(|| data.serving_credential_account.clone()),
-        is_session_tied: !data.session_id.is_empty(),
+        serving_credential_account: non_empty(&data.serving_credential_account),
+        is_session_tied,
         timestamp: data.received_at_ns / 1_000_000_000,
+        capture: Some(std::sync::Arc::new(
+            ah_rest_api_contract::types::SessionLlmRequestCapture {
+                session_id,
+                task_id: non_empty(&data.task_id),
+                provider_host: non_empty(&data.provider_host),
+                cache_observation: non_empty(&data.cache_observation_json),
+            },
+        )),
     })
 }
 
@@ -2067,7 +1975,38 @@ mod request_capture_record_tests {
             credential_wait_ms: 25,
             rate_limit_wait_ms: 50,
             serving_credential_account: b"primary".to_vec(),
+            ..Default::default()
         }
+    }
+
+    /// EP14: a capture that names no session is attributed to the session the
+    /// recorder records, the provider host travels in its own field, and the
+    /// OpenAI Responses cache read and write counts reach typed fields.
+    #[test]
+    fn proxy_llm_call_is_attributed_to_the_recorded_session_with_typed_cache_fields() {
+        let mut data = llm_call(serde_json::json!({
+            "input_tokens": 1000,
+            "output_tokens": 3,
+            "input_tokens_details": {"cached_tokens": 600, "cache_write_tokens": 300}
+        }));
+        data.session_id = Vec::new();
+        data.provider_host = b"api.openai.com".to_vec();
+        data.task_id = b"task-7".to_vec();
+        let SessionEvent::LlmRequest(event) = session_event_from_llm_api_call(data, Some("rec-1"))
+        else {
+            panic!("expected an LlmRequest event");
+        };
+        let capture = event.capture.as_deref().expect("attributed");
+        assert_eq!(capture.session_id.as_deref(), Some(&b"rec-1"[..]));
+        assert_eq!(
+            capture.provider_host.as_deref(),
+            Some(&b"api.openai.com"[..])
+        );
+        assert_eq!(capture.task_id.as_deref(), Some(&b"task-7"[..]));
+        assert!(event.is_session_tied);
+        let usage = event.usage.expect("usage");
+        assert_eq!(usage.input_cached_tokens, Some(600));
+        assert_eq!(usage.cache_write_tokens, Some(300));
     }
 
     #[test]
@@ -2297,11 +2236,14 @@ mod request_capture_record_tests {
     #[tokio::test]
     async fn post_exit_drain_persists_llm_events_from_notification_listener() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let event = session_event_from_llm_api_call(llm_call(serde_json::json!({
-            "promptTokenCount": 11,
-            "candidatesTokenCount": 12,
-            "totalTokenCount": 23
-        })));
+        let event = session_event_from_llm_api_call(
+            llm_call(serde_json::json!({
+                "promptTokenCount": 11,
+                "candidatesTokenCount": 12,
+                "totalTokenCount": 23
+            })),
+            None,
+        );
         let expected = event.clone();
         let listener = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -5989,6 +5931,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         let pending_tui_boundary_snapshots = pending_tui_tool_boundary_snapshots.clone();
         let tool_result_snapshot_tx = cmdtrace_snapshot_tx.clone();
         let llm_request_event_tx = llm_request_event_tx.clone();
+        let llm_request_session_id = args.session_id.clone();
         let question_content_tx = question_content_tx.clone();
         let secret_shielding_degraded = secret_shielding_degraded.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
@@ -6254,7 +6197,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             }
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::LlmApiCall(data)) => {
-                            let _ = llm_request_event_tx.send(session_event_from_llm_api_call(data));
+                            let _ = llm_request_event_tx.send(session_event_from_llm_api_call(
+                                data,
+                                llm_request_session_id.as_deref(),
+                            ));
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::Shielding(data)) => {
                             use ah_core::expected_events_client::shielding_event_kinds as kinds;

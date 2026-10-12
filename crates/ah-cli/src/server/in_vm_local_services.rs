@@ -6273,6 +6273,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
         // all, because the `resolve` above refuses it.
         credential_broker: None,
         request_record_tee: None,
+        capture_attribution: Default::default(),
         task_tracker: Some(tracker.clone()),
     };
 

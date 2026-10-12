@@ -1,0 +1,409 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent Harbor LLM price table (EP14, `specs/LLM-Request-Capture.md`
+# "Planned Changes: Cost and Cache Accounting").
+#
+# VERSIONED DATA. Every change to a price is a new `version`; a cost report
+# names the version it was computed with, so a figure can always be traced to
+# the prices behind it. Prices are USD per million tokens at the providers'
+# FIRST-PARTY API rates (standard tier, no batch discount). Traffic served on a
+# subscription is priced at these rates as its API-EQUIVALENT cost.
+#
+# How a price row is read (crates/ah-llm-cost/src/prices.rs):
+#   * `input` / `output`: base rates.
+#   * cache reads cost `input * cache_read_multiplier`;
+#   * a cache write of lifetime tier T costs `input * cache_write_multipliers[T]`
+#     (tiers: "5m", "1h", "default" = the provider's single lifetime);
+#   * a model row may override either multiplier set;
+#   * `long_context`: when one request's prompt (every input token, cached or
+#     not) exceeds `threshold_tokens`, `input`/`output` are replaced by the
+#     long-context rates and the multipliers apply to them;
+#   * `max_prompt_tokens`: the longest prompt the row prices, where the
+#     provider publishes a rate only up to a length and the rate beyond it is
+#     not in the table; a longer request is unpriced, never billed short;
+#   * `valid_until`: a price announced to change on a date is NOT applied to
+#     traffic after it — the model is then unpriced, which refuses USD budgets
+#     rather than guessing.
+#
+# Model ids match exactly, or followed by a `-YYYYMMDD` / `@YYYYMMDD` snapshot
+# suffix, or behind an `anthropic.` / `models/` / `<provider>/` prefix. An
+# agent-level alias such as `sonnet` or `opus` is deliberately NOT priced: what
+# it resolves to depends on the agent's version.
+#
+# PROVENANCE. Each provider block cites the page the rows were taken from and
+# the date they were retrieved. `verified = "table"` means every row was
+# checked against the provider's own pricing table on that page (the page's
+# HTML, not a summary of it). Models whose exact API id or rate could not be
+# confirmed there are NOT listed (see `omitted` notes below) rather than
+# guessed.
+
+schema_version = 1
+version = "2026-10-12.1"
+currency = "USD"
+unit = "per_million_tokens"
+
+# ---------------------------------------------------------------------------
+[[provider]]
+id = "anthropic"
+source = "https://platform.claude.com/docs/en/about-claude/pricing"
+ids_source = "https://platform.claude.com/docs/en/about-claude/models/overview"
+retrieved = "2026-10-12"
+verified = "table"
+# "5m cache writes" = 1.25x, "1h cache writes" = 2x base input; "Cache hits and
+# refreshes" = 0.1x ("All other models use the standard 0.1x multiplier").
+cache_read_multiplier = 0.1
+cache_write_multipliers = { "5m" = 1.25, "1h" = 2.0 }
+omitted = "Claude Mythos models are access-program only; the pricing table lists them at their Fable counterparts' rates, as the aliases below do."
+
+[[provider.model]]
+id = "claude-fable-5-1"
+aliases = ["claude-mythos-5-1"]
+input = 10.0
+output = 50.0
+# Footnote 1: hits and refreshes at 0.025x base input ($0.25).
+cache_read_multiplier = 0.025
+
+[[provider.model]]
+id = "claude-fable-5"
+aliases = ["claude-mythos-5"]
+input = 10.0
+output = 50.0
+
+[[provider.model]]
+id = "claude-opus-5-5"
+input = 4.0
+output = 20.0
+# Footnote 2: hits and refreshes at 0.05x base input ($0.20).
+cache_read_multiplier = 0.05
+
+[[provider.model]]
+id = "claude-opus-5"
+input = 5.0
+output = 25.0
+
+[[provider.model]]
+id = "claude-opus-4-8"
+input = 5.0
+output = 25.0
+
+[[provider.model]]
+id = "claude-opus-4-7"
+input = 5.0
+output = 25.0
+
+[[provider.model]]
+id = "claude-opus-4-6"
+input = 5.0
+output = 25.0
+
+[[provider.model]]
+id = "claude-opus-4-5"
+input = 5.0
+output = 25.0
+
+[[provider.model]]
+id = "claude-opus-4-1"
+input = 15.0
+output = 75.0
+
+[[provider.model]]
+id = "claude-opus-4-0"
+aliases = ["claude-opus-4"]
+input = 15.0
+output = 75.0
+
+[[provider.model]]
+id = "claude-sonnet-5-5"
+input = 2.0
+output = 10.0
+# Footnote 2: hits and refreshes at 0.05x base input ($0.10).
+cache_read_multiplier = 0.05
+
+[[provider.model]]
+id = "claude-sonnet-5"
+# Footnote 3: the $2/$10 introductory price is now the standard price.
+input = 2.0
+output = 10.0
+
+[[provider.model]]
+id = "claude-sonnet-4-6"
+input = 3.0
+output = 15.0
+
+[[provider.model]]
+id = "claude-sonnet-4-5"
+input = 3.0
+output = 15.0
+
+[[provider.model]]
+id = "claude-sonnet-4-0"
+aliases = ["claude-sonnet-4"]
+input = 3.0
+output = 15.0
+
+[[provider.model]]
+id = "claude-haiku-5-5"
+# "for prompts up to 100,000 tokens" / "for prompts over 100,000 tokens".
+input = 0.10
+output = 0.50
+long_context = { threshold_tokens = 100000, input = 0.50, output = 2.50 }
+
+[[provider.model]]
+id = "claude-haiku-4-5"
+input = 1.0
+output = 5.0
+
+[[provider.model]]
+# The pricing page's "Claude Haiku 3.5", API id `claude-3-5-haiku-20241022`.
+id = "claude-3-5-haiku"
+input = 0.80
+output = 4.0
+
+# ---------------------------------------------------------------------------
+[[provider]]
+id = "openai"
+source = "https://developers.openai.com/api/docs/pricing"
+caching_source = "https://developers.openai.com/api/docs/guides/prompt-caching"
+retrieved = "2026-10-12"
+verified = "table"
+# Rows are the page's Standard-tier tables (not Batch, Flex or Fast): the
+# flagship table (short and long context), the "All models" table and, for
+# gpt-5.6-sol's long-context rates, the Cyber models table. The All models
+# table gives no long-context columns; where a row is published only as
+# "(<272K context length)" or its long-context rate is otherwise not shown,
+# `max_prompt_tokens = 272000` leaves a longer prompt unpriced instead of
+# billing it at the short-prompt rate ("Short context: <=272K input tokens").
+#
+# Earlier models: "No additional cache-write charge" — a write is billed as
+# ordinary input (1x). GPT-5.6 and later: "cache writes cost 1.25x the
+# standard, uncached input-token rate"; reads "0.1x that rate on most of these
+# models and 0.05x on GPT-6.1 Sol". Cached-input rates are stated per model and
+# expressed below as that model's read multiplier (cached input / input).
+cache_read_multiplier = 0.1
+cache_write_multipliers = { "default" = 1.0 }
+omitted = "Pro models (gpt-5.5-pro, gpt-5.4-pro, gpt-5.2-pro, gpt-5-pro, o1-pro, o3-pro) list no cached-input price and are omitted rather than given an invented one. Dated snapshots priced differently from their family (gpt-4o-2024-05-13) are not matched. gpt-5.6-sol's published price is promotional, 'available at least through November 21, 2026'; re-check it after that date."
+
+[[provider.model]]
+id = "gpt-6-astra"
+input = 10.00
+output = 50.00
+cache_write_multipliers = { "default" = 1.25 }
+long_context = { threshold_tokens = 272000, input = 20.00, output = 75.00 }
+
+[[provider.model]]
+id = "gpt-6.1-sol"
+input = 2.00
+output = 10.00
+cache_read_multiplier = 0.05
+cache_write_multipliers = { "default" = 1.25 }
+long_context = { threshold_tokens = 272000, input = 4.00, output = 15.00 }
+
+[[provider.model]]
+id = "gpt-6-luna"
+input = 0.10
+output = 0.50
+cache_write_multipliers = { "default" = 1.25 }
+long_context = { threshold_tokens = 272000, input = 0.20, output = 0.75 }
+
+[[provider.model]]
+id = "gpt-6-sol"
+input = 2.00
+output = 10.00
+cache_write_multipliers = { "default" = 1.25 }
+max_prompt_tokens = 272000
+
+[[provider.model]]
+id = "gpt-5.6-sol"
+input = 4.00
+output = 20.00
+cache_write_multipliers = { "default" = 1.25 }
+long_context = { threshold_tokens = 272000, input = 8.00, output = 30.00 }
+
+[[provider.model]]
+id = "gpt-5.6-terra"
+input = 2.00
+output = 12.00
+cache_write_multipliers = { "default" = 1.25 }
+max_prompt_tokens = 272000
+
+[[provider.model]]
+id = "gpt-5.6-luna"
+input = 0.20
+output = 1.20
+cache_write_multipliers = { "default" = 1.25 }
+max_prompt_tokens = 272000
+
+[[provider.model]]
+id = "gpt-5.5"
+input = 5.00
+output = 30.00
+max_prompt_tokens = 272000
+
+[[provider.model]]
+id = "gpt-5.4"
+input = 2.50
+output = 15.00
+max_prompt_tokens = 272000
+
+[[provider.model]]
+id = "gpt-5.4-mini"
+input = 0.75
+output = 4.50
+
+[[provider.model]]
+id = "gpt-5.4-nano"
+input = 0.20
+output = 1.25
+
+[[provider.model]]
+id = "gpt-5.3-codex"
+input = 1.75
+output = 14.00
+
+[[provider.model]]
+id = "gpt-5.2"
+input = 1.75
+output = 14.00
+
+[[provider.model]]
+id = "gpt-5.1"
+input = 1.25
+output = 10.00
+
+[[provider.model]]
+id = "gpt-5"
+input = 1.25
+output = 10.00
+
+[[provider.model]]
+id = "gpt-5-mini"
+input = 0.25
+output = 2.00
+
+[[provider.model]]
+id = "gpt-5-nano"
+input = 0.05
+output = 0.40
+
+[[provider.model]]
+id = "gpt-4.1"
+input = 2.00
+output = 8.00
+cache_read_multiplier = 0.25
+
+[[provider.model]]
+id = "gpt-4.1-mini"
+input = 0.40
+output = 1.60
+cache_read_multiplier = 0.25
+
+[[provider.model]]
+id = "gpt-4.1-nano"
+input = 0.10
+output = 0.40
+cache_read_multiplier = 0.25
+
+[[provider.model]]
+id = "gpt-4o"
+input = 2.50
+output = 10.00
+cache_read_multiplier = 0.5
+
+[[provider.model]]
+id = "gpt-4o-mini"
+input = 0.15
+output = 0.60
+cache_read_multiplier = 0.5
+
+[[provider.model]]
+id = "o1"
+input = 15.00
+output = 60.00
+cache_read_multiplier = 0.5
+
+[[provider.model]]
+id = "o3"
+input = 2.00
+output = 8.00
+cache_read_multiplier = 0.25
+
+[[provider.model]]
+id = "o3-mini"
+input = 1.10
+output = 4.40
+cache_read_multiplier = 0.5
+
+[[provider.model]]
+id = "o4-mini"
+input = 1.10
+output = 4.40
+cache_read_multiplier = 0.25
+
+# ---------------------------------------------------------------------------
+[[provider]]
+id = "google"
+source = "https://ai.google.dev/gemini-api/docs/pricing"
+caching_source = "https://ai.google.dev/gemini-api/docs/caching"
+retrieved = "2026-10-12"
+verified = "table"
+# Paid Tier, Standard rows. "Context caching price" = 0.1x input for every
+# listed row. Implicit caching has no write charge; the explicit-cache STORAGE
+# price per million tokens per hour is not a per-request cost and is not
+# modelled. Text/image/video input rates are used; audio input rates are not
+# modelled. "prompts > 200k tokens" is the long-context threshold.
+cache_read_multiplier = 0.1
+cache_write_multipliers = { "default" = 1.0 }
+omitted = "Live, TTS, transcription, image and Omni models are not text-token priced here."
+
+[[provider.model]]
+id = "gemini-3.8-flash"
+# "$0.75 through December 31, 2026. $1.50 starting January 1, 2027."
+input = 0.75
+output = 3.75
+valid_until = "2026-12-31"
+
+[[provider.model]]
+id = "gemini-3.6-flash"
+# "$0.75 through December 31, 2026. $1.50 starting January 1, 2027."
+input = 0.75
+output = 3.75
+valid_until = "2026-12-31"
+
+[[provider.model]]
+id = "gemini-3.5-flash-lite"
+input = 0.30
+output = 2.50
+
+[[provider.model]]
+id = "gemini-3.1-pro-preview"
+aliases = ["gemini-3.1-pro-preview-customtools"]
+input = 2.00
+output = 12.00
+long_context = { threshold_tokens = 200000, input = 4.00, output = 18.00 }
+
+[[provider.model]]
+id = "gemini-3.1-flash-lite"
+input = 0.25
+output = 1.50
+
+[[provider.model]]
+id = "gemini-3-flash-preview"
+input = 0.50
+output = 3.00
+
+[[provider.model]]
+id = "gemini-2.5-pro"
+input = 1.25
+output = 10.00
+long_context = { threshold_tokens = 200000, input = 2.50, output = 15.00 }
+
+[[provider.model]]
+id = "gemini-2.5-flash"
+input = 0.30
+output = 2.50
+
+[[provider.model]]
+id = "gemini-2.5-flash-lite"
+input = 0.10
+output = 0.40

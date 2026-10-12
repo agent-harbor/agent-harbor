@@ -255,14 +255,6 @@ impl StreamState {
         }
     }
 
-    pub fn shared(content_id: ContentId, size: u64) -> Self {
-        Self {
-            content_id,
-            size,
-            cow_state: StreamCowState::Clean,
-        }
-    }
-
     pub fn mark_clean(&mut self) {
         self.cow_state = StreamCowState::Clean;
     }
@@ -436,6 +428,10 @@ pub(crate) struct Handle {
     #[allow(dead_code)] // Handle ID reserved for future handle table queries
     pub(crate) id: HandleId,
     pub node_id: NodeId,
+    /// The branch whose object table `node_id` is in. Object numbers are
+    /// stable across snapshots and branches, so this is what names the
+    /// object version the handle reads and writes.
+    pub branch: BranchId,
     pub path: PathBuf, // Store the path for event emission
     pub kind: HandleType,
     /// PID of the process this handle was opened for.
@@ -454,6 +450,42 @@ pub(crate) struct Handle {
     pub owner: u32,
 }
 
+#[cfg(test)]
+impl Node {
+    /// A file object with one empty default stream, for tests of the object
+    /// tables.
+    pub(crate) fn test_file(id: u64, mode: u32) -> Self {
+        let mut streams = HashMap::new();
+        streams.insert(String::new(), StreamState::new(ContentId(id), 0));
+        Node {
+            id: NodeId(id),
+            kind: NodeKind::File { streams },
+            times: FileTimes {
+                atime: 0,
+                atime_nsec: 0,
+                mtime: 0,
+                mtime_nsec: 0,
+                ctime: 0,
+                ctime_nsec: 0,
+                birthtime: 0,
+                birthtime_nsec: 0,
+            },
+            mode,
+            uid: 0,
+            gid: 0,
+            special_kind: None,
+            xattrs: HashMap::new(),
+            acls: HashMap::new(),
+            flags: 0,
+            nlink: 1,
+            stable_ino: None,
+            host_identity: None,
+            #[cfg(unix)]
+            passthrough_fd: None,
+        }
+    }
+}
+
 /// Snapshot containing immutable tree state
 #[derive(Clone, Debug)]
 pub(crate) struct Snapshot {
@@ -461,6 +493,16 @@ pub(crate) struct Snapshot {
     pub root_id: NodeId,
     pub name: Option<String>,
     pub created_at_unix_ms: u64,
+    /// The overlay state of the branch at the time of the snapshot: what it
+    /// had deleted from, or hidden of, the lower layer, and whether it read
+    /// the lower layer at all. A branch created from the snapshot starts
+    /// with the same view.
+    pub whiteouts: HashSet<PathBuf>,
+    pub opaque_dirs: HashSet<PathBuf>,
+    pub sealed_from_lower: bool,
+    /// Taken by `branch_create_from_current` to share the source branch's
+    /// state with the new one; not listed.
+    pub implicit: bool,
 }
 
 /// Branch state containing a tree of nodes (writable clone of a snapshot)
@@ -529,7 +571,7 @@ pub(crate) struct ActiveLock {
 /// Lock manager for tracking byte-range locks per node
 #[derive(Clone, Debug)]
 pub(crate) struct LockManager {
-    pub locks: HashMap<NodeId, Vec<ActiveLock>>,
+    pub locks: HashMap<(BranchId, NodeId), Vec<ActiveLock>>,
 }
 
 /// Process identifier for type safety in the filesystem API.
@@ -581,7 +623,7 @@ pub enum PathCategory {
 /// The main filesystem core implementation
 /// Identifies one stream: the node it belongs to plus the stream name
 /// (the default data stream, or a named alternate data stream).
-type StreamKey = (NodeId, String);
+type StreamKey = (BranchId, NodeId, String);
 
 /// Serializes writes to a single stream. See [`FsCore::stream_write_locks`].
 type StreamWriteLock = Arc<Mutex<()>>;
@@ -592,15 +634,18 @@ pub struct FsCore {
     backstore: Option<Box<dyn Backstore>>, // Backstore for overlay operations
     lower_fs: Option<Box<dyn LowerFs>>,    // Lower filesystem provider for overlay
     overlay_visible_subdir: Option<PathBuf>,
-    nodes: Mutex<HashMap<NodeId, Node>>,
-    pub(crate) snapshots: Mutex<HashMap<SnapshotId, Snapshot>>,
-    pub(crate) branches: Mutex<HashMap<BranchId, Branch>>,
+    nodes: Arc<Mutex<crate::node_tables::NodeTables>>,
+    pub(crate) snapshots: Arc<Mutex<HashMap<SnapshotId, Snapshot>>>,
+    pub(crate) branches: Arc<Mutex<HashMap<BranchId, Branch>>>,
     handles: Mutex<HashMap<HandleId, Handle>>,
     // Monotonic counters; never contended for read+modify because every
     // path that bumps them already holds an unrelated mutable lock, so
     // a relaxed atomic suffices and we drop the per-call mutex acquisition.
-    next_node_id: std::sync::atomic::AtomicU64,
+    next_node_id: Arc<std::sync::atomic::AtomicU64>,
     next_handle_id: std::sync::atomic::AtomicU64,
+    /// The persistent store this core commits to, for a core opened with
+    /// [`FsCore::open_persistent`] (`AgentHarborFS-Persistence.md`).
+    persistence: Option<Arc<crate::persistence::Persistence>>,
     #[cfg(feature = "events")]
     next_subscription_id: Mutex<u64>,
     pub(crate) process_branches: Mutex<HashMap<u32, BranchId>>, // Process ID -> Branch ID mapping
@@ -653,6 +698,16 @@ pub struct FsCore {
     /// every other directory's copy; this does, once, when the session's
     /// first process registers.
     root_copy_up: std::sync::Once,
+}
+
+impl Drop for FsCore {
+    fn drop(&mut self) {
+        if let Some(persistence) = self.persistence.take() {
+            if let Err(error) = persistence.shutdown() {
+                warn!(%error, "final AgentHarborFS commit failed");
+            }
+        }
+    }
 }
 
 /// [`std::fs::create_dir_all`] that never asks the file system to create a
@@ -741,11 +796,12 @@ impl FsCore {
             storage,
             backstore,
             lower_fs,
-            nodes: Mutex::new(HashMap::new()),
-            snapshots: Mutex::new(HashMap::new()),
-            branches: Mutex::new(HashMap::new()),
+            nodes: Arc::new(Mutex::new(crate::node_tables::NodeTables::default())),
+            snapshots: Arc::new(Mutex::new(HashMap::new())),
+            branches: Arc::new(Mutex::new(HashMap::new())),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: std::sync::atomic::AtomicU64::new(3),
+            next_node_id: Arc::new(std::sync::atomic::AtomicU64::new(3)),
+            persistence: None,
             next_handle_id: std::sync::atomic::AtomicU64::new(1),
             link_nodes_exist: std::sync::atomic::AtomicBool::new(false),
             lower_plain_dirs: Mutex::new(std::collections::HashSet::new()),
@@ -804,7 +860,158 @@ impl FsCore {
     ///
     /// let core = FsCore::new_with_storage(FsConfig::default(), mock).unwrap();
     /// ```
-    #[cfg(test)]
+    /// Open the persistent filesystem stored at `config`'s HostFs backstore
+    /// root, creating it there if it does not exist yet
+    /// (`specs/AgentHarborFS/AgentHarborFS-Persistence.md`).
+    ///
+    /// Every snapshot and branch committed by a previous owner of the store
+    /// comes back with the same identifiers and contents. The store is
+    /// owned exclusively while the returned core lives; changes are
+    /// committed at the latest after [`crate::persistence::COMMIT_INTERVAL`],
+    /// and immediately on `fsync`, on snapshot and branch operations, and
+    /// when the core is dropped.
+    pub fn open_persistent(config: FsConfig) -> FsResult<Self> {
+        let crate::config::BackstoreMode::HostFs { root, .. } = &config.backstore else {
+            return Err(FsError::InvalidArgument);
+        };
+        // Interpose sessions still keep file content in a path-mirrored
+        // directory rather than in the store's blobs.
+        if config.interpose.enabled {
+            return Err(FsError::Unsupported);
+        }
+        let root = root.clone();
+        let fingerprint = format!(
+            "case={:?};lower={:?};visible={:?}",
+            config.case_sensitivity, config.overlay.lower_root, config.overlay.visible_subdir,
+        );
+        let backend = Arc::new(crate::storage::HostFsBackend::new(root.clone())?);
+        let storage: Arc<dyn StorageBackend> = backend.clone();
+        let mut core = Self::new_with_storage(config, storage)?;
+        let (store, loaded) = crate::persist::Store::open(&root, &fingerprint)?;
+
+        match loaded {
+            Some(loaded) => {
+                {
+                    let mut nodes = core.nodes.lock().unwrap();
+                    *nodes = crate::node_tables::NodeTables::default();
+                    for (scope, table) in loaded.tables {
+                        nodes.install_table(scope, table);
+                    }
+                    nodes.track_changes();
+                }
+                *core.branches.lock().unwrap() =
+                    loaded.branches.into_iter().map(|b| (b.id, b)).collect();
+                *core.snapshots.lock().unwrap() =
+                    loaded.snapshots.into_iter().map(|sn| (sn.id, sn)).collect();
+                core.next_node_id
+                    .store(loaded.next_node_id, std::sync::atomic::Ordering::Relaxed);
+                core.recover(&store, &backend)?;
+            }
+            None => {
+                let mut store = store;
+                let mut nodes = core.nodes.lock().unwrap();
+                nodes.track_changes();
+                // The default branch and its root directory are the store's
+                // first contents.
+                let root_id = core.branches.lock().unwrap()[&BranchId::DEFAULT].root_id;
+                let root_node =
+                    nodes.get(BranchId::DEFAULT, &root_id).cloned().ok_or(FsError::NotFound)?;
+                nodes.insert(BranchId::DEFAULT, root_id, root_node);
+                drop(nodes);
+                let default_branch = core.branches.lock().unwrap()[&BranchId::DEFAULT].clone();
+                store.create_branch(
+                    &default_branch,
+                    None,
+                    core.next_node_id.load(std::sync::atomic::Ordering::Relaxed),
+                )?;
+                core.persistence = Some(crate::persistence::Persistence::new(
+                    store,
+                    core.nodes.clone(),
+                    core.branches.clone(),
+                    core.next_node_id.clone(),
+                    core.storage.clone(),
+                ));
+                core.persistence.as_ref().unwrap().commit()?;
+                return Ok(core);
+            }
+        }
+        core.persistence = Some(crate::persistence::Persistence::new(
+            store,
+            core.nodes.clone(),
+            core.branches.clone(),
+            core.next_node_id.clone(),
+            core.storage.clone(),
+        ));
+        Ok(core)
+    }
+
+    /// After reopening a store: drop the blobs nothing references (those of
+    /// a transaction that never committed, of deleted branches and
+    /// snapshots), take each branch stream's size from its blob (the kernel
+    /// may have written past the last committed size through a passthrough
+    /// descriptor), and note whether any link exists.
+    fn recover(
+        &self,
+        store: &crate::persist::Store,
+        backend: &crate::storage::HostFsBackend,
+    ) -> FsResult<()> {
+        let referenced = store.referenced_blobs()?;
+        let mut removed = 0usize;
+        for id in backend.blob_ids()? {
+            if !referenced.contains(&id.0) {
+                backend.remove_blob(id)?;
+                removed += 1;
+            }
+        }
+        let branch_ids: Vec<BranchId> = self.branches.lock().unwrap().keys().copied().collect();
+        let mut nodes = self.nodes.lock().unwrap();
+        let mut resized: Vec<(BranchId, NodeId, String, u64)> = Vec::new();
+        let mut links = false;
+        for branch in &branch_ids {
+            let Some(table) = nodes.table(*branch) else {
+                continue;
+            };
+            for (id, node) in table.iter() {
+                match &node.kind {
+                    NodeKind::File { streams } => {
+                        for (name, stream) in streams {
+                            if let Some(len) = backend.blob_len(stream.content_id) {
+                                if len != stream.size {
+                                    resized.push((*branch, *id, name.clone(), len));
+                                }
+                            }
+                        }
+                    }
+                    NodeKind::Symlink { .. } => links = true,
+                    NodeKind::Directory { .. } => {}
+                }
+            }
+        }
+        for (branch, id, name, len) in resized {
+            if let Some(node) = nodes.get_mut(branch, &id) {
+                if let NodeKind::File { streams } = &mut node.kind {
+                    if let Some(stream) = streams.get_mut(&name) {
+                        stream.size = len;
+                    }
+                }
+            }
+        }
+        if links {
+            self.link_nodes_exist.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        info!(removed_blobs = removed, "reopened AgentHarborFS store");
+        Ok(())
+    }
+
+    /// Commit every pending change of a persistent core now. A no-op for a
+    /// scratch core.
+    pub fn commit(&self) -> FsResult<()> {
+        match &self.persistence {
+            Some(p) => p.commit(),
+            None => Ok(()),
+        }
+    }
+
     pub fn new_with_storage(config: FsConfig, storage: Arc<dyn StorageBackend>) -> FsResult<Self> {
         // Initialize backstore for overlay operations or standalone backstore modes
         let backstore = if config.overlay.enabled
@@ -834,11 +1041,12 @@ impl FsCore {
             storage,
             backstore,
             lower_fs,
-            nodes: Mutex::new(HashMap::new()),
-            snapshots: Mutex::new(HashMap::new()),
-            branches: Mutex::new(HashMap::new()),
+            nodes: Arc::new(Mutex::new(crate::node_tables::NodeTables::default())),
+            snapshots: Arc::new(Mutex::new(HashMap::new())),
+            branches: Arc::new(Mutex::new(HashMap::new())),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: std::sync::atomic::AtomicU64::new(3),
+            next_node_id: Arc::new(std::sync::atomic::AtomicU64::new(3)),
+            persistence: None,
             next_handle_id: std::sync::atomic::AtomicU64::new(1),
             link_nodes_exist: std::sync::atomic::AtomicBool::new(false),
             lower_plain_dirs: Mutex::new(std::collections::HashSet::new()),
@@ -882,7 +1090,7 @@ impl FsCore {
     }
 
     /// Get a reference to the node table (crate-internal).
-    pub(crate) fn nodes(&self) -> &Mutex<HashMap<NodeId, Node>> {
+    pub(crate) fn nodes(&self) -> &Mutex<crate::node_tables::NodeTables> {
         &self.nodes
     }
 
@@ -893,9 +1101,10 @@ impl FsCore {
         path: &Path,
         mutate: impl FnOnce(&mut Node),
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         let (node_id, _) = self.resolve_path(pid, path)?;
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
         mutate(node);
         Ok(())
     }
@@ -995,7 +1204,7 @@ impl FsCore {
             path_policy: None,
         };
 
-        self.nodes.lock().unwrap().insert(root_node_id, root_node);
+        self.nodes.lock().unwrap().insert(BranchId::DEFAULT, root_node_id, root_node);
         self.branches.lock().unwrap().insert(default_branch.id, default_branch);
 
         Ok(())
@@ -1301,7 +1510,7 @@ impl FsCore {
                     // The branch's own object shadows the lower one; a
                     // directory of the branch may still show lower entries.
                     Ok((node_id, _)) => matches!(
-                        self.nodes.lock().unwrap().get(&node_id).map(|n| &n.kind),
+                        self.nodes.lock().unwrap().get(branch, &node_id).map(|n| &n.kind),
                         Some(NodeKind::Directory { .. })
                     ),
                     Err(FsError::NotFound) => {
@@ -2189,6 +2398,7 @@ impl FsCore {
         attrs: &Attributes,
         host_identity: Option<u64>,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         self.register_parent_node(pid, host_path, vfs_path)?;
 
         // Resolve parent to get the parent node ID (use host path for interpose compat)
@@ -2222,13 +2432,13 @@ impl FsCore {
         // the on-disk reality.
         {
             let nodes = self.nodes.lock().unwrap();
-            if let Some(parent_node) = nodes.get(&parent_node_id) {
+            if let Some(parent_node) = nodes.get(nscope, &parent_node_id) {
                 if let NodeKind::Directory { children } = &parent_node.kind {
                     if let Some(existing_id) =
                         crate::casefold::get(children, &file_name, self.case_sensitivity()).copied()
                     {
                         let existing_is_dir = nodes
-                            .get(&existing_id)
+                            .get(nscope, &existing_id)
                             .map(|n| matches!(n.kind, NodeKind::Directory { .. }))
                             .unwrap_or(false);
                         if existing_is_dir == attrs.is_dir {
@@ -2299,12 +2509,12 @@ impl FsCore {
             }
         };
 
-        self.nodes.lock().unwrap().insert(node_id, node);
+        self.nodes.lock().unwrap().insert(nscope, node_id, node);
 
         // Link into parent directory
         let cs = self.case_sensitivity();
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(parent_node) = nodes.get_mut(&parent_node_id) {
+        if let Some(parent_node) = nodes.get_mut(nscope, &parent_node_id) {
             if let NodeKind::Directory { children } = &mut parent_node.kind {
                 // Displace any differently-cased spelling of the same
                 // name rather than sitting next to it — see
@@ -2570,7 +2780,7 @@ impl FsCore {
         // to, which reading it would follow to.
         if attrs.is_symlink {
             if let Ok(crate::LowerObject::Link { target, kind }) = lower_fs.lookup(path) {
-                let link_id = self.create_symlink_node(target, kind)?;
+                let link_id = self.create_symlink_node(branch, target, kind)?;
                 // The link's own four times, as the host keeps them: its
                 // record has the change time `std`'s metadata lacks (its
                 // "ctime" is the creation time on Windows), and the node is
@@ -2584,7 +2794,7 @@ impl FsCore {
                     .unwrap_or(attrs.times);
                 {
                     let mut nodes = self.nodes.lock().unwrap();
-                    if let Some(node) = nodes.get_mut(&link_id) {
+                    if let Some(node) = nodes.get_mut(branch, &link_id) {
                         node.uid = effective_uid;
                         node.gid = effective_gid;
                         node.times = times;
@@ -2592,17 +2802,17 @@ impl FsCore {
                         node.host_identity = host_identity;
                     }
                 }
-                self.link_child_into_parent(parent_id, entry_name, link_id)?;
+                self.link_child_into_parent(branch, parent_id, entry_name, link_id)?;
                 self.clear_whiteout_in_branch(branch, path);
                 return Ok(());
             }
         }
 
         if attrs.is_dir {
-            let dir_id = self.create_directory_node()?;
+            let dir_id = self.create_directory_node(branch)?;
             {
                 let mut nodes = self.nodes.lock().unwrap();
-                if let Some(node) = nodes.get_mut(&dir_id) {
+                if let Some(node) = nodes.get_mut(branch, &dir_id) {
                     node.mode = attrs.mode_bits & 0o7777;
                     node.uid = effective_uid;
                     node.gid = effective_gid;
@@ -2611,7 +2821,7 @@ impl FsCore {
                     node.host_identity = host_identity;
                 }
             }
-            self.link_child_into_parent(parent_id, entry_name, dir_id)?;
+            self.link_child_into_parent(branch, parent_id, entry_name, dir_id)?;
             self.clear_whiteout_in_branch(branch, path);
             return Ok(());
         }
@@ -2652,10 +2862,10 @@ impl FsCore {
         };
 
         // Create the file node directly (bypassing permission-checked create())
-        let file_id = self.create_file_node(content_id)?;
+        let file_id = self.create_file_node(branch, content_id)?;
         {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(node) = nodes.get_mut(&file_id) {
+            if let Some(node) = nodes.get_mut(branch, &file_id) {
                 node.mode = attrs.mode_bits & 0o7777;
                 node.uid = effective_uid;
                 node.gid = effective_gid;
@@ -2670,7 +2880,7 @@ impl FsCore {
                 }
             }
         }
-        self.link_child_into_parent(parent_id, entry_name, file_id)?;
+        self.link_child_into_parent(branch, parent_id, entry_name, file_id)?;
         self.clear_whiteout_in_branch(branch, path);
 
         Ok(())
@@ -2717,6 +2927,7 @@ impl FsCore {
     /// Returns a list of (upper_file_path, overlay_path) pairs
     fn collect_upper_layer_files(
         &self,
+        nscope: impl Into<crate::node_tables::Scope> + Copy,
         branch_root_id: NodeId,
     ) -> FsResult<Vec<(std::path::PathBuf, std::path::PathBuf)>> {
         let mut upper_files = Vec::new();
@@ -2740,7 +2951,7 @@ impl FsCore {
                         node_id.0,
                         current_path.display()
                     );
-                    if let Some(node) = nodes.get(&node_id) {
+                    if let Some(node) = nodes.get(nscope, &node_id) {
                         match &node.kind {
                             NodeKind::File { streams } => {
                                 debug!("Found file with {} streams", streams.len());
@@ -2897,9 +3108,11 @@ impl FsCore {
         false
     }
 
-    pub fn node_special_kind(&self, node_id_u64: u64) -> Option<SpecialNodeKind> {
+    pub fn node_special_kind(&self, nscope: BranchId, node_id_u64: u64) -> Option<SpecialNodeKind> {
         let nodes = self.nodes.lock().ok()?;
-        nodes.get(&NodeId(node_id_u64)).and_then(|node| node.special_kind.clone())
+        nodes
+            .get(nscope, &NodeId(node_id_u64))
+            .and_then(|node| node.special_kind.clone())
     }
 
     fn normalize_groups(primary_gid: u32, groups: &[u32]) -> Vec<u32> {
@@ -2958,7 +3171,7 @@ impl FsCore {
         None
     }
 
-    fn branch_for_process(&self, pid: &PID) -> BranchId {
+    pub(crate) fn branch_for_process(&self, pid: &PID) -> BranchId {
         let process_branches = self.process_branches.lock().unwrap();
         *process_branches.get(&pid.0).unwrap_or(&BranchId::DEFAULT)
     }
@@ -3112,9 +3325,13 @@ impl FsCore {
         }
     }
 
-    fn get_node_clone(&self, node_id: NodeId) -> FsResult<Node> {
+    fn get_node_clone(
+        &self,
+        nscope: impl Into<crate::node_tables::Scope> + Copy,
+        node_id: NodeId,
+    ) -> FsResult<Node> {
         let nodes = self.nodes.lock().unwrap();
-        nodes.get(&node_id).cloned().ok_or(FsError::NotFound)
+        nodes.get(nscope, &node_id).cloned().ok_or(FsError::NotFound)
     }
 
     fn check_dir_permissions(
@@ -3123,13 +3340,14 @@ impl FsCore {
         dir_id: NodeId,
         child: Option<&Node>,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         if !self.config.security.enforce_posix_permissions {
             return Ok(());
         }
         let Some(user) = self.user_for_process(pid) else {
             return Ok(());
         };
-        let dir_node = self.get_node_clone(dir_id)?;
+        let dir_node = self.get_node_clone(nscope, dir_id)?;
         if !self.allowed_for_user(&dir_node, &user, false, true, true) {
             return Err(FsError::AccessDenied);
         }
@@ -3162,6 +3380,7 @@ impl FsCore {
     }
 
     fn ensure_search_permission(&self, pid: &PID, dir_id: NodeId) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         if !self.config.security.enforce_posix_permissions {
             return Ok(());
         }
@@ -3169,7 +3388,7 @@ impl FsCore {
             return Err(FsError::AccessDenied);
         };
         let nodes = self.nodes.lock().unwrap();
-        let dir_node = nodes.get(&dir_id).ok_or(FsError::NotFound)?;
+        let dir_node = nodes.get(nscope, &dir_id).ok_or(FsError::NotFound)?;
         // Skip the per-call branch-id lookup + groups hashing + mode
         // formatting unless someone is actually subscribed to the
         // permissions trace.  Path resolution calls this for every
@@ -3210,6 +3429,7 @@ impl FsCore {
         dir_id: NodeId,
         child: &Node,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         if !self.config.security.enforce_posix_permissions {
             return Ok(());
         }
@@ -3218,7 +3438,7 @@ impl FsCore {
             return Ok(());
         };
 
-        let dir_node = self.get_node_clone(dir_id)?;
+        let dir_node = self.get_node_clone(nscope, dir_id)?;
         let sticky = (dir_node.mode & platform::S_ISVTX) != 0;
         if !sticky {
             return Ok(());
@@ -3770,7 +3990,7 @@ impl FsCore {
                     }
                 }
                 PathComponent::Normal(comp) => {
-                    let node = nodes.get(&current_node_id).ok_or(FsError::NotFound)?;
+                    let node = nodes.get(branch_id, &current_node_id).ok_or(FsError::NotFound)?;
 
                     match &node.kind {
                         NodeKind::Directory { children } => {
@@ -4049,7 +4269,7 @@ impl FsCore {
                 let mut left_branch_at = None;
                 for (index, name) in names.iter().enumerate() {
                     let Some(NodeKind::Directory { children }) =
-                        nodes.get(&node_id).map(|n| &n.kind)
+                        nodes.get(branch_id, &node_id).map(|n| &n.kind)
                     else {
                         break;
                     };
@@ -4057,7 +4277,7 @@ impl FsCore {
                         left_branch_at = Some(index);
                         break;
                     };
-                    let Some(child) = nodes.get(child_id) else {
+                    let Some(child) = nodes.get(branch_id, child_id) else {
                         break;
                     };
                     if let NodeKind::Symlink { target, .. } = &child.kind {
@@ -4276,7 +4496,7 @@ impl FsCore {
     }
 
     /// Create a new file node
-    fn create_file_node(&self, content_id: ContentId) -> FsResult<NodeId> {
+    fn create_file_node(&self, nscope: BranchId, content_id: ContentId) -> FsResult<NodeId> {
         let node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
 
@@ -4310,11 +4530,11 @@ impl FsCore {
             passthrough_fd: None,
         };
 
-        self.nodes.lock().unwrap().insert(node_id, node);
+        self.nodes.lock().unwrap().insert(nscope, node_id, node);
         Ok(node_id)
     }
 
-    fn create_special_node(&self, kind: SpecialNodeKind) -> FsResult<NodeId> {
+    fn create_special_node(&self, nscope: BranchId, kind: SpecialNodeKind) -> FsResult<NodeId> {
         let node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
 
@@ -4347,12 +4567,12 @@ impl FsCore {
             passthrough_fd: None,
         };
 
-        self.nodes.lock().unwrap().insert(node_id, node);
+        self.nodes.lock().unwrap().insert(nscope, node_id, node);
         Ok(node_id)
     }
 
     /// Create a new directory node
-    pub(crate) fn create_directory_node(&self) -> FsResult<NodeId> {
+    pub(crate) fn create_directory_node(&self, nscope: BranchId) -> FsResult<NodeId> {
         let node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
 
@@ -4385,12 +4605,13 @@ impl FsCore {
             passthrough_fd: None,
         };
 
-        self.nodes.lock().unwrap().insert(node_id, node);
+        self.nodes.lock().unwrap().insert(nscope, node_id, node);
         Ok(node_id)
     }
 
     /// Change ownership of a node addressed by path
     pub fn set_owner(&self, pid: &PID, path: &Path, uid: u32, gid: u32) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         // Overlay: copy-up lower-only files before mutation
         self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, parent_info) = match self.resolve_path(pid, path) {
@@ -4411,7 +4632,7 @@ impl FsCore {
         if let Some((parent_id, _)) = parent_info {
             if self.permissions_log_enabled() {
                 let nodes = self.nodes.lock().unwrap();
-                if let Some(parent_node) = nodes.get(&parent_id) {
+                if let Some(parent_node) = nodes.get(nscope, &parent_id) {
                     let mode_str = format!("{:#o}", parent_node.mode);
                     debug!(
                         target: "agentharborfs::permissions",
@@ -4430,7 +4651,7 @@ impl FsCore {
             self.ensure_search_permission(pid, parent_id)?;
         }
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
         if self.permissions_log_enabled() {
             let mode_str = format!("{:#o}", node.mode);
             debug!(
@@ -4511,6 +4732,7 @@ impl FsCore {
     /// Returns created node id.
     pub fn create_child_by_id(
         &self,
+        nscope: BranchId,
         parent_id_u64: u64,
         name_bytes: &[u8],
         item_type: u32,
@@ -4518,7 +4740,7 @@ impl FsCore {
     ) -> FsResult<u64> {
         let parent_id = NodeId(parent_id_u64);
         let mut nodes = self.nodes.lock().unwrap();
-        let parent_node = nodes.get_mut(&parent_id).ok_or(FsError::NotFound)?;
+        let parent_node = nodes.get_mut(nscope, &parent_id).ok_or(FsError::NotFound)?;
 
         // Determine internal name used for map lookup
         let internal_name = match std::str::from_utf8(name_bytes) {
@@ -4543,11 +4765,11 @@ impl FsCore {
             0 => {
                 // file
                 let content_id = self.storage.allocate(&[])?;
-                self.create_file_node(content_id)?
+                self.create_file_node(nscope, content_id)?
             }
             1 => {
                 // directory
-                self.create_directory_node()?
+                self.create_directory_node(nscope)?
             }
             _ => return Err(FsError::InvalidArgument),
         };
@@ -4555,7 +4777,7 @@ impl FsCore {
         // Apply mode
         {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(n) = nodes.get_mut(&new_node_id) {
+            if let Some(n) = nodes.get_mut(nscope, &new_node_id) {
                 n.mode = mode;
                 // Preserve original raw name in xattr for later round-trip
                 n.xattrs.insert(
@@ -4566,7 +4788,7 @@ impl FsCore {
         }
 
         // Insert into parent directory
-        self.link_child_into_parent(parent_id, &internal_name, new_node_id)?;
+        self.link_child_into_parent(nscope, parent_id, &internal_name, new_node_id)?;
 
         Ok(new_node_id.0)
     }
@@ -4574,6 +4796,7 @@ impl FsCore {
     /// Get attributes of a child under a parent directory by raw name bytes
     pub fn getattr_child_by_id_name(
         &self,
+        nscope: BranchId,
         parent_id_u64: u64,
         name_bytes: &[u8],
     ) -> FsResult<Attributes> {
@@ -4584,7 +4807,7 @@ impl FsCore {
         };
 
         let nodes = self.nodes.lock().unwrap();
-        let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+        let parent = nodes.get(nscope, &parent_id).ok_or(FsError::NotFound)?;
         let child_id = match &parent.kind {
             NodeKind::Directory { children } => {
                 crate::casefold::get(children, &internal_name, self.case_sensitivity())
@@ -4594,12 +4817,13 @@ impl FsCore {
             _ => return Err(FsError::NotADirectory),
         };
         drop(nodes);
-        self.get_node_attributes(child_id)
+        self.get_node_attributes(nscope, child_id)
     }
 
     /// Resolve child node id by parent id and raw name bytes
     pub fn resolve_child_id_by_id_name(
         &self,
+        nscope: BranchId,
         parent_id_u64: u64,
         name_bytes: &[u8],
     ) -> FsResult<u64> {
@@ -4610,7 +4834,7 @@ impl FsCore {
         };
 
         let nodes = self.nodes.lock().unwrap();
-        let parent = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+        let parent = nodes.get(nscope, &parent_id).ok_or(FsError::NotFound)?;
         let child_id = match &parent.kind {
             NodeKind::Directory { children } => {
                 crate::casefold::get(children, &internal_name, self.case_sensitivity())
@@ -4622,87 +4846,10 @@ impl FsCore {
         Ok(child_id.0)
     }
 
-    /// Clone a node for copy-on-write (creates a new node with the same content)
-    fn clone_node_cow(&self, node_id: NodeId) -> FsResult<NodeId> {
-        self.clone_node_cow_recursive(node_id)
-    }
-
-    /// Recursively clone a node and all its children for copy-on-write
-    fn clone_node_cow_recursive(&self, node_id: NodeId) -> FsResult<NodeId> {
-        // First, get the node data
-        let node = {
-            let nodes = self.nodes.lock().unwrap();
-            nodes.get(&node_id).ok_or(FsError::NotFound)?.clone()
-        };
-
-        let new_node_id = self.allocate_node_id();
-        let mut new_node = node.clone();
-        // xattrs are already cloned by the derive(Clone) on Node
-
-        // For files, we need to clone all streams in storage
-        if let NodeKind::File {
-            streams: new_streams,
-        } = &mut new_node.kind
-        {
-            if let NodeKind::File {
-                streams: original_streams,
-            } = &node.kind
-            {
-                let mut rebuilt = HashMap::with_capacity(original_streams.len());
-                for (name, stream) in original_streams {
-                    rebuilt.insert(
-                        name.clone(),
-                        StreamState::shared(stream.content_id, stream.size),
-                    );
-                }
-                *new_streams = rebuilt;
-            }
-        }
-        // For directories, we recursively clone all children
-        else if let NodeKind::Directory { children } = &new_node.kind {
-            let mut new_children = HashMap::new();
-            for (name, child_id) in children {
-                let new_child_id = self.clone_node_cow_recursive(*child_id)?;
-                new_children.insert(name.clone(), new_child_id);
-            }
-            new_node.kind = NodeKind::Directory {
-                children: new_children,
-            };
-        }
-
-        // Insert the new node
-        {
-            let mut nodes = self.nodes.lock().unwrap();
-            nodes.insert(new_node_id, new_node);
-        }
-        Ok(new_node_id)
-    }
-
-    /// Clone a branch's root directory for copy-on-write
-    #[allow(dead_code)]
-    fn clone_branch_root_cow(&self, branch_id: BranchId) -> FsResult<()> {
-        let mut branches = self.branches.lock().unwrap();
-        let branch = branches.get_mut(&branch_id).ok_or(FsError::NotFound)?;
-
-        // Only clone if the branch shares its root with a snapshot
-        if let Some(snapshot_id) = branch.parent_snapshot {
-            let snapshots = self.snapshots.lock().unwrap();
-            if let Some(snapshot) = snapshots.get(&snapshot_id) {
-                if branch.root_id == snapshot.root_id {
-                    // Clone the root directory
-                    let new_root_id = self.clone_node_cow(branch.root_id)?;
-                    branch.root_id = new_root_id;
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     /// Update node timestamps
-    fn update_node_times(&self, node_id: NodeId, times: FileTimes) {
+    fn update_node_times(&self, nscope: BranchId, node_id: NodeId, times: FileTimes) {
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&node_id) {
+        if let Some(node) = nodes.get_mut(nscope, &node_id) {
             node.times = times;
         }
     }
@@ -4712,9 +4859,10 @@ impl FsCore {
         pid: &PID,
         path: &Path,
     ) -> FsResult<(Attributes, Option<NodeId>)> {
+        let nscope = self.branch_for_process(pid);
         match self.resolve_path(pid, path) {
             Ok((node_id, _)) => {
-                let attrs = self.get_node_attributes(node_id)?;
+                let attrs = self.get_node_attributes(nscope, node_id)?;
                 if let Some(kind) = &attrs.special_kind {
                     debug!(
                         target: "agentharborfs::core.attr",
@@ -4778,8 +4926,8 @@ impl FsCore {
                 // and (with the kernel page cache short-circuit) gets a
                 // zero-length read.  Refresh from disk here so every
                 // getattr reflects the backing file's authoritative size.
-                self.refresh_node_backing_size_if_passthrough(node_id);
-                let attrs = self.get_node_attributes(node_id)?;
+                self.refresh_node_backing_size_if_passthrough(branch, node_id);
+                let attrs = self.get_node_attributes(branch, node_id)?;
                 Ok(attrs)
             }
             Err(FsError::NotFound) => {
@@ -4836,7 +4984,7 @@ impl FsCore {
                         }
                     }
                 }
-                Ok(Some(self.node_identity(node_id)))
+                Ok(Some(self.node_identity(branch, node_id)))
             }
             Err(FsError::NotFound) => {
                 if !self.lower_visible_in_branch(branch, path) {
@@ -4868,7 +5016,7 @@ impl FsCore {
             .map(|name| {
                 let path = dir.join(name);
                 match self.resolve_path_impl(branch, &path, user_opt.clone()) {
-                    Ok((node_id, _)) => Some(self.node_identity(node_id)),
+                    Ok((node_id, _)) => Some(self.node_identity(branch, node_id)),
                     Err(FsError::NotFound) => {
                         if !self.lower_visible_in_branch(branch, &path) {
                             return None;
@@ -4929,7 +5077,7 @@ impl FsCore {
             Ok(_) if is_root && !self.root_record_is_its_copy() => {
                 self.lower_fs.as_ref()?.metadata(path).ok().flatten()
             }
-            Ok((node_id, _)) => match self.link_node_metadata(node_id) {
+            Ok((node_id, _)) => match self.link_node_metadata(branch, node_id) {
                 Some(link) => Some(ObjectMetadata {
                     attributes: self.upper_metadata(path).map_or(0, |m| m.attributes),
                     ..link
@@ -4954,12 +5102,16 @@ impl FsCore {
     /// ([`Self::fd_open_windows_resolve_target`]), which is given these
     /// times at every open of the link (`give_placeholder_the_links_times`).
     /// `None` for a node that is no link, and off Windows.
-    fn link_node_metadata(&self, node_id: NodeId) -> Option<ObjectMetadata> {
+    fn link_node_metadata(
+        &self,
+        nscope: impl Into<crate::node_tables::Scope> + Copy,
+        node_id: NodeId,
+    ) -> Option<ObjectMetadata> {
         if !cfg!(windows) {
             return None;
         }
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id)?;
+        let node = nodes.get(nscope, &node_id)?;
         if !matches!(node.kind, NodeKind::Symlink { .. }) {
             return None;
         }
@@ -5045,7 +5197,7 @@ impl FsCore {
                             .get_or_insert_with(|| listing_of(self.upper_dir_metadata(dir)))
                             .get(&key)
                             .copied();
-                        match self.link_node_metadata(node_id) {
+                        match self.link_node_metadata(branch, node_id) {
                             Some(link) => Some(ObjectMetadata {
                                 attributes: listed.map_or(0, |m| m.attributes),
                                 ..link
@@ -5189,6 +5341,7 @@ impl FsCore {
     /// (where its data, times and attributes live, and what an open of it
     /// is served on), an object outside the workspace is the host's own.
     pub fn queried_by_name(&self, pid: &PID, path: &Path) -> FsResult<QueriedByName> {
+        let nscope = self.branch_for_process(pid);
         let branch = self.branch_for_process(pid);
         let expanded = self.expand_links_for(pid, path, false)?;
         // The same lookup, and so the same failures, as a path query.
@@ -5245,7 +5398,7 @@ impl FsCore {
                     Ok((node_id, _)) => {
                         let copy = self.backstore_path_for_vfs_path(&vfs_path);
                         let is_dir = matches!(
-                            self.nodes.lock().unwrap().get(&node_id).map(|n| &n.kind),
+                            self.nodes.lock().unwrap().get(nscope, &node_id).map(|n| &n.kind),
                             Some(NodeKind::Directory { .. })
                         );
                         match copy {
@@ -5330,18 +5483,26 @@ impl FsCore {
 
     /// A node's [`ObjectIdentity`]: the host object it was copied up from,
     /// else the node itself.
-    fn node_identity(&self, node_id: NodeId) -> ObjectIdentity {
+    fn node_identity(
+        &self,
+        nscope: impl Into<crate::node_tables::Scope> + Copy,
+        node_id: NodeId,
+    ) -> ObjectIdentity {
         let nodes = self.nodes.lock().unwrap();
-        match nodes.get(&node_id).and_then(|n| n.host_identity) {
+        match nodes.get(nscope, &node_id).and_then(|n| n.host_identity) {
             Some(index) => ObjectIdentity::Host(index),
             None => ObjectIdentity::Node(node_id.0),
         }
     }
 
     /// Get node attributes
-    fn get_node_attributes(&self, node_id: NodeId) -> FsResult<Attributes> {
+    fn get_node_attributes(
+        &self,
+        nscope: impl Into<crate::node_tables::Scope> + Copy,
+        node_id: NodeId,
+    ) -> FsResult<Attributes> {
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
 
         let (len, is_dir, is_symlink) = match &node.kind {
             NodeKind::File { streams } => {
@@ -5416,70 +5577,53 @@ impl FsCore {
         branch_id: BranchId,
         name: Option<&str>,
     ) -> FsResult<SnapshotId> {
-        let branches = self.branches.lock().unwrap();
-        let branch = branches.get(&branch_id).ok_or_else(|| {
-            warn!(
-                %branch_id,
-                branch_count = branches.len(),
-                branch_keys = ?branches.keys().map(|k| k.to_string()).collect::<Vec<_>>(),
-                "snapshot_create_for_branch: branch NOT FOUND in branches map"
-            );
-            FsError::NotFound
-        })?;
-        let branch_root_id = branch.root_id;
-        info!(
-            %branch_id,
-            ?branch_root_id,
-            ?name,
-            "snapshot_create_for_branch"
-        );
-        // Log children count of the branch root
-        {
-            let nodes = self.nodes.lock().unwrap();
-            if let Some(root_node) = nodes.get(&branch_root_id) {
-                if let NodeKind::Directory { children } = &root_node.kind {
-                    info!(
-                        children_count = children.len(),
-                        children_keys = ?children.keys().collect::<Vec<_>>(),
-                        "snapshot_create_for_branch: branch root children"
-                    );
-                } else {
-                    warn!(
-                        kind = ?std::mem::discriminant(&root_node.kind),
-                        "snapshot_create_for_branch: branch root is NOT a directory"
-                    );
-                }
-            } else {
-                warn!(
-                    ?branch_root_id,
-                    "snapshot_create_for_branch: branch root node NOT FOUND in nodes map"
-                );
-            }
-        }
-        drop(branches);
+        self.snapshot_create_inner(branch_id, name, false)
+    }
 
+    /// Snapshot `branch_id`. An `implicit` snapshot is one
+    /// `branch_create_from_current` takes to share the source branch's state:
+    /// it is not listed and costs no backstore materialization.
+    fn snapshot_create_inner(
+        &self,
+        branch_id: BranchId,
+        name: Option<&str>,
+        implicit: bool,
+    ) -> FsResult<SnapshotId> {
+        // A persistent core holds its store for the whole operation, so no
+        // commit interleaves between taking the branch's pending changes and
+        // moving them to the snapshot (`crate::persist`).
+        let mut store = self.persistence.as_ref().map(|p| p.lock_store());
         let snapshot_id = SnapshotId::new();
-
         let name_owned = name.map(|s| s.to_string());
         let snapshot_name = name_owned
             .clone()
             .unwrap_or_else(|| format!("snapshot_{}", hex::encode(snapshot_id.0)));
 
+        let (branch_root_id, whiteouts, opaque_dirs, sealed_from_lower) = {
+            let branches = self.branches.lock().unwrap();
+            let branch = branches.get(&branch_id).ok_or_else(|| {
+                warn!(%branch_id, "snapshot_create_for_branch: branch not found");
+                FsError::NotFound
+            })?;
+            (
+                branch.root_id,
+                branch.whiteouts.clone(),
+                branch.opaque_dirs.clone(),
+                branch.sealed_from_lower,
+            )
+        };
+
         // If we have a backstore that supports native snapshots, delegate to it
-        if let Some(backstore) = &self.backstore {
+        // A persistent core's snapshots are immutable through its object
+        // tables and copy-on-write blobs; they need no materialized copy.
+        if let Some(backstore) =
+            self.backstore.as_ref().filter(|_| !implicit && self.persistence.is_none())
+        {
             if backstore.supports_native_snapshots() {
                 backstore.snapshot_native(&snapshot_name)?;
             } else if backstore.supports_native_reflink() {
-                // Collect all upper layer files that need to be materialized
-                let upper_files = self.collect_upper_layer_files(branch_root_id)?;
+                let upper_files = self.collect_upper_layer_files(branch_id, branch_root_id)?;
                 debug!("Collected {} upper files for snapshot", upper_files.len());
-                for (upper_path, overlay_path) in &upper_files {
-                    debug!(
-                        "Upper file: {} -> {}",
-                        upper_path.display(),
-                        overlay_path.display()
-                    );
-                }
                 // Pass the ID, not `snapshot_name`: the backstore turns this
                 // into a directory, and caller-supplied names may carry path
                 // syntax (`:` on Windows, `..`, separators).
@@ -5487,17 +5631,40 @@ impl FsCore {
             }
         }
 
+        // The snapshot's object table is the branch's, by reference (O(1)).
+        // From now on every change in the branch replaces versions in the
+        // branch's table only, so the snapshot never changes.
+        let pending = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let pending = if store.is_some() {
+                nodes.drain_changes(Some(branch_id))
+            } else {
+                Vec::new()
+            };
+            if !nodes.fork(branch_id, snapshot_id) {
+                return Err(FsError::NotFound);
+            }
+            pending
+        };
+
         let snapshot = Snapshot {
             id: snapshot_id,
             root_id: branch_root_id,
             name: name_owned.clone(),
             created_at_unix_ms: Self::current_timestamp_ms(),
+            whiteouts,
+            opaque_dirs,
+            sealed_from_lower,
+            implicit,
         };
-
+        if let Some(store) = store.as_mut() {
+            self.storage.sync_written()?;
+            store.snapshot_branch(branch_id, &pending, &snapshot)?;
+        }
         self.snapshots.lock().unwrap().insert(snapshot_id, snapshot);
-        self.mark_subtree_streams_clean(branch_root_id);
+        drop(store);
+        info!(%branch_id, %snapshot_id, ?name, "snapshot created");
 
-        // Emit event
         #[cfg(feature = "events")]
         self.emit_event(EventKind::SnapshotCreated {
             id: snapshot_id,
@@ -5507,33 +5674,13 @@ impl FsCore {
         Ok(snapshot_id)
     }
 
-    fn mark_subtree_streams_clean(&self, root_id: NodeId) {
-        fn dfs(nodes: &mut HashMap<NodeId, Node>, node_id: NodeId) {
-            if let Some(node) = nodes.get_mut(&node_id) {
-                match &mut node.kind {
-                    NodeKind::File { streams } => {
-                        for stream in streams.values_mut() {
-                            stream.mark_clean();
-                        }
-                    }
-                    NodeKind::Directory { children } => {
-                        let child_ids: Vec<NodeId> = children.values().copied().collect();
-                        for child_id in child_ids {
-                            dfs(nodes, child_id);
-                        }
-                    }
-                    NodeKind::Symlink { .. } => {}
-                }
-            }
-        }
-
-        let mut nodes = self.nodes.lock().unwrap();
-        dfs(&mut nodes, root_id);
-    }
-
     pub fn snapshot_list(&self) -> Vec<(SnapshotId, Option<String>)> {
         let snapshots = self.snapshots.lock().unwrap();
-        snapshots.values().map(|s| (s.id, s.name.clone())).collect()
+        snapshots
+            .values()
+            .filter(|s| !s.implicit)
+            .map(|s| (s.id, s.name.clone()))
+            .collect()
     }
 
     /// Return verifiable metadata for a snapshot.
@@ -5552,7 +5699,8 @@ impl FsCore {
 
         let (root_digest, size_bytes) = {
             let nodes = self.nodes.lock().unwrap();
-            self.hash_snapshot_node(&nodes, snapshot.root_id)?
+            let table = nodes.table(snapshot_id).ok_or(FsError::NotFound)?;
+            self.hash_snapshot_node(table, snapshot.root_id)?
         };
         let root_hash = Self::encode_snapshot_digest(root_digest);
         let content_identifier =
@@ -5620,7 +5768,7 @@ impl FsCore {
         // so we can compute a store-wide ContentId refcount.  This
         // mirrors the share-set computation in
         // `drop_branch_with_hook`.
-        let other_snapshot_roots: Vec<NodeId> = {
+        let other_snapshot_roots: Vec<(crate::node_tables::Scope, NodeId)> = {
             let snapshots = self.snapshots.lock().unwrap();
             snapshots
                 .iter()
@@ -5628,14 +5776,14 @@ impl FsCore {
                     if *id == snapshot_id {
                         None
                     } else {
-                        Some(s.root_id)
+                        Some(((*id).into(), s.root_id))
                     }
                 })
                 .collect()
         };
-        let branch_roots: Vec<NodeId> = {
+        let branch_roots: Vec<(crate::node_tables::Scope, NodeId)> = {
             let branches = self.branches.lock().unwrap();
-            branches.values().map(|b| b.root_id).collect()
+            branches.iter().map(|(id, b)| ((*id).into(), b.root_id)).collect()
         };
 
         // Step 3: a single `nodes` lock for the whole walk.  We
@@ -5661,14 +5809,17 @@ impl FsCore {
         // counted twice; a ContentId reachable from a single
         // subtree (== this snapshot only) is counted once.
         let mut store_refcounts: HashMap<ContentId, u32> = HashMap::new();
-        let mut all_roots = vec![root_id];
+        let mut all_roots = vec![(snapshot_id.into(), root_id)];
         all_roots.extend(other_snapshot_roots);
         all_roots.extend(branch_roots);
-        for root in all_roots {
+        for (scope, root) in all_roots {
+            let Some(table) = nodes.table(scope) else {
+                continue;
+            };
             let mut collected: Vec<NodeId> = Vec::new();
-            Self::collect_subtree_post_order(&nodes, root, &mut collected);
+            Self::collect_subtree_post_order(table, root, &mut collected);
             for nid in collected {
-                if let Some(node) = nodes.get(&nid) {
+                if let Some(node) = nodes.get(scope, &nid) {
                     if let NodeKind::File { streams } = &node.kind {
                         for stream in streams.values() {
                             *store_refcounts.entry(stream.content_id).or_insert(0) += 1;
@@ -5682,12 +5833,13 @@ impl FsCore {
         // referenced_bytes always and used_bytes only when the
         // backing ContentId has refcount == 1.
         let mut snapshot_nodes: Vec<NodeId> = Vec::new();
-        Self::collect_subtree_post_order(&nodes, root_id, &mut snapshot_nodes);
+        let snapshot_table = nodes.table(snapshot_id).ok_or(FsError::NotFound)?;
+        Self::collect_subtree_post_order(snapshot_table, root_id, &mut snapshot_nodes);
 
         let mut used_bytes: u64 = 0;
         let mut referenced_bytes: u64 = 0;
         for nid in snapshot_nodes {
-            if let Some(node) = nodes.get(&nid) {
+            if let Some(node) = nodes.get(snapshot_id, &nid) {
                 if let NodeKind::File { streams } = &node.kind {
                     for stream in streams.values() {
                         referenced_bytes = referenced_bytes.saturating_add(stream.size);
@@ -5712,7 +5864,7 @@ impl FsCore {
 
     fn hash_snapshot_node(
         &self,
-        nodes: &HashMap<NodeId, Node>,
+        nodes: &crate::node_tables::NodeMap,
         node_id: NodeId,
     ) -> FsResult<(blake3::Hash, u64)> {
         let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
@@ -5866,13 +6018,14 @@ impl FsCore {
         // Determine the starting node and absolute path for export
         let (start_node_id, start_absolute_path) = if let Some(scoped_path) = export_path {
             // Resolve the scoped path within the snapshot to find the starting node
-            let node_id = self.resolve_path_in_snapshot(snapshot.root_id, scoped_path)?;
+            let node_id =
+                self.resolve_path_in_snapshot(snapshot_id, snapshot.root_id, scoped_path)?;
             (node_id, scoped_path.to_path_buf())
         } else {
             (snapshot.root_id, PathBuf::from("/"))
         };
 
-        self.export_node_overlay(start_node_id, &start_absolute_path, target)
+        self.export_node_overlay(snapshot_id, start_node_id, &start_absolute_path, target)
     }
 
     /// Export only the materialized snapshot node tree to a target directory.
@@ -5894,19 +6047,24 @@ impl FsCore {
         };
 
         let start_node_id = if let Some(scoped_path) = export_path {
-            self.resolve_path_in_snapshot(snapshot.root_id, scoped_path)?
+            self.resolve_path_in_snapshot(snapshot_id, snapshot.root_id, scoped_path)?
         } else {
             snapshot.root_id
         };
 
-        self.export_node_materialized(start_node_id, target)
+        self.export_node_materialized(snapshot_id, start_node_id, target)
     }
 
     /// Resolve a path within a snapshot's node tree.
     ///
     /// This is a simplified path resolution that walks from a root node through
     /// the VFS node tree without branch/PID handling (since snapshots are frozen).
-    fn resolve_path_in_snapshot(&self, root_id: NodeId, path: &Path) -> FsResult<NodeId> {
+    fn resolve_path_in_snapshot(
+        &self,
+        nscope: impl Into<crate::node_tables::Scope> + Copy,
+        root_id: NodeId,
+        path: &Path,
+    ) -> FsResult<NodeId> {
         let components: Vec<&str> = path
             .components()
             .filter_map(|c| match c {
@@ -5923,7 +6081,7 @@ impl FsCore {
         let mut current_node_id = root_id;
 
         for component in components {
-            let node = nodes.get(&current_node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get(nscope, &current_node_id).ok_or(FsError::NotFound)?;
 
             match &node.kind {
                 NodeKind::Directory { children } => {
@@ -5960,13 +6118,14 @@ impl FsCore {
 
     fn export_node_overlay(
         &self,
+        nscope: impl Into<crate::node_tables::Scope> + Copy,
         node_id: NodeId,
         absolute_path: &Path,
         destination: &Path,
     ) -> FsResult<()> {
         let node = {
             let nodes = self.nodes.lock().unwrap();
-            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+            nodes.get(nscope, &node_id).cloned().ok_or(FsError::NotFound)?
         };
 
         match node.kind {
@@ -6015,6 +6174,7 @@ impl FsCore {
 
                     if let Some(child_id) = maybe_child_id {
                         self.export_node_overlay(
+                            nscope,
                             child_id,
                             &child_absolute_path,
                             &child_destination,
@@ -6073,10 +6233,15 @@ impl FsCore {
         }
     }
 
-    fn export_node_materialized(&self, node_id: NodeId, destination: &Path) -> FsResult<()> {
+    fn export_node_materialized(
+        &self,
+        nscope: impl Into<crate::node_tables::Scope> + Copy,
+        node_id: NodeId,
+        destination: &Path,
+    ) -> FsResult<()> {
         let node = {
             let nodes = self.nodes.lock().unwrap();
-            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+            nodes.get(nscope, &node_id).cloned().ok_or(FsError::NotFound)?
         };
 
         match node.kind {
@@ -6086,7 +6251,7 @@ impl FsCore {
                 entries.sort_by(|(left, _), (right, _)| left.cmp(right));
 
                 for (name, child_id) in entries {
-                    self.export_node_materialized(child_id, &destination.join(name))?;
+                    self.export_node_materialized(nscope, child_id, &destination.join(name))?;
                 }
 
                 Ok(())
@@ -6203,6 +6368,7 @@ impl FsCore {
     }
 
     pub fn snapshot_delete(&self, snapshot_id: SnapshotId) -> FsResult<()> {
+        let mut store = self.persistence.as_ref().map(|p| p.lock_store());
         let mut snapshots = self.snapshots.lock().unwrap();
         let branches = self.branches.lock().unwrap();
 
@@ -6213,7 +6379,16 @@ impl FsCore {
             return Err(FsError::Busy); // Cannot delete snapshot with dependent branches
         }
 
+        if !snapshots.contains_key(&snapshot_id) {
+            return Ok(());
+        }
+        if let Some(store) = store.as_mut() {
+            store.delete_snapshot(snapshot_id)?;
+        }
         snapshots.remove(&snapshot_id);
+        drop(branches);
+        drop(snapshots);
+        self.nodes.lock().unwrap().drop_table(snapshot_id);
         Ok(())
     }
 
@@ -6254,6 +6429,9 @@ impl FsCore {
         workspace_prefix: Option<String>,
         path_policy: Option<crate::config::PathPolicyConfig>,
     ) -> FsResult<BranchId> {
+        // Held until the branch is registered, so no commit writes the new
+        // branch's objects before the store knows the branch.
+        let mut store = self.persistence.as_ref().map(|p| p.lock_store());
         let snapshots = self.snapshots.lock().unwrap();
         let snapshot = snapshots.get(&snapshot_id).ok_or_else(|| {
             warn!(
@@ -6263,53 +6441,18 @@ impl FsCore {
             FsError::NotFound
         })?;
         let snapshot_root_id = snapshot.root_id;
-        info!(
-            %snapshot_id,
-            ?snapshot_root_id,
-            ?name,
-            "branch_create_from_snapshot"
-        );
-        // Log snapshot root children before cloning
-        {
-            let nodes = self.nodes.lock().unwrap();
-            if let Some(root_node) = nodes.get(&snapshot_root_id) {
-                if let NodeKind::Directory { children } = &root_node.kind {
-                    info!(
-                        children_count = children.len(),
-                        children_keys = ?children.keys().collect::<Vec<_>>(),
-                        "branch_create_from_snapshot: snapshot root children"
-                    );
-                } else {
-                    warn!(
-                        kind = ?std::mem::discriminant(&root_node.kind),
-                        "branch_create_from_snapshot: snapshot root is NOT a directory"
-                    );
-                }
-            } else {
-                warn!(
-                    ?snapshot_root_id,
-                    "branch_create_from_snapshot: snapshot root node NOT FOUND"
-                );
-            }
-        }
-
-        // Clone the snapshot's root directory for the branch (immediate CoW for directory structure)
-        let branch_root_id = self.clone_node_cow(snapshot.root_id)?;
+        let inherited_whiteouts = snapshot.whiteouts.clone();
+        let inherited_opaque_dirs = snapshot.opaque_dirs.clone();
+        let snapshot_sealed = snapshot.sealed_from_lower;
         drop(snapshots);
-        info!(?branch_root_id, "branch_create_from_snapshot: cloned root");
-        // Log new branch root children after cloning
-        {
-            let nodes = self.nodes.lock().unwrap();
-            if let Some(root_node) = nodes.get(&branch_root_id) {
-                if let NodeKind::Directory { children } = &root_node.kind {
-                    info!(
-                        children_count = children.len(),
-                        children_keys = ?children.keys().collect::<Vec<_>>(),
-                        "branch_create_from_snapshot: new branch root children"
-                    );
-                }
-            }
+        info!(%snapshot_id, ?name, "branch_create_from_snapshot");
+
+        // The branch's object table is the snapshot's, by reference (O(1)).
+        let branch_id = BranchId::new();
+        if !self.nodes.lock().unwrap().fork(snapshot_id, branch_id) {
+            return Err(FsError::NotFound);
         }
+        let branch_root_id = snapshot_root_id;
 
         let configured_mode = self.config.overlay.materialization;
 
@@ -6351,8 +6494,13 @@ impl FsCore {
         // the effective one) so that, if the guard ever changes, this call
         // site doesn't silently mask the new semantics.
         let start_time = std::time::Instant::now();
-        let (materialized_count, used_reflink) =
-            self.apply_materialization(branch_root_id, configured_mode)?;
+        let (materialized_count, used_reflink) = if snapshot_sealed {
+            // The snapshot already holds everything it shows; there is no
+            // lower layer to materialize.
+            (0, false)
+        } else {
+            self.apply_materialization(branch_id, branch_root_id, configured_mode)?
+        };
         let elapsed = start_time.elapsed();
 
         if materialized_count > 0 {
@@ -6362,7 +6510,6 @@ impl FsCore {
             );
         }
 
-        let branch_id = BranchId::new();
         // Eager mode seals the branch from lower-layer visibility,
         // providing ZFS-like point-in-time isolation semantics — but only
         // when Eager actually materialized the lower into the upper.  When
@@ -6371,10 +6518,11 @@ impl FsCore {
         // branch would appear empty (the `opendir_in_branch` overlay
         // union depends on `should_fallback_to_lower_for_branch` returning
         // true, which it does iff sealed_from_lower=false).
-        let sealed_from_lower = matches!(effective_mode, crate::config::MaterializationMode::Eager);
+        let sealed_from_lower =
+            snapshot_sealed || matches!(effective_mode, crate::config::MaterializationMode::Eager);
         let branch = Branch {
             id: branch_id,
-            root_id: branch_root_id, // Branch gets its own copy of the directory structure
+            root_id: branch_root_id,
             parent_snapshot: Some(snapshot_id),
             name: name.map(|s| s.to_string()),
             // Record the EFFECTIVE mode (after self-nesting degradation), not
@@ -6382,13 +6530,21 @@ impl FsCore {
             // see the mode that actually applies to its layer semantics.
             materialization_mode: effective_mode,
             sealed_from_lower,
-            whiteouts: HashSet::new(),
-            opaque_dirs: HashSet::new(),
+            whiteouts: inherited_whiteouts,
+            opaque_dirs: inherited_opaque_dirs,
             workspace_prefix,
             path_policy,
         };
 
+        if let Some(store) = store.as_mut() {
+            store.create_branch(
+                &branch,
+                Some(snapshot_id.into()),
+                self.next_node_id.load(std::sync::atomic::Ordering::Relaxed),
+            )?;
+        }
         self.branches.lock().unwrap().insert(branch_id, branch);
+        drop(store);
 
         // Emit event
         #[cfg(feature = "events")]
@@ -6491,6 +6647,7 @@ impl FsCore {
         name: Option<&str>,
         path_policy: Option<crate::config::PathPolicyConfig>,
     ) -> FsResult<BranchId> {
+        let mut store = self.persistence.as_ref().map(|p| p.lock_store());
         let root_node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
         let root_node = Node {
@@ -6521,9 +6678,9 @@ impl FsCore {
             #[cfg(unix)]
             passthrough_fd: None,
         };
-        self.nodes.lock().unwrap().insert(root_node_id, root_node);
-
         let branch_id = BranchId::new();
+        self.nodes.lock().unwrap().insert(branch_id, root_node_id, root_node);
+
         let branch = Branch {
             id: branch_id,
             root_id: root_node_id,
@@ -6536,7 +6693,15 @@ impl FsCore {
             workspace_prefix: None,
             path_policy,
         };
+        if let Some(store) = store.as_mut() {
+            store.create_branch(
+                &branch,
+                None,
+                self.next_node_id.load(std::sync::atomic::Ordering::Relaxed),
+            )?;
+        }
         self.branches.lock().unwrap().insert(branch_id, branch);
+        drop(store);
 
         #[cfg(feature = "events")]
         self.emit_event(EventKind::BranchCreated {
@@ -6548,51 +6713,13 @@ impl FsCore {
     }
 
     pub fn branch_create_from_current(&self, name: Option<&str>) -> FsResult<BranchId> {
+        // The new branch starts from the current branch's state, through an
+        // implicit (unlisted) snapshot both share: the two then diverge
+        // independently, and a persistent store records both as deltas over
+        // it (`AgentHarborFS-Persistence.md` § Copy-on-write model).
         let current_branch = self.branch_for_process(&PID::new(Self::current_process_id()));
-        let branches = self.branches.lock().unwrap();
-        let branch = branches.get(&current_branch).ok_or(FsError::NotFound)?;
-
-        // Clone the current branch's root directory for the new branch
-        let new_branch_root_id = self.clone_node_cow(branch.root_id)?;
-        drop(branches);
-
-        let materialization_mode = self.config.overlay.materialization;
-
-        // Apply materialization based on configuration
-        let start_time = std::time::Instant::now();
-        let (materialized_count, used_reflink) =
-            self.apply_materialization(new_branch_root_id, materialization_mode)?;
-        let elapsed = start_time.elapsed();
-
-        if materialized_count > 0 {
-            debug!(
-                "Branch materialization complete: mode={:?}, files={}, reflink={}, elapsed={:?}",
-                materialization_mode, materialized_count, used_reflink, elapsed
-            );
-        }
-
-        let branch_id = BranchId::new();
-        // Eager mode seals the branch from lower-layer visibility,
-        // providing ZFS-like point-in-time isolation semantics.
-        let sealed_from_lower = matches!(
-            materialization_mode,
-            crate::config::MaterializationMode::Eager
-        );
-        let new_branch = Branch {
-            id: branch_id,
-            root_id: new_branch_root_id, // New branch gets its own copy of the directory structure
-            parent_snapshot: None,       // Not based on a snapshot
-            name: name.map(|s| s.to_string()),
-            materialization_mode,
-            sealed_from_lower,
-            whiteouts: HashSet::new(),
-            opaque_dirs: HashSet::new(),
-            workspace_prefix: None,
-            path_policy: None,
-        };
-
-        self.branches.lock().unwrap().insert(branch_id, new_branch);
-        Ok(branch_id)
+        let snapshot = self.snapshot_create_inner(current_branch, None, true)?;
+        self.branch_create_from_snapshot(snapshot, name)
     }
 
     /// Return the root node ID of the given branch.
@@ -6603,12 +6730,23 @@ impl FsCore {
     }
 
     pub fn branch_list(&self) -> Vec<BranchInfo> {
+        // A branch made from another branch's current state reports no
+        // parent: the implicit snapshot it shares with that branch is an
+        // implementation detail (`branch_create_from_current`).
+        let implicit: HashSet<SnapshotId> = self
+            .snapshots
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.implicit)
+            .map(|s| s.id)
+            .collect();
         let branches = self.branches.lock().unwrap();
         branches
             .values()
             .map(|b| BranchInfo {
                 id: b.id,
-                parent: b.parent_snapshot,
+                parent: b.parent_snapshot.filter(|s| !implicit.contains(s)),
                 name: b.name.clone(),
                 materialization_mode: b.materialization_mode,
                 sealed_from_lower: b.sealed_from_lower,
@@ -6672,13 +6810,16 @@ impl FsCore {
             );
         }
 
-        // Remove the branch
+        // Remove the branch and its object table. Versions no other table
+        // holds are freed with it; their content is reclaimed by the store's
+        // reclamation pass (AgentHarborFS-Persistence.md).
+        if let Some(persistence) = &self.persistence {
+            persistence.lock_store().delete_branch(branch_id)?;
+        }
         let mut branches = self.branches.lock().unwrap();
         branches.remove(&branch_id);
-
-        // TODO: Actually reclaim storage by walking the branch's nodes and
-        // freeing storage that isn't shared with other branches/snapshots.
-        // For now, we just return 0 bytes reclaimed.
+        drop(branches);
+        self.nodes.lock().unwrap().drop_table(branch_id);
         let bytes_reclaimed = 0u64;
 
         debug!(
@@ -6712,7 +6853,8 @@ impl FsCore {
         let mut collected: Vec<NodeId> = Vec::new();
         {
             let nodes = self.nodes.lock().unwrap();
-            Self::collect_subtree_post_order(&nodes, root_id, &mut collected);
+            let table = nodes.table(branch_id).ok_or(FsError::NotFound)?;
+            Self::collect_subtree_post_order(table, root_id, &mut collected);
         }
 
         for node_id in collected {
@@ -6726,7 +6868,7 @@ impl FsCore {
     /// `walk_branch_nodes` and `drop_branch_with_hook` to give the
     /// caller a bottom-up node list.
     fn collect_subtree_post_order(
-        nodes: &HashMap<NodeId, Node>,
+        nodes: &crate::node_tables::NodeMap,
         node_id: NodeId,
         out: &mut Vec<NodeId>,
     ) {
@@ -6742,7 +6884,7 @@ impl FsCore {
     }
 
     fn collect_subtree_paths_post_order(
-        nodes: &HashMap<NodeId, Node>,
+        nodes: &crate::node_tables::NodeMap,
         node_id: NodeId,
         path: &Path,
         out: &mut Vec<(NodeId, PathBuf)>,
@@ -6837,10 +6979,13 @@ impl FsCore {
     #[cfg(unix)]
     pub fn take_passthrough_fd(
         &self,
+        nscope: BranchId,
         node_id: u64,
     ) -> Option<std::sync::Arc<crate::types::MetadataOnlyFd>> {
         let mut nodes = self.nodes.lock().unwrap();
-        nodes.get_mut(&NodeId(node_id)).and_then(|node| node.passthrough_fd.take())
+        nodes
+            .get_mut(nscope, &NodeId(node_id))
+            .and_then(|node| node.passthrough_fd.take())
     }
 
     /// Drop a session's branch and free the storage it owns.
@@ -6885,12 +7030,14 @@ impl FsCore {
         let mut branch_node_paths: Vec<(NodeId, PathBuf)> = Vec::new();
         {
             let nodes = self.nodes.lock().unwrap();
-            Self::collect_subtree_paths_post_order(
-                &nodes,
-                branch_root_id,
-                Path::new("/"),
-                &mut branch_node_paths,
-            );
+            if let Some(table) = nodes.table(branch_id) {
+                Self::collect_subtree_paths_post_order(
+                    table,
+                    branch_root_id,
+                    Path::new("/"),
+                    &mut branch_node_paths,
+                );
+            }
         }
         let branch_nodes: Vec<NodeId> =
             branch_node_paths.iter().map(|(node_id, _)| *node_id).collect();
@@ -6901,44 +7048,30 @@ impl FsCore {
             node_hook(node_id.0);
         }
 
-        // Compute the set of nodes reachable from any OTHER branch or
-        // any snapshot.  These must NOT be removed even if they appear
-        // in `branch_nodes`, because the existing reachability count
-        // is the de facto refcount on the in-memory node tree (every
-        // `clone_node_cow_recursive` produces fresh ids, but a
-        // snapshot taken from the same branch reuses the same root id
-        // — see `snapshot_create_for_branch`).
-        //
-        // Snapshot the branch/snapshot root ids first under their own
-        // locks, THEN take the nodes lock for the actual subtree walk.
-        // This preserves the daemon-wide lock-acquisition ordering
-        // (each lock taken in isolation, never two simultaneously).
-        let other_branch_roots: Vec<NodeId> = {
+        // Objects and paths that another branch or a snapshot still has.
+        // Interpose backstores are path-keyed, so an upper entry is only
+        // exclusive to this branch when no other table has that path.
+        let other_roots: Vec<(crate::node_tables::Scope, NodeId)> = {
             let branches = self.branches.lock().unwrap();
+            let snapshots = self.snapshots.lock().unwrap();
             branches
                 .iter()
-                .filter_map(|(id, b)| {
-                    if *id == branch_id {
-                        None
-                    } else {
-                        Some(b.root_id)
-                    }
-                })
+                .filter(|(id, _)| **id != branch_id)
+                .map(|(id, b)| ((*id).into(), b.root_id))
+                .chain(snapshots.iter().map(|(id, sn)| ((*id).into(), sn.root_id)))
                 .collect()
         };
-        let snapshot_roots: Vec<NodeId> = {
-            let snapshots = self.snapshots.lock().unwrap();
-            snapshots.values().map(|s| s.root_id).collect()
-        };
-
         let (shared_nodes, retained_paths): (HashSet<NodeId>, HashSet<PathBuf>) = {
             let nodes = self.nodes.lock().unwrap();
             let mut shared: HashSet<NodeId> = HashSet::new();
             let mut retained_paths: HashSet<PathBuf> = HashSet::new();
-            for root_id in other_branch_roots.iter().chain(snapshot_roots.iter()) {
+            for (scope, root_id) in &other_roots {
+                let Some(table) = nodes.table(*scope) else {
+                    continue;
+                };
                 let mut collected: Vec<(NodeId, PathBuf)> = Vec::new();
                 Self::collect_subtree_paths_post_order(
-                    &nodes,
+                    table,
                     *root_id,
                     Path::new("/"),
                     &mut collected,
@@ -6971,17 +7104,12 @@ impl FsCore {
             process_branches.retain(|_, bid| *bid != branch_id);
         }
 
-        // Remove nodes exclusively owned by this branch from
-        // self.nodes — this is the in-memory storage freeing that
-        // distinguishes a real branch drop from a tombstone.
-        {
-            let mut nodes = self.nodes.lock().unwrap();
-            for node_id in &branch_nodes {
-                if !shared_nodes.contains(node_id) {
-                    nodes.remove(node_id);
-                }
-            }
+        // Drop the branch's object table: versions no other table holds
+        // are freed with it.
+        if let Some(persistence) = &self.persistence {
+            persistence.lock_store().delete_branch(branch_id)?;
         }
+        self.nodes.lock().unwrap().drop_table(branch_id);
 
         self.remove_exclusive_interpose_backstore_paths(exclusive_interpose_paths);
 
@@ -7009,6 +7137,7 @@ impl FsCore {
     ///   reflink and the `Eager` per-file path used it.
     fn apply_materialization(
         &self,
+        nscope: BranchId,
         branch_root_id: NodeId,
         mode: crate::config::MaterializationMode,
     ) -> FsResult<(usize, bool)> {
@@ -7081,6 +7210,7 @@ impl FsCore {
                 // Populate the VFS tree with files from lower layer
                 let mut count = 0;
                 self.populate_vfs_from_lower(
+                    nscope,
                     lower_fs.as_ref(),
                     branch_root_id,
                     Path::new("/"),
@@ -7121,6 +7251,7 @@ impl FsCore {
     /// tree depth.
     fn populate_vfs_from_lower(
         &self,
+        nscope: BranchId,
         lower_fs: &dyn LowerFs,
         parent_node_id: NodeId,
         lower_path: &Path,
@@ -7140,11 +7271,11 @@ impl FsCore {
                 let entry_lower_path = current_lower.join(&entry.name);
 
                 if entry.is_dir {
-                    let dir_node_id = self.create_directory_node()?;
+                    let dir_node_id = self.create_directory_node(nscope)?;
 
                     if let Ok(attrs) = lower_fs.stat(&entry_lower_path) {
                         let mut nodes = self.nodes.lock().unwrap();
-                        if let Some(node) = nodes.get_mut(&dir_node_id) {
+                        if let Some(node) = nodes.get_mut(nscope, &dir_node_id) {
                             node.mode = attrs.mode_bits;
                             node.uid = attrs.uid;
                             node.gid = attrs.gid;
@@ -7152,30 +7283,37 @@ impl FsCore {
                         }
                     }
 
-                    self.link_child_into_parent(current_parent, &entry.name, dir_node_id)?;
+                    self.link_child_into_parent(nscope, current_parent, &entry.name, dir_node_id)?;
                     to_visit.push((dir_node_id, entry_lower_path));
                 } else if entry.is_symlink {
                     if let Ok(target) = lower_fs.readlink(&entry_lower_path) {
                         let symlink_node_id = self.create_symlink_node(
+                            nscope,
                             target.to_string_lossy().to_string(),
                             self.lower_link_kind(&entry_lower_path),
                         )?;
 
                         if let Ok(attrs) = lower_fs.stat(&entry_lower_path) {
                             let mut nodes = self.nodes.lock().unwrap();
-                            if let Some(node) = nodes.get_mut(&symlink_node_id) {
+                            if let Some(node) = nodes.get_mut(nscope, &symlink_node_id) {
                                 node.uid = attrs.uid;
                                 node.gid = attrs.gid;
                                 node.times = attrs.times;
                             }
                         }
 
-                        self.link_child_into_parent(current_parent, &entry.name, symlink_node_id)?;
+                        self.link_child_into_parent(
+                            nscope,
+                            current_parent,
+                            &entry.name,
+                            symlink_node_id,
+                        )?;
                         *count += 1;
                     }
                 } else {
-                    let file_node_id = self.create_file_from_lower(lower_fs, &entry_lower_path)?;
-                    self.link_child_into_parent(current_parent, &entry.name, file_node_id)?;
+                    let file_node_id =
+                        self.create_file_from_lower(nscope, lower_fs, &entry_lower_path)?;
+                    self.link_child_into_parent(nscope, current_parent, &entry.name, file_node_id)?;
                     *count += 1;
                 }
             }
@@ -7187,6 +7325,7 @@ impl FsCore {
     /// Create a VFS file node by reading content from the lower layer.
     fn create_file_from_lower(
         &self,
+        nscope: BranchId,
         lower_fs: &dyn LowerFs,
         lower_path: &Path,
     ) -> FsResult<NodeId> {
@@ -7247,7 +7386,7 @@ impl FsCore {
             passthrough_fd: None,
         };
 
-        self.nodes.lock().unwrap().insert(node_id, node);
+        self.nodes.lock().unwrap().insert(nscope, node_id, node);
         Ok(node_id)
     }
 
@@ -7577,7 +7716,8 @@ impl FsCore {
 
         let nodes = self.nodes.lock().unwrap();
         let mut components = Vec::new();
-        if Self::find_path_components(&nodes, root_id, target_id, &mut components) {
+        if Self::find_path_components(nodes.table(branch_id)?, root_id, target_id, &mut components)
+        {
             let mut path = PathBuf::from("/");
             for component in components.iter() {
                 path.push(component);
@@ -7588,7 +7728,7 @@ impl FsCore {
     }
 
     fn find_path_components(
-        nodes: &HashMap<NodeId, Node>,
+        nodes: &crate::node_tables::NodeMap,
         current: NodeId,
         target: NodeId,
         components: &mut Vec<String>,
@@ -7651,10 +7791,11 @@ impl FsCore {
     }
 
     fn ensure_parent_dir_allows_creation(&self, pid: &PID, parent_id: NodeId) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         if self.config.security.enforce_posix_permissions {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
-                let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+                let parent_node = nodes.get(nscope, &parent_id).ok_or(FsError::NotFound)?;
                 if !self.allowed_for_user(parent_node, &user, false, true, true) {
                     return Err(FsError::AccessDenied);
                 }
@@ -7665,12 +7806,14 @@ impl FsCore {
 
     fn link_child_into_parent(
         &self,
+        nscope: BranchId,
         parent_id: NodeId,
         child_name: &str,
         child_id: NodeId,
     ) -> FsResult<()> {
         let mut nodes = self.nodes.lock().unwrap();
         Self::link_child_into_parent_locked(
+            nscope,
             &mut nodes,
             parent_id,
             child_name,
@@ -7685,17 +7828,18 @@ impl FsCore {
     /// atomic, and the previous lock-per-step implementation let a
     /// concurrent `getattr`/`lookup` observe the node in neither parent.
     fn link_child_into_parent_locked(
-        nodes: &mut HashMap<NodeId, Node>,
+        nscope: BranchId,
+        nodes: &mut crate::node_tables::NodeTables,
         parent_id: NodeId,
         child_name: &str,
         child_id: NodeId,
         cs: crate::config::CaseSensitivity,
     ) -> FsResult<()> {
         let child_is_dir = matches!(
-            nodes.get(&child_id).map(|n| &n.kind),
+            nodes.get(nscope, &child_id).map(|n| &n.kind),
             Some(NodeKind::Directory { .. })
         );
-        let Some(parent_node) = nodes.get_mut(&parent_id) else {
+        let Some(parent_node) = nodes.get_mut(nscope, &parent_id) else {
             return Err(FsError::NotFound);
         };
         let NodeKind::Directory { children } = &mut parent_node.kind else {
@@ -7716,9 +7860,10 @@ impl FsCore {
         Ok(())
     }
 
-    fn unlink_child_from_parent(&self, parent_id: NodeId, child_name: &str) {
+    fn unlink_child_from_parent(&self, nscope: BranchId, parent_id: NodeId, child_name: &str) {
         let mut nodes = self.nodes.lock().unwrap();
         Self::unlink_child_from_parent_locked(
+            nscope,
             &mut nodes,
             parent_id,
             child_name,
@@ -7731,13 +7876,14 @@ impl FsCore {
     /// was absent / parent wasn't a directory) so callers can chain a
     /// matching `link_child_into_parent_locked` without releasing the lock.
     fn unlink_child_from_parent_locked(
-        nodes: &mut HashMap<NodeId, Node>,
+        nscope: BranchId,
+        nodes: &mut crate::node_tables::NodeTables,
         parent_id: NodeId,
         child_name: &str,
         cs: crate::config::CaseSensitivity,
     ) -> Option<NodeId> {
         let removed_child = {
-            let parent_node = nodes.get_mut(&parent_id)?;
+            let parent_node = nodes.get_mut(nscope, &parent_id)?;
             if let NodeKind::Directory { children } = &mut parent_node.kind {
                 if let Some(child_id) = crate::casefold::remove(children, child_name, cs) {
                     let (sec, nsec) = Self::current_time_components();
@@ -7756,11 +7902,11 @@ impl FsCore {
 
         if let Some(child_id) = removed_child {
             let child_is_dir = matches!(
-                nodes.get(&child_id).map(|n| &n.kind),
+                nodes.get(nscope, &child_id).map(|n| &n.kind),
                 Some(NodeKind::Directory { .. })
             );
             if child_is_dir {
-                if let Some(parent_node) = nodes.get_mut(&parent_id) {
+                if let Some(parent_node) = nodes.get_mut(nscope, &parent_id) {
                     parent_node.nlink = parent_node.nlink.saturating_sub(1);
                 }
             }
@@ -7789,6 +7935,7 @@ impl FsCore {
     /// invoking the helper.
     fn move_child_atomically(
         &self,
+        nscope: BranchId,
         src_parent: NodeId,
         src_name: &str,
         dst_parent: NodeId,
@@ -7799,7 +7946,7 @@ impl FsCore {
         let mut nodes = self.nodes.lock().unwrap();
 
         // Validate destination parent is a directory.
-        match nodes.get(&dst_parent) {
+        match nodes.get(nscope, &dst_parent) {
             Some(p) => match &p.kind {
                 NodeKind::Directory { .. } => {}
                 NodeKind::File { .. } | NodeKind::Symlink { .. } => {
@@ -7812,7 +7959,7 @@ impl FsCore {
         // Verify the source link still exists *and* points at `child_id`.
         // We do this before any mutation so we can return `NotFound` without
         // having to roll back a partial move.
-        let src_ok = match nodes.get(&src_parent) {
+        let src_ok = match nodes.get(nscope, &src_parent) {
             Some(p) => match &p.kind {
                 NodeKind::Directory { children } => {
                     crate::casefold::get(children, src_name, cs) == Some(&child_id)
@@ -7836,7 +7983,9 @@ impl FsCore {
         // node for the caller to unlink.  Nothing is displaced here, hence
         // `Ok(None)`.
         if src_parent == dst_parent && crate::casefold::names_equal(src_name, dst_name, cs) {
-            let parent = nodes.get_mut(&dst_parent).expect("dst_parent existence rechecked above");
+            let parent = nodes
+                .get_mut(nscope, &dst_parent)
+                .expect("dst_parent existence rechecked above");
             let NodeKind::Directory { children } = &mut parent.kind else {
                 return Err(FsError::NotADirectory);
             };
@@ -7854,7 +8003,9 @@ impl FsCore {
         // under the same lock, so external observers see either the old
         // destination or the new destination — never neither.
         let displaced = {
-            let parent = nodes.get_mut(&dst_parent).expect("dst_parent existence rechecked above");
+            let parent = nodes
+                .get_mut(nscope, &dst_parent)
+                .expect("dst_parent existence rechecked above");
             let NodeKind::Directory { children } = &mut parent.kind else {
                 return Err(FsError::NotADirectory);
             };
@@ -7878,7 +8029,9 @@ impl FsCore {
         // parent must no longer show `src_name`, but readdir on the
         // destination parent always shows `dst_name`.
         let removed = {
-            let parent = nodes.get_mut(&src_parent).expect("src_parent existence rechecked above");
+            let parent = nodes
+                .get_mut(nscope, &src_parent)
+                .expect("src_parent existence rechecked above");
             let NodeKind::Directory { children } = &mut parent.kind else {
                 return Err(FsError::NotADirectory);
             };
@@ -7897,14 +8050,14 @@ impl FsCore {
         // destination gains one.  When the source and destination parents
         // are the same node we end up with a no-op delta.
         let child_is_dir = matches!(
-            nodes.get(&child_id).map(|n| &n.kind),
+            nodes.get(nscope, &child_id).map(|n| &n.kind),
             Some(NodeKind::Directory { .. })
         );
         if child_is_dir && src_parent != dst_parent {
-            if let Some(p) = nodes.get_mut(&src_parent) {
+            if let Some(p) = nodes.get_mut(nscope, &src_parent) {
                 p.nlink = p.nlink.saturating_sub(1);
             }
-            if let Some(p) = nodes.get_mut(&dst_parent) {
+            if let Some(p) = nodes.get_mut(nscope, &dst_parent) {
                 p.nlink = p.nlink.saturating_add(1);
             }
         }
@@ -7920,23 +8073,23 @@ impl FsCore {
         // (see `unlink_displaced_after_rename` below).
         if let Some(displaced_id) = displaced {
             let displaced_was_dir = matches!(
-                nodes.get(&displaced_id).map(|n| &n.kind),
+                nodes.get(nscope, &displaced_id).map(|n| &n.kind),
                 Some(NodeKind::Directory { .. })
             );
-            if let Some(n) = nodes.get_mut(&displaced_id) {
+            if let Some(n) = nodes.get_mut(nscope, &displaced_id) {
                 n.nlink = n.nlink.saturating_sub(1);
                 n.times.ctime = sec;
                 n.times.ctime_nsec = nsec;
             }
             if displaced_was_dir {
-                if let Some(p) = nodes.get_mut(&dst_parent) {
+                if let Some(p) = nodes.get_mut(nscope, &dst_parent) {
                     p.nlink = p.nlink.saturating_sub(1);
                 }
             }
         }
 
         // Bump ctime on the moved node since its name/path changed.
-        if let Some(node) = nodes.get_mut(&child_id) {
+        if let Some(node) = nodes.get_mut(nscope, &child_id) {
             node.times.ctime = sec;
             node.times.ctime_nsec = nsec;
         }
@@ -7954,27 +8107,27 @@ impl FsCore {
     /// separately, which is fine because by the time it runs the displaced
     /// node is already detached from every parent and no observer can reach
     /// it via path lookup.
-    fn unlink_displaced_after_rename(&self, displaced_id: NodeId) {
+    fn unlink_displaced_after_rename(&self, nscope: BranchId, displaced_id: NodeId) {
         let has_open_handles = self.mark_handles_deleted(displaced_id);
         if !has_open_handles {
             let mut nodes = self.nodes.lock().unwrap();
-            let nlink = nodes.get(&displaced_id).map(|n| n.nlink).unwrap_or(0);
+            let nlink = nodes.get(nscope, &displaced_id).map(|n| n.nlink).unwrap_or(0);
             if nlink == 0 {
-                nodes.remove(&displaced_id);
+                nodes.remove(nscope, &displaced_id);
             }
         }
     }
 
-    fn increment_link_count(&self, node_id: NodeId) {
+    fn increment_link_count(&self, nscope: BranchId, node_id: NodeId) {
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&node_id) {
+        if let Some(node) = nodes.get_mut(nscope, &node_id) {
             node.nlink = node.nlink.saturating_add(1);
         }
     }
 
-    fn decrement_link_count(&self, node_id: NodeId) -> u32 {
+    fn decrement_link_count(&self, nscope: BranchId, node_id: NodeId) -> u32 {
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&node_id) {
+        if let Some(node) = nodes.get_mut(nscope, &node_id) {
             if node.nlink > 0 {
                 node.nlink -= 1;
             }
@@ -7983,9 +8136,13 @@ impl FsCore {
         0
     }
 
-    fn node_link_count(&self, node_id: NodeId) -> u32 {
+    fn node_link_count(
+        &self,
+        nscope: impl Into<crate::node_tables::Scope> + Copy,
+        node_id: NodeId,
+    ) -> u32 {
         let nodes = self.nodes.lock().unwrap();
-        nodes.get(&node_id).map(|n| n.nlink).unwrap_or(0)
+        nodes.get(nscope, &node_id).map(|n| n.nlink).unwrap_or(0)
     }
 
     fn create_special_at_path(
@@ -7995,6 +8152,7 @@ impl FsCore {
         kind: SpecialNodeKind,
         mode: u32,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         if self.path_exists(pid, path)? {
             return Err(FsError::AlreadyExists);
         }
@@ -8007,7 +8165,7 @@ impl FsCore {
 
         {
             let nodes = self.nodes.lock().unwrap();
-            let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+            let parent_node = nodes.get(nscope, &parent_id).ok_or(FsError::NotFound)?;
             if let NodeKind::Directory { children } = &parent_node.kind {
                 if crate::casefold::contains_key(children, name, self.case_sensitivity()) {
                     return Err(FsError::AlreadyExists);
@@ -8017,24 +8175,24 @@ impl FsCore {
             }
         }
 
-        let node_id = self.create_special_node(kind)?;
+        let node_id = self.create_special_node(nscope, kind)?;
 
         {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(node) = nodes.get_mut(&node_id) {
+            if let Some(node) = nodes.get_mut(nscope, &node_id) {
                 node.mode = mode & 0o7777;
             }
         }
 
         if let Some(user) = self.user_for_process(pid) {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(node) = nodes.get_mut(&node_id) {
+            if let Some(node) = nodes.get_mut(nscope, &node_id) {
                 node.uid = user.uid;
                 node.gid = user.gid;
             }
         }
 
-        self.link_child_into_parent(parent_id, name, node_id)?;
+        self.link_child_into_parent(nscope, parent_id, name, node_id)?;
 
         #[cfg(feature = "events")]
         self.emit_event(EventKind::Created {
@@ -8058,6 +8216,7 @@ impl FsCore {
 
     // File operations
     pub fn create(&self, pid: &PID, path: &Path, opts: &OpenOptions) -> FsResult<HandleId> {
+        let nscope = self.branch_for_process(pid);
         // Check if the path already exists
         if self.path_exists(pid, path)? {
             return Err(FsError::AlreadyExists);
@@ -8076,7 +8235,7 @@ impl FsCore {
         self.ensure_parent_dir_allows_creation(pid, parent_id)?;
 
         let nodes = self.nodes.lock().unwrap();
-        let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+        let parent_node = nodes.get(nscope, &parent_id).ok_or(FsError::NotFound)?;
 
         match &parent_node.kind {
             NodeKind::Directory { children } => {
@@ -8091,14 +8250,14 @@ impl FsCore {
 
         // Allocate content for the file
         let content_id = self.storage.allocate(&[])?;
-        let file_node_id = self.create_file_node(content_id)?;
+        let file_node_id = self.create_file_node(nscope, content_id)?;
 
-        self.link_child_into_parent(parent_id, parent_name, file_node_id)?;
+        self.link_child_into_parent(nscope, parent_id, parent_name, file_node_id)?;
 
         // Set ownership to creating process
         if let Some(user) = self.user_for_process(pid) {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(n) = nodes.get_mut(&file_node_id) {
+            if let Some(n) = nodes.get_mut(nscope, &file_node_id) {
                 n.uid = user.uid;
                 n.gid = user.gid;
             }
@@ -8109,6 +8268,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             owner: pid.0,
+            branch: nscope,
             node_id: file_node_id,
             path: self.handle_path_for_events(path),
             kind: HandleType::File {
@@ -8156,7 +8316,7 @@ impl FsCore {
         self.ensure_parent_dir_allows_creation(pid, parent_id)?;
 
         let nodes = self.nodes.lock().unwrap();
-        let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+        let parent_node = nodes.get(branch, &parent_id).ok_or(FsError::NotFound)?;
 
         match &parent_node.kind {
             NodeKind::Directory { children } => {
@@ -8171,14 +8331,14 @@ impl FsCore {
 
         // Allocate content for the file
         let content_id = self.storage.allocate(&[])?;
-        let file_node_id = self.create_file_node(content_id)?;
+        let file_node_id = self.create_file_node(branch, content_id)?;
 
-        self.link_child_into_parent(parent_id, parent_name, file_node_id)?;
+        self.link_child_into_parent(branch, parent_id, parent_name, file_node_id)?;
 
         // Set ownership to creating process
         if let Some(user) = user_opt {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(n) = nodes.get_mut(&file_node_id) {
+            if let Some(n) = nodes.get_mut(branch, &file_node_id) {
                 n.uid = user.uid;
                 n.gid = user.gid;
             }
@@ -8189,6 +8349,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             owner: pid.0,
+            branch,
             node_id: file_node_id,
             path: self.handle_path_for_events(path),
             kind: HandleType::File {
@@ -8241,6 +8402,7 @@ impl FsCore {
     /// path that hands out a lower-layer fd directly would break
     /// overlay coherence and must not be added here.
     pub fn open(&self, pid: &PID, path: &Path, opts: &OpenOptions) -> FsResult<HandleId> {
+        let nscope = self.branch_for_process(pid);
         match self.resolve_path(pid, path) {
             Ok((node_id, _)) => {
                 // Permission check
@@ -8249,7 +8411,7 @@ impl FsCore {
                         return Err(FsError::AccessDenied);
                     };
                     let nodes = self.nodes.lock().unwrap();
-                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
                     let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
                     self.log_permission_event(
                         "open",
@@ -8270,7 +8432,7 @@ impl FsCore {
                 }
 
                 // Check share mode conflicts with existing handles
-                if self.share_mode_conflicts(node_id, opts) {
+                if self.share_mode_conflicts(nscope, node_id, opts) {
                     return Err(FsError::AccessDenied);
                 }
 
@@ -8279,6 +8441,7 @@ impl FsCore {
                 let handle = Handle {
                     id: handle_id,
                     owner: pid.0,
+                    branch: nscope,
                     node_id,
                     path: self.handle_path_for_events(path),
                     kind: HandleType::File {
@@ -8360,7 +8523,7 @@ impl FsCore {
                         return Err(FsError::AccessDenied);
                     };
                     let nodes = self.nodes.lock().unwrap();
-                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
                     let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
                     self.log_permission_event(
                         "open",
@@ -8381,7 +8544,7 @@ impl FsCore {
                 }
 
                 // Check share mode conflicts with existing handles
-                if self.share_mode_conflicts(node_id, opts) {
+                if self.share_mode_conflicts(branch, node_id, opts) {
                     return Err(FsError::AccessDenied);
                 }
 
@@ -8413,7 +8576,7 @@ impl FsCore {
                 // is `writable_open_of_shared_content_must_diverge_backing_paths`
                 // in `tests/mod.rs`.
                 if opts.write || opts.append || opts.truncate {
-                    self.eager_upperize_for_write(node_id)?;
+                    self.eager_upperize_for_write(branch, node_id)?;
                 }
 
                 // Create handle
@@ -8421,6 +8584,7 @@ impl FsCore {
                 let handle = Handle {
                     id: handle_id,
                     owner: pid.0,
+                    branch,
                     node_id,
                     path: self.handle_path_for_events(path),
                     kind: HandleType::File {
@@ -8467,22 +8631,23 @@ impl FsCore {
                         return Err(FsError::AccessDenied);
                     };
                     let nodes = self.nodes.lock().unwrap();
-                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
                     let allow = self.allowed_for_user(node, &user, opts.read, opts.write, false);
                     if !allow {
                         return Err(FsError::AccessDenied);
                     }
                 }
-                if self.share_mode_conflicts(node_id, opts) {
+                if self.share_mode_conflicts(branch, node_id, opts) {
                     return Err(FsError::AccessDenied);
                 }
                 if opts.write || opts.append || opts.truncate {
-                    self.eager_upperize_for_write(node_id)?;
+                    self.eager_upperize_for_write(branch, node_id)?;
                 }
                 let handle_id = self.allocate_handle_id();
                 let handle = Handle {
                     id: handle_id,
                     owner: pid.0,
+                    branch,
                     node_id,
                     path: self.handle_path_for_events(path),
                     kind: HandleType::File {
@@ -8502,15 +8667,19 @@ impl FsCore {
     /// at the call site in `open_in_branch` for the full rationale —
     /// briefly, this enforces the spec's "Eager Upperization" rule so
     /// FUSE-passthrough writes can't bleed across CoW boundaries.
-    fn eager_upperize_for_write(&self, node_id: NodeId) -> FsResult<()> {
+    fn eager_upperize_for_write(&self, nscope: BranchId, node_id: NodeId) -> FsResult<()> {
         // First pass under the lock: collect the (stream_name, content_id)
         // pairs that need cloning.  We can't hold the nodes lock across
         // `storage.clone_cow` because the backstore may take its own
         // locks; doing the clone outside avoids any chance of
         // lock-ordering inversion under heavy concurrency.
+        // `get_mut`, not `get`: if another table (a snapshot, another
+        // branch) still holds this object's version, it gives this branch
+        // its own version first and marks its streams shared, which is what
+        // `is_content_shared` reads.
         let to_clone: Vec<(String, ContentId)> = {
-            let nodes = self.nodes.lock().unwrap();
-            let Some(node) = nodes.get(&node_id) else {
+            let mut nodes = self.nodes.lock().unwrap();
+            let Some(node) = nodes.get_mut(nscope, &node_id) else {
                 return Err(FsError::NotFound);
             };
             match &node.kind {
@@ -8535,7 +8704,7 @@ impl FsCore {
             // race window and dwarfed by what we'd lose in
             // correctness if we skipped the check).
             let mut nodes = self.nodes.lock().unwrap();
-            let Some(node) = nodes.get_mut(&node_id) else {
+            let Some(node) = nodes.get_mut(nscope, &node_id) else {
                 return Err(FsError::NotFound);
             };
             if let NodeKind::File { streams } = &mut node.kind {
@@ -8559,6 +8728,7 @@ impl FsCore {
         want_write: bool,
         want_exec: bool,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         if !self.config.security.enforce_posix_permissions {
             return Ok(());
         }
@@ -8570,7 +8740,7 @@ impl FsCore {
         let allowed = match self.resolve_path(pid, path) {
             Ok((node_id, _)) => {
                 let nodes = self.nodes.lock().unwrap();
-                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
                 if self.permissions_log_enabled() {
                     let node_mode = format!("{:o}", node.mode);
                     let branch_id = self.branch_for_process(pid);
@@ -8647,6 +8817,7 @@ impl FsCore {
         _mode: u32,
         symlink_depth: u32,
     ) -> Result<i64, String> {
+        let nscope = self.branch_for_process(&PID::new(pid));
         const MAX_SYMLINK_DEPTH: u32 = 40;
         if symlink_depth > MAX_SYMLINK_DEPTH {
             return Err("Too many levels of symbolic links".to_string());
@@ -8708,7 +8879,7 @@ impl FsCore {
                 // Check if the resolved node is a directory and enforce permissions
                 {
                     let nodes = self.nodes.lock().unwrap();
-                    if let Some(node) = nodes.get(&node_id) {
+                    if let Some(node) = nodes.get(nscope, &node_id) {
                         if matches!(&node.kind, NodeKind::Directory { .. }) && write {
                             return Err("Is a directory".to_string());
                         }
@@ -8732,7 +8903,7 @@ impl FsCore {
                 // If the resolved node is a symlink, follow it by resolving the target
                 {
                     let nodes = self.nodes.lock().unwrap();
-                    if let Some(node) = nodes.get(&node_id) {
+                    if let Some(node) = nodes.get(nscope, &node_id) {
                         if let NodeKind::Symlink { target, .. } = &node.kind {
                             if nofollow {
                                 return Err("Too many levels of symbolic links".to_string());
@@ -9244,7 +9415,9 @@ impl FsCore {
                                 if self.config.security.enforce_posix_permissions {
                                     if let Some(user) = self.user_for_process(&pid_struct) {
                                         let nodes = self.nodes.lock().unwrap();
-                                        if let Some(parent_node) = nodes.get(&parent_node_id) {
+                                        if let Some(parent_node) =
+                                            nodes.get(nscope, &parent_node_id)
+                                        {
                                             if !self.allowed_for_user(
                                                 parent_node,
                                                 &user,
@@ -9314,12 +9487,14 @@ impl FsCore {
                                 };
 
                                 // Add to nodes
-                                self.nodes.lock().unwrap().insert(file_node_id, file_node);
+                                self.nodes.lock().unwrap().insert(nscope, file_node_id, file_node);
 
                                 // Add to parent directory
                                 {
                                     let mut nodes = self.nodes.lock().unwrap();
-                                    if let Some(parent_node) = nodes.get_mut(&parent_node_id) {
+                                    if let Some(parent_node) =
+                                        nodes.get_mut(nscope, &parent_node_id)
+                                    {
                                         if let NodeKind::Directory { children } =
                                             &mut parent_node.kind
                                         {
@@ -9501,7 +9676,7 @@ impl FsCore {
                                     };
                                     if let Some(arc) = cached {
                                         let mut nodes = self.nodes.lock().unwrap();
-                                        if let Some(node) = nodes.get_mut(&file_node_id) {
+                                        if let Some(node) = nodes.get_mut(nscope, &file_node_id) {
                                             node.passthrough_fd = Some(arc);
                                         }
                                     }
@@ -10068,11 +10243,12 @@ impl FsCore {
         } else {
             let user = self.user_for_process(&PID::new(pid));
             match self.resolve_path_impl(branch_id, &expanded, user) {
-                Ok((node_id, _)) => match self.nodes.lock().unwrap().get(&node_id).map(|n| &n.kind)
-                {
-                    Some(NodeKind::Symlink { kind, .. }) => kind.reparse_tag(),
-                    _ => 0,
-                },
+                Ok((node_id, _)) => {
+                    match self.nodes.lock().unwrap().get(branch_id, &node_id).map(|n| &n.kind) {
+                        Some(NodeKind::Symlink { kind, .. }) => kind.reparse_tag(),
+                        _ => 0,
+                    }
+                }
                 Err(_) => 0,
             }
         };
@@ -10224,7 +10400,7 @@ impl FsCore {
                 }
                 let (is_dir, link_kind) = {
                     let nodes = self.nodes.lock().unwrap();
-                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    let node = nodes.get(branch_id, &node_id).ok_or(FsError::NotFound)?;
                     match &node.kind {
                         NodeKind::Directory { .. } => (true, None),
                         NodeKind::Symlink { kind, .. } => (false, Some(*kind)),
@@ -10264,7 +10440,7 @@ impl FsCore {
                     || (flags & platform::O_APPEND) != 0
                     || (flags & platform::O_TRUNC) != 0
                 {
-                    self.eager_upperize_for_write(node_id)?;
+                    self.eager_upperize_for_write(branch_id, node_id)?;
                 }
                 Ok((upper_path, Some(false)))
             }
@@ -10302,7 +10478,7 @@ impl FsCore {
                                 || (flags & platform::O_APPEND) != 0
                                 || (flags & platform::O_TRUNC) != 0
                             {
-                                self.eager_upperize_for_write(node_id)?;
+                                self.eager_upperize_for_write(branch_id, node_id)?;
                             }
                             return Ok((upper_path, Some(false)));
                         }
@@ -10449,16 +10625,17 @@ impl FsCore {
         node_id_u64: u64,
         opts: &OpenOptions,
     ) -> FsResult<HandleId> {
+        let nscope = self.branch_for_process(pid);
         let node_id = NodeId(node_id_u64);
 
         // Verify node exists
         {
             let nodes = self.nodes.lock().unwrap();
-            let _ = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            let _ = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
         }
 
         // Check share mode conflicts with existing handles
-        if self.share_mode_conflicts(node_id, opts) {
+        if self.share_mode_conflicts(nscope, node_id, opts) {
             return Err(FsError::AccessDenied);
         }
 
@@ -10467,6 +10644,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             owner: pid.0,
+            branch: nscope,
             node_id,
             path,
             kind: HandleType::File {
@@ -10492,6 +10670,7 @@ impl FsCore {
         offset: u64,
         buf: &mut [u8],
     ) -> FsResult<usize> {
+        let nscope = self.handle_branch(handle_id)?;
         let (node_id, stream_name) = {
             let handles = self.handles.lock().unwrap();
             let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
@@ -10524,7 +10703,7 @@ impl FsCore {
         // — the deadlock that wedges the macOS FSKit extension.
         let content_id = {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
 
             match &node.kind {
                 NodeKind::File { streams } => {
@@ -10549,6 +10728,7 @@ impl FsCore {
         offset: u64,
         data: &[u8],
     ) -> FsResult<usize> {
+        let nscope = self.handle_branch(handle_id)?;
         let (node_id, stream_name, handle_path, append) = {
             let handles = self.handles.lock().unwrap();
             let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
@@ -10604,14 +10784,16 @@ impl FsCore {
         // serialized every unrelated operation on the volume behind each
         // write's blocking storage I/O, which is what deadlocks the macOS
         // FSKit extension (`mount`/`ps` hang) under a write-heavy workload.
-        let stream_lock = self.stream_write_lock(node_id, &stream_name);
+        let stream_lock = self.stream_write_lock(nscope, node_id, &stream_name);
         let _stream_guard = stream_lock.lock().unwrap();
 
         // Phase 1 — metadata only, under `nodes`. Establishes the stream and
         // picks the offset. No storage I/O happens while the map is locked.
+        // `get_mut`, not `get`: the version this branch writes must be its
+        // own (see `eager_upperize_for_write`).
         let existing = {
-            let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
             match &node.kind {
                 NodeKind::File { streams } => streams
                     .get(&stream_name)
@@ -10629,7 +10811,7 @@ impl FsCore {
                 // map lock; the stream lock makes the create-then-insert safe.
                 let new_content_id = self.storage.allocate(&[])?;
                 let mut nodes = self.nodes.lock().unwrap();
-                let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+                let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
                 match &mut node.kind {
                     NodeKind::File { streams } => {
                         let entry = streams
@@ -10654,7 +10836,7 @@ impl FsCore {
         let content_id = if needs_cow {
             let new_content_id = self.storage.clone_cow(content_id_before_cow)?;
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
                     let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
@@ -10676,7 +10858,7 @@ impl FsCore {
         // concurrent reader never sees a length covering unwritten bytes.
         {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
                     let entry = streams.get_mut(&stream_name).ok_or(FsError::NotFound)?;
@@ -10717,6 +10899,7 @@ impl FsCore {
         offset: u64,
         len: u64,
     ) -> FsResult<()> {
+        let nscope = self.handle_branch(handle_id)?;
         if len == 0 {
             return Ok(());
         }
@@ -10751,7 +10934,7 @@ impl FsCore {
 
         let content_id = {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
                     if !streams.contains_key(&stream_name) {
@@ -10774,7 +10957,7 @@ impl FsCore {
 
         {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
                     if let Some(stream) = streams.get_mut(&stream_name) {
@@ -10819,6 +11002,7 @@ impl FsCore {
         dst_offset: u64,
         len: u64,
     ) -> FsResult<u64> {
+        let nscope = self.branch_for_process(pid);
         if len == 0 {
             return Ok(0);
         }
@@ -10867,7 +11051,7 @@ impl FsCore {
 
         if let Some(user_ref) = user.as_ref() {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&src_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get(nscope, &src_info.0).ok_or(FsError::NotFound)?;
             if !self.allowed_for_user(node, user_ref, true, false, false) {
                 return Err(FsError::AccessDenied);
             }
@@ -10875,7 +11059,7 @@ impl FsCore {
 
         if let Some(user_ref) = user.as_ref() {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&dst_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get(nscope, &dst_info.0).ok_or(FsError::NotFound)?;
             if !self.allowed_for_user(node, user_ref, false, true, false) {
                 return Err(FsError::AccessDenied);
             }
@@ -10883,7 +11067,7 @@ impl FsCore {
 
         let src_content = {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&src_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get(nscope, &src_info.0).ok_or(FsError::NotFound)?;
             match &node.kind {
                 NodeKind::File { streams } => streams
                     .get(&src_info.1)
@@ -10895,7 +11079,7 @@ impl FsCore {
 
         let dst_content = {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&dst_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(nscope, &dst_info.0).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
                     let entry = streams.get_mut(&dst_info.1).ok_or(FsError::NotFound)?;
@@ -10919,7 +11103,7 @@ impl FsCore {
 
         {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&dst_info.0).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(nscope, &dst_info.0).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
                     if let Some(stream) = streams.get_mut(&dst_info.1) {
@@ -10954,6 +11138,7 @@ impl FsCore {
     }
 
     pub fn fsync(&self, pid: &PID, handle_id: HandleId, data_only: bool) -> FsResult<()> {
+        let nscope = self.handle_branch(handle_id)?;
         let (node_id, stream_name) = {
             let handles = self.handles.lock().unwrap();
             let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
@@ -10979,7 +11164,7 @@ impl FsCore {
 
         let content_id = {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
 
             match &node.kind {
                 NodeKind::File { streams } => streams
@@ -10990,7 +11175,13 @@ impl FsCore {
             }
         };
 
-        self.storage.sync(content_id, data_only)
+        self.storage.sync(content_id, data_only)?;
+        // On a persistent core an fsync also commits the metadata, so the
+        // file's size and name survive a crash too.
+        if let Some(persistence) = &self.persistence {
+            persistence.commit()?;
+        }
+        Ok(())
     }
 
     /// Check if a stream is currently shared (clean) and requires CoW before writing.
@@ -11003,10 +11194,15 @@ impl FsCore {
     /// Returns an owned handle so the caller can drop the map lock before
     /// acquiring the stream lock — holding the map while blocking on a stream
     /// would just reintroduce a global choke point.
-    fn stream_write_lock(&self, node_id: NodeId, stream_name: &str) -> StreamWriteLock {
+    fn stream_write_lock(
+        &self,
+        branch: BranchId,
+        node_id: NodeId,
+        stream_name: &str,
+    ) -> StreamWriteLock {
         let mut table = self.stream_write_locks.lock().unwrap();
         table
-            .entry((node_id, stream_name.to_string()))
+            .entry((branch, node_id, stream_name.to_string()))
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
     }
@@ -11017,9 +11213,15 @@ impl FsCore {
     }
 
     /// Check if a lock conflicts with existing locks
-    fn lock_conflicts(&self, node_id: NodeId, new_lock: &LockRange, handle_id: HandleId) -> bool {
+    fn lock_conflicts(
+        &self,
+        branch: BranchId,
+        node_id: NodeId,
+        new_lock: &LockRange,
+        handle_id: HandleId,
+    ) -> bool {
         let locks = self.locks.lock().unwrap();
-        if let Some(node_locks) = locks.locks.get(&node_id) {
+        if let Some(node_locks) = locks.locks.get(&(branch, node_id)) {
             for existing_lock in node_locks {
                 // For POSIX semantics, same handle cannot have conflicting locks
                 if existing_lock.handle_id == handle_id
@@ -11058,11 +11260,16 @@ impl FsCore {
     }
 
     /// Check if opening with given options would conflict with existing handles (Windows share modes)
-    fn share_mode_conflicts(&self, node_id: NodeId, options: &OpenOptions) -> bool {
+    fn share_mode_conflicts(
+        &self,
+        branch: BranchId,
+        node_id: NodeId,
+        options: &OpenOptions,
+    ) -> bool {
         let handles = self.handles.lock().unwrap();
 
         for handle in handles.values() {
-            if handle.node_id != node_id {
+            if handle.branch != branch || handle.node_id != node_id {
                 continue;
             }
 
@@ -11128,10 +11335,10 @@ impl FsCore {
     /// delete.
     pub fn close_handles_for_pid(&self, pid: &PID) -> usize {
         let mut handles = self.handles.lock().unwrap();
-        let doomed: Vec<(HandleId, NodeId)> = handles
+        let doomed: Vec<(HandleId, (BranchId, NodeId))> = handles
             .iter()
             .filter(|(_, h)| h.owner == pid.0)
-            .map(|(id, h)| (*id, h.node_id))
+            .map(|(id, h)| (*id, (h.branch, h.node_id)))
             .collect();
         for (handle_id, _) in &doomed {
             handles.remove(handle_id);
@@ -11162,22 +11369,36 @@ impl FsCore {
         }
     }
 
-    fn handle_stream_info(&self, handle_id: HandleId) -> FsResult<(NodeId, String, ContentId)> {
-        let (node_id, stream_name) = {
+    /// The branch whose object table a handle's object is in.
+    fn handle_branch(&self, handle_id: HandleId) -> FsResult<BranchId> {
+        let handles = self.handles.lock().unwrap();
+        handles
+            .get(&handle_id)
+            .map(|handle| handle.branch)
+            .ok_or(FsError::InvalidArgument)
+    }
+
+    fn handle_stream_info(
+        &self,
+        handle_id: HandleId,
+    ) -> FsResult<(BranchId, NodeId, String, ContentId)> {
+        let (branch, node_id, stream_name) = {
             let handles = self.handles.lock().unwrap();
             let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
 
             match &handle.kind {
-                HandleType::File { .. } => {
-                    (handle.node_id, Self::get_stream_name(handle).to_string())
-                }
+                HandleType::File { .. } => (
+                    handle.branch,
+                    handle.node_id,
+                    Self::get_stream_name(handle).to_string(),
+                ),
                 HandleType::Directory { .. } => return Err(FsError::InvalidArgument),
             }
         };
 
         let content_id = {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
 
             match &node.kind {
                 NodeKind::File { streams } => streams
@@ -11188,12 +11409,12 @@ impl FsCore {
             }
         };
 
-        Ok((node_id, stream_name, content_id))
+        Ok((branch, node_id, stream_name, content_id))
     }
 
     /// Returns the filesystem path backing the default stream for a file handle, if any.
     pub fn handle_backing_path(&self, handle_id: HandleId) -> Option<PathBuf> {
-        let (_, _, content_id) = self.handle_stream_info(handle_id).ok()?;
+        let (_, _, _, content_id) = self.handle_stream_info(handle_id).ok()?;
         self.storage.get_content_path(content_id)
     }
 
@@ -11207,7 +11428,7 @@ impl FsCore {
         handle_id: HandleId,
         options: &OpenOptions,
     ) -> FsResult<crate::storage::PassthroughBackingHandle> {
-        let (_, _, content_id) = self.handle_stream_info(handle_id)?;
+        let (_, _, _, content_id) = self.handle_stream_info(handle_id)?;
         let write_intent = options.write || options.truncate;
         self.storage
             .open_backing_file_for_passthrough(content_id, write_intent, options.append)
@@ -11220,10 +11441,14 @@ impl FsCore {
     /// silently swallowed because this is invoked from the getattr hot path
     /// and we don't want a transient stat failure to mask a real attr
     /// lookup.
-    pub(crate) fn refresh_node_backing_size_if_passthrough(&self, node_id: NodeId) {
+    pub(crate) fn refresh_node_backing_size_if_passthrough(
+        &self,
+        nscope: BranchId,
+        node_id: NodeId,
+    ) {
         let content_id = {
             let nodes = self.nodes.lock().unwrap();
-            let Some(node) = nodes.get(&node_id) else {
+            let Some(node) = nodes.get(nscope, &node_id) else {
                 return;
             };
             let NodeKind::File { streams } = &node.kind else {
@@ -11243,7 +11468,7 @@ impl FsCore {
         let len = metadata.len();
 
         let mut nodes = self.nodes.lock().unwrap();
-        let Some(node) = nodes.get_mut(&node_id) else {
+        let Some(node) = nodes.get_mut(nscope, &node_id) else {
             return;
         };
         let NodeKind::File { streams } = &mut node.kind else {
@@ -11258,7 +11483,7 @@ impl FsCore {
     }
 
     pub fn refresh_backing_len(&self, handle_id: HandleId) -> FsResult<()> {
-        let (node_id, stream_name, content_id) = self.handle_stream_info(handle_id)?;
+        let (branch, node_id, stream_name, content_id) = self.handle_stream_info(handle_id)?;
         let path = self.storage.get_content_path(content_id).ok_or(FsError::Unsupported)?;
         let metadata = fs::metadata(&path)?;
         let len = metadata.len();
@@ -11266,7 +11491,7 @@ impl FsCore {
         let (sec, nsec) = Self::current_time_components();
 
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(branch, &node_id).ok_or(FsError::NotFound)?;
         match &mut node.kind {
             NodeKind::File { streams } => {
                 if let Some(stream) = streams.get_mut(&stream_name) {
@@ -11291,16 +11516,17 @@ impl FsCore {
         let mut handles = self.handles.lock().unwrap();
         let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
         let node_id = handle.node_id;
+        let branch = handle.branch;
         let was_deleted = handle.kind.deleted();
 
         handles.remove(&handle_id);
 
         // Clean up any locks held by this handle
         let mut locks = self.locks.lock().unwrap();
-        if let Some(node_locks) = locks.locks.get_mut(&node_id) {
+        if let Some(node_locks) = locks.locks.get_mut(&(branch, node_id)) {
             node_locks.retain(|lock| lock.handle_id != handle_id);
             if node_locks.is_empty() {
-                locks.locks.remove(&node_id);
+                locks.locks.remove(&(branch, node_id));
             }
         }
         drop(locks);
@@ -11308,10 +11534,11 @@ impl FsCore {
         // If this was the last handle to a deleted object with no remaining
         // links, remove the node.
         if was_deleted {
-            let remaining_handles = handles.values().any(|h| h.node_id == node_id);
-            if !remaining_handles && self.node_link_count(node_id) == 0 {
+            let remaining_handles =
+                handles.values().any(|h| h.branch == branch && h.node_id == node_id);
+            if !remaining_handles && self.node_link_count(branch, node_id) == 0 {
                 let mut nodes = self.nodes.lock().unwrap();
-                nodes.remove(&node_id);
+                nodes.remove(branch, &node_id);
             }
         }
 
@@ -11322,17 +11549,17 @@ impl FsCore {
     pub fn lock(&self, handle_id: HandleId, range: LockRange) -> FsResult<()> {
         let handles = self.handles.lock().unwrap();
         let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
-        let node_id = handle.node_id;
+        let key = (handle.branch, handle.node_id);
         drop(handles);
 
         // Check for conflicts
-        if self.lock_conflicts(node_id, &range, handle_id) {
+        if self.lock_conflicts(key.0, key.1, &range, handle_id) {
             return Err(FsError::Busy); // Lock conflict
         }
 
         // Add the lock
         let mut locks = self.locks.lock().unwrap();
-        let node_locks = locks.locks.entry(node_id).or_default();
+        let node_locks = locks.locks.entry(key).or_default();
         node_locks.push(ActiveLock { handle_id, range });
 
         Ok(())
@@ -11341,12 +11568,12 @@ impl FsCore {
     pub fn unlock(&self, handle_id: HandleId, range: LockRange) -> FsResult<()> {
         let handles = self.handles.lock().unwrap();
         let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
-        let node_id = handle.node_id;
+        let key = (handle.branch, handle.node_id);
         drop(handles);
 
         // Find and remove matching locks
         let mut locks = self.locks.lock().unwrap();
-        if let Some(node_locks) = locks.locks.get_mut(&node_id) {
+        if let Some(node_locks) = locks.locks.get_mut(&key) {
             // Remove locks that match the handle and range
             node_locks.retain(|lock| {
                 !(lock.handle_id == handle_id
@@ -11357,7 +11584,7 @@ impl FsCore {
 
             // Clean up empty lock lists
             if node_locks.is_empty() {
-                locks.locks.remove(&node_id);
+                locks.locks.remove(&key);
             }
         }
 
@@ -11365,10 +11592,11 @@ impl FsCore {
     }
 
     pub fn set_times(&self, pid: &PID, path: &Path, times: FileTimes) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         // Overlay: copy-up lower-only files before mutation
         self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, _) = self.resolve_path(pid, path)?;
-        self.update_node_times(node_id, times);
+        self.update_node_times(nscope, node_id, times);
 
         // Emit Modified event for metadata change
         #[cfg(feature = "events")]
@@ -11381,6 +11609,7 @@ impl FsCore {
 
     // Directory operations
     pub fn mkdir(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         // Links in the branch are followed before classification (M2).
         let expanded = self.expand_links_for(pid, path, false)?;
         let path: &Path = &expanded;
@@ -11569,7 +11798,7 @@ impl FsCore {
         if self.config.security.enforce_posix_permissions {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
-                let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+                let parent_node = nodes.get(nscope, &parent_id).ok_or(FsError::NotFound)?;
                 if !self.allowed_for_user(parent_node, &user, false, true, true) {
                     return Err(FsError::AccessDenied);
                 }
@@ -11577,7 +11806,7 @@ impl FsCore {
         }
 
         let nodes = self.nodes.lock().unwrap();
-        let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+        let parent_node = nodes.get(nscope, &parent_id).ok_or(FsError::NotFound)?;
 
         match &parent_node.kind {
             NodeKind::Directory { children } => {
@@ -11591,12 +11820,12 @@ impl FsCore {
         drop(nodes);
 
         // Create directory node
-        let dir_node_id = self.create_directory_node()?;
+        let dir_node_id = self.create_directory_node(nscope)?;
 
         // Initialize directory node ownership and mode
         {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(dir_node) = nodes.get_mut(&dir_node_id) {
+            if let Some(dir_node) = nodes.get_mut(nscope, &dir_node_id) {
                 if let Some(user) = self.user_for_process(pid) {
                     dir_node.uid = user.uid;
                     dir_node.gid = user.gid;
@@ -11605,7 +11834,7 @@ impl FsCore {
             }
         }
 
-        self.link_child_into_parent(parent_id, dir_name, dir_node_id)?;
+        self.link_child_into_parent(nscope, parent_id, dir_name, dir_node_id)?;
 
         // A new directory: where the branch took the name from the lower
         // layer, its whiteout goes and the directory is opaque — nothing the
@@ -11728,7 +11957,7 @@ impl FsCore {
         if self.config.security.enforce_posix_permissions {
             if let Some(user) = &user_opt {
                 let nodes = self.nodes.lock().unwrap();
-                let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+                let parent_node = nodes.get(branch, &parent_id).ok_or(FsError::NotFound)?;
                 if !self.allowed_for_user(parent_node, user, false, true, true) {
                     return Err(FsError::AccessDenied);
                 }
@@ -11736,7 +11965,7 @@ impl FsCore {
         }
 
         let nodes = self.nodes.lock().unwrap();
-        let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
+        let parent_node = nodes.get(branch, &parent_id).ok_or(FsError::NotFound)?;
 
         match &parent_node.kind {
             NodeKind::Directory { children } => {
@@ -11750,12 +11979,12 @@ impl FsCore {
         drop(nodes);
 
         // Create directory node
-        let dir_node_id = self.create_directory_node()?;
+        let dir_node_id = self.create_directory_node(branch)?;
 
         // Initialize directory node ownership and mode
         {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(dir_node) = nodes.get_mut(&dir_node_id) {
+            if let Some(dir_node) = nodes.get_mut(branch, &dir_node_id) {
                 if let Some(user) = user_opt {
                     dir_node.uid = user.uid;
                     dir_node.gid = user.gid;
@@ -11764,7 +11993,7 @@ impl FsCore {
             }
         }
 
-        self.link_child_into_parent(parent_id, dir_name, dir_node_id)?;
+        self.link_child_into_parent(branch, parent_id, dir_name, dir_node_id)?;
         // Made where the branch took the name from the lower layer, the
         // directory is new and opaque, as `mkdir` makes it.
         self.branch_made_object_at(branch, path, true);
@@ -11863,6 +12092,7 @@ impl FsCore {
     }
 
     pub fn rmdir(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         let (path, plan) = self.plan_rmdir(pid, path)?;
         let path: &Path = &path;
         match plan {
@@ -11877,7 +12107,7 @@ impl FsCore {
                 name,
                 branch,
             } => {
-                self.unlink_child_from_parent(parent_id, &name);
+                self.unlink_child_from_parent(nscope, parent_id, &name);
                 self.remove_backstore_dir_for_path(path);
                 self.record_interpose_backstore_tombstone(pid, path);
                 self.branch_object_left(branch, path, None);
@@ -11885,7 +12115,7 @@ impl FsCore {
                 // Remove the directory node itself to avoid leaking nodes
                 {
                     let mut nodes = self.nodes.lock().unwrap();
-                    nodes.remove(&node_id);
+                    nodes.remove(nscope, &node_id);
                 }
 
                 // Emit event
@@ -11914,6 +12144,7 @@ impl FsCore {
     /// Every refusal `rmdir` can give is made here, so [`FsCore::check_rmdir`]
     /// answers as `rmdir` would.
     fn plan_rmdir(&self, pid: &PID, path: &Path) -> FsResult<(PathBuf, RmdirPlan)> {
+        let nscope = self.branch_for_process(pid);
         // Links in the branch are followed before classification (M2).
         let expanded = self.expand_links_for(pid, path, false)?;
         let path: &Path = &expanded;
@@ -11966,7 +12197,7 @@ impl FsCore {
 
                 let node = {
                     let nodes = self.nodes.lock().unwrap();
-                    nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+                    nodes.get(nscope, &node_id).cloned().ok_or(FsError::NotFound)?
                 };
 
                 let branch_id = self.branch_for_process(pid);
@@ -12059,11 +12290,12 @@ impl FsCore {
 
     // Optional readdir+ that includes attributes without extra getattr calls (libfuse pattern)
     pub fn readdir_plus(&self, pid: &PID, path: &Path) -> FsResult<Vec<(DirEntry, Attributes)>> {
+        let nscope = self.branch_for_process(pid);
         // Check if there's an upper directory
         match self.resolve_path(pid, path) {
             Ok((node_id, _)) => {
                 let nodes = self.nodes.lock().unwrap();
-                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
 
                 match &node.kind {
                     NodeKind::Directory { children } => {
@@ -12078,11 +12310,19 @@ impl FsCore {
                         // In overlay mode with unsealed branch, merge upper and lower entries.
                         // For sealed branches (Eager), only show upper entries.
                         if self.should_fallback_to_lower(pid) {
-                            return self.readdir_plus_overlay(pid, path, children, &nodes);
+                            return self.readdir_plus_overlay(
+                                pid,
+                                path,
+                                children,
+                                nodes.table(nscope).ok_or(FsError::NotFound)?,
+                            );
                         }
 
                         // Non-overlay or sealed branch: just upper entries
-                        return self.readdir_plus_upper_only(children, &nodes);
+                        return self.readdir_plus_upper_only(
+                            children,
+                            nodes.table(nscope).ok_or(FsError::NotFound)?,
+                        );
                     }
                     NodeKind::File { .. } => return Err(FsError::NotADirectory),
                     NodeKind::Symlink { .. } => return Err(FsError::NotADirectory),
@@ -12121,7 +12361,7 @@ impl FsCore {
     fn readdir_plus_upper_only(
         &self,
         children: &HashMap<String, NodeId>,
-        nodes: &HashMap<NodeId, Node>,
+        nodes: &crate::node_tables::NodeMap,
     ) -> FsResult<Vec<(DirEntry, Attributes)>> {
         // Collect and sort child names for stable ordering
         let mut names: Vec<_> = children.keys().cloned().collect();
@@ -12187,7 +12427,7 @@ impl FsCore {
         pid: &PID,
         path: &Path,
         upper_children: &HashMap<String, NodeId>,
-        nodes: &HashMap<NodeId, Node>,
+        nodes: &crate::node_tables::NodeMap,
     ) -> FsResult<Vec<(DirEntry, Attributes)>> {
         // Keyed by `casefold::fold_key`, NOT by the raw name: "upper shadows
         // lower" has to hold under the configured case policy.  With an
@@ -12289,6 +12529,7 @@ impl FsCore {
     /// merge, upper-shadows-lower — now exists in exactly one place, so the two
     /// entry points cannot disagree again.
     pub fn readdir_plus_raw(&self, pid: &PID, path: &Path) -> FsResult<Vec<(Vec<u8>, Attributes)>> {
+        let nscope = self.branch_for_process(pid);
         let merged = self.readdir_plus(pid, path)?;
 
         // Upper nodes may have preserved their original name bytes at create
@@ -12297,12 +12538,14 @@ impl FsCore {
         let raw_names: HashMap<String, Vec<u8>> = match self.resolve_path(pid, path) {
             Ok((node_id, _)) => {
                 let nodes = self.nodes.lock().unwrap();
-                match nodes.get(&node_id).map(|node| &node.kind) {
+                match nodes.get(nscope, &node_id).map(|node| &node.kind) {
                     Some(NodeKind::Directory { children }) => children
                         .iter()
                         .filter_map(|(name, child_id)| {
-                            let raw =
-                                nodes.get(child_id)?.xattrs.get("user.agentharborfs.rawname")?;
+                            let raw = nodes
+                                .get(nscope, child_id)?
+                                .xattrs
+                                .get("user.agentharborfs.rawname")?;
                             Some((name.clone(), raw.clone()))
                         })
                         .collect(),
@@ -12326,6 +12569,7 @@ impl FsCore {
 
     /// Open a directory handle
     pub fn opendir(&self, pid: &PID, path: &Path) -> FsResult<HandleId> {
+        let nscope = self.branch_for_process(pid);
         // Links in the branch are followed before classification (M2).
         let expanded = self.expand_links_for(pid, path, true)?;
         let path: &Path = &expanded;
@@ -12378,6 +12622,7 @@ impl FsCore {
                     let handle = Handle {
                         id: handle_id,
                         owner: pid.0,
+                        branch: nscope,
                         node_id,
                         path: self.handle_path_for_events(path),
                         kind: HandleType::Directory {
@@ -12413,7 +12658,7 @@ impl FsCore {
                 return Err(FsError::AccessDenied);
             };
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
             let allow = self.allowed_for_user(node, &user, true, false, false);
             self.log_permission_event(
                 "opendir",
@@ -12443,6 +12688,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             owner: pid.0,
+            branch: nscope,
             node_id: node_id.unwrap_or(NodeId(0)),
             path: self.handle_path_for_events(path),
             kind: HandleType::Directory {
@@ -12681,10 +12927,11 @@ impl FsCore {
     /// not there, one that is not a directory of the branch or of the lower
     /// layer, a directory the caller may not search. Lists nothing.
     fn check_workspace_dir_listable(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         match self.resolve_path(pid, path) {
             Ok((node_id, _)) => {
                 let nodes = self.nodes.lock().unwrap();
-                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
                 if !matches!(node.kind, NodeKind::Directory { .. }) {
                     return Err(FsError::NotADirectory);
                 }
@@ -12736,16 +12983,18 @@ impl FsCore {
 
     // Extended attributes operations
     pub fn xattr_get(&self, pid: &PID, path: &Path, name: &str) -> FsResult<Vec<u8>> {
+        let nscope = self.branch_for_process(pid);
         let (node_id, _) = self.resolve_path(pid, path)?;
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
         node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
     }
 
     pub fn xattr_set(&self, pid: &PID, path: &Path, name: &str, value: &[u8]) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         let (node_id, _) = self.resolve_path(pid, path)?;
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&node_id) {
+        if let Some(node) = nodes.get_mut(nscope, &node_id) {
             node.xattrs.insert(name.to_string(), value.to_vec());
 
             // Emit Modified event for metadata change
@@ -12762,16 +13011,18 @@ impl FsCore {
     }
 
     pub fn xattr_list(&self, pid: &PID, path: &Path) -> FsResult<Vec<String>> {
+        let nscope = self.branch_for_process(pid);
         let (node_id, _) = self.resolve_path(pid, path)?;
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
         Ok(node.xattrs.keys().cloned().collect())
     }
 
     pub fn xattr_remove(&self, pid: &PID, path: &Path, name: &str) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         let (node_id, _) = self.resolve_path(pid, path)?;
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&node_id) {
+        if let Some(node) = nodes.get_mut(nscope, &node_id) {
             if node.xattrs.remove(name).is_some() {
                 // Emit Modified event for metadata change
                 #[cfg(feature = "events")]
@@ -12808,9 +13059,10 @@ impl FsCore {
 
     // f* variants (fd-based)
     pub fn fgetxattr(&self, pid: &PID, handle_id: HandleId, name: &str) -> FsResult<Vec<u8>> {
+        let nscope = self.handle_branch(handle_id)?;
         let node_id = self.get_node_id_for_handle(pid, handle_id)?;
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
         node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
     }
 
@@ -12821,9 +13073,10 @@ impl FsCore {
         name: &str,
         value: &[u8],
     ) -> FsResult<()> {
+        let nscope = self.handle_branch(handle_id)?;
         let node_id = self.get_node_id_for_handle(pid, handle_id)?;
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&node_id) {
+        if let Some(node) = nodes.get_mut(nscope, &node_id) {
             node.xattrs.insert(name.to_string(), value.to_vec());
             Ok(())
         } else {
@@ -12832,16 +13085,18 @@ impl FsCore {
     }
 
     pub fn flistxattr(&self, pid: &PID, handle_id: HandleId) -> FsResult<Vec<String>> {
+        let nscope = self.handle_branch(handle_id)?;
         let node_id = self.get_node_id_for_handle(pid, handle_id)?;
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
         Ok(node.xattrs.keys().cloned().collect())
     }
 
     pub fn fremovexattr(&self, pid: &PID, handle_id: HandleId, name: &str) -> FsResult<()> {
+        let nscope = self.handle_branch(handle_id)?;
         let node_id = self.get_node_id_for_handle(pid, handle_id)?;
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&node_id) {
+        if let Some(node) = nodes.get_mut(nscope, &node_id) {
             if node.xattrs.remove(name).is_some() {
                 Ok(())
             } else {
@@ -12854,9 +13109,10 @@ impl FsCore {
 
     // ACL operations
     pub fn acl_get_file(&self, pid: &PID, path: &Path, acl_type: u32) -> FsResult<Vec<u8>> {
+        let nscope = self.branch_for_process(pid);
         let (node_id, _) = self.resolve_path(pid, path)?;
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
         node.acls.get(&acl_type).cloned().ok_or(FsError::NotFound)
     }
 
@@ -12867,9 +13123,10 @@ impl FsCore {
         acl_type: u32,
         acl_data: &[u8],
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         let (node_id, _) = self.resolve_path(pid, path)?;
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&node_id) {
+        if let Some(node) = nodes.get_mut(nscope, &node_id) {
             node.acls.insert(acl_type, acl_data.to_vec());
             Ok(())
         } else {
@@ -12878,9 +13135,10 @@ impl FsCore {
     }
 
     pub fn acl_get_fd(&self, pid: &PID, handle_id: HandleId, acl_type: u32) -> FsResult<Vec<u8>> {
+        let nscope = self.handle_branch(handle_id)?;
         let node_id = self.get_node_id_for_handle(pid, handle_id)?;
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
         node.acls.get(&acl_type).cloned().ok_or(FsError::NotFound)
     }
 
@@ -12891,9 +13149,10 @@ impl FsCore {
         acl_type: u32,
         acl_data: &[u8],
     ) -> FsResult<()> {
+        let nscope = self.handle_branch(handle_id)?;
         let node_id = self.get_node_id_for_handle(pid, handle_id)?;
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&node_id) {
+        if let Some(node) = nodes.get_mut(nscope, &node_id) {
             node.acls.insert(acl_type, acl_data.to_vec());
             Ok(())
         } else {
@@ -12902,9 +13161,10 @@ impl FsCore {
     }
 
     pub fn acl_delete_def_file(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         let (node_id, _) = self.resolve_path(pid, path)?;
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&node_id) {
+        if let Some(node) = nodes.get_mut(nscope, &node_id) {
             // Remove default ACLs (ACL_TYPE_DEFAULT)
             node.acls.remove(&1); // ACL_TYPE_DEFAULT = 1 on macOS
             Ok(())
@@ -12915,9 +13175,10 @@ impl FsCore {
 
     // File flags operations
     pub fn chflags(&self, _pid: &PID, path: &Path, flags: u32) -> FsResult<()> {
+        let nscope = self.branch_for_process(_pid);
         let (node_id, _) = self.resolve_path(_pid, path)?;
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&node_id) {
+        if let Some(node) = nodes.get_mut(nscope, &node_id) {
             node.flags = flags;
             Ok(())
         } else {
@@ -12931,9 +13192,10 @@ impl FsCore {
     }
 
     pub fn fchflags(&self, pid: &PID, handle_id: HandleId, flags: u32) -> FsResult<()> {
+        let nscope = self.handle_branch(handle_id)?;
         let node_id = self.get_node_id_for_handle(pid, handle_id)?;
         let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&node_id) {
+        if let Some(node) = nodes.get_mut(nscope, &node_id) {
             node.flags = flags;
             Ok(())
         } else {
@@ -12949,11 +13211,12 @@ impl FsCore {
         _attr_list: &[u8],
         _options: u32,
     ) -> FsResult<Vec<u8>> {
+        let nscope = self.branch_for_process(pid);
         // Resolve the path to get node information
         let (node_id, _) = self.resolve_path(pid, path)?;
 
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
 
         // Compute attributes directly to avoid deadlock
         let (len, is_dir, is_symlink) = match &node.kind {
@@ -13036,6 +13299,7 @@ impl FsCore {
         attr_data: &[u8],
         _options: u32,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         // Resolve the path and ensure we can write to it
         let (node_id, _) = self.resolve_path(pid, path)?;
 
@@ -13043,7 +13307,7 @@ impl FsCore {
         if self.config.security.enforce_posix_permissions {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
-                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
                 if !self.allowed_for_user(node, &user, false, true, false) {
                     return Err(FsError::AccessDenied);
                 }
@@ -13092,7 +13356,7 @@ impl FsCore {
 
             // Update the node with the new attributes
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(node) = nodes.get_mut(&node_id) {
+            if let Some(node) = nodes.get_mut(nscope, &node_id) {
                 node.mode = mode;
                 node.uid = uid;
                 node.gid = gid;
@@ -13120,6 +13384,7 @@ impl FsCore {
         _attr_list: &[u8],
         _options: u32,
     ) -> FsResult<Vec<Vec<u8>>> {
+        let nscope = self.handle_branch(handle_id)?;
         // Get the directory handle
         let handles = self.handles.lock().unwrap();
         let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
@@ -13135,11 +13400,11 @@ impl FsCore {
         let mut result = Vec::new();
 
         let nodes = self.nodes.lock().unwrap();
-        if let Some(dir_node) = nodes.get(&dir_node_id) {
+        if let Some(dir_node) = nodes.get(nscope, &dir_node_id) {
             if let NodeKind::Directory { children } = &dir_node.kind {
                 for (name, child_node_id) in children {
                     // Get the child node data while we have the lock
-                    if let Some(child_node) = nodes.get(child_node_id) {
+                    if let Some(child_node) = nodes.get(nscope, child_node_id) {
                         // Compute attributes directly without calling get_node_attributes
                         // to avoid deadlock
                         let (len, is_dir, is_symlink) = match &child_node.kind {
@@ -13214,6 +13479,7 @@ impl FsCore {
         _state: &[u8],
         _flags: u32,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         // Resolve source path
         let (src_node_id, _) = self.resolve_path(pid, src_path)?;
 
@@ -13234,13 +13500,13 @@ impl FsCore {
                 let nodes = self.nodes.lock().unwrap();
 
                 // Check read access to source
-                let src_node = nodes.get(&src_node_id).ok_or(FsError::NotFound)?;
+                let src_node = nodes.get(nscope, &src_node_id).ok_or(FsError::NotFound)?;
                 if !self.allowed_for_user(src_node, &user, true, false, false) {
                     return Err(FsError::AccessDenied);
                 }
 
                 // Check write access to destination parent
-                let dst_parent_node = nodes.get(&dst_parent_id).ok_or(FsError::NotFound)?;
+                let dst_parent_node = nodes.get(nscope, &dst_parent_id).ok_or(FsError::NotFound)?;
                 if !self.allowed_for_user(dst_parent_node, &user, false, true, true) {
                     return Err(FsError::AccessDenied);
                 }
@@ -13249,7 +13515,7 @@ impl FsCore {
 
         // Ensure source is a file
         let nodes = self.nodes.lock().unwrap();
-        let src_node = nodes.get(&src_node_id).ok_or(FsError::NotFound)?;
+        let src_node = nodes.get(nscope, &src_node_id).ok_or(FsError::NotFound)?;
         let src_content_id = match &src_node.kind {
             NodeKind::File { streams } => {
                 streams.get("").map(|stream| stream.content_id).ok_or(FsError::NotFound)?
@@ -13260,12 +13526,12 @@ impl FsCore {
 
         // Create destination file
         let dst_content_id = self.storage.clone_cow(src_content_id)?;
-        let dst_node_id = self.create_file_node(dst_content_id)?;
+        let dst_node_id = self.create_file_node(nscope, dst_content_id)?;
 
         // Copy attributes from source to destination
         let src_attrs = {
             let nodes = self.nodes.lock().unwrap();
-            nodes.get(&src_node_id).map(|node| {
+            nodes.get(nscope, &src_node_id).map(|node| {
                 (
                     node.mode,
                     node.uid,
@@ -13278,7 +13544,7 @@ impl FsCore {
 
         if let Some((mode, uid, gid, times, xattrs)) = src_attrs {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(dst_node) = nodes.get_mut(&dst_node_id) {
+            if let Some(dst_node) = nodes.get_mut(nscope, &dst_node_id) {
                 dst_node.mode = mode;
                 dst_node.uid = uid;
                 dst_node.gid = gid;
@@ -13291,7 +13557,7 @@ impl FsCore {
         // Add destination to parent directory
         {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(parent_node) = nodes.get_mut(&dst_parent_id) {
+            if let Some(parent_node) = nodes.get_mut(nscope, &dst_parent_id) {
                 if let NodeKind::Directory { children } = &mut parent_node.kind {
                     crate::casefold::insert(
                         children,
@@ -13314,6 +13580,7 @@ impl FsCore {
         _state: &[u8],
         _flags: u32,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         // Get source handle
         let handles = self.handles.lock().unwrap();
         let src_handle = handles.get(&src_handle_id).ok_or(FsError::InvalidArgument)?;
@@ -13323,7 +13590,7 @@ impl FsCore {
         let src_content_id = match &src_handle.kind {
             HandleType::File { .. } => {
                 let nodes = self.nodes.lock().unwrap();
-                let src_node = nodes.get(&src_node_id).ok_or(FsError::NotFound)?;
+                let src_node = nodes.get(nscope, &src_node_id).ok_or(FsError::NotFound)?;
                 match &src_node.kind {
                     NodeKind::File { streams } => {
                         streams.get("").map(|stream| stream.content_id).ok_or(FsError::NotFound)?
@@ -13347,13 +13614,13 @@ impl FsCore {
                 let nodes = self.nodes.lock().unwrap();
 
                 // Check read access to source
-                let src_node = nodes.get(&src_node_id).ok_or(FsError::NotFound)?;
+                let src_node = nodes.get(nscope, &src_node_id).ok_or(FsError::NotFound)?;
                 if !self.allowed_for_user(src_node, &user, true, false, false) {
                     return Err(FsError::AccessDenied);
                 }
 
                 // Check write access to destination
-                let dst_node = nodes.get(&dst_node_id).ok_or(FsError::NotFound)?;
+                let dst_node = nodes.get(nscope, &dst_node_id).ok_or(FsError::NotFound)?;
                 if !self.allowed_for_user(dst_node, &user, false, true, false) {
                     return Err(FsError::AccessDenied);
                 }
@@ -13366,7 +13633,7 @@ impl FsCore {
         // Get source attributes
         let src_info = {
             let nodes = self.nodes.lock().unwrap();
-            nodes.get(&src_node_id).and_then(|node| {
+            nodes.get(nscope, &src_node_id).and_then(|node| {
                 if let NodeKind::File { streams } = &node.kind {
                     let src_size = streams.get("").map(|stream| stream.size).unwrap_or(0);
                     Some((
@@ -13386,7 +13653,7 @@ impl FsCore {
         // Update destination file with copied content and attributes
         if let Some((src_size, mode, uid, gid, times, xattrs)) = src_info {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(dst_node) = nodes.get_mut(&dst_node_id) {
+            if let Some(dst_node) = nodes.get_mut(nscope, &dst_node_id) {
                 // Update the file stream with the copied content
                 if let NodeKind::File { streams } = &mut dst_node.kind {
                     streams.insert("".to_string(), StreamState::new(dst_content_id, src_size));
@@ -13461,9 +13728,10 @@ impl FsCore {
 
     // Alternate Data Streams operations
     pub fn streams_list(&self, pid: &PID, path: &Path) -> FsResult<Vec<StreamSpec>> {
+        let nscope = self.branch_for_process(pid);
         let (node_id, _) = self.resolve_path(pid, path)?;
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
 
         match &node.kind {
             NodeKind::File { streams } => {
@@ -13484,6 +13752,7 @@ impl FsCore {
     }
 
     pub fn unlink(&self, pid: &PID, path: &Path) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         // Links in the branch are followed before classification (M2).
         let expanded = self.expand_links_for(pid, path, false)?;
         let path: &Path = &expanded;
@@ -13555,7 +13824,7 @@ impl FsCore {
 
                 let node = {
                     let nodes = self.nodes.lock().unwrap();
-                    nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+                    nodes.get(nscope, &node_id).cloned().ok_or(FsError::NotFound)?
                 };
 
                 if let NodeKind::Directory { .. } = &node.kind {
@@ -13566,7 +13835,7 @@ impl FsCore {
 
                 let mut handles = self.handles.lock().unwrap();
                 let has_open_handles = handles.values().any(|h| h.node_id == node_id);
-                let remaining_links = self.decrement_link_count(node_id);
+                let remaining_links = self.decrement_link_count(nscope, node_id);
 
                 if has_open_handles {
                     // Mark all file handles to this file as deleted
@@ -13583,17 +13852,17 @@ impl FsCore {
                 let (sec, nsec) = FsCore::current_time_components();
                 {
                     let mut nodes = self.nodes.lock().unwrap();
-                    if let Some(node) = nodes.get_mut(&node_id) {
+                    if let Some(node) = nodes.get_mut(nscope, &node_id) {
                         node.times.ctime = sec;
                         node.times.ctime_nsec = nsec;
                     }
                     if remaining_links == 0 && !has_open_handles {
                         // No open handles and no more directory links, remove immediately
-                        nodes.remove(&node_id);
+                        nodes.remove(nscope, &node_id);
                     }
                 }
 
-                self.unlink_child_from_parent(parent_id, &name);
+                self.unlink_child_from_parent(nscope, parent_id, &name);
                 self.remove_backstore_file_for_path(path);
                 self.record_interpose_backstore_tombstone(pid, path);
 
@@ -13656,7 +13925,7 @@ impl FsCore {
         let (node_id, _) = self.resolve_path_impl(branch_id, path, None)?;
 
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(branch_id, &node_id).ok_or(FsError::NotFound)?;
 
         let content_id = match &node.kind {
             NodeKind::File { streams } => {
@@ -13715,7 +13984,7 @@ impl FsCore {
 
         let content_id = {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(branch_id, &node_id).ok_or(FsError::NotFound)?;
             match &mut node.kind {
                 NodeKind::File { streams } => {
                     let stream = streams.get_mut("").ok_or(FsError::NotFound)?;
@@ -13785,7 +14054,7 @@ impl FsCore {
         let new_end = offset + length;
 
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(branch_id, &node_id).ok_or(FsError::NotFound)?;
         if let NodeKind::File { streams } = &mut node.kind {
             if let Some(stream) = streams.get_mut("") {
                 if new_end > stream.size {
@@ -13803,7 +14072,7 @@ impl FsCore {
 
         // Update modification time.
         let (sec, nsec) = FsCore::current_time_components();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(branch_id, &node_id).ok_or(FsError::NotFound)?;
         node.times.mtime = sec;
         node.times.mtime_nsec = nsec;
         node.times.ctime = sec;
@@ -13931,6 +14200,7 @@ impl FsCore {
 
     /// Change permissions mode on a path (basic chmod semantics)
     pub fn set_mode(&self, pid: &PID, path: &Path, mode: u32) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         // Overlay: copy-up lower-only files before mutation
         self.ensure_overlay_copy_up(pid, path)?;
         // Fix 5: chmod follows symlinks - resolve the symlink target first
@@ -13941,7 +14211,7 @@ impl FsCore {
         let _ = path;
         let new_mode = {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
             let mut new_mode = self.sanitize_mode_change(pid, node, mode)?;
             // Defensive (interpose mode only): a chmod that strips the exec
             // bit from a directory makes the directory unsearchable for its
@@ -14150,6 +14420,7 @@ impl FsCore {
 
     /// Resolve a path to a NodeId, following symlinks (up to max depth to prevent loops)
     fn resolve_following_symlinks(&self, pid: &PID, path: &Path, depth: u32) -> FsResult<NodeId> {
+        let nscope = self.branch_for_process(pid);
         const MAX_SYMLINK_DEPTH: u32 = 40;
         if depth > MAX_SYMLINK_DEPTH {
             return Err(FsError::TooManySymlinks);
@@ -14159,7 +14430,7 @@ impl FsCore {
 
         let symlink_target = {
             let nodes = self.nodes.lock().unwrap();
-            if let Some(node) = nodes.get(&node_id) {
+            if let Some(node) = nodes.get(nscope, &node_id) {
                 if let NodeKind::Symlink { target, .. } = &node.kind {
                     Some(target.clone())
                 } else {
@@ -14180,6 +14451,7 @@ impl FsCore {
 
     /// Stat with symlink following (up to max depth to prevent loops)
     fn stat_follow_symlinks(&self, pid: &PID, path: &Path, depth: u32) -> FsResult<StatData> {
+        let nscope = self.branch_for_process(pid);
         const MAX_SYMLINK_DEPTH: u32 = 40;
         if depth > MAX_SYMLINK_DEPTH {
             return Err(FsError::TooManySymlinks);
@@ -14190,7 +14462,7 @@ impl FsCore {
                 // Check if the resolved node is a symlink
                 let symlink_target = {
                     let nodes = self.nodes.lock().unwrap();
-                    if let Some(node) = nodes.get(&node_id) {
+                    if let Some(node) = nodes.get(nscope, &node_id) {
                         if let NodeKind::Symlink { target, .. } = &node.kind {
                             Some(target.clone())
                         } else {
@@ -14206,9 +14478,9 @@ impl FsCore {
                     let resolved = Self::link_target_path(path, &target);
                     self.stat_follow_symlinks(pid, &resolved, depth + 1)
                 } else {
-                    let mut attrs = self.get_node_attributes(node_id)?;
-                    self.overlay_workspace_size_if_passthrough(node_id, path, &mut attrs);
-                    self.attributes_to_stat_data(attrs, Some(node_id), Some(path))
+                    let mut attrs = self.get_node_attributes(nscope, node_id)?;
+                    self.overlay_workspace_size_if_passthrough(nscope, node_id, path, &mut attrs);
+                    self.attributes_to_stat_data(nscope, attrs, Some(node_id), Some(path))
                 }
             }
             Err(FsError::NotFound) => {
@@ -14216,7 +14488,7 @@ impl FsCore {
                     if let Some(lower_fs) = &self.lower_fs {
                         let lower_path = self.lower_lookup_path_for_stat(path)?;
                         if let Ok(attrs) = lower_fs.stat(&lower_path) {
-                            return self.attributes_to_stat_data(attrs, None, Some(path));
+                            return self.attributes_to_stat_data(nscope, attrs, None, Some(path));
                         }
                     }
                 }
@@ -14230,7 +14502,7 @@ impl FsCore {
                 // `try_reconcile_unhooked_backstore_entry` for the full
                 // rationale.
                 if let Some(attrs) = self.try_reconcile_unhooked_backstore_entry(pid, path) {
-                    return self.attributes_to_stat_data(attrs, None, Some(path));
+                    return self.attributes_to_stat_data(nscope, attrs, None, Some(path));
                 }
                 Err(FsError::NotFound)
             }
@@ -14258,6 +14530,7 @@ impl FsCore {
     /// (the daemon set them at create time per the caller's identity).
     fn overlay_workspace_size_if_passthrough(
         &self,
+        nscope: BranchId,
         node_id: NodeId,
         host_path: &Path,
         attrs: &mut Attributes,
@@ -14270,7 +14543,9 @@ impl FsCore {
         {
             let cached = {
                 let nodes = self.nodes.lock().unwrap();
-                nodes.get(&node_id).and_then(|node| node.passthrough_fd.as_ref().cloned())
+                nodes
+                    .get(nscope, &node_id)
+                    .and_then(|node| node.passthrough_fd.as_ref().cloned())
             };
             if let Some(fd) = cached {
                 if let Ok(st) = fd.fstat() {
@@ -14306,7 +14581,7 @@ impl FsCore {
         let is_passthrough_file = {
             let nodes = self.nodes.lock().unwrap();
             nodes
-                .get(&node_id)
+                .get(nscope, &node_id)
                 .map(|node| matches!(&node.kind, NodeKind::File { streams } if streams.is_empty()))
                 .unwrap_or(false)
         };
@@ -14403,6 +14678,7 @@ impl FsCore {
     /// The body of [`Self::lstat`], on a path whose branch links but a final
     /// one are already followed.
     fn lstat_expanded(&self, pid: &PID, path: &Path) -> FsResult<StatData> {
+        let nscope = self.branch_for_process(pid);
         // Path classification is only used in interpose mode where paths come from
         // real syscalls and may be outside the workspace. In non-interpose (FUSE) mode,
         // all paths are VFS paths within the virtual filesystem.
@@ -14448,7 +14724,7 @@ impl FsCore {
                 // since get_node_attributes also acquires the nodes lock.
                 let symlink_attrs = {
                     let nodes = self.nodes.lock().unwrap();
-                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
                     if let NodeKind::Symlink { target, .. } = &node.kind {
                         // For symlinks, return symlink-specific attributes
                         Some(Attributes {
@@ -14483,13 +14759,13 @@ impl FsCore {
                 }; // nodes lock released here
 
                 if let Some(attrs) = symlink_attrs {
-                    return self.attributes_to_stat_data(attrs, Some(node_id), Some(path));
+                    return self.attributes_to_stat_data(nscope, attrs, Some(node_id), Some(path));
                 }
 
                 // Not a symlink, get regular attributes
-                let mut attrs = self.get_node_attributes(node_id)?;
-                self.overlay_workspace_size_if_passthrough(node_id, path, &mut attrs);
-                self.attributes_to_stat_data(attrs, Some(node_id), Some(path))
+                let mut attrs = self.get_node_attributes(nscope, node_id)?;
+                self.overlay_workspace_size_if_passthrough(nscope, node_id, path, &mut attrs);
+                self.attributes_to_stat_data(nscope, attrs, Some(node_id), Some(path))
             }
             Err(FsError::NotFound) => {
                 // Mirror the stat() fallback chain: lower layer, then
@@ -14500,12 +14776,12 @@ impl FsCore {
                     if let Some(lower_fs) = &self.lower_fs {
                         let lower_path = self.lower_lookup_path_for_stat(path)?;
                         if let Ok(attrs) = lower_fs.stat(&lower_path) {
-                            return self.attributes_to_stat_data(attrs, None, Some(path));
+                            return self.attributes_to_stat_data(nscope, attrs, None, Some(path));
                         }
                     }
                 }
                 if let Some(attrs) = self.try_reconcile_unhooked_backstore_entry(pid, path) {
-                    return self.attributes_to_stat_data(attrs, None, Some(path));
+                    return self.attributes_to_stat_data(nscope, attrs, None, Some(path));
                 }
                 Err(FsError::NotFound)
             }
@@ -14515,10 +14791,11 @@ impl FsCore {
 
     /// Get file status (fstat) for an open file descriptor
     pub fn fstat(&self, pid: &PID, handle_id: HandleId) -> FsResult<StatData> {
+        let nscope = self.handle_branch(handle_id)?;
         let node_id = self.get_node_id_for_handle(pid, handle_id)?;
-        let attrs = self.get_node_attributes(node_id)?;
+        let attrs = self.get_node_attributes(nscope, node_id)?;
         // For fstat, we don't have a path, so we'll use a dummy path
-        self.attributes_to_stat_data(attrs, Some(node_id), None)
+        self.attributes_to_stat_data(nscope, attrs, Some(node_id), None)
     }
 
     /// The node of the object the open `handle_id` was made on — the
@@ -14553,8 +14830,8 @@ impl FsCore {
     ) -> FsResult<Attributes> {
         match self.handle_node(handle_id)? {
             Some(node_id) => {
-                self.refresh_node_backing_size_if_passthrough(node_id);
-                self.get_node_attributes(node_id)
+                self.refresh_node_backing_size_if_passthrough(branch, node_id);
+                self.get_node_attributes(branch, node_id)
             }
             None => self.getattr_in_branch(branch, pid, opened_at),
         }
@@ -14573,7 +14850,7 @@ impl FsCore {
     ) -> FsResult<()> {
         match self.handle_node(handle_id)? {
             Some(node_id) => {
-                self.update_node_times(node_id, times);
+                self.update_node_times(branch, node_id, times);
                 Ok(())
             }
             None => self.set_times_in_branch(branch, pid, opened_at, times),
@@ -14624,7 +14901,9 @@ impl FsCore {
         let nodes = self.nodes.lock().unwrap();
         let mut pending = vec![(root, root_path)];
         while let Some((dir_id, dir_path)) = pending.pop() {
-            let Some(NodeKind::Directory { children }) = nodes.get(&dir_id).map(|n| &n.kind) else {
+            let Some(NodeKind::Directory { children }) =
+                nodes.get(branch, &dir_id).map(|n| &n.kind)
+            else {
                 continue;
             };
             for (name, &child) in children {
@@ -14799,9 +15078,10 @@ impl FsCore {
 
     /// Change file mode (fchmod) for an open file descriptor
     pub fn fchmod(&self, pid: &PID, handle_id: HandleId, mode: u32) -> FsResult<()> {
+        let nscope = self.handle_branch(handle_id)?;
         let node_id = self.get_node_id_for_handle(pid, handle_id)?;
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
         let new_mode = self.sanitize_mode_change(pid, node, mode)?;
         let old_mode = node.mode;
         node.mode = new_mode;
@@ -14879,6 +15159,7 @@ impl FsCore {
         times: Option<(TimespecData, TimespecData)>,
         flags: u32,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         let nofollow = (flags & crate::platform::AT_SYMLINK_NOFOLLOW) != 0;
         let node_id = if nofollow {
             let (nid, _) = self.resolve_path(pid, path)?;
@@ -14936,7 +15217,9 @@ impl FsCore {
             if !nofollow {
                 let cached = {
                     let nodes = self.nodes.lock().unwrap();
-                    nodes.get(&node_id).and_then(|node| node.passthrough_fd.as_ref().cloned())
+                    nodes
+                        .get(nscope, &node_id)
+                        .and_then(|node| node.passthrough_fd.as_ref().cloned())
                 };
                 if let Some(fd) = cached {
                     let ts = Self::times_to_kernel_timespec(times_for_disk.as_ref());
@@ -15035,12 +15318,13 @@ impl FsCore {
     /// This is the path-based variant of `ftruncate`, used by FSKit's
     /// `setAttributes(.size)` which doesn't have an open file handle.
     pub fn truncate(&self, pid: &PID, path: &Path, length: u64) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         // Overlay: copy-up lower-only files before mutation
         self.ensure_overlay_copy_up(pid, path)?;
         let (node_id, _) = self.resolve_path(pid, path)?;
 
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
 
         match &mut node.kind {
             NodeKind::File { streams } => {
@@ -15087,6 +15371,7 @@ impl FsCore {
 
     /// Truncate file (ftruncate) for an open file descriptor
     pub fn ftruncate(&self, _pid: &PID, handle_id: HandleId, length: u64) -> FsResult<()> {
+        let nscope = self.handle_branch(handle_id)?;
         let handles = self.handles.lock().unwrap();
         let handle = handles.get(&handle_id).ok_or(FsError::InvalidArgument)?;
 
@@ -15106,7 +15391,7 @@ impl FsCore {
         drop(handles);
 
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
 
         match &mut node.kind {
             NodeKind::File { streams } => {
@@ -15234,8 +15519,9 @@ impl FsCore {
 
     /// Helper method to set node owner with permission checking
     fn set_node_owner(&self, node_id: NodeId, pid: &PID, uid: u32, gid: u32) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
         let (new_uid, new_gid, changed_uid, changed_gid) =
             self.evaluate_owner_change(pid, node, uid, gid)?;
         node.uid = new_uid;
@@ -15397,9 +15683,9 @@ impl FsCore {
 
     /// Helper method to set node times
     #[cfg(test)]
-    fn set_node_times(&self, node_id: NodeId, times: FileTimes) -> FsResult<()> {
+    fn set_node_times(&self, nscope: BranchId, node_id: NodeId, times: FileTimes) -> FsResult<()> {
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
         node.times = times;
         Ok(())
     }
@@ -15410,6 +15696,7 @@ impl FsCore {
         node_id: NodeId,
         times: Option<(TimespecData, TimespecData)>,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         let (atime_spec, mtime_spec) = times.unwrap_or_else(|| {
             let now_spec = TimespecData {
                 tv_sec: 0,
@@ -15419,7 +15706,7 @@ impl FsCore {
         });
 
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
         let now = FsCore::current_time_components();
         let current_at = (node.times.atime, node.times.atime_nsec);
         let current_mt = (node.times.mtime, node.times.mtime_nsec);
@@ -15521,6 +15808,7 @@ impl FsCore {
     /// Helper method to convert Attributes to StatData
     fn attributes_to_stat_data(
         &self,
+        nscope: impl Into<crate::node_tables::Scope> + Copy,
         attrs: Attributes,
         node_id_hint: Option<NodeId>,
         path_hint: Option<&Path>,
@@ -15536,7 +15824,7 @@ impl FsCore {
         //     yet (must match what (1) pins at copy-up time).
         let stable_ino = node_id_hint.and_then(|id| {
             let nodes = self.nodes.lock().unwrap();
-            nodes.get(&id).and_then(|node| node.stable_ino)
+            nodes.get(nscope, &id).and_then(|node| node.stable_ino)
         });
         let inode = stable_ino
             .or_else(|| node_id_hint.map(|id| id.0))
@@ -15610,6 +15898,7 @@ impl FsCore {
         new: &Path,
         how: RenameReplace,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         // Links in the branch are followed before classification (M2).
         let (old_expanded, new_expanded) = (
             self.expand_links_for(pid, old, false)?,
@@ -15654,7 +15943,7 @@ impl FsCore {
         let Some((src_parent_id, src_name)) = src_parent_info else {
             return Err(FsError::InvalidArgument);
         };
-        let src_node = self.get_node_clone(src_id)?;
+        let src_node = self.get_node_clone(nscope, src_id)?;
 
         let new_name = new
             .file_name()
@@ -15693,7 +15982,7 @@ impl FsCore {
                     if id == src_id {
                         return Ok(());
                     }
-                    (Some(id), Some(self.get_node_clone(id)?))
+                    (Some(id), Some(self.get_node_clone(nscope, id)?))
                 }
                 Err(FsError::NotFound) => (None, None),
                 Err(e) => return Err(e),
@@ -15738,7 +16027,7 @@ impl FsCore {
         if dst_parent_id != src_parent_id {
             if let NodeKind::Directory { .. } = src_node.kind {
                 if let Some(user) = self.user_for_process(pid) {
-                    if let Ok(dir_node) = self.get_node_clone(src_parent_id) {
+                    if let Ok(dir_node) = self.get_node_clone(nscope, src_parent_id) {
                         let extra = self.path_for_node(pid, dst_parent_id).map(|path| {
                             format!(
                                 "dst_parent_id={} dst_path={}",
@@ -15784,10 +16073,16 @@ impl FsCore {
         // node id (if any) so we can complete the unlink bookkeeping after
         // the atomic step.  See `move_child_atomically` for the full
         // contract.
-        let displaced =
-            self.move_child_atomically(src_parent_id, &src_name, dst_parent_id, &new_name, src_id)?;
+        let displaced = self.move_child_atomically(
+            nscope,
+            src_parent_id,
+            &src_name,
+            dst_parent_id,
+            &new_name,
+            src_id,
+        )?;
         if let Some(displaced_id) = displaced {
-            self.unlink_displaced_after_rename(displaced_id);
+            self.unlink_displaced_after_rename(nscope, displaced_id);
         }
 
         // If using a host filesystem backstore, also rename the physical file.
@@ -15863,7 +16158,7 @@ impl FsCore {
 
         {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(node) = nodes.get_mut(&src_id) {
+            if let Some(node) = nodes.get_mut(nscope, &src_id) {
                 let now = FsCore::current_timestamp();
                 node.times.ctime = now;
             }
@@ -15908,6 +16203,7 @@ impl FsCore {
         kind: LinkKind,
         on_existing: bool,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         // A Windows link always names something: NTFS rejects an empty
         // SubstituteName, and `CreateSymbolicLinkW` an empty target.
         if target.is_empty() {
@@ -15935,14 +16231,14 @@ impl FsCore {
         let is_directory = {
             let nodes = self.nodes.lock().unwrap();
             matches!(
-                nodes.get(&node_id).map(|n| &n.kind),
+                nodes.get(nscope, &node_id).map(|n| &n.kind),
                 Some(NodeKind::Directory { .. })
             )
         };
         if is_directory && !self.readdir_plus(pid, &linkpath)?.is_empty() {
             return Err(FsError::DirectoryNotEmpty);
         }
-        self.set_link_on_node(node_id, target, kind)
+        self.set_link_on_node(nscope, node_id, target, kind)
     }
 
     /// Turn the existing node `node_id` into a link node of `kind` with
@@ -15952,9 +16248,15 @@ impl FsCore {
     /// reparse tag (`InvalidArgument`), and a symbolic link set on a
     /// directory is a directory symbolic link.  Shared by [`Self::create_link`]
     /// and [`Self::set_link_in_branch`].
-    fn set_link_on_node(&self, node_id: NodeId, target: &str, kind: LinkKind) -> FsResult<()> {
+    fn set_link_on_node(
+        &self,
+        nscope: BranchId,
+        node_id: NodeId,
+        target: &str,
+        kind: LinkKind,
+    ) -> FsResult<()> {
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
         let new_kind = match (&node.kind, kind) {
             (NodeKind::Directory { children }, requested) => {
                 if !children.is_empty() {
@@ -15989,11 +16291,12 @@ impl FsCore {
     /// `FSCTL_GET_REPARSE_POINT` and the reparse-point attribute report.
     /// `InvalidArgument` when `path` exists but is not a link.
     pub fn link_query(&self, pid: &PID, path: &Path) -> FsResult<(String, LinkKind)> {
+        let nscope = self.branch_for_process(pid);
         let path = self.expand_links_for(pid, path, false)?;
         match self.resolve_path(pid, &path) {
             Ok((node_id, _)) => {
                 let nodes = self.nodes.lock().unwrap();
-                match nodes.get(&node_id).map(|n| &n.kind) {
+                match nodes.get(nscope, &node_id).map(|n| &n.kind) {
                     Some(NodeKind::Symlink { target, kind }) => Ok((target.clone(), *kind)),
                     Some(_) => Err(FsError::InvalidArgument),
                     None => Err(FsError::NotFound),
@@ -16021,6 +16324,7 @@ impl FsCore {
     /// empty placeholder an `O_NOFOLLOW` open of the link was served on) is
     /// created if it is missing, so the node and its backstore copy agree.
     pub fn delete_link(&self, pid: &PID, path: &Path) -> FsResult<LinkKind> {
+        let nscope = self.branch_for_process(pid);
         let path = self.expand_links_for(pid, path, false)?;
         if self.config.interpose.enabled {
             let branch_id = self.branch_for_process(pid);
@@ -16032,7 +16336,7 @@ impl FsCore {
         // A link that exists only in the lower layer becomes a node first.
         self.ensure_overlay_copy_up(pid, &path)?;
         let (node_id, _) = self.resolve_path(pid, &path)?;
-        let kind = self.clear_link_on_node(node_id)?;
+        let kind = self.clear_link_on_node(nscope, node_id)?;
         if self.config.interpose.enabled {
             if let Some(backstore) = self.backstore.as_ref() {
                 let root = backstore.root_path();
@@ -16058,10 +16362,10 @@ impl FsCore {
     /// `FSCTL_DELETE_REPARSE_POINT` leaves them on NTFS.  Returns the kind
     /// the link had; `InvalidArgument` when the node is no link.  Shared by
     /// [`Self::delete_link`] and [`Self::delete_link_in_branch`].
-    fn clear_link_on_node(&self, node_id: NodeId) -> FsResult<LinkKind> {
+    fn clear_link_on_node(&self, nscope: BranchId, node_id: NodeId) -> FsResult<LinkKind> {
         let kind = {
             let nodes = self.nodes.lock().unwrap();
-            match nodes.get(&node_id).map(|n| &n.kind) {
+            match nodes.get(nscope, &node_id).map(|n| &n.kind) {
                 Some(NodeKind::Symlink { kind, .. }) => *kind,
                 Some(_) => return Err(FsError::InvalidArgument),
                 None => return Err(FsError::NotFound),
@@ -16075,7 +16379,7 @@ impl FsCore {
         };
         {
             let mut nodes = self.nodes.lock().unwrap();
-            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get_mut(nscope, &node_id).ok_or(FsError::NotFound)?;
             if !matches!(node.kind, NodeKind::Symlink { .. }) {
                 return Err(FsError::InvalidArgument);
             }
@@ -16116,6 +16420,7 @@ impl FsCore {
         linkpath: &Path,
         kind: LinkKind,
     ) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         Self::validate_symlink_target(target)?;
         let linkpath = &self.expand_links_for(pid, linkpath, false)?;
 
@@ -16139,7 +16444,7 @@ impl FsCore {
         let nodes = self.nodes.lock().unwrap();
 
         // Check that parent is a directory
-        if let Some(parent_node) = nodes.get(&parent_id) {
+        if let Some(parent_node) = nodes.get(nscope, &parent_id) {
             match &parent_node.kind {
                 NodeKind::Directory { children } => {
                     if crate::casefold::contains_key(children, &link_name, self.case_sensitivity())
@@ -16155,9 +16460,9 @@ impl FsCore {
         drop(nodes);
 
         // Create symlink node
-        let symlink_node_id = self.create_symlink_node(target.to_string(), kind)?;
+        let symlink_node_id = self.create_symlink_node(nscope, target.to_string(), kind)?;
 
-        self.link_child_into_parent(parent_id, &link_name, symlink_node_id)?;
+        self.link_child_into_parent(nscope, parent_id, &link_name, symlink_node_id)?;
 
         // Emit event (lazy).
         #[cfg(feature = "events")]
@@ -16170,6 +16475,7 @@ impl FsCore {
 
     /// Create a hard link
     pub fn link(&self, pid: &PID, old_path: &Path, new_path: &Path) -> FsResult<()> {
+        let nscope = self.branch_for_process(pid);
         // Fix 4: Detect cross-device link - if source resolves but destination parent is outside workspace
         let source_result = self.resolve_path(pid, old_path);
         let (node_id, _) = match source_result {
@@ -16178,7 +16484,7 @@ impl FsCore {
             Err(e) => return Err(e),
         };
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
 
         // Cannot hard link directories
         if let NodeKind::Directory { .. } = &node.kind {
@@ -16215,8 +16521,8 @@ impl FsCore {
         if self.config.security.enforce_posix_permissions {
             if let Some(user) = self.user_for_process(pid) {
                 let nodes = self.nodes.lock().unwrap();
-                let parent_node = nodes.get(&parent_id).ok_or(FsError::NotFound)?;
-                let source_node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                let parent_node = nodes.get(nscope, &parent_id).ok_or(FsError::NotFound)?;
+                let source_node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
 
                 // Check write access to parent directory
                 if !self.allowed_for_user(parent_node, &user, false, true, true) {
@@ -16230,12 +16536,12 @@ impl FsCore {
             }
         }
 
-        self.link_child_into_parent(parent_id, &link_name, node_id)?;
-        self.increment_link_count(node_id);
+        self.link_child_into_parent(nscope, parent_id, &link_name, node_id)?;
+        self.increment_link_count(nscope, node_id);
 
         {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(node) = nodes.get_mut(&node_id) {
+            if let Some(node) = nodes.get_mut(nscope, &node_id) {
                 node.times.ctime = Self::current_timestamp();
             }
         }
@@ -16381,6 +16687,7 @@ impl FsCore {
 
     /// Read a symbolic link
     pub fn readlink(&self, pid: &PID, path: &Path) -> FsResult<String> {
+        let nscope = self.branch_for_process(pid);
         // Links in the branch are followed before classification (M2).
         let expanded = self.expand_links_for(pid, path, false)?;
         let path: &Path = &expanded;
@@ -16435,7 +16742,7 @@ impl FsCore {
         match self.resolve_path(pid, path) {
             Ok((node_id, _)) => {
                 let nodes = self.nodes.lock().unwrap();
-                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                let node = nodes.get(nscope, &node_id).ok_or(FsError::NotFound)?;
                 match &node.kind {
                     NodeKind::Symlink { target, .. } => Ok(target.clone()),
                     _ => Err(FsError::InvalidArgument), // Not a symlink
@@ -16462,7 +16769,12 @@ impl FsCore {
     }
 
     /// Create a symlink node
-    fn create_symlink_node(&self, target: String, kind: LinkKind) -> FsResult<NodeId> {
+    fn create_symlink_node(
+        &self,
+        nscope: BranchId,
+        target: String,
+        kind: LinkKind,
+    ) -> FsResult<NodeId> {
         let (now_sec, now_nsec) = Self::current_time_components();
         let node_id = self.allocate_node_id();
         self.link_nodes_exist.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -16495,7 +16807,7 @@ impl FsCore {
         };
 
         let mut nodes = self.nodes.lock().unwrap();
-        nodes.insert(node_id, node);
+        nodes.insert(nscope, node_id, node);
 
         Ok(node_id)
     }
@@ -16515,17 +16827,17 @@ impl FsCore {
     pub fn rmdir_in_branch(&self, branch: BranchId, pid: &PID, path: &Path) -> FsResult<()> {
         self.copy_up_lower_object_in_branch(branch, pid, path)?;
         let (node_id, parent_id, name) = self.plan_rmdir_in_branch(branch, pid, path)?;
-        self.unlink_child_from_parent(parent_id, &name);
+        self.unlink_child_from_parent(branch, parent_id, &name);
         // A directory held open stays the object of the opens that hold it
         // (its node goes with the last of them, `Self::close`): until
         // 2026-10-09 its node was dropped here, and every query and listing
         // through such an open failed `NotFound`.
         if self.mark_handles_deleted(node_id) {
-            if let Some(node) = self.nodes.lock().unwrap().get_mut(&node_id) {
+            if let Some(node) = self.nodes.lock().unwrap().get_mut(branch, &node_id) {
                 node.nlink = 0;
             }
         } else {
-            self.nodes.lock().unwrap().remove(&node_id);
+            self.nodes.lock().unwrap().remove(branch, &node_id);
         }
         self.branch_object_left(branch, path, None);
 
@@ -16554,7 +16866,7 @@ impl FsCore {
 
         let node = {
             let nodes = self.nodes.lock().unwrap();
-            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+            nodes.get(branch, &node_id).cloned().ok_or(FsError::NotFound)?
         };
 
         match &node.kind {
@@ -16599,7 +16911,7 @@ impl FsCore {
 
         let node = {
             let nodes = self.nodes.lock().unwrap();
-            nodes.get(&node_id).cloned().ok_or(FsError::NotFound)?
+            nodes.get(branch, &node_id).cloned().ok_or(FsError::NotFound)?
         };
 
         if let NodeKind::Directory { .. } = &node.kind {
@@ -16608,21 +16920,21 @@ impl FsCore {
         self.check_dir_permissions(pid, parent_id, Some(&node))?;
 
         let has_open_handles = self.mark_handles_deleted(node_id);
-        let remaining_links = self.decrement_link_count(node_id);
+        let remaining_links = self.decrement_link_count(branch, node_id);
 
         let (sec, nsec) = FsCore::current_time_components();
         {
             let mut nodes = self.nodes.lock().unwrap();
-            if let Some(node) = nodes.get_mut(&node_id) {
+            if let Some(node) = nodes.get_mut(branch, &node_id) {
                 node.times.ctime = sec;
                 node.times.ctime_nsec = nsec;
             }
             if remaining_links == 0 && !has_open_handles {
-                nodes.remove(&node_id);
+                nodes.remove(branch, &node_id);
             }
         }
 
-        self.unlink_child_from_parent(parent_id, &name);
+        self.unlink_child_from_parent(branch, parent_id, &name);
         // The lower layer's object at the name is gone from the branch too,
         // as `rmdir_in_branch` and a rename leave it: until 2026-10-09 a file
         // of the lower layer removed through the WinFsp volume read as
@@ -16749,7 +17061,7 @@ impl FsCore {
         self.check_dir_permissions(pid, new_parent_id, None)?;
 
         let old_is_dir = matches!(
-            self.nodes.lock().unwrap().get(&old_node_id).map(|n| &n.kind),
+            self.nodes.lock().unwrap().get(branch, &old_node_id).map(|n| &n.kind),
             Some(NodeKind::Directory { .. })
         );
 
@@ -16765,7 +17077,7 @@ impl FsCore {
             if !case_only {
                 let dest_node = match self.resolve_path_impl(branch, new, user_opt.clone()) {
                     Ok((id, _)) if id == old_node_id => return Ok(()),
-                    Ok((id, _)) => Some(self.get_node_clone(id)?),
+                    Ok((id, _)) => Some(self.get_node_clone(branch, id)?),
                     Err(FsError::NotFound) => None,
                     Err(e) => return Err(e),
                 };
@@ -16792,7 +17104,7 @@ impl FsCore {
             Ok((new_node_id, _)) => {
                 let children = {
                     let nodes = self.nodes.lock().unwrap();
-                    let new_node = nodes.get(&new_node_id).ok_or(FsError::NotFound)?;
+                    let new_node = nodes.get(branch, &new_node_id).ok_or(FsError::NotFound)?;
                     match &new_node.kind {
                         NodeKind::Directory { children } => Some(children.clone()),
                         _ => None,
@@ -16821,6 +17133,7 @@ impl FsCore {
         // before the move, which exposed a window where the destination was
         // briefly absent from its parent's children map.
         let displaced = self.move_child_atomically(
+            branch,
             old_parent_id,
             &old_name,
             new_parent_id,
@@ -16828,7 +17141,7 @@ impl FsCore {
             old_node_id,
         )?;
         if let Some(displaced_id) = displaced {
-            self.unlink_displaced_after_rename(displaced_id);
+            self.unlink_displaced_after_rename(branch, displaced_id);
         }
         self.branch_object_left(branch, old, Some(new));
         self.branch_moved_object_to(branch, new, old_is_dir);
@@ -16907,8 +17220,8 @@ impl FsCore {
             passthrough_fd: None,
         };
 
-        self.nodes.lock().unwrap().insert(node_id, node);
-        self.link_child_into_parent(parent_id, link_name, node_id)?;
+        self.nodes.lock().unwrap().insert(branch, node_id, node);
+        self.link_child_into_parent(branch, parent_id, link_name, node_id)?;
 
         #[cfg(feature = "events")]
         self.emit_event(EventKind::Created {
@@ -16923,7 +17236,7 @@ impl FsCore {
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
 
         match &node.kind {
             NodeKind::Symlink { target, .. } => Ok(target.clone()),
@@ -16967,7 +17280,7 @@ impl FsCore {
             Err(e) => return Err(e),
         };
         let nodes = self.nodes.lock().unwrap();
-        match nodes.get(&node_id).map(|n| &n.kind) {
+        match nodes.get(branch, &node_id).map(|n| &n.kind) {
             Some(NodeKind::Symlink { target, kind }) => Ok((target.clone(), *kind)),
             Some(_) => Err(FsError::InvalidArgument),
             None => Err(FsError::NotFound),
@@ -16998,7 +17311,7 @@ impl FsCore {
         if parent.is_none() {
             return Err(FsError::Busy);
         }
-        self.set_link_on_node(node_id, target, kind)
+        self.set_link_on_node(branch, node_id, target, kind)
     }
 
     /// `FSCTL_DELETE_REPARSE_POINT` on the link node at `path` in `branch`:
@@ -17011,7 +17324,7 @@ impl FsCore {
     ) -> FsResult<LinkKind> {
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
-        self.clear_link_on_node(node_id)
+        self.clear_link_on_node(branch, node_id)
     }
 
     /// Does `path` in `branch` pass THROUGH a link — a link node, or a link of
@@ -17053,7 +17366,8 @@ impl FsCore {
             let mut node_id = root_id;
             let mut left_branch_at = None;
             for (index, name) in intermediate.iter().enumerate() {
-                let Some(NodeKind::Directory { children }) = nodes.get(&node_id).map(|n| &n.kind)
+                let Some(NodeKind::Directory { children }) =
+                    nodes.get(branch, &node_id).map(|n| &n.kind)
                 else {
                     return false;
                 };
@@ -17061,7 +17375,7 @@ impl FsCore {
                     left_branch_at = Some(index);
                     break;
                 };
-                match nodes.get(child_id).map(|n| &n.kind) {
+                match nodes.get(branch, child_id).map(|n| &n.kind) {
                     Some(NodeKind::Symlink { .. }) => return true,
                     Some(_) => node_id = *child_id,
                     None => return false,
@@ -17087,7 +17401,7 @@ impl FsCore {
     ) -> FsResult<()> {
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
-        self.update_node_times(node_id, times);
+        self.update_node_times(branch, node_id, times);
         Ok(())
     }
 
@@ -17120,7 +17434,7 @@ impl FsCore {
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
 
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(branch, &node_id).ok_or(FsError::NotFound)?;
 
         if self.config.security.enforce_posix_permissions {
             if let Some(user) = self.user_for_process(pid) {
@@ -17153,7 +17467,7 @@ impl FsCore {
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(branch, &node_id).ok_or(FsError::NotFound)?;
         let new_mode = self.sanitize_mode_change(pid, node, mode)?;
         node.mode = new_mode;
 
@@ -17185,7 +17499,7 @@ impl FsCore {
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
 
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(branch, &node_id).ok_or(FsError::NotFound)?;
 
         match &mut node.kind {
             NodeKind::File { streams } => {
@@ -17243,7 +17557,7 @@ impl FsCore {
 
         {
             let nodes = self.nodes.lock().unwrap();
-            let node = nodes.get(&old_node_id).ok_or(FsError::NotFound)?;
+            let node = nodes.get(branch, &old_node_id).ok_or(FsError::NotFound)?;
             if matches!(node.kind, NodeKind::Directory { .. }) {
                 return Err(FsError::IsADirectory);
             }
@@ -17258,8 +17572,8 @@ impl FsCore {
 
         let (new_parent_id, _) = self.resolve_path_impl(branch, new_parent_path, user_opt)?;
         self.check_dir_permissions(pid, new_parent_id, None)?;
-        self.link_child_into_parent(new_parent_id, new_name, old_node_id)?;
-        self.increment_link_count(old_node_id);
+        self.link_child_into_parent(branch, new_parent_id, new_name, old_node_id)?;
+        self.increment_link_count(branch, old_node_id);
 
         Ok(())
     }
@@ -17297,7 +17611,7 @@ impl FsCore {
             let allowed = match self.resolve_path_impl(branch, path, Some(user.clone())) {
                 Ok((node_id, _)) => {
                     let nodes = self.nodes.lock().unwrap();
-                    let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                    let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
                     self.allowed_for_user(node, &user, r, w, x)
                 }
                 Err(FsError::NotFound) if self.lower_visible_in_branch(branch, path) => {
@@ -17346,7 +17660,7 @@ impl FsCore {
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
         node.xattrs.get(name).cloned().ok_or(FsError::NotFound)
     }
 
@@ -17362,7 +17676,7 @@ impl FsCore {
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(branch, &node_id).ok_or(FsError::NotFound)?;
         node.xattrs.insert(name.to_string(), value.to_vec());
 
         let (sec, nsec) = FsCore::current_time_components();
@@ -17382,7 +17696,7 @@ impl FsCore {
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
         let nodes = self.nodes.lock().unwrap();
-        let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
         Ok(node.xattrs.keys().cloned().collect())
     }
 
@@ -17397,7 +17711,7 @@ impl FsCore {
         let user_opt = self.user_for_process(pid);
         let (node_id, _) = self.resolve_path_impl(branch, path, user_opt)?;
         let mut nodes = self.nodes.lock().unwrap();
-        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        let node = nodes.get_mut(branch, &node_id).ok_or(FsError::NotFound)?;
         node.xattrs.remove(name).ok_or(FsError::NotFound)?;
 
         let (sec, nsec) = FsCore::current_time_components();
@@ -17424,7 +17738,7 @@ impl FsCore {
         let node_id = match self.resolve_path_impl(branch, path, user_opt) {
             Ok((node_id, _)) => {
                 let nodes = self.nodes.lock().unwrap();
-                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
                 if !matches!(node.kind, NodeKind::Directory { .. }) {
                     return Err(FsError::NotADirectory);
                 }
@@ -17455,6 +17769,7 @@ impl FsCore {
         let handle = Handle {
             id: handle_id,
             owner: pid.0,
+            branch,
             node_id,
             path: self.handle_path_for_events(path),
             kind: HandleType::Directory {
@@ -17496,15 +17811,23 @@ impl FsCore {
         match self.resolve_path_impl(branch, path, user_opt) {
             Ok((node_id, _)) => {
                 let nodes = self.nodes.lock().unwrap();
-                let node = nodes.get(&node_id).ok_or(FsError::NotFound)?;
+                let node = nodes.get(branch, &node_id).ok_or(FsError::NotFound)?;
                 let children = match &node.kind {
                     NodeKind::Directory { children } => children.clone(),
                     _ => return Err(FsError::NotADirectory),
                 };
                 let plus = if self.should_fallback_to_lower_for_branch(branch) {
-                    self.readdir_plus_overlay_for_branch(branch, path, &children, &nodes)?
+                    self.readdir_plus_overlay_for_branch(
+                        branch,
+                        path,
+                        &children,
+                        nodes.table(branch).ok_or(FsError::NotFound)?,
+                    )?
                 } else {
-                    self.readdir_plus_upper_only(&children, &nodes)?
+                    self.readdir_plus_upper_only(
+                        &children,
+                        nodes.table(branch).ok_or(FsError::NotFound)?,
+                    )?
                 };
                 Ok(plus.into_iter().map(|(entry, _)| entry).collect())
             }
@@ -17532,7 +17855,7 @@ impl FsCore {
         branch: BranchId,
         path: &Path,
         upper_children: &HashMap<String, NodeId>,
-        nodes: &HashMap<NodeId, Node>,
+        nodes: &crate::node_tables::NodeMap,
     ) -> FsResult<Vec<(DirEntry, Attributes)>> {
         // Keyed by `casefold::fold_key`, NOT by the raw name: "upper shadows
         // lower" has to hold under the configured case policy.  With an
@@ -17953,9 +18276,10 @@ mod tests {
     }
 
     fn default_stream_content_id(fs: &FsCore, pid: &PID, path: &Path) -> ContentId {
+        let nscope = fs.branch_for_process(pid);
         let (node_id, _) = fs.resolve_path(pid, path).expect("resolve path");
         let nodes = fs.nodes.lock().unwrap();
-        match &nodes.get(&node_id).expect("node exists").kind {
+        match &nodes.get(nscope, &node_id).expect("node exists").kind {
             NodeKind::File { streams } => streams.get("").expect("stream exists").content_id,
             _ => panic!("expected file node"),
         }
@@ -18061,7 +18385,7 @@ mod tests {
 
         // Create a symlink using the internal API
         let target = "/target".to_string();
-        let node_id = fs.create_symlink_node(target, LinkKind::Symlink).unwrap();
+        let node_id = fs.create_symlink_node(BranchId::DEFAULT, target, LinkKind::Symlink).unwrap();
 
         // For now, just test that we can create a symlink node
         // (The path-based symlink creation might need more work)
@@ -18295,7 +18619,8 @@ mod tests {
             birthtime: 1,
             birthtime_nsec: 0,
         };
-        fs.set_node_times(node_id, baseline).expect("set custom times");
+        fs.set_node_times(fs.branch_for_process(&pid), node_id, baseline)
+            .expect("set custom times");
 
         let before = fs.getattr(&pid, "/file".as_ref()).expect("stat before");
         fs.unlink(&pid, "/file_link".as_ref()).expect("unlink link");

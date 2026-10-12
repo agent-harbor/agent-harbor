@@ -727,7 +727,8 @@ GET /api/v1/tasks/{taskId}/budget
     "spent":      number,
     "remaining":  number | null,     // null = uncapped (see below)
     "reserved":   number,            // admitted-but-unfinished work
-    "breakdown":  { "asks": number, "sessions": number }
+    "breakdown":  { "asks": number, "sessions": number },
+    "unpricedSessions": number       // usd only; omitted when 0
   }
 ```
 
@@ -796,6 +797,29 @@ is worse than no session, because someone has to work out which half.
 `reserved` exists because sub-session spend is only known when the
 session ends. The scheduler reserves a per-role estimate on admission
 and settles the difference on completion.
+
+**A `usd` ceiling is enforced from the versioned price table** (EP14,
+`crates/ah-llm-cost/data/price-table.toml`; see
+[LLM Request Capture](LLM-Request-Capture.md#planned-changes-cost-and-cache-accounting)).
+A session's spend is the cost of each captured `LlmRequest` at that table's
+rates for its model, with cache reads and cache writes by lifetime tier. A
+`turn_complete`, which names no model, and a captured request whose model is
+not recorded are priced at the session's model; a request on a model the table
+does not price is never re-priced at the session's model. The
+reservation is the role's token estimate priced at the session's model: 90% at
+the base (uncached) input rate and 10% at the output rate. Nothing is ever priced
+at an invented rate:
+
+- a task whose agents run a model the table does not price is refused at
+  creation (`400`), because an agent alias such as `sonnet` resolves to
+  different models in different agent versions;
+- a sub-session or branched session on such a model is refused admission
+  (`400` naming the model and the table version), not deferred, because no
+  amount of headroom bounds its cost;
+- an `ask` is refused under a `usd` ceiling, because it runs on no model the
+  table prices and reports no token usage;
+- if a session nevertheless records usage that no row prices, `GET /budget`
+  reports `unpricedSessions`, and the task admits nothing more.
 
 Admission is serialized per task, so two concurrent `spawnSession` calls
 against a ceiling with room for one admit exactly one and the other takes

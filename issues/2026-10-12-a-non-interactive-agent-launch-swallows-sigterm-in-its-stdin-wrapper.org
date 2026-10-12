@@ -1,0 +1,40 @@
+#+TITLE: A non-interactive agent launch swallows SIGTERM in its stdin wrapper
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ fix/branch-launch-path-preservation (after 4d5e930ce, uncommitted fix work), measured in an `unshare -Urm` staging on a host without ZFS
+  :area: the `--non-interactive` prompt-on-stdin wrapper an agent launch `exec`s into (`sh -c 'prompt_file=$1; … trap … EXIT HUP INT TERM; "$@" < "$prompt_file"'`)
+  :END:
+
+* Observed
+
+  `ah claude --no-record --no-sandbox --non-interactive "…"` replaces itself
+  with a shell wrapper that feeds the prompt file to the agent on stdin.
+  Process tree measured from inside the fake agent (`AH_CLAUDE_BINARY`):
+
+  #+begin_example
+  32317 32310 /bin/sh …/agent --print --dangerously-skip-permissions
+  32310 32306 sh -c prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; …
+  #+end_example
+
+  The PID a caller holds for the launch is the wrapper's (32310). The wrapper
+  traps `TERM`, `HUP` and `INT` only to delete its temporary file, and a shell
+  runs a trap only after its foreground child returns, so a `SIGTERM` sent to
+  that PID never reaches the agent: with a fake agent that traps `TERM` and
+  then sleeps 20 s, `kill -TERM <launcher>` produced no `TERM` in the agent,
+  and the launch exited 0 when the sleep ended, 20 s later. The interactive
+  launch `exec`s the agent itself and the same signal reaches it at once
+  (`crates/ah-cli/tests/branch_exec.rs`,
+  `a_sigterm_to_the_launcher_reaches_the_agent_in_the_branch_view`, which uses
+  interactive mode for this reason).
+
+* Expected
+
+  No spec states it for this wrapper. `specs/CLI/snapshot.md` says of agent
+  launchers in a branch view that "`SIGHUP`, `SIGINT` and `SIGTERM` sent to it
+  are passed on", and a stop request should not depend on which launch mode
+  put a shell between the caller's PID and the agent. The wrapper should pass
+  the signal to the agent (run it in the background and `wait`, forwarding in
+  the trap) or not exist (hand the prompt over a pipe the launcher writes).

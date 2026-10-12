@@ -265,7 +265,7 @@ impl ShieldingEventData {
 /// regardless of whether the response contains tool calls. Combined
 /// with the `ExpectedEventData` notifications for tool-bearing responses,
 /// this provides complete observability of the agent's LLM interactions.
-#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct LlmApiCallData {
     /// Session identifier (UTF-8 encoded)
     pub session_id: Vec<u8>,
@@ -310,6 +310,48 @@ pub struct LlmApiCallData {
     /// per-request rather than per-session — the analytics layer attributes
     /// served tokens (and the equivalent API-rate cost) to this account.
     pub serving_credential_account: Vec<u8>,
+    /// Provider host the request was captured for (EP14). `session_id` used to
+    /// carry this; it now carries the Agent Harbor session.
+    pub provider_host: Vec<u8>,
+    /// Agent Harbor task the session belongs to (UTF-8; empty when unknown).
+    pub task_id: Vec<u8>,
+    /// Typed cache counts (EP14), from the shared usage normaliser: input
+    /// tokens read from the prompt cache (Anthropic `cache_read_input_tokens`,
+    /// OpenAI `cached_tokens`, Gemini `cachedContentTokenCount`).
+    pub cache_read_tokens: u64,
+    /// Input tokens written to the prompt cache, every lifetime tier.
+    pub cache_write_tokens: u64,
+    /// Of `cache_write_tokens`, written with a 5-minute lifetime.
+    pub cache_write_5m_tokens: u64,
+    /// Of `cache_write_tokens`, written with a 1-hour lifetime.
+    pub cache_write_1h_tokens: u64,
+    /// JSON of the request's `ah_llm_cost::CacheObservation` (cache directives
+    /// and prefix fingerprints); empty when the request body was not seen.
+    pub cache_observation_json: Vec<u8>,
+}
+
+/// The typed cache counts an [`LlmApiCallData`] carries, derived from a
+/// normalised usage record so every capture path fills them the same way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LlmApiCallCache {
+    pub read: u64,
+    pub write: u64,
+    pub write_5m: u64,
+    pub write_1h: u64,
+}
+
+impl LlmApiCallCache {
+    /// Cache counts of one typed usage record, in disjoint billing categories
+    /// (`ah_llm_cost::UsageBreakdown`).
+    pub fn from_usage(usage: &ah_domain_types::TokenUsage) -> Self {
+        let breakdown = ah_llm_cost::UsageBreakdown::from_usage(usage);
+        Self {
+            read: breakdown.cache_read,
+            write: breakdown.cache_write(),
+            write_5m: breakdown.cache_write_5m,
+            write_1h: breakdown.cache_write_1h,
+        }
+    }
 }
 
 /// Data for a sub-agent boundary notification.
@@ -1260,6 +1302,13 @@ mod tests {
             credential_wait_ms: 300,
             rate_limit_wait_ms: 500,
             serving_credential_account: b"primary".to_vec(),
+            provider_host: b"api.anthropic.com".to_vec(),
+            task_id: b"task-1".to_vec(),
+            cache_read_tokens: 900,
+            cache_write_tokens: 300,
+            cache_write_5m_tokens: 100,
+            cache_write_1h_tokens: 200,
+            cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
         };
 
         // Encode
@@ -1313,6 +1362,7 @@ mod tests {
             credential_wait_ms: 0,
             rate_limit_wait_ms: 0,
             serving_credential_account: b"secondary".to_vec(),
+            ..Default::default()
         };
 
         let request = ExpectedEventRequest::LlmApiCall(llm_call.clone());

@@ -78,7 +78,9 @@ impl Scope {
 /// without a schema change (see `crates/ah-analytics/src/processor.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Metric {
-    /// Tokens consumed (dimension: `direction` = input|output|cached; `model`).
+    /// Tokens consumed (dimension: `direction` = input|output|cached, and the
+    /// EP14 cache categories cache_read|cache_write_5m|cache_write_1h|
+    /// cache_write_default; `model`).
     Tokens,
     /// Distinct model usage (counter dimension: `model`).
     ModelRequests,

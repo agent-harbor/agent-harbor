@@ -50,7 +50,7 @@ use ah_local_db::starting_point_selection::{
 };
 use ah_local_db::{
     Database, SessionRecord, SessionStore as DbSessionStore, StartingPointRecord,
-    StartingPointStore, TaskId, TaskStore, TenantContext, TenantId, UpdateTaskParams,
+    StartingPointStore, TaskId, TaskStore, TenantContext, TenantId,
 };
 use ah_repo::VcsRepo;
 use ah_rest_api_contract::{
@@ -752,9 +752,9 @@ fn session_record_status_is_terminal(status: &str) -> bool {
 /// workflow task never triggers" was true only while no loop had ever spawned a
 /// session.
 ///
-/// A task that launched a session of its own is unaffected: that session has no
-/// SDK role, so the reconcile still runs and still counts every sub-session's
-/// status alongside it.
+/// A task that launched a session of its own still counts every sub-session's
+/// status alongside it. Its owner has no SDK role, or is a CLI run parent whose
+/// reserved role and session id identify the task that it owns.
 fn final_task_status_from_session_records(sessions: &[SessionRecord]) -> Option<&'static str> {
     if sessions.is_empty()
         || sessions
@@ -764,7 +764,15 @@ fn final_task_status_from_session_records(sessions: &[SessionRecord]) -> Option<
         return None;
     }
 
-    if sessions.iter().all(|session| session.role.is_some()) {
+    // CLI run parents have a role too; unlike SDK workers, they own the
+    // task's lifetime and explicitly publish its final outcome.
+    if sessions.iter().all(|session| {
+        session.role.is_some()
+            && !(matches!(
+                session.role.as_deref(),
+                Some("detached-launch" | "review-run")
+            ) && session.task_id.as_deref() == Some(session.id.as_str()))
+    }) {
         return None;
     }
 
@@ -778,6 +786,67 @@ fn final_task_status_from_session_records(sessions: &[SessionRecord]) -> Option<
     } else {
         Some("completed")
     }
+}
+
+/// Settle a task after a CLI or executor session ends, preserving the loop
+/// driver's authority between phases and SDK callers' ownership of their tasks.
+pub async fn reconcile_parent_task_after_session_terminal(
+    db: &ah_local_db::Database,
+    session_id: &str,
+) -> Result<()> {
+    let org_id = DbSessionStore::tenant_id_for_session(db.pool(), session_id).await?;
+    let tenant = org_id
+        .as_deref()
+        .and_then(|id| TenantId::new(id).ok())
+        .map(TenantContext::new)
+        .unwrap_or_default();
+    let session_store = DbSessionStore::new(db.pool(), &tenant);
+    let Some(session_record) = session_store.get(session_id).await? else {
+        return Ok(());
+    };
+    let Some(task_id) = session_record.task_id else {
+        return Ok(());
+    };
+
+    let task_id = TaskId(task_id);
+    let task_store = TaskStore::new(db.pool(), &tenant);
+    let Some(task) = task_store.get(&task_id).await? else {
+        return Ok(());
+    };
+    if task_status_is_terminal(&task.status) {
+        return Ok(());
+    }
+
+    let sessions = task_store.get_sessions(&task_id).await?;
+    let Some(final_status) = final_task_status_from_session_records(&sessions) else {
+        return Ok(());
+    };
+
+    // A loop-driver task is finished when its driver says so, never when its
+    // sessions happen to all be terminal. The driver runs one phase session
+    // at a time, so between two phases every session it has started is
+    // terminal and the next one does not exist yet — which is exactly the
+    // shape `final_task_status_from_session_records` reads as a final
+    // status. Writing it here ended tasks that were still working: the
+    // delayed-feedback editor suites caught a task reported `completed`
+    // while its supervisor was still blocked on an unanswered question, and
+    // because a terminal task keeps the status it reached, nothing later
+    // undoes it. See
+    // `issues/2026-10-07-a-live-loop-driver-task-is-reported-completed-between-phases.md`.
+    if let Some(workspace_path) = task.workspace_path.as_deref() {
+        let session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
+        let loop_state = crate::handlers::tasks::read_loop_state_metadata(
+            workspace_path,
+            task_id.0.as_str(),
+            &session_ids,
+        );
+        if loop_state.is_live() {
+            return Ok(());
+        }
+    }
+
+    task_store.compare_and_set_status(&task_id, &task.status, final_status).await?;
+    Ok(())
 }
 
 /// Parse a working copy mode string to the WorkingCopyMode enum.
@@ -5726,67 +5795,7 @@ impl TaskExecutor {
     }
 
     async fn reconcile_parent_task_after_session_terminal(&self, session_id: &str) -> Result<()> {
-        let org_id = DbSessionStore::tenant_id_for_session(self.db.pool(), session_id).await?;
-        let tenant = org_id
-            .as_deref()
-            .and_then(|id| TenantId::new(id).ok())
-            .map(TenantContext::new)
-            .unwrap_or_default();
-        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
-        let Some(session_record) = session_store.get(session_id).await? else {
-            return Ok(());
-        };
-        let Some(task_id) = session_record.task_id else {
-            return Ok(());
-        };
-
-        let task_id = TaskId(task_id);
-        let task_store = TaskStore::new(self.db.pool(), &tenant);
-        let Some(task) = task_store.get(&task_id).await? else {
-            return Ok(());
-        };
-        if task_status_is_terminal(&task.status) {
-            return Ok(());
-        }
-
-        let sessions = task_store.get_sessions(&task_id).await?;
-        let Some(final_status) = final_task_status_from_session_records(&sessions) else {
-            return Ok(());
-        };
-
-        // A loop-driver task is finished when its driver says so, never when its
-        // sessions happen to all be terminal. The driver runs one phase session
-        // at a time, so between two phases every session it has started is
-        // terminal and the next one does not exist yet — which is exactly the
-        // shape `final_task_status_from_session_records` reads as a final
-        // status. Writing it here ended tasks that were still working: the
-        // delayed-feedback editor suites caught a task reported `completed`
-        // while its supervisor was still blocked on an unanswered question, and
-        // because a terminal task keeps the status it reached, nothing later
-        // undoes it. See
-        // `issues/2026-10-07-a-live-loop-driver-task-is-reported-completed-between-phases.md`.
-        if let Some(workspace_path) = task.workspace_path.as_deref() {
-            let session_ids = sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>();
-            let loop_state = crate::handlers::tasks::read_loop_state_metadata(
-                workspace_path,
-                task_id.0.as_str(),
-                &session_ids,
-            );
-            if loop_state.is_live() {
-                return Ok(());
-            }
-        }
-
-        task_store
-            .update(
-                &task_id,
-                &UpdateTaskParams {
-                    status: Some(final_status.to_string()),
-                    workspace_path: None,
-                },
-            )
-            .await?;
-        Ok(())
+        reconcile_parent_task_after_session_terminal(&self.db, session_id).await
     }
 
     /// Release a locally provisioned workspace after the task owner explicitly
@@ -6969,22 +6978,8 @@ async fn publish_terminal_recorder_status(
         return Ok(());
     }
 
-    // The recorder event was already appended above. Use the durable status-only
-    // update so changing the lifecycle projection does not synthesize a second
-    // terminal history event through SessionStore::update_session.
-    let pool = session_store.session_delivery_pool().ok_or_else(|| {
-        anyhow::anyhow!("terminal recorder status requires a durable session store")
-    })?;
-    let tenant = match session.session.org_id.as_deref() {
-        Some(org_id) => TenantContext::new(
-            TenantId::new(org_id)
-                .map_err(|error| anyhow::anyhow!("invalid terminal session tenant: {error}"))?,
-        ),
-        None => TenantContext::default(),
-    };
-    let ended_at = chrono::Utc::now().to_rfc3339();
-    DbSessionStore::new(&pool, &tenant)
-        .update_status(session_id, &status.to_string(), Some(&ended_at))
+    session_store
+        .publish_recorder_terminal_status(session_id, status.clone())
         .await?;
 
     let refreshed = session_store
@@ -6992,7 +6987,7 @@ async fn publish_terminal_recorder_status(
         .await?
         .ok_or_else(|| anyhow::anyhow!("terminal session {session_id} disappeared after update"))?;
     anyhow::ensure!(
-        refreshed.session.status == status,
+        refreshed.session.status.is_terminal(),
         "terminal session {session_id} remained {:?} after publishing {status:?}",
         refreshed.session.status
     );
@@ -9262,6 +9257,33 @@ mod tests {
             session_record_with("running", Some("implementation")),
         ];
         assert_eq!(final_task_status_from_session_records(&still_working), None);
+    }
+
+    #[test]
+    fn a_task_owned_by_a_cli_run_counts_its_role_without_closing_sdk_tasks() {
+        use std::io::Write as _;
+        let mut log = ExecutorFailureLog::new("cli-parent-task-outcomes");
+        for role in ["detached-launch", "review-run"] {
+            for (status, expected) in [
+                ("completed", "completed"),
+                ("failed", "failed"),
+                ("stopped", "failed"),
+                ("cancelled", "cancelled"),
+            ] {
+                let mut session = session_record_with(status, Some(role));
+                writeln!(log.file, "{role}: {status} -> {expected}").unwrap();
+                assert_eq!(
+                    final_task_status_from_session_records(&[session.clone()]),
+                    None,
+                    "an SDK worker cannot own a task merely by choosing a reserved role"
+                );
+                session.id = "task-1".into();
+                assert_eq!(
+                    final_task_status_from_session_records(&[session]),
+                    Some(expected)
+                );
+            }
+        }
     }
 
     struct M19FailureLog(PathBuf);
@@ -12159,7 +12181,7 @@ mod tests {
             task_store
                 .update(
                     &TaskId(task_id.clone()),
-                    &UpdateTaskParams {
+                    &ah_local_db::UpdateTaskParams {
                         status: Some(task_status.to_string()),
                         workspace_path: None,
                     },
@@ -14222,6 +14244,43 @@ mod tests {
         Ok(())
     }
 
+    /// Real SQLite trigger places a concurrent field change at the UPDATE
+    /// boundary. A whole-record write overwrites it; a status-only write cannot.
+    #[tokio::test]
+    async fn recorder_terminal_publication_preserves_intervening_fields() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("recorder-status-only-update");
+        let mut result_log = ExecutorResultLog::new(&log);
+        let db = Arc::new(Database::open_in_memory().await?);
+        let concrete = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let session_id = concrete.create_session(&make_request()).await?.pop().unwrap();
+        sqlx::query("CREATE TRIGGER concurrent_session_field BEFORE UPDATE OF status ON sessions WHEN NEW.status = 'completed' BEGIN UPDATE sessions SET log_path = 'intervening-writer.ahr' WHERE id = NEW.id; END")
+            .execute(db.pool()).await?;
+        let store: Arc<dyn SessionStore> = concrete;
+        publish_terminal_recorder_status(&store, &session_id, SessionStatus::Completed).await?;
+        let log_path: String = sqlx::query_scalar("SELECT log_path FROM sessions WHERE id = ?")
+            .bind(&session_id)
+            .fetch_one(db.pool())
+            .await?;
+        writeln!(log.file, "persisted log_path: {log_path}")?;
+        assert_eq!(log_path, "intervening-writer.ahr");
+        let owner = ah_local_db::SessionStore::tenant_id_for_session(db.pool(), &session_id)
+            .await?
+            .unwrap();
+        let tenant = ah_local_db::TenantContext::new(ah_local_db::TenantId::new(owner)?);
+        assert!(
+            !ah_local_db::SessionStore::new(db.pool(), &tenant)
+                .publish_terminal_status(&session_id, "failed", &chrono::Utc::now().to_rfc3339())
+                .await?
+        );
+        publish_terminal_recorder_status(&store, &session_id, SessionStatus::Failed).await?;
+        assert_eq!(
+            store.get_session(&session_id).await?.unwrap().session.status,
+            SessionStatus::Completed
+        );
+        result_log.complete();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn legacy_terminal_event_publishes_status_without_ack_or_duplicate_event()
     -> anyhow::Result<()> {
@@ -14233,8 +14292,22 @@ mod tests {
         let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let session_id = store.create_session(&make_request()).await?.pop().unwrap();
         let mut session = store.get_session(&session_id).await?.unwrap();
+        let workspace = tempfile::tempdir()?;
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(workspace.path())
+            .args(["init", "-q"])
+            .output()?;
+        writeln!(log.file, "git init: {git:?}")?;
+        assert!(git.status.success());
+        session.session.workspace.mount_path = workspace.path().to_string_lossy().into_owned();
+        session.session.workspace.host = None;
+        session.session.workspace.snapshot_provider = "git".into();
+        session.session.base_snapshot = None;
         session.session.status = SessionStatus::Running;
         store.update_session(&session_id, &session).await?;
+
+        std::fs::write(workspace.path().join("recorded"), "recorder change\n")?;
 
         let (mut client, server) = tokio::io::duplex(1024);
         let handler = tokio::spawn(handle_recorder_connection(
@@ -14291,6 +14364,20 @@ mod tests {
         );
         assert_eq!(session.session.status, SessionStatus::Completed);
         assert_eq!(terminal_events, 1);
+        let inspection = crate::session_git::load(store.as_ref(), &session_id)
+            .await?
+            .expect("recorded launch");
+        assert_eq!(
+            inspection.diff(workspace.path(), true)?.files[0].path,
+            "recorded"
+        );
+        std::fs::write(workspace.path().join("recorded"), "later writer\n")?;
+        assert_eq!(
+            inspection.terminal_content("recorded")?.unwrap(),
+            b"recorder change\n"
+        );
+        store.delete_session(&session_id).await?;
+        assert!(crate::session_git::load(store.as_ref(), &session_id).await?.is_none());
         result_log.complete();
         Ok(())
     }

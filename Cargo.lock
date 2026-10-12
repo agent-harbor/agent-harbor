@@ -404,10 +404,12 @@ dependencies = [
  "blake3",
  "data-encoding",
  "hex",
+ "imbl",
  "libc",
  "lru",
  "memmap2",
  "mockall 0.13.1",
+ "rusqlite",
  "serde",
  "serde_json",
  "tar",
@@ -778,6 +780,7 @@ name = "ah-active-proxy"
 version = "0.6.8"
 dependencies = [
  "ah-domain-types",
+ "ah-llm-cost",
  "anthropic-ai-sdk",
  "async-openai",
  "blake3",
@@ -922,8 +925,11 @@ name = "ah-analytics"
 version = "0.6.8"
 dependencies = [
  "ah-command-trace-server",
+ "ah-domain-types",
  "ah-hang-diag",
+ "ah-llm-cost",
  "ah-rest-api-contract",
+ "chrono",
  "llm-api-proxy",
  "serde",
  "serde_json",
@@ -1165,6 +1171,7 @@ dependencies = [
  "ah-activation-store",
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
+ "ah-analytics",
  "ah-automation-sessions",
  "ah-bot-manager",
  "ah-browser-detect",
@@ -1195,6 +1202,7 @@ dependencies = [
  "ah-identity-provider",
  "ah-ipc",
  "ah-lib-loader",
+ "ah-llm-cost",
  "ah-local-db",
  "ah-logging",
  "ah-m15-substrate",
@@ -1448,10 +1456,13 @@ name = "ah-command-trace-e2e-tests"
 version = "0.6.8"
 dependencies = [
  "ah-agents",
+ "ah-analytics",
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-core",
+ "ah-credentials",
  "ah-ipc",
+ "ah-llm-cost",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-test-paths",
@@ -1473,6 +1484,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.4",
+ "toml 0.8.2",
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.60.2",
@@ -1618,6 +1630,7 @@ dependencies = [
  "ah-domain-types",
  "ah-fs-snapshots-traits",
  "ah-ipc",
+ "ah-llm-cost",
  "ah-local-db",
  "ah-proc-contain",
  "ah-repo",
@@ -2310,6 +2323,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-llm-cost"
+version = "0.6.8"
+dependencies = [
+ "ah-domain-types",
+ "chrono",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml 0.8.2",
+]
+
+[[package]]
 name = "ah-local-db"
 version = "0.6.8"
 dependencies = [
@@ -2321,6 +2349,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "cap-std",
  "chrono",
  "dashmap 6.2.1",
  "fs2",
@@ -2335,6 +2364,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "wait-timeout",
 ]
 
 [[package]]
@@ -2768,6 +2798,7 @@ dependencies = [
 name = "ah-proc-contain"
 version = "0.6.8"
 dependencies = [
+ "ci-skip-tracker",
  "libc",
  "nix 0.30.1",
  "serde",
@@ -3076,6 +3107,7 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-ipc",
  "ah-lib-loader",
+ "ah-llm-cost",
  "ah-local-db",
  "ah-logging",
  "ah-manager-agent",
@@ -3594,6 +3626,7 @@ dependencies = [
  "ah-egress-broker",
  "ah-fs-snapshots-traits",
  "ah-ipc",
+ "ah-llm-cost",
  "ah-logging",
  "ah-mux",
  "ah-mux-ah",
@@ -4314,6 +4347,12 @@ checksum = "6a3a1fd6f75306b68087b831f025c712524bcb19aad54e557b1129cfa0a2b207"
 dependencies = [
  "rustversion",
 ]
+
+[[package]]
+name = "archery"
+version = "1.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33ca55ee147b1926dbea904f50fe4902494e97bc742205abbbf10c709e43815f"
 
 [[package]]
 name = "arg_enum_proc_macro"
@@ -5566,6 +5605,12 @@ checksum = "b4388bee8683e3d04af747c73422af53102d2bd24d9eadb6cbc100baef4b43f8"
 dependencies = [
  "serde_core",
 ]
+
+[[package]]
+name = "bitmaps"
+version = "3.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1d084b0137aaa901caf9f1e8b21daa6aa24d41cd806e111335541eff9683bd6"
 
 [[package]]
 name = "bitstream-io"
@@ -10636,6 +10681,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "imbl"
+version = "6.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fade8ae6828627ad1fa094a891eccfb25150b383047190a3648d66d06186501"
+dependencies = [
+ "archery",
+ "bitmaps",
+ "imbl-sized-chunks",
+ "rand_core 0.9.5",
+ "rand_xoshiro",
+ "version_check",
+]
+
+[[package]]
+name = "imbl-sized-chunks"
+version = "0.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f4241005618a62f8d57b2febd02510fb96e0137304728543dfc5fd6f052c22d"
+dependencies = [
+ "bitmaps",
+]
+
+[[package]]
 name = "imgref"
 version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11747,6 +11815,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-ipc",
+ "ah-llm-cost",
  "ah-rest-api-contract",
  "ah-scenario-format",
  "ah-static-inject",
@@ -14847,6 +14916,15 @@ name = "rand_xorshift"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "513962919efc330f829edb2535844d1b912b0fbe2ca165d613e4e8788bb05a5a"
+dependencies = [
+ "rand_core 0.9.5",
+]
+
+[[package]]
+name = "rand_xoshiro"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f703f4665700daf5512dcca5f43afa6af89f09db47fb56be587f80636bda2d41"
 dependencies = [
  "rand_core 0.9.5",
 ]

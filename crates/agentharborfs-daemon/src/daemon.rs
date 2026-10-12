@@ -3539,7 +3539,7 @@ impl AgentHarborFsDaemon {
             // workspace-direct create.
             #[cfg(unix)]
             {
-                let _evicted = core.take_passthrough_fd(node_id);
+                let _evicted = core.take_passthrough_fd(branch_id, node_id);
                 drop(_evicted);
             }
             #[cfg(not(unix))]

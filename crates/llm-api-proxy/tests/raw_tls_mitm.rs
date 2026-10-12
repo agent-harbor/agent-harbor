@@ -87,6 +87,7 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
         plaintext_artifacts: None,
         credential_broker: None,
         request_record_tee: None,
+        capture_attribution: Default::default(),
         task_tracker: None,
     })
     .await
@@ -137,7 +138,10 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
     let event = event_rx.recv().await.expect("llm api call event");
     match event {
         ExpectedEventRequest::LlmApiCall(data) => {
-            assert_eq!(data.session_id_str().expect("session id"), "api.test.local");
+            // EP14: the provider host has its own field; the session field carries
+            // the AH session, which this capture was not given.
+            assert_eq!(data.provider_host.as_slice(), b"api.test.local");
+            assert!(data.session_id.is_empty());
             assert_eq!(data.model_str().expect("model"), "test-model");
             assert_eq!(data.message_count, 1);
             assert!(data.response_summary_str().expect("summary").contains("\"ok\":true"));
@@ -218,6 +222,7 @@ async fn raw_tls_mitm_emits_live_request_timing() {
         plaintext_artifacts: None,
         credential_broker: None,
         request_record_tee: None,
+        capture_attribution: Default::default(),
         task_tracker: None,
     })
     .await
@@ -366,6 +371,7 @@ async fn raw_tls_mitm_routes_only_known_inference_requests_to_custom_backend() {
         plaintext_artifacts: None,
         credential_broker: None,
         request_record_tee: None,
+        capture_attribution: Default::default(),
         task_tracker: None,
     })
     .await
@@ -499,6 +505,7 @@ async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
         plaintext_artifacts: None,
         credential_broker: None,
         request_record_tee: None,
+        capture_attribution: Default::default(),
         task_tracker: None,
     })
     .await
@@ -596,6 +603,7 @@ async fn raw_tls_mitm_streams_sse_chunks_to_h2_client() {
         plaintext_artifacts: None,
         credential_broker: None,
         request_record_tee: None,
+        capture_attribution: Default::default(),
         task_tracker: None,
     })
     .await
@@ -945,6 +953,7 @@ async fn e2e_secret_shield_round_trip() {
         plaintext_artifacts: None,
         credential_broker: None,
         request_record_tee: None,
+        capture_attribution: Default::default(),
         task_tracker: None,
     })
     .await
@@ -1086,6 +1095,7 @@ async fn test_ahr_persists_shielded_form_only() {
         plaintext_artifacts,
         credential_broker: None,
         request_record_tee: None,
+        capture_attribution: Default::default(),
         task_tracker: None,
     })
     .await
@@ -1287,6 +1297,7 @@ async fn transparent_mitm_tee_round_trips_to_committed_fixture_byte_identical() 
             agent: AGENT.to_string(),
             version: VERSION.to_string(),
         }),
+        capture_attribution: Default::default(),
         task_tracker: None,
     })
     .await

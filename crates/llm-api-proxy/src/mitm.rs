@@ -60,7 +60,9 @@ use tokio_util::task::TaskTracker;
 
 use ah_config_types::secret_shielding::SecretShieldMode;
 
-use crate::notification_socket::{ExpectedEventData, ExpectedEventRequest, LlmApiCallData};
+use crate::notification_socket::{
+    ExpectedEventData, ExpectedEventRequest, LlmApiCallCache, LlmApiCallData,
+};
 use crate::request_recorder::{CapturedRequest, RequestRecordTee, WireProtocol};
 use crate::request_shield::{
     PatternDetectionEvent, RequestShieldRuntime, SecretShieldedEvent, ShieldDecision,
@@ -83,6 +85,78 @@ pub struct MitmRoute {
     /// reach them are routed here. Only inference requests are recorded as LLM
     /// calls; unknown and unrelated requests continue to `upstream_base_url`.
     pub custom_backend_base_url: Option<String>,
+}
+
+/// Who a captured request is attributed to (EP14).
+///
+/// The capture used to put the PROVIDER HOST in the `LlmApiCall` session
+/// field, so nothing downstream could tell which Agent Harbor session or task
+/// spent the tokens. The launcher knows both — it is started for one session —
+/// and hands them over here; the host now travels in its own field.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CaptureAttribution {
+    /// The Agent Harbor session the capture process was launched for.
+    pub ah_session_id: Option<String>,
+    /// The task that session belongs to, when the launcher knew it.
+    pub task_id: Option<String>,
+    /// The credentials account whose credential the agent presents, when the
+    /// launcher selected one (`ah credentials`). Attributes subscription
+    /// traffic to the plan it consumes.
+    pub credential_account: Option<String>,
+}
+
+impl CaptureAttribution {
+    /// Read the attribution a launcher exports to the capture process:
+    /// `AH_SESSION_ID`, `AH_TASK_ID` and `AH_CREDENTIAL_ACCOUNT`. Empty values
+    /// count as unset.
+    pub fn from_env() -> Self {
+        let read = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+        Self {
+            ah_session_id: read("AH_SESSION_ID"),
+            task_id: read("AH_TASK_ID"),
+            credential_account: read("AH_CREDENTIAL_ACCOUNT"),
+        }
+    }
+}
+
+/// Per-capture-process cost state: the attribution, and the encoder that
+/// numbers requests and delta-encodes their prefix fingerprint chains.
+#[derive(Debug)]
+pub(crate) struct CostCapture {
+    pub(crate) attribution: CaptureAttribution,
+    encoder: Mutex<ah_llm_cost::ObservationEncoder>,
+}
+
+impl CostCapture {
+    pub(crate) fn new(attribution: CaptureAttribution) -> Self {
+        Self {
+            attribution,
+            encoder: Mutex::new(ah_llm_cost::ObservationEncoder::new(
+                uuid::Uuid::new_v4().to_string(),
+            )),
+        }
+    }
+
+    /// The JSON of the request's cache observation, or empty when the body is
+    /// not a prompt this capture can flatten.
+    pub(crate) fn observe(
+        &self,
+        path: &str,
+        model: &str,
+        request: Option<&serde_json::Value>,
+    ) -> Vec<u8> {
+        let Some(request) = request else {
+            return Vec::new();
+        };
+        let dialect = ah_llm_cost::UsageDialect::from_path(path);
+        let observation = match self.encoder.lock() {
+            Ok(mut encoder) => encoder.observe(dialect, model, request),
+            Err(_) => return Vec::new(),
+        };
+        observation
+            .and_then(|observation| serde_json::to_vec(&observation).ok())
+            .unwrap_or_default()
+    }
 }
 
 /// Runtime configuration for the raw TLS MITM listener.
@@ -178,6 +252,10 @@ pub struct TlsMitmConfig {
     /// corpus identically. `None` (existing callers) leaves the tee a no-op.
     /// @spec specs/Agent-Request-Fixtures.md
     pub request_record_tee: Option<RequestRecordTee>,
+    /// Who captured requests are attributed to (EP14): the Agent Harbor
+    /// session, task and credentials account stamped on every `LlmApiCall`.
+    /// `Default` attributes nothing, which is what in-process tests want.
+    pub capture_attribution: CaptureAttribution,
     /// Optional task tracker that owns the per-connection MITM handler
     /// tasks. The caller can `tracker.close()` + `tracker.wait()` after
     /// aborting the accept loop to drain any in-flight TLS exchanges,
@@ -357,6 +435,7 @@ pub struct TlsMitmProxy {
     plaintext_recorder: Option<Arc<PlaintextRecorder>>,
     credential_broker: Option<CredentialBrokerRelay>,
     request_record_tee: Option<RequestRecordTee>,
+    cost_capture: Arc<CostCapture>,
     task_tracker: Option<TaskTracker>,
 }
 
@@ -443,6 +522,7 @@ impl TlsMitmProxy {
             plaintext_recorder,
             credential_broker: config.credential_broker,
             request_record_tee: config.request_record_tee,
+            cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
             task_tracker: config.task_tracker,
         })
     }
@@ -475,6 +555,7 @@ impl TlsMitmProxy {
                 plaintext_recorder: self.plaintext_recorder.clone(),
                 credential_broker: self.credential_broker,
                 request_record_tee: self.request_record_tee.clone(),
+                cost_capture: self.cost_capture.clone(),
             };
 
             let connection_task = async move {
@@ -703,6 +784,7 @@ struct MitmProxyContext {
     plaintext_recorder: Option<Arc<PlaintextRecorder>>,
     credential_broker: Option<CredentialBrokerRelay>,
     request_record_tee: Option<RequestRecordTee>,
+    cost_capture: Arc<CostCapture>,
 }
 
 /// Issue a server certificate from local CA PEM material.
@@ -916,6 +998,7 @@ where
             &capture,
             &request_body,
             &response_summary,
+            Some(&context.cost_capture),
         );
     }
 
@@ -1149,6 +1232,7 @@ async fn handle_h2_request(
             &capture,
             &request_body,
             &response_summary,
+            Some(&context.cost_capture),
         );
     }
 
@@ -1380,6 +1464,7 @@ where
                                 &latest_request_payload
                             },
                             &completed_payload,
+                            Some(&context.cost_capture),
                         );
                     }
                 }
@@ -1640,6 +1725,7 @@ fn emit_websocket_llm_api_call(
     response_body_bytes: usize,
     request_summary: &[u8],
     response_summary: &[u8],
+    cost_capture: Option<&CostCapture>,
 ) {
     let Some(tx) = tx else {
         return;
@@ -1656,10 +1742,11 @@ fn emit_websocket_llm_api_call(
         // (the exchange is a long-lived stream), so timing defaults to zero.
         timing: RequestTiming::default(),
     };
-    let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data(
+    let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data_with(
         &capture,
         request_summary,
         response_summary,
+        cost_capture,
     )));
 }
 
@@ -2183,7 +2270,7 @@ where
     // summary (capture/AHR) keep the SHIELDED form; only the agent-facing bytes
     // are rehydrated, so the real value is never persisted to a record.
     let mut response_body_bytes = 0_usize;
-    let mut response_summary = Vec::new();
+    let mut response_summary = ResponseSummary::default();
     let mut upstream_stream = response.bytes_stream();
     let mut stream_rehydrate = rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream());
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
@@ -2191,7 +2278,7 @@ where
     while let Some(chunk) = upstream_stream.next().await {
         let chunk = chunk.context("read upstream response chunk")?;
         response_body_bytes += chunk.len();
-        append_response_summary(&mut response_summary, &chunk);
+        response_summary.append(&chunk);
         // Happens-before handshake: before releasing this chunk to the agent,
         // register any COMPLETE tool_use command it completes into the allowlist
         // and await the (in-process) ack, so the agent's shim finds the entry the
@@ -2230,7 +2317,7 @@ where
     }
     writer.write_all(b"0\r\n\r\n").await?;
     writer.shutdown().await?;
-    Ok((response_body_bytes, response_summary))
+    Ok((response_body_bytes, response_summary.finish()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2245,7 +2332,7 @@ async fn send_h2_upstream_response_stream(
     session_id: &str,
 ) -> Result<(usize, Vec<u8>)> {
     let mut response_body_bytes = 0_usize;
-    let mut response_summary = Vec::new();
+    let mut response_summary = ResponseSummary::default();
     let mut upstream_stream = response.bytes_stream();
     let mut stream_rehydrate = rehydrator.filter(|r| !r.is_noop()).map(|r| r.stream());
     let mut terminal_detector = terminate_on_sse_terminal.then(SseTerminalDetector::default);
@@ -2266,16 +2353,16 @@ async fn send_h2_upstream_response_stream(
             Err(error) => return Err(error).context("read upstream response chunk"),
         };
         response_body_bytes += chunk.len();
-        append_response_summary(&mut response_summary, &chunk);
+        response_summary.append(&chunk);
         saw_complete_responses_tool_call = terminate_on_sse_terminal
-            && std::str::from_utf8(&response_summary)
+            && std::str::from_utf8(response_summary.head())
                 .ok()
                 .is_some_and(sse_text_has_complete_responses_tool_call);
         // A steered client resets the stream after `output_item.added` but
         // before the argument trailers. The announced (name, call_id) is
         // still expected-event evidence, so track it for the same tolerance.
         saw_responses_tool_call_identity = terminate_on_sse_terminal
-            && std::str::from_utf8(&response_summary)
+            && std::str::from_utf8(response_summary.head())
                 .ok()
                 .is_some_and(sse_text_has_responses_tool_call_identity);
         // Happens-before handshake: register any complete tool_use command before
@@ -2354,7 +2441,7 @@ async fn send_h2_upstream_response_stream(
             "downstream reset HTTP/2 stream before redundant terminal END_STREAM"
         );
     }
-    Ok((response_body_bytes, response_summary))
+    Ok((response_body_bytes, response_summary.finish()))
 }
 
 /// Resolve the active response-path rehydrator for this exchange, gating on the
@@ -2550,6 +2637,56 @@ async fn send_h2_data(
     }
 
     Ok(())
+}
+
+/// Bytes of a response's END kept beside its first [`RESPONSE_SUMMARY_BYTES`].
+const RESPONSE_TAIL_BYTES: usize = 32 * 1024;
+
+/// What the capture keeps of a streamed response body: its head, and — once
+/// the head is full — a rolling tail.
+///
+/// A streamed response reports its usage LAST (Anthropic `message_delta`,
+/// OpenAI's final chunk, `response.completed`). Keeping only the first 64 KiB
+/// lost the usage of every long stream, so the record said nothing about the
+/// most expensive requests (EP14 "stream usage merge"). The tail rejoins the
+/// head at a line boundary, so line-oriented SSE parsing sees whole events.
+#[derive(Debug, Default)]
+struct ResponseSummary {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    overflowed: bool,
+}
+
+impl ResponseSummary {
+    fn append(&mut self, chunk: &[u8]) {
+        let room = RESPONSE_SUMMARY_BYTES.saturating_sub(self.head.len());
+        let (into_head, rest) = chunk.split_at(chunk.len().min(room));
+        self.head.extend_from_slice(into_head);
+        if rest.is_empty() {
+            return;
+        }
+        self.overflowed = true;
+        self.tail.extend(rest.iter().copied());
+        let excess = self.tail.len().saturating_sub(RESPONSE_TAIL_BYTES);
+        self.tail.drain(..excess);
+    }
+
+    /// The head, for checks that only need the start of the stream.
+    fn head(&self) -> &[u8] {
+        &self.head
+    }
+
+    fn finish(self) -> Vec<u8> {
+        let mut out = self.head;
+        if self.overflowed {
+            let tail: Vec<u8> = self.tail.into_iter().collect();
+            // Drop the partial first line: it began before the tail window.
+            let start = tail.iter().position(|byte| *byte == b'\n').map_or(tail.len(), |i| i + 1);
+            out.extend_from_slice(b"\n\n");
+            out.extend_from_slice(&tail[start..]);
+        }
+        out
+    }
 }
 
 fn append_response_summary(summary: &mut Vec<u8>, chunk: &[u8]) {
@@ -2967,10 +3104,28 @@ fn now_unix_nanos() -> u64 {
     Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64
 }
 
+/// [`llm_api_call_data_with`] for a capture with no cost state (tests).
+#[cfg(test)]
 fn llm_api_call_data(
     capture: &MitmCapture,
     request_body: &[u8],
     response_body: &[u8],
+) -> LlmApiCallData {
+    llm_api_call_data_with(capture, request_body, response_body, None)
+}
+
+/// Build the `LlmApiCall` record for one captured inference exchange.
+///
+/// Usage goes through the one shared normaliser (`ah_llm_cost`), keyed by the
+/// dialect the request PATH names, so every cache field the provider reported
+/// lands in a typed field (EP14). With `cost_capture` the record is also
+/// attributed to its Agent Harbor session, task and credentials account and
+/// carries the request's cache observation.
+fn llm_api_call_data_with(
+    capture: &MitmCapture,
+    request_body: &[u8],
+    response_body: &[u8],
+    cost_capture: Option<&CostCapture>,
 ) -> LlmApiCallData {
     let request_json = serde_json::from_slice::<serde_json::Value>(request_body).ok();
     let model = request_json
@@ -3027,19 +3182,19 @@ fn llm_api_call_data(
     let response_summary =
         String::from_utf8_lossy(response_body).chars().take(500).collect::<String>();
     let response_json = parsed_response_json(response_body);
-    let usage = response_json.as_ref().and_then(response_usage_object);
-    let mut input_tokens = usage.and_then(|usage| {
-        usage_count(
+    let dialect = ah_llm_cost::UsageDialect::from_path(&capture.path);
+    // The usage object, with a streamed response's pieces deep-merged (the
+    // Anthropic `message_start` cache counts and the `message_delta` output).
+    let usage = ah_llm_cost::response_usage(response_body);
+    let typed = usage.as_ref().map(|usage| {
+        ah_llm_cost::normalize_usage(
+            dialect,
             usage,
-            &["input_tokens", "prompt_tokens", "promptTokenCount"],
+            ah_domain_types::TokenUsageSource::ProxyResponse,
         )
     });
-    let mut output_tokens = usage.and_then(|usage| {
-        usage_count(
-            usage,
-            &["output_tokens", "completion_tokens", "candidatesTokenCount"],
-        )
-    });
+    let mut input_tokens = typed.as_ref().and_then(|usage| usage.input_tokens);
+    let mut output_tokens = typed.as_ref().and_then(|usage| usage.output_tokens);
     if input_tokens.is_none() && output_tokens.is_none() {
         if let Some((estimated_input, estimated_output)) =
             cursor_estimated_token_counts(capture, request_body, response_body)
@@ -3048,20 +3203,31 @@ fn llm_api_call_data(
             output_tokens = (estimated_output > 0).then_some(estimated_output);
         }
     }
+    let cache = typed.as_ref().map(LlmApiCallCache::from_usage).unwrap_or_default();
 
     let has_tool_calls = response_json
         .as_ref()
         .is_some_and(|response| response_has_tool_calls(response, &capture.path))
         || stream_response_has_tool_calls(response_body, &capture.path);
 
+    let attribution = cost_capture.map(|cost| &cost.attribution);
+    let text_bytes =
+        |value: Option<&String>| value.map(|v| v.as_bytes().to_vec()).unwrap_or_default();
+    let cache_observation_json = cost_capture
+        .map(|cost| cost.observe(&capture.path, &model, request_json.as_ref()))
+        .unwrap_or_default();
+
     LlmApiCallData {
-        session_id: capture.origin_host.as_bytes().to_vec(),
+        // EP14: the Agent Harbor session, not the provider host (which has its
+        // own field below). Empty when the launcher named no session; the
+        // recorder then stamps the session it is recording.
+        session_id: text_bytes(attribution.and_then(|a| a.ah_session_id.as_ref())),
         model: model.as_bytes().to_vec(),
         message_count,
         has_tool_calls,
         input_tokens: input_tokens.unwrap_or(0),
         output_tokens: output_tokens.unwrap_or(0),
-        raw_usage_json: usage.and_then(|usage| serde_json::to_vec(usage).ok()).unwrap_or_default(),
+        raw_usage_json: usage.and_then(|usage| serde_json::to_vec(&usage).ok()).unwrap_or_default(),
         response_summary: response_summary.into_bytes(),
         received_at_ns: Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
         // Session-Analytics M0 agent-wait-time capture: carry the per-request
@@ -3075,9 +3241,19 @@ fn llm_api_call_data(
         credential_wait_ms: capture.timing.credential_wait_ms,
         rate_limit_wait_ms: capture.timing.rate_limit_wait_ms,
         // The raw-TLS MITM path does not resolve the proxy's active credential
-        // account (that state lives on the session/auto-switch path), so this
-        // capture leaves it unattributed (PM1).
-        serving_credential_account: Vec::new(),
+        // account (that state lives on the session/auto-switch path); the
+        // launcher's selected account, when it named one, attributes it (PM1,
+        // EP14 subscription reports).
+        serving_credential_account: text_bytes(
+            attribution.and_then(|a| a.credential_account.as_ref()),
+        ),
+        provider_host: capture.origin_host.as_bytes().to_vec(),
+        task_id: text_bytes(attribution.and_then(|a| a.task_id.as_ref())),
+        cache_read_tokens: cache.read,
+        cache_write_tokens: cache.write,
+        cache_write_5m_tokens: cache.write_5m,
+        cache_write_1h_tokens: cache.write_1h,
+        cache_observation_json,
     }
 }
 
@@ -3896,6 +4072,7 @@ fn emit_implicit_tool_result(
     is_new_result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_mitm_events_with_state(
     tx: &broadcast::Sender<ExpectedEventRequest>,
     expected_tools: &Arc<Mutex<HashMap<String, ExpectedEventData>>>,
@@ -3904,6 +4081,7 @@ fn emit_mitm_events_with_state(
     capture: &MitmCapture,
     request_body: &[u8],
     response_body: &[u8],
+    cost_capture: Option<&CostCapture>,
 ) {
     let session_id = capture.origin_host.as_str();
     let request_json = serde_json::from_slice::<serde_json::Value>(request_body).ok();
@@ -3962,10 +4140,11 @@ fn emit_mitm_events_with_state(
     }
 
     if should_emit_llm_api_call(capture, request_body) {
-        let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data(
+        let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data_with(
             capture,
             request_body,
             response_body,
+            cost_capture,
         )));
     }
 }
@@ -3988,6 +4167,7 @@ fn emit_mitm_events(
         capture,
         request_body,
         response_body,
+        None,
     );
 }
 
@@ -4778,63 +4958,11 @@ fn stream_response_has_tool_calls(response_body: &[u8], path: &str) -> bool {
     })
 }
 
+/// The response as one JSON document, for tool-call extraction. A streamed
+/// response is not one document; its tool calls are read event by event
+/// (`stream_response_has_tool_calls`) and its usage by `ah_llm_cost::response_usage`.
 fn parsed_response_json(response_body: &[u8]) -> Option<serde_json::Value> {
-    serde_json::from_slice(response_body).ok().or_else(|| {
-        stream_usage_json(response_body).map(|usage| serde_json::json!({ "usage": usage }))
-    })
-}
-
-fn response_usage_object(response: &serde_json::Value) -> Option<&serde_json::Value> {
-    response
-        .get("usage")
-        .or_else(|| response.get("usageMetadata"))
-        .or_else(|| response.get("message").and_then(|message| message.get("usage")))
-        .or_else(|| response.get("response").and_then(|response| response.get("usage")))
-        .or_else(|| response.get("response").and_then(|response| response.get("usageMetadata")))
-}
-
-fn usage_count(usage: &serde_json::Value, keys: &[&str]) -> Option<u64> {
-    keys.iter().find_map(|key| usage.get(*key).and_then(|value| value.as_u64()))
-}
-
-fn stream_usage_json(response_body: &[u8]) -> Option<serde_json::Value> {
-    let text = std::str::from_utf8(response_body).ok()?;
-    let mut merged = serde_json::Map::new();
-
-    for line in text.lines() {
-        let Some(data) = line.trim_start().strip_prefix("data:") else {
-            continue;
-        };
-        let data = data.trim();
-        if data.is_empty() || data == "[DONE]" {
-            continue;
-        }
-        let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
-            continue;
-        };
-        merge_stream_usage_object(&event, &mut merged);
-    }
-
-    (!merged.is_empty()).then_some(serde_json::Value::Object(merged))
-}
-
-fn merge_stream_usage_object(
-    event: &serde_json::Value,
-    merged: &mut serde_json::Map<String, serde_json::Value>,
-) {
-    let usage = event
-        .get("usage")
-        .or_else(|| event.get("usageMetadata"))
-        .or_else(|| event.get("message").and_then(|message| message.get("usage")))
-        .or_else(|| event.get("response").and_then(|response| response.get("usage")))
-        .or_else(|| event.get("response").and_then(|response| response.get("usageMetadata")));
-    let Some(usage) = usage.and_then(|usage| usage.as_object()) else {
-        return;
-    };
-
-    for (key, value) in usage {
-        merged.insert(key.clone(), value.clone());
-    }
+    serde_json::from_slice(response_body).ok()
 }
 
 #[cfg(test)]
@@ -5020,6 +5148,7 @@ mod tests {
             plaintext_recorder: None,
             credential_broker: None,
             request_record_tee: None,
+            cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -5249,6 +5378,7 @@ mod tests {
             plaintext_recorder: None,
             credential_broker: None,
             request_record_tee: None,
+            cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -5645,6 +5775,7 @@ mod tests {
             &serde_json::to_vec(&post_interrupt_request)
                 .expect("serialize request that declares interrupt response"),
             &serde_json::to_vec(&interrupt_response).expect("serialize interrupt response"),
+            None,
         );
         let response_events = drain_notifications(&mut rx);
 
@@ -7299,7 +7430,10 @@ data: [DONE]
 
         match rx.try_recv().expect("llm api call event") {
             ExpectedEventRequest::LlmApiCall(data) => {
-                assert_eq!(data.session_id_str().expect("session id"), "api.x.ai");
+                // EP14: the provider host has its own field; the session field carries
+                // the AH session, which this capture was not given.
+                assert_eq!(data.provider_host.as_slice(), b"api.x.ai");
+                assert!(data.session_id.is_empty());
                 assert_eq!(data.model_str().expect("model"), "grok-build");
             }
             other => panic!("session_title should only emit LlmApiCall, got {other:?}"),
@@ -7640,6 +7774,7 @@ data: [DONE]
             plaintext_recorder: None,
             credential_broker: None,
             request_record_tee: None,
+            cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
         }
     }
 
@@ -7977,5 +8112,29 @@ mod credential_broker_seam_tests {
             )],
         )
         .expect("one copy is how the relay is addressed");
+    }
+
+    /// EP14 regression: the usage of a stream longer than the summary head is
+    /// still captured, because the summary keeps the stream's tail.
+    #[test]
+    fn a_long_stream_keeps_its_trailing_usage() {
+        let mut summary = ResponseSummary::default();
+        let filler = format!(
+            "data: {}\n\n",
+            serde_json::json!({"type": "content_block_delta", "delta": {"text": "x".repeat(900)}})
+        );
+        summary.append(
+            b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":5000}}}\n\n",
+        );
+        for _ in 0..200 {
+            summary.append(filler.as_bytes());
+        }
+        summary
+            .append(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4242}}\n\n");
+        let body = summary.finish();
+        assert!(body.len() < RESPONSE_SUMMARY_BYTES + RESPONSE_TAIL_BYTES + 8);
+        let usage = ah_llm_cost::response_usage(&body).expect("usage survives");
+        assert_eq!(usage["output_tokens"], 4242);
+        assert_eq!(usage["cache_read_input_tokens"], 5000);
     }
 }

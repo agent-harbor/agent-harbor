@@ -2610,12 +2610,68 @@ pub struct ExpectedPromptResponse {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenUsage {
+    /// UNCACHED input tokens. Cache reads and writes are stated separately
+    /// below, and the mock folds them into each dialect's own input count
+    /// (Anthropic reports them beside `input_tokens`; OpenAI and Gemini
+    /// include them in it).
     pub input_tokens: Option<u32>,
     pub output_tokens: Option<u32>,
     pub total_tokens: Option<u32>,
+    /// Input tokens read from the prompt cache (EP14). Anthropic
+    /// `cache_read_input_tokens`, OpenAI `cached_tokens`, Gemini
+    /// `cachedContentTokenCount`.
+    #[serde(default)]
+    pub cache_read_tokens: Option<u32>,
+    /// Input tokens written to the prompt cache, every lifetime. Anthropic
+    /// `cache_creation_input_tokens`, OpenAI `cache_write_tokens`; Gemini
+    /// reports no writes. Defaults to the sum of the two tier fields.
+    #[serde(default)]
+    pub cache_write_tokens: Option<u32>,
+    /// Of the writes, those with a 5-minute lifetime (Anthropic
+    /// `cache_creation.ephemeral_5m_input_tokens`).
+    #[serde(default, rename = "cacheWrite5mTokens")]
+    pub cache_write_5m_tokens: Option<u32>,
+    /// Of the writes, those with a 1-hour lifetime (Anthropic
+    /// `cache_creation.ephemeral_1h_input_tokens`).
+    #[serde(default, rename = "cacheWrite1hTokens")]
+    pub cache_write_1h_tokens: Option<u32>,
+}
+
+/// The prompt-cache part of a scripted [`TokenUsage`], with omitted fields
+/// resolved. `None` from [`TokenUsage::cache`] means the scenario stated no
+/// cache field at all, and the mock must then emit exactly the usage it always
+/// did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScriptedCacheUsage {
+    pub read: u32,
+    pub write: u32,
+    pub write_5m: u32,
+    pub write_1h: u32,
+    /// Whether the scenario split the writes by lifetime tier.
+    pub tiered: bool,
 }
 
 impl TokenUsage {
+    /// The scripted cache counts, when the scenario stated any.
+    pub fn cache(&self) -> Option<ScriptedCacheUsage> {
+        if self.cache_read_tokens.is_none()
+            && self.cache_write_tokens.is_none()
+            && self.cache_write_5m_tokens.is_none()
+            && self.cache_write_1h_tokens.is_none()
+        {
+            return None;
+        }
+        let write_5m = self.cache_write_5m_tokens.unwrap_or(0);
+        let write_1h = self.cache_write_1h_tokens.unwrap_or(0);
+        Some(ScriptedCacheUsage {
+            read: self.cache_read_tokens.unwrap_or(0),
+            write: self.cache_write_tokens.unwrap_or(write_5m.saturating_add(write_1h)),
+            write_5m,
+            write_1h,
+            tiered: self.cache_write_5m_tokens.is_some() || self.cache_write_1h_tokens.is_some(),
+        })
+    }
+
     /// The three counts a provider actually puts on the wire, with every
     /// omitted field filled from `defaults`.
     ///

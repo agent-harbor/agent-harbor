@@ -12,6 +12,8 @@ repository.workspace = true
 
 [dependencies]
 ah-domain-types = { workspace = true }
+# EP14: the shared provider usage normaliser behind `wire::normalize_usage`.
+ah-llm-cost = { workspace = true }
 # Keyed candidate digests: the precondition every correction proposal names
 # and the deployment-keyed original/delivered digests of the audit record
 # (`specs/Active-Proxy.md` §"Audit and observability"). Blake3 is the digest

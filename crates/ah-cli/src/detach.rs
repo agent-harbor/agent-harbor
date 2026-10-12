@@ -1039,6 +1039,8 @@ async fn publish_terminal_state(
         // Children before parents, enforced inside `finish_run`
         // (`specs/Task-Resource-Management.md` §6).
         sessions.finish_run(outcome, true).await;
+    } else if let Some(sessions) = sessions {
+        sessions.reconcile_parent_task(session_id).await;
     }
 }
 

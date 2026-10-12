@@ -278,6 +278,45 @@ OPTIONS
                 interface)
 ```
 
+### ah session cost
+
+```text
+ah session cost <RECORDING> [OPTIONS]
+
+DESCRIPTION
+  The cost and prompt-cache report of a recorded session (EP14; see
+  LLM-Request-Capture.md § "Planned Changes: Cost and Cache Accounting").
+  It replays the recording's LlmRequest events and reports per request and
+  for the session:
+
+    * tokens by billing category: uncached input, cache reads, cache writes
+      by lifetime (5 minutes, 1 hour, the provider default), output;
+    * the cost at the versioned price table's rates, and the table version
+      used. A request on a model the table does not price has no cost (not a
+      zero one) and is counted as unpriced;
+    * the cache hit rate;
+    * each request's classification (hit, partial, miss, uncached) with the
+      reason for a miss, and the misses that should have been hits;
+    * each cached prefix's last write and read and its predicted expiry;
+    * per credentials account the requests were attributed to: the
+      API-equivalent cost beside the plan quota the account's plan-usage
+      telemetry recorded, or "unknown" when there is none. A quota is never
+      estimated from token counts.
+
+  Fork, alias and practice roll-ups are planned (EP15).
+
+ARGS
+  RECORDING   The session's AHR file
+
+OPTIONS
+  --price-table <PATH>    Price with this table (TOML) instead of the one
+                          built into the binary
+  --accounts-file <PATH>  The credentials registry (accounts.toml) to read
+                          plan-usage telemetry from; defaults to the
+                          configured registry
+  --json                  (global) Print the report as JSON
+```
+
 ### ah session logs
 
 ```text
@@ -648,6 +687,48 @@ ah session diff <SESSION_ID> [PATH] [--snapshot <SNAPSHOT_ID>] [--context <N>] [
 
 These commands use snapshot-backed REST file and diff endpoints. The CLI prints
 server unified diffs; split and HTML renderers remain planned UI work.
+
+For local Git fallback inspection, each session records its working-tree baseline
+at launch and freezes its endpoint before terminal status publication. Repositories
+created during the session contribute all their files as additions. A terminal
+session without a finalized manifest returns an explicit inspection error. An
+unavailable repository is reported as "capture failed at end" with its path; inspection never substitutes the launch tree for a failed end capture.
+Live responses may reuse a capture for up to two seconds, with capture locks scoped
+to the workspace and session.
+
+Inspection runs outside the agent sandbox and must never execute repository-selected
+clean or process filters. It hashes ordinary worktree bytes without filters and
+reads Git attributes as data. LFS-tracked content is represented by its SHA-256 OID
+and size in a native LFS pointer; full LFS content is never written to Git's object
+database. Existing valid LFS pointers are preserved. Index flags and split indexes
+must not hide worktree changes, and inspection must not modify the user's index.
+
+Inspection endpoints, finalization and capture errors are host-owned data stored
+on the session row in Agent Harbor's database. The CLI recorder and REST server
+use the same session store. Nothing the host trusts for inspection may live where
+the agent can write, including the workspace and its `.git` directories.
+Publication uses conditional database updates with bounded waits; capture runs
+outside transactions on the blocking pool. Host cache acquisition and Git child
+waits also have deadlines. No inspection locks or manifests are
+created in the workspace. Obsolete `.ah/session-git` artifacts are removed without
+reading or locking them; they are never imported as trusted endpoints.
+
+Private Git refs retain the objects, but are not the source of truth. Before
+inspection, their targets must match the host-stored tree ids. Replacement refs
+are disabled. Missing or altered refs/objects produce an explicit inspection
+error, never a successful empty diff. Session deletion removes the host record
+and releases private refs on the blocking pool.
+
+Capture batches Git attribute queries and object hashing rather than spawning
+Git per file. Agent-writable index flags and stat data cannot suppress inspection.
+Repository clean/process commands are never executed.
+
+Concurrent in-place sessions share attribution: both include changes made during
+their overlapping interval, regardless of which session wrote them. A session
+launched during another run includes that run's in-flight work in its baseline.
+Sessions on isolated branches do not share this attribution. Per-writer attribution
+for overlapping in-place sessions remains open in
+[the tracking issue](../../issues/2026-10-12-overlapping-in-place-session-attribution.org).
 
 ### ah session timeline/time travel/branching
 

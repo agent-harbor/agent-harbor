@@ -1,0 +1,37 @@
+#+TITLE: A branch view writes mount points into the branch, and a nested `ah` may run the clone's copy of itself
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ fix/branch-launch-path-preservation (after 4d5e930ce); inferred from code, not measured
+  :area: crates/sandbox-core/src/process/mod.rs (`mount_agentharborfs_overlay`, `ensure_mountpoint` for carried paths), crates/ah-cli/src/branch_context.rs (`launcher_live_paths`), `ah_full_path` callers in crates/ah-cli
+  :END:
+
+* Observed
+
+  Two side effects of carrying host paths across a dataset-wide branch view
+  (raised by the adversarial review of 4d5e930ce, run d405b2eb):
+
+  1. A carried path the branch's copy lacks — an agent configuration
+     directory created after the branch was made, the running `ah` executable
+     — gets an empty mount point created **in the clone** before the host's
+     copy is attached over it. That is a write into the branch's working copy
+     the user did not make; it shows up in the clone's tree once the view is
+     gone.
+  2. When the running `ah` lives inside the repository (a developer's own
+     `target/debug/ah`), it is deliberately not carried (the repository is
+     what the branch replaces). The re-run itself runs `/proc/self/exe`, but
+     anything inside the view that spawns `ah` by path (`ah_full_path()`, used
+     for `ah branch create` and similar) resolves the **clone's** copy of the
+     binary, which is whatever was built when the branch was made.
+
+* Expected
+
+  `specs/CLI/snapshot.md` (path preservation) says carried paths keep their
+  host content; it does not say the branch is written to, and lists "the
+  running `ah` executable" among the paths that stay live. For (1), a mount
+  point should come from somewhere that is not the working copy, or be
+  removed when the view ends. For (2), a nested `ah` should run the same build
+  as its launcher (spawn `/proc/self/exe`, or carry the executable even when
+  it lies inside the repository, read-only).

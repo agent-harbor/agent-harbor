@@ -92,8 +92,14 @@ fn an_omitted_field_falls_back_and_a_stated_one_does_not() {
         input_tokens: Some(12),
         output_tokens: None,
         total_tokens: None,
+        ..TokenUsage::default()
     };
     assert_eq!(usage.resolved((100, 50)), (12, 50, 62));
+    assert_eq!(
+        usage.cache(),
+        None,
+        "no cache field stated means no cache usage"
+    );
 }
 
 /// A `promptContains` with no placeholder still means exactly `contains`.
@@ -213,4 +219,39 @@ fn a_role_declares_how_requests_reach_it() {
         !silent.declares_routing_predicate(),
         "a role that says nothing about how it is matched must be refusable"
     );
+}
+
+/// EP14: a turn can script its prompt-cache reads and writes by lifetime tier,
+/// and an unstated write total is the sum of its tiers.
+#[test]
+fn a_turn_can_declare_its_cache_reads_and_writes() {
+    let scenario = parse(
+        r#"
+name: cached
+timeline:
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'done'
+      - usage:
+          inputTokens: 40
+          outputTokens: 9
+          cacheReadTokens: 7000
+          cacheWrite5mTokens: 300
+          cacheWrite1hTokens: 200
+"#,
+    );
+    let TimelineEvent::LlmResponse { llm_response, .. } = &scenario.timeline[0].event else {
+        panic!("expected an llmResponse event");
+    };
+    let ResponseElement::Usage { usage } = llm_response[1] else {
+        panic!("the second element must be the usage directive");
+    };
+    let cache = usage.cache().expect("cache fields were stated");
+    assert_eq!(cache.read, 7000);
+    assert_eq!(cache.write, 500);
+    assert_eq!((cache.write_5m, cache.write_1h), (300, 200));
+    assert!(cache.tiered);
+    // The uncached input and the output are unchanged by the cache fields.
+    assert_eq!(usage.resolved((100, 50)), (40, 9, 49));
 }

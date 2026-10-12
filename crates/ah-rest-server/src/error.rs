@@ -82,6 +82,11 @@ pub enum ServerError {
     #[error("Internal server error: {0}")]
     Internal(String),
 
+    /// Fixed inspection diagnostics and workspace-relative repository names;
+    /// never pass Git stderr, credentials or arbitrary internal errors here.
+    #[error("Session inspection incomplete: {0}")]
+    SessionInspectionIncomplete(String),
+
     #[error("Rate limited")]
     RateLimited,
 
@@ -293,6 +298,14 @@ impl ServerError {
                 title: "Service Unavailable".to_string(),
                 status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
                 detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::SessionInspectionIncomplete(message) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/session-inspection-incomplete"
+                    .to_string(),
+                title: "Session inspection incomplete".to_string(),
+                status: Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16()),
+                detail: message.clone(),
                 errors: Default::default(),
             },
             ServerError::Internal(_msg) => ProblemDetails {

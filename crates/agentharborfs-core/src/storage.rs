@@ -108,6 +108,14 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
     fn allocate_from_reflink(&self, _src_path: &std::path::Path) -> FsResult<ContentId> {
         Err(FsError::Unsupported)
     }
+    /// Make every blob written since the last call durable, so a metadata
+    /// commit that follows never references content that is not on disk
+    /// (`AgentHarborFS-Persistence.md` § Transactions). Backends without
+    /// durable storage have nothing to do.
+    fn sync_written(&self) -> FsResult<()> {
+        Ok(())
+    }
+
     fn sync(&self, _id: ContentId, _data_only: bool) -> FsResult<()> {
         Ok(())
     }
@@ -564,7 +572,14 @@ fn handle_cache_cap_from_env() -> Option<usize> {
 
 pub struct HostFsBackend {
     root: std::path::PathBuf,
-    next_id: Mutex<u64>,
+    /// Blobs written since the last `sync_written`.
+    written: Mutex<std::collections::HashSet<ContentId>>,
+    /// Blobs handed out for writing through a passthrough descriptor: the
+    /// kernel writes them without the core seeing it, so every
+    /// `sync_written` flushes them.
+    passthrough_written: Mutex<std::collections::HashSet<ContentId>>,
+    /// Blob directories that gained an entry since the last `sync_written`.
+    new_dirs: Mutex<std::collections::HashSet<std::path::PathBuf>>,
     refcounts: Mutex<HashMap<ContentId, usize>>,
     sealed: Mutex<HashMap<ContentId, bool>>,
     /// Bounded LRU of recently-touched open file handles.  Replaces the
@@ -590,7 +605,9 @@ impl HostFsBackend {
         let cache = NonZeroUsize::new(cap).map(LruCache::new);
         Ok(Self {
             root,
-            next_id: Mutex::new(1),
+            written: Mutex::new(std::collections::HashSet::new()),
+            passthrough_written: Mutex::new(std::collections::HashSet::new()),
+            new_dirs: Mutex::new(std::collections::HashSet::new()),
             refcounts: Mutex::new(HashMap::new()),
             sealed: Mutex::new(HashMap::new()),
             file_handles: Mutex::new(cache),
@@ -603,15 +620,86 @@ impl HostFsBackend {
         self.file_handles.lock().unwrap().as_ref().map(|c| c.len()).unwrap_or(0)
     }
 
-    fn get_next_id(&self) -> ContentId {
-        let mut next_id = self.next_id.lock().unwrap();
-        let id = ContentId::new(*next_id);
-        *next_id += 1;
-        id
+    /// Reserve a new blob: a name no blob has ever had in this backstore,
+    /// in any process (AgentHarborFS-Persistence.md § The store). The file
+    /// is created with `create_new`, so an existing blob — one a previous
+    /// process wrote, which a restarted host must keep reading — is never
+    /// opened, truncated or overwritten; a name collision just draws again.
+    fn reserve_blob(&self) -> FsResult<(ContentId, std::path::PathBuf, File)> {
+        loop {
+            let id = ContentId::new(crate::types::unique_random_u64());
+            if id.0 == 0 {
+                continue;
+            }
+            let path = self.content_path(id);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    if let Some(parent) = path.parent() {
+                        self.new_dirs.lock().unwrap().insert(parent.to_path_buf());
+                    }
+                    self.mark_written(id);
+                    return Ok((id, path, file));
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io_to_fs_error(e)),
+            }
+        }
     }
 
+    fn mark_written(&self, id: ContentId) {
+        self.written.lock().unwrap().insert(id);
+    }
+
+    /// Every blob in the backstore, by id.
+    pub(crate) fn blob_ids(&self) -> FsResult<Vec<ContentId>> {
+        let mut ids = Vec::new();
+        let blobs = self.root.join("blobs");
+        let shards = match fs::read_dir(&blobs) {
+            Ok(shards) => shards,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ids),
+            Err(e) => return Err(e.into()),
+        };
+        for shard in shards {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path())? {
+                let name = entry?.file_name();
+                if let Some(id) = name.to_str().and_then(|n| u64::from_str_radix(n, 16).ok()) {
+                    ids.push(ContentId::new(id));
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Remove a blob nothing references any more.
+    pub(crate) fn remove_blob(&self, id: ContentId) -> FsResult<()> {
+        if let Some(cache) = self.file_handles.lock().unwrap().as_mut() {
+            cache.pop(&id);
+        }
+        match fs::remove_file(self.content_path(id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The length of a blob on disk.
+    pub(crate) fn blob_len(&self, id: ContentId) -> Option<u64> {
+        fs::metadata(self.content_path(id)).ok().map(|m| m.len())
+    }
+
+    /// Blobs live under `blobs/`, apart from everything else a backstore
+    /// root may hold (the path-mirrored upper, snapshot directories), and
+    /// are fanned out by their first byte.
     fn content_path(&self, id: ContentId) -> std::path::PathBuf {
-        self.root.join(format!("{:016x}", id.0))
+        let name = format!("{:016x}", id.0);
+        self.root.join("blobs").join(&name[..2]).join(name)
     }
 
     fn insert_handle(&self, id: ContentId, file: File) -> Arc<Mutex<File>> {
@@ -843,6 +931,7 @@ impl StorageBackend for HostFsBackend {
         // require an O_APPEND fd the LRU cache (opened R+W without
         // O_APPEND) can't represent.
         if write_intent || append {
+            self.passthrough_written.lock().unwrap().insert(id);
             let path = self.content_path(id);
             let mut options = OpenOptions::new();
             options.read(true);
@@ -871,6 +960,7 @@ impl StorageBackend for HostFsBackend {
     }
 
     fn write(&self, id: ContentId, offset: u64, data: &[u8]) -> FsResult<usize> {
+        self.mark_written(id);
         let handle = self.get_or_open_handle(id)?;
         let mut file = handle.lock().unwrap();
         file.seek(SeekFrom::Start(offset))?;
@@ -900,23 +990,49 @@ impl StorageBackend for HostFsBackend {
     }
 
     fn truncate(&self, id: ContentId, new_len: u64) -> FsResult<()> {
+        self.mark_written(id);
         let handle = self.get_or_open_handle(id)?;
         let file = handle.lock().unwrap();
         file.set_len(new_len)?;
         Ok(())
     }
 
-    fn allocate(&self, initial: &[u8]) -> FsResult<ContentId> {
-        let id = self.get_next_id();
-        let path = self.content_path(id);
+    fn sync_written(&self) -> FsResult<()> {
+        let written: Vec<ContentId> = {
+            let mut set = self.written.lock().unwrap();
+            set.drain().collect()
+        };
+        let passthrough: Vec<ContentId> =
+            self.passthrough_written.lock().unwrap().iter().copied().collect();
+        for id in written.iter().chain(passthrough.iter()) {
+            match File::open(self.content_path(*id)) {
+                Ok(file) => file.sync_data()?,
+                // Removed since (a clone replaced it): nothing to flush.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let dirs: Vec<std::path::PathBuf> = self.new_dirs.lock().unwrap().drain().collect();
+        for dir in dirs {
+            // A new file is durable only once its directory entry is.
+            #[cfg(unix)]
+            File::open(&dir)?.sync_all()?;
+            #[cfg(not(unix))]
+            let _ = dir;
+        }
+        #[cfg(unix)]
+        File::open(self.root.join("blobs")).and_then(|f| f.sync_all()).or_else(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })?;
+        Ok(())
+    }
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(io_to_fs_error)?;
+    fn allocate(&self, initial: &[u8]) -> FsResult<ContentId> {
+        let (id, _path, file) = self.reserve_blob()?;
         let handle = self.insert_handle(id, file);
         {
             let mut guard = handle.lock().unwrap();
@@ -937,8 +1053,8 @@ impl StorageBackend for HostFsBackend {
         // the destination via FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS),
         // `clonefile(2)` (APFS), or FICLONE ioctl (Btrfs/XFS).  All
         // three are metadata-only — no byte copy from src to dst.
-        let id = self.get_next_id();
-        let dst_path = self.content_path(id);
+        let (id, dst_path, placeholder) = self.reserve_blob()?;
+        drop(placeholder);
         match crate::reflink::try_reflink(src_path, &dst_path) {
             Ok(()) => {
                 // Refcount setup is the same as the byte-copy path.
@@ -948,9 +1064,9 @@ impl StorageBackend for HostFsBackend {
             }
             Err(crate::reflink::ReflinkError::Unsupported)
             | Err(crate::reflink::ReflinkError::NotEligible(_)) => {
-                // Caller falls back to read_to_end + allocate.  The id
-                // we reserved is leaked from the monotonic counter,
-                // which is harmless (next_id is just bumped past it).
+                // Caller falls back to read_to_end + allocate. Release the
+                // reserved name.
+                let _ = fs::remove_file(&dst_path);
                 Err(FsError::Unsupported)
             }
             Err(crate::reflink::ReflinkError::Io(e)) => Err(FsError::Io(e)),
@@ -960,8 +1076,8 @@ impl StorageBackend for HostFsBackend {
     fn clone_cow(&self, base: ContentId) -> FsResult<ContentId> {
         // For copy-on-write, we can use reflink if available, otherwise copy
         let base_path = self.content_path(base);
-        let new_id = self.get_next_id();
-        let new_path = self.content_path(new_id);
+        let (new_id, new_path, placeholder) = self.reserve_blob()?;
+        drop(placeholder);
 
         // Try reflink first, fall back to copy
         if self.reflink(&base_path, &new_path).is_err() {
@@ -976,6 +1092,7 @@ impl StorageBackend for HostFsBackend {
     }
 
     fn fallocate(&self, id: ContentId, mode: FallocateMode, offset: u64, len: u64) -> FsResult<()> {
+        self.mark_written(id);
         let handle = self.get_or_open_handle(id)?;
         let mut file = handle.lock().unwrap();
         match mode {
@@ -1004,6 +1121,7 @@ impl StorageBackend for HostFsBackend {
         if len == 0 {
             return Ok(0);
         }
+        self.mark_written(dst);
         if src == dst {
             let handle = self.get_or_open_handle(src)?;
             let mut file = handle.lock().unwrap();
@@ -1440,6 +1558,46 @@ mod tests {
             let _ = backend.read(*id, 0, &mut buf).unwrap();
         }
         assert_eq!(backend.cached_handle_count(), 4);
+    }
+
+    /// A host restarted on the same backstore root gets a fresh backend.
+    /// Its new blobs must never land on an earlier process's blobs: before
+    /// stable naming every backend counted from 1 and opened with
+    /// `truncate`, so the restarted host overwrote the first blobs it found.
+    #[test]
+    fn hostfs_a_new_backend_never_overwrites_an_earlier_ones_blobs() {
+        let dir = temp_root();
+        let first = HostFsBackend::new(dir.path().to_path_buf()).unwrap();
+        let mut earlier = Vec::new();
+        for i in 0..64 {
+            let content = format!("earlier-{i}");
+            let id = first.allocate(content.as_bytes()).unwrap();
+            let clone = first.clone_cow(id).unwrap();
+            earlier.push((first.get_content_path(id).unwrap(), content.clone()));
+            earlier.push((first.get_content_path(clone).unwrap(), content));
+        }
+        drop(first);
+
+        let restarted = HostFsBackend::new(dir.path().to_path_buf()).unwrap();
+        for i in 0..64 {
+            let id = restarted.allocate(format!("later-{i}").as_bytes()).unwrap();
+            restarted.clone_cow(id).unwrap();
+        }
+        for (path, content) in &earlier {
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                *content,
+                "{} was overwritten",
+                path.display()
+            );
+        }
+        // Blobs are kept apart from anything else under the root.
+        let top: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(top, vec!["blobs".to_string()]);
     }
 
     #[test]

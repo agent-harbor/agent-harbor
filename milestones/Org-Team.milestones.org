@@ -562,10 +562,15 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =fc792a435c973f2ca489a98496b784613e9028a4=.
-      (2026-10-12: the gitlink moves to =fc792a4=, which merges the
-      workspace catalog's request-DELETE posture test (WA1) with =4f63a58=;
-      the lock, the three contract oracles and this record move with it.)
+      reviewed platform commit =9d94e5178e585c17a4e7b490e63ded3989eec64b=.
+      (2026-10-13: the gitlink moves to =9d94e51=, which merges =71e3f42=
+      (the new =ah-llm-cost= crate, EP14 cost accounting, recorded in the
+      platform =Cargo.lock= so =cargo metadata --locked= resolves for the
+      platform workspace) with platform agents at =0a82189= (the host
+      inspection support dependencies); the lock, the three contract
+      oracles and this record move with it.)
+      (2026-10-12: the gitlink had moved to =fc792a4=, which merges the
+      workspace catalog's request-DELETE posture test (WA1) with =4f63a58=.)
       (2026-10-12: the gitlink had moved to =4f63a58=, which migrates
       =ah-admin-api= to utoipa 5 and utoipa-swagger-ui 8. The generated
       workspace source overlays that crate as a member and vendors every
@@ -670,7 +675,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-CMh3MhcFGNuNj7M+EKDFA2dnv54woU7IS9ddP8jncCE== with lastModified =1791826435=.
+      reviewed platform lock NAR =sha256-mVhhVRawzy2y1dsznSIohsW40GDphx+Ax+6D1SesBBw== with lastModified =1791838922=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

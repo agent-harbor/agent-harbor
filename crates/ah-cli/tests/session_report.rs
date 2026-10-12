@@ -1513,3 +1513,189 @@ async fn test_an_unreachable_server_leaves_session_commands_as_they_were() {
         "the command must fail on its own request for the id as given: {stderr}"
     );
 }
+
+/// Exercises the CLI registrar and terminal publisher against a real database
+/// and HTTP server; no agent is needed to reproduce the lost task transition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial(ah_session_environment)]
+async fn test_cli_launch_terminal_task_status() {
+    use ah_cli::run_sessions::LaunchRunDescriptor;
+    let mut fixture = ReportFixture::new("cli-terminal-task-status").await;
+    let workspace = fixture.path("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let _environment = EnvironmentUnderTest::new(&fixture.database, None);
+    let _launch_environment = EnvironmentUnderTest(
+        ["AH_HOME", "AH_DETACHED_SESSION_ID"]
+            .into_iter()
+            .map(|name| (name, std::env::var(name).ok()))
+            .collect(),
+    );
+    std::env::set_var("AH_HOME", &fixture.ah_home);
+    let server = serve(&fixture.database, fixture.path("recordings")).await;
+    for (result, stopped, expected) in [
+        (Ok(()), false, "completed"),
+        (Err(anyhow::anyhow!("agent failed")), false, "failed"),
+        // The existing REST model maps a stopped session to a failed task.
+        (
+            Err(anyhow::anyhow!("interrupted by operator")),
+            true,
+            "failed",
+        ),
+    ] {
+        let id = uuid::Uuid::new_v4().to_string();
+        let sessions = RunSessions::with_database_path(&fixture.database, &id).await.unwrap();
+        sessions
+            .register_launch(&LaunchRunDescriptor {
+                unit: "codex",
+                role: "detached-launch",
+                worker_noun: "workers",
+                prompt: "terminal status regression".into(),
+                workspace_path: &workspace,
+                workspace_provider: None,
+                agent: None,
+                workers: &[],
+            })
+            .await;
+        std::env::set_var("AH_DETACHED_SESSION_ID", &id);
+        if stopped {
+            reqwest::Client::new()
+                .post(format!("{}/api/v1/sessions/{id}/stop", server.base_url))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap();
+        }
+        ah_cli::detach::DetachedChildSettlement::for_this_process("codex", None)
+            .await
+            .unwrap()
+            .settle(&result)
+            .await;
+        let response = reqwest::Client::new()
+            .get(format!("{}/api/v1/tasks/{id}", server.base_url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        fixture.log.record(format!("{id}: {response}"));
+        assert_eq!(response["status"], expected);
+        let stored: String = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?")
+            .bind(&id)
+            .fetch_one(fixture.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            stored, expected,
+            "filters must see the same terminal status"
+        );
+        if stopped {
+            let status: String = sqlx::query_scalar("SELECT status FROM sessions WHERE id = ?")
+                .bind(&id)
+                .fetch_one(fixture.store.pool())
+                .await
+                .unwrap();
+            assert_eq!(
+                status, "stopped",
+                "terminal publication must preserve the operator's stop"
+            );
+        }
+    }
+}
+
+/// The real CLI registrar must capture member repositories even when the
+/// workspace root is not itself a repository. No agent or Git behavior is mocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_cli_launch_terminal_task_status_and_git_boundaries() {
+    use ah_cli::run_sessions::LaunchRunDescriptor;
+    let mut fixture = ReportFixture::new("cli-git-boundaries").await;
+    let workspace = fixture.path("workspace");
+    let member = workspace.join("member");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(member.join("tracked.txt"), "base\n").unwrap();
+    for args in [
+        vec!["init", "-q"],
+        vec!["add", "tracked.txt"],
+        vec![
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    ] {
+        let output = Command::new("git").arg("-C").arg(&member).args(&args).output().unwrap();
+        fixture.log.record(format!("git {args:?}: {output:?}"));
+        assert!(output.status.success());
+    }
+    std::fs::write(
+        member.join("preexisting.txt"),
+        "already untracked before launch\n",
+    )
+    .unwrap();
+    std::fs::write(member.join("tracked.txt"), "staged before launch\n").unwrap();
+    let staged = Command::new("git")
+        .arg("-C")
+        .arg(&member)
+        .args(["add", "tracked.txt"])
+        .output()
+        .unwrap();
+    fixture.log.record(format!("stage initial change: {staged:?}"));
+    assert!(staged.status.success());
+    std::fs::write(member.join("tracked.txt"), "unstaged before launch\n").unwrap();
+    let original_index = std::fs::read(member.join(".git/index")).unwrap();
+    let server = serve(&fixture.database, fixture.path("recordings")).await;
+    let descriptor = LaunchRunDescriptor {
+        unit: "codex",
+        role: "detached-launch",
+        worker_noun: "workers",
+        prompt: "member diff regression".into(),
+        workspace_path: &workspace,
+        workspace_provider: None,
+        agent: None,
+        workers: &[],
+    };
+    let first_id = uuid::Uuid::new_v4().to_string();
+    let first = RunSessions::with_database_path(&fixture.database, &first_id).await.unwrap();
+    first.register_launch(&descriptor).await;
+    std::fs::write(member.join("first.txt"), "first session\n").unwrap();
+    // Detached launches register twice: the second registration must not reset
+    // the start point to the changes already made by this session.
+    first.register_launch(&descriptor).await;
+    first.finish_run(TerminalOutcome::Succeeded, true).await;
+
+    let second_id = uuid::Uuid::new_v4().to_string();
+    let second = RunSessions::with_database_path(&fixture.database, &second_id).await.unwrap();
+    second.register_launch(&descriptor).await;
+    std::fs::write(member.join("second.txt"), "second session\n").unwrap();
+    second.finish_run(TerminalOutcome::Succeeded, true).await;
+    let http = reqwest::Client::new();
+    for (id, expected) in [
+        (&first_id, "member/first.txt"),
+        (&second_id, "member/second.txt"),
+    ] {
+        let response = http
+            .get(format!("{}/api/v1/sessions/{id}/files", server.base_url))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        fixture.log.record(format!("files {id}: {response}"));
+        assert_eq!(response["total"], 1);
+        assert_eq!(response["items"][0]["path"], expected);
+    }
+    assert_eq!(
+        std::fs::read(member.join(".git/index")).unwrap(),
+        original_index,
+        "inspection must preserve the user's staged/unstaged split"
+    );
+}

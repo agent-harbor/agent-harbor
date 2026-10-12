@@ -876,3 +876,49 @@ fn a_stray_setup_request_is_refused_before_main() {
         );
     }
 }
+
+/// `exec_as_pid1_status_observed` names the child it waits for while that
+/// child runs — a direct child of this process — and the status is still the
+/// command's; once it returns that child has been reaped. A caller that reaps
+/// other children meanwhile (a subreaper reaping adopted orphans) relies on
+/// exactly this PID to leave the waited-for child alone.
+#[test]
+fn the_observed_child_is_the_one_waited_for() {
+    let log = TestLog::new("the_observed_child_is_the_one_waited_for");
+    if !host_supports_unprivileged_sandboxes(&log) {
+        return;
+    }
+    let manager = ProcessManager::with_config(ProcessConfig {
+        command: vec!["sh".into(), "-c".into(), "sleep 0.2; exit 3".into()],
+        ..ProcessConfig::default()
+    });
+    let mut observed = Vec::new();
+    let status = manager
+        .exec_as_pid1_status_observed(&mut |pid| {
+            let parent =
+                std::fs::read_to_string(format!("/proc/{pid}/stat")).ok().and_then(|stat| {
+                    let rest = stat.rsplit_once(')')?.1.to_string();
+                    rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+                });
+            observed.push((pid, parent));
+        })
+        .expect("run the workload");
+    log.note(format!("status={status:?} observed={observed:?}"));
+    check!(
+        log,
+        status.code() == Some(3),
+        "the command's status is reported"
+    );
+    check!(log, observed.len() == 1, "the child is named once");
+    let (pid, parent) = observed[0];
+    check!(
+        log,
+        parent == Some(std::process::id()),
+        "the named process was a running child of this process"
+    );
+    check!(
+        log,
+        !std::path::Path::new(&format!("/proc/{pid}")).exists(),
+        "the named child has been reaped"
+    );
+}

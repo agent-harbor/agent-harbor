@@ -804,13 +804,27 @@ impl RunSessions {
         self.current_status(&self.run_id.clone()).await
     }
 
+    async fn session_tenant(&self, session_id: &str) -> anyhow::Result<TenantContext> {
+        Ok(
+            match ah_local_db::SessionStore::tenant_id_for_session(
+                self.db.database().pool(),
+                session_id,
+            )
+            .await?
+            {
+                Some(id) => TenantContext::new(ah_local_db::TenantId::new(&id)?),
+                None => TenantContext::default(),
+            },
+        )
+    }
+
     /// One session's current `status` column, or `None` when it cannot be read.
     ///
     /// `None` covers both "no such row" and "the read failed", and the callers
     /// treat them the same: a registrar that cannot read the ledger must not
     /// guess, and must not fail the review for it.
     async fn current_status(&self, session_id: &str) -> Option<String> {
-        let tenant = TenantContext::default();
+        let tenant = self.session_tenant(session_id).await.ok()?;
         let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
         match sessions.get(session_id).await {
             Ok(Some(record)) => Some(record.status),
@@ -844,13 +858,56 @@ impl RunSessions {
                 record.id
             ));
         }
+        let tenant = match self.session_tenant(&record.id).await {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                Self::complain(format_args!("could not resolve capture tenant: {error:#}"));
+                return;
+            }
+        };
+        if let Some(workspace) = record.workspace_path.as_deref() {
+            if let Err(error) = ah_rest_server::session_git::record_start(
+                &ah_local_db::SessionStore::new(self.db.database().pool(), &tenant),
+                Path::new(workspace),
+                &record.id,
+            )
+            .await
+            {
+                Self::complain(format_args!(
+                    "could not record the session's Git baseline: {error:#}"
+                ));
+            }
+        }
     }
 
     async fn set_status(&self, session_id: &str, status: &str, ended: bool) {
+        let tenant = match self.session_tenant(session_id).await {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                Self::complain(format_args!("could not resolve session tenant: {error:#}"));
+                return;
+            }
+        };
+        let store = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        if ended {
+            if let Ok(Some(record)) = store.get(session_id).await {
+                if let Some(workspace) = record.workspace_path.as_deref() {
+                    if let Err(error) = ah_rest_server::session_git::record_end(
+                        &store,
+                        Path::new(workspace),
+                        session_id,
+                    )
+                    .await
+                    {
+                        Self::complain(format_args!(
+                            "could not freeze the session's Git diff: {error:#}"
+                        ));
+                    }
+                }
+            }
+        }
         let ended_at = ended.then(|| chrono::Utc::now().to_rfc3339());
-        if let Err(error) =
-            self.db.update_session_status(session_id, status, ended_at.as_deref()).await
-        {
+        if let Err(error) = store.update_status(session_id, status, ended_at.as_deref()).await {
             warn!(
                 component = "ah-cli",
                 operation = "review_session",
@@ -858,6 +915,25 @@ impl RunSessions {
                 status,
                 "could not update the session's status: {error:#}"
             );
+            return;
+        }
+        if ended {
+            self.reconcile_parent_task(session_id).await;
+        }
+    }
+
+    /// Reconcile even when an operator already wrote the terminal session
+    /// status, so preserving that status does not leave its task pending.
+    pub async fn reconcile_parent_task(&self, session_id: &str) {
+        if let Err(error) = ah_rest_server::executor::reconcile_parent_task_after_session_terminal(
+            self.db.database(),
+            session_id,
+        )
+        .await
+        {
+            Self::complain(format_args!(
+                "could not settle task for session {session_id}: {error:#}"
+            ));
         }
     }
 
@@ -1049,6 +1125,53 @@ mod tests {
                 "{status} must read back as {outcome}"
             );
         }
+    }
+
+    // Real SQLite and Git: terminal capture must use the persisted session tenant.
+    #[tokio::test]
+    async fn terminal_capture_uses_session_tenant() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let log = directory.path().join("tenant-capture.log");
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&workspace)
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        std::fs::write(&log, format!("{output:?}")).unwrap();
+        assert!(output.status.success(), "{}", log.display());
+        let id = uuid::Uuid::new_v4().to_string();
+        let runs = RunSessions::with_database_path(&directory.path().join("db.sqlite"), &id)
+            .await
+            .unwrap();
+        runs.register_run("review", &workspace, AgentSoftware::Claude, &[]).await;
+        let org = uuid::Uuid::new_v4().to_string();
+        sqlx::query("UPDATE sessions SET org_id = ? WHERE id = ?")
+            .bind(&org)
+            .bind(&id)
+            .execute(runs.db.database().pool())
+            .await
+            .unwrap();
+        std::fs::write(workspace.join("added"), "tenant content\n").unwrap();
+        runs.set_status(&id, "completed", true).await;
+        let tenant = TenantContext::new(ah_local_db::TenantId::new(&org).unwrap());
+        let record = ah_local_db::SessionStore::new(runs.db.database().pool(), &tenant)
+            .get(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.status, "completed");
+        use ah_local_db::session_git_state::Store;
+        let saved = ah_local_db::SessionStore::new(runs.db.database().pool(), &tenant)
+            .inspection_load(&id)
+            .await
+            .unwrap()
+            .unwrap();
+        let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state["finalized"], true);
+        assert!(state["repositories"][0]["end"].is_string());
     }
 
     /// `RunSessions` registration calls the shared parentage helper

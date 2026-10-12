@@ -65,6 +65,12 @@ pub enum SessionCommands {
     /// session whose workers are its children, so a run's id is a session id
     /// and the run-id special case is gone (milestone M8).
     Report(crate::session_report::SessionReportArgs),
+    /// Cost and prompt-cache report of a recorded session: tokens by
+    /// category, cache hit rate, cost from the versioned price table, each
+    /// request's hit/partial/miss classification, the misses that should
+    /// have been hits, and subscription traffic's API-equivalent cost beside
+    /// the plan quota it consumed (EP14).
+    Cost(crate::session_cost::SessionCostArgs),
     /// Tail or fetch session logs.
     Logs(SessionLogsArgs),
     /// Follow running sessions in terminal-multiplexer panes, one each.
@@ -953,6 +959,7 @@ pub async fn handle_session_command(
         // Reads the report the run assembled on the caller's side, so it
         // answers after every worker workspace is gone.
         SessionCommands::Report(args) => crate::session_report::run(args, json),
+        SessionCommands::Cost(args) => crate::session_cost::run(args, json).await,
         SessionCommands::Watch(args) => crate::session_watch::run(args),
         SessionCommands::Logs(args) | SessionCommands::Tail(args) => {
             if args.follow {
@@ -1455,7 +1462,9 @@ fn session_id_slots(
         | SessionCommands::Join(_)
         | SessionCommands::Export(_)
         | SessionCommands::Import(_)
-        | SessionCommands::ResumeAhr(_) => {}
+        | SessionCommands::ResumeAhr(_)
+        // `cost` reads an AHR recording named by path, not a session id.
+        | SessionCommands::Cost(_) => {}
         SessionCommands::Show(a) | SessionCommands::Get(a) => {
             slots.push(same(&a.rest, &mut a.session_id));
         }

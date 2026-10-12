@@ -240,7 +240,7 @@ impl ShieldingEventData {
 /// struct in lockstep with the proxy-side wire type; SSZ struct decoding is
 /// positional, so missing fields cause the recorder to drop live LLM request
 /// notifications before they can be written to AHR.
-#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct LlmApiCallData {
     /// Session identifier (UTF-8 encoded)
     pub session_id: Vec<u8>,
@@ -278,6 +278,24 @@ pub struct LlmApiCallData {
     /// proxy may switch credentials mid-session under throttling, so the
     /// account is per-request and drives per-subscription cost attribution.
     pub serving_credential_account: Vec<u8>,
+    /// Provider host the request was captured for (EP14). `session_id` used to
+    /// carry this; it now carries the Agent Harbor session.
+    pub provider_host: Vec<u8>,
+    /// Agent Harbor task the session belongs to (UTF-8; empty when unknown).
+    pub task_id: Vec<u8>,
+    /// Typed cache counts (EP14), from the shared usage normaliser: input
+    /// tokens read from the prompt cache (Anthropic `cache_read_input_tokens`,
+    /// OpenAI `cached_tokens`, Gemini `cachedContentTokenCount`).
+    pub cache_read_tokens: u64,
+    /// Input tokens written to the prompt cache, every lifetime tier.
+    pub cache_write_tokens: u64,
+    /// Of `cache_write_tokens`, written with a 5-minute lifetime.
+    pub cache_write_5m_tokens: u64,
+    /// Of `cache_write_tokens`, written with a 1-hour lifetime.
+    pub cache_write_1h_tokens: u64,
+    /// JSON of the request's `ah_llm_cost::CacheObservation` (cache directives
+    /// and prefix fingerprints); empty when the request body was not seen.
+    pub cache_observation_json: Vec<u8>,
 }
 
 impl LlmApiCallData {
@@ -748,6 +766,13 @@ mod tests {
             credential_wait_ms: 300,
             rate_limit_wait_ms: 500,
             serving_credential_account: b"primary".to_vec(),
+            provider_host: b"api.anthropic.com".to_vec(),
+            task_id: b"task-1".to_vec(),
+            cache_read_tokens: 900,
+            cache_write_tokens: 300,
+            cache_write_5m_tokens: 100,
+            cache_write_1h_tokens: 200,
+            cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
         };
         let request = ExpectedEventRequest::LlmApiCall(data.clone());
 

@@ -159,6 +159,7 @@ fn test_session_new_request_response_mapping() {
                     input_tokens: Some(100),
                     output_tokens: Some(200),
                     total_tokens: Some(300),
+                    ..TokenUsage::default()
                 }),
                 meta: None,
             }),
@@ -2527,6 +2528,7 @@ fn test_acp_comprehensive_scenario_execution() {
                         input_tokens: Some(1500),
                         output_tokens: Some(800),
                         total_tokens: Some(2300),
+                        ..TokenUsage::default()
                     }),
                     meta: None,
                 }),

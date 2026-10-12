@@ -291,7 +291,33 @@ impl FlakySessionStore {
 }
 
 #[async_trait::async_trait]
+impl ah_local_db::session_git_state::Store for FlakySessionStore {
+    async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
+        self.inner.inspection_load(id).await
+    }
+    async fn inspection_cas(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        self.inner.inspection_cas(id, expected, value).await
+    }
+}
+
+#[async_trait::async_trait]
 impl SessionStore for FlakySessionStore {
+    async fn publish_recorder_terminal_status(
+        &self,
+        id: &str,
+        status: ah_rest_api_contract::SessionStatus,
+    ) -> anyhow::Result<()> {
+        if !self.db_up.load(Ordering::SeqCst) {
+            return Err(self.db_outage_error().await);
+        }
+        self.inner.publish_recorder_terminal_status(id, status).await
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
         self.inner.create_session(request).await
     }

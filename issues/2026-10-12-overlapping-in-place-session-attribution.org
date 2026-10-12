@@ -1,0 +1,24 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#+TITLE: Overlapping in-place sessions share file attribution
+
+* Open
+  :PROPERTIES:
+  :status: open
+  :reported: 2026-10-12
+  :END:
+
+  The CLI session files contract lists files modified during an agent session
+  (specs/CLI/session.md). The Git fallback compares launch and terminal directory
+  trees. It cannot distinguish writers sharing that directory during an overlap.
+  A second launch also inherits the first writer's in-flight changes as baseline.
+  Isolated branches avoid this problem. Sequential sessions retain independent
+  boundaries, but that does not resolve attribution for overlapping sessions.
+
+  Regression: session_git_overlapping_in_place_sessions_share_attribution asserts
+  both shared overlap and the second session's inherited baseline. This pins the
+  documented limitation, not completion of per-writer attribution.
+
+  Remaining work: establish complete per-session write events (including shell
+  commands and external tools), or require isolation for exclusive attribution.
+  Do not infer authorship from endpoint trees alone.

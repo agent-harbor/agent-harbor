@@ -1047,6 +1047,21 @@ pub async fn create_task(
             ServerError::BadRequest(format!("the task's spend ceiling is unusable: {detail}"))
         })?;
     if let Some(ceiling) = ceiling.as_ref() {
+        // A usd ceiling is enforced from the price table (EP14), so every
+        // agent the task creates sessions for must be on a model it prices —
+        // checked here, before any session exists, for the same reason the
+        // unreadable ceiling is: a task whose spend cannot be bounded must not
+        // start under a ceiling that claims to bound it.
+        if ceiling.unit == crate::budget::BudgetUnit::Usd {
+            for agent in &request.agents {
+                crate::budget::role_estimate(ceiling.unit, "implementation", &agent.model)
+                    .map_err(|detail| {
+                        ServerError::BadRequest(format!(
+                            "the task's spend ceiling is unusable: {detail}"
+                        ))
+                    })?;
+            }
+        }
         ceiling.stamp_into(&mut request.labels);
     }
 
@@ -2910,8 +2925,10 @@ fn reconcile_task_status_with_session_statuses(
         .any(|session_status| matches!(session_status, SessionStatus::Paused))
     {
         ah_rest_api_contract::TaskStatus::Paused
-    } else if matches!(status, ah_rest_api_contract::TaskStatus::Running)
-        && !session_statuses.is_empty()
+    } else if matches!(
+        status,
+        ah_rest_api_contract::TaskStatus::Running | ah_rest_api_contract::TaskStatus::Pending
+    ) && !session_statuses.is_empty()
         && session_statuses.iter().all(is_terminal_session_status)
     {
         if session_statuses.iter().any(|session_status| {
@@ -5162,6 +5179,40 @@ mod tests {
         assert_eq!(
             response.loop_state["sessionIds"],
             serde_json::json!(["startup-session"])
+        );
+    }
+
+    #[test]
+    fn pending_task_projects_terminal_sessions_without_finishing_live_loop() {
+        use ah_rest_api_contract::TaskStatus;
+        let mut log = TestLog::new("pending-task-terminal-projection");
+        writeln!(
+            log.file,
+            "pending task: success/failure/stop/cancellation and live-loop guard"
+        )
+        .unwrap();
+        for (session, expected) in [
+            (SessionStatus::Completed, TaskStatus::Completed),
+            (SessionStatus::Failed, TaskStatus::Failed),
+            (SessionStatus::Stopped, TaskStatus::Failed),
+            (SessionStatus::Cancelled, TaskStatus::Cancelled),
+        ] {
+            assert_eq!(
+                reconcile_task_status_with_session_statuses(TaskStatus::Pending, &[session], None),
+                expected
+            );
+        }
+        assert_eq!(
+            reconcile_task_status_with_session_statuses(
+                TaskStatus::Pending,
+                &[SessionStatus::Completed],
+                Some("implementing")
+            ),
+            TaskStatus::Pending
+        );
+        assert_eq!(
+            reconcile_task_status_with_session_statuses(TaskStatus::Pending, &[], None),
+            TaskStatus::Pending
         );
     }
 

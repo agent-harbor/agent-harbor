@@ -2386,22 +2386,22 @@ async fn prepare_branch_launch(
 /// `ah agent sandbox` reads `AH_BRANCH_PATH` and runs the agent directly in the
 /// view rather than preparing a second nested workspace, and
 /// `AgentStartArgs::is_already_isolated_workspace` reads the same variable to
-/// skip workspace preparation. So attaching is an export plus a working
-/// directory, not a new isolation mechanism.
+/// skip workspace preparation — each after confirming, by inode, that the path
+/// it names really is the branch's working copy.
 ///
-/// The returned path is the branch's **provider** path, which is where the
-/// working copy really is on this host. A `cow-overlay` branch can additionally
-/// be *presented* at the original repository path inside a mount namespace
-/// ([`BranchView::BoundOverSourcePath`]), and that presentation belongs to a
-/// process that is about to be replaced; a launcher that has a recorder, a
-/// sandbox and an agent still to start cannot take it. Both paths are exported
-/// (`AH_BRANCH_PATH` and `AH_BRANCH_EXEC_PATH`), so anything that needs to know
-/// the difference can.
-pub async fn attach_to_branch(branch: &str) -> Result<PathBuf> {
+/// What is returned is the branch's view: where its working copy is
+/// **visible** (the launcher's working directory) and, for a `cow-overlay`
+/// clone, the provider path it is bound from. The launcher enters that view
+/// itself (`AgentStartArgs::settle_launch_workspace`), the way
+/// `ah branch exec <BRANCH> -- ah <agent>` would, so the agent sees the branch
+/// at the repository's own path — `specs/FS-Snapshots/FS-Snapshots-Overview.md`:
+/// "mount/bind so the agent sees the workspace at the original repo path".
+/// Both paths are exported (`AH_BRANCH_PATH` and `AH_BRANCH_EXEC_PATH`), so
+/// anything that needs to know the difference can.
+pub async fn attach_to_branch(branch: &str) -> Result<AttachedBranch> {
     let config_result = crate::config::load_config(None, None, None)
         .context("Failed to load configuration to resolve --branch")?;
     let (workspace, view) = prepare_branch_launch(&config_result.config, branch).await?;
-    let exec_path = crate::branch_context::launcher_working_directory(&view).to_path_buf();
     let ctx = BranchContext {
         branch_id: &workspace.branch_id,
         branch_path: Some(view.visible_path()),
@@ -2409,18 +2409,23 @@ pub async fn attach_to_branch(branch: &str) -> Result<PathBuf> {
         provider: &workspace.provider,
         task_id: workspace.task_branch.as_deref(),
     };
-    for (key, value) in crate::branch_context::branch_env(&ctx) {
-        match value {
-            // Safety: `ah` is still single-threaded with respect to the
-            // environment here — this runs before credentials, workspace
-            // preparation or any child spawn, which is also the only point at
-            // which exporting is useful, since a child inherits what is set
-            // before it is spawned.
-            Some(value) => unsafe { std::env::set_var(key, value) },
-            None => unsafe { std::env::remove_var(key) },
-        }
-    }
-    Ok(exec_path)
+    // `ah` is still single-threaded with respect to the environment here — this
+    // runs before credentials, workspace preparation or any child spawn, which
+    // is also the only point at which exporting is useful.
+    crate::branch_context::export_branch_env(&ctx);
+    Ok(AttachedBranch {
+        branch_id: workspace.branch_id.clone(),
+        view,
+    })
+}
+
+/// A branch a launcher attached to with `--branch`.
+#[derive(Debug, Clone)]
+pub struct AttachedBranch {
+    /// The branch id, exported as `AH_BRANCH_ID`.
+    pub branch_id: String,
+    /// How the branch's working copy is presented.
+    pub view: BranchView,
 }
 
 impl BranchExecArgs {

@@ -630,22 +630,44 @@ async fn task_budget_snapshot_for(
         // Only `record_ask_session` writes this label, and `ask` is not a role
         // `validate_sub_session_role` will mint, so a labelled sub-session
         // cannot reach this branch. `max(0.0)` is the belt to that brace.
-        let actual = if role == crate::budget::ASK_ROLE {
-            session
+        // An ask's charge is a TOKEN estimate with no model behind it, so a usd
+        // ceiling cannot price it (asks are refused under one; see `ask`) and a
+        // recorded one marks the task's spend unpriced rather than free.
+        let reading = if role == crate::budget::ASK_ROLE {
+            let charge = session
                 .task
                 .labels
                 .get(crate::budget::ASK_CHARGE_LABEL)
                 .and_then(|raw| raw.parse::<f64>().ok())
                 .filter(|charge| charge.is_finite())
                 .map(|charge| charge.max(0.0))
-                .unwrap_or_else(|| crate::budget::session_tokens(&events) as f64)
+                .unwrap_or_else(|| crate::budget::session_tokens(&events) as f64);
+            crate::budget::SessionSpendReading {
+                actual: if ceiling.unit == crate::budget::BudgetUnit::Tokens {
+                    charge
+                } else {
+                    0.0
+                },
+                unpriced: ceiling.unit != crate::budget::BudgetUnit::Tokens,
+            }
         } else {
-            crate::budget::session_tokens(&events) as f64
+            crate::budget::session_spend(ceiling.unit, &events, &session.agent.model)
         };
+        // The reservation, in the ceiling's unit. A model the table does not
+        // price reserves nothing and marks the spend unpriced, which admits
+        // nothing further — never an invented rate.
+        let (estimate, unpriced_estimate) =
+            match crate::budget::role_estimate(ceiling.unit, &role, &session.agent.model) {
+                Ok(estimate) => (estimate, false),
+                Err(_) => (0.0, true),
+            };
+        let terminal = crate::budget::is_terminal(status);
         spends.push(crate::budget::SessionSpend {
             role,
-            terminal: crate::budget::is_terminal(status),
-            actual,
+            terminal,
+            actual: reading.actual,
+            estimate,
+            unpriced: reading.unpriced || (unpriced_estimate && !terminal),
         });
     }
     Ok(crate::budget::snapshot(&ceiling, &spends))
@@ -823,9 +845,35 @@ pub(crate) async fn create_sub_session(
     // Admission — the per-task lock and the spend ceiling, in ONE place that
     // every route admitting work into this task goes through. See
     // [`admit_into_task_envelope`].
-    let admitted =
-        admit_into_task_envelope(&state, &tenant_ctx, &task_id, &request.role, "sub-session")
-            .await?;
+    //
+    // WHICH AGENT is decided first, because admission prices the reservation
+    // at the agent's model under a usd ceiling (EP14). One rule, in one place,
+    // for every route that admits work into a task's envelope; see
+    // [`resolve_envelope_agent`]. A sub-session MAY inherit the task's own
+    // agent, because the task named it at creation; a branched session may not
+    // inherit its PARENT's, because a parent session is not a statement about
+    // what the branch should run. That difference is the `inherit` argument
+    // and nothing else. The task's FIRST session is what it inherits, and no
+    // admission changes which session is first, so this read needs no lock.
+    let envelope_template = task_sessions(&state, &tenant_ctx, &task_id).await?;
+    let AgentResolution { agent, tier } = resolve_envelope_agent(
+        &state,
+        &task_id,
+        request.agent.as_ref(),
+        request.tier.as_deref(),
+        envelope_template.first().map(|session| &session.agent),
+        "sub-session",
+        "spawnSession",
+    )?;
+    let admitted = admit_into_task_envelope(
+        &state,
+        &tenant_ctx,
+        &task_id,
+        &request.role,
+        &agent.model,
+        "sub-session",
+    )
+    .await?;
     let existing = &admitted.existing;
 
     // A continuation that inherits its predecessor's workspace. Resolved
@@ -1019,22 +1067,7 @@ pub(crate) async fn create_sub_session(
     }
 
     let prompt = request.effective_prompt();
-    // WHICH AGENT — one rule, in one place, for every route that admits work
-    // into a task's envelope. See [`resolve_envelope_agent`].
-    //
-    // A sub-session MAY inherit the task's own agent, because the task named it
-    // at creation; a branched session may not inherit its PARENT's, because a
-    // parent session is not a statement about what the branch should run. That
-    // difference is the `inherit` argument and nothing else.
-    let AgentResolution { agent, tier } = resolve_envelope_agent(
-        &state,
-        &task_id,
-        request.agent.as_ref(),
-        request.tier.as_deref(),
-        template.map(|session| &session.agent),
-        "sub-session",
-        "spawnSession",
-    )?;
+    // The agent was resolved before admission (above).
     if let Some(tier) = tier.as_ref() {
         // Recorded because the TIER is the caller's own word and is safe to
         // read back; the agent behind it is not, and this label is what makes
@@ -2285,6 +2318,16 @@ pub async fn ask(
     let tenant_ctx = tenant_ctx.map(|Extension(ctx)| ctx).unwrap_or_default();
     let required = crate::budget::ask_estimate_tokens(ask_provider_count(&request));
     let budget = task_budget_snapshot(&state, &tenant_ctx, &sdk.task_id).await?;
+    // An ask runs on no model the price table can name and reports no token
+    // counts, so its dollar cost cannot be bounded: under a usd ceiling it is
+    // refused rather than charged at an invented rate (EP14).
+    if budget.unit == crate::budget::BudgetUnit::Usd {
+        return Err(ServerError::BadRequest(
+            "an ask cannot be admitted under a usd spend ceiling: asks run on no model the \
+             price table prices and report no token usage, so their cost could not be bounded"
+                .to_string(),
+        ));
+    }
     if !budget.admits(required) {
         return Err(ServerError::BudgetExhausted(
             budget.refuse(required, "an ask"),
@@ -3061,6 +3104,7 @@ pub(crate) async fn admit_into_task_envelope(
     tenant_ctx: &TenantContext,
     task_id: &str,
     role: &str,
+    model: &str,
     what: &str,
 ) -> ServerResult<TaskAdmission> {
     validate_sub_session_role(role)?;
@@ -3081,7 +3125,12 @@ pub(crate) async fn admit_into_task_envelope(
 
     let existing = task_sessions(state, tenant_ctx, task_id).await?;
     let budget = task_budget_snapshot_for(state, &existing).await?;
-    let required = crate::budget::role_estimate_tokens(role);
+    // The reservation in the ceiling's unit. Under a usd ceiling it is priced
+    // at the session's model, and a model the price table does not price is
+    // REFUSED here (EP14): its spend could not be bounded, and a blended rate
+    // invented to admit it would report a figure nobody could reconcile.
+    let required =
+        crate::budget::role_estimate(budget.unit, role, model).map_err(ServerError::BadRequest)?;
     if !budget.admits(required) {
         return Err(ServerError::BudgetExhausted(
             budget.refuse(required, &format!("a '{role}' {what}")),

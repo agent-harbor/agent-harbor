@@ -11,8 +11,12 @@ repository.workspace = true
 description = "Session-analytics foundation: typed metric store, generic event-stream metric processor, session activity model, and session/project/global rollups"
 
 [dependencies]
+# EP14: cache-tier aggregation and the session cost report.
+ah-domain-types = { workspace = true }
 ah-hang-diag = { workspace = true }
+ah-llm-cost = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

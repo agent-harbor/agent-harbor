@@ -764,6 +764,68 @@ Tests use the real agent binaries against the scenario LLM mock, which returns
 provider-shaped usage including cache fields, plus an opt-in live test per provider
 that confirms a predicted hit is billed as one.
 
+### Implementation status (EP14)
+
+Delivered for sessions and tasks; fork, alias and practice attribution and
+reports are EP15 of the Enabled Practices plan.
+
+- **One usage normalizer.** `ah_llm_cost::normalize_usage`
+  (`crates/ah-llm-cost/src/usage.rs`) is the only code that reads provider usage
+  objects. The MITM capture, the explicit-proxy broadcasts, the recorder's
+  capture-artifact fallback, the mitmproxy dump parser and the Active Proxy's
+  `normalize_usage` all call it. The request path names the dialect; a field the
+  path's dialect leaves empty is filled from any dialect's names (Grok's
+  `/v1/responses` reports Chat-style `prompt_tokens`). A streamed response's
+  usage pieces are deep-merged. `TokenUsage` gains a typed OpenAI
+  `cache_write_tokens`, and Responses `input_tokens_details.cached_tokens` lands
+  in `input_cached_tokens`. `UsageBreakdown` splits every dialect into
+  disjoint billing categories: uncached input, cache read, 5-minute, 1-hour and
+  default-lifetime writes, and output. Anthropic writes without a tier split
+  count as 5-minute writes, the API default.
+- **Capture record.** `LlmApiCallData` carries the AH session (`session_id`,
+  no longer the provider host), `task_id`, `provider_host`, typed cache counts
+  (`cache_read_tokens`, `cache_write_tokens` and the 5-minute and 1-hour
+  shares), and the request's cache observation. `raw-tls-mitm-launch` takes
+  `--ah-session-id`, `--ah-task-id` and `--credential-account`, defaulting to
+  `AH_SESSION_ID`, `AH_TASK_ID` and `AH_CREDENTIAL_ACCOUNT`. The recorder stamps
+  its own session on a capture that names none. AHR `LlmRequest` events carry
+  `sessionId`, `taskId`, `providerHost` and `cacheObservation`.
+- **Cache observation.** Each request's `CacheObservation` records its
+  directives: Anthropic `cache_control` positions and TTLs (and top-level
+  automatic caching), OpenAI `prompt_cache_key`, `prompt_cache_retention` and
+  `prompt_cache_options` (`ttl`, `mode`), and Gemini `cachedContent`. It also
+  records its cache points and a SHA-256 fingerprint chain over the prompt's
+  blocks in cache order, seeded with the dialect and model, with `cache_control`
+  markers removed. The chain is delta-encoded against the capture process's
+  recent requests.
+- **Classification.** `ah_llm_cost::CacheClassifier` replays a session.
+  Before each request it predicts a hit from the prefixes earlier requests
+  wrote. It then reads hit, partial, miss or uncached from the request's usage,
+  and explains each miss as `cold_start`, `prefix_changed` (with the diverging
+  block), `expired` (idle time against the lifetime), `lookback_overflow` (a
+  live prefix more than 20 blocks before the breakpoint) or `unexplained` (a hit
+  was predicted). Per prefix it keeps the last write and read times, the
+  lifetime and the predicted expiry. Implicit caches (OpenAI, Gemini) are
+  assumed to have written once the prompt reaches the provider minimum, with a
+  conservative 5-minute lifetime unless the request states one.
+- **Prices.** `crates/ah-llm-cost/data/price-table.toml` is versioned data.
+  Each provider block cites its pricing page and retrieval date. Rates are base
+  input and output plus cache-read and cache-write multipliers by lifetime tier
+  (`5m`, `1h`, `default`), with per-model overrides, long-context rates,
+  `max_prompt_tokens` (a prompt longer than the row prices is unpriced, not
+  billed at the short-prompt rate) and `valid_until`. Model ids match exactly, with dated-snapshot and platform
+  spellings; agent aliases such as `sonnet` are deliberately unpriced.
+- **Reports.** `ah_analytics::session_cost_report`, exposed as
+  `ah session cost <recording> [--json]` ([Session CLI](CLI/session.md)), reports
+  per request and per session: tokens by category, cache hit rate, cost (absent,
+  not zero, for an unpriced model), classification, the misses that should have
+  been hits, the prefix states and, per credentials account, the API-equivalent
+  cost beside the plan quota read from the account's `RateLimitInfo`. An account
+  without telemetry reports the quota as `unknown`. The analytics processor sums
+  cache reads and writes by tier per session (`Metric::Tokens` buckets
+  `cache_read`, `cache_write_5m`, `cache_write_1h`, `cache_write_default`).
+- **USD budgets.** See [Task Orchestration SDK → Spend budget](Task-Orchestration-SDK.md#spend-budget).
+
 ## References
 
 - `specs/Command-Execution-Tracing.md`

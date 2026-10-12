@@ -91,6 +91,8 @@ ah-extensions = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-ipc = { workspace = true }
+# EP14: `usd` budgets are priced from the versioned price table.
+ah-llm-cost = { workspace = true }
 # Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
 # PolicyScope vocabulary the sudo-approval endpoints bridge to.

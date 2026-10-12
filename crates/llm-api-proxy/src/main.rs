@@ -738,6 +738,24 @@ enum Commands {
         #[arg(long = "credential-broker-dir", value_name = "DIR")]
         credential_broker_dir: Option<PathBuf>,
 
+        /// Agent Harbor session every captured LLM request is attributed to
+        /// (EP14). Defaults to `AH_SESSION_ID`.
+        #[arg(long = "ah-session-id", value_name = "ID", env = "AH_SESSION_ID")]
+        ah_session_id: Option<String>,
+
+        /// Agent Harbor task the session belongs to. Defaults to `AH_TASK_ID`.
+        #[arg(long = "ah-task-id", value_name = "ID", env = "AH_TASK_ID")]
+        ah_task_id: Option<String>,
+
+        /// Credentials account whose credential the agent presents, for plan
+        /// attribution of subscription traffic. Defaults to `AH_CREDENTIAL_ACCOUNT`.
+        #[arg(
+            long = "credential-account",
+            value_name = "NAME",
+            env = "AH_CREDENTIAL_ACCOUNT"
+        )]
+        credential_account: Option<String>,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -946,6 +964,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             plaintext_artifacts,
             credential_broker,
             credential_broker_dir,
+            ah_session_id,
+            ah_task_id,
+            credential_account,
             command,
         } => {
             let exit_code = run_raw_tls_mitm_launch(
@@ -981,6 +1002,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     plaintext_artifacts,
                     credential_broker,
                     credential_broker_dir,
+                },
+                llm_api_proxy::mitm::CaptureAttribution {
+                    ah_session_id: ah_session_id.filter(|v| !v.trim().is_empty()),
+                    task_id: ah_task_id.filter(|v| !v.trim().is_empty()),
+                    credential_account: credential_account.filter(|v| !v.trim().is_empty()),
                 },
                 command,
             )
@@ -1265,6 +1291,7 @@ async fn run_raw_tls_mitm_launch(
     record_agent_version: Option<String>,
     request_log: Option<PathBuf>,
     data_handling: DataHandlingCliArgs,
+    capture_attribution: llm_api_proxy::mitm::CaptureAttribution,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
@@ -1712,6 +1739,7 @@ async fn run_raw_tls_mitm_launch(
         plaintext_artifacts,
         credential_broker,
         request_record_tee,
+        capture_attribution,
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
     .await?;
@@ -2464,6 +2492,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         plaintext_artifacts: None,
         credential_broker: None,
         request_record_tee: None,
+        capture_attribution: Default::default(),
         task_tracker: None,
     })
     .await?;
@@ -5111,7 +5140,7 @@ fn openai_chat_response_to_gemini_payload(payload: &serde_json::Value) -> serde_
             })]
         });
 
-    serde_json::json!({
+    let mut gemini = serde_json::json!({
         "candidates": candidates,
         "usageMetadata": {
             "promptTokenCount": payload
@@ -5130,7 +5159,18 @@ fn openai_chat_response_to_gemini_payload(payload: &serde_json::Value) -> serde_
                 .and_then(|value| value.as_u64())
                 .unwrap_or(0),
         },
-    })
+    });
+    // Gemini reports cache reads as `cachedContentTokenCount`, a subset of
+    // `promptTokenCount` exactly as Chat's `cached_tokens` is of `prompt_tokens`
+    // (https://ai.google.dev/api/generate-content#UsageMetadata). Added only when
+    // the scenario scripted cache usage, so unscripted output is unchanged.
+    if let Some(cached) = payload
+        .pointer("/usage/prompt_tokens_details/cached_tokens")
+        .and_then(|value| value.as_u64())
+    {
+        gemini["usageMetadata"]["cachedContentTokenCount"] = serde_json::json!(cached);
+    }
+    gemini
 }
 
 fn gemini_sse_payload(payload: &serde_json::Value) -> String {
@@ -7870,6 +7910,32 @@ fn extract_and_broadcast_anthropic_events(
     }
 }
 
+/// Input, output and typed cache counts of one usage object, through the
+/// shared normaliser (EP14) so this explicit-proxy path reports the same
+/// cache fields as the transparent capture.
+fn typed_usage_counts(
+    dialect: ah_llm_cost::UsageDialect,
+    usage: Option<&serde_json::Value>,
+) -> (
+    u64,
+    u64,
+    llm_api_proxy::notification_socket::LlmApiCallCache,
+) {
+    let Some(usage) = usage else {
+        return (0, 0, Default::default());
+    };
+    let typed = ah_llm_cost::normalize_usage(
+        dialect,
+        usage,
+        ah_domain_types::TokenUsageSource::ProxyResponse,
+    );
+    (
+        typed.input_tokens.unwrap_or(0),
+        typed.output_tokens.unwrap_or(0),
+        llm_api_proxy::notification_socket::LlmApiCallCache::from_usage(&typed),
+    )
+}
+
 /// Broadcast an LlmApiCall notification for an OpenAI chat completion response.
 ///
 /// Extracts model, token counts, response summary, and tool call presence
@@ -7886,12 +7952,8 @@ fn broadcast_llm_api_call_openai(
     let model = payload.get("model").and_then(|m| m.as_str()).unwrap_or("unknown").to_string();
 
     let usage = payload.get("usage");
-    let input_tokens =
-        usage.and_then(|u| u.get("prompt_tokens")).and_then(|t| t.as_u64()).unwrap_or(0);
-    let output_tokens = usage
-        .and_then(|u| u.get("completion_tokens"))
-        .and_then(|t| t.as_u64())
-        .unwrap_or(0);
+    let (input_tokens, output_tokens, cache) =
+        typed_usage_counts(ah_llm_cost::UsageDialect::OpenAiChatCompletions, usage);
 
     // Check if any choice has tool_calls
     let has_tool_calls = payload
@@ -7946,6 +8008,13 @@ fn broadcast_llm_api_call_openai(
         serving_credential_account: serving_credential_account
             .map(|a| a.as_bytes().to_vec())
             .unwrap_or_default(),
+        // The explicit-proxy path is session-scoped by the scenario session it
+        // serves; the provider host is the backend it emulates, not known here.
+        cache_read_tokens: cache.read,
+        cache_write_tokens: cache.write,
+        cache_write_5m_tokens: cache.write_5m,
+        cache_write_1h_tokens: cache.write_1h,
+        ..Default::default()
     };
 
     tracing::debug!(
@@ -7979,10 +8048,8 @@ fn broadcast_llm_api_call_anthropic(
     let model = payload.get("model").and_then(|m| m.as_str()).unwrap_or("unknown").to_string();
 
     let usage = payload.get("usage");
-    let input_tokens =
-        usage.and_then(|u| u.get("input_tokens")).and_then(|t| t.as_u64()).unwrap_or(0);
-    let output_tokens =
-        usage.and_then(|u| u.get("output_tokens")).and_then(|t| t.as_u64()).unwrap_or(0);
+    let (input_tokens, output_tokens, cache) =
+        typed_usage_counts(ah_llm_cost::UsageDialect::AnthropicMessages, usage);
 
     // Check if response contains tool_use blocks
     let has_tool_calls = payload
@@ -8043,6 +8110,13 @@ fn broadcast_llm_api_call_anthropic(
         serving_credential_account: serving_credential_account
             .map(|a| a.as_bytes().to_vec())
             .unwrap_or_default(),
+        // The explicit-proxy path is session-scoped by the scenario session it
+        // serves; the provider host is the backend it emulates, not known here.
+        cache_read_tokens: cache.read,
+        cache_write_tokens: cache.write,
+        cache_write_5m_tokens: cache.write_5m,
+        cache_write_1h_tokens: cache.write_1h,
+        ..Default::default()
     };
 
     tracing::debug!(

@@ -2747,6 +2747,84 @@ fn usage_counts(usage: Option<&TokenUsage>, defaults: (u32, u32)) -> (u32, u32, 
     usage.copied().unwrap_or_default().resolved(defaults)
 }
 
+/// The wire dialect a scripted usage object is folded into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UsageWire {
+    /// Anthropic Messages: cache reads and writes are reported BESIDE
+    /// `input_tokens`, writes split by lifetime under `cache_creation`.
+    Anthropic,
+    /// OpenAI Chat Completions and Responses: cache reads and writes are
+    /// INCLUDED in the input count and itemised in its details object.
+    OpenAi,
+}
+
+/// Fold a scripted turn's prompt-cache counts into a usage object (EP14).
+///
+/// A scenario states UNCACHED input in `inputTokens`; here each dialect gets
+/// its own convention, so the same scripted turn reads the same through every
+/// provider format (`specs/Scenario-Format.md` § "Token usage"). A turn that
+/// states no cache field leaves the object untouched, byte for byte — every
+/// scenario written before EP14 keeps its wire output.
+///
+/// - Anthropic: `cache_read_input_tokens`, `cache_creation_input_tokens` and,
+///   when the scenario split writes by tier, `cache_creation.ephemeral_5m_input_tokens`
+///   / `ephemeral_1h_input_tokens`
+///   (<https://platform.claude.com/docs/en/build-with-claude/prompt-caching>).
+/// - OpenAI: every input/total count present grows by reads + writes, and the
+///   details object of each input count carries `cached_tokens` and
+///   `cache_write_tokens`
+///   (<https://developers.openai.com/api/docs/guides/prompt-caching>).
+fn apply_scripted_cache_usage(
+    usage_object: &mut JsonValue,
+    usage: Option<&TokenUsage>,
+    wire: UsageWire,
+) {
+    let Some(cache) = usage.and_then(TokenUsage::cache) else {
+        return;
+    };
+    let Some(object) = usage_object.as_object_mut() else {
+        return;
+    };
+    match wire {
+        UsageWire::Anthropic => {
+            object.insert("cache_read_input_tokens".to_string(), json!(cache.read));
+            object.insert(
+                "cache_creation_input_tokens".to_string(),
+                json!(cache.write),
+            );
+            if cache.tiered {
+                object.insert(
+                    "cache_creation".to_string(),
+                    json!({
+                        "ephemeral_5m_input_tokens": cache.write_5m,
+                        "ephemeral_1h_input_tokens": cache.write_1h,
+                    }),
+                );
+            }
+        }
+        UsageWire::OpenAi => {
+            let cached_input = u64::from(cache.read) + u64::from(cache.write);
+            for (count, details) in [
+                ("prompt_tokens", "prompt_tokens_details"),
+                ("input_tokens", "input_tokens_details"),
+            ] {
+                let Some(current) = object.get(count).and_then(JsonValue::as_u64) else {
+                    continue;
+                };
+                object.insert(count.to_string(), json!(current + cached_input));
+                let entry = object.entry(details.to_string()).or_insert_with(|| json!({}));
+                if let Some(details) = entry.as_object_mut() {
+                    details.insert("cached_tokens".to_string(), json!(cache.read));
+                    details.insert("cache_write_tokens".to_string(), json!(cache.write));
+                }
+            }
+            if let Some(total) = object.get("total_tokens").and_then(JsonValue::as_u64) {
+                object.insert("total_tokens".to_string(), json!(total + cached_input));
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UtilityRequestKind {
     Title,
@@ -5525,18 +5603,21 @@ impl ScenarioSession {
                     // is bundled with the tool use that follows it — the counts
                     // add, because the response really did carry both turns.
                     let merged = aggregate.usage.get_or_insert_with(TokenUsage::default);
-                    merged.input_tokens = match (merged.input_tokens, usage.input_tokens) {
+                    let add = |left: Option<u32>, right: Option<u32>| match (left, right) {
                         (Some(left), Some(right)) => Some(left.saturating_add(right)),
                         (left, right) => left.or(right),
                     };
-                    merged.output_tokens = match (merged.output_tokens, usage.output_tokens) {
-                        (Some(left), Some(right)) => Some(left.saturating_add(right)),
-                        (left, right) => left.or(right),
-                    };
-                    merged.total_tokens = match (merged.total_tokens, usage.total_tokens) {
-                        (Some(left), Some(right)) => Some(left.saturating_add(right)),
-                        (left, right) => left.or(right),
-                    };
+                    merged.input_tokens = add(merged.input_tokens, usage.input_tokens);
+                    merged.output_tokens = add(merged.output_tokens, usage.output_tokens);
+                    merged.total_tokens = add(merged.total_tokens, usage.total_tokens);
+                    merged.cache_read_tokens =
+                        add(merged.cache_read_tokens, usage.cache_read_tokens);
+                    merged.cache_write_tokens =
+                        add(merged.cache_write_tokens, usage.cache_write_tokens);
+                    merged.cache_write_5m_tokens =
+                        add(merged.cache_write_5m_tokens, usage.cache_write_5m_tokens);
+                    merged.cache_write_1h_tokens =
+                        add(merged.cache_write_1h_tokens, usage.cache_write_1h_tokens);
                 }
                 ResponsePart::FileEdit(edit_data) => {
                     // Convert AgentEditsData to list of file edit specs
@@ -5828,7 +5909,7 @@ impl ScenarioSession {
             "finish_reason": if has_tool_calls { "tool_calls" } else { "stop" }
         }));
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "id": format!("chatcmpl-{}", Uuid::new_v4()),
             "object": "chat.completion",
             "created": Utc::now().timestamp(),
@@ -5841,6 +5922,7 @@ impl ScenarioSession {
             }
         });
 
+        apply_scripted_cache_usage(&mut payload["usage"], usage, UsageWire::OpenAi);
         Ok(ProxyResponse {
             status: 200,
             payload,
@@ -5891,7 +5973,7 @@ impl ScenarioSession {
             }));
         }
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "id": format!("msg_{}", Uuid::new_v4()),
             "type": "message",
             "role": "assistant",
@@ -5905,6 +5987,7 @@ impl ScenarioSession {
             }
         });
 
+        apply_scripted_cache_usage(&mut payload["usage"], usage, UsageWire::Anthropic);
         Ok(ProxyResponse {
             status: 200,
             payload,
@@ -5946,7 +6029,7 @@ impl ScenarioSession {
             output_items.push(self.openai_responses_tool_output_item(call));
         }
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "id": format!("resp-{}", Uuid::new_v4()),
             "object": "response",
             "created": Utc::now().timestamp(),
@@ -5962,6 +6045,7 @@ impl ScenarioSession {
             }
         });
 
+        apply_scripted_cache_usage(&mut payload["usage"], usage, UsageWire::OpenAi);
         Ok(ProxyResponse {
             status: 200,
             payload,
@@ -6093,7 +6177,7 @@ impl ScenarioSession {
                 };
 
                 // Generate message_start
-                let message_start = serde_json::json!({
+                let mut message_start = serde_json::json!({
                     "type": "message_start",
                     "message": {
                         "id": format!("msg_{}", uuid::Uuid::new_v4()),
@@ -6109,6 +6193,11 @@ impl ScenarioSession {
                         }
                     }
                 });
+                apply_scripted_cache_usage(
+                    &mut message_start["message"]["usage"],
+                    usage,
+                    UsageWire::Anthropic,
+                );
                 sse_events.push(format!("event: message_start\ndata: {}\n\n", message_start));
 
                 // Generate thinking blocks if present
@@ -6413,7 +6502,7 @@ impl ScenarioSession {
                     "finish_reason": finish_reason
                 });
 
-                let chunk = serde_json::json!({
+                let mut chunk = serde_json::json!({
                             "id": completion_id,
                             "object": "chat.completion.chunk",
                             "created": created,
@@ -6433,6 +6522,7 @@ impl ScenarioSession {
                         "total_tokens": total_tokens
                     }
                 });
+                apply_scripted_cache_usage(&mut chunk["usage"], usage, UsageWire::OpenAi);
                 sse_events.push(format!("data: {}\n\n", chunk));
                 sse_events.push("data: [DONE]\n\n".to_string());
             }
@@ -6706,7 +6796,7 @@ impl ScenarioSession {
                 // The terminal transport marker is `data: [DONE]`. Grok Build's
                 // embedded Responses client rejects the non-standard
                 // `response.done` event variant, so do not emit it.
-                let completed_response = serde_json::json!({
+                let mut completed_response = serde_json::json!({
                     "id": &response_id,
                     "object": "response",
                     "created_at": created_at,
@@ -6725,6 +6815,11 @@ impl ScenarioSession {
                         "total_tokens": total_tokens
                     }
                 });
+                apply_scripted_cache_usage(
+                    &mut completed_response["usage"],
+                    usage,
+                    UsageWire::OpenAi,
+                );
                 let completed_event = serde_json::json!({
                     "type": "response.completed",
                     "response": completed_response.clone()
@@ -14895,6 +14990,86 @@ timeline:
                 .expect("the unscripted turn is served");
             log.record(&format!("{format:?} default"), &response);
             assert_usage_is(&response, (100, 50, 150), &format!("{format:?} default"));
+        }
+    }
+
+    /// EP14: a turn's scripted prompt-cache reads and writes reach every
+    /// dialect in that dialect's own convention, streaming and not, and the
+    /// shared normaliser reads back exactly the scripted billing categories.
+    #[tokio::test]
+    async fn a_scripted_turn_reports_its_cache_usage_in_every_backend_style() {
+        let mut log =
+            TestLog::new("a_scripted_turn_reports_its_cache_usage_in_every_backend_style");
+        let source = r#"
+name: scripted_cache_usage
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Reuse the cached repository summary"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "Cheap, mostly cached."
+      - usage:
+          inputTokens: 40
+          outputTokens: 9
+          cacheReadTokens: 7000
+          cacheWrite5mTokens: 300
+          cacheWrite1hTokens: 200
+"#;
+        for format in EVERY_BACKEND_STYLE {
+            for streaming in [false, true] {
+                let scenario = parse_scenario(source);
+                let mut session = ScenarioSession::new(
+                    format!("cache-usage-{format:?}-{streaming}"),
+                    Arc::new(tool_profiles::ToolProfiles::new()),
+                    tool_profiles::AgentSoftware::Claude,
+                    "test".to_string(),
+                    None,
+                );
+                let request =
+                    user_request(format, "Reuse the cached repository summary", streaming);
+                let response = session
+                    .process_request(&request, &scenario)
+                    .await
+                    .expect("the scripted turn is served");
+                log.record(&format!("{format:?} streaming={streaming}"), &response);
+                let body = match response.sse_data.as_deref() {
+                    Some(sse) => sse.as_bytes().to_vec(),
+                    None => serde_json::to_vec(&response.payload).expect("payload json"),
+                };
+                let (dialect, writes_by_tier) = match format {
+                    crate::converters::ApiFormat::Anthropic => {
+                        (ah_llm_cost::UsageDialect::AnthropicMessages, true)
+                    }
+                    crate::converters::ApiFormat::OpenAI => {
+                        (ah_llm_cost::UsageDialect::OpenAiChatCompletions, false)
+                    }
+                    crate::converters::ApiFormat::OpenAIResponses => {
+                        (ah_llm_cost::UsageDialect::OpenAiResponses, false)
+                    }
+                };
+                let usage = ah_llm_cost::response_usage(&body).expect("a usage object");
+                let typed = ah_llm_cost::normalize_usage(
+                    dialect,
+                    &usage,
+                    ah_domain_types::TokenUsageSource::ProxyResponse,
+                );
+                let breakdown = ah_llm_cost::UsageBreakdown::from_usage(&typed);
+                let context = format!("{format:?} streaming={streaming}: {usage}");
+                assert_eq!(breakdown.uncached_input, 40, "{context}");
+                assert_eq!(breakdown.cache_read, 7000, "{context}");
+                assert_eq!(breakdown.output, 9, "{context}");
+                if writes_by_tier {
+                    assert_eq!(
+                        (breakdown.cache_write_5m, breakdown.cache_write_1h),
+                        (300, 200),
+                        "{context}"
+                    );
+                } else {
+                    assert_eq!(breakdown.cache_write_default, 500, "{context}");
+                }
+            }
         }
     }
 

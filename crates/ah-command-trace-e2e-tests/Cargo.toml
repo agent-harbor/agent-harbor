@@ -88,7 +88,12 @@ tokio-rustls = "0.26"
 
 [dev-dependencies]
 ah-agents = { workspace = true }
+# EP14 cost-accounting e2e: aggregation, the cost report and the price table,
+# and a credentials registry carrying plan-usage telemetry.
+ah-analytics = { workspace = true }
 ah-core = { workspace = true }
+ah-credentials = { workspace = true }
+ah-llm-cost = { workspace = true }
 ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-test-paths = { workspace = true }
@@ -106,5 +111,6 @@ tokio = { version = "1.0", features = [
   "time",
   "process",
 ] }
+toml = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

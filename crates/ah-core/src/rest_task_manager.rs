@@ -496,7 +496,7 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             message_count: event.message_count,
             response_summary: String::from_utf8_lossy(&event.response_summary).to_string(),
             has_tool_calls: event.has_tool_calls,
-            usage: event.usage.as_ref().map(crate::task_manager::TokenUsage::from).map(Box::new),
+            usage: event.usage.as_deref().map(crate::task_manager::TokenUsage::from).map(Box::new),
             serving_credential_account: event
                 .serving_credential_account
                 .as_ref()

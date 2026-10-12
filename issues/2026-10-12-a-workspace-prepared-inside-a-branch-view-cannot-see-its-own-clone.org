@@ -1,0 +1,36 @@
+#+TITLE: A workspace prepared from inside a branch view cannot see its own clone
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ fix/branch-launch-path-preservation (based on 65cd9e60a); inferred from code, not measured
+  :area: crates/ah-fs-snapshots/src/zfs.rs (`validate_daemon_clone_mountpoint`, `get_mounted_dataset_mountpoint`), crates/ah-cli/src/branch_context.rs (the view's private mount namespace)
+  :END:
+
+* Observed
+
+  A path-preserving branch view is a private mount namespace (=MS_PRIVATE=
+  recursively on =/=), so mounts the host makes after the view is built do not
+  propagate into it. Inside the view, the source dataset's mount point shows
+  the clone's dataset. A launch inside the view that prepares a *new* ZFS
+  workspace can do so for a directory outside the branch's repository, or with
+  an explicit =--fs-snapshots zfs= that bypasses the nested-launch rule. That
+  launch asks the privileged daemon, which runs on the host, to clone the
+  dataset the view shows. The daemon mounts that clone under
+  =/tmp/ah-zfs-clones= in the host namespace. The provider then checks the
+  mount table *of the view* for the clone (=get_mounted_dataset_mountpoint=),
+  does not find it, and fails. If it did not fail, the launcher still could not
+  enter the clone.
+
+  Not measured: ZFS is unavailable on the host this was found on, which is
+  itself an `ah` sandbox.
+
+* Expected
+
+  Not specified. =specs/CLI/snapshot.md= § "Stacking" covers a nested launch
+  *in the same branch*, which prepares nothing. It does not say what a launch
+  inside a view should do for a new workspace. The spec should say either
+  "refused, with a message naming the view" or how the daemon's mount reaches
+  the view (=setns= into the requester's mount namespace, or a shared-subtree
+  mount point for =/tmp/ah-zfs-clones=).

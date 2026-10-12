@@ -1,0 +1,30 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-llm-cost"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "LLM cost and prompt-cache accounting: provider usage normalisation, request cache directives, prefix fingerprints, hit/miss classification and the versioned price table (EP14)"
+
+[dependencies]
+# `TokenUsage` is the typed usage superset every capture path stores; the
+# normaliser in this crate is the one place that fills it from provider JSON.
+ah-domain-types = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+# Prefix fingerprints: a SHA-256 hash chain over the request's cacheable blocks.
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+# The price table is versioned TOML data compiled into the binary.
+toml = { workspace = true }
+
+[dev-dependencies]
+# The opt-in `live_cost_predicted_hit_billed_as_hit` test talks to the real
+# provider APIs; it is the only consumer of an HTTP client here.
+reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

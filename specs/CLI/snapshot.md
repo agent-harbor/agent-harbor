@@ -131,6 +131,36 @@ process isolation and agent launchers just as `ah agent branch` does — a branc
   `AH_BRANCH_ID` and `AH_BRANCH_PATH`; a nested `ah sandbox -- …` or
   `ah <agent>` auto-detects them, runs inside the same branch, and does **not**
   prepare a second nested workspace — no explicit `--branch` needed.
+  The variables are a claim, not proof: every descendant inherits them,
+  including a process that runs outside the branch's view, where
+  `AH_BRANCH_PATH` names the source tree. A nested launch therefore compares
+  the directory at `AH_BRANCH_PATH` with the one at `AH_BRANCH_EXEC_PATH`
+  (device and inode). When they are the same, it runs in place. When they differ, it
+  builds the branch's view itself (the same bind `ah branch exec` makes) and
+  runs there. When it cannot compare them, it refuses. A branch used at its
+  own path (a worktree, an in-place branch) has only one path, so its name
+  proves nothing: it is confirmed against `AH_BRANCH_EXEC_INODE`, the device
+  and inode its launcher recorded, and a claim without that fingerprint — an
+  `AH_BRANCH_PATH` set by hand, by a hook or by an older launcher — or with a
+  different directory at the path, is refused. It never runs on the source
+  tree with snapshots disabled.
+- _Agent launchers_: `ah <agent> --branch <BRANCH>` is the same composition as
+  `ah branch exec <BRANCH> -- ah <agent>`. For a `cow-overlay` clone the
+  launcher re-runs itself inside the branch's path-preserving view, so the
+  agent — sandboxed or not, ACP or not — works at the repository's own path.
+  A launch that provisions its own `cow-overlay` workspace on ZFS or Btrfs does
+  the same with that workspace, and removes it when the re-run ends. The
+  launcher is the process its callers know, so it stands in for the re-run:
+  `SIGHUP`, `SIGINT` and `SIGTERM` sent to it are passed on to the re-run
+  (a terminal's Ctrl-C, which already reaches the whole foreground process
+  group, is not sent twice), it waits for the re-run, removes the workspace
+  and exits with the re-run's status. If the launcher is killed outright, the
+  re-run — and the agent it `exec`s — dies with it, and a workspace it
+  provisioned is reclaimed by the resource reaper from the intent the launch
+  recorded before allocating it. Before it builds the view, the launcher
+  creates the launched agent's configuration and credential directories on the
+  host if they are missing, so that a first login inside the branch writes
+  where the host reads (see "Agent Harbor's own state" below).
 - _Programmatically_: a task manager reads `exec_path` from `--json`, sets it as
   the working directory, and launches `ah <agent>` / `ah sandbox` there.
 
@@ -228,18 +258,63 @@ isolation"). Absolute paths, build caches and compiler artifacts therefore stay
 valid. The bind lives only in that command's mount namespace: other processes,
 editors and the host keep seeing the unchanged repository.
 
+**What is bound is the dataset, not only the repository.** A ZFS clone copies
+the whole dataset, so the clone's root is bound over the source dataset's mount
+point, and `CMD` starts at the repository path inside it. Everything else in
+the dataset is the branch's copy at its usual path: sibling repositories, a
+`.repo` directory that a `.git` link points into, and `~/.cache` with its warm
+build outputs. Shapes that are not a dataset clone keep the narrow bind of the
+working copy over the repository: a Btrfs snapshot subvolume, a dataset
+mounted at `/`, and a working copy that is itself a bind of a subtree.
+Two kinds of path keep their host content across the bind:
+
+- **Mounts below the dataset root.** A loop-mounted filesystem under
+  `~/.cache`, a ZFS _child_ dataset (a clone never includes its children) and a
+  sandbox's tmpfs masks are carried over the bind. A mount _inside the
+  repository_ is refused with its name, because the branch does not contain it
+  and carrying it would send writes there to the host.
+- **Agent Harbor's own state, and agent credentials.** Several paths stay live:
+  the managed state root (`$AH_HOME` or `~/.agent-harbor`, which holds the agent
+  homes whose transcripts the recorder reads), the configuration and database
+  directories, every agent's configuration directory under the real home, the
+  directories holding agent credential files, and the running `ah` executable.
+  These must be written where the host reads them. An OAuth refresh written
+  into a clone would rotate the host's token away. Credential _files_ directly
+  in the home (`~/.claude.json`) are the branch's copy: a file bind cannot be
+  replaced by an atomic rename. Only directories that exist can be carried; an
+  agent launcher creates its own agent's directories on the host first. A
+  carried path that the branch's copy lacks gets an empty mount point created
+  in the copy.
+- **A sandbox's writable paths.** `--mount-rw`/`rw-paths` persist to the host
+  ([Local-Sandboxing-on-Linux.md](../Sandboxing/Local-Sandboxing-on-Linux.md)
+  §5.4.1), and an `ah sandbox` that binds a snapshot or a branch keeps that
+  promise: a writable path beside the repository is carried. One that contains
+  the repository (`--mount-rw ~`) cannot be carried without carrying the
+  repository back, so the bind stays narrow: the repository is the branch's,
+  the rest of that path the host's. One inside the repository is part of the
+  working copy and belongs to the branch.
+
 The view is **filesystem** isolation only — not a sandbox. `CMD` keeps the
 caller's devices, network and credentials, because process isolation is the
-separate, composable `ah sandbox` layer (see "Stacking" above). Two
-consequences of the user namespace it runs in: `setuid` binaries such as `sudo`
-do not work inside it, and the branch is not path-preserved for a git worktree (a
-worktree's `.git` file points back into the repository the bind would cover) or
-on macOS/Windows, where path stability is an AgentHarborFS adapter feature. In
-those cases `CMD` runs at the working copy's own path.
+separate, composable `ah sandbox` layer (see "Stacking" above). The user
+namespace it runs in maps only the caller's own user and group, which has
+consequences: every other user and group appears as the overflow id
+(`nobody`/`nogroup`); `setuid` and file-capability binaries such as `sudo` do
+not gain privileges; and host administration that needs real privileges —
+`zfs`, `btrfs`, mounting — fails. This applies equally to an agent launcher
+that enters the view (`ah <agent> --branch`, or a launch that provisions its
+own `cow-overlay` workspace on ZFS or Btrfs), so an **unsandboxed**
+(`--no-sandbox`) agent in such a branch has the same limits. The branch is not
+path-preserved for a git worktree (a worktree's `.git` file points back into
+the repository the bind would cover) or on macOS/Windows, where path stability
+is an AgentHarborFS adapter feature. In those cases `CMD` runs at the working
+copy's own path. `ah branch exec` stands in for `CMD` the way an agent
+launcher stands in for its re-run: termination signals sent to it are passed
+on, and `CMD` dies with it.
 
 **Environment.** The canonical names are
 [the ones the Composable spec defines](../Composable-Branch-Agent-Workflow.md#commands);
-the other three are extensions or legacy aliases that readers should treat as
+the others are extensions or legacy aliases that readers should treat as
 fallbacks:
 
 | Variable                    | Value                                                                                                                                                                                                  |
@@ -248,6 +323,7 @@ fallbacks:
 | `AH_BRANCH_PATH`            | where the working copy is **visible** — the working directory                                                                                                                                          |
 | `AH_SNAPSHOT_PROVIDER`      | `git`, `zfs`, `btrfs` or `agentharborfs`; **unset** for any other value, because `none` would disable snapshotting rather than mean "unknown"                                                          |
 | `AH_BRANCH_EXEC_PATH`       | legacy alias: where the **provider** created the working copy. Equal to `AH_BRANCH_PATH` unless the view is bound over the source path, in which case a snapshot of this branch must resolve this path |
+| `AH_BRANCH_EXEC_INODE`      | extension: `<device>:<inode>` of the provider's working copy as the exporting launcher saw it — what a nested launch confirms a branch used at its own path against                                    |
 | `AH_BRANCH_PROVIDER`        | legacy alias: the raw provider name, including `pending` and `none`                                                                                                                                    |
 | `AH_BRANCH_TASK_ID`         | the git task branch `--task-id` checked out, when there is one                                                                                                                                         |
 | `AH_SNAPSHOT_CLEANUP_TOKEN` | **removed** — it belongs to whichever workspace an outer launcher prepared                                                                                                                             |

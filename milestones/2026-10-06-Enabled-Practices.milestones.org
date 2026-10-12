@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EP8 and EP10 are complete (EP8 live sandbox leg not yet run, needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read not yet run, needs AH_LIVE_AGENT_FORK=1 and provider credentials); review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md; EP14, EP16 and EP17 can start in parallel; EP1 also waits on Extensions M2 and Workspace-and-Execution-Profiles WA1.
+  :next_steps: EP8, EP10 and EP14 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key); review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md; EP16 and EP17 can start in parallel; EP15 can start once EP11 lands; EP1 also waits on Extensions M2 and Workspace-and-Execution-Profiles WA1.
   :last_updated: 2026-10-12
   :current_milestone: EP1
-  :executive_summary: EP8 forge client and EP10 fork capability done (live legs opt-in, not run); practices, persistent agents, promotion, cost pending.
+  :executive_summary: EP8 forge client, EP10 fork capability, EP14 cost/cache accounting + usd budgets done (live legs opt-in, not run); practices, persistent agents, promotion pending.
   :END:
 
 * Introduction
@@ -663,37 +663,37 @@
 
 ** EP14: Cost and cache accounting
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Attribute captured requests to session and task instead of the provider host.
-    - [ ] Complete the typed usage. =TokenUsage= and the AHR parser already type Anthropic writes by lifetime tier, OpenAI cached reads and Gemini cached tokens. Remaining: a typed OpenAI cache-write field (Chat and Responses =cache_write_tokens=); Responses =input_tokens_details.cached_tokens= in the recorder; typed cache fields on the proxy's =LlmApiCallData=, which types only input and output and keeps the rest in =raw_usage_json=; one usage normaliser, converging these parsers with the active proxy's =normalize_usage=.
-    - [ ] Aggregate cache reads and cache writes by lifetime tier per session; of the cache fields, the analytics processor sums only =input_cached_tokens= today.
-    - [ ] Record request-side cache directives: Anthropic =cache_control= positions and TTLs, and OpenAI =prompt_cache_key=, =prompt_cache_retention= and =prompt_cache_options.ttl=. The proxy reads =prompt_cache_key= only to scope Codex sessions and records none of them.
-    - [ ] Prefix fingerprints, hit/partial/miss classification, per-prefix last write and read times, predicted expiry.
-    - [ ] Versioned price table per provider and model, with cache-write multipliers by lifetime tier and cache-read multipliers; per-request and session reports of tokens by category, cache hit rate, cost and the misses that should have been hits. Fork, alias and practice reports are EP15.
-    - [ ] Report subscription traffic as API-equivalent cost alongside the plan quota it consumed, read from the account's plan-usage telemetry (=RateLimitInfo=, fed by response headers and the browser usage adapter). Where the provider discloses no usage, the report states the quota as unknown rather than estimating it.
-    - [ ] Enforce USD budgets from the price table: lift the =usd= refusal at task creation in =budget.rs=, reserve and charge sub-session spend at table prices, and refuse to admit work under a =usd= ceiling on a model the table does not price.
+    - [X] Attribute captured requests to session and task instead of the provider host.
+    - [X] Complete the typed usage. =TokenUsage= and the AHR parser already type Anthropic writes by lifetime tier, OpenAI cached reads and Gemini cached tokens. Remaining: a typed OpenAI cache-write field (Chat and Responses =cache_write_tokens=); Responses =input_tokens_details.cached_tokens= in the recorder; typed cache fields on the proxy's =LlmApiCallData=, which types only input and output and keeps the rest in =raw_usage_json=; one usage normaliser, converging these parsers with the active proxy's =normalize_usage=.
+    - [X] Aggregate cache reads and cache writes by lifetime tier per session; of the cache fields, the analytics processor sums only =input_cached_tokens= today.
+    - [X] Record request-side cache directives: Anthropic =cache_control= positions and TTLs, and OpenAI =prompt_cache_key=, =prompt_cache_retention= and =prompt_cache_options.ttl=. The proxy reads =prompt_cache_key= only to scope Codex sessions and records none of them.
+    - [X] Prefix fingerprints, hit/partial/miss classification, per-prefix last write and read times, predicted expiry.
+    - [X] Versioned price table per provider and model, with cache-write multipliers by lifetime tier and cache-read multipliers; per-request and session reports of tokens by category, cache hit rate, cost and the misses that should have been hits. Fork, alias and practice reports are EP15.
+    - [X] Report subscription traffic as API-equivalent cost alongside the plan quota it consumed, read from the account's plan-usage telemetry (=RateLimitInfo=, fed by response headers and the browser usage adapter). Where the provider discloses no usage, the report states the quota as unknown rather than estimating it.
+    - [X] Enforce USD budgets from the price table: lift the =usd= refusal at task creation in =budget.rs=, reserve and charge sub-session spend at table prices, and refuse to admit work under a =usd= ceiling on a model the table does not price.
 
 *** Verification
     - test_name: e2e_cost_usage_fields_per_provider_format
       description: Scenario mock returns Anthropic, OpenAI Chat, OpenAI Responses and Gemini usage, streaming and not; every cache field reaches typed storage and aggregation.
-      status: pending
+      status: passing
     - test_name: e2e_cost_cache_miss_classification
       description: A prefix change, an expired lifetime and a lookback overflow are each classified as a miss with the reason.
-      status: pending
+      status: passing
     - test_name: e2e_cost_price_table_report
       description: A versioned price table yields the expected cost for writes by tier and reads.
-      status: pending
+      status: passing
     - test_name: e2e_cost_subscription_api_equivalent_and_quota
       description: Subscription-credential traffic through the proxy is reported with its API-equivalent cost and the plan quota recorded for the account; an account without usage telemetry reports the quota as unknown.
-      status: pending
+      status: passing
     - test_name: e2e_cost_usd_budget_enforced_from_price_table
       description: A task with a =usd= ceiling is created, admits sub-sessions while spend priced from the table leaves room, and returns =budget_exhausted= once it does not; a sub-session on a model the table does not price is refused admission under the =usd= ceiling.
-      status: pending
+      status: passing
     - test_name: live_cost_predicted_hit_billed_as_hit
       description: Opt-in per provider; a request predicted to hit is billed with cache-read tokens.
       status: pending
@@ -707,7 +707,9 @@
     - crates/ah-active-proxy/src/wire/mod.rs - =normalize_usage=, the parser to converge with
     - crates/ah-analytics/src/processor.rs - Per-session aggregation
     - crates/ah-credentials/src/types.rs - =RateLimitInfo= plan-usage telemetry
-    - crates/ah-rest-server/src/budget.rs - USD budgets refused for lack of prices
+    - crates/ah-rest-server/src/budget.rs - USD budgets, enforced from the price table
+    - crates/ah-llm-cost/ - Usage normaliser, cache directives, prefix fingerprints, classifier, versioned price table (added by EP14)
+    - crates/ah-analytics/src/cost.rs - Session cost report (=ah session cost=)
 
 ** EP11: Persistent-agent type, aliases and fork-mode questions
    :PROPERTIES:

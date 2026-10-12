@@ -87,7 +87,7 @@ pub trait FsSnapshotProvider: Send + Sync {
 
 Notes:
 
-- Cow‑overlay mode allows executing the agent under the original repo path while keeping isolation (copy‑on‑write semantics). On Linux this is implemented via mount namespaces and bind mounts to a CoW clone; on macOS/Windows via AgentHarborFS adapters (FSKit/WinFsp). When not feasible, `Worktree` runs from a separate directory. `InPlace` executes directly in the user’s working copy with no isolation.
+- Cow‑overlay mode allows executing the agent under the original repo path while keeping isolation (copy‑on‑write semantics). On Linux this is implemented via mount namespaces and bind mounts to a CoW clone — for a ZFS clone, its dataset root over the source dataset's mount point, so the whole dataset (sibling repositories, caches) is the clone's copy at its usual paths, while mounts below it and Agent Harbor's own state stay the host's ([CLI/snapshot.md](../CLI/snapshot.md#ah-branch-exec)). Agent launchers enter that view themselves, so agents in a branch run at the original path; on macOS/Windows via AgentHarborFS adapters (FSKit/WinFsp). When not feasible, `Worktree` runs from a separate directory. `InPlace` executes directly in the user’s working copy with no isolation.
 - The trait abstracts both “creating an independently writable working copy” and “recording snapshots/branches,” covering AgentHarborFS’s responsibilities as well as native CoW filesystems and Git‑based snapshots.
 
 Why `cleanup_token`?
@@ -181,6 +181,10 @@ follow the same durable-resource safety principles as cloud/local VM leases in
   names before creating them;
 - confirm before terminal: cleanup is complete only after the clone/snapshot is
   no longer listed by ZFS;
+- nothing left holding the clone: a session's teardown first stops the
+  processes the agent left in its branch view, and only the post-session destroy
+  of the clone's dataset waits out a busy target — see
+  [Task-Resource-Management.md § Processes a session leaves behind](../Task-Resource-Management.md#processes-a-session-leaves-behind);
 - reconciliation: AH can inventory resources named with provider-owned
   temporary-resource patterns (`ah_snapshot_*` snapshots and `-ah_clone_`
   clone datasets by default, plus explicitly opted-in `-ah_branch_` clone

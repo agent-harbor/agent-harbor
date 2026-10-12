@@ -176,6 +176,31 @@ impl DurableSessionStatusMirror {
         }
     }
 
+    /// Publish only terminal lifecycle fields, preserving an earlier terminal
+    /// transition. Cache-only mock fixtures have no durable row.
+    pub(crate) async fn publish_recorder_terminal_status(
+        &self,
+        session: &Session,
+    ) -> anyhow::Result<SessionStatus> {
+        anyhow::ensure!(
+            session.status.is_terminal(),
+            "recorder publication requires terminal status"
+        );
+        if let Some(store) = self.session_row_store(session.org_id.as_deref()) {
+            store
+                .publish_terminal_status(
+                    &session.id,
+                    &DatabaseSessionStore::session_status_to_string(session.status.clone()),
+                    &chrono::Utc::now().to_rfc3339(),
+                )
+                .await?;
+            if let Some(row) = store.get(&session.id).await? {
+                return Ok(DatabaseSessionStore::string_to_session_status(&row.status));
+            }
+        }
+        Ok(session.status.clone())
+    }
+
     /// Build the tenant-scoped durable session-row store for `org_id`.
     ///
     /// Returns `None` when the owning organization is not a valid tenant id, in
@@ -185,5 +210,20 @@ impl DurableSessionStatusMirror {
         let org_id = org_id.filter(|id| !id.is_empty()).unwrap_or(DEFAULT_TENANT_ID);
         let tenant = TenantId::new(org_id).ok().map(TenantContext::new)?;
         Some(DbSessionRowStore::for_database(self.db.as_ref(), &tenant))
+    }
+}
+
+#[async_trait::async_trait]
+impl ah_local_db::session_git_state::Store for DurableSessionStatusMirror {
+    async fn inspection_load(&self, id: &str) -> anyhow::Result<Option<String>> {
+        self.delivery.inspection_load(id).await
+    }
+    async fn inspection_cas(
+        &self,
+        id: &str,
+        expected: Option<&str>,
+        value: &str,
+    ) -> anyhow::Result<bool> {
+        self.delivery.inspection_cas(id, expected, value).await
     }
 }

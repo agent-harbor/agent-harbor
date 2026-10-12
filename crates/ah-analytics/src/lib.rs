@@ -43,6 +43,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod activity;
+pub mod cost;
 pub mod cpu_io;
 pub mod feedback;
 pub mod pipeline;
@@ -63,6 +64,9 @@ pub enum AnalyticsError {
 }
 
 pub use activity::{Interval, SessionActivity, reconstruct};
+pub use cost::{
+    AccountCostReport, AvoidableMiss, RequestCostReport, SessionCostReport, session_cost_report,
+};
 pub use cpu_io::{CpuIoRatio, IoBasis, ratio_between, ratio_from_delta};
 pub use feedback::{FeedbackRecord, FeedbackStatus, HumanResponseSummary, summarize};
 pub use pipeline::{RecordedEvent, decode_events, ingest_recorded, ingest_session};

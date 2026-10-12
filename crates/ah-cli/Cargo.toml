@@ -55,6 +55,11 @@ path = "src/bin/deferred_delete_probe.rs"
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 signal-hook = "0.3"
 
+# `process_tree`: stopping what an agent leaves in its branch view
+# (`branch_context::leftovers`).
+[target.'cfg(target_os = "linux")'.dependencies]
+ah-proc-contain = { workspace = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 agentharborfs = { workspace = true }
 ah-macos-launcher = { workspace = true }
@@ -332,8 +337,6 @@ test-mock = []
 agent-browser-profiles = { workspace = true }
 agent-browser-profiles-utils = { workspace = true }
 agent-client-protocol = { workspace = true }
-ah-browser-detect = { workspace = true }
-rookie = { workspace = true }
 
 # AgentHarborFS dependencies
 agentharborfs-core = { workspace = true }
@@ -347,6 +350,7 @@ ah-agents = { workspace = true }
 ah-ampa-ui-adapter-sdk = { workspace = true }
 ah-automation-sessions = { workspace = true }
 ah-bot-manager = { workspace = true }
+ah-browser-detect = { workspace = true }
 # BI2 — `ah server bootstrap-from-carrier` reads the canonical
 # `BootstrapPayload` shape and reuses the NoCloud ISO parser.
 ah-cloud-bootstrap = { workspace = true }
@@ -367,6 +371,9 @@ ah-devcontainer = { workspace = true }
 # `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).
 ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
+
+# Mock REST client for testing
+ah-egress-broker = { workspace = true }
 ah-enroll-config = { workspace = true }
 # M15 — executor-resident pull-RPC protocol (wire types for the dispatcher
 # inside `server::pull_rpc_dispatcher`).
@@ -391,19 +398,10 @@ ah-ipc = { workspace = true }
 ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
-# Agent Notification Channel M2: `ah agent monitor` is the stream reader of the
-# per-session event queue this crate owns (queue, event shape, and the
-# session-record resolver that scopes a session id to its own organization).
-ah-notification-routing = { workspace = true }
-ah-running-agent = { workspace = true }
-ah-sandbox = { workspace = true }
-# Agent-Capability-Model CM2: `ah session <feature>` resolves the session's agent
-# against the mode-aware capability model in ah-scenario-format.
-ah-scenario-format = { workspace = true }
-ah-server = { workspace = true }
-flate2 = "1"
 
 # UI and TUI dependencies
+ah-analytics = { workspace = true }
+ah-llm-cost = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
 # TPWI M23: the native root of trust that gates credential unwrap on a local
@@ -411,6 +409,10 @@ ah-mux-core = { workspace = true }
 # path that unlocks the device vault in order to hand credential material to a
 # locally launched agent, and a gate nothing calls is not a gate.
 ah-native-root = { workspace = true }
+# Agent Notification Channel M2: `ah agent monitor` is the stream reader of the
+# per-session event queue this crate owns (queue, event shape, and the
+# session-record resolver that scopes a session id to its own organization).
+ah-notification-routing = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
 ah-recorder = { workspace = true }
 # SSH-Remote-Sessions (`ah task --remote`): SSH transport + remote-session
@@ -421,16 +423,18 @@ ah-repo = { workspace = true }
 ah-repo-providers = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
-ah-workspace-delta = { workspace = true }
-
-# Mock REST client for testing
-ah-egress-broker = { workspace = true }
 ah-rest-mock-client = { workspace = true }
 ah-rest-server = { workspace = true }
+ah-running-agent = { workspace = true }
+ah-sandbox = { workspace = true }
+# Agent-Capability-Model CM2: `ah session <feature>` resolves the session's agent
+# against the mode-aware capability model in ah-scenario-format.
+ah-scenario-format = { workspace = true }
 # M7 predictive warm pool: reads the Scheduled-Tasks queue + the injectable
 # Clock to pre-warm capacity ahead of a scheduled task's fire time.
 ah-scheduled-tasks-runtime = { workspace = true }
 ah-semantic-index = { path = "../ah-semantic-index", default-features = false }
+ah-server = { workspace = true }
 ah-snapshot-service = { workspace = true }
 ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }
 ah-starting-point = { workspace = true }
@@ -450,16 +454,12 @@ ah-vm = { workspace = true }
 ah-vm-recipe = { workspace = true }
 ah-voice = { workspace = true, default-features = false }
 ah-workflows = { workspace = true }
+ah-workspace-delta = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
 atty = "0.2"
 base64 = { workspace = true }
 browser-credentials-migration = { workspace = true }
-# SC21 A1 (closed by SC22): InVmLocalServices spawns a per-session
-# TlsMitmProxy that terminates the agent's HTTPS calls against
-# api.openai.com / api.anthropic.com / etc. so they show up as
-# LlmRequest AHR events.
-llm-api-proxy = { workspace = true }
 
 # Time handling
 chrono = { workspace = true }
@@ -482,6 +482,19 @@ dirs = { workspace = true }
 # Win32 path; on non-Windows it re-exports `std::fs::canonicalize`. Matches the
 # convention in ah-core, ah-fs-snapshots and ah-repo-providers.
 dunce = "1.0"
+
+# SSZ serialization (matching agentharborfs-proto)
+ethereum_ssz = { workspace = true }
+ethereum_ssz_derive = { workspace = true }
+flate2 = "1"
+fs2 = { workspace = true }
+futures-util = "0.3"
+gethostname = { workspace = true }
+glob = { workspace = true }
+
+# HTTP client
+hex = { workspace = true }
+hmac = "0.12"
 # EX4 D2: the launch-time Extras keychain injector stores `inject_as =
 # { keychain = … }` secrets in the OS keystore when a default store is reachable,
 # reusing the same pure `keyring-core` API `ah-vault` uses for its OS-keystore
@@ -489,15 +502,13 @@ dunce = "1.0"
 # entry is introduced; without a store installed it falls back to a file-backed
 # session keystore under the isolated home.
 keyring-core = "1.0"
-
-# SSZ serialization (matching agentharborfs-proto)
-ethereum_ssz = { workspace = true }
-ethereum_ssz_derive = { workspace = true }
-fs2 = { workspace = true }
-futures-util = "0.3"
-gethostname = { workspace = true }
-glob = { workspace = true }
+# SC21 A1 (closed by SC22): InVmLocalServices spawns a per-session
+# TlsMitmProxy that terminates the agent's HTTPS calls against
+# api.openai.com / api.anthropic.com / etc. so they show up as
+# LlmRequest AHR events.
+llm-api-proxy = { workspace = true }
 nucleo-matcher = "0.3"
+once_cell = "1.19"
 # `ah lint` (milestone-file linter, in-process) Org-mode parsing/validation.
 # Pinned EXACTLY, not caret. OQ0 measured this crate as the campaign's org
 # implementation and its go/no-go rests on a property of this build: `to_org()`
@@ -508,6 +519,8 @@ nucleo-matcher = "0.3"
 # that property would silently change. `milestones/orgq.milestones.org` names
 # pinning as the mitigation for that risk; this is the pin.
 orgize = "=0.10.0-alpha.10"
+# Decoding desktop captures to refuse blank frames (Design-First M3).
+png = "0.18"
 quinn = { workspace = true }
 # PKCE (RFC 7636) verifier entropy for `ah login --browser`. Pinned to match
 # `ah-vault`'s existing dependency so no new lockfile entry is introduced.
@@ -515,15 +528,9 @@ rand_core = { version = "0.6.4", features = ["getrandom"] }
 ratatui = "0.29"
 rcgen = { workspace = true }
 regex = "1"
-rowan = "0.15"
-
-# HTTP client
-hex = { workspace = true }
-hmac = "0.12"
-once_cell = "1.19"
-# Decoding desktop captures to refuse blank frames (Design-First M3).
-png = "0.18"
 reqwest = { workspace = true }
+rookie = { workspace = true }
+rowan = "0.15"
 rusqlite = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
