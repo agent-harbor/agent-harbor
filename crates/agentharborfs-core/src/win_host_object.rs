@@ -35,9 +35,13 @@
 //!   <https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_id_both_dir_info>,
 //!   <https://learn.microsoft.com/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_id_both_dir_information>
 
+use std::collections::HashMap;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use agentharborfs_proto::dot_entries::DotDotRecord;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -337,6 +341,15 @@ pub fn list_dir(path: &Path) -> std::io::Result<Vec<HostDirEntry>> {
         FILE_LIST_DIRECTORY | SYNCHRONIZE,
         FILE_FLAG_BACKUP_SEMANTICS,
     )?;
+    list_dir_handle(handle.borrow())
+}
+
+/// [`list_dir`] through `handle`, an open of the directory with
+/// `FILE_LIST_DIRECTORY` access: the directory the open was made on,
+/// whatever it is named now — listed though another open removed it, as the
+/// host lists such a directory through an open of it.
+pub fn list_dir_handle(handle: BorrowedHandle<'_>) -> std::io::Result<Vec<HostDirEntry>> {
+    let raw = handle.as_raw_handle();
     let mut entries = Vec::new();
     // 64 KiB of `u64`s: entries are 8-aligned within the buffer.
     let mut buffer = vec![0u64; 8 * 1024];
@@ -345,7 +358,7 @@ pub fn list_dir(path: &Path) -> std::io::Result<Vec<HostDirEntry>> {
         // SAFETY: `buffer` is writable for its whole byte length.
         let ok = unsafe {
             GetFileInformationByHandleEx(
-                handle.0,
+                raw,
                 class,
                 buffer.as_mut_ptr().cast(),
                 (buffer.len() * 8) as u32,
@@ -398,6 +411,54 @@ pub fn list_dir(path: &Path) -> std::io::Result<Vec<HostDirEntry>> {
         }
     }
     Ok(entries)
+}
+
+/// The name of the file system on the volume whose root is `root` (`D:\`)
+/// — `NTFS`, `ReFS`, … — as `GetVolumeInformationW` reports it in
+/// `lpFileSystemNameBuffer`.
+/// <https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getvolumeinformationw>
+pub fn file_system_name(root: &Path) -> std::io::Result<String> {
+    use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
+    let root = wide(root);
+    // MAX_PATH + 1 units, the size the documentation asks for.
+    let mut name = [0u16; 261];
+    // SAFETY: `root` is NUL-terminated; `name` is writable for its length;
+    // every other out-pointer is optional and passed null.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    Ok(String::from_utf16_lossy(&name[..len]))
+}
+
+/// What the `..` entry of a listing of a directory on the volume `path` is
+/// on reports ([`DotDotRecord::for_file_system`]: the parent's record on
+/// NTFS, the directory's own without a file id on ReFS), asked of each
+/// volume once for the process's life. [`DotDotRecord::Parent`] when `path`
+/// is on no drive-letter volume or the volume cannot be asked.
+pub fn dot_dot_record(path: &Path) -> DotDotRecord {
+    static RECORDS: OnceLock<Mutex<HashMap<PathBuf, DotDotRecord>>> = OnceLock::new();
+    let Some(root) = crate::reflink::volume_root(path) else {
+        return DotDotRecord::Parent;
+    };
+    let mut records = RECORDS.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+    *records.entry(root).or_insert_with_key(|root| {
+        file_system_name(root).map_or(DotDotRecord::Parent, |name| {
+            DotDotRecord::for_file_system(&name)
+        })
+    })
 }
 
 /// The attributes of the host object at `path` — `GetFileAttributesW`, one

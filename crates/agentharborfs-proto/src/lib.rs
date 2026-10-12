@@ -6,6 +6,7 @@
 //! This crate defines the SSZ schemas and request/response types
 //! for the AgentHarborFS control plane, used by CLI tools and adapters.
 
+pub mod dot_entries;
 pub mod fuse_preflight;
 pub mod host_identity;
 pub mod messages;

@@ -996,6 +996,20 @@ pub struct ObjectMetadata {
     pub change_time: u64,
 }
 
+/// One of the `.` and `..` entries of a Windows directory listing, as
+/// `FsCore::listing_dot_entries` reports it
+/// (`agentharborfs_proto::dot_entries`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListingDotEntry {
+    /// `.` or `..`.
+    pub name: &'static str,
+    /// The file index the entry reports as its `FileId`; 0 for none.
+    pub file_index: u64,
+    /// What the entry reports of the object it stands for; `None` when that
+    /// is not known.
+    pub metadata: Option<ObjectMetadata>,
+}
+
 impl From<ObjectMetadata> for agentharborfs_proto::messages::WindowsMetadata {
     /// The wire form a daemon reply carries
     /// (`LstatResponse::windows`, `DirEntry::windows`); the attributes
