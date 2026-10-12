@@ -1827,9 +1827,14 @@ fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController
     // socket defeats all of them -- including the socket-activated system
     // service, which is usually already listening.
     if let Some(diagnosis) = controller.access_denied_diagnosis() {
+        let origin = if socket_override.is_some() {
+            " (the socket path comes from AH_FS_SNAPSHOTS_DAEMON_SOCKET)"
+        } else {
+            ""
+        };
         anyhow::bail!(
             "Provider '{}' requires the privileged filesystem snapshots daemon, \
-             but {diagnosis}",
+             but {diagnosis}{origin}",
             fs_snapshots.as_config_str(),
         );
     }
@@ -1898,7 +1903,7 @@ fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController
 /// socket from a missing one, and every daemon-starting remedy is wrong.
 #[cfg(unix)]
 fn snapshot_daemon_access_diagnosis(socket: &Path) -> Option<String> {
-    use nix::unistd::{Gid, Group, User, getegid, getgroups, getuid};
+    use nix::unistd::{Gid, Group, User, getuid};
     use std::os::unix::fs::MetadataExt;
 
     match std::fs::symlink_metadata(socket) {
@@ -1907,23 +1912,66 @@ fn snapshot_daemon_access_diagnosis(socket: &Path) -> Option<String> {
     }
     let dir = socket.parent()?;
     let dir_meta = std::fs::metadata(dir).ok()?;
+    let dir_mode = dir_meta.mode() & 0o7777;
     let gid = Gid::from_raw(dir_meta.gid());
     let group = Group::from_gid(gid).ok().flatten();
     let user = User::from_uid(getuid()).ok().flatten();
-    let member_listed = match (&user, &group) {
-        (Some(user), Some(group)) => user.gid == gid || group.mem.contains(&user.name),
-        _ => false,
+    let membership = match (&user, &group) {
+        (Some(user), Some(group)) => Some(user.gid == gid || group.mem.contains(&user.name)),
+        _ => None,
     };
-    let carried_by_process =
-        getegid() == gid || getgroups().map(|groups| groups.contains(&gid)).unwrap_or(false);
+    let access = if dir_mode & 0o010 == 0 {
+        SnapshotDaemonDirAccess::OwnerOnly {
+            uid: dir_meta.uid(),
+        }
+    } else {
+        SnapshotDaemonDirAccess::Group {
+            name: group.map(|group| group.name).unwrap_or_else(|| gid.to_string()),
+            gid: gid.as_raw(),
+            membership,
+            carried_by_process: process_carries_gid(gid.as_raw()),
+        }
+    };
     Some(describe_snapshot_daemon_access_denial(
-        socket,
-        dir,
-        dir_meta.mode() & 0o7777,
-        &group.map(|group| group.name).unwrap_or_else(|| gid.to_string()),
-        member_listed,
-        carried_by_process,
+        socket, dir, dir_mode, &access,
     ))
+}
+
+/// Whether this process runs with `gid` as its effective or a supplementary
+/// group. `libc::getgroups` rather than `nix::unistd::getgroups`, which nix
+/// does not provide on Apple targets.
+#[cfg(unix)]
+fn process_carries_gid(gid: libc::gid_t) -> bool {
+    // SAFETY: getegid has no preconditions.
+    if unsafe { libc::getegid() } == gid {
+        return true;
+    }
+    // SAFETY: a zero-length query writes nothing and returns the count.
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count <= 0 {
+        return false;
+    }
+    let mut groups = vec![0 as libc::gid_t; count as usize];
+    // SAFETY: `groups` holds `count` entries, the size passed in.
+    let written = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    written > 0 && groups[..written as usize].contains(&gid)
+}
+
+/// Who the socket directory's mode bits let through.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapshotDaemonDirAccess {
+    /// The group has no search permission, so only the owner gets in and no
+    /// group membership would help.
+    OwnerOnly { uid: u32 },
+    /// The group may search the directory. `membership` is `None` when the
+    /// account or group could not be looked up.
+    Group {
+        name: String,
+        gid: u32,
+        membership: Option<bool>,
+        carried_by_process: bool,
+    },
 }
 
 #[cfg(unix)]
@@ -1931,36 +1979,57 @@ fn describe_snapshot_daemon_access_denial(
     socket: &Path,
     dir: &Path,
     dir_mode: u32,
-    group: &str,
-    member_listed: bool,
-    carried_by_process: bool,
+    access: &SnapshotDaemonDirAccess,
 ) -> String {
-    let base = format!(
-        "this process may not access its socket {} (permission denied): {} is mode {:04o} \
-         and admits group '{group}'",
+    let prefix = format!(
+        "this process may not access its socket {} (permission denied): {} is mode {:04o}",
         socket.display(),
         dir.display(),
         dir_mode
     );
-    let remedy = if carried_by_process {
-        format!(
-            "This process already carries group '{group}', so the denial comes from \
-             somewhere else -- the directory's mode bits or a security module"
-        )
-    } else if member_listed {
-        format!(
-            "Your account is a member of '{group}', but this login session started \
-             before that membership was granted, so its processes do not carry the \
-             group. Log out and back in, or run the command under \
-             `sg {group} -c '<command>'`"
-        )
-    } else {
-        format!(
-            "Add your account to the '{group}' group (on NixOS, \
-             `users.users.<name>.extraGroups`) and log in again"
-        )
+    let detail = match access {
+        SnapshotDaemonDirAccess::OwnerOnly { uid } => format!(
+            "{prefix} and admits only its owner (uid {uid}). Run the command as that \
+             user, or have the daemon's socket directory opened to a group"
+        ),
+        SnapshotDaemonDirAccess::Group {
+            name,
+            carried_by_process: true,
+            ..
+        } => format!(
+            "{prefix} and admits group '{name}'. This process already carries that \
+             group, so the denial comes from somewhere else -- the socket's own mode, \
+             a parent directory, or a security module"
+        ),
+        SnapshotDaemonDirAccess::Group {
+            name,
+            membership: Some(true),
+            ..
+        } => format!(
+            "{prefix} and admits group '{name}'. Your account is a member of '{name}', \
+             but this login session started before that membership was granted, so its \
+             processes do not carry the group. Log out and back in, or run the command \
+             under `sg {name} -c '<command>'`"
+        ),
+        SnapshotDaemonDirAccess::Group {
+            name,
+            membership: Some(false),
+            ..
+        } => format!(
+            "{prefix} and admits group '{name}'. Add your account to the '{name}' group \
+             (on NixOS, `users.users.<name>.extraGroups`) and log in again"
+        ),
+        SnapshotDaemonDirAccess::Group {
+            name,
+            gid,
+            membership: None,
+            ..
+        } => format!(
+            "{prefix} and admits group '{name}' (gid {gid}). Whether your account is a \
+             member could not be determined; compare `id` with `getent group {gid}`"
+        ),
     };
-    format!("{base}. {remedy}. Starting another daemon would not help")
+    format!("{detail}. Starting another daemon would not help")
 }
 
 #[cfg(unix)]
@@ -3263,33 +3332,81 @@ mod tests {
     fn access_denial_remedy_depends_on_group_membership() {
         let socket = Path::new("/run/agentharborfsd/ah-fs-snapshots-daemon");
         let dir = Path::new("/run/agentharborfsd");
+        let group = |membership, carried_by_process| SnapshotDaemonDirAccess::Group {
+            name: "agent-harbor".to_string(),
+            gid: 968,
+            membership,
+            carried_by_process,
+        };
 
-        let stale_session =
-            describe_snapshot_daemon_access_denial(socket, dir, 0o750, "agent-harbor", true, false);
+        let stale =
+            describe_snapshot_daemon_access_denial(socket, dir, 0o750, &group(Some(true), false));
         assert!(
-            stale_session.contains("0750")
-                && stale_session.contains("'agent-harbor'")
-                && stale_session.contains("before that membership was granted")
-                && stale_session.contains("sg agent-harbor -c"),
-            "{stale_session}"
+            stale.contains("0750")
+                && stale.contains("'agent-harbor'")
+                && stale.contains("before that membership was granted")
+                && stale.contains("sg agent-harbor -c"),
+            "{stale}"
         );
 
-        let not_member = describe_snapshot_daemon_access_denial(
-            socket,
-            dir,
-            0o750,
-            "agent-harbor",
-            false,
-            false,
-        );
+        let outsider =
+            describe_snapshot_daemon_access_denial(socket, dir, 0o750, &group(Some(false), false));
         assert!(
-            not_member.contains("Add your account to the 'agent-harbor' group"),
-            "{not_member}"
+            outsider.contains("Add your account to the 'agent-harbor' group"),
+            "{outsider}"
         );
 
         let carried =
-            describe_snapshot_daemon_access_denial(socket, dir, 0o700, "agent-harbor", true, true);
-        assert!(carried.contains("already carries group"), "{carried}");
+            describe_snapshot_daemon_access_denial(socket, dir, 0o750, &group(Some(true), true));
+        assert!(carried.contains("already carries that group"), "{carried}");
+
+        let unknown =
+            describe_snapshot_daemon_access_denial(socket, dir, 0o750, &group(None, false));
+        assert!(
+            unknown.contains("could not be determined") && unknown.contains("getent group 968"),
+            "{unknown}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_directory_never_recommends_joining_its_group() {
+        let message = describe_snapshot_daemon_access_denial(
+            Path::new("/var/run/agent-harbor/sock"),
+            Path::new("/var/run/agent-harbor"),
+            0o700,
+            &SnapshotDaemonDirAccess::OwnerOnly { uid: 0 },
+        );
+        assert!(
+            message.contains("admits only its owner (uid 0)"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("group '"),
+            "an owner-only directory has no group remedy: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn access_diagnosis_names_the_socket_override() {
+        let mut controller = FakeSnapshotDaemonController::new([Err("denied".to_string())]);
+        controller.access_denied = Some("this process may not access its socket /x/sock".into());
+
+        let err = ensure_privileged_snapshot_daemon_with_controller(
+            FsSnapshotsType::Zfs,
+            WorkingCopyMode::Isolated,
+            None,
+            Some("/x/sock".to_string()),
+            true,
+            || Ok(()),
+            &mut controller,
+        )
+        .expect_err("an inaccessible override socket must fail");
+        assert!(
+            format!("{err:#}").contains("comes from AH_FS_SNAPSHOTS_DAEMON_SOCKET"),
+            "{err:#}"
+        );
     }
 
     #[cfg(unix)]
@@ -3310,13 +3427,21 @@ mod tests {
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))
             .expect("unlock dir");
 
-        if nix::unistd::geteuid().is_root() {
-            // Root traverses mode 000 directories, so nothing is denied.
+        // Root, or a process holding CAP_DAC_READ_SEARCH, traverses a mode
+        // 000 directory; decide by probing rather than by uid.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("relock dir");
+        let traversable = std::fs::symlink_metadata(&behind_lock)
+            .map(|_| true)
+            .unwrap_or_else(|err| err.kind() != std::io::ErrorKind::PermissionDenied);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))
+            .expect("unlock dir again");
+        if traversable {
             assert_eq!(diagnosis, None);
         } else {
             let diagnosis = diagnosis.expect("a mode 000 directory must be diagnosed");
             assert!(diagnosis.contains("0000"), "{diagnosis}");
-            assert!(diagnosis.contains("already carries group"), "{diagnosis}");
+            assert!(diagnosis.contains("admits only its owner"), "{diagnosis}");
         }
     }
 

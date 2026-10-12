@@ -235,12 +235,12 @@ impl DaemonClient {
         }
     }
 
-    /// Create a new daemon client with a custom socket path.
     /// The socket this client connects to.
     pub fn socket_path(&self) -> &str {
         &self.socket_path
     }
 
+    /// Create a new daemon client with a custom socket path.
     pub fn with_socket_path<P: AsRef<Path>>(socket_path: P) -> Self {
         Self {
             socket_path: socket_path.as_ref().to_string_lossy().to_string(),
