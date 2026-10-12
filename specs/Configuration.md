@@ -2597,6 +2597,9 @@ configuration (including provider/profile choices), then this policy. Native
 choices must not be displaced by a policy `--model` argument. The `default`
 sentinel requests that precedence chain. Custom ACP commands whose
 provider is unknown retain their own policy unless an explicit model is supplied.
+Proxy model mappings apply the policy only to generic names (`claude`, `fable`);
+an explicitly requested Claude family (`opus`, `sonnet`, `haiku`, or a full
+`claude-<family>-…` ID) maps to that family's current model.
 
 The source of truth is
 [`model_defaults.rs`](../crates/ah-domain-types/src/model_defaults.rs).

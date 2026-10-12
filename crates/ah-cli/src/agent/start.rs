@@ -7598,25 +7598,36 @@ impl AgentStartArgs {
     }
 
     fn proxy_model_mappings(provider_kind: ProxyProviderKind) -> Vec<serde_json::Value> {
-        let provider = provider_kind.name();
-        let patterns: &[&str] = match provider_kind {
-            ProxyProviderKind::OpenAi => &["gpt", "qwen"],
-            ProxyProviderKind::Anthropic => &[
-                "claude",
-                ah_domain_types::model_defaults::identifiers::HAIKU,
-                ah_domain_types::model_defaults::identifiers::OPUS,
-                ah_domain_types::model_defaults::identifiers::SONNET,
-                ah_domain_types::model_defaults::CLAUDE,
-            ],
-            ProxyProviderKind::Google => &["gemini"],
-            ProxyProviderKind::GitHub => &["copilot"],
-            ProxyProviderKind::Cursor => &["cursor", "gpt"],
-            ProxyProviderKind::OpenRouter => &["gpt"],
+        use ah_domain_types::model_defaults::{
+            ANTHROPIC_HAIKU, ANTHROPIC_OPUS, ANTHROPIC_SONNET, CLAUDE, identifiers,
         };
-        let model = ah_domain_types::model_defaults::provider_model(provider);
+        let provider = provider_kind.name();
+        let default = ah_domain_types::model_defaults::provider_model(provider);
+        let patterns: Vec<(&str, String)> = match provider_kind {
+            ProxyProviderKind::OpenAi => vec![("gpt", default.clone()), ("qwen", default)],
+            // An explicit family keeps its family; only the generic names take
+            // the flagship. The proxy prefers the longest matching pattern, so
+            // `claude-<family>` outranks `claude` for full model IDs.
+            ProxyProviderKind::Anthropic => {
+                let mut patterns = vec![("claude", default.clone()), (CLAUDE, default)];
+                for (family, prefixed, model) in [
+                    (identifiers::OPUS, "claude-opus", ANTHROPIC_OPUS),
+                    (identifiers::SONNET, "claude-sonnet", ANTHROPIC_SONNET),
+                    (identifiers::HAIKU, "claude-haiku", ANTHROPIC_HAIKU),
+                ] {
+                    patterns.push((family, model.to_string()));
+                    patterns.push((prefixed, model.to_string()));
+                }
+                patterns
+            }
+            ProxyProviderKind::Google => vec![("gemini", default)],
+            ProxyProviderKind::GitHub => vec![("copilot", default)],
+            ProxyProviderKind::Cursor => vec![("cursor", default.clone()), ("gpt", default)],
+            ProxyProviderKind::OpenRouter => vec![("gpt", default)],
+        };
         patterns
-            .iter()
-            .map(|pattern| {
+            .into_iter()
+            .map(|(pattern, model)| {
                 json!({
                     "source_pattern": pattern, "provider": provider, "model": model
                 })
@@ -16036,6 +16047,46 @@ mod tests {
             native_credential.chatgpt_account_id.as_deref(),
             Some("acct_native")
         );
+    }
+
+    /// An explicitly requested Claude family keeps its family through the
+    /// proxy; only generic names take the flagship default. The proxy picks the
+    /// longest matching `source_pattern` (llm-api-proxy routing), so that is
+    /// how each requested name is resolved here.
+    #[test]
+    fn proxy_model_mappings_keep_an_explicit_claude_family() {
+        use ah_domain_types::model_defaults as defaults;
+        let mappings = AgentStartArgs::proxy_model_mappings(ProxyProviderKind::Anthropic);
+        let target = |requested: &str| {
+            mappings
+                .iter()
+                .filter(|mapping| requested.contains(mapping["source_pattern"].as_str().unwrap()))
+                .max_by_key(|mapping| mapping["source_pattern"].as_str().unwrap().len())
+                .and_then(|mapping| mapping["model"].as_str())
+                .map(str::to_string)
+        };
+        let flagship = defaults::provider_model("anthropic");
+        for (requested, expected) in [
+            ("sonnet", defaults::ANTHROPIC_SONNET.to_string()),
+            (
+                "claude-sonnet-4-5-20250929",
+                defaults::ANTHROPIC_SONNET.to_string(),
+            ),
+            ("haiku", defaults::ANTHROPIC_HAIKU.to_string()),
+            (
+                "claude-haiku-4-5-20251001",
+                defaults::ANTHROPIC_HAIKU.to_string(),
+            ),
+            ("opus", defaults::ANTHROPIC_OPUS.to_string()),
+            ("fable", flagship.clone()),
+            ("claude", flagship.clone()),
+        ] {
+            assert_eq!(
+                target(requested),
+                Some(expected),
+                "{requested}: {mappings:?}"
+            );
+        }
     }
 
     #[test]
