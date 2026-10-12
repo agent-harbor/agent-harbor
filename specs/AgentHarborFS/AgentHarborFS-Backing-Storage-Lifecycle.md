@@ -324,7 +324,18 @@ The mount is created **lazily, on first use**. This avoids consuming system reso
 
 ### FUSE Mount Lifecycle (Linux)
 
-FUSE already supports mount reuse via the daemon socket discovery mechanism (`AGENTHARBORFS_FUSE_MOUNT_POINT`, socket files). No changes needed; the existing daemon-based lifecycle applies.
+Two owners exist on Linux.
+
+**Workspace mounts (privileged helper).** `ah-fs-snapshots-daemon` owns at most one shared mount, discovered through `AGENTHARBORFS_FUSE_MOUNT_POINT` and the control socket. Repositories are created inside it and branched with `snapshot.create` + `branch.create`. This path is unchanged.
+
+**Durable-snapshot hosts (the user daemon)** [status:proposed]. `ah daemon serve` owns a host supervisor for consumers that branch from durable snapshots ([Snapshots-and-Branching § Durable Snapshots](AgentHarborFS-Snapshots-and-Branching.md#durable-snapshots-statusproposed)):
+
+1. **One host per durable snapshot.** On the first request for a branch of durable snapshot `<id>`, the supervisor starts `agentharborfs-fuse-host` with `--overlay-lower-root <store>/<id>`, a session backstore of its own (§ 7) and a mount point under the daemon's state directory, as the daemon's user (unprivileged FUSE through `fusermount3`; no helper daemon, no root). The host holds the durable snapshot's lease (shared) for its whole life.
+2. **Branches.** Each request is served as a new branch of the host's current state (`branch.create` from a snapshot of the untouched lower), and its path `<mount>/branches/<branch-id>` is returned to the caller. Requests for the same durable snapshot reuse the running host.
+3. **Teardown.** A branch is deleted when its consumer releases it. A host whose last branch is released is stopped after an idle timeout, unmounted cleanly, and its session backstore is torn down per § 7. On daemon shutdown every host is stopped the same way. Hosts run in a process group owned by the supervisor, so a killed daemon leaves no host running against a backstore.
+4. **Restart.** Nothing about a host survives the daemon. After a restart the supervisor sweeps the backstore base (§ 7), then starts hosts lazily on the next request. Durable snapshots are plain directories and are served again unchanged.
+
+The supervisor knows durable snapshots, hosts and branches only; it has no notion of what a consumer does with a branch.
 
 ### Test Filesystem Integration
 
@@ -463,9 +474,9 @@ A killed session's backstore is therefore reclaimed by the next start, and a liv
 
 A lease held by an orphan is — correctly — never reclaimed, so the owner must not leave orphans: `ah` puts `agentharborfs-daemon` in a kill-on-close Job object it owns, and drains the sandbox job (waits for every member _process object_, which is signalled only after its handles are closed) before tearing the backstore down. See [Local-Sandboxing-on-Windows.md § 4.3 and § 10.3](../Sandboxing/Local-Sandboxing-on-Windows.md#103-session-backstore-lifecycle).
 
-### Not yet covered
+### Linux and macOS FUSE hosts [status:proposed]
 
-The Linux and macOS FUSE hosts (`agentharborfs-fuse`, `agentharborfs-fuse-host`) still default to the fixed `default_backstore_root(<workspace>)` directory and do not lease or sweep it. The lease module is portable; adopting it there is tracked as follow-up work.
+The FUSE hosts (`agentharborfs-fuse`, `agentharborfs-fuse-host`) follow the same rules: without an explicit `--backstore-root`, a host creates a leased session backstore under the placement base (`<workspace-leaf>-<hash>.host-<token>`), sweeps that base on start, and tears its backstore down on clean exit. `--backstore-lease <lease>` attaches a host to a backstore created by its supervisor instead. An explicit `--backstore-root` keeps its current meaning (verbatim, unleased, never removed).
 
 ---
 
