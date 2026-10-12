@@ -909,6 +909,12 @@ impl SessionForkingTestHarness {
 - **Session format**: Internal representation, JSON export
 - **Hook support**: No per-step hooks documented
 - **Resume mechanism**: `--continue` or `--session <id>`
+- **Native fork**: ACP `session/fork`, advertised in `sessionCapabilities` by
+  1.14.31 and the mechanism a short-lived fork uses
+  ([Persistent Agents](../Persistent-Agents.md#how-a-fork-is-made));
+  `opencode run --session <id> --fork` also exists but persists the fork. An
+  opencode parent run outside ACP cannot be forked: every session lives in one
+  database, so it is not reconstructed
 - **Path structure**: Platform-specific config directories
 - **Challenges**: Limited session format documentation
 

@@ -642,6 +642,30 @@ pub struct InPlaceForkTarget {
     pub agent_home: PathBuf,
 }
 
+/// Why [`SessionForker::fork_session_in_place`] cannot fork `agent`, or
+/// `None` when it can.
+///
+/// This is the single statement of which agents in-place reconstruction
+/// covers, so that fork-mechanism selection
+/// (`ah_agents::agent_fork::select_fork_mechanism`) never chooses
+/// reconstruction for an agent the reconstruction then refuses.
+pub fn in_place_fork_unsupported_reason(agent: &AgentType) -> Option<&'static str> {
+    match agent {
+        // One native file per session ID: a fresh ID never touches the
+        // parent's history.
+        AgentType::ClaudeCode | AgentType::Gemini | AgentType::Qwen => None,
+        AgentType::Goose | AgentType::OpenCode => {
+            Some("its native store is one database shared by every session")
+        }
+        // Codex keeps one rollout per thread, but it forks natively
+        // (`codex exec fork`, the app-server's `thread/fork`), which
+        // reproduces its own rollout exactly; a reconstructed rollout would
+        // only approximate it, so none is written.
+        AgentType::Codex => Some("Codex forks natively, so its rollout is not reconstructed"),
+        _ => Some("no resumable per-session native file layout is known for it"),
+    }
+}
+
 /// The result of [`SessionForker::fork_session_in_place`].
 ///
 /// Nothing is restored and no workspace is created, so there is no cleanup
@@ -978,7 +1002,8 @@ impl SessionForker {
     /// supported (Claude Code, Gemini CLI, Qwen Code). Agents that keep every
     /// session in one database (goose, opencode) return
     /// [`ForkError::InPlaceUnsupported`] rather than overwrite the parent's
-    /// store.
+    /// store, and so does Codex, which forks natively
+    /// ([`in_place_fork_unsupported_reason`]).
     pub fn fork_session_in_place(
         &self,
         event_timeline: &ObservedEventTimeline,
@@ -987,6 +1012,12 @@ impl SessionForker {
         agent_type: AgentType,
         target: &InPlaceForkTarget,
     ) -> Result<ReconstructedFork, ForkError> {
+        if let Some(reason) = in_place_fork_unsupported_reason(&agent_type) {
+            return Err(ForkError::InPlaceUnsupported {
+                agent: agent_type,
+                reason,
+            });
+        }
         self.validate_fork_request(event_timeline, up_to_event_index, &agent_type)?;
         for path in [&target.working_dir, &target.agent_home] {
             if !path.is_absolute() {
@@ -1023,12 +1054,8 @@ impl SessionForker {
                 ))
                 .join("chats")
                 .join(format!("{fork_session_id}.jsonl")),
-            AgentType::Goose | AgentType::OpenCode => {
-                return Err(ForkError::InPlaceUnsupported {
-                    agent: agent_type,
-                    reason: "its native store is one database shared by every session",
-                });
-            }
+            // Refused above by `in_place_fork_unsupported_reason`; kept as a
+            // refusal rather than a panic should the two ever disagree.
             other => {
                 return Err(ForkError::InPlaceUnsupported {
                     agent: other.clone(),
@@ -2913,6 +2940,33 @@ mod tests {
             matches!(refused, ForkError::InPlaceUnsupported { .. }),
             "{refused}"
         );
+        // Codex is refused too, even with a writer registered: it forks
+        // natively, and fork selection must never pick reconstruction for it.
+        forker.register_writer(
+            AgentType::Codex,
+            Arc::new(MockSessionWriter::new(AgentType::Codex)),
+        );
+        let refused = forker
+            .fork_session_in_place(&timeline, 1, &[], AgentType::Codex, &target)
+            .expect_err("Codex forks natively");
+        assert!(
+            matches!(refused, ForkError::InPlaceUnsupported { .. }),
+            "{refused}"
+        );
+        for agent in [AgentType::ClaudeCode, AgentType::Gemini, AgentType::Qwen] {
+            assert_eq!(in_place_fork_unsupported_reason(&agent), None, "{agent:?}");
+        }
+        for agent in [
+            AgentType::Codex,
+            AgentType::Goose,
+            AgentType::OpenCode,
+            AgentType::Copilot,
+        ] {
+            assert!(
+                in_place_fork_unsupported_reason(&agent).is_some(),
+                "{agent:?}"
+            );
+        }
         let relative = forker
             .fork_session_in_place(
                 &timeline,

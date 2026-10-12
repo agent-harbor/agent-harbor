@@ -98,6 +98,7 @@ pub struct AcpForkHost {
     peer: JsonRpcPeer,
     capabilities: AcpAgentCapabilities,
     agent_name: Option<String>,
+    agent_version: Option<String>,
     request_timeout: Duration,
     turns: Arc<std::sync::Mutex<HashMap<String, SessionTurns>>>,
 }
@@ -144,10 +145,15 @@ impl AcpForkHost {
             .unwrap_or_default();
         let agent_name =
             response.pointer("/agentInfo/name").and_then(Value::as_str).map(str::to_string);
+        let agent_version = response
+            .pointer("/agentInfo/version")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         Ok(Self {
             peer,
             capabilities,
             agent_name,
+            agent_version,
             request_timeout: config.request_timeout,
             turns: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
@@ -161,6 +167,12 @@ impl AcpForkHost {
     /// `agentInfo.name` from `initialize`, when the agent sent one.
     pub fn agent_name(&self) -> Option<&str> {
         self.agent_name.as_deref()
+    }
+
+    /// `agentInfo.version` from `initialize`, when the agent sent one (the
+    /// version of an adapter such as codex-acp, which has no `--version`).
+    pub fn agent_version(&self) -> Option<&str> {
+        self.agent_version.as_deref()
     }
 
     /// The agent process ID, while it runs.

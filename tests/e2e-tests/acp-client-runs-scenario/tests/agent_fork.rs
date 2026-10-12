@@ -6,7 +6,7 @@
 //! (`specs/Persistent-Agents.md`, How a fork is made).
 //!
 //! Every cell drives **real agent binaries** — Claude Code, Codex (its CLI and
-//! its app-server), goose, codex-acp and claude-code-acp — against the
+//! its app-server), goose, codex-acp, claude-code-acp and opencode — against the
 //! scenario LLM mock (`tests/scenarios/agent-fork/agent_fork.yaml`), and reads
 //! what the agents actually sent off the proxy's request log. The mechanisms
 //! under test are the production ones in `ah_agents::agent_fork` and
@@ -46,8 +46,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use acp_client_runs_scenario::agent_fork_harness::{
-    CLAUDE_MODEL, Captured, ClaudeCli, CodexCli, ForkRun, PARENT_KEY, agent_version, first_asking,
-    fork_key, last_asking, require_binary,
+    CLAUDE_MODEL, CODEX_MODEL, Captured, ClaudeCli, CodexCli, ForkRun, PARENT_KEY, agent_version,
+    first_asking, fork_key, last_asking, require_binary,
 };
 use acp_client_runs_scenario::agent_types::AgentType as HarnessAgent;
 use ah_agents::ClaudeCodeSessionWriter;
@@ -57,7 +57,7 @@ use ah_agents::agent_fork::matrix::{
 use ah_agents::agent_fork::process::claude_latest_completed_turn;
 use ah_agents::agent_fork::{
     AcpForkHost, AcpForkSupport, CodexAppServerHost, ForkIdentity, ForkMechanism, ParentRuntime,
-    ProxySessionKey, ThreadForkOptions, select_fork_mechanism,
+    ProxySessionKey, SelectionError, ThreadForkOptions, select_fork_mechanism,
 };
 use ah_core::{
     AgentType, InPlaceForkTarget, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
@@ -174,6 +174,23 @@ const EXPECTED: &[Expectation] = &[
         prefix_match: true,
         cache_key: CacheKey::NoneSent,
     },
+    // codex-acp serves no session/fork; its parent is forked by the Codex CLI
+    // from the rollout codex-acp keeps (`fallback_fork_mechanism`). The
+    // version is codex-acp's, from `agentInfo`.
+    Expectation {
+        agent: "codex-acp",
+        version: "0.13.0",
+        mechanism: "codex_exec_fork_ephemeral",
+        prefix_match: false,
+        cache_key: CacheKey::ForksOwn,
+    },
+    Expectation {
+        agent: "opencode",
+        version: "1.14.31",
+        mechanism: "acp_session_fork",
+        prefix_match: true,
+        cache_key: CacheKey::NoneSent,
+    },
 ];
 
 fn init_logging() {
@@ -277,9 +294,36 @@ async fn acp_parent(
 ) -> Result<(Arc<AcpForkHost>, String)> {
     let host = Arc::new(AcpForkHost::start(config).await?);
     let session = host.new_session(&run.work).await?;
-    ensure!(host.prompt(&session, "PARENT-TURN-1").await?.text == "PARENT-ANSWER-1");
-    ensure!(host.prompt(&session, "PARENT-TURN-2").await?.text == "PARENT-ANSWER-2");
+    for n in 1..=2 {
+        let answer = host.prompt(&session, &format!("PARENT-TURN-{n}")).await?;
+        ensure!(
+            without_codex_model_warning(&answer.text) == format!("PARENT-ANSWER-{n}"),
+            "parent turn {n}: {answer:?}"
+        );
+    }
     Ok((host, session))
+}
+
+/// `text` without the warning codex-acp 0.13.0 streams as message text at the
+/// start of each turn because [`CODEX_MODEL`] is not in its bundled model
+/// catalog.
+///
+/// Why it is stripped rather than prevented: Codex asks a custom API-key
+/// provider for no model metadata (its `/models` discovery is off for one), so
+/// the scenario mock has nothing to serve; the only remedy is a
+/// `model_catalog_json`, which would replace the fallback metadata every Codex
+/// cell here runs on (the Codex CLI 0.154.0 does not bundle the model either)
+/// and so change the tools the codex-acp row compares. The Codex CLI reports
+/// the same condition as a separate warning event, not as answer text.
+///
+/// Only that exact sentence, naming exactly [`CODEX_MODEL`], is removed, and
+/// only as a prefix; any other text still fails the comparison.
+fn without_codex_model_warning(text: &str) -> &str {
+    let warning = format!(
+        "Model metadata for `{CODEX_MODEL}` not found. Defaulting to fallback metadata; \
+         this can degrade performance and cause issues."
+    );
+    text.strip_prefix(warning.as_str()).unwrap_or(text)
 }
 
 /// The parent's observed timeline, as Agent Harbor records it, for
@@ -634,6 +678,58 @@ async fn e2e_agent_fork_reproduces_parent_prefix() -> Result<()> {
         .await;
         conclude(run, result).await?;
     }
+
+    // codex-acp: no session/fork, so the selected fallback, a Codex CLI
+    // process fork of the thread behind the ACP session.
+    let run = ForkRun::start("prefix-codex-acp", HarnessAgent::Codex).await?;
+    let result = async {
+        let (host, parent) = acp_parent(&run, run.codex_acp()?).await?;
+        let version = host.agent_version().context("codex-acp reports its version")?.to_string();
+        let support = host.fork_support().await?;
+        let mechanism = select_fork_mechanism(&ParentRuntime::Acp {
+            agent: AgentType::Codex,
+            capabilities: Box::new(host.capabilities().clone()),
+            probe: Some(support),
+        })?;
+        let question = "FORK-QUESTION-c1: what do you hold?";
+        let fork = run
+            .codex_cli()?
+            .fork_spec(&parent, true, &fork_key("proc_fork_1"), question)
+            .run()
+            .await?;
+        ensure!(fork.answer == "PROC-FORK-ANSWER-1", "{}", fork.answer);
+        let report = measure(&run.captured()?, "PARENT-ANSWER-2", question, |r| {
+            r.under(&fork_key("proc_fork_1"))
+        })?;
+        matrix.push(row("codex-acp", &version, mechanism, report)?);
+        host.shutdown(Duration::from_secs(10)).await?;
+        Ok(())
+    }
+    .await;
+    conclude(run, result).await?;
+
+    // opencode: ACP session/fork, advertised.
+    let run = ForkRun::start("prefix-opencode", HarnessAgent::OpenCode).await?;
+    let result = async {
+        let config = run.opencode_acp()?;
+        let version = agent_version(&config.program).await?;
+        let (host, parent) = acp_parent(&run, config).await?;
+        let mechanism = select_fork_mechanism(&ParentRuntime::Acp {
+            agent: AgentType::OpenCode,
+            capabilities: Box::new(host.capabilities().clone()),
+            probe: None,
+        })?;
+        let question = "FORK-QUESTION-o1: what do you hold?";
+        let fork = host.fork_session(&parent, &run.work).await?;
+        let answer = host.prompt(&fork, question).await?;
+        ensure!(answer.text == "FORK-ANSWER-o1", "{}", answer.text);
+        let report = measure(&run.captured()?, "PARENT-ANSWER-2", question, |_| true)?;
+        matrix.push(row("opencode", &version, mechanism, report)?);
+        host.shutdown(Duration::from_secs(10)).await?;
+        Ok(())
+    }
+    .await;
+    conclude(run, result).await?;
 
     // Record the matrix before asserting on it, so a failure leaves it behind.
     let out_dir = std::env::var_os("AH_AGENT_FORK_MATRIX_OUT")
@@ -1175,7 +1271,12 @@ async fn e2e_agent_fork_reconstructed_in_parent_directory() -> Result<()> {
 
 /// Real goose over ACP: the client reads the agent's capabilities from
 /// `initialize`, finds the unadvertised `session/fork` by probing, and an ACP
-/// agent without it (codex-acp) falls back to reconstruction.
+/// agent without it falls back to a mechanism that works for that agent:
+/// codex-acp's session is a Codex thread, forked by `codex exec fork
+/// --ephemeral` from the rollout codex-acp keeps. opencode advertises
+/// `session/fork` over ACP and is forked that way; outside ACP it has no
+/// mechanism, which selection reports rather than choosing a reconstruction
+/// that would be refused.
 ///
 /// @tag e2e
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1222,6 +1323,7 @@ async fn e2e_agent_fork_acp_capability_probe() -> Result<()> {
         let support = host.fork_support().await?;
         ensure!(support == AcpForkSupport::ServedUnadvertised, "{support:?}");
         let mechanism = select_fork_mechanism(&ParentRuntime::Acp {
+            agent: AgentType::Goose,
             capabilities: Box::new(capabilities.clone()),
             probe: Some(support),
         })?;
@@ -1239,32 +1341,114 @@ async fn e2e_agent_fork_acp_capability_probe() -> Result<()> {
 
     let run = ForkRun::start("probe-codex-acp", HarnessAgent::Codex).await?;
     let result = async {
-        let host = AcpForkHost::start(run.codex_acp()?).await?;
+        let (host, parent) = acp_parent(&run, run.codex_acp()?).await?;
         let capabilities = host.capabilities().clone();
         ensure!(
             !capabilities.session.fork,
             "codex-acp does not advertise session/fork"
         );
         ensure!(
-            ah_agents::agent_fork::select_fork_mechanism(&ParentRuntime::Acp {
+            select_fork_mechanism(&ParentRuntime::Acp {
+                agent: AgentType::Codex,
                 capabilities: Box::new(capabilities.clone()),
                 probe: None,
-            })
-            .is_err(),
+            }) == Err(SelectionError::ProbeRequired),
             "an unadvertised fork is never assumed absent without a probe"
         );
         let support = host.fork_support().await?;
         ensure!(support == AcpForkSupport::Unsupported, "{support:?}");
         let mechanism = select_fork_mechanism(&ParentRuntime::Acp {
+            agent: AgentType::Codex,
             capabilities: Box::new(capabilities),
             probe: Some(support),
         })?;
-        ensure!(mechanism == ForkMechanism::Reconstruction, "{mechanism:?}");
-        // Only the selection is checked here. Carrying the fallback out for a
-        // Codex parent is not possible yet: in-place reconstruction refuses
-        // Codex (issues/2026-10-11-a-codex-acp-parent-selects-reconstruction-
-        // which-refuses-codex.org). The reconstruction itself is exercised by
-        // e2e_agent_fork_reconstructed_in_parent_directory on Claude Code.
+        ensure!(
+            mechanism == ForkMechanism::CodexExecForkEphemeral,
+            "{mechanism:?}"
+        );
+
+        // The selected mechanism is carried out on the parent codex-acp is
+        // still holding: its ACP session ID is the Codex thread ID, and its
+        // rollout is in the CODEX_HOME the fork runs with.
+        let codex = run.codex_cli()?;
+        let rollouts = codex.rollout_files();
+        ensure!(
+            rollouts.len() == 1
+                && rollouts[0].file_name().is_some_and(|name| {
+                    name.to_string_lossy().ends_with(&format!("{parent}.jsonl"))
+                }),
+            "codex-acp persists its session {parent} as one Codex rollout: {rollouts:?}"
+        );
+        let parent_rollout = std::fs::read(&rollouts[0])?;
+        let question = "FORK-QUESTION-ca: what do you hold?";
+        let fork = codex.fork_spec(&parent, true, &fork_key("proc_fork_1"), question).run().await?;
+        ensure!(fork.answer == "PROC-FORK-ANSWER-1", "{}", fork.answer);
+        let captured = run.captured()?;
+        let fork_request = captured
+            .iter()
+            .find(|request| request.asks(question) && request.under(&fork_key("proc_fork_1")))
+            .context("the fork sent no request")?;
+        let text = fork_request.text();
+        ensure!(
+            text.contains("PARENT-TURN-1") && text.contains("PARENT-ANSWER-2"),
+            "the fork inherits the codex-acp parent's conversation: {text}"
+        );
+        ensure!(
+            codex.rollout_files() == rollouts && std::fs::read(&rollouts[0])? == parent_rollout,
+            "the ephemeral fork writes nothing, to the parent's rollout or beside it"
+        );
+        // The parent is unaffected and keeps running.
+        let third = host.prompt(&parent, "PARENT-TURN-3").await?;
+        ensure!(
+            without_codex_model_warning(&third.text) == "PARENT-ANSWER-3",
+            "the parent keeps running: {third:?}"
+        );
+        host.shutdown(Duration::from_secs(10)).await?;
+        Ok(())
+    }
+    .await;
+    conclude(run, result).await?;
+
+    let run = ForkRun::start("probe-opencode", HarnessAgent::OpenCode).await?;
+    let result = async {
+        ensure!(
+            matches!(
+                select_fork_mechanism(&ParentRuntime::Other {
+                    agent: AgentType::OpenCode
+                }),
+                Err(SelectionError::NoForkMechanism { .. })
+            ),
+            "outside ACP, opencode has no fork mechanism, and selection says so"
+        );
+        let (host, parent) = acp_parent(&run, run.opencode_acp()?).await?;
+        let capabilities = host.capabilities().clone();
+        ensure!(
+            capabilities.session.fork,
+            "opencode advertises session/fork: {capabilities:?}"
+        );
+        let mechanism = select_fork_mechanism(&ParentRuntime::Acp {
+            agent: AgentType::OpenCode,
+            capabilities: Box::new(capabilities),
+            probe: None,
+        })?;
+        ensure!(mechanism == ForkMechanism::AcpSessionFork, "{mechanism:?}");
+        let question = "FORK-QUESTION-oc: what do you hold?";
+        let fork = host.fork_session(&parent, &run.work).await?;
+        ensure!(fork != parent, "the fork is its own session");
+        let answer = host.prompt(&fork, question).await?;
+        ensure!(answer.text == "FORK-ANSWER-oc", "{}", answer.text);
+        let captured = run.captured()?;
+        let fork_request = first_asking(&captured, question)?;
+        let text = fork_request.text();
+        ensure!(
+            text.contains("PARENT-TURN-1") && text.contains("PARENT-ANSWER-2"),
+            "the fork inherits the opencode parent's conversation: {text}"
+        );
+        let third = host.prompt(&parent, "PARENT-TURN-3").await?;
+        ensure!(
+            third.text == "PARENT-ANSWER-3",
+            "the parent keeps running: {third:?}"
+        );
         host.shutdown(Duration::from_secs(10)).await?;
         Ok(())
     }

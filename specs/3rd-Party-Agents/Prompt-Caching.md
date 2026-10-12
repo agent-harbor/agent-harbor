@@ -99,7 +99,8 @@ below).
 
 ## Measured Fork Matrix
 
-Measured 2026-10-11 by `e2e_agent_fork_reproduces_parent_prefix`
+Measured 2026-10-11 (the codex-acp and opencode rows 2026-10-12) by
+`e2e_agent_fork_reproduces_parent_prefix`
 (`tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs`), real agent
 binaries against the scenario LLM mock. Each row compares the fork's first request
 with the parent's last request — tools, then system instructions, then each
@@ -119,6 +120,8 @@ matches its row.
 | Codex           | 0.154.0 | app-server `thread/fork` (in process)                    | match    | —                | fork's own         |
 | goose           | 1.50.1  | ACP `session/fork` (in process; served, not advertised)  | match    | —                | none sent          |
 | claude-code-acp | 0.52.0  | ACP `session/fork` (in process; advertised)              | match    | —                | none sent          |
+| codex-acp       | 0.13.0  | `codex exec fork --ephemeral` of its thread (process)    | diverges | `tools`          | fork's own         |
+| opencode        | 1.14.31 | ACP `session/fork` (in process; advertised)              | match    | —                | none sent          |
 
 What the rows show:
 
@@ -134,13 +137,22 @@ What the rows show:
   (`codex exec fork --ephemeral`, or `thread/fork` with `ephemeral: true`): with
   neither form cache-eligible on 0.154.0 it is the one that persists nothing, and
   it is the only form that can become eligible.
+- **A codex-acp parent is forked by the Codex CLI, and diverges at `tools`.**
+  codex-acp 0.13.0 serves no `session/fork`, so its parent is forked with
+  `codex exec fork --ephemeral` of the thread behind the ACP session. The fork is a
+  different Codex build (the CLI, 0.154.0) from the one that served the parent
+  (codex-acp's embedded Codex), so its tool list differs within the first
+  tool; that fork carries the parent's conversation but is not cache-eligible.
 - **Reconstruction loses Claude Code's attachments.** Claude Code records the
   environment `<system-reminder>` blocks of the first message (working directory,
   platform, model, date) as transcript attachments and replays them on resume. A
   reconstructed session file carries the user's words only, so the first message
   differs and the fork writes the whole prefix again. Reconstruction remains the
-  fallback for agents without a native fork (codex-acp 0.13.0 answers
-  `session/fork` with "Method not found").
+  fallback for Claude Code, Gemini CLI and Qwen Code when no native fork is
+  available. It is never used for Codex: a codex-acp parent (0.13.0 answers
+  `session/fork` with "Method not found") is forked with
+  `codex exec fork --ephemeral` of the Codex thread behind its ACP session
+  ([Persistent Agents → How a fork is made](../Persistent-Agents.md#how-a-fork-is-made)).
 - **Claude Code's fork leaves nothing behind.** `--no-session-persistence` on the
   fork does not change its prefix (measured on 2.1.272), so the process fork writes
   no transcript. A parent with a turn in flight is forked at its latest completed

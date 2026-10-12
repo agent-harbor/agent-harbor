@@ -8,7 +8,7 @@
 //! Nothing here is mocked. The LLM is the scenario mock
 //! (`tests/scenarios/agent-fork/agent_fork.yaml`, served by `llm-api-proxy
 //! test-server`); the agents are the real `claude`, `codex`, `goose`,
-//! `codex-acp` and `claude-code-acp` binaries from the dev shell. A missing
+//! `codex-acp`, `claude-code-acp` and `opencode` binaries from the dev shell. A missing
 //! binary is a test-environment error, not a skip (the fail-fast convention of
 //! [`crate::prerequisites`]): the fork matrix records which agents were
 //! exercised, and a row that silently dropped out would read as coverage.
@@ -276,6 +276,58 @@ impl ForkRun {
             env_remove: scrubbed(),
             working_dir: self.work.clone(),
             stderr_log: Some(self.log("codex-acp-stderr")),
+            request_timeout: TURN_TIMEOUT,
+        })
+    }
+
+    /// opencode over ACP (`opencode acp`) against this run.
+    ///
+    /// The provider configuration is the one every OpenCode ACP test uses
+    /// ([`crate::config_gen::generate_opencode_config_with_options`]), with
+    /// its API key replaced by the parent's credential so the scenario routes
+    /// the parent's requests to `main_agent`. Its config, data and state
+    /// directories are the run's `HOME`, so its session database is the
+    /// run's own.
+    pub fn opencode_acp(&self) -> Result<AcpHostConfig> {
+        let options = crate::config_gen::ConfigOptions::new()
+            .with_proxy_port(self.port)
+            .with_session_id("agent-fork")
+            .with_api_style(AgentType::OpenCode.preferred_api_style());
+        let config_path =
+            crate::config_gen::generate_opencode_config_with_options(self.dir(), &options)?;
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path)?)
+            .context("read the generated OpenCode config")?;
+        let providers = config
+            .get_mut("provider")
+            .and_then(Value::as_object_mut)
+            .context("the OpenCode config declares a provider")?;
+        for provider in providers.values_mut() {
+            provider["options"]["apiKey"] = Value::String(PARENT_KEY.to_string());
+        }
+        std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
+
+        let mut env = vec![
+            ("HOME".to_string(), self.home.display().to_string()),
+            ("USERPROFILE".to_string(), self.home.display().to_string()),
+        ];
+        for (key, dir) in [
+            ("XDG_CONFIG_HOME", ".config"),
+            ("XDG_DATA_HOME", ".local/share"),
+            ("XDG_STATE_HOME", ".local/state"),
+            ("XDG_CACHE_HOME", ".cache"),
+        ] {
+            let path = self.home.join(dir);
+            std::fs::create_dir_all(&path)?;
+            env.push((key.to_string(), path.display().to_string()));
+        }
+        env.extend(crate::config_gen::opencode_test_env(&config_path));
+        Ok(AcpHostConfig {
+            program: require_binary("opencode")?,
+            args: vec!["acp".to_string()],
+            env,
+            env_remove: scrubbed(),
+            working_dir: self.work.clone(),
+            stderr_log: Some(self.log("opencode-stderr")),
             request_timeout: TURN_TIMEOUT,
         })
     }

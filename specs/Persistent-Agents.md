@@ -1,6 +1,6 @@
 ---
 status: Draft
-last_updated: 2026-10-11
+last_updated: 2026-10-12
 ---
 
 # Persistent Agents
@@ -83,7 +83,7 @@ prompt cache is read rather than rewritten. Per agent, in order of preference:
    `--resume <id> --fork-session`, Codex `codex exec fork --ephemeral <id>`
    (`codex fork` is the interactive picker) — or inside the parent's running
    agent, keyed by its ID: the Codex app-server's `thread/fork` with `ephemeral`,
-   and ACP `session/fork` (goose, claude-code-acp). From Codex 0.155 only an
+   and ACP `session/fork` (goose, claude-code-acp, opencode). From Codex 0.155 only an
    ephemeral fork keeps the parent's cache key, and the app-server's
    `experimentalPredictionMode` (which requires a loaded, persisted parent and no
    configuration overrides) aims to keep its prefix too. On the pinned Codex
@@ -97,8 +97,27 @@ prompt cache is read rather than rewritten. Per agent, in order of preference:
 2. **Agent Harbor's session-file reconstruction**
    ([`session_forker.rs`](../crates/ah-core/src/session_forker.rs)), which writes a
    native session file ending at the fork point and launches the agent over it,
-   without restoring a filesystem snapshot.
+   without restoring a filesystem snapshot. It covers agents that keep one
+   native session file per session ID — Claude Code, Gemini CLI and Qwen Code.
 3. Driving a fork through an agent's terminal UI is not used.
+
+When the parent's running agent cannot fork in place — an ACP agent that
+neither advertises nor serves `session/fork` — the fallback depends on the agent
+behind it, and is only ever a mechanism that can be carried out for that agent:
+
+- **codex-acp** (0.13.0 answers `session/fork` with "Method not found") is
+  forked with `codex exec fork --ephemeral`: its ACP session ID is the Codex
+  thread ID, and the thread is persisted as a rollout in the `CODEX_HOME` the
+  fork runs with. Codex is never reconstructed; its native fork reproduces its
+  own rollout exactly.
+- **Claude Code, Gemini CLI and Qwen Code** are reconstructed.
+- **Any other agent has no fork mechanism**, and selection says so up front
+  rather than starting a fork that is then refused. goose and opencode fork
+  only through ACP `session/fork` (goose serves it unadvertised, opencode 1.14
+  advertises it), and reconstruction would overwrite their single session
+  database, so a goose or opencode parent run outside ACP cannot be forked.
+  opencode's own `opencode run --session <id> --fork` persists the fork in that
+  database and is not used.
 
 The fork runs on the executor that hosts the parent, in the parent's working
 directory and environment, under its own proxy session so its traffic and cost are
