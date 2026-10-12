@@ -1,0 +1,30 @@
+#+TITLE: Analytics treats millisecond lifecycle intervals as seconds
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ f1f8fcdd7
+  :area: crates/ah-analytics/src/activity.rs
+  :END:
+
+* Observed
+
+  Lifecycle producers already emit Unix milliseconds, but activity reconstruction
+  reports raw timestamp differences as seconds. A temporary integration probe
+  using session_started(1700000000000) and session_ended(Completed, 1700000001000)
+  asserted reconstruct(&events).non_idle_secs() == 1 and failed: actual 1000.
+  Command: =just test-rust-package-focused ah-analytics --test review_millisecond_probe=.
+  Result: 1 test run, 1 failed. The temporary probe was removed after diagnosis.
+  The agent-question timestamp fix also uses the existing millisecond convention.
+
+* Expected
+
+  Session-Analytics.md specifies for average session non-idle time:
+  "Unit. Seconds (mean per session)."
+  One second between lifecycle events must produce one second of activity.
+
+* Suggested fix
+
+  Normalize timestamp units at the analytics boundary, account for historical
+  second-resolution events, and add reconstruction and pipeline regressions.
