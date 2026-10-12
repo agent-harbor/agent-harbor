@@ -658,6 +658,19 @@ done
         Ok((host, dir))
     }
 
+    /// Shut the host down and check that [`SCRIPTED_AGENT`] left on its own:
+    /// its read loop ends at stdin EOF, so it exits 0 long before the grace,
+    /// and is never the one killed when the grace runs out.
+    async fn shut_down_cleanly(host: &AcpForkHost) -> Result<()> {
+        let status = host.shutdown(Duration::from_secs(30)).await?;
+        let status = status.context("the scripted agent had already been reaped")?;
+        assert!(
+            status.success(),
+            "the scripted agent did not exit cleanly: {status:?}"
+        );
+        Ok(())
+    }
+
     /// Regression: opencode's reply used to be cut at the `session/prompt`
     /// response (`PARENT-` instead of `PARENT-ANSWER-3` in
     /// `e2e_agent_fork_acp_capability_probe`).
@@ -675,8 +688,7 @@ done
         let outcome = host.prompt(&session, "PARENT-TURN-3").await?;
         assert_eq!(outcome.text, "PARENT-ANSWER-3");
         assert_eq!(outcome.stop_reason.as_deref(), Some("end_turn"));
-        // A short grace: shutdown kills the script if it is still running.
-        host.shutdown(Duration::from_millis(100)).await?;
+        shut_down_cleanly(&host).await?;
         Ok(())
     }
 
@@ -694,8 +706,7 @@ done
             let session = host.new_session(Path::new("/")).await?;
             let outcome = host.prompt(&session, "PARENT-TURN-3").await?;
             assert_eq!(outcome.text, "PARENT-", "{name} {version}");
-            // A short grace: shutdown kills the script if it is still running.
-            host.shutdown(Duration::from_millis(100)).await?;
+            shut_down_cleanly(&host).await?;
         }
         Ok(())
     }

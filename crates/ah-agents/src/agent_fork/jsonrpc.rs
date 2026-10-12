@@ -119,10 +119,28 @@ pub fn refuse_all_server_requests() -> ServerRequestHandler {
 
 type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Value, RpcError>>>>>;
 
+/// The agent's stdin, shared by the peer and its reader task (which answers
+/// the agent's own requests). `None` once [`JsonRpcPeer::shutdown`] has closed
+/// it.
+///
+/// Closing has to *drop* the `ChildStdin`: on a pipe tokio's `poll_shutdown`
+/// is a no-op, so `SinkExt::close` only flushes and the write end stays open
+/// until the last handle is gone, and the agent never sees EOF.
+type SharedWriter = Arc<Mutex<Option<FramedWrite<ChildStdin, LinesCodec>>>>;
+
+/// Write one message line to the agent, or fail with [`PeerError::Closed`]
+/// once its stdin has been closed.
+async fn write_line(writer: &SharedWriter, line: String, method: &str) -> Result<(), PeerError> {
+    match writer.lock().await.as_mut() {
+        Some(sink) => sink.send(line).await.map_err(|error| PeerError::Io(error.to_string())),
+        None => Err(PeerError::Closed(method.to_string())),
+    }
+}
+
 /// A running JSON-RPC peer: the child process and the tasks serving its stdio.
 pub struct JsonRpcPeer {
     dialect: Dialect,
-    writer: Arc<Mutex<FramedWrite<ChildStdin, LinesCodec>>>,
+    writer: SharedWriter,
     pending: PendingMap,
     notifications: broadcast::Sender<Value>,
     next_id: AtomicI64,
@@ -186,7 +204,8 @@ impl JsonRpcPeer {
         let stdout = child.stdout.take().context("agent stdout")?;
         // No line-length cap: a Codex `thread/fork` response carries the whole
         // thread, and ACP updates can embed large tool outputs.
-        let writer = Arc::new(Mutex::new(FramedWrite::new(stdin, LinesCodec::new())));
+        let writer: SharedWriter =
+            Arc::new(Mutex::new(Some(FramedWrite::new(stdin, LinesCodec::new()))));
         let mut lines = FramedRead::new(stdout, LinesCodec::new());
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let (notifications, _) = broadcast::channel(NOTIFICATION_CHANNEL_CAPACITY);
@@ -240,7 +259,8 @@ impl JsonRpcPeer {
                                     }}),
                                 ),
                             };
-                            if let Err(error) = writer.lock().await.send(reply.to_string()).await {
+                            if let Err(error) = write_line(&writer, reply.to_string(), method).await
+                            {
                                 warn!(%error, method, "failed to answer an agent request");
                             }
                         }
@@ -310,9 +330,9 @@ impl JsonRpcPeer {
             self.dialect,
             json!({"id": id, "method": method, "params": params}),
         );
-        if let Err(error) = self.writer.lock().await.send(message.to_string()).await {
+        if let Err(error) = write_line(&self.writer, message.to_string(), method).await {
             self.pending.lock().await.remove(&id_key(&json!(id)));
-            return Err(PeerError::Io(error.to_string()));
+            return Err(error);
         }
         match tokio::time::timeout(timeout, receiver).await {
             Ok(Ok(Ok(result))) => Ok(result),
@@ -334,31 +354,44 @@ impl JsonRpcPeer {
     /// Send a notification.
     pub async fn notify(&self, method: &str, params: Value) -> Result<(), PeerError> {
         let message = envelope(self.dialect, json!({"method": method, "params": params}));
-        self.writer
-            .lock()
-            .await
-            .send(message.to_string())
-            .await
-            .map_err(|error| PeerError::Io(error.to_string()))
+        write_line(&self.writer, message.to_string(), method).await
     }
 
     /// Close the agent's stdin, give it `grace` to exit, then kill its process
-    /// group. Returns the exit status.
+    /// group: all of it if the agent outlived the grace, and whatever it left
+    /// behind if it exited on its own. Returns the agent's exit status.
     pub async fn shutdown(&self, grace: Duration) -> anyhow::Result<Option<ExitStatus>> {
         // Closing stdin is the end-of-session signal both protocols honour.
-        let _ = SinkExt::<String>::close(&mut *self.writer.lock().await).await;
+        // Flush what is buffered, then drop the sink: only dropping the
+        // `ChildStdin` closes the pipe (see [`SharedWriter`]). The reader task
+        // shares this slot, so taking it closes stdin for both.
+        if let Some(mut sink) = self.writer.lock().await.take() {
+            let _ = SinkExt::<String>::close(&mut sink).await;
+        }
         let mut guard = self.child.lock().await;
         let Some(mut child) = guard.take() else {
             return Ok(None);
         };
+        // Captured before waiting: `Child::id` is `None` once it is reaped,
+        // and the group still has to be swept after that.
+        let group = child.id();
         let status = match tokio::time::timeout(grace, child.wait()).await {
             Ok(status) => status?,
             Err(_) => {
-                kill_process_group(&child);
+                kill_process_group(group);
                 let _ = child.start_kill();
                 child.wait().await?
             }
         };
+        // The leader exiting on EOF does not end its group: a wrapper's
+        // payload, or a helper the agent started (an MCP or LSP server), can
+        // outlive it. Sweep whatever is left. This is safe after the reap
+        // because POSIX does not reuse a process ID while a process group with
+        // that ID still has members
+        // (the "Process ID" definition in
+        // <https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap03.html>);
+        // an empty group makes this a no-op (`ESRCH`).
+        kill_process_group(group);
         if let Some(reader) = self.reader.lock().await.take() {
             reader.abort();
         }
@@ -370,7 +403,7 @@ impl Drop for JsonRpcPeer {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(child) = guard.as_mut() {
-                kill_process_group(child);
+                kill_process_group(child.id());
             }
         }
         if let Ok(mut guard) = self.reader.try_lock() {
@@ -381,11 +414,11 @@ impl Drop for JsonRpcPeer {
     }
 }
 
-/// Signal the child's whole process group (it was started as a group leader),
-/// so a wrapper's payload does not outlive it.
-fn kill_process_group(child: &Child) {
+/// Signal the child's whole process group (it was started as a group leader,
+/// so the group ID is its PID), so a wrapper's payload does not outlive it.
+fn kill_process_group(group: Option<u32>) {
     #[cfg(unix)]
-    if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+    if let Some(pid) = group.and_then(|pid| libc::pid_t::try_from(pid).ok()) {
         // SAFETY: kill(2) with a negative PID addresses the process group this
         // module created with `process_group(0)`; it has no memory effects.
         unsafe {
@@ -393,7 +426,7 @@ fn kill_process_group(child: &Child) {
         }
     }
     #[cfg(not(unix))]
-    let _ = child;
+    let _ = group;
 }
 
 fn envelope(dialect: Dialect, mut message: Value) -> Value {
@@ -417,5 +450,136 @@ fn parse_rpc_error(error: &Value) -> RpcError {
         code: error.get("code").and_then(Value::as_i64).unwrap_or(-32603),
         message: error.get("message").and_then(Value::as_str).unwrap_or("").to_string(),
         data: error.get("data").cloned(),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    //! [`JsonRpcPeer::shutdown`] against real child processes on real pipes.
+    //! No mocks: the behaviour under test is what the kernel delivers on the
+    //! child's stdin when the peer closes it.
+
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::time::Instant;
+
+    use super::*;
+
+    fn peer(script: &str) -> JsonRpcPeer {
+        let mut command = Command::new("bash");
+        command.arg("-c").arg(script);
+        JsonRpcPeer::spawn(
+            command,
+            Dialect::JsonRpc2,
+            None,
+            refuse_all_server_requests(),
+        )
+        .expect("spawn the stand-in agent")
+    }
+
+    /// Regression: `shutdown` used to "close" stdin through `SinkExt::close`,
+    /// which only flushes a tokio `ChildStdin` (its `poll_shutdown` is a no-op
+    /// on a pipe), so the write end stayed open, an agent that exits on EOF
+    /// never saw it, and every shutdown waited out its whole grace and then
+    /// killed the agent.
+    #[tokio::test]
+    async fn shutdown_delivers_eof_and_lets_the_agent_exit_on_its_own() {
+        // Exits with a distinctive code only once stdin reaches EOF.
+        let peer = peer("while IFS= read -r _; do :; done; exit 7");
+        // Prove the pipe works before closing it.
+        peer.notify("ping", json!({})).await.expect("write to the agent");
+        let grace = Duration::from_secs(5);
+        let started = Instant::now();
+        let status = peer.shutdown(grace).await.expect("shutdown").expect("a child to reap");
+        let elapsed = started.elapsed();
+        assert_eq!(status.signal(), None, "the agent was killed: {status:?}");
+        assert_eq!(status.code(), Some(7), "{status:?}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "shutdown took {elapsed:?} of its {grace:?} grace: EOF was not delivered"
+        );
+        // A closed peer refuses to write instead of panicking.
+        assert!(matches!(
+            peer.notify("late", json!({})).await,
+            Err(PeerError::Closed(_))
+        ));
+    }
+
+    /// An agent that ignores EOF is killed once the grace runs out.
+    #[tokio::test]
+    async fn shutdown_kills_an_agent_that_outlives_the_grace() {
+        let peer = peer("exec 0</dev/null; exec sleep 30");
+        let started = Instant::now();
+        let status = peer
+            .shutdown(Duration::from_millis(200))
+            .await
+            .expect("shutdown")
+            .expect("a child to reap");
+        assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// An agent that exits cleanly on EOF does not take its process group
+    /// with it: a helper it started in the background (an MCP or LSP server,
+    /// a wrapper's payload) is still running. Shutdown must sweep the group
+    /// after reaping the agent, as it did when every shutdown ended in a kill.
+    #[tokio::test]
+    async fn shutdown_sweeps_helpers_left_behind_by_an_agent_that_exits_cleanly() {
+        // On its first input line, start a long-lived helper in the agent's
+        // group and report the helper's PID; exit 0 at EOF.
+        let peer = peer(
+            r#"IFS= read -r _
+sleep 300 </dev/null >/dev/null 2>&1 &
+printf '{"jsonrpc":"2.0","method":"helper","params":{"pid":%d}}\n' "$!"
+while IFS= read -r _; do :; done
+exit 0"#,
+        );
+        let mut notifications = peer.subscribe();
+        peer.notify("start", json!({})).await.expect("write to the agent");
+        let report = tokio::time::timeout(Duration::from_secs(10), notifications.recv())
+            .await
+            .expect("the agent reports its helper in time")
+            .expect("a notification");
+        let helper = report["params"]["pid"]
+            .as_i64()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+            .expect("the helper's PID");
+        // SAFETY: kill(2) with signal 0 only checks that the process exists.
+        let alive = || unsafe { libc::kill(helper, 0) } == 0;
+        assert!(alive(), "the helper should be running before shutdown");
+
+        let status = peer
+            .shutdown(Duration::from_secs(5))
+            .await
+            .expect("shutdown")
+            .expect("a child to reap");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "the agent itself exits cleanly: {status:?}"
+        );
+
+        // The helper was reparented when the agent exited, so its new parent
+        // reaps it; until then `kill(pid, 0)` still finds the zombie.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive() && !is_zombie(helper) {
+            assert!(
+                Instant::now() < deadline,
+                "the agent's helper {helper} outlived the shutdown"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Whether `pid` is a zombie, read from `/proc` where there is one; other
+    /// Unixes fall back to waiting for the reaper.
+    fn is_zombie(pid: libc::pid_t) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|stat| {
+                // The state follows the parenthesised command name.
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next().map(str::to_owned))
+            })
+            .is_some_and(|state| state == "Z")
     }
 }
