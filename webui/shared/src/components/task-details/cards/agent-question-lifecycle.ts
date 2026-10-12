@@ -39,7 +39,12 @@ export class AgentQuestionLifecycle {
       event.type === 'session_resumed' ||
       (event.type === 'status' && isTerminalStatus(event.status))
     ) {
-      const key = JSON.stringify(event);
+      const key = JSON.stringify([
+        event.type,
+        this.timestampOrderKey(event)?.toString() ?? null,
+        event.type === 'agent_question' ? event.request : null,
+        event.type === 'status' ? event.status : null,
+      ]);
       if (this.events.has(key)) return false;
       this.events.set(key, event);
       return true;
@@ -55,7 +60,10 @@ export class AgentQuestionLifecycle {
     const events = [...this.events.values()].sort((a, b) => {
       const left = this.timestampOrderKey(a);
       const right = this.timestampOrderKey(b);
-      return left === null || right === null ? 0 : left < right ? -1 : left > right ? 1 : 0;
+      if (left === right) return 0;
+      if (left === null) return -1;
+      if (right === null) return 1;
+      return left < right ? -1 : 1;
     });
     const pending = new Set<string>();
     const resolved = new Set<string>();

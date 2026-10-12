@@ -9,6 +9,8 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { AgentQuestionLifecycle } from '@agent-harbor/webui-shared/components/task-details/cards/agent-question-lifecycle';
+import { sessionEventTimestampOrderKey } from '~/hooks/useActivityTimeline';
 import { AgentQuestionCard } from '@agent-harbor/webui-shared/components/task-details/cards/AgentQuestionCard';
 import { ActivityTimeline as SharedActivityTimeline } from '@agent-harbor/webui-shared/components/task-details/ActivityTimeline';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -60,6 +62,69 @@ describe('agent question resolution', () => {
     });
   }
 
+  it('deduplicates REST and SSE lifecycle copies by semantic identity', () => {
+    const lifecycle = new AgentQuestionLifecycle(sessionEventTimestampOrderKey);
+    expect(lifecycle.observe(question())).toBe(true);
+    const replay = JSON.parse(JSON.stringify({ extraTransportField: true, ...question() }));
+    expect(lifecycle.observe(replay)).toBe(false);
+  });
+
+  it('does not let an undated event scramble dated lifecycle ordering', async () => {
+    const undated = JSON.parse(JSON.stringify({ ...question('undated'), timestamp: undefined }));
+    const earlierResume = JSON.parse(JSON.stringify({ ...resumed, timestamp: 150 }));
+    render(() => (
+      <ActivityTimeline
+        sessionId="s"
+        initialEventsOwnerSessionId="s"
+        initialEvents={[question('later', 200), undated, earlierResume]}
+        onAnswerQuestion={vi.fn()}
+        subscribeToSessionEvents={() => () => {}}
+      />
+    ));
+    await screen.findByRole('radiogroup', { name: 'Choose later' });
+    expect(screen.getAllByTestId('agent-question-submit')).toHaveLength(1);
+  });
+
+  it('retires an existing card when authoritative status changes', async () => {
+    const [status, setStatus] = createSignal<SessionStatus>('running');
+    render(() => (
+      <ActivityTimeline
+        sessionId="s"
+        sessionStatus={status()}
+        initialEventsOwnerSessionId="s"
+        initialEvents={[question()]}
+        onAnswerQuestion={vi.fn()}
+        subscribeToSessionEvents={() => () => {}}
+      />
+    ));
+    await screen.findByRole('radiogroup', { name: 'Choose q1' });
+    setStatus('completed');
+    await waitFor(() => expect(screen.queryByRole('radio')).toBeNull());
+    expect(screen.queryByRole('article', { name: /Agent question pending/ })).toBeNull();
+  });
+
+  it('labels resolved options and reports the confirmed choice', () => {
+    render(() => (
+      <AgentQuestionCard
+        request="q"
+        prompt="Choose storage"
+        kind="single_choice"
+        timestamp="now"
+        answered
+        answer={{ optionIds: ['pg'] }}
+        options={[
+          { id: 'pg', label: 'Postgres' },
+          { id: 'sqlite', label: 'SQLite' },
+        ]}
+      />
+    ));
+    expect(screen.getByRole('list', { name: 'Choose storage' }).textContent).toContain(
+      'Postgres — Chosen',
+    );
+    expect(screen.getByText('AGENT QUESTION — RESOLVED')).toBeTruthy();
+    expect(screen.queryByText('⚠')).toBeNull();
+  });
+
   it('shared adapter retires a question on a live resume', async () => {
     let receive!: (event: SessionEvent) => void;
     render(() => (
@@ -75,8 +140,13 @@ describe('agent question resolution', () => {
       />
     ));
     await screen.findByTestId('agent-question-submit');
+    screen.getAllByRole('radio')[0]!.focus();
     receive(resumed);
     await waitFor(() => expect(screen.queryByTestId('agent-question-submit')).toBeNull());
+    await waitFor(() => expect(document.activeElement).not.toBe(document.body));
+    await waitFor(() =>
+      expect(screen.getByTestId('activity-timeline-announcer').textContent).toContain('resolved'),
+    );
   });
 
   it('same-timestamp resume does not retire the next question or reopen replayed history', async () => {
@@ -109,6 +179,10 @@ describe('agent question resolution', () => {
     expect(screen.queryByTestId('agent-question-submit')).toBeNull();
     expect(screen.queryByRole('radio')).toBeNull();
     expect(screen.getByText('Alpha')).toBeTruthy();
+    expect(screen.getByTestId('agent-question-blocked-banner').textContent).toContain(
+      'Agent is waiting for an answer',
+    );
+    expect(screen.getByRole('list', { name: 'Choose q1' })).toBeTruthy();
   });
 
   it('retires a hydrated question followed by a resume', async () => {
@@ -188,8 +262,8 @@ describe('agent question resolution', () => {
         }}
       />
     ));
-    receive(resumed);
-    setEvents([question()]);
+    receive(JSON.parse(JSON.stringify({ ...resumed, timestamp: 1_791_804_100_250 })));
+    setEvents([question('q1', 1_791_804_100_100)]);
     await screen.findByTestId('agent-question-card');
     expect(screen.queryByTestId('agent-question-submit')).toBeNull();
     setSessionId('other');

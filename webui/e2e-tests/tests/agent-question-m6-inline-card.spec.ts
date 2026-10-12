@@ -182,7 +182,9 @@ test.describe('AQA M6 — inline AGENT QUESTION card', () => {
           await expect(page.getByTestId('agent-question-blocked-banner')).toHaveCount(0);
           await expect(page.getByTestId('agent-question-answered')).toBeVisible();
         } else {
-          await expect(page.getByTestId('agent-question-blocked-banner')).toBeVisible();
+          await expect(page.getByTestId('agent-question-blocked-banner')).toHaveText(
+            'Agent is waiting for an answer',
+          );
         }
       } finally {
         await context.cleanup();

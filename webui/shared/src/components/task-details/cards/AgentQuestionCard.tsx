@@ -21,7 +21,15 @@
  * `specs/Agent-Question-Automation.md` §"Human Fallback".
  */
 
-import { createSignal, For, Show, type JSX } from 'solid-js';
+import {
+  createComputed,
+  createSignal,
+  createUniqueId,
+  onCleanup,
+  For,
+  Show,
+  type JSX,
+} from 'solid-js';
 
 import type {
   AgentQuestionAnswer,
@@ -49,11 +57,13 @@ export interface AgentQuestionCardProps {
   isDimmed?: boolean;
   /** Whether the question is resolved (answered, withdrawn, or session ended). */
   answered?: boolean;
+  /** Confirmed answer, when known (a focused radio is not evidence of an answer). */
+  answer?: AgentQuestionAnswer;
   /**
    * Called with the per-kind answer payload on submit. The host delivers it via
    * `ApiClient.answerQuestion`; the agent unblocks.
    */
-  onSubmit?: (answer: AgentQuestionAnswer) => void;
+  onSubmit?: (answer: AgentQuestionAnswer) => void | Promise<void>;
 }
 
 // =============================================================================
@@ -70,6 +80,30 @@ function optionKey(option: SessionAgentQuestionOption): string {
 // =============================================================================
 
 export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
+  const promptId = createUniqueId();
+  let card: HTMLDivElement | undefined;
+  // Keep keyboard position when controls disappear, including when the timeline
+  // replaces the entire card object during lifecycle reconciliation.
+  createComputed(() => {
+    if (props.answered && card?.contains(document.activeElement)) card.focus();
+  });
+  onCleanup(() => {
+    if (!card?.contains(document.activeElement)) return;
+    const request = props.request;
+    queueMicrotask(() => {
+      const replacement = [
+        ...document.querySelectorAll<HTMLElement>('[data-question-request]'),
+      ].find(element => element.dataset['questionRequest'] === request);
+      replacement?.focus();
+    });
+  });
+  const [submittedAnswer, setSubmittedAnswer] = createSignal<AgentQuestionAnswer>();
+  const chosen = (option: SessionAgentQuestionOption) => {
+    const answer = props.answer ?? submittedAnswer();
+    return answer && 'optionIds' in answer && answer.optionIds.includes(optionKey(option));
+  };
+  const [submitError, setSubmitError] = createSignal<string | null>(null);
+  const [submitting, setSubmitting] = createSignal(false);
   const [text, setText] = createSignal('');
   const [single, setSingle] = createSignal<string | undefined>(undefined);
   const [multi, setMulti] = createSignal<Set<string>>(new Set());
@@ -78,7 +112,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
   const isChoice = () => props.kind === 'single_choice' || props.kind === 'multi_choice';
 
   const canSubmit = (): boolean => {
-    if (props.answered || !props.onSubmit) return false;
+    if (props.answered || !props.onSubmit || submitting()) return false;
     switch (props.kind) {
       case 'free_form':
         return text().trim().length > 0;
@@ -91,9 +125,18 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
     }
   };
 
-  const submit = (answer: AgentQuestionAnswer) => {
-    if (props.answered || !props.onSubmit) return;
-    props.onSubmit?.(answer);
+  const submit = async (answer: AgentQuestionAnswer) => {
+    if (props.answered || !props.onSubmit || submitting()) return;
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      await props.onSubmit(answer);
+      setSubmittedAnswer(answer);
+    } catch (error) {
+      setSubmitError(error instanceof Error ? error.message : 'Failed to submit answer');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   const handleTextSubmit = () => {
@@ -127,13 +170,20 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
 
   return (
     <ActivityCard
-      type="agent-question"
-      title="AGENT QUESTION"
+      type={props.answered ? 'completed' : 'agent-question'}
+      title={props.answered ? 'AGENT QUESTION — RESOLVED' : 'AGENT QUESTION — PENDING'}
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
       onCopy={handleCopy}
     >
-      <div data-testid="agent-question-card" data-question-kind={props.kind}>
+      <div
+        ref={card}
+        tabIndex={-1}
+        aria-labelledby={promptId}
+        data-question-request={props.request}
+        data-testid="agent-question-card"
+        data-question-kind={props.kind}
+      >
         <Show when={!props.answered}>
           {/* Blocked banner — the agent is STOPPED (distinct from async feedback) */}
           <div
@@ -149,9 +199,14 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
           </div>
         </Show>
 
+        <Show when={submitError()}>
+          <p role="alert">{submitError()}</p>
+        </Show>
+
         {/* Prompt */}
         <div
-          class="px-4 py-3 rounded-lg mb-3 bg-amber-950/20 border border-amber-500/20"
+          id={promptId}
+          class={`px-4 py-3 rounded-lg mb-3 border ${props.answered ? 'bg-green-950/20 border-green-800/30' : 'bg-amber-950/20 border-amber-500/20'}`}
           data-testid="agent-question-prompt"
         >
           <p class="text-sm text-primary whitespace-pre-wrap break-words">{props.prompt}</p>
@@ -170,8 +225,15 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
         </Show>
 
         <Show when={props.answered || !props.onSubmit}>
-          <ul class="space-y-2 mb-3 text-sm text-secondary">
-            <For each={options()}>{option => <li>{option.label}</li>}</For>
+          <ul aria-labelledby={promptId} class="space-y-2 mb-3 text-sm text-secondary">
+            <For each={options()}>
+              {option => (
+                <li>
+                  {option.label}
+                  {chosen(option) ? ' — Chosen' : ''}
+                </li>
+              )}
+            </For>
           </ul>
         </Show>
 
@@ -183,6 +245,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
               class="space-y-2 mb-3"
               data-testid="agent-question-single-choice"
               role="radiogroup"
+              aria-labelledby={promptId}
             >
               <For each={options()}>
                 {option => {
@@ -287,6 +350,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
           <Show when={props.kind === 'free_form'}>
             <div class="mb-1" data-testid="agent-question-free-form">
               <textarea
+                aria-labelledby={promptId}
                 class="w-full px-3 py-2 rounded-lg text-sm bg-surface-hover border border-bdr text-primary placeholder-muted focus:border-amber-500/50 focus:ring-1 focus:ring-amber-500/30 focus:outline-none resize-y min-h-[60px] font-sans"
                 placeholder="Type your answer..."
                 value={text()}
@@ -341,7 +405,7 @@ export function AgentQuestionCard(props: AgentQuestionCardProps): JSX.Element {
 
 function SubmitButton(props: {
   disabled: boolean;
-  onClick: () => void;
+  onClick: () => void | Promise<void>;
   testid: string;
 }): JSX.Element {
   return (

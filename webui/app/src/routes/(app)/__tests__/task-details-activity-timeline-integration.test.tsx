@@ -7,7 +7,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
+import { cleanup, fireEvent, render, screen, waitFor } from '@solidjs/testing-library';
 import type { JSX } from 'solid-js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -28,6 +28,7 @@ const apiClientMock = vi.hoisted(() => ({
   getSemanticSearchStatus: vi.fn(),
   stopSession: vi.fn(),
   promptSession: vi.fn(),
+  answerQuestion: vi.fn(),
   exportConversationDocument: vi.fn(),
   subscribeToSessionEvents: vi.fn(),
 }));
@@ -72,6 +73,15 @@ vi.mock('../../../lib/api.js', () => ({
     apiError?: { detail?: string };
   },
   apiClient: apiClientMock,
+}));
+
+// Isolate each test's API stream; the production manager intentionally caches
+// recent SSE events across route remounts, which would leak between test cases.
+vi.mock('../../../lib/sse-manager.js', () => ({
+  subscribeToSession: (id: string, callback: (event: unknown) => void) => {
+    const subscription = apiClientMock.subscribeToSessionEvents(id, callback);
+    return () => subscription.close();
+  },
 }));
 
 vi.mock('../../../hooks/useModifiedFiles', () => ({
@@ -413,5 +423,40 @@ describe('TaskDetails durable activity timeline integration', () => {
     });
 
     expect(screen.queryByTestId('milestone-detail'), `log: ${logPath}`).toBeNull();
+  });
+  it('answers a live question through the owner route', async () => {
+    const logPath = writeTestLog(
+      'owner-question-answer',
+      'Real route, timeline and card; API and unrelated panels substituted.',
+    );
+    apiClientMock.answerQuestion.mockRejectedValueOnce(new Error('Answer delivery failed'));
+    render(() => <TaskDetailsPage />);
+    await waitFor(() => expect(apiClientMock.subscribeToSessionEvents).toHaveBeenCalled());
+    const calls = apiClientMock.subscribeToSessionEvents.mock.calls;
+    const receive = (event: unknown) => {
+      for (const [, callback] of calls) callback(event);
+    };
+    receive({
+      type: 'agent_question',
+      request: 'q-owner',
+      kind: 'single_choice',
+      prompt: 'Choose storage',
+      options: [{ id: 'pg', label: 'Postgres' }],
+      timestamp: 1783293432000,
+    });
+    const radio = await screen.findByRole('radio', { name: 'Postgres' });
+    fireEvent.click(radio);
+    fireEvent.click(screen.getByTestId('agent-question-submit'));
+    await screen.findByText('Answer delivery failed');
+    fireEvent.click(screen.getByTestId('agent-question-submit'));
+    await waitFor(() =>
+      expect(apiClientMock.answerQuestion, `log: ${logPath}`).toHaveBeenCalledWith(
+        'implementation-session',
+        'q-owner',
+        { optionIds: ['pg'] },
+      ),
+    );
+    await screen.findByText('Postgres — Chosen');
+    expect(apiClientMock.answerQuestion).toHaveBeenCalledTimes(2);
   });
 });
