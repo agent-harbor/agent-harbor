@@ -513,10 +513,40 @@ pub struct CommonAgentFlags {
     pub mcp: McpConvenienceFlags,
 }
 
+/// Whether this process has a terminal the session viewer could draw on.
+///
+/// Never in a detached child: it is spawned under `setsid` with null stdio
+/// (`crate::detach`), so it has no controlling terminal by construction.
+/// Otherwise a terminal on stdin, or failing that an openable `/dev/tty` —
+/// the one the viewer falls back to — which also covers a foreground launch
+/// from cron or a service.
+pub(crate) fn viewer_terminal_available() -> bool {
+    if crate::detach::this_process_is_a_detached_child() {
+        return false;
+    }
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        std::io::IsTerminal::is_terminal(&std::io::stdout())
+    }
+}
+
 impl CommonAgentFlags {
     /// Whether direct-launcher recording should avoid the interactive viewer.
-    pub(crate) fn recording_headless(&self) -> bool {
-        self.no_viewer || self.non_interactive
+    ///
+    /// `has_terminal` is whether this process has a terminal the viewer could
+    /// draw on (see [`viewer_terminal_available`]). Without one the viewer is
+    /// not a presentation choice but a crash — `setup_terminal` fails with
+    /// `ENXIO` — so the launch falls back to the headless recorder: the
+    /// recording is the work, the viewer only shows it.
+    pub(crate) fn recording_headless(&self, has_terminal: bool) -> bool {
+        self.no_viewer || self.non_interactive || !has_terminal
     }
 
     /// Build the per-invocation Outbound Secret Shielding override from the
@@ -2549,7 +2579,7 @@ mod tests {
         flags.non_interactive = true;
 
         assert!(
-            flags.recording_headless(),
+            flags.recording_headless(true),
             "--non-interactive direct launchers must not require a terminal viewer"
         );
     }
@@ -2560,7 +2590,7 @@ mod tests {
         flags.no_viewer = true;
 
         assert!(
-            flags.recording_headless(),
+            flags.recording_headless(true),
             "--no-viewer should keep recording headless"
         );
     }
@@ -2570,8 +2600,18 @@ mod tests {
         let flags = default_flags();
 
         assert!(
-            !flags.recording_headless(),
+            !flags.recording_headless(true),
             "interactive launcher recording should keep the viewer by default"
+        );
+    }
+
+    #[test]
+    fn interactive_recording_without_a_terminal_is_headless() {
+        let flags = default_flags();
+
+        assert!(
+            flags.recording_headless(false),
+            "with no terminal to draw on (a detached child, cron) the viewer must fall back to headless"
         );
     }
 

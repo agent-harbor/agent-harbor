@@ -2035,7 +2035,9 @@ impl AgentLaunch {
         let agent = self.agent;
         // Check recording flags before consuming self
         let should_record = !self.common.no_record;
-        let headless = self.common.recording_headless();
+        let headless = self
+            .common
+            .recording_headless(crate::common_agent_flags::viewer_terminal_available());
         let prompt = self.resolve_prompt()?;
 
         if should_record {
