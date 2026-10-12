@@ -39,8 +39,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ah_access_pointd::inventory_snapshot;
-use ah_cli::agent::access_point::{ExecutorRegistry, gateway_node_id, handle_executor_connection};
+use ah_cli::agent::access_point::{
+    ExecutorConnectionContext, ExecutorRegistry, gateway_node_id, handle_executor_connection,
+};
 use ah_cli::agent::command_dispatch_worker;
 use ah_cli::server::pull_rpc_dispatcher::{
     ExecuteAgentRequest, ExecutorEpochFence, LocalServices, serve_connection_fenced,
@@ -84,7 +85,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName as RustlsDn, Error as RustlsError};
 use sqlx::Row as _;
 use sqlx::any::{AnyPoolOptions, install_default_drivers};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -345,35 +346,29 @@ impl Gateway {
         let router = Arc::new(StaticExecutorRouter::new());
         let outcomes = Arc::new(Mutex::new(Vec::new()));
         let finished = Arc::new(AtomicU32::new(0));
-        let inventory = Arc::new(RwLock::new(inventory_snapshot("lease-test", &Vec::new())));
         let accept_task = {
-            let (registry, presence, router) = (registry.clone(), presence.clone(), router.clone());
+            // As in production `run_fleet_service`: one gateway-wide context,
+            // cloned into every accepted connection.
+            let connection_context = ExecutorConnectionContext {
+                registry: registry.clone(),
+                presence: Some(presence.clone()),
+                expected_tenant_id: local_tenant.to_string(),
+                database: Some(database),
+                executor_router: Some(router.clone()),
+                // This test is about gateway lease ownership, not placement,
+                // so it registers no assignable host.
+                host_registry: None,
+            };
             let (outcomes, finished) = (outcomes.clone(), finished.clone());
-            let local_tenant = local_tenant.to_string();
             tokio::spawn(async move {
                 while let Some(incoming) = endpoint.accept().await {
                     let Ok(connection) = incoming.await else {
                         continue;
                     };
-                    let (registry, presence, router) =
-                        (registry.clone(), presence.clone(), router.clone());
+                    let context = connection_context.clone();
                     let (outcomes, finished) = (outcomes.clone(), finished.clone());
-                    let (inventory, database, local_tenant) =
-                        (inventory.clone(), database.clone(), local_tenant.clone());
                     tokio::spawn(async move {
-                        let outcome = handle_executor_connection(
-                            connection,
-                            registry,
-                            Some(presence),
-                            inventory,
-                            &local_tenant,
-                            Some(database),
-                            Some(router),
-                            // This test is about gateway lease ownership, not
-                            // placement, so it registers no assignable host.
-                            None,
-                        )
-                        .await;
+                        let outcome = handle_executor_connection(connection, context).await;
                         outcomes.lock().await.push(match outcome {
                             Ok(()) => "ok".to_string(),
                             Err(error) => format!("refused: {error:#}"),

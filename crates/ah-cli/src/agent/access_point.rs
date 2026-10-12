@@ -2601,15 +2601,20 @@ impl AccessPointArgs {
             );
         }
 
+        // Every accepted connection is served against the same gateway-wide
+        // registries and store; each task gets its own clone of the handles.
+        let connection_context = ExecutorConnectionContext {
+            registry: executor_registry,
+            presence: Some(executor_presence),
+            expected_tenant_id: org_id,
+            database,
+            executor_router,
+            host_registry,
+        };
+
         // Accept incoming QUIC connections in a loop
         while let Some(connecting) = endpoint.accept().await {
-            let registry = executor_registry.clone();
-            let presence = executor_presence.clone();
-            let inventory = fleet_inventory.clone();
-            let expected_tenant_id = org_id.clone();
-            let db_for_conn = database.clone();
-            let router_for_conn = executor_router.clone();
-            let hosts_for_conn = host_registry.clone();
+            let context = connection_context.clone();
 
             tokio::spawn(async move {
                 match connecting.await {
@@ -2620,18 +2625,7 @@ impl AccessPointArgs {
                             "Accepted fleet executor connection"
                         );
 
-                        if let Err(err) = handle_executor_connection(
-                            connection,
-                            registry,
-                            Some(presence),
-                            inventory,
-                            &expected_tenant_id,
-                            db_for_conn,
-                            router_for_conn,
-                            hosts_for_conn,
-                        )
-                        .await
-                        {
+                        if let Err(err) = handle_executor_connection(connection, context).await {
                             warn!(
                                 remote = %remote_addr,
                                 error = %err,
@@ -3798,6 +3792,41 @@ async fn authoritative_executor_tenant(
     Ok(row.tenant)
 }
 
+/// The gateway-wide state every executor connection is served against.
+///
+/// One value is built per fleet listener and cloned into each accepted
+/// connection's task: every field is a cheap handle onto state shared by all
+/// connections of the gateway (and, for the optional registries, with the REST
+/// stack), so a connection registering itself in one of them is visible to
+/// every other reader of that same instance.
+#[derive(Clone)]
+pub struct ExecutorConnectionContext {
+    /// The executor registry a connected executor is added to and removed
+    /// from on disconnect.
+    pub registry: ExecutorRegistry,
+    /// The REST stack's executor presence registry, fed by the connection's
+    /// heartbeats. `None` for callers that run no presence alerting.
+    pub presence: Option<Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>>,
+    /// The org_id this gateway serves; a `Hello` for any other tenant is
+    /// refused.
+    pub expected_tenant_id: String,
+    /// The durable store (SVID issuance rows, gateway ownership claims,
+    /// feature inventory). `None` for database-less local modes.
+    pub database: Option<Arc<Database>>,
+    /// SC22 D1: optional static-route registry. When set, this is the
+    /// same `StaticExecutorRouter` instance the REST stack consults to
+    /// decide between local AgentHarborFS dispatch and executor pull-RPC
+    /// dispatch; on disconnect we drop every route that targeted this
+    /// executor so the next dispatch attempt routes-fresh through the
+    /// launch endpoint instead of pulling against a torn-down QUIC
+    /// connection.
+    pub executor_router: Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
+    /// The fleet-assignment host registry. A connected executor holding its
+    /// gateway is a machine a task can be placed on, and assignment reads this
+    /// registry and nothing else. `None` for callers with no REST stack.
+    pub host_registry: Option<Arc<ah_rest_server::fleet_assignment::DynamicHostRegistry>>,
+}
+
 /// Handle a single executor QUIC connection.
 ///
 /// This function implements the executor enrollment protocol:
@@ -3810,9 +3839,8 @@ async fn authoritative_executor_tenant(
 /// # Arguments
 ///
 /// * `connection` - The established QUIC connection
-/// * `registry` - The executor registry to add the executor to
-/// * `inventory` - The fleet inventory (for reference)
-/// * `expected_tenant_id` - The org_id to validate against
+/// * `context` - The gateway-wide registries, store and tenant the
+///   connection is served against (see [`ExecutorConnectionContext`])
 ///
 /// # Security
 ///
@@ -3822,33 +3850,19 @@ async fn authoritative_executor_tenant(
 /// unless it matches the cert-derived `vm_id`, defeating cross-executor
 /// impersonation (a holder of any valid SVID claiming a victim's
 /// executor_id). The tenant is validated as an additional guard.
-// Eight parameters, one over clippy's threshold. The eighth is the
-// fleet-assignment host registry, which has to be the same instance the REST
-// stack reads or a connected executor registers where nothing looks — the
-// defect this function now closes. Bundling the four optional REST handles
-// into a struct would be the tidier shape and is worth doing, but not in the
-// change that makes placement work.
-#[allow(clippy::too_many_arguments)]
 pub async fn handle_executor_connection(
     connection: quinn::Connection,
-    registry: ExecutorRegistry,
-    presence: Option<Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>>,
-    _inventory: Arc<RwLock<FleetInventory>>,
-    expected_tenant_id: &str,
-    database: Option<Arc<Database>>,
-    // SC22 D1: optional static-route registry. When set, this is the
-    // same `StaticExecutorRouter` instance the REST stack consults to
-    // decide between local AgentHarborFS dispatch and executor pull-RPC
-    // dispatch; on disconnect we drop every route that targeted this
-    // executor so the next dispatch attempt routes-fresh through the
-    // launch endpoint instead of pulling against a torn-down QUIC
-    // connection.
-    executor_router: Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
-    // The fleet-assignment host registry. A connected executor holding its
-    // gateway is a machine a task can be placed on, and assignment reads this
-    // registry and nothing else. `None` for callers with no REST stack.
-    host_registry: Option<Arc<ah_rest_server::fleet_assignment::DynamicHostRegistry>>,
+    context: ExecutorConnectionContext,
 ) -> Result<()> {
+    let ExecutorConnectionContext {
+        registry,
+        presence,
+        expected_tenant_id,
+        database,
+        executor_router,
+        host_registry,
+    } = context;
+    let expected_tenant_id = expected_tenant_id.as_str();
     let remote_addr = connection.remote_address();
 
     // Accept the first bidirectional stream (control stream)
