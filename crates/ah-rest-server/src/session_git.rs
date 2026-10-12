@@ -61,13 +61,31 @@ pub(crate) enum IncompleteInspection {
 
 type LiveCapture = std::sync::Mutex<Option<(std::time::Instant, Diff)>>;
 
+// Even short host-only cache critical sections use the same bounded wait as
+// a session capture. No cache holder can leave another request waiting forever.
+fn cache_lock<T>(cache: &std::sync::Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match cache.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => {
+                anyhow::bail!("inspection cache poisoned")
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "inspection cache wait timed out"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+}
+
 fn live_capture(workspace: &Path, session_id: &str) -> Result<std::sync::Arc<LiveCapture>> {
     type Cache = std::collections::HashMap<(PathBuf, String), std::sync::Arc<LiveCapture>>;
     static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
-    let mut cache = CACHE
-        .get_or_init(Default::default)
-        .lock()
-        .map_err(|_| anyhow::anyhow!("capture cache poisoned"))?;
+    let mut cache = cache_lock(CACHE.get_or_init(Default::default))?;
     // In-flight callers retain their slot even before they acquire its lock.
     // Never wait on a session lock while holding the process-wide map lock.
     cache.retain(|_, entry| {
@@ -586,8 +604,7 @@ impl Inspection {
         let repository = &self.repositories[index];
         let repo = repo_path(&self.workspace, &repository.path)?;
         let cached = {
-            let mut caches =
-                stat_caches().lock().map_err(|_| anyhow::anyhow!("stat cache poisoned"))?;
+            let mut caches = cache_lock(stat_caches())?;
             caches.retain(|_, (time, _)| time.elapsed() < std::time::Duration::from_secs(60));
             caches.remove(&repo).map(|(_, entries)| entries).unwrap_or_default()
         };
@@ -846,8 +863,7 @@ impl Inspection {
         HASHED_FILES.with(|count| count.set(pending.len()));
         run(&["update-index", "-z", "--index-info"], &entries)?;
         let tree = run(&["write-tree"], &[])?.trim().to_owned();
-        let mut caches =
-            stat_caches().lock().map_err(|_| anyhow::anyhow!("stat cache poisoned"))?;
+        let mut caches = cache_lock(stat_caches())?;
         if caches.len() >= 8 {
             caches.clear();
         }
@@ -865,22 +881,7 @@ impl Inspection {
             // Only the short lookup holds the process-wide map lock. Git work
             // and cache refresh serialize solely with this session's requests.
             let entry = live_capture(&self.workspace, &self.session_id)?;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            let mut cached = loop {
-                match entry.try_lock() {
-                    Ok(guard) => break guard,
-                    Err(std::sync::TryLockError::Poisoned(_)) => {
-                        anyhow::bail!("capture cache poisoned")
-                    }
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        ensure!(
-                            std::time::Instant::now() < deadline,
-                            "capture wait timed out"
-                        );
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
-            };
+            let mut cached = cache_lock(entry.as_ref())?;
             if let Some((time, diff)) = cached.as_ref() {
                 if time.elapsed() < std::time::Duration::from_secs(2) {
                     return Ok(diff.clone());

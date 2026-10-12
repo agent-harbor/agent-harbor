@@ -669,7 +669,8 @@ on the session row in Agent Harbor's database. The CLI recorder and REST server
 use the same session store. Nothing the host trusts for inspection may live where
 the agent can write, including the workspace and its `.git` directories.
 Publication uses conditional database updates with bounded waits; capture runs
-outside transactions on the blocking pool. No inspection locks or manifests are
+outside transactions on the blocking pool. Host cache acquisition and Git child
+waits also have deadlines. No inspection locks or manifests are
 created in the workspace. Obsolete `.ah/session-git` artifacts are removed without
 reading or locking them; they are never imported as trusted endpoints.
 
