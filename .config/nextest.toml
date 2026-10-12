@@ -1706,6 +1706,18 @@ test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 6, grace-period = "20s" }
 
 [[profile.default.overrides]]
+# EP10: `agent_fork` drives real Claude Code, Codex (CLI and app-server),
+# goose and claude-code-acp binaries through the LLM API Proxy: a parent of two
+# turns, then one or more forks of it, per agent and mechanism. The prefix
+# matrix alone runs about a dozen headless agent processes, and the busy-parent
+# cells hold scripted responses for seconds by design (`responseDelayMs`), so
+# the binary needs well beyond the default 60s. Serialized under
+# acp-spawn-heavy so the proxy/agent forks do not flood the host.
+filter = 'package(acp-client-runs-scenario) & binary(agent_fork)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
+
+[[profile.default.overrides]]
 # EG2b flagship: `egress_request_domain_e2e` drives the REAL `ah <agent>` binary
 # end-to-end through the LLM API Proxy for the dynamic domain-access (egress
 # broker) feature. It launches real agents multiple times per test (the

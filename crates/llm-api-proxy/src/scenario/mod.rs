@@ -1566,6 +1566,25 @@ impl ScenarioPlayer {
         None
     }
 
+    /// The delay the request's role declares with `responseDelayMs`, if any.
+    ///
+    /// Resolved after [`Self::play_request`] so the role the request was
+    /// actually served under (including a role cached for its client identity)
+    /// is the one consulted. The transport sleeps for it without the player
+    /// lock, so a delayed role never stalls another role's playback; that is the
+    /// whole point of the field, which exists to make two concurrent
+    /// conversations of one agent overlap for an observable interval.
+    pub fn response_delay_for_request(
+        &self,
+        request: &ProxyRequest,
+    ) -> Option<std::time::Duration> {
+        let (_, _, role_config) = self.role_config_for_request(request)?;
+        role_config
+            .response_delay_ms
+            .filter(|ms| *ms > 0)
+            .map(std::time::Duration::from_millis)
+    }
+
     /// Return the role-terminal gate selected by a parent tool-result ID.
     /// The transport awaits this without the player write lock so the child can
     /// advance its independent scenario cursor regardless of arrival order.
@@ -9131,6 +9150,50 @@ timeline: []
         let selected = selected.expect("latest matching spawn result must select a gate");
         assert_eq!(selected.role_name, "z_latest_child");
         assert_eq!(selected.trigger_tool_use_id, "latest-spawn");
+    }
+
+    /// `responseDelayMs` is read off the role the request is served under, and
+    /// only off that role: a request routed to an undelayed role gets no delay.
+    #[test]
+    fn response_delay_is_read_from_the_requests_role() {
+        let mut log = TestLog::new("response_delay_is_read_from_the_requests_role");
+        let scenario = parse_scenario(
+            r#"
+name: role_response_delay
+server:
+  roles:
+    main_agent:
+      matchApiKey: true
+    slow_fork:
+      promptContains: "FORK-QUESTION"
+      responseDelayMs: 1500
+timeline: []
+"#,
+        );
+        let mut player = make_player();
+        player.scenarios.push(ScenarioRecord {
+            scenario,
+            path: PathBuf::from("role-response-delay.yaml"),
+        });
+        let request_with = |text: &str| ProxyRequest {
+            client_format: ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [{"role": "user", "content": text}]
+            }),
+            headers: HashMap::from([(
+                "authorization".to_string(),
+                "Bearer test-key-main_agent".to_string(),
+            )]),
+            request_id: format!("delay-{text}"),
+            streaming: false,
+        };
+        let fork = player.response_delay_for_request(&request_with("FORK-QUESTION-1: why?"));
+        let parent = player.response_delay_for_request(&request_with("PARENT-TURN-1"));
+        writeln!(log.file, "fork={fork:?} parent={parent:?}").expect("write delay diagnostics");
+        log.file.flush().expect("flush delay diagnostics");
+        assert_eq!(fork, Some(std::time::Duration::from_millis(1500)));
+        assert_eq!(parent, None);
     }
 
     #[test]

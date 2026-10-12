@@ -80,17 +80,75 @@ Sources: <https://ai.google.dev/gemini-api/docs/caching>,
 | opencode    | Breakpoints on system, last tool, last two messages; always 5 minutes (vendored Go version)                                                                                                                                                                                                          | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | `third-party/opencode/internal/llm/provider/anthropic.go:60-193`                                                                                                                                                                                                                                                                                                                                                                                   |
 | cline       | One breakpoint on the last user text part; always 5 minutes                                                                                                                                                                                                                                          | —                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | `third-party/cline/sdk/packages/llms/src/providers/ai-sdk.ts:401-425`                                                                                                                                                                                                                                                                                                                                                                              |
 
-**Only an ephemeral Codex fork keeps the parent's cache key.** A fork gets a new
-thread ID, which changes the ID of its instruction item. Since Codex `bc5957eac9`
-(2026-09-11, "Preserve parent cache affinity for ephemeral forks") an
-**ephemeral** fork of a root session sends the parent's session ID as its
-`prompt_cache_key` (`fork_cache_key` in `core/src/session/session.rs`); a
-non-ephemeral fork sends its own and is expected to start cold. `codex exec fork
---ephemeral` and the app-server's `thread/fork` with `ephemeral: true` both take
-the ephemeral path. The app-server's `experimentalPredictionMode` also inherits
-the loaded parent's effective configuration, tools and history "to maximize
-prompt-cache reuse". Whether the changed instruction item still breaks the prefix
-is to be established by test.
+**From Codex 0.155, only an ephemeral fork keeps the parent's cache key.** A fork
+gets a new thread ID. Since Codex `bc5957eac9`
+(2026-09-11, "Preserve parent cache affinity for ephemeral forks", first released
+in 0.155.0-alpha.4) an **ephemeral** fork of a root session sends the parent's
+session ID as its `prompt_cache_key` (`fork_cache_key` in
+`core/src/session/session.rs`); a non-ephemeral fork sends its own and is expected
+to start cold. `codex exec fork --ephemeral` and the app-server's `thread/fork`
+with `ephemeral: true` both take the ephemeral path. The app-server's
+`experimentalPredictionMode` also inherits the loaded parent's effective
+configuration, tools and history "to maximize prompt-cache reuse". Codex 0.154.0,
+the version the dev shell pins, predates both: every fork there sends its own
+thread ID as `prompt_cache_key`, and `thread/fork` has no
+`experimentalPredictionMode` field. The fork's new thread ID does **not** break
+the prefix, although the table above derives the instruction item's ID from it: a
+durable fork's input reproduces the parent's byte for byte (the measured matrix
+below).
+
+## Measured Fork Matrix
+
+Measured 2026-10-11 by `e2e_agent_fork_reproduces_parent_prefix`
+(`tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs`), real agent
+binaries against the scenario LLM mock. Each row compares the fork's first request
+with the parent's last request — tools, then system instructions, then each
+conversation item, canonically serialized, Anthropic `cache_control` markers
+excluded — and then checks that the parent's last answer and the question follow.
+The test asserts every row as recorded here — the prefix result and whether the
+fork sends its own `prompt_cache_key` — and fails when an agent's version no longer
+matches its row.
+
+| Agent           | Version | Mechanism                                                | Prefix   | First divergence | `prompt_cache_key` |
+| --------------- | ------- | -------------------------------------------------------- | -------- | ---------------- | ------------------ |
+| Claude Code     | 2.1.272 | `--resume <id> --fork-session` (process)                 | match    | —                | none sent          |
+| Claude Code     | 2.1.272 | session-file reconstruction                              | diverges | `messages[0]`    | none sent          |
+| Codex           | 0.154.0 | `codex exec fork --ephemeral` (process)                  | diverges | `tools`          | fork's own         |
+| Codex           | 0.154.0 | `codex exec fork` (process)                              | match    | —                | fork's own         |
+| Codex           | 0.154.0 | app-server `thread/fork`, `ephemeral: true` (in process) | diverges | `tools`          | fork's own         |
+| Codex           | 0.154.0 | app-server `thread/fork` (in process)                    | match    | —                | fork's own         |
+| goose           | 1.50.1  | ACP `session/fork` (in process; served, not advertised)  | match    | —                | none sent          |
+| claude-code-acp | 0.52.0  | ACP `session/fork` (in process; advertised)              | match    | —                | none sent          |
+
+What the rows show:
+
+- **An ephemeral Codex thread has fewer tools.** The goal tools (`get_goal` and its
+  siblings) are offered only to persisted threads ("ephemeral thread does not
+  support goals", `app-server/src/request_processors/thread_goal_processor.rs`), so an ephemeral fork's `tools`
+  array ends early and the whole prefix misses. A durable fork reproduces the
+  prefix but, on every version, sends its own cache key; an ephemeral fork gets the
+  parent's key only from 0.155. So **no Codex fork is cache-eligible on the pinned
+  0.154.0**, and from 0.155 an ephemeral fork has the key without the prefix
+  unless 0.155 also offers it the goal tools — for the matrix to re-measure when
+  the pin moves. `select_fork_mechanism` keeps choosing the ephemeral fork
+  (`codex exec fork --ephemeral`, or `thread/fork` with `ephemeral: true`): with
+  neither form cache-eligible on 0.154.0 it is the one that persists nothing, and
+  it is the only form that can become eligible.
+- **Reconstruction loses Claude Code's attachments.** Claude Code records the
+  environment `<system-reminder>` blocks of the first message (working directory,
+  platform, model, date) as transcript attachments and replays them on resume. A
+  reconstructed session file carries the user's words only, so the first message
+  differs and the fork writes the whole prefix again. Reconstruction remains the
+  fallback for agents without a native fork (codex-acp 0.13.0 answers
+  `session/fork` with "Method not found").
+- **Claude Code's fork leaves nothing behind.** `--no-session-persistence` on the
+  fork does not change its prefix (measured on 2.1.272), so the process fork writes
+  no transcript. A parent with a turn in flight is forked at its latest completed
+  turn with `--resume-session-at <entry uuid>`.
+- **Pin the model.** A Claude Code resume or fork without `--model` (or
+  `ANTHROPIC_MODEL`) adopts the model recorded in the transcript's replies; against
+  the mock that is the mock's reply model, which changes the request. A pinned model
+  is part of what a persistent agent pins anyway (item 6 below).
 
 ## What Breaks Prefix Identity
 
@@ -113,8 +171,10 @@ Between a session and a fork or rebuild launched later:
 Persistent agents and forks therefore run in a fixed directory without Git state,
 under a pinned agent version, model, tool configuration and credential account
 ([Persistent Agents](../Persistent-Agents.md#bounding-a-materialized-agent-edits-and-rebuilds)).
-Items 3 and 8 are open questions for the fork tests: whether a resumed or forked
-session re-emits the date, and whether Codex can be forked warm.
+Item 8 is settled for Codex 0.154.0 by the measured matrix above: the fork's new
+thread ID does not change the request prefix, but no fork keeps the parent's cache
+key on that version. Item 3 (whether a fork taken on a later day re-emits the
+date) is not exercised by the fork tests, which run within one day.
 
 ## Keeping This Current
 

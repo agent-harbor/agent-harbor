@@ -17,14 +17,26 @@
 //! let config = AgentInitConfig::new()
 //!     .protocol_version(1)
 //!     .client_capabilities(json!({
-//!         "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
-//!         "mcpCapabilities": {"http": false, "sse": false},
-//!         "loadSession": false
+//!         "fs": {"readTextFile": true, "writeTextFile": true},
+//!         "terminal": true
 //!     }));
 //!
 //! let result = spawn_and_initialize(&command, &config).await?;
-//! // Use result.stdin_writer, result.stdout_reader, result.child
+//! // Use result.stdin_writer, result.stdout_reader, result.child, and read
+//! // what the agent supports from result.agent_capabilities.
 //! ```
+//!
+//! # Client capabilities versus agent capabilities
+//!
+//! ACP splits capabilities by who has them
+//! (<https://agentclientprotocol.com/protocol/initialization>). The client
+//! advertises only what *it* serves to the agent: `fs` and `terminal` (plus
+//! `_meta`). `loadSession`, `promptCapabilities`, `mcpCapabilities` and
+//! `sessionCapabilities` are **agent** capabilities; the agent returns them in
+//! the `initialize` response's `agentCapabilities`, and
+//! [`AcpAgentCapabilities`] is where this crate reads them. Sending them inside
+//! `clientCapabilities` controls nothing (the schema ignores unknown fields), so
+//! the builders here never do.
 
 use anyhow::{Context, Result};
 use futures::StreamExt;
@@ -43,18 +55,21 @@ use ah_domain_types::AcpLaunchCommand;
 /// ```rust,ignore
 /// let config = AgentInitConfig::new()
 ///     .protocol_version(1)
-///     .client_capabilities(json!({"loadSession": false}));
+///     .client_capabilities(json!({"terminal": true}));
 /// ```
 #[derive(Debug, Clone)]
 pub struct AgentInitConfig {
     /// Protocol version to use (typically 1)
     pub protocol_version: u32,
 
-    /// Client capabilities object (JSON)
-    /// This should contain fields like:
-    /// - `promptCapabilities`: capabilities for prompt handling
-    /// - `mcpCapabilities`: MCP protocol capabilities
-    /// - `loadSession`: whether session loading is supported
+    /// Client capabilities object (JSON).
+    ///
+    /// Only the capabilities the **client** serves belong here: `fs`
+    /// (`readTextFile` / `writeTextFile`), `terminal` and `_meta`
+    /// (`ClientCapabilities` in the ACP schema). `loadSession`,
+    /// `promptCapabilities`, `mcpCapabilities` and `sessionCapabilities` are
+    /// agent capabilities: read them from
+    /// [`AgentInitResult::agent_capabilities`] instead of sending them.
     pub client_capabilities: Value,
 
     /// Optional request ID for the initialize request (defaults to 99999)
@@ -82,16 +97,13 @@ impl AgentInitConfig {
     ///
     /// Default configuration:
     /// - Protocol version: 1
-    /// - Client capabilities: basic ACP capabilities (no image/audio/embeddedContext)
+    /// - Client capabilities: `fs` read/write and `terminal`
     /// - Request ID: 99999
     /// - Environment variables: empty
     pub fn new() -> Self {
         Self {
             protocol_version: 1,
             client_capabilities: serde_json::json!({
-                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
-                "mcpCapabilities": {"http": false, "sse": false},
-                "loadSession": false,
                 // Advertise terminal + fs capabilities so ACP agents (codex-acp,
                 // claude-agent-acp, …) DELEGATE command execution and file writes
                 // to us via `terminal/create` / `fs/{read,write}_text_file` rather
@@ -169,6 +181,10 @@ pub struct AgentInitResult {
     /// The parsed initialize response (as JSON)
     /// This contains the agent's capabilities and protocol version
     pub init_response: Value,
+
+    /// The agent's own capabilities, read from the response's
+    /// `agentCapabilities`.
+    pub agent_capabilities: AcpAgentCapabilities,
 }
 
 /// Spawn an agent process and perform the ACP initialize handshake.
@@ -369,12 +385,101 @@ pub async fn spawn_and_initialize(
         "Agent initialized successfully"
     );
 
+    let agent_capabilities = AcpAgentCapabilities::from_initialize_response(&init_response);
+
     Ok(AgentInitResult {
         stdin_writer,
         stdout_reader,
         child,
         init_response,
+        agent_capabilities,
     })
+}
+
+/// The capabilities an ACP agent declares in its `initialize` response.
+///
+/// Read from `result.agentCapabilities` (ACP
+/// <https://agentclientprotocol.com/protocol/initialization#agent-capabilities>).
+/// Absent fields take ACP's defaults: `loadSession` is `false` and every
+/// `sessionCapabilities` member is unsupported.
+///
+/// `sessionCapabilities` members are recorded as **presence** flags because
+/// the protocol marks support by the member being present (an empty object),
+/// and several of them are still unstable (`fork`, `resume`). A missing member
+/// means the agent did not *advertise* the method, not that it rejects it:
+/// goose 1.50 serves `session/fork` without advertising it, which is why
+/// fork selection probes the method as well
+/// ([`crate::agent_fork::probe_acp_session_fork`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpAgentCapabilities {
+    /// `agentCapabilities.loadSession`: whether `session/load` is supported.
+    pub load_session: bool,
+    /// `agentCapabilities.sessionCapabilities`.
+    pub session: AcpSessionCapabilities,
+    /// `agentCapabilities.promptCapabilities`, kept verbatim.
+    pub prompt_capabilities: Option<Value>,
+    /// `agentCapabilities.mcpCapabilities`, kept verbatim.
+    pub mcp_capabilities: Option<Value>,
+    /// The whole `agentCapabilities` object, for callers that need a member
+    /// this type does not name yet (`_meta` extensions, newer members).
+    pub raw: Option<Value>,
+}
+
+/// Which `session/*` methods an agent advertises in
+/// `agentCapabilities.sessionCapabilities`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcpSessionCapabilities {
+    /// `session/fork` (unstable in ACP).
+    pub fork: bool,
+    /// `session/close`.
+    pub close: bool,
+    /// `session/list`.
+    pub list: bool,
+    /// `session/delete`.
+    pub delete: bool,
+    /// `session/resume` (unstable in ACP).
+    pub resume: bool,
+}
+
+impl AcpAgentCapabilities {
+    /// Read the agent capabilities out of a full JSON-RPC `initialize`
+    /// response (`{"result": {"agentCapabilities": …}}`).
+    ///
+    /// An error response, or a response without `agentCapabilities`, yields
+    /// the protocol defaults rather than an error: an agent that declares
+    /// nothing supports only the baseline methods.
+    pub fn from_initialize_response(response: &Value) -> Self {
+        response
+            .get("result")
+            .and_then(|result| result.get("agentCapabilities"))
+            .map(Self::from_agent_capabilities)
+            .unwrap_or_default()
+    }
+
+    /// Read an `agentCapabilities` object itself.
+    pub fn from_agent_capabilities(capabilities: &Value) -> Self {
+        let session = capabilities.get("sessionCapabilities");
+        // Presence of the member (normally `{}`) is the advertisement; an
+        // explicit `null` or `false` is treated as absent.
+        let advertised = |name: &str| {
+            session
+                .and_then(|session| session.get(name))
+                .is_some_and(|member| !member.is_null() && member != &Value::Bool(false))
+        };
+        Self {
+            load_session: capabilities.get("loadSession").and_then(Value::as_bool).unwrap_or(false),
+            session: AcpSessionCapabilities {
+                fork: advertised("fork"),
+                close: advertised("close"),
+                list: advertised("list"),
+                delete: advertised("delete"),
+                resume: advertised("resume"),
+            },
+            prompt_capabilities: capabilities.get("promptCapabilities").cloned(),
+            mcp_capabilities: capabilities.get("mcpCapabilities").cloned(),
+            raw: Some(capabilities.clone()),
+        }
+    }
 }
 
 /// Agents that run their tool command via their OWN exec/posix_spawn (rather than
@@ -707,5 +812,93 @@ except BaseException:
         )));
         assert!(!agent_self_execs_commands(Path::new("goose")));
         assert!(!agent_self_execs_commands(Path::new("/opt/bin/opencode")));
+    }
+}
+
+#[cfg(test)]
+mod agent_capabilities_tests {
+    use super::{AcpAgentCapabilities, AcpSessionCapabilities, AgentInitConfig};
+    use serde_json::json;
+
+    /// Regression for the issue "The ACP client advertises agent capabilities
+    /// as its own client capabilities" (recorded 2026-10-11, closed by EP10):
+    /// the shared builder's default sends only client capabilities.
+    #[test]
+    fn default_client_capabilities_carry_no_agent_capabilities() {
+        let capabilities = AgentInitConfig::new().client_capabilities;
+        for agent_key in ["loadSession", "promptCapabilities", "mcpCapabilities"] {
+            assert!(
+                capabilities.get(agent_key).is_none(),
+                "{agent_key} is an agent capability and must not be sent as a client one: \
+                 {capabilities}"
+            );
+        }
+        assert_eq!(capabilities["terminal"], json!(true));
+        assert_eq!(
+            capabilities["fs"],
+            json!({"readTextFile": true, "writeTextFile": true})
+        );
+    }
+
+    /// The three `initialize` responses below are the ones goose 1.50.1,
+    /// claude-code-acp 0.52.0 and codex-acp 0.13.0 returned on 2026-10-11
+    /// (trimmed to `agentCapabilities`).
+    #[test]
+    fn agent_capabilities_are_read_from_real_initialize_responses() {
+        let goose = json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {
+            "loadSession": true,
+            "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
+            "mcpCapabilities": {"http": true, "sse": false},
+            "sessionCapabilities": {"list": {}, "delete": {}, "close": {}}
+        }}});
+        let claude = json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {
+            "loadSession": true,
+            "sessionCapabilities": {"additionalDirectories": {}, "close": {}, "delete": {},
+                                    "fork": {}, "list": {}, "resume": {}}
+        }}});
+        let codex = json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {
+            "loadSession": true,
+            "sessionCapabilities": {"list": {}, "close": {}}
+        }}});
+
+        let goose = AcpAgentCapabilities::from_initialize_response(&goose);
+        assert!(goose.load_session);
+        assert_eq!(
+            goose.session,
+            AcpSessionCapabilities {
+                fork: false,
+                close: true,
+                list: true,
+                delete: true,
+                resume: false
+            },
+            "goose serves session/fork but does not advertise it"
+        );
+        assert_eq!(
+            goose.mcp_capabilities,
+            Some(json!({"http": true, "sse": false}))
+        );
+
+        let claude = AcpAgentCapabilities::from_initialize_response(&claude);
+        assert!(claude.session.fork && claude.session.resume && claude.session.close);
+
+        let codex = AcpAgentCapabilities::from_initialize_response(&codex);
+        assert!(codex.load_session && !codex.session.fork && codex.session.close);
+    }
+
+    #[test]
+    fn missing_or_failed_capabilities_take_protocol_defaults() {
+        assert_eq!(
+            AcpAgentCapabilities::from_initialize_response(
+                &json!({"id": 1, "error": {"code": -32603, "message": "boom"}})
+            ),
+            AcpAgentCapabilities::default()
+        );
+        let explicit_false = AcpAgentCapabilities::from_agent_capabilities(&json!({
+            "loadSession": false,
+            "sessionCapabilities": {"fork": null, "close": false}
+        }));
+        assert!(!explicit_false.load_session);
+        assert!(!explicit_false.session.fork && !explicit_false.session.close);
     }
 }

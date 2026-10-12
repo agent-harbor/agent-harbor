@@ -971,6 +971,17 @@ pub struct RoleConfig {
     /// "answer the third request" — comes back, and under fan-out that passes
     /// locally and flakes in CI.
     pub match_api_key: Option<bool>,
+    /// Wall-clock delay, in milliseconds, the LlmMockServer waits before it
+    /// returns each response it plays for this role.
+    ///
+    /// The mock otherwise answers as fast as it can, so two conversations an
+    /// agent runs concurrently (a persistent agent and a fork of it, for
+    /// example) finish before either can be observed waiting on the other. A
+    /// delay held per role makes their requests overlap for a known interval,
+    /// which is what lets a test assert that neither blocked the other. The
+    /// delay is applied outside the scenario player's lock, so a delayed role
+    /// never holds up another role's playback.
+    pub response_delay_ms: Option<u64>,
 }
 
 impl RoleConfig {

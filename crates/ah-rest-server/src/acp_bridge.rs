@@ -339,11 +339,11 @@ impl AcpBridge {
                 "method": "initialize",
                 "params": {
                     "protocolVersion": config.protocol_version,
-                    "clientCapabilities": {
-                        "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
-                        "mcpCapabilities": {"http": false, "sse": false},
-                        "loadSession": false
-                    }
+                    // No client capabilities are served by the bridge.
+                    // `loadSession`, `promptCapabilities` and
+                    // `mcpCapabilities` are AGENT capabilities (ACP
+                    // initialization), so they are not sent here.
+                    "clientCapabilities": {}
                 }
             });
 

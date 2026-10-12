@@ -83,11 +83,17 @@ prompt cache is read rather than rewritten. Per agent, in order of preference:
    `--resume <id> --fork-session`, Codex `codex exec fork --ephemeral <id>`
    (`codex fork` is the interactive picker) — or inside the parent's running
    agent, keyed by its ID: the Codex app-server's `thread/fork` with `ephemeral`,
-   and goose's ACP `session/fork`. Only an ephemeral Codex fork keeps the
-   parent's cache key ([Prompt Caching](3rd-Party-Agents/Prompt-Caching.md)). The
-   Codex request's cache-preserving `experimentalPredictionMode` requires a
-   loaded, persisted parent and no configuration overrides. goose's `session/fork` is an unstable ACP method that
-   goose serves without advertising it in its capabilities, so it is probed.
+   and ACP `session/fork` (goose, claude-code-acp). From Codex 0.155 only an
+   ephemeral fork keeps the parent's cache key, and the app-server's
+   `experimentalPredictionMode` (which requires a loaded, persisted parent and no
+   configuration overrides) aims to keep its prefix too. On the pinned Codex
+   0.154.0 neither exists, and an ephemeral fork is offered fewer tools than its
+   parent, so no Codex fork is cache-eligible there; the ephemeral form is still
+   chosen because it persists nothing
+   ([Prompt Caching → Measured Fork Matrix](3rd-Party-Agents/Prompt-Caching.md#measured-fork-matrix)).
+   goose's `session/fork` is an unstable ACP method that goose serves without
+   advertising it in its capabilities, so an unadvertised `session/fork` is
+   probed.
 2. **Agent Harbor's session-file reconstruction**
    ([`session_forker.rs`](../crates/ah-core/src/session_forker.rs)), which writes a
    native session file ending at the fork point and launches the agent over it,

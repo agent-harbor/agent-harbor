@@ -2155,14 +2155,21 @@ impl LlmApiProxy {
         // Assemble the response before deciding whether it is the disposable
         // child's terminal turn. Await its hold only after dropping the player
         // write lock so the parent can serve the interrupt concurrently.
-        let (response, terminal_hold) = {
+        let (response, terminal_hold, response_delay) = {
             let mut player = player.write().await;
             let response = player.play_request(request).await?;
             let hold = player.request_post_response_hold_handle(request, &response);
-            (response, hold)
+            let delay = player.response_delay_for_request(request);
+            (response, hold, delay)
         };
         if let Some(hold) = terminal_hold {
             hold.hold_until_released(crate::scenario::CHILD_RESPONSE_HOLD_TIMEOUT).await?;
+        }
+        // A role's `responseDelayMs` is served here, after the player lock is
+        // released, so the delayed role overlaps with other roles' playback
+        // instead of serialising it.
+        if let Some(delay) = response_delay {
+            tokio::time::sleep(delay).await;
         }
         Ok(response)
     }

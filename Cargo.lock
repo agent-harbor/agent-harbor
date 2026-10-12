@@ -35,6 +35,7 @@ dependencies = [
  "ah-extensions",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
+ "ah-fs-snapshots-traits",
  "ah-ipc",
  "ah-lib-loader",
  "ah-local-db",

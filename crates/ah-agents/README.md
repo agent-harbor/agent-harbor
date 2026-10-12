@@ -255,10 +255,13 @@ use ah_domain_types::AcpLaunchCommand;
 let command = AcpLaunchCommand::from_command_string("opencode")?;
 let config = AgentInitConfig::new()
     .protocol_version(1)
+    // Client capabilities are `fs` and `terminal` only; advertise them only
+    // when this client actually serves those requests. `loadSession`,
+    // `promptCapabilities` and `mcpCapabilities` are AGENT capabilities, read
+    // from the response (see `AcpAgentCapabilities`).
     .client_capabilities(json!({
-        "promptCapabilities": {"image": false, "audio": false},
-        "mcpCapabilities": {"http": false, "sse": false},
-        "loadSession": false
+        "fs": {"readTextFile": true, "writeTextFile": true},
+        "terminal": true
     }));
 
 let result = spawn_and_initialize(&command, &config).await?;

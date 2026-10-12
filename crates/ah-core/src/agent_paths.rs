@@ -137,6 +137,31 @@ pub fn gemini_project_key(project_path: &Path) -> String {
     }
 }
 
+/// Claude Code's per-project directory name for `project_path`.
+///
+/// Claude Code stores a session as
+/// `~/.claude/projects/<encoded project path>/<session-id>.jsonl` and encodes
+/// the path by replacing every character outside `[A-Za-z0-9]` with `-`
+/// (`A.replace(/[^a-zA-Z0-9]/g, "-")` in the CLI). Kept in step with
+/// `ah_agents::claude_code::session_writer::encode_project_path`, which uses the
+/// same rule for the writer's own storage pattern.
+pub fn claude_project_dir_name(project_path: &Path) -> String {
+    project_path
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Where Claude Code, running with `HOME=home` in `project_path`, finds the
+/// session `session_id`, so that `claude --resume <session_id>` resumes it.
+pub fn claude_project_session_path(home: &Path, project_path: &Path, session_id: &str) -> PathBuf {
+    home.join(".claude")
+        .join("projects")
+        .join(claude_project_dir_name(project_path))
+        .join(format!("{session_id}.jsonl"))
+}
+
 /// Filename of goose's single SQLite session store. Goose only resumes from a
 /// file with exactly this name inside [`goose_sessions_dir`].
 pub const GOOSE_SESSIONS_DB_FILE: &str = "sessions.db";

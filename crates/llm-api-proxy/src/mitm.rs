@@ -3787,7 +3787,15 @@ fn codex_collaboration_message_identity(index: usize, message: &serde_json::Valu
     format!("{index}:{serialized}")
 }
 
-fn codex_request_session_key(request: &serde_json::Value) -> String {
+/// The key a Codex Responses request is attributed to a conversation by:
+/// `client_metadata.thread_id`, then `client_metadata.session_id`, then
+/// `prompt_cache_key`, else `"legacy-unscoped"`.
+///
+/// A Codex fork, in-process or not, runs under a thread ID of its own, so this
+/// key tells a fork's traffic apart from its parent's even when the two share
+/// one app-server process and one credential (`specs/Persistent-Agents.md`,
+/// How a fork is made; `e2e_agent_fork_session_identity`).
+pub fn codex_request_session_key(request: &serde_json::Value) -> String {
     request
         .get("client_metadata")
         .and_then(|metadata| metadata.get("thread_id"))
