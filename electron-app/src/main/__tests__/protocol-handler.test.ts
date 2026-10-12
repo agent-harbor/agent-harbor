@@ -503,6 +503,17 @@ test.describe('getRouteFromUrl', () => {
     expect(getRouteFromUrl('agent-harbor://task/abc123?tui=1')).toBe('/tasks/abc123');
   });
 
+  test('should route a feedback request to the task page with it open', () => {
+    expect(getRouteFromUrl('agent-harbor://task/abc123?feedback=fb-1')).toBe(
+      '/tasks/abc123?feedback=fb-1',
+    );
+  });
+
+  test('should reject a malformed feedback id', () => {
+    expect(getRouteFromUrl('agent-harbor://task/abc123?feedback=a%2Fb')).toBeNull();
+    expect(getRouteFromUrl('agent-harbor://task/abc123?feedback=')).toBeNull();
+  });
+
   test('should return null for invalid URL', () => {
     expect(getRouteFromUrl('invalid://url')).toBeNull();
   });

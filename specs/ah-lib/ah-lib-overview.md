@@ -51,19 +51,19 @@ ah-lib/
 │   ├── Architecture-Layering-Reviewer.md  # Modularity and dependency boundaries
 │   └── ... (18 specialized review lenses)
 │
-├── guides/                                # Authoritative engineering & design standards (9 guides)
+├── guides/                                # Authoritative engineering & design standards
 │   ├── AI-Development-Guide.md            # End-to-end lifecycle: Research -> Spec -> Plan -> Implement -> Review
 │   ├── Spec-Driven-Development.md         # Living ground truth, wiki organization, greppable milestone IDs
 │   ├── Authoring-Prose-For-Agents.md      # Token efficiency, associative density, unambiguous instructions
 │   ├── Testing-Architecture.md            # Integration test infrastructure and mock exceptions
-│   ├── Driving-The-AH-CLI.md              # CLI reference for agent sessions driving ah commands
 │   ├── Iterative-Planning-Pattern.md      # Milestone decomposition and dependency mapping
 │   ├── Recording-Issues.md                # Standardized bug reporting format in issues/
 │   ├── Visual-Design-Iteration.md         # Visual frontend and design review workflow
 │   └── Commercialization-And-Marketing-Playbook.md # Commercial positioning and pricing playbooks
 │
-├── skills/                                # Built-in procedural capability guidelines (11 skills)
-│   ├── Agentic-Development-With-Agent-Harbor.md # Driving ah workflows and session primitives
+├── skills/                                # Built-in procedural capability guidelines (one entry file per skill)
+│   ├── Agentic-Development-With-Agent-Harbor.md # Sole entry point for driving ah from an agent; routes to:
+│   ├── agentic-development/               # One page per topic: sessions, notifications, observing runs, cleanup, ...
 │   ├── Desktop-Automation.md              # GUI automation, OS input control, accessibility hooks
 │   ├── Blind-Persona-Testing.md           # Unprimed black-box UX testing simulations
 │   ├── Figma-Wireframing.md               # Figma MCP inspection and component verification

@@ -1337,6 +1337,17 @@ impl AgentExecutor for ClaudeAgent {
             || !config.interactive;
         if uses_print_mode {
             cmd.arg("--print");
+            // Direct launchers have no session timeout. One hour (six times
+            // Claude's 600s default) allows long builds but bounds runaway work.
+            // Preserve operator choices, including an explicit unbounded 0.
+            // Copy inherited values into command env to survive sandbox filtering.
+            const CEILING_ENV: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+            if !config.env_vars.iter().any(|(key, _)| key == CEILING_ENV) {
+                cmd.env(
+                    CEILING_ENV,
+                    std::env::var_os(CEILING_ENV).unwrap_or_else(|| "3600000".into()),
+                );
+            }
         }
 
         if config.unrestricted {
@@ -2319,6 +2330,16 @@ mod tests {
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
+        assert!(cmd.as_std().get_envs().any(|(key, value)| {
+            key == "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+                && value
+                    == Some(
+                        std::env::var_os("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
+                            .unwrap_or_else(|| "3600000".into())
+                            .as_os_str(),
+                    )
+        }));
+
         assert_eq!(
             cmd.as_std().get_program().to_string_lossy(),
             "sh",
@@ -2614,6 +2635,85 @@ mod tests {
             .get_envs()
             .any(|(k, _)| k == std::ffi::OsStr::new("CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(!injected);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_print_background_ceiling() {
+        let _ceiling =
+            crate::test_support::EnvVarGuard::remove("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let home = tempfile::tempdir().unwrap();
+        for (interactive, non_interactive, format, configured, expected) in [
+            (false, false, OutputFormat::Text, None, Some("3600000")),
+            (true, true, OutputFormat::Text, None, Some("3600000")),
+            (true, false, OutputFormat::BasicText, None, Some("3600000")),
+            (true, false, OutputFormat::Text, None, None),
+            (false, false, OutputFormat::Text, Some("123"), Some("123")),
+            (true, true, OutputFormat::Text, Some("0"), Some("0")),
+            (
+                true,
+                false,
+                OutputFormat::BasicText,
+                Some("123"),
+                Some("123"),
+            ),
+            (true, false, OutputFormat::Text, Some("123"), Some("123")),
+        ] {
+            let config = AgentLaunchConfig {
+                home_dir: home.path().to_path_buf(),
+                working_dir: home.path().to_path_buf(),
+                prompt: Some("test".to_string()),
+                api_key: Some("test-key".to_string()),
+                api_key_is_placeholder: false,
+                api_server: None,
+                model: None,
+                interactive,
+                unrestricted: false,
+                web_search: false,
+                copy_credentials: false,
+                env_vars: configured
+                    .into_iter()
+                    .map(|value| ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), value.into()))
+                    .collect(),
+                snapshot_cmd: None,
+                mcp_servers: vec![],
+                acp_binary: None,
+                acp_stdio_command: None,
+                output_config: ah_domain_types::AgentOutputConfig {
+                    non_interactive,
+                    output_format: format,
+                    ..Default::default()
+                },
+                task_manager_socket: None,
+                skill_files: vec![],
+                system_prompt: None,
+            };
+            let inherited_config = config.clone();
+            let cmd = agent.prepare_launch(config).await.unwrap();
+            let value = cmd
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
+                .and_then(|(_, value)| value)
+                .and_then(|value| value.to_str());
+            assert_eq!(value, expected);
+
+            let _inherited = crate::test_support::EnvVarGuard::set(
+                "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
+                "456",
+            );
+            let cmd = agent.prepare_launch(inherited_config).await.unwrap();
+            let value = cmd
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
+                .and_then(|(_, value)| value)
+                .and_then(|value| value.to_str());
+            assert_eq!(value, configured.or(expected.map(|_| "456")));
+        }
     }
 
     /// Verifies `--dangerously-skip-permissions` is added when `unrestricted=true`

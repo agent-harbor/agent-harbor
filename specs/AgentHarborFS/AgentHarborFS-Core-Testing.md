@@ -241,7 +241,7 @@ Prerequisite: FSKit extension built and signed; XPC client available.
   - whiteouts (deletes) are branch‑local
   - handle stability across snapshot creation
   - many branches (limits), GC of reference‑counted content when branches are deleted
-- Storage backends: in‑memory vs temp‑file spill; ENOSPC on spill directory; restart behavior (ephemeral semantics).
+- Storage backends: in‑memory vs temp‑file spill; ENOSPC on spill directory; restart behavior (a scratch core starts empty; a persistent store reopens every snapshot and branch — [AgentHarborFS-Persistence.md § Testing](AgentHarborFS-Persistence.md#testing)).
 
 ### Representative Unit Tests (Rust)
 
@@ -309,7 +309,7 @@ fn unlink_delete_on_close_semantics() {
 
 - Force `StorageBackend` to return transient and permanent errors; verify error mapping and recovery.
 - Simulate thread preemption under lock contention; deadlock detection by timeouts on CI.
-- Abrupt termination: kill host during sustained writes; on restart, verify no core invariants broken (ephemeral state).
+- Abrupt termination: kill host during sustained writes; on restart, verify no core invariants broken and, for a persistent store, that the state equals a committed transaction.
 
 ### CI & Environments
 

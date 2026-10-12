@@ -612,6 +612,11 @@ just webui-test-unit
 
 ### E2E Tests
 
+A selected E2E run with no executed tests must exit nonzero and report that
+nothing ran. Skipped tests are not verification. CI jobs that provide the SSR
+app and mock control API set `AH_E2E_WEBUI_LIVE=1` so the agent-question specs
+execute against that harness.
+
 ```bash
 just webui-test-e2e
 ```

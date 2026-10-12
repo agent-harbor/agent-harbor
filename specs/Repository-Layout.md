@@ -183,7 +183,7 @@ The workspace contains **194 crates** under `crates/` (its members there, as `ca
 - `ah-tui-test` — **Bin** test driver for TUI scenarios. Not a workspace member: commented out of `[workspace] members` until it is updated for the new TUI architecture.
 - `tui-testing` — TUI testing framework with ZeroMQ IPC for screenshot capture.
 - `ah-client-api` — Client API trait shared between the TUI and `ah-rest-client`.
-- `ah-tier1` — **Bin** Tier-1 native launcher daemon (Slint UI) — M12 launcher window/hotkey/tray plumbing.
+- `ah-background` — **Bin** Tier-1 native launcher daemon (Slint UI) — M12 launcher window/hotkey/tray plumbing.
 - `ah-macos-launcher` — **Lib + Bin** macOS sandbox launcher.
 
 #### 2. Core domain, configuration, and shared types
@@ -465,7 +465,7 @@ Production artifacts produced from this workspace:
 - **SC28 devcontainer base images** — `packaging/devcontainers/{nixos-base,ubuntu-base,nix-on-ubuntu-base,agents-base}/` produce reusable devcontainer images. Each ships its own `vm-recipe.toml`. The `agents-base` image adds AH-specific hooks under `hooks/` (`ah-emit-session-moment.sh`, `claude/`, `codex/`). Flake outputs in `nix/sc28-devcontainer-images.nix`.
 - **AppImage** — `packaging/appimage/` for portable Linux distribution.
 - **NixOS modules** — `nix/nixos-modules/` exposes reusable modules (vm-recipes, test isolation, …) via the flake.
-- **Emacs package** — `packaging/melpa/` for MELPA submission; `ide-plugins/emacs/` contains the package source.
+- **Emacs package** — `packaging/melpa/` for MELPA submission; `ide-plugins/emacs/` contains the package source, published to the `agent-harbor/agent-harbor.el` mirror that the recipe points at (see `ide-plugins/mirrors/`).
 - **Docker** — `packaging/docker/` and `deploy/docker/` for production container images; `deploy/{helm,kubernetes}` for orchestrated deployments; `deploy/postgres/` for the production DB.
 
 ### Test harnesses and fixtures
@@ -576,7 +576,7 @@ Build/distribution:
 
 ### IDE plugins structure
 
-`ide-plugins/` holds editor extensions. See `specs/Editor-Support/` for per-editor PRDs and the shared overview. Architectural cross-reference: [`docs/Component-Architecture.md` §1.5](../docs/Component-Architecture.md) enumerates each extension's activation events, module layout, and AHR-event consumption.
+`ide-plugins/` holds editor extensions. See `specs/Editor-Support/` for per-editor PRDs and the shared overview. `ide-plugins/mirrors/` holds the templates and documentation for publishing the Neovim and Emacs plugins to their own generated repositories (`agent-harbor/agent-harbor.nvim`, `agent-harbor/agent-harbor.el`), which is how a plugin manager or MELPA installs them without cloning this repository; `scripts/ide-publish-editor-mirrors.cjs` is the publisher and `nix/editor-plugins.nix` exposes both as flake packages. Architectural cross-reference: [`docs/Component-Architecture.md` §1.5](../docs/Component-Architecture.md) enumerates each extension's activation events, module layout, and AHR-event consumption.
 
 - `ide-plugins/vscode/` — VS Code (and Cursor / Windsurf / VSCodium) extension. TypeScript; depends on `@agent-harbor/webui-shared`. Manifest `ide-plugins/vscode/package.json`, entry `ide-plugins/vscode/src/extension.ts`. Tested with WDIO + `wdio-vscode-service` because it is the only test platform that can step into VS Code's deeply nested webview iframes.
 - `ide-plugins/emacs/` — GNU Emacs 29+ package (`agent-harbor.el` plus `agent-harbor-*.el` modules). Elisp; `agent-harbor-models.el` hand-mirrors the shared REST Task, Session, and Activity shapes (a generated replacement is planned). Distribution adapters at `ide-plugins/emacs/{doom,spacemacs}/`; tests at `ide-plugins/emacs/tests/`.

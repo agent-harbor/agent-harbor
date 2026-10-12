@@ -21,6 +21,7 @@ pub mod schema;
 // (a build script cannot be).
 pub mod schema_gate;
 pub mod workspace_file;
+pub mod writer;
 
 pub use provenance::{Scope, Scope::*};
 pub use schema::SchemaRoot;

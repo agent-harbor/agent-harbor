@@ -84,7 +84,10 @@ ah claude "prompt" --no-sandbox         # disable sandbox
 - Session socket is set up for follower terminals
 - Command-trace shim is injected via LD_PRELOAD/DYLD_INSERT_LIBRARIES
 - PostToolUse hooks are installed for Claude Code (for snapshot triggers)
-- The session viewer overlay is shown by default (toggle with F2)
+- The session viewer overlay is shown by default (toggle with F2) when there is
+  a terminal to draw it on. A detached launch (`--detach`) never has one, and a
+  launch with no terminal on stdin and no openable `/dev/tty` (cron, a service)
+  has none either; both record headless, as `--no-viewer` would
 
 **Snapshot behavior:**
 

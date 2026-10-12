@@ -333,6 +333,8 @@ jobs:
           uname -r
 
       - name: Run E2E tests
+        env:
+          AH_E2E_WEBUI_LIVE: '1'
         run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh --project=browser-tests --project=admin-tests --project=portal-tests"
         timeout-minutes: 20
 

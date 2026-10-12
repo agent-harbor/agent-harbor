@@ -16,11 +16,9 @@
  * derivation, per-kind controls, and the answer-shaping client path all run for
  * real.
  *
- * ENV-GATED: this spec needs the mock control API + the SSR app server, which do
- * not launch in the CI sandbox. It is gated on `AH_E2E_WEBUI_LIVE=1`; the
- * load-bearing coverage is the Vitest store/scenario test
- * `webui/app/src/test/__tests__/agent-question-m6-inline-card.test.ts` (which
- * runs unconditionally and asserts the same card derivation + answer target).
+ * ENV-GATED: requires the mock control API and SSR server provided by
+ * start-servers.sh. The WebUI E2E CI job sets AH_E2E_WEBUI_LIVE=1; focused
+ * local runs must set it too. An all-skipped selection fails the harness.
  */
 
 import { expect, test } from '@playwright/test';
@@ -66,6 +64,19 @@ test.describe('AQA M6 — inline AGENT QUESTION card', () => {
     await context.setSessionsState(sessions);
     await defaultContext.setSessionsState(sessions);
 
+    // Task details resolves its focused session from the task-scoped listing.
+    await page.route(`**/api/v1/tasks/${SESSION_ID}/sessions`, route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          task_id: SESSION_ID,
+          total: 1,
+          sessions: [{ id: SESSION_ID, agent: 'claude', role: 'implementation', status: 'paused' }],
+        }),
+      }),
+    );
+
     // The session GET carries the blocking question event.
     await page.route(new RegExp(`/api/v1/sessions/${SESSION_ID}(\\?.*)?$`), route =>
       route.fulfill({
@@ -100,7 +111,17 @@ test.describe('AQA M6 — inline AGENT QUESTION card', () => {
       },
     );
 
-    await context.gotoWithMockData(page, `/tasks/${SESSION_ID}`, '[data-testid="task-details"]');
+    await page.route(`**/api/v1/sessions/${SESSION_ID}/events*`, route =>
+      route.fulfill({
+        status: 200,
+        contentType: 'text/event-stream',
+        body: `event: session\ndata: ${JSON.stringify(AGENT_QUESTION_EVENT)}\n\n`,
+      }),
+    );
+
+    await page.goto(`/tasks/${SESSION_ID}`, { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');
+    await expect(page.getByTestId('task-details')).toBeVisible();
 
     // The inline card renders, distinct from a feedback card.
     const card = page.getByTestId('agent-question-card');
@@ -111,6 +132,7 @@ test.describe('AQA M6 — inline AGENT QUESTION card', () => {
     await expect(page.getByTestId('feedback-request-card')).toHaveCount(0);
 
     // Answer via the single-choice radio, then submit.
+    await expect(page.getByTestId('agent-question-radio')).toHaveCount(2);
     await page.getByTestId('agent-question-radio').filter({ hasText: 'SQLite' }).click();
     await page.getByTestId('agent-question-submit').click();
 
@@ -118,4 +140,63 @@ test.describe('AQA M6 — inline AGENT QUESTION card', () => {
     await expect.poll(() => answered).not.toBeNull();
     expect(answered!.body).toMatchObject({ response: { optionIds: ['sqlite'] } });
   });
+
+  for (const resolved of [false, true]) {
+    test(`read-only share ${resolved ? 'retires resolved' : 'preserves pending'} question without composer`, async ({
+      page,
+    }) => {
+      const context = new MockServerClient().createTestContext(`aqa-readonly-${resolved}`);
+      const events = [
+        AGENT_QUESTION_EVENT,
+        ...(resolved
+          ? [
+              { type: 'session_resumed', deliverer: 'system', timestamp: 1_700_000_001 },
+              { type: 'status', status: 'completed', timestamp: 1_700_000_002 },
+            ]
+          : []),
+      ];
+      try {
+        await context.setSessionsState([
+          {
+            id: SESSION_ID,
+            status: resolved ? 'completed' : 'paused',
+            prompt: PROMPT,
+            recent_events: events,
+          },
+        ]);
+        // Replay recorded events through the real SSE client and timeline.
+        await page.route(`**/api/v1/sessions/${SESSION_ID}/events*`, route =>
+          route.fulfill({
+            status: 200,
+            contentType: 'text/event-stream',
+            body: events
+              .map(event => `event: session\ndata: ${JSON.stringify(event)}\n\n`)
+              .join(''),
+          }),
+        );
+        await page.goto(`/shared/${SESSION_ID}?${new URLSearchParams(context.getQueryParams())}`, {
+          waitUntil: 'domcontentloaded',
+        });
+        await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');
+        await expect(page.getByTestId('shared-session-view')).toBeVisible();
+        const card = page.getByTestId('agent-question-card');
+        await expect(card).toBeVisible();
+        await expect(card).toContainText('Postgres');
+        await expect(card).toContainText('SQLite');
+        await expect(card.getByRole('button')).toHaveCount(0);
+        await expect(card.getByRole('radio')).toHaveCount(0);
+        await expect(page.getByTestId('agent-question-submit')).toHaveCount(0);
+        if (resolved) {
+          await expect(page.getByTestId('agent-question-blocked-banner')).toHaveCount(0);
+          await expect(page.getByTestId('agent-question-answered')).toBeVisible();
+        } else {
+          await expect(page.getByTestId('agent-question-blocked-banner')).toHaveText(
+            'Agent is waiting for an answer',
+          );
+        }
+      } finally {
+        await context.cleanup();
+      }
+    });
+  }
 });

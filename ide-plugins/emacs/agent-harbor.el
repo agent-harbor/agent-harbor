@@ -3,7 +3,7 @@
 ;; Copyright 2026 Schelling Point Labs Inc
 ;; SPDX-License-Identifier: AGPL-3.0-only
 
-;; Version: 0.1.0
+;; Version: 0.0.0-dev
 ;; Package-Requires: ((emacs "29.1"))
 ;; URL: https://github.com/agent-harbor/agent-harbor
 ;; Keywords: tools, ai, convenience
@@ -29,6 +29,7 @@
 (require 'agent-harbor-task-prompt)
 (require 'agent-harbor-workspace)
 (require 'agent-harbor-uri)
+(require 'agent-harbor-version)
 (require 'agent-harbor-voice)
 (require 'browse-url)
 

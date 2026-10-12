@@ -1,4 +1,3 @@
 (agent-harbor
  :fetcher github
- :repo "agent-harbor/agent-harbor"
- :files ("ide-plugins/emacs/*.el"))
+ :repo "agent-harbor/agent-harbor.el")

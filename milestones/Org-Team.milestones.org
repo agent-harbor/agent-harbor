@@ -562,8 +562,16 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =8bf14605cdeb9f59c7e0cde71f5d761b59471a54=.
-      (2026-10-11: the gitlink moves to =8bf1460=, which merges the workspace
+      reviewed platform commit =4f63a589e4628e4ab6e665a947c369e1222f70ca=.
+      (2026-10-12: the gitlink moves to =4f63a58=, which migrates
+      =ah-admin-api= to utoipa 5 and utoipa-swagger-ui 8. The generated
+      workspace source overlays that crate as a member and vendors every
+      crate from this repository's =Cargo.lock=, so its utoipa ^4.2 made
+      =cargo build -p ah-rest-server --offline= unresolvable and blocked the
+      production build; swagger-ui stays at 8 because that crate serves an
+      axum 0.7 Router. The lock, the three contract oracles and this record
+      move with it.)
+      (2026-10-11: the gitlink had moved to =8bf1460=, which merges the workspace
       catalog's hosted-posture tests (WA1) with =e7654ce= and fixes the
       =tpwi_m16_egress_relay= clippy refusals; the lock, the three contract
       oracles and this record move with it.)
@@ -659,7 +667,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-urdyNWif57SEfBhrFT/X+sq/dmEEOxo2irPaP05Kk4k== with lastModified =1791751060=.
+      reviewed platform lock NAR =sha256-MSnyIjMbLRT3lkXPF6XIRP4m0CnL7S4QjgyDnbb/Te0== with lastModified =1791787573=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

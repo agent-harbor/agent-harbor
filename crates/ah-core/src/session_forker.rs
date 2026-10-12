@@ -435,8 +435,15 @@ impl AgentLaunchConfig {
             if let Some(session_path) = &self.session_file_path {
                 match self.agent_type {
                     AgentType::ClaudeCode => {
+                        // Claude Code resumes by session ID; a path is only
+                        // meaningful to the legacy snapshot layout, which sets
+                        // no identifier.
                         args.push("--resume".to_string());
-                        args.push(session_path.to_string_lossy().to_string());
+                        args.push(
+                            self.resume_identifier
+                                .clone()
+                                .unwrap_or_else(|| session_path.to_string_lossy().to_string()),
+                        );
                     }
                     AgentType::Codex => {
                         args.push("--session".to_string());
@@ -599,6 +606,86 @@ pub enum ForkError {
     /// Session file path computation failed.
     #[error("Failed to compute session path: {0}")]
     SessionPathComputation(String),
+
+    /// The agent cannot be forked in place in its parent's working directory.
+    ///
+    /// Returned for agents whose native store is one database shared by every
+    /// session (goose, opencode): writing a reconstructed store into the
+    /// parent's own home would overwrite the parent's sessions.
+    #[error("Agent {agent:?} cannot be forked in place: {reason}")]
+    InPlaceUnsupported {
+        /// The agent that was asked for.
+        agent: AgentType,
+        /// Why its native store rules an in-place fork out.
+        reason: &'static str,
+    },
+
+    /// An in-place fork was asked for with a relative directory.
+    #[error("In-place fork paths must be absolute: {0}")]
+    RelativeInPlacePath(PathBuf),
+}
+
+/// Where an in-place reconstructed fork runs: the parent's own working
+/// directory and the home its agent keeps native sessions under.
+///
+/// Persistent-agent forks run "in the parent's working directory and
+/// environment" (`specs/Persistent-Agents.md`, How a fork is made), because the
+/// working directory is one of the agent's prompt-prefix inputs and a restored
+/// snapshot elsewhere would put a different directory in the fork's first
+/// request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InPlaceForkTarget {
+    /// The parent's working directory; the fork is launched here unchanged.
+    pub working_dir: PathBuf,
+    /// The `HOME` the parent's agent runs with. The reconstructed native
+    /// session file is written under it, beside the parent's own sessions.
+    pub agent_home: PathBuf,
+}
+
+/// Why [`SessionForker::fork_session_in_place`] cannot fork `agent`, or
+/// `None` when it can.
+///
+/// This is the single statement of which agents in-place reconstruction
+/// covers, so that fork-mechanism selection
+/// (`ah_agents::agent_fork::select_fork_mechanism`) never chooses
+/// reconstruction for an agent the reconstruction then refuses.
+pub fn in_place_fork_unsupported_reason(agent: &AgentType) -> Option<&'static str> {
+    match agent {
+        // One native file per session ID: a fresh ID never touches the
+        // parent's history.
+        AgentType::ClaudeCode | AgentType::Gemini | AgentType::Qwen => None,
+        AgentType::Goose | AgentType::OpenCode => {
+            Some("its native store is one database shared by every session")
+        }
+        // Codex keeps one rollout per thread, but it forks natively
+        // (`codex exec fork`, the app-server's `thread/fork`), which
+        // reproduces its own rollout exactly; a reconstructed rollout would
+        // only approximate it, so none is written.
+        AgentType::Codex => Some("Codex forks natively, so its rollout is not reconstructed"),
+        _ => Some("no resumable per-session native file layout is known for it"),
+    }
+}
+
+/// The result of [`SessionForker::fork_session_in_place`].
+///
+/// Nothing is restored and no workspace is created, so there is no cleanup
+/// token: the only artefact is the session file, which belongs to the fork.
+#[derive(Debug)]
+pub struct ReconstructedFork {
+    /// The fresh agent-native session ID the reconstructed file carries; the
+    /// agent resumes the fork by this ID.
+    pub fork_session_id: String,
+    /// The written session file.
+    pub session_file_path: PathBuf,
+    /// The parent's working directory, which the fork runs in.
+    pub working_dir: PathBuf,
+    /// Launch description for the forked agent, resuming by
+    /// [`Self::fork_session_id`] in [`Self::working_dir`].
+    pub launch_config: AgentLaunchConfig,
+    /// Events `0..fork_event_index` of the parent's timeline are in the file.
+    pub fork_event_index: usize,
+    /// The bytes written, for verification.
+    pub session_content: SessionFileContent,
 }
 
 /// Orchestrates the session forking workflow.
@@ -894,6 +981,122 @@ impl SessionForker {
         Ok(ForkedSession {
             workspace,
             session_file_path,
+            launch_config,
+            fork_event_index: up_to_event_index,
+            session_content,
+        })
+    }
+
+    /// Reconstruct a fork **without restoring a snapshot**, so the fork runs
+    /// in the parent's own working directory.
+    ///
+    /// This is the session-file reconstruction mechanism of
+    /// `specs/Persistent-Agents.md` (How a fork is made, item 2): the native
+    /// session file is regenerated from the observed timeline up to
+    /// `up_to_event_index`, each injected message is appended as its own user
+    /// turn, and the file is written under `target.agent_home` with a **fresh
+    /// session ID**, so the parent's own session is never touched. The
+    /// snapshot provider is not consulted.
+    ///
+    /// Only agents whose native store is one file per session ID are
+    /// supported (Claude Code, Gemini CLI, Qwen Code). Agents that keep every
+    /// session in one database (goose, opencode) return
+    /// [`ForkError::InPlaceUnsupported`] rather than overwrite the parent's
+    /// store, and so does Codex, which forks natively
+    /// ([`in_place_fork_unsupported_reason`]).
+    pub fn fork_session_in_place(
+        &self,
+        event_timeline: &ObservedEventTimeline,
+        up_to_event_index: usize,
+        injected_messages: &[String],
+        agent_type: AgentType,
+        target: &InPlaceForkTarget,
+    ) -> Result<ReconstructedFork, ForkError> {
+        if let Some(reason) = in_place_fork_unsupported_reason(&agent_type) {
+            return Err(ForkError::InPlaceUnsupported {
+                agent: agent_type,
+                reason,
+            });
+        }
+        self.validate_fork_request(event_timeline, up_to_event_index, &agent_type)?;
+        for path in [&target.working_dir, &target.agent_home] {
+            if !path.is_absolute() {
+                return Err(ForkError::RelativeInPlacePath(path.clone()));
+            }
+        }
+
+        // The fork is a new session of the agent: a new ID, in the parent's
+        // directory. Everything else (model, branch, version) is the
+        // parent's, which is what keeps the regenerated prefix comparable.
+        let fork_session_id = Uuid::new_v4().to_string();
+        let mut metadata = event_timeline.session.clone();
+        metadata.session_id = fork_session_id.clone();
+        metadata.cwd = target.working_dir.clone();
+
+        let session_file_path = match &agent_type {
+            AgentType::ClaudeCode => crate::agent_paths::claude_project_session_path(
+                &target.agent_home,
+                &target.working_dir,
+                &fork_session_id,
+            ),
+            AgentType::Gemini => prepare_gemini_session_path(
+                &target.agent_home,
+                &target.working_dir,
+                &fork_session_id,
+                metadata.started_at,
+            )?,
+            AgentType::Qwen => target
+                .agent_home
+                .join(".qwen")
+                .join("projects")
+                .join(crate::agent_paths::claude_project_dir_name(
+                    &target.working_dir,
+                ))
+                .join("chats")
+                .join(format!("{fork_session_id}.jsonl")),
+            // Refused above by `in_place_fork_unsupported_reason`; kept as a
+            // refusal rather than a panic should the two ever disagree.
+            other => {
+                return Err(ForkError::InPlaceUnsupported {
+                    agent: other.clone(),
+                    reason: "no resumable per-session native file layout is known for it",
+                });
+            }
+        };
+
+        let writer = self
+            .session_writers
+            .get(&agent_type)
+            .ok_or_else(|| ForkError::UnsupportedAgent(agent_type.clone()))?;
+        let mut session_content =
+            writer.generate_session_file(event_timeline, up_to_event_index, &metadata)?;
+        for message in injected_messages {
+            writer.inject_message(&mut session_content, message)?;
+        }
+
+        if let Some(parent) = session_file_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // `create_new`: a fresh UUID never collides, and if it somehow did,
+        // failing is better than overwriting another session's history.
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&session_file_path)?;
+        file.write_all(&session_content.bytes)?;
+        file.sync_all()?;
+
+        let launch_config = AgentLaunchConfig::new_for_fork(
+            agent_type,
+            target.working_dir.clone(),
+            session_file_path.clone(),
+        )
+        .with_resume_identifier(fork_session_id.clone());
+
+        Ok(ReconstructedFork {
+            fork_session_id,
+            session_file_path,
+            working_dir: target.working_dir.clone(),
             launch_config,
             fork_event_index: up_to_event_index,
             session_content,
@@ -2658,6 +2861,127 @@ mod tests {
         assert!(
             !missing_identifier_args.iter().any(|arg| arg.ends_with("chat_history.jsonl")),
             "Grok launch args must never fall back to a chat_history path: {missing_identifier_args:?}"
+        );
+    }
+
+    /// EP10: an in-place reconstruction restores no snapshot, writes the
+    /// session under the parent's agent home with a fresh ID, and launches in
+    /// the parent's working directory. The mock provider is the observer of
+    /// "no snapshot was restored"; the mock writer stands in for a real
+    /// per-agent writer, which `e2e_agent_fork_reconstructed_in_parent_directory`
+    /// exercises against a real Claude Code binary.
+    #[tokio::test]
+    async fn test_fork_session_in_place_restores_no_snapshot() {
+        let mut log = TestLog::new("test_fork_session_in_place_restores_no_snapshot");
+        let root = tempfile::tempdir().expect("tempdir");
+        let working_dir = root.path().join("parent-work");
+        let agent_home = root.path().join("parent-home");
+        std::fs::create_dir_all(&working_dir).expect("work dir");
+        let provider = Arc::new(MockSnapshotProvider::new(create_test_workspace()));
+        let mut forker = SessionForker::new(provider.clone());
+        forker.register_writer(
+            AgentType::ClaudeCode,
+            Arc::new(MockSessionWriter::new(AgentType::ClaudeCode)),
+        );
+        let timeline = create_test_timeline();
+        let target = InPlaceForkTarget {
+            working_dir: working_dir.clone(),
+            agent_home: agent_home.clone(),
+        };
+
+        let fork = forker
+            .fork_session_in_place(
+                &timeline,
+                timeline.len(),
+                &["FORK-QUESTION".to_string()],
+                AgentType::ClaudeCode,
+                &target,
+            )
+            .expect("in-place fork");
+        writeln!(log.file, "fork={fork:#?}").expect("write log");
+
+        assert!(
+            provider.get_branch_calls().is_empty(),
+            "no snapshot is restored"
+        );
+        assert_ne!(fork.fork_session_id, timeline.session.session_id);
+        assert_eq!(fork.working_dir, working_dir);
+        assert_eq!(fork.launch_config.workspace_path, working_dir);
+        assert_eq!(
+            fork.session_file_path,
+            crate::agent_paths::claude_project_session_path(
+                &agent_home,
+                &working_dir,
+                &fork.fork_session_id
+            )
+        );
+        assert!(fork.session_file_path.exists());
+        let args = fork.launch_config.to_cli_args();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--resume" && pair[1] == fork.fork_session_id),
+            "Claude resumes the fork by its ID: {args:?}"
+        );
+        // Nothing was written into the parent's working directory.
+        assert_eq!(
+            std::fs::read_dir(&working_dir).expect("read work dir").count(),
+            0
+        );
+
+        // A shared-database agent is refused rather than overwritten.
+        forker.register_writer(
+            AgentType::Goose,
+            Arc::new(MockSessionWriter::new(AgentType::Goose)),
+        );
+        let refused = forker
+            .fork_session_in_place(&timeline, 1, &[], AgentType::Goose, &target)
+            .expect_err("goose keeps every session in one database");
+        assert!(
+            matches!(refused, ForkError::InPlaceUnsupported { .. }),
+            "{refused}"
+        );
+        // Codex is refused too, even with a writer registered: it forks
+        // natively, and fork selection must never pick reconstruction for it.
+        forker.register_writer(
+            AgentType::Codex,
+            Arc::new(MockSessionWriter::new(AgentType::Codex)),
+        );
+        let refused = forker
+            .fork_session_in_place(&timeline, 1, &[], AgentType::Codex, &target)
+            .expect_err("Codex forks natively");
+        assert!(
+            matches!(refused, ForkError::InPlaceUnsupported { .. }),
+            "{refused}"
+        );
+        for agent in [AgentType::ClaudeCode, AgentType::Gemini, AgentType::Qwen] {
+            assert_eq!(in_place_fork_unsupported_reason(&agent), None, "{agent:?}");
+        }
+        for agent in [
+            AgentType::Codex,
+            AgentType::Goose,
+            AgentType::OpenCode,
+            AgentType::Copilot,
+        ] {
+            assert!(
+                in_place_fork_unsupported_reason(&agent).is_some(),
+                "{agent:?}"
+            );
+        }
+        let relative = forker
+            .fork_session_in_place(
+                &timeline,
+                1,
+                &[],
+                AgentType::ClaudeCode,
+                &InPlaceForkTarget {
+                    working_dir: PathBuf::from("relative"),
+                    agent_home: agent_home.clone(),
+                },
+            )
+            .expect_err("relative paths are refused");
+        assert!(
+            matches!(relative, ForkError::RelativeInPlacePath(_)),
+            "{relative}"
         );
     }
 }

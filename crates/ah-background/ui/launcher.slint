@@ -1,0 +1,1387 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+import { Palette } from "std-widgets.slint";
+
+// Neutral surfaces with one accent; red and amber only for errors and
+// warnings. Follows the system appearance unless `override` is set.
+export global Theme {
+    in property <string> override: "";
+    // Set where the platform blurs what is behind the window (macOS), so the
+    // card can let it show through.
+    in property <bool> translucent: false;
+    out property <bool> dark: override == "dark" || (override != "light" && Palette.color-scheme != ColorScheme.light);
+
+    // Over the window-server blur the tint stays light, as in Spotlight, so
+    // the desktop's colors show through while text stays readable.
+    out property <color> surface: translucent ? (dark ? #1e1e2399 : #ffffffa6) : (dark ? #1b1b1e : #ffffff);
+    out property <color> line: dark ? #ffffff17 : #00000014;
+    out property <color> text: dark ? #ededef : #18181b;
+    out property <color> muted: dark ? #a1a1a8 : #5c5c63;
+    out property <color> faint: dark ? #74747c : #8e8e96;
+    out property <color> fill: dark ? #ffffff0f : #0000000b;
+    out property <color> hover: dark ? #ffffff0d : #0000000a;
+    out property <color> accent: dark ? #8b9bff : #4453cf;
+    out property <color> accent-fill: dark ? #8b9bff21 : #4453cf17;
+    out property <color> on-accent: dark ? #111113 : #ffffff;
+    out property <color> send: dark ? #ededef : #18181b;
+    out property <color> on-send: dark ? #111113 : #ffffff;
+    out property <color> error: dark ? #ff7a7a : #c82828;
+    out property <color> warning: dark ? #f2b35b : #9a5b00;
+    out property <color> selection: dark ? #8b9bff55 : #4453cf33;
+    out property <color> knob: #ffffff;
+}
+
+export struct AutocompleteRow {
+    label: string,
+    detail: string,
+    replacement: string,
+    kind: string,
+    kind-label: string,
+    highlighted: bool,
+}
+
+export struct MentionChip {
+    label: string,
+    kind: string,
+}
+
+export struct PanelRow {
+    id: string,
+    label: string,
+    value: string,
+    detail: string,
+    kind: string,
+    checked: bool,
+    enabled: bool,
+    tone: string,
+    highlighted: bool,
+}
+
+export struct DesktopCaptureEventRow {
+    label: string,
+    detail: string,
+    tone: string,
+}
+
+export struct DesktopCaptureArtifactRow {
+    id: string,
+    label: string,
+    detail: string,
+    retention-label: string,
+    delete-eligible: bool,
+}
+
+// 24x24 stroke icons.
+global Icons {
+    out property <string> chevron-down: "M6 9 L12 15 L18 9";
+    out property <string> chevron-right: "M9 6 L15 12 L9 18";
+    out property <string> chevron-left: "M15 6 L9 12 L15 18";
+    out property <string> arrow-up: "M12 19 L12 5 M5 12 L12 5 L19 12";
+    out property <string> sliders: "M4 7 L14 7 M18 7 L20 7 M16 5 A2 2 0 1 1 16 9 A2 2 0 1 1 16 5 M4 17 L6 17 M10 17 L20 17 M8 15 A2 2 0 1 1 8 19 A2 2 0 1 1 8 15";
+    out property <string> close: "M18 6 L6 18 M6 6 L18 18";
+    out property <string> check: "M20 6 L9 17 L4 12";
+    out property <string> agent: "M8 8 L20 8 L20 20 L8 20 Z M4 16 L4 4 L16 4";
+    out property <string> folder: "M3 7 L3 18 L21 18 L21 8 L11 8 L9 5 L3 5 Z";
+    out property <string> file: "M14 3 L6 3 L6 21 L18 21 L18 7 Z M14 3 L14 7 L18 7";
+    out property <string> workflow: "M5 7 L10 12 L5 17 M13 17 L19 17";
+    out property <string> globe: "M3 12 L21 12 M12 3 C7 8 7 16 12 21 C17 16 17 8 12 3 M12 3 A9 9 0 1 1 11.99 3";
+    out property <string> spark: "M12 3 L13.8 10.2 L21 12 L13.8 13.8 L12 21 L10.2 13.8 L3 12 L10.2 10.2 Z";
+    out property <string> mic: "M9 6 A3 3 0 0 1 15 6 L15 12 A3 3 0 0 1 9 12 Z M5 11 A7 7 0 0 0 19 11 M12 18 L12 21";
+    out property <string> screen: "M3 5 L21 5 L21 16 L3 16 Z M8 20 L16 20 M12 16 L12 20";
+}
+
+component Icon inherits Path {
+    in property <string> name;
+    in property <color> tint;
+    commands: root.name;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: root.tint;
+    stroke-width: 1.8px;
+    stroke-line-cap: round;
+    fill: transparent;
+}
+
+component KindIcon inherits Icon {
+    in property <string> kind;
+    name: root.kind == "agent" ? Icons.agent : root.kind == "repository" ? Icons.folder : root.kind == "file" ? Icons.file : root.kind == "workflow" ? Icons.workflow : root.kind == "service" ? Icons.globe : Icons.spark;
+}
+
+// Layouts top-align fixed-height children; a plain Rectangle centers its
+// unpositioned children, so small icons and buttons sit in one of these.
+component Centered inherits Rectangle { }
+
+// Shows a focus ring only for keyboard focus, so pointer use stays quiet.
+component Pressable inherits Rectangle {
+    in property <bool> enabled: true;
+    horizontal-stretch: 0;
+    in property <bool> takes-focus: true;
+    in property <string> label;
+    callback clicked();
+    out property <bool> has-hover: touch.has-hover;
+    out property <bool> keyboard-focus: focus.has-focus && show-ring;
+    property <bool> show-ring;
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    focus := FocusScope {
+        enabled: root.enabled && root.takes-focus;
+        focus-on-click: false;
+        focus-gained(reason) => {
+            root.show-ring = reason == FocusReason.tab-navigation;
+        }
+        key-pressed(event) => {
+            if (event.text == Key.Return || event.text == " ") {
+                root.clicked();
+                accept
+            } else {
+                reject
+            }
+        }
+    }
+
+    Rectangle {
+        visible: root.keyboard-focus;
+        border-radius: root.border-radius;
+        border-width: 1.5px;
+        border-color: Theme.accent;
+    }
+}
+
+component IconButton inherits Pressable {
+    in property <string> icon;
+    in property <bool> active;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
+    background: root.active ? Theme.fill : root.has-hover && root.enabled ? Theme.hover : transparent;
+
+    Icon {
+        width: 16px;
+        height: 16px;
+        name: root.icon;
+        tint: root.active ? Theme.text : Theme.muted;
+    }
+}
+
+component ToolbarChip inherits Pressable {
+    in property <string> text;
+    in property <bool> emphasized;
+    in property <bool> open;
+    height: 32px;
+    // Size to the label; layouts otherwise hand chips the toolbar's spare
+    // width, which would swallow presses meant to drag the window.
+    width: chip-layout.preferred-width;
+    border-radius: 8px;
+    background: root.open ? Theme.fill : root.has-hover ? Theme.hover : transparent;
+
+    chip-layout := HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        alignment: start;
+
+        Text {
+            text: root.text;
+            color: root.open ? Theme.text : root.emphasized ? Theme.accent : Theme.muted;
+            font-size: 12.5px;
+            vertical-alignment: center;
+            overflow: elide;
+            max-width: 220px;
+        }
+
+        Centered {
+            width: 11px;
+
+            Icon {
+                width: 11px;
+                height: 11px;
+                name: Icons.chevron-down;
+                tint: Theme.faint;
+            }
+        }
+    }
+}
+
+component Segment inherits Pressable {
+    in property <string> text;
+    in property <bool> selected;
+    height: 28px;
+    border-radius: 7px;
+    background: root.selected ? Theme.surface : transparent;
+    border-width: root.selected ? 1px : 0px;
+    border-color: Theme.line;
+    accessible-checked: root.selected;
+
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+
+        Text {
+            text: root.text;
+            color: root.selected ? Theme.text : Theme.muted;
+            font-size: 12.5px;
+            font-weight: root.selected ? 600 : 400;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component MentionChipItem inherits Rectangle {
+    in property <string> text;
+    in property <string> kind;
+    callback remove();
+    height: 26px;
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    background: Theme.accent-fill;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+
+    HorizontalLayout {
+        padding-left: 9px;
+        padding-right: 4px;
+        spacing: 6px;
+
+        Centered {
+            width: 13px;
+
+            KindIcon {
+                width: 13px;
+                height: 13px;
+                kind: root.kind;
+                tint: Theme.accent;
+            }
+        }
+
+        Text {
+            text: root.text;
+            color: Theme.text;
+            font-size: 12.5px;
+            vertical-alignment: center;
+        }
+
+        Centered {
+            width: 18px;
+
+            Pressable {
+                width: 18px;
+                height: 18px;
+                border-radius: 5px;
+                takes-focus: false;
+                label: "Remove " + root.text;
+                background: self.has-hover ? Theme.hover : transparent;
+                clicked => {
+                    root.remove();
+                }
+
+                Icon {
+                    width: 11px;
+                    height: 11px;
+                    name: Icons.close;
+                    tint: Theme.faint;
+                }
+            }
+        }
+    }
+}
+
+component Switch inherits Rectangle {
+    in property <bool> on;
+    in property <bool> enabled: true;
+    width: 28px;
+    height: 16px;
+    border-radius: 8px;
+    background: root.on && root.enabled ? Theme.accent : Theme.fill;
+    border-width: root.on && root.enabled ? 0px : 1px;
+    border-color: Theme.line;
+    opacity: root.enabled ? 1.0 : 0.5;
+
+    Rectangle {
+        x: root.on && root.enabled ? 14px : 2px;
+        y: 2px;
+        width: 12px;
+        height: 12px;
+        border-radius: 6px;
+        background: Theme.knob;
+        animate x { duration: 120ms; easing: ease-out; }
+    }
+}
+
+component Checkbox inherits Rectangle {
+    in property <bool> on;
+    in property <bool> enabled: true;
+    in property <bool> radio;
+    width: 16px;
+    height: 16px;
+    border-radius: root.radio ? 8px : 5px;
+    background: root.on ? Theme.accent : transparent;
+    border-width: root.on ? 0px : 1.5px;
+    border-color: root.enabled ? Theme.faint : Theme.line;
+
+    Icon {
+        visible: root.on;
+        width: 11px;
+        height: 11px;
+        name: Icons.check;
+        tint: Theme.on-accent;
+        stroke-width: 2.6px;
+    }
+}
+
+component PanelRowItem inherits Rectangle {
+    in property <PanelRow> item;
+    callback activate();
+    callback adjust(int);
+    height: root.item.kind == "divider" ? 11px : 32px;
+    border-radius: 7px;
+    background: root.item.kind != "divider" && root.item.enabled && (root.item.highlighted || touch.has-hover) ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: root.item.label;
+    accessible-value: root.item.value;
+    accessible-checked: root.item.checked;
+    accessible-enabled: root.item.enabled;
+    accessible-action-default => {
+        root.activate();
+    }
+
+    if root.item.kind == "divider": Rectangle {
+        x: 6px;
+        y: 5px;
+        width: parent.width - 12px;
+        height: 1px;
+        background: Theme.line;
+    }
+
+    touch := TouchArea {
+        enabled: root.item.kind != "divider" && root.item.enabled;
+        clicked => {
+            root.activate();
+        }
+    }
+
+    if root.item.kind != "divider": HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 8px;
+        spacing: 10px;
+
+        if root.item.kind == "check" || root.item.kind == "radio" || root.item.kind == "count": Centered {
+            width: 16px;
+
+            Checkbox {
+                on: root.item.checked;
+                enabled: root.item.enabled;
+                radio: root.item.kind == "radio";
+            }
+        }
+
+        Text {
+            text: root.item.label;
+            color: !root.item.enabled ? Theme.faint : root.item.kind == "navigate" || root.item.kind == "cycle" || root.item.kind == "stepper" || root.item.kind == "switch" ? Theme.muted : Theme.text;
+            font-size: 13px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.item.detail;
+            color: Theme.faint;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+
+        if root.item.kind == "stepper" || (root.item.kind == "count" && root.item.checked): Centered {
+            width: 20px;
+
+            Pressable {
+                width: 20px;
+                height: 20px;
+                border-radius: 5px;
+                takes-focus: false;
+                label: "Decrease " + root.item.label;
+                background: self.has-hover ? Theme.hover : transparent;
+                clicked => {
+                    root.adjust(-1);
+                }
+
+                Icon {
+                    width: 12px;
+                    height: 12px;
+                    name: Icons.chevron-left;
+                    tint: Theme.faint;
+                }
+            }
+        }
+
+        Text {
+            text: root.item.value;
+            color: root.item.tone == "error" ? Theme.error : root.item.tone == "warning" ? Theme.warning : root.item.enabled ? Theme.text : Theme.faint;
+            font-size: 12.5px;
+            vertical-alignment: center;
+            horizontal-alignment: right;
+            overflow: elide;
+            max-width: 220px;
+        }
+
+        if root.item.kind == "stepper" || (root.item.kind == "count" && root.item.checked): Centered {
+            width: 20px;
+
+            Pressable {
+                width: 20px;
+                height: 20px;
+                border-radius: 5px;
+                takes-focus: false;
+                label: "Increase " + root.item.label;
+                background: self.has-hover ? Theme.hover : transparent;
+                clicked => {
+                    root.adjust(1);
+                }
+
+                Icon {
+                    width: 12px;
+                    height: 12px;
+                    name: Icons.chevron-right;
+                    tint: Theme.faint;
+                }
+            }
+        }
+
+        if root.item.kind == "switch": Centered {
+            width: 28px;
+
+            Switch {
+                on: root.item.checked;
+                enabled: root.item.enabled;
+            }
+        }
+
+        if root.item.kind == "navigate" || root.item.kind == "cycle": Centered {
+            width: 11px;
+
+            Icon {
+                width: 11px;
+                height: 11px;
+                name: Icons.chevron-right;
+                tint: Theme.faint;
+            }
+        }
+    }
+}
+
+export component LauncherWindow inherits Window {
+    callback request-hide();
+    callback request-submit(string);
+    callback drive-focus-loss-for-test();
+    callback focus-prompt-for-test();
+    callback focus-panel-for-test();
+    callback mode-selected(string);
+    callback prompt-changed(string);
+    callback autocomplete-navigate(int);
+    callback autocomplete-select(int);
+    callback autocomplete-accept(string) -> string;
+    callback autocomplete-adjust-count(int) -> bool;
+    callback autocomplete-dismiss();
+    callback mention-remove(int) -> string;
+    callback panel-toggle(string);
+    callback panel-close();
+    callback panel-back();
+    callback panel-navigate(int);
+    callback panel-activate(string);
+    callback panel-adjust(string, int);
+    callback panel-activate-highlighted();
+    callback panel-adjust-highlighted(int);
+    callback begin-window-drag();
+    callback system-appearance-changed(bool);
+    callback hold-to-talk-pressed();
+    callback hold-to-talk-released();
+    callback show-error-details();
+    callback desktop-stop-audio();
+    callback desktop-stop-screen-context();
+    callback desktop-delete-artifact(string);
+
+    in-out property <string> prompt-text;
+    in property <string> launcher-mode;
+    in property <[AutocompleteRow]> autocomplete-rows;
+    in property <bool> autocomplete-visible;
+    in property <[MentionChip]> mention-chips;
+    in property <string> workspace-label;
+    in property <string> manager-label;
+    in property <string> service-summary;
+    in property <bool> service-summary-from-prompt;
+    in property <string> profile-label;
+    in property <string> panel-kind;
+    in property <string> panel-title;
+    in property <bool> panel-can-back;
+    in property <string> panel-footer;
+    in property <[PanelRow]> panel-rows;
+    in property <string> desktop-audio-mode-label;
+    in property <string> desktop-audio-state-label;
+    in property <string> desktop-audio-state-tone;
+    in property <bool> desktop-audio-stop-enabled;
+    in property <string> desktop-screen-mode-label;
+    in property <string> desktop-context-target-label;
+    in property <bool> desktop-screen-stop-enabled;
+    in property <[DesktopCaptureEventRow]> desktop-capture-events;
+    in property <[DesktopCaptureArtifactRow]> desktop-capture-artifacts;
+    in property <string> submission-error;
+    in property <bool> submission-retryable;
+    in property <string> submission-notice;
+    in property <string> submission-notice-tone;
+    in property <bool> submitting;
+    in property <string> launcher-font-family;
+    // Set once the window has been placed on screen; later shows keep the
+    // position, including one the user dragged it to.
+    in-out property <bool> window-placed;
+    in property <float> animation-opacity: 1.0;
+    in property <float> animation-scale: 1.0;
+    in property <duration> animation-duration: 0ms;
+
+    property <bool> panel-open: panel-kind != "";
+    property <bool> is-chat: launcher-mode == "chat";
+    property <bool> capture-visible: desktop-audio-stop-enabled || desktop-screen-stop-enabled || desktop-capture-artifacts.length > 0;
+    property <bool> can-send: prompt-text != "" && !submitting;
+    property <length> content-height: layout.preferred-height + 2px;
+    out property <length> preferred-window-height: content-height;
+    // The system appearance, independent of the launcher's own theme
+    // override; the tray icon follows it.
+    out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
+    changed system-dark => {
+        root.system-appearance-changed(self.system-dark);
+    }
+
+    title: "Agent Harbor";
+    no-frame: true;
+    always-on-top: true;
+    background: transparent;
+    default-font-family: launcher-font-family;
+    width: 640px;
+    min-height: content-height;
+    max-height: content-height;
+    forward-focus: prompt-input;
+
+    drive-focus-loss-for-test => {
+        focus-loss-driver.focus();
+        focus-loss-driver.clear-focus();
+    }
+
+    focus-prompt-for-test => {
+        root.focus-prompt-at-end();
+    }
+
+    focus-panel-for-test => {
+        panel-focus.focus();
+    }
+
+    function focus-prompt-at-end() {
+        prompt-input.focus();
+        prompt-input.set-selection-offsets(2147483647, 2147483647);
+    }
+
+    function open-panel(kind: string) {
+        root.panel-toggle(kind);
+        if (root.panel-kind != "") {
+            panel-focus.focus();
+        } else {
+            prompt-input.focus();
+        }
+    }
+
+    function close-panel() {
+        root.panel-close();
+        prompt-input.focus();
+    }
+
+    function submit() {
+        if (root.can-send) {
+            root.request-submit(root.prompt-text);
+        }
+    }
+
+    card := Rectangle {
+        opacity: root.animation-opacity;
+        x: root.width * (1.0 - root.animation-scale) / 2;
+        y: root.height * (1.0 - root.animation-scale) / 2;
+        width: root.width * root.animation-scale;
+        height: root.height * root.animation-scale;
+        border-radius: 14px;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.line;
+        clip: true;
+        animate opacity, x, y, width, height {
+            duration: root.animation-duration;
+            easing: ease-out;
+        }
+
+        shell-focus := FocusScope {
+            forward-focus: prompt-input;
+            focus-on-tab-navigation: false;
+            focus-on-click: false;
+
+            // Dragging any empty part of the composer moves the window, as in
+            // Spotlight. Controls above it take their own clicks.
+            TouchArea {
+                pointer-event(event) => {
+                    if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                        root.begin-window-drag();
+                    }
+                }
+            }
+
+            key-pressed(event) => {
+                if (event.text == Key.Escape) {
+                    if (root.panel-open) {
+                        root.close-panel();
+                    } else {
+                        root.request-hide();
+                    }
+                    accept
+                } else if (event.modifiers.control && event.text == ",") {
+                    root.open-panel(root.is-chat ? "chat-options" : "task-options");
+                    accept
+                } else {
+                    reject
+                }
+            }
+
+            layout := VerticalLayout {
+                // Prompt
+                prompt-area := Rectangle {
+                    height: clamp(prompt-input.preferred-height, 22px, 200px) + 34px;
+                    opacity: root.submitting ? 0.6 : 1.0;
+
+                    flick := Flickable {
+                        x: 22px;
+                        y: 18px;
+                        width: parent.width - 44px;
+                        height: parent.height - 30px;
+                        viewport-height: max(self.height, prompt-input.preferred-height);
+
+                        prompt-input := TextInput {
+                            width: flick.width;
+                            height: max(flick.height, self.preferred-height);
+                            text <=> root.prompt-text;
+                            font-size: 15px;
+                            color: Theme.text;
+                            selection-background-color: Theme.selection;
+                            selection-foreground-color: Theme.text;
+                            single-line: false;
+                            wrap: word-wrap;
+                            read-only: root.submitting;
+                            accessible-label: root.is-chat ? "Message to web chat services" : "Message to the workspace manager";
+
+                            // Keep the caret visible once the prompt outgrows the
+                            // composer and starts to scroll.
+                            cursor-position-changed(position) => {
+                                if (self.preferred-height <= flick.height) {
+                                    flick.viewport-y = 0px;
+                                } else if (position.y + flick.viewport-y < 0) {
+                                    flick.viewport-y = -position.y;
+                                } else if (position.y + flick.viewport-y + 20px > flick.height) {
+                                    flick.viewport-y = flick.height - position.y - 20px;
+                                }
+                            }
+
+                            edited => {
+                                root.prompt-changed(self.text);
+                            }
+
+                            key-pressed(event) => {
+                                if (root.autocomplete-visible) {
+                                    if (event.text == Key.Escape) {
+                                        root.autocomplete-dismiss();
+                                        return accept;
+                                    } else if (event.text == Key.UpArrow) {
+                                        root.autocomplete-navigate(-1);
+                                        return accept;
+                                    } else if (event.text == Key.DownArrow) {
+                                        root.autocomplete-navigate(1);
+                                        return accept;
+                                    } else if (event.text == Key.LeftArrow || event.text == Key.RightArrow) {
+                                        if (root.autocomplete-adjust-count(event.text == Key.LeftArrow ? -1 : 1)) {
+                                            return accept;
+                                        }
+                                        return reject;
+                                    } else if (event.text == Key.Tab || (event.text == Key.Return && !event.modifiers.shift)) {
+                                        root.prompt-text = root.autocomplete-accept(root.prompt-text);
+                                        root.focus-prompt-at-end();
+                                        return accept;
+                                    }
+                                }
+                                if (event.text == Key.Return && !event.modifiers.shift) {
+                                    root.submit();
+                                    return accept;
+                                }
+                                reject
+                            }
+                        }
+                    }
+
+                    Text {
+                        visible: root.prompt-text == "";
+                        x: flick.x;
+                        y: flick.y;
+                        width: flick.width;
+                        text: root.is-chat ? "Ask one or more services…  @ to pick services, / for research" : "Tell the workspace manager what to do…  @ for agents and files, / for workflows";
+                        color: Theme.faint;
+                        font-size: 15px;
+                        overflow: elide;
+                    }
+                }
+
+                // Autocomplete
+                if root.autocomplete-visible: VerticalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    padding-bottom: 8px;
+
+                    for row[index] in root.autocomplete-rows: Rectangle {
+                        height: 32px;
+                        border-radius: 8px;
+                        background: row.highlighted ? Theme.fill : row-touch.has-hover ? Theme.hover : transparent;
+                        accessible-role: list-item;
+                        accessible-label: row.label + ", " + row.kind-label;
+
+                        row-touch := TouchArea {
+                            clicked => {
+                                root.autocomplete-select(index);
+                                root.prompt-text = root.autocomplete-accept(root.prompt-text);
+                                root.focus-prompt-at-end();
+                            }
+                        }
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 10px;
+
+                            Centered {
+                                width: 14px;
+
+                                KindIcon {
+                                    width: 14px;
+                                    height: 14px;
+                                    kind: row.kind;
+                                    tint: row.highlighted ? Theme.accent : Theme.faint;
+                                }
+                            }
+
+                            Text {
+                                text: row.label;
+                                color: Theme.text;
+                                font-size: 13px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: row.detail;
+                                color: Theme.faint;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: row.kind-label;
+                                color: Theme.faint;
+                                font-size: 11px;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+
+                // Understood mentions
+                if root.mention-chips.length > 0 && !root.autocomplete-visible: HorizontalLayout {
+                    padding-left: 18px;
+                    padding-right: 18px;
+                    padding-bottom: 12px;
+                    spacing: 6px;
+
+                    for chip[index] in root.mention-chips: MentionChipItem {
+                        text: chip.label;
+                        kind: chip.kind;
+                        remove => {
+                            root.prompt-text = root.mention-remove(index);
+                            root.focus-prompt-at-end();
+                        }
+                    }
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                    }
+                }
+
+                // Active desktop capture, shown only while something is live
+                // or a retained capture is waiting for a decision.
+                if root.capture-visible: VerticalLayout {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    padding-bottom: 12px;
+                    spacing: 6px;
+
+                    if root.desktop-audio-stop-enabled: Rectangle {
+                        height: 36px;
+                        border-radius: 9px;
+                        background: Theme.fill;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 6px;
+                            spacing: 10px;
+
+                            Centered {
+                                width: 15px;
+
+                                Icon {
+                                    width: 15px;
+                                    height: 15px;
+                                    name: Icons.mic;
+                                    tint: root.desktop-audio-state-tone == "error" ? Theme.error : Theme.accent;
+                                }
+                            }
+
+                            Text {
+                                text: root.desktop-audio-state-label + " · " + root.desktop-audio-mode-label;
+                                color: Theme.text;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                text: root.desktop-capture-events.length > 0 ? root.desktop-capture-events[root.desktop-capture-events.length - 1].detail : "";
+                                color: Theme.faint;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            Centered {
+                                width: 52px;
+
+                                Pressable {
+                                    width: 52px;
+                                    height: 26px;
+                                    border-radius: 6px;
+                                    label: "Stop audio";
+                                    background: self.has-hover ? Theme.hover : transparent;
+                                    clicked => {
+                                        root.desktop-stop-audio();
+                                    }
+
+                                    Text {
+                                        text: "Stop";
+                                        color: Theme.muted;
+                                        font-size: 12.5px;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.desktop-screen-stop-enabled: Rectangle {
+                        height: 36px;
+                        border-radius: 9px;
+                        background: Theme.fill;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 6px;
+                            spacing: 10px;
+
+                            Centered {
+                                width: 15px;
+
+                                Icon {
+                                    width: 15px;
+                                    height: 15px;
+                                    name: Icons.screen;
+                                    tint: Theme.warning;
+                                }
+                            }
+
+                            Text {
+                                text: root.desktop-screen-mode-label;
+                                color: Theme.text;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                            }
+
+                            Text {
+                                text: root.desktop-context-target-label;
+                                color: Theme.faint;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            Centered {
+                                width: 52px;
+
+                                Pressable {
+                                    width: 52px;
+                                    height: 26px;
+                                    border-radius: 6px;
+                                    label: "Stop screen context";
+                                    background: self.has-hover ? Theme.hover : transparent;
+                                    clicked => {
+                                        root.desktop-stop-screen-context();
+                                    }
+
+                                    Text {
+                                        text: "Stop";
+                                        color: Theme.muted;
+                                        font-size: 12.5px;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.desktop-capture-artifacts.length > 0: HorizontalLayout {
+                        spacing: 6px;
+
+                        for artifact in root.desktop-capture-artifacts: Rectangle {
+                            height: 26px;
+                            horizontal-stretch: 0;
+                            border-radius: 7px;
+                            background: Theme.fill;
+
+                            HorizontalLayout {
+                                padding-left: 9px;
+                                padding-right: artifact.delete-eligible ? 4px : 9px;
+                                spacing: 6px;
+
+                                Text {
+                                    text: artifact.label + " · " + artifact.retention-label;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+
+                                if artifact.delete-eligible: Centered {
+                                    width: 18px;
+
+                                    Pressable {
+                                        width: 18px;
+                                        height: 18px;
+                                        border-radius: 5px;
+                                        takes-focus: false;
+                                        label: "Delete " + artifact.label;
+                                        background: self.has-hover ? Theme.hover : transparent;
+                                        clicked => {
+                                            root.desktop-delete-artifact(artifact.id);
+                                        }
+
+                                        Icon {
+                                            width: 11px;
+                                            height: 11px;
+                                            name: Icons.close;
+                                            tint: Theme.faint;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+
+                // Submission status
+                if root.submission-error != "" || root.submission-notice != "" || root.submitting: Rectangle {
+                    height: 48px;
+
+                    Rectangle {
+                        x: 14px;
+                        y: 0px;
+                        width: parent.width - 28px;
+                        height: 36px;
+                        border-radius: 9px;
+                        background: Theme.fill;
+                        accessible-role: text;
+                        accessible-label: status-text.text;
+
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 6px;
+                            spacing: 10px;
+
+                            Centered {
+                                width: 7px;
+
+                                Rectangle {
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 3.5px;
+                                background: root.submission-error != "" ? Theme.error : root.submitting ? Theme.accent : root.submission-notice-tone == "warning" ? Theme.warning : Theme.accent;
+                                }
+                            }
+
+                            status-text := Text {
+                                text: root.submission-error != "" ? root.submission-error : root.submitting ? (root.is-chat ? "Sending…" : "Handing the task to Agent Harbor…") : root.submission-notice;
+                                color: Theme.text;
+                                font-size: 12.5px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+
+                            if root.submission-retryable: Centered {
+                                width: 60px;
+
+                                Pressable {
+                                    width: 60px;
+                                    height: 26px;
+                                    border-radius: 6px;
+                                    label: "Error details";
+                                    background: self.has-hover ? Theme.hover : transparent;
+                                    clicked => {
+                                        root.show-error-details();
+                                    }
+
+                                    Text {
+                                        text: "Details";
+                                        color: Theme.muted;
+                                        font-size: 12.5px;
+                                    }
+                                }
+                            }
+
+                            if root.submission-retryable: Centered {
+                                width: 56px;
+
+                                Pressable {
+                                    width: 56px;
+                                    height: 26px;
+                                    border-radius: 6px;
+                                    label: "Retry";
+                                    background: Theme.surface;
+                                    border-width: 1px;
+                                    border-color: Theme.line;
+                                    clicked => {
+                                        root.submit();
+                                    }
+
+                                    Text {
+                                        text: "Retry";
+                                        color: Theme.text;
+                                        font-size: 12.5px;
+                                        font-weight: 600;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Toolbar
+                Rectangle {
+                    height: 54px;
+
+                    Rectangle {
+                        y: 0px;
+                        height: 1px;
+                        background: Theme.line;
+                    }
+
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        padding-top: 10px;
+                        padding-bottom: 12px;
+                        spacing: 4px;
+
+                        Rectangle {
+                            width: mode-row.preferred-width;
+                            height: 32px;
+                            border-radius: 9px;
+                            background: Theme.fill;
+
+                            mode-row := HorizontalLayout {
+                                padding: 2px;
+
+                                Segment {
+                                    text: "Task";
+                                    label: "Task mode";
+                                    selected: !root.is-chat;
+                                    clicked => {
+                                        root.mode-selected("coding");
+                                    }
+                                }
+
+                                Segment {
+                                    text: "Chat";
+                                    label: "Web chat mode";
+                                    selected: root.is-chat;
+                                    clicked => {
+                                        root.mode-selected("chat");
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 6px;
+                        }
+
+                        if !root.is-chat: ToolbarChip {
+                            text: root.workspace-label;
+                            label: "Workspace: " + root.workspace-label;
+                            open: root.panel-kind == "workspace";
+                            clicked => {
+                                root.open-panel("workspace");
+                            }
+                        }
+
+                        if !root.is-chat: ToolbarChip {
+                            text: "Manager · " + root.manager-label;
+                            label: "Manager model: " + root.manager-label;
+                            open: root.panel-kind == "manager";
+                            clicked => {
+                                root.open-panel("manager");
+                            }
+                        }
+
+                        if root.is-chat: ToolbarChip {
+                            text: root.service-summary;
+                            label: "Services: " + root.service-summary;
+                            emphasized: root.service-summary-from-prompt;
+                            open: root.panel-kind == "services";
+                            clicked => {
+                                root.open-panel("services");
+                            }
+                        }
+
+                        if root.is-chat: ToolbarChip {
+                            text: root.profile-label;
+                            label: "Browser profile: " + root.profile-label;
+                            open: root.panel-kind == "profile";
+                            clicked => {
+                                root.open-panel("profile");
+                            }
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+                        }
+
+                        IconButton {
+                            icon: Icons.sliders;
+                            label: "Options";
+                            active: root.panel-kind == "task-options" || root.panel-kind == "chat-options" || root.panel-kind == "repository" || root.panel-kind == "branch" || root.panel-kind == "agents";
+                            clicked => {
+                                root.open-panel(root.is-chat ? "chat-options" : "task-options");
+                            }
+                        }
+
+                        // Hold to talk, like the global hold-to-talk shortcut
+                        // (PRD "Hold-To-Talk Shortcut").
+                        mic := Rectangle {
+                            width: 32px;
+                            height: 32px;
+                            border-radius: 8px;
+                            background: root.desktop-audio-stop-enabled ? Theme.accent-fill : mic-touch.has-hover ? Theme.hover : transparent;
+                            accessible-role: button;
+                            accessible-label: "Hold to talk";
+
+                            mic-touch := TouchArea {
+                                pointer-event(event) => {
+                                    if (event.button == PointerEventButton.left) {
+                                        if (event.kind == PointerEventKind.down) {
+                                            root.hold-to-talk-pressed();
+                                        } else if (event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) {
+                                            root.hold-to-talk-released();
+                                        }
+                                    }
+                                }
+                            }
+
+                            Icon {
+                                width: 16px;
+                                height: 16px;
+                                name: Icons.mic;
+                                tint: root.desktop-audio-stop-enabled ? Theme.accent : Theme.muted;
+                            }
+                        }
+
+                        Rectangle {
+                            width: 4px;
+                        }
+
+                        Pressable {
+                            width: 32px;
+                            height: 32px;
+                            border-radius: 16px;
+                            label: root.is-chat ? "Send to services" : "Send to the workspace manager";
+                            enabled: root.can-send;
+                            background: root.can-send ? Theme.send : Theme.fill;
+                            clicked => {
+                                root.submit();
+                            }
+
+                            Icon {
+                                width: 16px;
+                                height: 16px;
+                                name: Icons.arrow-up;
+                                tint: root.can-send ? Theme.on-send : Theme.faint;
+                                stroke-width: 2.2px;
+                            }
+                        }
+                    }
+                }
+
+                // Panel: options, pickers and services
+                Rectangle {
+                    visible: root.panel-open;
+                    height: root.panel-open ? panel-layout.preferred-height : 0px;
+
+                    Rectangle {
+                        y: 0px;
+                        height: 1px;
+                        background: Theme.line;
+                    }
+
+                    panel-focus := FocusScope {
+                        enabled: root.panel-open;
+                        focus-on-tab-navigation: root.panel-open;
+
+                        key-pressed(event) => {
+                            if (event.text == Key.UpArrow) {
+                                root.panel-navigate(-1);
+                            } else if (event.text == Key.DownArrow) {
+                                root.panel-navigate(1);
+                            } else if (event.text == Key.Return || event.text == " ") {
+                                root.panel-activate-highlighted();
+                                if (root.panel-kind == "") {
+                                    prompt-input.focus();
+                                }
+                            } else if (event.text == Key.LeftArrow) {
+                                root.panel-adjust-highlighted(-1);
+                            } else if (event.text == Key.RightArrow) {
+                                root.panel-adjust-highlighted(1);
+                            } else if (event.text == Key.Backspace && root.panel-can-back) {
+                                root.panel-back();
+                            } else if (event.text == Key.Escape) {
+                                if (root.panel-can-back) {
+                                    root.panel-back();
+                                } else {
+                                    root.close-panel();
+                                }
+                            } else {
+                                return reject;
+                            }
+                            accept
+                        }
+
+                        panel-layout := VerticalLayout {
+                            padding: 6px;
+                            padding-top: 7px;
+
+                            if root.panel-title != "": HorizontalLayout {
+                                height: 32px;
+                                padding-left: 4px;
+                                padding-right: 10px;
+                                spacing: 4px;
+
+                                if root.panel-can-back: Centered {
+                                    width: 24px;
+
+                                    Pressable {
+                                        width: 24px;
+                                        height: 24px;
+                                        border-radius: 6px;
+                                        takes-focus: false;
+                                        label: "Back";
+                                        background: self.has-hover ? Theme.hover : transparent;
+                                        clicked => {
+                                            root.panel-back();
+                                            panel-focus.focus();
+                                        }
+
+                                        Icon {
+                                            width: 13px;
+                                            height: 13px;
+                                            name: Icons.chevron-left;
+                                            tint: Theme.muted;
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: root.panel-title;
+                                    color: Theme.muted;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                            }
+
+                            for row in root.panel-rows: PanelRowItem {
+                                item: row;
+                                activate => {
+                                    root.panel-activate(row.id);
+                                    if (root.panel-kind == "") {
+                                        prompt-input.focus();
+                                    } else {
+                                        panel-focus.focus();
+                                    }
+                                }
+                                adjust(delta) => {
+                                    root.panel-adjust(row.id, delta);
+                                    panel-focus.focus();
+                                }
+                            }
+
+                            if root.panel-footer != "": HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                padding-top: 6px;
+                                padding-bottom: 6px;
+
+                                Text {
+                                    text: root.panel-footer;
+                                    color: Theme.faint;
+                                    font-size: 11.5px;
+                                    wrap: word-wrap;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    focus-loss-driver := FocusScope {
+        width: 0px;
+        height: 0px;
+
+        focus-lost(reason) => {
+            root.request-hide();
+        }
+    }
+}

@@ -1,15 +1,27 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah credentials mint` — mint a long-lived issued token through an
-//! already-authenticated browser and seal it in the vault (CM1).
+//! `ah credentials mint` — mint a provider credential through the provider's own
+//! login, store it as a registry account, and seal it in the vault (CM1, G7/G8).
 //!
-//! For Claude this orchestrates the provider's own mint CLI (`claude
-//! setup-token`), which brings its own browser/OAuth handling — so AH does not
-//! need to drive the browser itself. AH wraps it: run → capture the minted
-//! `CLAUDE_CODE_OAUTH_TOKEN` → seal it as a shared `LongLivedIssuedToken` in the
-//! local vault (and, later, sync it to a remote server). See
-//! `specs/Credential-Minting-and-Sync.md`.
+//! Every provider brings its own browser/OAuth handling, so AH never drives a
+//! browser itself; it orchestrates the provider CLI and captures the result:
+//!
+//! - **claude** — `claude setup-token` → the ~1-year `CLAUDE_CODE_OAUTH_TOKEN`,
+//!   stored as a shared `LongLivedIssuedToken`;
+//! - **codex** — `codex login` with `HOME`/`CODEX_HOME` pointed at a fresh
+//!   temporary directory → the resulting `auth.json`;
+//! - **gemini** — the Gemini CLI's "Login with Google" in a fresh temporary
+//!   `HOME` → `oauth_creds.json` (+ `google_accounts.json`, `settings.json`).
+//!
+//! The isolated homes are the existing `ah credentials add` acquisition
+//! pipeline, so the user's real `~/.codex` / `~/.gemini` profile is untouched.
+//! `--from-stdin` / `--from-file` take an already-minted credential instead
+//! (the deterministic path). The credential becomes a registry account
+//! (`accounts.toml` + `keys/{account}/{agent}.{json,enc}`) that `ah credentials
+//! list` and `ah agent start --account` read, and — when this device has a vault
+//! — is sealed via [`vault_bridge`] so `ah credentials push` carries it to other
+//! machines. See `specs/Credential-Minting-and-Sync.md`.
 //!
 //! Output discipline (`specs/Logging-Guidelines.md`, "CLI User Interface
 //! Output"): everything this command shows the user is UI, not logging, so it is
@@ -20,12 +32,23 @@
 //! panicking the way `println!` does on a closed pipe.
 
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use ah_credentials::{CapturedCredential, CredentialsConfig, store_shared_setup_token};
+use ah_agents::{AcquisitionOptions, codex::CodexAgent, gemini::GeminiAgent, run_acquisition};
+use ah_credentials::storage::{
+    credential_file_path, load_registry, save_registry, write_account_credentials,
+};
+use ah_credentials::validation::validate_account_name;
+use ah_credentials::{
+    Account, AccountStatus, AgentSoftware, CapturedCredential, CredentialKind, CredentialsConfig,
+    setup_token_credential_json,
+};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use serde_json::Value;
+
+use crate::credentials::vault_bridge;
 
 /// Approximate lifetime stamped on a freshly minted Claude setup-token (the real
 /// expiry is embedded in the token; this metadata just drives refresh urgency).
@@ -78,19 +101,25 @@ fn tee_lines(reader: impl BufRead, out: &mut impl Write) -> Result<String> {
     Ok(captured)
 }
 
-/// Write the command's result — where the minted token was sealed and what to
-/// do next — to `out` (stdout in production).
-fn write_mint_summary(out: &mut impl Write, account: &str, vault_path: &Path) -> Result<()> {
+/// Write the command's result — which account now holds the minted credential
+/// and where its registry key file lives — to `out` (stdout in production).
+fn write_mint_summary(
+    out: &mut impl Write,
+    provider: MintProvider,
+    account: &str,
+    key_path: &Path,
+) -> Result<()> {
     writeln!(
         out,
-        "✓ Minted and vaulted a Claude setup-token for account '{account}' \
-         (LongLivedIssuedToken, shared) at {}",
-        vault_path.display()
+        "✓ Minted a {} credential into account '{account}' ({})",
+        provider.display_name(),
+        key_path.display()
     )?;
     writeln!(
         out,
-        "  This is a fleet-wide credential; sync it to a remote server with \
-         `ah credentials push --server <url>` (CM2) to use it on all executors."
+        "  Use it with `ah agent start --agent {} --account {account}`; sync it to other \
+         machines with `ah credentials push --server <name>`.",
+        provider.agent().cli_arg()
     )?;
     Ok(())
 }
@@ -119,8 +148,12 @@ fn extract_anthropic_token(output: &str) -> Option<String> {
 /// Run `claude setup-token` interactively, teeing its stdout so the user sees the
 /// consent URL / instructions while we also capture the minted token. stdin and
 /// stderr are inherited so the interactive flow works normally.
-fn run_claude_setup_token(claude_bin: &str) -> Result<String> {
-    let mut child = Command::new(claude_bin)
+fn run_claude_setup_token(claude_bin: &str, browser_cmd: Option<&str>) -> Result<String> {
+    let mut command = Command::new(claude_bin);
+    if let Some(browser) = browser_cmd {
+        command.env("BROWSER", browser);
+    }
+    let mut child = command
         .arg("setup-token")
         .stdin(Stdio::inherit())
         .stderr(Stdio::inherit())
@@ -146,45 +179,168 @@ fn run_claude_setup_token(claude_bin: &str) -> Result<String> {
     Ok(captured)
 }
 
-/// `ah credentials mint` entry point.
-pub async fn run_mint(
-    config: &CredentialsConfig,
-    provider: &str,
-    account: &str,
-    vault_passphrase: Option<String>,
-    claude_bin: &str,
-    token_stdin: bool,
-) -> Result<()> {
-    if !provider.eq_ignore_ascii_case("claude") {
-        bail!(
-            "`ah credentials mint` currently supports --provider claude only (got '{provider}'). \
-             Other providers are tracked as later milestones in \
-             specs/Credential-Minting-and-Sync.md."
-        );
+/// The providers `ah credentials mint` can mint for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MintProvider {
+    /// Claude Code: a ~1-year `CLAUDE_CODE_OAUTH_TOKEN` via `claude setup-token`.
+    Claude,
+    /// Codex: a ChatGPT-subscription `auth.json` via `codex login`.
+    Codex,
+    /// Gemini CLI: Google OAuth files via the CLI's own "Login with Google".
+    Gemini,
+}
+
+impl MintProvider {
+    /// Parse the `--provider` value (case-insensitive).
+    pub fn parse(provider: &str) -> Result<Self> {
+        match provider.to_ascii_lowercase().as_str() {
+            "claude" => Ok(Self::Claude),
+            "codex" | "chatgpt" | "openai" => Ok(Self::Codex),
+            "gemini" | "google" => Ok(Self::Gemini),
+            other => bail!(
+                "`ah credentials mint` supports --provider claude, codex or gemini (got '{other}')"
+            ),
+        }
     }
 
-    // Obtain the minted token: either read one the user already minted (stdin —
-    // the fully-deterministic path), or orchestrate `claude setup-token`.
-    let token = if token_stdin {
+    /// The registry agent this provider's credential is stored for.
+    pub fn agent(self) -> AgentSoftware {
+        match self {
+            Self::Claude => AgentSoftware::Claude,
+            Self::Codex => AgentSoftware::Codex,
+            Self::Gemini => AgentSoftware::Gemini,
+        }
+    }
+
+    fn display_name(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude setup-token",
+            Self::Codex => "Codex (ChatGPT)",
+            Self::Gemini => "Gemini (Google OAuth)",
+        }
+    }
+}
+
+/// Parsed `ah credentials mint` arguments.
+#[derive(Debug, Clone)]
+pub struct MintArgs {
+    /// `claude`, `codex` or `gemini`.
+    pub provider: String,
+    /// Account name to store the credential under.
+    pub account: String,
+    /// Vault passphrase (flag → `AH_VAULT_PASSPHRASE` → prompt on a terminal).
+    pub vault_passphrase: Option<String>,
+    /// Claude Code binary for `claude setup-token`.
+    pub claude_bin: String,
+    /// Read the credential from stdin instead of running the provider login.
+    pub from_stdin: bool,
+    /// Read the credential from this file (or, for codex/gemini, directory).
+    pub from_file: Option<PathBuf>,
+    /// Store the registry key file encrypted at rest (with the vault passphrase).
+    pub encrypted: bool,
+    /// Browser command handed to the provider login as `$BROWSER`.
+    pub browser_cmd: Option<String>,
+}
+
+/// How long an interactive codex/gemini login may take before it is abandoned.
+const INTERACTIVE_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// `ah credentials mint` entry point.
+///
+/// Every provider ends the same way: the credential becomes a registry account
+/// (`accounts.toml` + `keys/{account}/{agent}.{json,enc}`, so `ah credentials
+/// list` and `ah agent start --account` see it) and, when this device has a
+/// vault, is sealed into it so `ah credentials push` carries it to other
+/// machines. Re-minting into an existing account replaces its credential — that
+/// is the recovery action for an expired or revoked token.
+pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> {
+    let provider = MintProvider::parse(&args.provider)?;
+    if args.from_stdin && args.from_file.is_some() {
+        bail!("--from-stdin and --from-file are mutually exclusive");
+    }
+    validate_account_name(&args.account)
+        .map_err(|e| anyhow::anyhow!("invalid account name '{}': {e}", args.account))?;
+
+    // The at-rest passphrase is needed up front when encrypting, so the user is
+    // prompted once and the same passphrase then unlocks the vault for sealing.
+    let vault_passphrase = if args.encrypted {
+        Some(resolve_vault_passphrase(args.vault_passphrase.clone())?)
+    } else {
+        args.vault_passphrase.clone()
+    };
+
+    let credential = match provider {
+        MintProvider::Claude => mint_claude(&args).await?,
+        MintProvider::Codex | MintProvider::Gemini => {
+            mint_via_provider_login(config, provider, &args).await?
+        }
+    };
+
+    let (account, key_path) = store_minted_account(
+        config,
+        provider,
+        &args.account,
+        &credential,
+        args.encrypted,
+        vault_passphrase.as_deref(),
+    )
+    .await?;
+
+    let seal = vault_bridge::seal_after_store(
+        config,
+        &account.name,
+        &account.agent,
+        vault_passphrase.clone(),
+        vault_passphrase.as_deref(),
+    )
+    .await;
+
+    write_mint_summary(
+        &mut std::io::stdout().lock(),
+        provider,
+        &account.name,
+        &key_path,
+    )?;
+    let mut err = std::io::stderr().lock();
+    writeln!(err, "  {}", vault_bridge::seal_after_store_note(&seal))?;
+    let envelope = ah_credentials::RegistryVaultPayload::from_account(&account, credential, None);
+    if envelope.is_rotating() {
+        writeln!(
+            err,
+            "  Note: {}",
+            vault_bridge::rotating_credential_warning(&vault_bridge::account_label(
+                &account.name,
+                &account.agent
+            ))
+        )?;
+    }
+    Ok(())
+}
+
+/// Claude: a setup-token from stdin, a file, or `claude setup-token`.
+async fn mint_claude(args: &MintArgs) -> Result<Value> {
+    let token = if args.from_stdin {
         writeln!(
             std::io::stderr(),
             "Reading a pre-minted setup token from stdin…"
         )?;
         let mut buf = String::new();
         std::io::stdin().read_line(&mut buf)?;
-        let t = buf.trim().to_string();
-        if t.is_empty() {
-            bail!("no token provided on stdin");
-        }
-        t
+        buf.trim().to_string()
+    } else if let Some(path) = &args.from_file {
+        std::fs::read_to_string(path)
+            .with_context(|| format!("read setup token from {}", path.display()))?
+            .trim()
+            .to_string()
     } else {
+        let claude_bin = &args.claude_bin;
         writeln!(
             std::io::stderr(),
             "Minting a long-lived Claude setup-token via `{claude_bin} setup-token`.\n\
              Complete the consent in the browser it opens (your already-authenticated\n\
-             session approves it). The token will be captured and sealed in the vault."
+             session approves it). The token is then stored and sealed in the vault."
         )?;
-        let output = run_claude_setup_token(claude_bin)?;
+        let output = run_claude_setup_token(claude_bin, args.browser_cmd.as_deref())?;
         match extract_anthropic_token(&output) {
             Some(t) => t,
             None => {
@@ -195,14 +351,13 @@ pub async fn run_mint(
                     &mut std::io::stdin().lock(),
                     &mut std::io::stderr(),
                 )?;
-                let t = line.trim().to_string();
-                if t.is_empty() {
-                    bail!("no token captured from `claude setup-token` and none pasted");
-                }
-                t
+                line.trim().to_string()
             }
         }
     };
+    if token.is_empty() {
+        bail!("no Claude setup token was provided or captured");
+    }
 
     let expires_at = (Utc::now() + chrono::Duration::days(CLAUDE_SETUP_TOKEN_APPROX_DAYS))
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -212,13 +367,207 @@ pub async fn run_mint(
         expires_at: Some(expires_at),
         mint_count: None,
     };
+    Ok(setup_token_credential_json(&captured))
+}
 
-    let passphrase = resolve_vault_passphrase(vault_passphrase)?;
-    let path = store_shared_setup_token(config, account, &captured, &passphrase)
+/// Codex / Gemini: the provider's own login, run in an isolated temporary HOME
+/// (`CODEX_HOME` / `~/.gemini` inside it) so the user's main profile is never
+/// touched — or a deterministic `--from-stdin` / `--from-file` import.
+async fn mint_via_provider_login(
+    config: &CredentialsConfig,
+    provider: MintProvider,
+    args: &MintArgs,
+) -> Result<Value> {
+    let raw = if args.from_stdin {
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
+        Some(
+            serde_json::from_str::<Value>(buf.trim())
+                .context("stdin must hold the provider's credential JSON")?,
+        )
+    } else if let Some(path) = &args.from_file {
+        Some(read_provider_credential_path(provider, path)?)
+    } else {
+        None
+    };
+    let credential = match raw {
+        Some(value) => normalize_provider_credential(provider, value)?,
+        None => {
+            let mut options = AcquisitionOptions::with_temp_root(config.temp_dir()?);
+            options.timeout = INTERACTIVE_LOGIN_TIMEOUT;
+            if let Some(browser) = &args.browser_cmd {
+                options.env_overrides.push(("BROWSER".to_string(), browser.clone()));
+            }
+            let mut err = std::io::stderr().lock();
+            let result = match provider {
+                MintProvider::Codex => {
+                    writeln!(
+                        err,
+                        "Running `codex login` in an isolated CODEX_HOME (your ~/.codex is not \
+                         touched). Complete the ChatGPT sign-in in the browser it opens."
+                    )?;
+                    drop(err);
+                    run_acquisition(&CodexAgent::new(), options).await
+                }
+                MintProvider::Gemini => {
+                    writeln!(
+                        err,
+                        "Starting the Gemini CLI in an isolated HOME (your ~/.gemini is not \
+                         touched). Choose \"Login with Google\", finish the browser consent, \
+                         then type /quit to return here."
+                    )?;
+                    drop(err);
+                    run_acquisition(&GeminiAgent::new(), options).await
+                }
+                MintProvider::Claude => unreachable!("claude mints via setup-token"),
+            }
+            .with_context(|| {
+                format!(
+                    "{} login did not produce credentials",
+                    provider.display_name()
+                )
+            })?;
+            normalize_provider_credential(provider, result.credentials)?
+        }
+    };
+    Ok(credential)
+}
+
+/// Read a `--from-file` source. A directory is the provider's config home
+/// (`CODEX_HOME`, or a `.gemini` directory); a file is the credential JSON.
+fn read_provider_credential_path(provider: MintProvider, path: &Path) -> Result<Value> {
+    let read_json = |p: &Path| -> Result<Value> {
+        let text = std::fs::read_to_string(p).with_context(|| format!("read {}", p.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parse {} as JSON", p.display()))
+    };
+    if !path.is_dir() {
+        return read_json(path);
+    }
+    match provider {
+        MintProvider::Codex => read_json(&path.join("auth.json")),
+        MintProvider::Gemini => {
+            // Same file set `GeminiAgent::extract_credentials` captures.
+            let mut map = serde_json::Map::new();
+            for name in GEMINI_CREDENTIAL_FILES {
+                let file = path.join(name);
+                if file.is_file() {
+                    map.insert(name.to_string(), read_json(&file)?);
+                }
+            }
+            Ok(Value::Object(map))
+        }
+        MintProvider::Claude => bail!("--from-file for claude takes a token file, not a directory"),
+    }
+}
+
+/// The Gemini CLI files that together make up a Google-OAuth login.
+const GEMINI_CREDENTIAL_FILES: [&str; 3] =
+    ["google_accounts.json", "oauth_creds.json", "settings.json"];
+
+/// Validate a captured/imported provider credential and bring it into the
+/// registry shape `ah credentials add/import` already produce for that agent.
+fn normalize_provider_credential(provider: MintProvider, value: Value) -> Result<Value> {
+    match provider {
+        MintProvider::Codex => {
+            let has_tokens = value
+                .get("tokens")
+                .and_then(|t| t.get("access_token").or_else(|| t.get("refresh_token")))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let has_api_key = value
+                .get("OPENAI_API_KEY")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if !has_tokens && !has_api_key {
+                bail!(
+                    "this does not look like a Codex auth.json (no tokens.access_token / \
+                     tokens.refresh_token and no OPENAI_API_KEY)"
+                );
+            }
+            Ok(value)
+        }
+        MintProvider::Gemini => {
+            // Accept the multi-file map AH stores, or a bare oauth_creds.json.
+            let map = if value.get("oauth_creds.json").is_some() {
+                value
+            } else if value.get("refresh_token").is_some() || value.get("access_token").is_some() {
+                serde_json::json!({ "oauth_creds.json": value })
+            } else {
+                bail!(
+                    "this does not look like Gemini OAuth credentials (expected oauth_creds.json \
+                     content, or a map containing it)"
+                );
+            };
+            let oauth = &map["oauth_creds.json"];
+            let usable = ["refresh_token", "access_token"]
+                .iter()
+                .any(|k| oauth.get(*k).and_then(Value::as_str).is_some_and(|s| !s.is_empty()));
+            if !usable {
+                bail!("Gemini oauth_creds.json holds neither a refresh_token nor an access_token");
+            }
+            Ok(map)
+        }
+        MintProvider::Claude => Ok(value),
+    }
+}
+
+/// Create or update the registry account for a minted credential and write its
+/// key file. Returns the stored account and the key-file path.
+async fn store_minted_account(
+    config: &CredentialsConfig,
+    provider: MintProvider,
+    account_name: &str,
+    credential: &Value,
+    encrypted: bool,
+    passphrase: Option<&str>,
+) -> Result<(Account, PathBuf)> {
+    let agent = provider.agent();
+    let mut registry = load_registry(config).await.context("load the credential registry")?;
+    let existing = registry.find_account_by_name_and_agent(account_name, &agent).cloned();
+    let mut account = match existing.clone() {
+        Some(account) => account,
+        None => {
+            if registry.is_alias_taken(account_name) {
+                bail!("'{account_name}' is already used as an alias of another account");
+            }
+            Account::new(account_name.to_string(), agent)
+        }
+    };
+    // Re-minting keeps an existing account's encryption unless asked to add it.
+    account.encrypted = account.encrypted || encrypted;
+    account.status = AccountStatus::Active;
+    account.last_used = Utc::now();
+    if provider == MintProvider::Claude {
+        account.credential_kind = Some(CredentialKind::LongLivedIssuedToken);
+    }
+    if account.encrypted && passphrase.is_none() {
+        bail!("account '{account_name}' is encrypted at rest; a vault passphrase is required");
+    }
+    let kdf = if account.encrypted {
+        Some(config.kdf_params()?)
+    } else {
+        None
+    };
+    let key_path = write_account_credentials(config, &account, credential, passphrase, kdf)
         .await
-        .context("sealing the minted setup-token into the vault")?;
-
-    write_mint_summary(&mut std::io::stdout().lock(), account, &path)
+        .context("write the minted credential")?;
+    // Switching an existing plaintext entry to encrypted must not leave the old
+    // plaintext key file behind.
+    if let Some(previous) = &existing {
+        if !previous.encrypted && account.encrypted {
+            let stale = credential_file_path(config, account_name, &agent, false)?;
+            if stale.is_file() {
+                std::fs::remove_file(&stale)
+                    .with_context(|| format!("remove stale plaintext {}", stale.display()))?;
+            }
+        }
+    }
+    registry
+        .accounts
+        .retain(|a| !(a.name == account.name && a.agent == account.agent));
+    registry.accounts.push(account.clone());
+    save_registry(config, &registry).await.context("save the credential registry")?;
+    Ok((account, key_path))
 }
 
 #[cfg(test)]
@@ -289,14 +638,68 @@ mod tests {
     #[test]
     fn mint_summary_text() {
         let mut out = Vec::new();
-        write_mint_summary(&mut out, "work", Path::new("vault-dir")).expect("summary");
+        write_mint_summary(
+            &mut out,
+            MintProvider::Claude,
+            "work",
+            Path::new("key-path"),
+        )
+        .expect("summary");
         assert_eq!(
             String::from_utf8(out).expect("utf8"),
-            "✓ Minted and vaulted a Claude setup-token for account 'work' \
-             (LongLivedIssuedToken, shared) at vault-dir\n  \
-             This is a fleet-wide credential; sync it to a remote server with \
-             `ah credentials push --server <url>` (CM2) to use it on all executors.\n"
+            "✓ Minted a Claude setup-token credential into account 'work' (key-path)\n  \
+             Use it with `ah agent start --agent claude --account work`; sync it to other \
+             machines with `ah credentials push --server <name>`.\n"
         );
+    }
+
+    #[test]
+    fn provider_parsing_accepts_aliases_and_rejects_unknown() {
+        assert_eq!(MintProvider::parse("Claude").unwrap(), MintProvider::Claude);
+        assert_eq!(MintProvider::parse("chatgpt").unwrap(), MintProvider::Codex);
+        assert_eq!(MintProvider::parse("gemini").unwrap(), MintProvider::Gemini);
+        assert!(MintProvider::parse("cursor").is_err());
+    }
+
+    #[test]
+    fn codex_credentials_are_validated() {
+        let ok = serde_json::json!({"tokens": {"access_token": "a", "refresh_token": "r"}});
+        assert!(normalize_provider_credential(MintProvider::Codex, ok).is_ok());
+        let api_key = serde_json::json!({"OPENAI_API_KEY": "sk-x"});
+        assert!(normalize_provider_credential(MintProvider::Codex, api_key).is_ok());
+        let junk = serde_json::json!({"hello": "world"});
+        assert!(normalize_provider_credential(MintProvider::Codex, junk).is_err());
+    }
+
+    #[test]
+    fn gemini_bare_oauth_creds_are_wrapped_in_the_file_map() {
+        let bare = serde_json::json!({"refresh_token": "r", "expiry_date": 1});
+        let map = normalize_provider_credential(MintProvider::Gemini, bare).expect("wrap");
+        assert_eq!(map["oauth_creds.json"]["refresh_token"], "r");
+        let already = serde_json::json!({"oauth_creds.json": {"access_token": "a"}});
+        let same = normalize_provider_credential(MintProvider::Gemini, already.clone()).unwrap();
+        assert_eq!(same, already);
+        let empty = serde_json::json!({"oauth_creds.json": {"refresh_token": ""}});
+        assert!(normalize_provider_credential(MintProvider::Gemini, empty).is_err());
+    }
+
+    #[test]
+    fn gemini_from_file_directory_reads_the_cli_file_set() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("oauth_creds.json"),
+            r#"{"refresh_token":"r"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"selectedAuthType":"oauth-personal"}"#,
+        )
+        .unwrap();
+        let value = read_provider_credential_path(MintProvider::Gemini, dir.path()).expect("read");
+        assert_eq!(value["oauth_creds.json"]["refresh_token"], "r");
+        assert_eq!(value["settings.json"]["selectedAuthType"], "oauth-personal");
+        assert!(value.get("google_accounts.json").is_none());
     }
 
     /// A failing writer surfaces as an error instead of a `println!` panic.
@@ -311,7 +714,9 @@ mod tests {
                 Ok(())
             }
         }
-        assert!(write_mint_summary(&mut Broken, "work", Path::new("p")).is_err());
+        assert!(
+            write_mint_summary(&mut Broken, MintProvider::Claude, "work", Path::new("p")).is_err()
+        );
         assert!(tee_lines(std::io::Cursor::new(b"x\n".to_vec()), &mut Broken).is_err());
         assert!(prompt_line("p: ", &mut std::io::Cursor::new(Vec::new()), &mut Broken).is_err());
     }

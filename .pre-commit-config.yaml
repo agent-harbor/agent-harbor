@@ -72,8 +72,10 @@ repos:
         entry: python3 scripts/hooks/check-merge-conflict.py
         language: system
         types: [text]
-        # Exclude third-party files with header underlines that look like merge conflict markers
-        exclude: ^third_party/detours-rs/
+        # Exclude files whose own format uses header rules that look like merge
+        # conflict markers: third-party underlines, and the 78-column `=` rule
+        # that every Vim help file separates its sections with.
+        exclude: ^(third_party/detours-rs/|ide-plugins/nvim/doc/.*\.txt$)
 
       - id: check-crlf
         name: check CRLF line endings
@@ -113,6 +115,37 @@ repos:
         entry: python3 scripts/hooks/check-cargo-lock.py
         language: system
         files: ^(?:.*/)?Cargo\.(?:lock|toml)$
+        pass_filenames: false
+
+      - id: repro-lockfiles-are-tracked
+        name: repro.nim installs only from committed lockfiles
+        # `.gitignore` ignores `package-lock.json` at every depth, so a lockfile
+        # a repro.nim task installs from needs an explicit negation. Without one
+        # `git add` reports success and stages nothing: the task keeps working
+        # for its author and fails for everyone else at the `cp`. That is how
+        # `repro run setup-agent-tools` shipped unusable. Also refuses a path
+        # staged as `git add -N` intent-to-add (the EMPTY blob e69de29, which
+        # every file-reading check still passes) and a lockfile whose entries
+        # carry no `integrity`, which pins nothing. Paths come from repro.nim,
+        # so a new npm task is covered the day it is written.
+        entry: python3 scripts/hooks/check-repro-lockfiles.py
+        language: system
+        files: ^(?:repro\.nim|\.gitignore|scripts/.*/package-lock\.json)$
+        pass_filenames: false
+
+      - id: verify-repro-lockfile-guard
+        name: verify the repro lockfile guard
+        # The repair side of repro-lockfiles-are-tracked. Each case is a way the
+        # guard could be satisfied by something that is not a committed pin --
+        # notably the empty intent-to-add blob, and a repro.nim whose rewording
+        # stops matching the regex, which would turn the hook into a silent
+        # no-op rather than a failure. `scripts/hook_test_env.py` holds the
+        # shared `GIT_*` scrub these fixtures spawn their subprocesses with;
+        # weakening it would re-expose the host repository, so it belongs in
+        # this list too.
+        entry: python3 -m unittest scripts.test_check_repro_lockfiles
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|repro\.nim|scripts/hook_test_env\.py|scripts/hooks/check-repro-lockfiles\.py|scripts/test_check_repro_lockfiles\.py)$
         pass_filenames: false
 
       - id: migrations-append-only

@@ -1,0 +1,148 @@
+# Sessions: Workspaces, Launching and Driving
+
+Part of [Agentic Development with Agent Harbor](../Agentic-Development-With-Agent-Harbor.md).
+
+This page explains each step of the skill's
+[core loop](../Agentic-Development-With-Agent-Harbor.md#the-core-loop). Forking and
+fan-out are in [Forking and Fan-Out](Forking-And-Fan-Out.md); releasing what you
+created is in [Cleanup and Resources](Cleanup-And-Resources.md).
+
+## Workspaces
+
+```sh
+branch=$(ah branch create --name auth-refactor --working-copy cow-overlay --json | jq -r .branch_id)
+```
+
+A workspace is a copy-on-write filesystem branch, not a copy of a checkout. Measured
+against a 288 MiB working tree: **120 snapshots consumed 4.6 MiB in total** (about
+38 KiB each), and creating plus destroying the branches for a two-session run took
+**649 ms across eight filesystem operations.** A `git worktree` of the same
+repository is a full checkout: hundreds of megabytes and seconds, every time.
+
+So do not ration concurrency. Where you would run one subagent and serialize:
+
+- **Try competing approaches at once** — two implementations of one change in two
+  branches, compared when both finish.
+- **Give each independent piece of work its own workspace**, so a failure in one
+  cannot corrupt another.
+- **Keep an experiment away from work you care about** — do anything that might
+  ruin a workspace in a branch that is cheap to discard.
+
+The agent inside a branch cannot damage the live checkout. `--working-copy` picks
+the isolation: `cow-overlay` for the costs above where the provider supports it,
+`worktree` as the portable fallback. `--json` returns the id as `branch_id`.
+
+## Launching a session
+
+```sh
+session=$(ah session new --branch "$branch" --role implementation \
+            --agent claude --non-interactive --detach --json | jq -r .session_id)
+```
+
+**Starting with no prompt is the point.** A session started without a prompt is
+live and has run no turn — what a person gets by typing `claude` with no
+arguments. It is a supported state, not an error: spawn it, look around, then
+decide what to say.
+
+**`--non-interactive` means "no terminal of mine is attached"**, not "one turn and
+done". With no prompt, the session it produces is a conversation, not a single turn.
+
+**`--detach` gives your turn back in any shell.** Without it the launch returns
+only in a shell Agent Harbor marked as an agent's (`IN_AGENT_SHELL`), and nothing
+marks a shell Agent Harbor did not launch. Measured: without `--detach`, the launch
+in an unmarked shell printed no session id and still held the foreground 45 seconds
+later. `--no-detach` blocks whatever the shell. With `--json`, a detached launch
+prints `detached`, `session_id` and `follow_up` (the `logs`, `prompt` and `stop`
+commands).
+
+**You get an id; a person gets a TUI.** Run by a person, the same command attaches
+an interactive terminal. Never try to attach one — you cannot read it, and holding
+the foreground is how you lose an hour.
+
+**`--role` configures a session even with no prompt.** It selects a system prompt
+from the registry — `implementation`, `planning`, `research`, `reviewer`,
+`supervisor`, `auditor`, configurable under `[prompts.roles.*]`. An unknown role is
+refused with the known ones listed. Where the agent's own CLI carries a system
+prompt, the role travels there at launch.
+
+**An empty start is refused** for an agent with no ACP flavour (the flavoured ones
+are `codex`, `claude`, `opencode`, `goose`, `grok`), with `--cloud`, with
+`--no-monitoring` (no prompt channel), and on a remote target
+([Remote Executors](Remote-Executors.md#launching-on-an-executor)).
+
+**Current behaviour, under an open defect:** an empty start launches the agent's
+ACP bridge (for `claude`, the `claude-code-acp` bridge with its own bundled default
+model) rather than the agent's native CLI, because `ah session prompt` is today
+delivered over the ACP session's reverse channel. The bridge has no system-prompt
+flag, so the role arrives once, prepended to your first prompt: your first prompt
+is longer than you wrote it, your second is not. This is recorded as a defect, not
+the design — the intended behaviour is to launch the native agent once native
+prompt delivery works (Agent Harbor issue
+`2026-10-12-an-empty-start-is-specified-as-an-acp-launch-which-contradicts-unified-delivery`).
+If a turn fails on a model the bridge chose, that is this defect.
+
+### Choosing the launching command
+
+| Form                                                                                  | Use when                                                                                                   |
+| ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `ah session new`                                                                      | Default. Resolves the agent from the `default-agents` configuration; `--agent TYPE[@VERSION]` overrides it |
+| `ah claude`, `ah codex`, `ah gemini`, `ah goose`, `ah copilot`, `ah amp`, `ah cursor` | You need one specific agent's launcher — with the current caveats below                                    |
+
+Prefer `ah session new`: it leaves the agent choice with configuration instead of
+hard-coding your preference into a script.
+
+Direct launchers currently carry three defects, each recorded as an open Agent
+Harbor issue:
+
+- **`ah <agent> --detach` without `--non-interactive` or `--no-viewer` never
+  runs.** It prints coordinates and exits 0 while the detached child dies setting
+  up a terminal; pass one of those flags
+  (`2026-10-12-a-detached-launch-without-no-viewer-dies-setting-up-a-terminal-it-cannot-have`).
+- **An interactive CLI-launched session cannot be prompted**: `ah session prompt`
+  is refused with `no live prompt subscriber`
+  (`2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted`). Use the
+  empty start above for a conversation.
+- **Its logs and terminal stream are empty** (`ah session logs`, `view`, the
+  terminal SSE): read the detached log or the recording instead
+  ([Observing Runs § Logs](Observing-Runs.md#logs)).
+
+## Driving a session
+
+`ah session prompt` is a conversation: small steps, and look at the result before
+the next one.
+
+| Want                  | Command                                                                                                                       |
+| --------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| Say something         | `ah session prompt <id> "…"`                                                                                                  |
+| Current state         | `ah session show <id>`                                                                                                        |
+| What it did, in prose | `ah session report <id>`                                                                                                      |
+| Ordered events        | `ah session timeline <id>`                                                                                                    |
+| Raw output            | `ah session logs <id> --tail 50` (empty for CLI-launched sessions today; see [Observing Runs § Logs](Observing-Runs.md#logs)) |
+| What it changed       | `ah session diff <id>`                                                                                                        |
+| What it spawned       | `ah session children <id>`                                                                                                    |
+| Fork it               | [Forking and Fan-Out](Forking-And-Fan-Out.md)                                                                                 |
+| Interrupt it          | `ah session stop <id>`                                                                                                        |
+
+`<id>` may be a unique prefix, such as the eight characters the WebUI shows, or
+`<short-parent>.<reviewer>` for a child; an ambiguous prefix fails and lists the
+candidates ([session id prefixes](../../../specs/CLI/session.md#session-id-prefixes)).
+
+Prefer `ah session report` over logs: the report is written for a reader, logs for
+a debugger ([Observing Runs](Observing-Runs.md)).
+
+**The monitor reports a session's end, not a turn.** `ah agent monitor --session
+<id>` ends when the session does; nothing detects a launched session going slow
+([Notifications § What it gives you](Notifications.md#what-it-gives-you)). A
+conversation started empty does not end after a turn; it waits for its next
+prompt, so read each turn's result yourself with `ah session report`, `show` or
+`timeline`. A turn that fails can currently leave the session `running` with
+nothing reported (Agent Harbor issue
+`2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported`); as a
+fallback until that is fixed, `ah session report <id> --artifacts` names the
+detached log that holds the reason.
+
+**Three commands are named `branch`, acting on three objects.** `ah session branch`
+forks a _session_, `ah session branches` lists the forks already taken from a
+session (the branch DAG), and `ah branch` manages _filesystem_ branches. None of
+them answers "what did this session spawn?" — that is `ah session children`, which
+reads the session DAG.

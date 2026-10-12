@@ -1,0 +1,9 @@
+An earlier menu looked like this:
+› 1. Old option
+
+Which auth method?
+
+  1. JWT (Recommended)
+› 2. Session cookies
+
+Press ↑/↓ to move · Enter to select · Esc to cancel

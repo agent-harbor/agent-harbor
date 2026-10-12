@@ -880,9 +880,13 @@ impl SessionForkingTestHarness {
 - **Hook support**: `PostToolUse` provides execution boundaries
 - **Resume mechanism**: `--resume <session-id>` or `--continue`
 - **Native fork**: `--resume <session-id> --fork-session` copies the history into a
-  new session ID and leaves the original unchanged; it forks only at the end of the
-  saved history, so a fork at an earlier point still needs a trimmed session file
-  ([Claude Code](Claude-Code.md#session-continuation-conversation-resume))
+  new session ID and leaves the original unchanged; it forks at the end of the
+  saved history, or at a given transcript entry with the undocumented
+  `--resume-session-at <entry uuid>`, so a fork at an arbitrary earlier point
+  otherwise needs a trimmed session file
+  ([Claude Code](Claude-Code.md#session-continuation-conversation-resume)). On
+  2.1.272 the fork reproduces the parent's request prefix
+  ([Prompt Caching → Measured Fork Matrix](Prompt-Caching.md#measured-fork-matrix))
 - **Path encoding**: Project paths encoded with `/` → `-`
 - **Challenges**: Must maintain UUID chain integrity when trimming
 
@@ -891,9 +895,12 @@ impl SessionForkingTestHarness {
 - **Session format**: JSONL "rollout" files with session_meta header
 - **Hook support**: `notify` config for turn completion (not per-tool)
 - **Resume mechanism**: `codex resume <session-id>` or `codex resume --last`
-- **Native fork**: `codex exec fork <session-id>` headless, `codex fork` interactive;
-  the app-server's `thread/fork` forks a thread inside a running server
-  ([Persistent Agents](../Persistent-Agents.md#how-a-fork-is-made))
+- **Native fork**: `codex exec fork [--ephemeral] <session-id>` headless, `codex fork`
+  interactive; the app-server's `thread/fork` forks a thread inside a running server
+  ([Persistent Agents](../Persistent-Agents.md#how-a-fork-is-made)). On 0.154.0 a
+  durable fork reproduces the parent's request prefix under its own cache key, and
+  an ephemeral one loses the goal tools and the prefix with them
+  ([Prompt Caching → Measured Fork Matrix](Prompt-Caching.md#measured-fork-matrix))
 - **Path structure**: Date-based directories under `~/.codex/sessions/`
 - **Challenges**: Resume preserves only conversation context, not all flags
 
@@ -902,6 +909,12 @@ impl SessionForkingTestHarness {
 - **Session format**: Internal representation, JSON export
 - **Hook support**: No per-step hooks documented
 - **Resume mechanism**: `--continue` or `--session <id>`
+- **Native fork**: ACP `session/fork`, advertised in `sessionCapabilities` by
+  1.14.31 and the mechanism a short-lived fork uses
+  ([Persistent Agents](../Persistent-Agents.md#how-a-fork-is-made));
+  `opencode run --session <id> --fork` also exists but persists the fork. An
+  opencode parent run outside ACP cannot be forked: every session lives in one
+  database, so it is not reconstructed
 - **Path structure**: Platform-specific config directories
 - **Challenges**: Limited session format documentation
 

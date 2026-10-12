@@ -1,0 +1,138 @@
+#+TITLE: An agent in an AH-managed home cannot authenticate git to private remotes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ d848d4984 (session run with installed ah 0.6.7, /nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7)
+  :area: crates/ah-cli/src/agent/start.rs (`HomeIsolationMode`, `AgentStartArgs::managed_agent_home_path`, `build_sandbox_process_environment`, `sandbox_parent_env_is_allowed`, `SANDBOX_RUNTIME_PARENT_ENV_VARS`)
+  :END:
+
+* Observed
+
+  Session =e7c556d6= (=ah claude=, default =--home-isolation isolated=,
+  ZFS branch; the network was reachable, since GitHub answered) had to fetch the private
+  =https://github.com/metacraft-labs/isonim-pm=. Its final report says:
+
+  #+begin_quote
+  =git fetch= failed here because GitHub asked for credentials, so this sits on
+  the last-fetched =origin/latest=. The coordinator may need to rebase it before
+  pushing.
+  #+end_quote
+
+  The agent therefore committed on a stale base. Agent Harbor reported the
+  session =completed= and did not mention the fetch failure.
+
+  The caller authenticates git over HTTPS through =gh=. The helper is set in
+  =~/.gitconfig= (=credential.https://github.com.helper = !…/gh auth
+  git-credential=), and its token is in =~/.config/gh/hosts.yml=. The
+  AH-managed home =~/.agent-harbor/agents/claude= has neither. It holds
+  =.cache .claude .claude.json .config .gitconfig .local=. Its =.config= holds
+  only =chromium= and =glib-2.0=. Its =.gitconfig= holds only an identity the
+  agent invented earlier:
+
+  #+begin_src text
+  [user]
+  	email = zahary@agent-harbor.dev
+  	name = zahary
+  #+end_src
+
+  The same lookup, run directly with the managed home as =HOME=:
+
+  #+begin_src text
+  HOME=/home/zahary                         -> 9d19c6182cb17818630890280ba4f7d1fab30787	HEAD
+  HOME=~/.agent-harbor/agents/claude        -> fatal: could not read Username for 'https://github.com': terminal prompts disabled
+  #+end_src
+
+  Under the sandbox, the other routes are closed too, and that is deliberate.
+  =build_sandbox_process_environment= keeps only parent variables accepted
+  by =sandbox_parent_env_is_allowed=. =SSH_AUTH_SOCK=, =GH_TOKEN=,
+  =GITHUB_TOKEN= and =GIT_ASKPASS= are not on =SANDBOX_RUNTIME_PARENT_ENV_VARS=.
+  The test
+  =sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries=
+  asserts that =SSH_AUTH_SOCK= does not leak.
+
+  *The git identity is not carried either (measured 2026-10-12, same host).*
+  The two managed homes disagree, and neither is the caller's identity
+  (=Zahary Karadjov <zahary@agent-harbor.com>= in =~/.gitconfig=):
+
+  - Claude sessions commit as the identity the agent invented,
+    =zahary <zahary@agent-harbor.dev>=. Every commit of sessions =22996810=
+    and =41e7df4d= carries it, and four of them reached =agents= through
+    cherry-picks that keep the author (=d097abef2=, =96f3e01d3=,
+    =b98da1379=, =e13746a5d=).
+  - Codex session =2a2a1655= had no identity at all: its =git commit= stopped
+    with "Author identity unknown", so a finished, tested change was left
+    staged and uncommitted. Other codex sessions on the same day committed as
+    the caller's real identity, so which identity a session gets depends on
+    what an agent happened to write into its managed home earlier.
+
+* Expected
+
+  Not decided by the spec. Two documents point in opposite directions:
+
+  - =specs/TUI-Dashboard-Test-Scenarios.md= § Y) Git Push and Credential
+    Forwarding, =DS-151= (=MANUAL-PENDING=): "HTTPS git push succeeds without
+    prompting for username/password". It lists "=HOME= not set correctly
+    (credential store uses =~/.git-credentials=)" and "=gh= auth config stored
+    in =~/.config/gh/=" as the likely causes. =DS-150= expects the same for SSH.
+  - =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 5.2 Secrets & sensitive
+    paths default-denies credential locations. The sandbox environment
+    allowlist drops agent-forwarding variables on purpose.
+
+  =specs/Credentials-Management.md= § Git Identity In An AH-Managed Home
+  already records the same collateral damage for git *identity*. It says
+  "=HOME= is not a credential-only switch". Its status is "unspecified and
+  unimplemented". Git *transport credentials* are the sibling gap, and that
+  section does not cover them.
+
+  Proposed: when the session has network access, an agent in an AH-managed
+  home gets a working git transport credential for the remotes of the
+  workspace it was given. It must not get the caller's whole =~/.config/gh=
+  or SSH agent. Until that exists, a failed authenticated fetch or push should
+  appear in the session's outcome, not only in the agent's own prose.
+
+* Evidence
+
+  - Final report of session =e7c556d6=, from
+    =~/.local/share/agent-harbor/detached-runs/e7c556d6-d22a-4903-9f39-16a09f570eca/detached-run.log=
+    (measured). =ah session show e7c556d6… --json= reports =status: completed=
+    and a ZFS =mountPath=.
+  - =git config --global --show-origin --get-regexp credential= on the host,
+    and =ls -a ~/.agent-harbor/agents/claude ~/.agent-harbor/agents/claude/.config=
+    (measured, 2026-10-12).
+  - The two =git ls-remote= runs above (measured). They reproduce the managed
+    home's git configuration, but not the full sandbox environment. That the
+    session failed for exactly this reason is inferred from the agent's report
+    and the missing helper.
+  - Code at d848d4984: =managed_agent_home_path= (=<base>/agents/<agent>=), the
+    =--home-isolation= flag (=HomeIsolationMode=, default =isolated=), and the
+    sandbox environment functions named in =:area:=.
+
+* Suggested direction
+
+  Options, each with a cost:
+
+  1. A per-session credential helper that Agent Harbor writes into the managed
+     home's git config. It answers only for the workspace's remote hosts and
+     takes its token from the caller (=gh auth token=) or from the
+     credential registry. This is the narrowest grant. Agent Harbor would then
+     own a git credential and has to decide its scope and lifetime.
+  2. Carry the caller's =credential.*= configuration and =~/.config/gh/hosts.yml=
+     into the managed home. This is simple, but it gives an untrusted agent the
+     user's full GitHub token, which § 5.2 is meant to prevent.
+  3. Keep the managed home without credentials and document
+     =--home-isolation host= (=HomeIsolationMode::Host=) as the way to get
+     authenticated git. This changes no code, but it gives up credential
+     isolation for the whole session.
+
+  Settle this together with the identity question in
+  =specs/Credentials-Management.md= § Git Identity In An AH-Managed Home. Both
+  come from =HOME= relocating git's configuration.
+
+* Related
+
+  - =specs/Credentials-Management.md= § Git Identity In An AH-Managed Home
+    (the =zahary@agent-harbor.dev= identity above is the fabricated, persisted
+    identity that section predicts).
+  - =specs/TUI-Dashboard-Test-Scenarios.md= DS-133, DS-150, DS-151, DS-152.

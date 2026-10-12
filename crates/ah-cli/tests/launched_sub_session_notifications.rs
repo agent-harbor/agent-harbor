@@ -41,7 +41,7 @@
 //! session registration, the admission allowlist, the queue and the reader are
 //! all real, in real processes, against a real migrated SQLite database.
 //!
-//! ## The four cells: two launch shapes times two sandbox postures
+//! ## The matrix: two launch shapes times two sandbox postures
 //!
 //! The matrix is deliberate, because the two axes break different things and
 //! neither axis alone covers the other.
@@ -286,25 +286,16 @@ exit 0
     /// `AH_SESSION_ID` is exported here and nowhere below. Whether that reaches
     /// a sub-session's producer is the question under test, so no descendant is
     /// given it by this harness.
-    /// `config` adds the global `--config <empty file>`, which pins the
-    /// configuration layer to nothing.
     ///
-    /// It is `false` for the direct-launcher cell and the reason is a measured
-    /// production limitation rather than a preference: `--config` is not a
-    /// `global = true` clap argument, so it has to precede the subcommand, and
-    /// `agent_launchers::build_no_record_command_from_args` rebuilds the
-    /// recorded re-exec's argv by inserting `--no-record` at **position 1**, on
-    /// the assumption that position holds the subcommand — so with `--config`
-    /// in front it is inserted between that flag and its value and
-    /// `ah --config <path> claude …` dies with
-    /// `unexpected argument '--no-record' found` before any agent starts
-    /// (`issues/2026-10-03-a-global-config-flag-makes-every-recorded-direct-launch-fail.org`).
-    /// That
-    /// cell therefore isolates configuration the way
-    /// `tests/session_recording_directory_layout.rs` does, with `HOME` and
-    /// `AH_HOME` inside the fixture's tempdir, so the developer's own
-    /// configuration is still unreachable.
-    fn supervising_command(&self, config: bool) -> Command {
+    /// `HOME` and `AH_HOME` point inside the fixture's tempdir, and that is
+    /// what makes the developer's own configuration unreachable:
+    /// `config_core::paths::get_user_config_path` resolves the user layer from
+    /// `AH_HOME` first. The global `--config <empty file>` adds a CLI layer
+    /// that contributes nothing; it is there so every launch carries a global
+    /// flag in front of its subcommand, which the recorded re-exec of a direct
+    /// launcher must keep in place
+    /// (`agent_launchers::tests::test_the_no_record_reexec_lands_after_the_subcommand_behind_global_flags`).
+    fn supervising_command(&self) -> Command {
         let mut command = Command::new(ah_bin());
         command
             .current_dir(&self.repo)
@@ -326,10 +317,9 @@ exit 0
             .env_remove("AH_DETACH_AGENTS")
             .env_remove("AH_RECORDINGS_DIR")
             .env_remove("AH_RECORD_OUT_FILE")
-            .stdin(Stdio::null());
-        if config {
-            command.arg("--config").arg(&self.config);
-        }
+            .stdin(Stdio::null())
+            .arg("--config")
+            .arg(&self.config);
         command
     }
 
@@ -635,7 +625,7 @@ async fn a_launched_sub_session_reaches_the_supervisor_that_launched_it() {
     let fixture = Supervised::new("a-launched-sub-session-reaches-its-supervisor").await;
     fixture.write_fake_agent("");
 
-    let mut launch = fixture.supervising_command(false);
+    let mut launch = fixture.supervising_command();
     launch
         .args([
             "claude",
@@ -765,7 +755,7 @@ async fn a_sandboxed_sub_session_reaches_its_supervisor_through_the_append_only_
     let fixture = Supervised::new("a-sandboxed-sub-session-reaches-its-supervisor").await;
     fixture.write_fake_agent("");
 
-    let mut launch = fixture.supervising_command(false);
+    let mut launch = fixture.supervising_command();
     // No `--no-sandbox`. That one absence is the whole cell.
     launch
         .args([
@@ -895,7 +885,7 @@ async fn a_sandboxed_sub_session_retracts_through_the_append_only_endpoint() {
     let fixture = Supervised::new("a-sandboxed-sub-session-retracts").await;
     fixture.write_fake_agent(&fixture.close_the_issue_and_retract());
 
-    let mut launch = fixture.supervising_command(false);
+    let mut launch = fixture.supervising_command();
     // No `--no-sandbox`, as in the cell above.
     launch
         .args([
@@ -1061,7 +1051,7 @@ async fn a_sandboxed_reviewer_reaches_its_supervisor_through_the_append_only_end
         report.display()
     ));
 
-    let mut review = fixture.supervising_command(true);
+    let mut review = fixture.supervising_command();
     fixture.daemon.configure(&mut review);
     // No `--no-sandbox`, unlike the cell below. Everything else is identical.
     review
@@ -1203,7 +1193,7 @@ async fn a_reviewer_the_runs_daemon_launched_reaches_its_supervisor() {
         report.display()
     ));
 
-    let mut review = fixture.supervising_command(true);
+    let mut review = fixture.supervising_command();
     fixture.daemon.configure(&mut review);
     review
         .args([

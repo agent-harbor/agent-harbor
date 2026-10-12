@@ -106,8 +106,10 @@ pub fn reconstruct(events: &[SessionEvent]) -> SessionActivity {
                 timestamp,
             } => {
                 match (awaiting_since.take(), deliverer) {
-                    (Some(await_ts), SessionDeliverer::Human) => {
-                        // A human resolved the wait: the await→resume span was
+                    (Some(await_ts), SessionDeliverer::Human | SessionDeliverer::Unknown) => {
+                        // A human or unattributed terminal action resolved the wait:
+                        // conservatively keep the wait idle rather than crediting
+                        // automation. The await→resume span was
                         // genuine idle time and it closed the open turn.
                         if let Some(start) = turn_start.take() {
                             let turn = Interval {
@@ -244,6 +246,25 @@ mod tests {
         assert_eq!(a.idle_secs(), 20);
         assert_eq!(a.non_idle_secs(), 20);
         assert_eq!(a.turn_count(), 2);
+    }
+
+    #[test]
+    fn unknown_resume_does_not_claim_manager_work() {
+        let activity = reconstruct(&[
+            started(0),
+            awaiting(10),
+            resumed(SessionDeliverer::Unknown, 30),
+            ended(40),
+        ]);
+        assert_eq!(activity.idle, vec![Interval { start: 10, end: 30 }]);
+        assert_eq!(
+            activity.turns,
+            vec![
+                Interval { start: 0, end: 10 },
+                Interval { start: 30, end: 40 }
+            ]
+        );
+        assert_eq!(activity.non_idle_secs(), 20);
     }
 
     #[test]

@@ -138,6 +138,7 @@ pub mod agy_session;
 pub mod acp_pool;
 pub mod acp_running_agent;
 pub mod acp_session;
+pub mod agent_fork;
 pub mod agent_init;
 pub mod command_trace_bridge;
 pub mod credential_acquisition;

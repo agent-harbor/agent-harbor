@@ -1,0 +1,98 @@
+#+TITLE: Session files and diff diff only the workspace-root repo, against its HEAD
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ d848d4984 (code); installed ah 0.6.7 (/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7) for every measurement
+  :area: crates/ah-rest-server/src/handlers/sessions.rs (local_session_diff, list_session_files, git_worktree_session_diff, GitWorktreeDiffIndex::prepare, git_worktree_workspace)
+  :END:
+
+* Observed
+
+  The sessions under test ran in a ZFS branch of a multi-repo workspace. The
+  branch root `.../zahary/m/dev` is itself a git repo, the workspace manifest,
+  and the member repos are untracked directories inside it. The agents
+  committed inside member repos: `b3bc201f` committed `fad8d6c` and `6d00f9f`
+  in `nim-agent-harbor/`, and `3623e397` committed `7eef5e6` and `4e61bfc` in
+  `runquota/`.
+
+  `GET /api/v1/sessions/{id}/files` and `ah session files <id>` returned the
+  *same* 29 entries for both sessions. Every entry was a member repo shown as
+  added, with one line:
+
+  #+begin_example
+  {"path":"DemoVideoScript","status":"added","linesAdded":1,"linesRemoved":0,...,
+   "baseSnapshot":{"kind":"git","id":"HEAD",...},"snapshot":{"kind":"git","id":"worktree",...}}
+  #+end_example
+
+  `GET /sessions/{id}/diff` and `ah session diff <id>` returned about 10 KB of
+  gitlink hunks for the same directories, again identical for both sessions:
+
+  #+begin_example
+  diff --git a/DemoVideoScript b/DemoVideoScript
+  new file mode 160000
+  ...
+  +Subproject commit 2123b7e4a51da5389a12c3a0bc2c0bd6e56ab930
+  #+end_example
+
+  None of the four commits appeared. `ah session diff <id> runquota` and
+  `ah session file <id> <path inside a member repo>` answered 404 (`... was
+  not modified in git worktree`). `/files` took 0.24–5.5 s, and the WebUI
+  detail page waits on it ("Loading task details", 5.3 s).
+
+* Expected
+
+  `specs/CLI/session.md` § "ah session files", BEHAVIOR: "Lists all files that
+  were modified during the agent session". The same file's § "ah session
+  diff" says the command shows "file diffs for the specified session".
+  `specs/REST-Service/API.md` § "Get Session" defines `changes.files_changed`
+  as the session's own change statistics.
+
+  The spec does not say what "the session's files" means in a workspace of
+  nested repositories. Proposed: the repos under the session's workspace in
+  which the session changed something, diffed from the session's start
+  point.
+
+* Evidence
+
+  Read from source at d848d4984. `local_session_diff` (and the files listing,
+  which uses the same fallback) first looks for an AgentHarborFS branch, then
+  for snapshots recorded for the session. A ZFS-branch session launched this
+  way has neither: `ah session branches` and `ah session snapshots` were empty.
+  So it falls through to `git_worktree_session_diff` on
+  `session.workspace.mount_path`. `git_worktree_workspace` accepts any
+  absolute path that has a `.git`, which here means the workspace-root repo.
+  `GitWorktreeDiffIndex::prepare` copies that repo's index and runs `git add
+  -N .` into the copy. That records every untracked member repo as an
+  intent-to-add gitlink. Then `git diff HEAD` is run. Three consequences follow
+  from this code (inferred from the code, and matching the output above):
+
+  1. Member repos show up as added submodules. Their contents and their
+     commits are never examined.
+  2. The baseline is the root repo's `HEAD` and the comparison point is its
+     worktree. Neither is anchored to the session's start, so anything
+     already untracked or dirty when the branch was cut is reported as the
+     session's change. That is why two unrelated sessions cut from the same
+     tree give identical lists.
+  3. A commit made by the agent leaves nothing in `HEAD`-vs-worktree, so a
+     session that committed its work reports nothing of its own, even in a
+     single-repo workspace.
+
+* Suggested direction
+
+  Record a per-repo baseline (the `HEAD` of each repo under the workspace root)
+  when the session or branch starts. Then diff each repo from that baseline to
+  its current worktree, which includes commits made since. Show member repos
+  as their own groups rather than as gitlinks of the root. The cost is a walk
+  of the workspace at start. A cheaper partial fix is to skip untracked
+  nested `.git` directories in the `add -N` step and report the session's
+  commits per repo. That stops the false entries but still shows pre-existing
+  dirt.
+
+* Related
+
+  - The 2026-10-07 fix `842444bfe` ("drive a detached empty start through the
+    printed id") made a `--branch` session diff its branch working copy
+    instead of the launch checkout. This issue is what that diff reports once
+    it is pointed at the right tree.

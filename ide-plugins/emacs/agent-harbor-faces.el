@@ -3,6 +3,12 @@
 ;; Copyright 2026 Schelling Point Labs Inc
 ;; SPDX-License-Identifier: AGPL-3.0-only
 
+;;; Commentary:
+
+;; Every face the Agent Harbor buffers use, defined in one place and inheriting
+;; from the standard faces (`success', `warning', `error', `shadow') so that a
+;; user's theme governs the colours rather than this package.
+
 ;;; Code:
 
 (defface agent-harbor-header-connected

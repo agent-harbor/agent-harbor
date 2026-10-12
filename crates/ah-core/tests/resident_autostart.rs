@@ -18,8 +18,8 @@ use std::sync::Mutex;
 
 use ah_core::resident::autostart::{
     AutostartEngine, AutostartError, AutostartPaths, AutostartPlatform, AutostartSpec,
-    AutostartState, CommandOutput, CommandRunner, CommandSpec, DAEMON_APP, LingerState, StartScope,
-    TIER1_APP, WINDOWS_RUN_KEY_PATH, parse_macos_plist_argv,
+    AutostartState, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec, DAEMON_APP,
+    LingerState, StartScope, WINDOWS_RUN_KEY_PATH, parse_macos_plist_argv,
 };
 use ah_core::resident::{ModeStatus, ModeUnavailable};
 
@@ -735,16 +735,16 @@ fn test_linux_autostart_explains_linger_without_applying_it() {
 #[test]
 fn daemon_and_tier1_registrations_are_independent() {
     let mut log = TestLog::create("daemon_and_tier1_registrations_are_independent");
-    log.record(format!("tier1={TIER1_APP:?} daemon={DAEMON_APP:?}"));
-    assert_ne!(TIER1_APP.app_id, DAEMON_APP.app_id, "{}", log.hint());
+    log.record(format!("tier1={BACKGROUND_APP:?} daemon={DAEMON_APP:?}"));
+    assert_ne!(BACKGROUND_APP.app_id, DAEMON_APP.app_id, "{}", log.hint());
     assert_ne!(
-        TIER1_APP.display_name,
+        BACKGROUND_APP.display_name,
         DAEMON_APP.display_name,
         "{}",
         log.hint()
     );
     assert_ne!(
-        TIER1_APP.systemd_unit_name,
+        BACKGROUND_APP.systemd_unit_name,
         DAEMON_APP.systemd_unit_name,
         "{}",
         log.hint()

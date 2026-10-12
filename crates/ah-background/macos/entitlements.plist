@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Copyright 2026 Schelling Point Labs Inc
+     SPDX-License-Identifier: AGPL-3.0-only
+
+     Hardened-runtime entitlements for Agent Harbor Background Process.app (ah-background).
+     Signed by electron-app/build-resources/afterPack.cjs; electron-builder's
+     signIgnore keeps the Electron helper entitlements off it. -->
+<plist version="1.0">
+<dict>
+	<!-- Hold-to-talk dictation records in-process (cpal). -->
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+</dict>
+</plist>

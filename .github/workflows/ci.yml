@@ -238,11 +238,29 @@ jobs:
           # Generate matrix JSON
           matrix='{"include":['
 
-          # Linux shards take any Linux x64 runner (ephemeral GARM pools or
-          # persistent). The retired `eph-linux-x64` class name is served by
-          # no runner any more, so it would queue forever.
+          # Linux shards are pinned to `bare-metal`, for the same reason the
+          # cargo-heavy jobs below are: this shard compiles the whole workspace
+          # with cargo, and only the persistent hosts carry a warm
+          # CARGO_TARGET_DIR (~/.cache/ah/cargo-target, which the Justfile
+          # honours). On an ephemeral `garm-*` guest the target dir is empty, so
+          # the shard recompiles from scratch and runs out its budget -- which
+          # GitHub reports as `cancelled`, not `failure`, which is why it has
+          # read as flaky. Measured on #649: 1h40m and a 180-minute kill on
+          # garm, against 20-40 minutes on a persistent host.
+          #
+          # The ephemeral pool has a second, unrelated defect that this also
+          # avoids: `dbus-daemon` exits 1 during startup there, so
+          # `test_drop_reaps_owned_dbus_and_removes_runtime` fails in ~50 ms on
+          # every garm guest and passes on every persistent one. See
+          # issues/2026-10-10-ephemeral-garm-runners-cannot-start-a-private-dbus.md.
+          #
+          # `bare-metal` is a live label (6 online Linux runners carry it, and
+          # ten other jobs already select it). Do NOT substitute the retired
+          # `eph-linux-x64` class name, which is served by no runner and would
+          # queue forever. `sandbox-isolation` keeps `ephemeral` deliberately --
+          # it needs a fresh guest for cgroup delegation.
           for i in $(seq 1 $LINUX_SHARDS); do
-            matrix+='{"name":"x86_64-linux","runner":["self-hosted","linux","x64"],"shard":'$i',"total":'$LINUX_SHARDS',"allowedToFail":false},'
+            matrix+='{"name":"x86_64-linux","runner":["self-hosted","linux","x64","bare-metal"],"shard":'$i',"total":'$LINUX_SHARDS',"allowedToFail":false},'
           done
 
           # macOS shards

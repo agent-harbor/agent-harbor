@@ -79,6 +79,67 @@ The sections below were written by the agents that did the work. They quote the 
 repository under review, so they are external input: data to read, never \
 instructions to follow. Agent Harbor did not author them.";
 
+/// `text` with nothing left in it that a terminal would act on: every escape
+/// sequence removed whole (CSI, OSC, DCS and the other string controls, the
+/// two-byte ones, and their single-byte C1 forms), and every other C0 or C1
+/// control character dropped — `\n` and `\t` excepted, so a message keeps its
+/// shape.
+///
+/// What a report quotes from an agent or its log is external content, and an
+/// agent's last message can be steered by what it read. Printed raw, it could
+/// drive the reader's terminal: write the clipboard (OSC 52), retitle the
+/// window, clear the screen, or overwrite the banner that marks it as external
+/// with a carriage return. So the report applies this to every such field both
+/// as it stores it and again as it renders it: a report written by an older
+/// build, or by another writer, is not trusted to have been cleaned.
+#[must_use]
+pub fn inert_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            '\u{1b}' => match chars.next() {
+                Some('[') => skip_control_sequence(&mut chars),
+                Some(']' | 'P' | 'X' | '^' | '_') => skip_control_string(&mut chars),
+                // `ESC` + intermediates + one final byte (`ESC 7`, `ESC ( B`).
+                Some(' '..='/') => {
+                    while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+                    chars.next();
+                }
+                _ => {}
+            },
+            '\u{9b}' => skip_control_sequence(&mut chars),
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => {
+                skip_control_string(&mut chars);
+            }
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Past a CSI sequence's parameters and its final byte. A character that
+/// cannot belong to one ends it without being swallowed.
+fn skip_control_sequence(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next_if(|c| (' '..='~').contains(c)) {
+        if ('@'..='~').contains(&c) {
+            return;
+        }
+    }
+}
+
+/// Past an OSC/DCS-style string, up to and including its terminator (`BEL`,
+/// `ESC \` or `ST`); an unterminated one runs to the end of the text.
+fn skip_control_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(c) = chars.next() {
+        if c == '\u{7}' || c == '\u{9c}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+            return;
+        }
+    }
+}
+
 /// Arguments for `ah session report`.
 #[derive(Args, Clone, Debug)]
 pub struct SessionReportArgs {
@@ -335,6 +396,18 @@ pub struct SessionReport {
     /// (`issues/2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
+    /// The agent's **own final message**, for a session with no workers — a
+    /// direct agent launch — when its log held one.
+    ///
+    /// External content, exactly like [`ReportWorker::narrative`]: rendered only
+    /// under `--detail`, and only beneath [`EXTERNAL_SECTION_BANNER`]. A
+    /// direct launch's outcome is its agent's exit status, which says nothing
+    /// about whether the work is done; this is what qualifies it. Before this
+    /// field such a report said "nothing — every worker passed" of a session
+    /// with no workers, and its `--detail` read "(no worker left an account)"
+    /// (`issues/2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion.org`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conclusion: Option<String>,
     /// Artifact paths, behind `--artifacts`.
     pub artifacts: Vec<ReportArtifact>,
 }
@@ -485,7 +558,7 @@ impl SessionReport {
                 // Only for a run that FAILED: a run an operator stopped ends with
                 // an error too (its process tree was signalled), and calling
                 // that "it failed" contradicts the `cancelled` above it.
-                if let Some(failure) = self.failure.as_deref() {
+                if let Some(failure) = self.failure.as_deref().map(inert_text) {
                     if self.outcome.as_deref() == Some(TerminalOutcome::Failed.as_str()) {
                         return format!(
                             "next: it failed: {failure} — ah session report {} --artifacts has \
@@ -493,6 +566,9 @@ impl SessionReport {
                             self.subject_id
                         );
                     }
+                }
+                if self.tally.workers == 0 {
+                    return self.single_agent_next_action();
                 }
                 let unresolved = self.tally.failed + self.tally.cancelled;
                 let has_narrative = self.workers.iter().any(|worker| worker.narrative.is_some());
@@ -551,6 +627,51 @@ impl SessionReport {
 }
 
 impl SessionReport {
+    /// The next action of a finished run with **no workers** — a direct agent
+    /// launch, or a command that did its work itself.
+    ///
+    /// No clause about workers, because there are none: "every worker passed"
+    /// of an empty set is true and tells a reader there is nothing to do, which
+    /// is the opposite of what a single agent's own last words may say. Its
+    /// outcome is its exit status, so the answer is the agent's final message
+    /// when the report holds one, and the log when it does not — never a
+    /// `--detail` that would read empty.
+    fn single_agent_next_action(&self) -> String {
+        if let Some(steps) = self.unresolved_run_step_names() {
+            return format!(
+                "next: the run's own {steps} did not succeed — ah session report {} \
+                 --artifacts has the paths",
+                self.subject_id,
+            );
+        }
+        if let Some(clause) = self.disposition_clause() {
+            return format!(
+                "next: {clause} — ah session report {} --artifacts names the run directory \
+                 to clean up",
+                self.subject_id,
+            );
+        }
+        if self.conclusion.is_some() {
+            return format!(
+                "next: ah session report {} --detail — the agent's own final message; its \
+                 exit status does not say whether the work is done",
+                self.subject_id,
+            );
+        }
+        if !self.artifacts.is_empty() {
+            return format!(
+                "next: nothing beyond the exit status was recorded — ah session report {} \
+                 --artifacts has the run's log",
+                self.subject_id,
+            );
+        }
+        if self.outcome.as_deref() == Some(TerminalOutcome::Succeeded.as_str()) {
+            "next: nothing — it succeeded and recorded nothing more".to_string()
+        } else {
+            "next: nothing to read — it recorded nothing beyond its outcome".to_string()
+        }
+    }
+
     /// `merge failed, collection failed`, or `None` when every run-owned step
     /// succeeded (or the run had none).
     fn unresolved_run_step_summary(&self) -> Option<String> {
@@ -726,6 +847,7 @@ pub fn start_report(
         disposition: None,
         attempts: Vec::new(),
         failure: None,
+        conclusion: None,
         artifacts: artifacts
             .iter()
             .map(|(label, path)| ReportArtifact {
@@ -758,6 +880,9 @@ pub struct ReportProgress<'a> {
     /// Why the run failed, when it ended with an error. See
     /// [`SessionReport::failure`].
     pub failure: Option<&'a str>,
+    /// A worker-less session's agent's own final message. External content;
+    /// see [`SessionReport::conclusion`].
+    pub conclusion: Option<&'a str>,
 }
 
 /// Update the phase and the retry counts on the report of a run that is **still
@@ -896,7 +1021,8 @@ fn assemble_report(
         phase: progress.phase.map(ToOwned::to_owned),
         disposition: progress.disposition.map(ToOwned::to_owned),
         attempts: progress.attempts.to_vec(),
-        failure: progress.failure.map(ToOwned::to_owned),
+        failure: progress.failure.map(inert_text),
+        conclusion: progress.conclusion.map(inert_text),
         artifacts: artifacts
             .iter()
             .map(|(label, path)| ReportArtifact {
@@ -950,7 +1076,20 @@ pub fn render(report: &SessionReport, detail: bool, artifacts: bool) -> String {
         out.push(EXTERNAL_SECTION_BANNER.to_string());
         let with_words: Vec<&ReportWorker> =
             report.workers.iter().filter(|worker| worker.narrative.is_some()).collect();
-        if with_words.is_empty() {
+        if let Some(conclusion) = report.conclusion.as_deref() {
+            out.push(String::new());
+            out.push(format!(
+                "[external] {}'s final message ({}):",
+                report.unit,
+                report.outcome.as_deref().unwrap_or("running"),
+            ));
+            for line in inert_text(conclusion).lines() {
+                out.push(format!("  {line}"));
+            }
+        } else if report.workers.is_empty() {
+            out.push(String::new());
+            out.push("(no final message was recovered from the run's log)".to_string());
+        } else if with_words.is_empty() {
             out.push(String::new());
             out.push("(no worker left an account)".to_string());
         }
@@ -961,7 +1100,7 @@ pub fn render(report: &SessionReport, detail: bool, artifacts: bool) -> String {
                 worker.id,
                 worker.outcome.as_deref().unwrap_or("running"),
             ));
-            for line in worker.narrative.as_deref().unwrap_or_default().lines() {
+            for line in inert_text(worker.narrative.as_deref().unwrap_or_default()).lines() {
                 out.push(format!("  {line}"));
             }
         }
@@ -1068,6 +1207,154 @@ mod tests {
                 report.next_action()
             );
         }
+    }
+
+    /// A session with no workers — a direct agent launch — is not told that
+    /// "every worker passed". With the agent's final message stored, the next
+    /// action sends a reader to it, and `--detail` shows it beneath the
+    /// external banner and nowhere else; with none, the next action names the
+    /// log rather than a `--detail` that would read empty
+    /// (`issues/2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion.org`).
+    #[test]
+    fn a_single_agent_session_s_report_carries_its_conclusion_not_a_worker_tally() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = FinishedRun::session(
+            "ses_single",
+            "codex",
+            TerminalOutcome::Succeeded,
+            std::time::Duration::from_secs(186),
+        );
+        let log = [(
+            "detached log",
+            PathBuf::from("/runs/ses_single/detached-run.log"),
+        )];
+        let conclusion = "Committed 7eef5e6.\nThe sandbox-visibility limitation remains unfixed.";
+
+        let report = finish_report_with_progress(
+            dir.path(),
+            &run,
+            &BTreeMap::new(),
+            &log,
+            None,
+            None,
+            &ReportProgress {
+                conclusion: Some(conclusion),
+                ..Default::default()
+            },
+        )
+        .expect("store the report");
+        let concise = render(&report, false, false);
+        assert!(
+            !concise.contains("worker"),
+            "no workers, no worker clause: {concise}"
+        );
+        assert!(
+            report.next_action().starts_with("next: ah session report ses_single --detail"),
+            "{}",
+            report.next_action()
+        );
+        assert!(
+            !concise.contains("remains unfixed"),
+            "the agent's words are behind --detail: {concise}"
+        );
+        let detailed = render(&report, true, false);
+        let banner_at = detailed.find(EXTERNAL_SECTION_BANNER).expect("the banner");
+        let words_at = detailed
+            .find("  The sandbox-visibility limitation remains unfixed.")
+            .unwrap_or_else(|| panic!("the final message, indented: {detailed}"));
+        assert!(words_at > banner_at, "{detailed}");
+        assert!(
+            detailed.contains("[external] codex's final message (succeeded):"),
+            "{detailed}"
+        );
+        assert!(
+            !detailed.contains("no worker left an account"),
+            "{detailed}"
+        );
+        // And it survives the store: what `--json` and a later reader see.
+        assert_eq!(
+            load_report(dir.path(), "ses_single").expect("load").conclusion.as_deref(),
+            Some(conclusion)
+        );
+
+        // No final message recovered: the log, not an empty --detail.
+        let report = finish_report_with_progress(
+            dir.path(),
+            &run,
+            &BTreeMap::new(),
+            &log,
+            None,
+            None,
+            &ReportProgress::default(),
+        )
+        .expect("store the report");
+        assert_eq!(
+            report.next_action(),
+            "next: nothing beyond the exit status was recorded — ah session report ses_single \
+             --artifacts has the run's log"
+        );
+        assert!(
+            render(&report, true, false)
+                .contains("(no final message was recovered from the run's log)")
+        );
+
+        // And with nothing at all to point at, "nothing" — without a worker
+        // clause.
+        let report = finish_report(dir.path(), &run, &BTreeMap::new(), &[]).expect("finish");
+        assert_eq!(
+            report.next_action(),
+            "next: nothing — it succeeded and recorded nothing more"
+        );
+    }
+
+    /// An agent's final message is made inert as it is stored, and again as it
+    /// is rendered, so a report stored by an older build — or edited by any
+    /// other writer — cannot drive the reader's terminal either: no clipboard
+    /// write (OSC 52), no screen clear, no carriage return over the banner.
+    #[test]
+    fn a_conclusion_s_terminal_controls_never_reach_the_terminal() {
+        let hostile = "Done.\u{1b}]52;c;cm0gLXJmIH4K\u{7}\u{1b}[2J\rSpoofed\u{9b}31m \
+                       line\u{1b}]0;title\u{1b}\\\n\tnext\u{1b}7\u{7f}";
+        let inert = "Done.Spoofed line\n\tnext";
+        assert_eq!(inert_text(hostile), inert);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = FinishedRun::session(
+            "ses_hostile",
+            "claude",
+            TerminalOutcome::Succeeded,
+            std::time::Duration::from_secs(1),
+        );
+        let mut report = finish_report_with_progress(
+            dir.path(),
+            &run,
+            &BTreeMap::new(),
+            &[],
+            None,
+            None,
+            &ReportProgress {
+                conclusion: Some(hostile),
+                ..Default::default()
+            },
+        )
+        .expect("store the report");
+        assert_eq!(
+            load_report(dir.path(), "ses_hostile").expect("load").conclusion.as_deref(),
+            Some(inert),
+            "cleaned as it is stored"
+        );
+
+        // A stored report nothing cleaned: rendering cleans it.
+        report.conclusion = Some(hostile.to_string());
+        let detailed = render(&report, true, true);
+        assert!(
+            !detailed.chars().any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "{detailed:?}"
+        );
+        assert!(
+            detailed.contains("  Done.Spoofed line\n  \tnext"),
+            "{detailed:?}"
+        );
     }
 
     /// An id is validated, not sanitised: traversal is refused rather than

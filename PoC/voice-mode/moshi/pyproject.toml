@@ -1,0 +1,12 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[project]
+name = "voice-poc-moshi"
+version = "0.1.0"
+description = "Throwaway Kyutai Moshi (MLX) full-duplex speech-to-speech prototype"
+requires-python = ">=3.12,<3.13"
+dependencies = ["moshi_mlx==0.3.0"]
+
+[tool.uv]
+package = false

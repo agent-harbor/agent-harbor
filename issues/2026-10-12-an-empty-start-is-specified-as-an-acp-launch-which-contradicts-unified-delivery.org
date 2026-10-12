@@ -1,0 +1,89 @@
+#+TITLE: An empty start is specified as an ACP launch, which contradicts unified prompt delivery and routes the agent through a third-party bridge
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ 65cd9e60a (spec and code); behaviour measured with the installed ah 0.6.7 (/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7)
+  :area: specs/CLI/direct-launchers.md (§ "Starting empty"); ah-lib/skills/agentic-development/Sessions.md (§ "Launching a session"); crates/ah-cli/src/common_agent_flags.rs (EmptyStart, empty_start_refusal, LaunchingCommand::agent_launcher_empty_start)
+  :END:
+
+* Observed
+
+  `ah session new --branch ws-path --role implementation --agent claude
+  --non-interactive --detach --json` (no prompt) launched the agent as the
+  `claude-code-acp` 0.10.6 bridge, not the `claude` CLI. The first
+  `ah session prompt` was accepted and the turn then failed:
+
+  #+begin_example
+  Internal error: API Error: 404 {"type":"error","error":{"type":"not_found_error","message":"model: claude-sonnet-4-5-20250929"}}
+  {"type":"status","status":"failed","ts":"2026-10-12T05:30:14.356795805Z"}
+  #+end_example
+
+  The model is the bridge's own bundled default, not one Agent Harbor or the
+  user chose. `ah session show` kept reporting `running` afterwards (recorded
+  separately in
+  `issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org`).
+
+  This is what `specs/CLI/direct-launchers.md` § "Starting empty" prescribes:
+
+  #+begin_quote
+  An empty start is an ACP launch. The reverse channel `ah session prompt` is
+  delivered over is the ACP session's, so the `--acp` flavour is selected for an
+  agent that has one, and an agent with no ACP flavour is refused rather than
+  launched into a live session nothing could drive.
+  #+end_quote
+
+* Expected
+
+  The same prompt-delivery guarantee the Session Lifecycle spec makes for every
+  session — delivery is liveness-agnostic and does not depend on "which kind of
+  launcher started it" (§ "Unified Delivery") — should hold for an empty start
+  too. An empty start should launch the same native agent CLI a prompted launch
+  does (same recording, same model selection, same role/system-prompt route), and
+  `ah session prompt` should reach it through the recorder's input route. The ACP
+  flavour should be used only when `--acp` is asked for.
+
+  The ACP rule exists because prompt delivery to a natively launched session is
+  broken: the recorder's daemon handshake is rejected and injected input has no
+  route back
+  (`issues/2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted.org`).
+  The spec turned that gap into a requirement. Its costs, measured today:
+
+  - the agent is a third-party bridge with its own bundled SDK and model
+    default, which had rotted to a retired model;
+  - the role prompt cannot use the agent's system-prompt flag and rides the
+    first message instead (direct-launchers.md, same section);
+  - it is a second launch path whose status projection diverges from the
+    native launchers (the failed turn above stayed `running`).
+
+* Evidence
+
+  - Session `d9f4121c-e8fc-45db-b020-73213065fce2`, launched 2026-10-12T05:29Z;
+    its `detached-run.log` holds the bridge's 404 and the `failed` status line.
+  - The bridge's debug log:
+    `~/.agent-harbor/agents/acp/.claude/debug/2b25f48a-5971-4582-8a82-2db977654a95.txt`
+    (stack frames in
+    `/nix/store/b74p4qps7sr8b6qx9158g28gq0k7z121-claude-code-acp-0.10.6/.../claude-agent-sdk/cli.js`).
+  - The rule was introduced by `068e3f25d` ("an empty session an agent can start
+    in a branch and drive").
+
+* Suggested direction
+
+  1. Fix native prompt delivery (the recorder↔daemon handshake and the
+     injection route) — in progress on `fix/recorder-daemon-channel`.
+  2. Make an empty start launch the native agent and deliver `ah session prompt`
+     through the recorder. Keep `--acp` as an explicit choice.
+  3. Rewrite direct-launchers.md § "Starting empty" and
+     `ah-lib/skills/agentic-development/Sessions.md` § "Launching a session"
+     accordingly, and drop the ACP-only refusal for agents
+     without an ACP flavour.
+
+  Model selection for explicit `--acp` launches is a separate defect (the bridge
+  must not fall back to its own default), handled with the model-defaults audit
+  on `fix/session-activity-and-metadata`.
+
+* Related
+
+  - `issues/2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted.org`
+  - `issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org`

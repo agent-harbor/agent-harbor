@@ -246,7 +246,7 @@ fn resolve_local_session_socket(
     session_id: &str,
     execution_id: &str,
 ) -> std::result::Result<PathBuf, String> {
-    let short = &session_id[..8.min(session_id.len())];
+    let short = crate::session_id_resolve::short_session_id(session_id);
     let runtime_base = std::env::var("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/tmp"));

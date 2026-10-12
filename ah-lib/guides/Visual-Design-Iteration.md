@@ -58,15 +58,15 @@ Set up screenshot automation early:
 For the Slint Tier-1 launcher, use the checked-in capture target:
 
 ```bash
-just slint-tier1-screenshot-stories
+just launcher-screenshot-stories
 ```
 
 The target writes the full coding-task and web-chat screenshot matrix to
-`target/visual-captures/slint-tier1` by default. To capture into a different
+`target/visual-captures/launcher` by default. To capture into a different
 directory, pass it explicitly:
 
 ```bash
-just slint-tier1-screenshot-stories target/visual-captures/slint-tier1-review
+just launcher-screenshot-stories target/visual-captures/launcher-review
 ```
 
 ## Design System Tokens

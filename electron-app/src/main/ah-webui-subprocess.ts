@@ -276,7 +276,7 @@ function emitStatusUpdate(update: WebuiStatusUpdate): void {
  * 4. Cargo target: `target/debug/ah` or `target/release/ah`
  * 5. PATH fallback: assume `ah` is in system PATH
  */
-function getAhBinaryPath(): string {
+export function getAhBinaryPath(): string {
   const binaryName = process.platform === 'win32' ? 'ah.exe' : 'ah';
 
   // 1. In packaged app, binaries are in resources/cli/

@@ -1,0 +1,110 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-background"
+description = "Tier-1 native launcher daemon with Slint UI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[lib]
+name = "ah_background"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ah-background"
+path = "src/main.rs"
+
+[features]
+# Tier-1 owns the Agent Harbor tray icon (specs/Auto-Daemonization.md,
+# "Tier 1"); the feature exists so headless builds can drop GTK on Linux.
+default = ["tray"]
+tray = ["dep:gtk", "dep:tray-icon", "tray-icon/gtk"]
+
+[dependencies]
+ah-core = { workspace = true }
+ah-domain-types = { workspace = true }
+ah-mux = { workspace = true, features = ["tmux"] }
+ah-mux-core = { workspace = true }
+ah-repo = { workspace = true }
+ah-rest-api-contract = { workspace = true }
+ah-server = { workspace = true }
+ah-tui-multiplexer = { workspace = true, features = ["tmux"] }
+ah-voice = { workspace = true }
+ah-workflows = { workspace = true }
+anyhow = { workspace = true }
+config-core = { workspace = true }
+dirs = { workspace = true }
+futures = { workspace = true }
+global-hotkey = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+slint = { workspace = true, default-features = false, features = [
+  "std",
+  "backend-winit",
+  "renderer-skia",
+  "raw-window-handle-06",
+  "unstable-winit-030",
+  "compat-1-2",
+] }
+tokio = { workspace = true, features = ["rt"] }
+toml = { workspace = true }
+tray-icon = { workspace = true, default-features = false, optional = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+i-slint-backend-testing = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = [
+  "macros",
+  "net",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+
+[build-dependencies]
+pkg-config = { workspace = true }
+slint-build = { workspace = true }
+
+# objc 0.2 macros emit `#[cfg_attr(feature = "cargo-clippy", ...)]` (legacy
+# convention from before clippy switched to `cfg(clippy)`). Declare the
+# feature here so the macro expansion doesn't trip `unexpected_cfgs`.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+  'cfg(feature, values("cargo-clippy"))',
+] }
+
+# Feedback-request notifications elsewhere: the freedesktop D-Bus service on
+# Linux (zbus on the tokio runtime ashpd already uses), WinRT toasts on Windows.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify-rust = { version = "4.18", default-features = false, features = [
+  "z-with-tokio",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# ashpd (the XDG desktop-portal client, D-Bus based) only builds on Linux; its
+# sole user `run_linux_global_shortcuts_portal` is already gated behind
+# `cfg(target_os = "linux")`, so the dependency must be Linux-only too.
+ashpd = { version = "0.13", default-features = false, features = [
+  "tokio",
+  "global_shortcuts",
+] }
+gtk = { version = "0.18", optional = true }
+libc = { workspace = true }
+x11rb = { workspace = true, features = ["xtest"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Feedback-request notifications through UNUserNotificationCenter, under the
+# Agent Harbor Launcher.app bundle Tier 1 ships in (src/notifications.rs).
+block2 = "0.6"
+objc = "0.2"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-user-notifications = "0.3"
+raw-window-handle = { workspace = true }

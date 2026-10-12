@@ -138,7 +138,30 @@ pub fn keystrokes_to_bytes(keystrokes: &[Keystroke]) -> Vec<u8> {
 pub fn recognize(agent: QuestionAgent, screen: &Screen) -> Option<RecognizedQuestion> {
     let lines = screen_lines(screen);
     match agent {
-        QuestionAgent::Codex => recognize_codex(&lines),
+        QuestionAgent::Codex => {
+            // Reassemble terminal soft wraps before parsing, retaining physical
+            // rows for cursor driving. Explicit description rows are handled
+            // by the Codex block parser below.
+            let mut logical: Vec<String> = Vec::new();
+            let mut rows = Vec::new();
+            for (row, line) in screen.rows(0, screen.size().1).enumerate() {
+                if row > 0 && screen.row_wrapped((row - 1) as u16) {
+                    logical.last_mut()?.push_str(&line);
+                } else {
+                    rows.push(row);
+                    logical.push(line);
+                }
+            }
+            let logical =
+                logical.iter().map(|line| strip_border(line.trim_end())).collect::<Vec<_>>();
+            let mut question = recognize_codex(&logical)?;
+            if let RecognizedKind::Choice { options, .. } = &mut question.kind {
+                for option in options {
+                    option.row = rows[option.row];
+                }
+            }
+            Some(question)
+        }
         QuestionAgent::Claude => recognize_claude(&lines),
         QuestionAgent::Gemini => recognize_gemini(&lines),
         // Qwen Code is a fork of Gemini CLI, but its genuine question tool is
@@ -465,25 +488,76 @@ impl QuestionDriver {
 /// selected option is prefixed with `›` (U+203A), unselected with two spaces.
 /// (Faithful to `codex-rs/tui/src/selection_list.rs::selection_option_row`.)
 fn recognize_codex(lines: &[String]) -> Option<RecognizedQuestion> {
-    let mut options = Vec::new();
-    let mut prompt = None;
-    for (row, line) in lines.iter().enumerate() {
+    // Work upwards from the bottom pane: transcript text may itself quote an
+    // older focused menu. Only the candidate block must contain one focus row.
+    lines.iter().enumerate().rev().find_map(|(row, line)| {
         let trimmed = line.trim_start();
-        if let Some((focused, label)) = parse_numbered_option(trimmed, '›') {
-            options.push(RecognizedOption {
-                row,
-                label,
-                focused,
-                selected: focused,
-            });
-        } else if !trimmed.is_empty() && options.is_empty() && !is_chrome(trimmed) {
-            // The most recent non-empty, non-chrome line before the options is the prompt.
-            prompt = Some(trimmed.to_string());
+        if trimmed.starts_with('›') && parse_codex_option(trimmed).is_some() {
+            recognize_codex_block(lines, row)
+        } else {
+            None
         }
-    }
-    if options.is_empty() {
+    })
+}
+
+// Use one grammar for block boundaries and validation: a decimal/version is
+// ordinary text, not an option that later invalidates the whole menu.
+fn parse_codex_option(line: &str) -> Option<(usize, bool, String)> {
+    let (focused, rest) = strip_cursor(line, '›');
+    let (number, label) = rest.trim_start().split_once(". ")?;
+    if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) || label.trim().is_empty() {
         return None;
     }
+    Some((number.parse().ok()?, focused, label.trim().to_string()))
+}
+
+fn recognize_codex_block(lines: &[String], focus: usize) -> Option<RecognizedQuestion> {
+    let is_option = |line: &String| parse_codex_option(line.trim_start()).is_some();
+    let is_continuation = |line: &String| {
+        line.starts_with("    ")
+            && !line.trim().is_empty()
+            && !is_chrome(line)
+            && !is_horizontal_rule(line)
+            && !is_option(line)
+    };
+    let start = lines[..focus]
+        .iter()
+        .rposition(|line| !is_option(line) && !is_continuation(line))
+        .map_or(0, |row| row + 1);
+    let end = lines
+        .iter()
+        .enumerate()
+        .skip(focus + 1)
+        .find_map(|(row, line)| (!is_option(line) && !is_continuation(line)).then_some(row))
+        .unwrap_or(lines.len());
+    let mut options: Vec<RecognizedOption> = Vec::new();
+    let mut previous = None;
+    for (offset, line) in lines[start..end].iter().enumerate() {
+        let trimmed = line.trim_start();
+        if is_continuation(line) {
+            let option = options.last_mut()?;
+            option.label.push(' ');
+            option.label.push_str(trimmed);
+            continue;
+        }
+        let (number, focused, label) = parse_codex_option(trimmed)?;
+        // A scrolled window may start after 1, but visible rows must remain
+        // consecutive. Parenthesized diagnostics are never Codex options.
+        if number == 0 || previous.is_some_and(|prev| number != prev + 1) {
+            return None;
+        }
+        previous = Some(number);
+        options.push(RecognizedOption {
+            row: start + offset,
+            label,
+            focused,
+            selected: focused,
+        });
+    }
+    if options.len() < 2 || options.iter().filter(|option| option.focused).count() != 1 {
+        return None;
+    }
+    let prompt = nearest_question_prompt(&lines[..start]);
     Some(RecognizedQuestion {
         agent: QuestionAgent::Codex,
         prompt: prompt.unwrap_or_default(),

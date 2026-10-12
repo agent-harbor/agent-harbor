@@ -50,7 +50,7 @@ fi
 # Packaging.md §"Installed Services vs. Activated Modes": a postinstall MUST NOT
 # register a login item, and uninstall MUST remove one, "since nothing else
 # will". The asymmetry is deliberate — the registration is written by
-# `ah server autostart enable` / `ah-tier1 install` under the user's own
+# `ah server autostart enable` / `ah-background install` under the user's own
 # ~/.config, so nothing in the package's file list covers it and it would
 # otherwise survive as a unit pointing at a binary that is gone.
 #
@@ -74,14 +74,16 @@ if is_final_removal "$@"; then
 
   if [ -n "$uninstall_home" ] && [ -d "$uninstall_home" ]; then
     unit_dir="${XDG_CONFIG_HOME:-$uninstall_home/.config}/systemd/user"
-    for unit in agent-harbor-daemon.service agent-harbor-tier1.service; do
+    # agent-harbor-tier1 is the background process's registration from before
+    # it was renamed (ah-tier1 -> ah-background).
+    for unit in agent-harbor-daemon.service agent-harbor-background.service agent-harbor-tier1.service; do
       rm -f "$unit_dir/$unit" 2>/dev/null || true
       rm -f "$unit_dir/default.target.wants/$unit" 2>/dev/null || true
     done
     # macOS profiles can exist on a machine served by these archives too
     # (Homebrew on Linux aside, the cask's `zap` covers the normal path); the
     # LaunchAgents are cheap to clear and harmless when absent.
-    for label in com.agent-harbor.daemon com.agent-harbor.tier1; do
+    for label in com.agent-harbor.daemon com.agent-harbor.background com.agent-harbor.tier1; do
       rm -f "$uninstall_home/Library/LaunchAgents/$label.plist" 2>/dev/null || true
     done
   fi

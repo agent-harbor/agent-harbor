@@ -1,0 +1,14 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[project]
+name = "voice-poc-pipecat"
+version = "0.1.0"
+description = "Throwaway Pipecat voice-conversation prototype (local audio, Smart Turn, MLX Whisper, Kokoro)"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "pipecat-ai[local,local-smart-turn,mlx-whisper,whisper,kokoro,pocket-tts,silero,openai]==1.12.0",
+]
+
+[tool.uv]
+package = false

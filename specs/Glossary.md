@@ -460,33 +460,39 @@ Canonical source: `Platform-Login-and-Credential-Sync.md` §"Key hierarchy" / "A
 and key commitment" / "Two-Secret Key Derivation".
 
 ### Envelope encryption
+
 - **Definition**: The core design: each secret is sealed under its own per-secret
-  **DEK**; keys only ever *wrap* other keys, never the (large) content. Makes
+  **DEK**; keys only ever _wrap_ other keys, never the (large) content. Makes
   sharing and rotation cheap (re-wrap a DEK, not re-encrypt content).
 
 ### Root Unlock Key (RUK)
+
 - **Definition**: Never leaves the device, never sent to the server. Produced by
   whichever unlock path is configured (passphrase + Secret Key, OS keystore, TPM,
   or passkey PRF). Its only job is to unwrap the UMK.
 
 ### User Master Key (UMK)
+
 - **Definition**: A random 256-bit key. Stored server-side only as ciphertext,
   wrapped once per enrolled device / unlock path / recovery key. Encrypts the
   user's personal secrets and is the root of the user's identity.
 - **Code**: `crates/ah-vault/src/umk.rs`.
 
 ### Data Encryption Key (DEK)
+
 - **Definition**: A fresh random 256-bit key per credential object. The credential
   ciphertext is sealed under its DEK; the DEK is wrapped under the UMK (personal
   secret) or under a **Team Key** (shared secret).
 - **Code**: `crates/ah-vault-crypto/src/envelope.rs`.
 
 ### Team Key
+
 - **Definition**: Per-team KEK under which a shared secret's DEK is wrapped, so a
   team member unwraps it without the owner's UMK. Wrapped to each member's X25519
   public key; rotated (epoch-bumped) on member removal.
 
 ### Two-Secret Key Derivation (2SKD)
+
 - **Definition**: The passphrase is stretched with **Argon2id** (≥ 64 MiB, ≥ 3
   iterations, parallelism 1), then combined (HKDF + XOR) with a high-entropy,
   client-generated **Secret Key** (≈ 128 bits, shown once in an "Emergency Kit").
@@ -495,6 +501,7 @@ and key commitment" / "Two-Secret Key Derivation".
 - **Code**: `crates/ah-vault-crypto/src/kdf.rs`.
 
 ### Commitment tag
+
 - **Definition**: ChaCha20-Poly1305 / AES-GCM are **not** key-committing — an
   attacker who controls keys can craft one ciphertext that decrypts validly under
   two keys ("invisible salamanders" / partitioning-oracle). Every sealed object
@@ -503,6 +510,7 @@ and key commitment" / "Two-Secret Key Derivation".
 - **Code**: `crates/ah-vault-crypto/src/aead.rs`.
 
 ### AEAD (XChaCha20-Poly1305)
+
 - **Definition**: The default authenticated cipher: 256-bit keys, a 192-bit random
   nonce (removes AES-GCM's 96-bit nonce-reuse footgun), constant-time without
   AES-NI. `aes-256-gcm` is supported where AES-NI is guaranteed.
@@ -616,6 +624,44 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 - **Writing and reviewing them**: State them as outcomes, and label any required means a _non-negotiable constraint_. Everything else in a spec is **design**, which names the requirements it serves and which review may replace. A finding that would change an authoritative requirement goes to the developer and is never applied. See [Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design).
 - **Soft areqs**: Targets, typically numeric budgets, that planning and review never change, but that the implementer may relax by up to a stated tolerance (25% by default) on recorded measurements, notifying the developer. See [Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design).
 
+## Desktop Processes
+
+**Background Process** (formerly **Tier 1**, the **Tier-1 launcher**, `ah-tier1`)
+
+- **Definition**: The small always-running per-user process that owns the
+  Agent Harbor tray icon, the global launcher and hold-to-talk hotkeys, voice
+  entry (including always-on listening for the leader phrase) and feedback
+  notifications. It starts at login and is the only thing resident when no
+  work is running.
+- **Code**: the `ah-background` binary (`crates/ah-background`); on macOS it
+  ships as `Agent Harbor Background Process.app` inside `Agent Harbor.app`;
+  `AH_BACKGROUND_*` settings.
+- **Notes**: "Tier 1" stays the architecture term in
+  [Auto-Daemonization.md](Auto-Daemonization.md), where Tier 2 is the
+  **Daemon**. Say **Background Process** everywhere else. It never starts the
+  Daemon just to feed the tray. Not to be confused with an agent's command
+  moved to the background while it waits for input (`ah-background-proc`,
+  `BackgroundProcessManager`; see
+  [Agent-Anti-Halting.md](Agent-Anti-Halting.md) § Background Process
+  Manager).
+
+**Launcher**
+
+- **Definition**: The composer window the Background Process shows on the
+  launcher hotkey or from the tray, for starting a task or a chat.
+- **Code**: `crates/ah-background/ui/launcher.slint`.
+- **Notes**: A window of the Background Process, not a separate program.
+  See [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md).
+
+**Daemon** (Tier 2)
+
+- **Definition**: The per-user server process that runs tasks, sessions and
+  the REST/SSE API. Started on demand (by the Background Process, the CLI or
+  the GUI) and idles out when unused.
+- **Code**: `ah daemon serve`; `crates/ah-rest-server`.
+- **Notes**: Distinct from the Background Process; the two have separate login
+  registrations so either can be disabled alone.
+
 ## Usage Guidance
 
 1. Prefer **Tool Invocation**, **Shell Execution**, **Process Execution** in specs and docs.
@@ -631,4 +677,5 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 10. Use `LlmMockServer` when referring to the mock/test mode of `llm-api-proxy`; use `LlmApiProxy` when referring to the real-provider proxy mode.
 11. Use `AcpScenarioPlaybackAgent` (not "mock-agent") when referring to the ACP playback tool. Use `TuiScenarioPlayer` for the visual replay tool.
 12. Use **Developer** for the Agent Harbor user who drives development, and **end user** for users of the software being built. Avoid a bare "the user" — and "operator"/"principal" — where the distinction matters.
-13. **Organization/org** is the one noun for the customer entity (billing, membership, product, API, and DB ownership columns `org_id` / the `orgs` table). **Tenant** is the same entity's _isolation role_ — use it only for the isolation mechanism/architecture ("multi-tenant mode", "tenant isolation", per-tenant quota) and the `TenantContext`/`TenantId` isolation primitive; **never as an entity noun**. "The organization is the tenant." Use **Team** for the intra-org owner of workspaces/dashboards/sessions — never call a Team an "organization", and never treat `team_id` as an isolation key.
+13. Use **Background Process** for the always-running tray/hotkey process (`ah-background`) and **Daemon** for the on-demand task server; reserve "Tier 1"/"Tier 2" for the architecture discussion in Auto-Daemonization.md.
+14. **Organization/org** is the one noun for the customer entity (billing, membership, product, API, and DB ownership columns `org_id` / the `orgs` table). **Tenant** is the same entity's _isolation role_ — use it only for the isolation mechanism/architecture ("multi-tenant mode", "tenant isolation", per-tenant quota) and the `TenantContext`/`TenantId` isolation primitive; **never as an entity noun**. "The organization is the tenant." Use **Team** for the intra-org owner of workspaces/dashboards/sessions — never call a Team an "organization", and never treat `team_id` as an isolation key.

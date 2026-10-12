@@ -325,6 +325,14 @@ expect:
       its terminal response.
     - `holdUntilInterrupt`: hold this role's terminal, tool-free response until
       the parent has executed `interrupt_agent`.
+    - `responseDelayMs`: hold every response played for this role for this many
+      milliseconds of wall-clock time before returning it. The delay is served
+      after the scenario player's lock is released, so it never holds up
+      another role's playback. It exists for tests that need two concurrent
+      conversations of one agent — a persistent agent and a fork of it — to
+      overlap for a known interval, so that "neither blocked the other" is an
+      observable fact rather than a race the mock always wins
+      (`tests/scenarios/agent-fork/agent_fork.yaml`).
 
   - Optional seed objects for mock server endpoints.
 

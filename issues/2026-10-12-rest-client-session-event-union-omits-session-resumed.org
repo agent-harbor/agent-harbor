@@ -1,0 +1,33 @@
+#+TITLE: The TypeScript REST client's SessionEvent union omits session_resumed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ e15899810
+  :area: js-libs/rest-client/src/types.ts
+  :END:
+
+* Observed
+
+  While fixing resolved question cards, the shared WebUI build rejected
+  `event.type === 'session_resumed'` with TS2367: the SessionEvent union has
+  no overlapping member. `just webui-test agent-question-m6-inline-card.spec.ts
+  --project=browser-tests --workers=1` failed in `webui-build-libs` before
+  Playwright started. The Rust contract defines SessionResumed, and the SSE
+  transport forwards these events at runtime. A local wire-shape union in
+  AgentQuestionLifecycle covers the question-card consumer without expanding
+  this fix into the shared client contract.
+
+* Expected
+
+  `specs/Agent-Question-Automation.md`, "Layer 4 — multi-session Manager-reply
+  integration tests": "`SessionResumed` recorded `deliverer = Manager`".
+  The typed client should represent this first-class lifecycle event as well
+  as agent_question, so consumers can narrow it without a local wire type.
+
+* Suggested fix
+
+  Add the missing lifecycle variants to the shared REST client event union,
+  with contract-parity tests against the Rust event definitions. Check the
+  neighboring awaiting-input variant during that audit.

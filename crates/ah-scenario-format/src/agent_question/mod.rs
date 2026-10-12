@@ -29,6 +29,7 @@
 
 mod answer;
 pub mod capabilities;
+mod launch;
 pub mod modes;
 mod translation;
 pub mod tui;
@@ -41,6 +42,7 @@ pub use capabilities::{
     capability_for, classify, classify_native, classify_question, genuine_question_tool_names,
     resolve_mode_entry, resolve_version_scoped, version_at_or_above,
 };
+pub use launch::question_agent_from_software;
 pub use modes::{
     AgentModeDescriptor, ApprovalBehavior, FeatureResolution, MODES, ModeFacets, mode_descriptor,
     mode_offers_tool, modes_for, question_available_in_mode, resolve_feature,

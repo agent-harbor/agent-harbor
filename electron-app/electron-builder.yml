@@ -66,6 +66,8 @@ mac:
   # preventing macOS from activating it. The extension is signed in afterPack.cjs.
   signIgnore:
     - "AgentHarborFSKitExtension\\.appex"
+    # Tier 1's own bundle, signed with its entitlements in afterPack.cjs.
+    - "Agent Harbor Background Process\\.app"
   # Declare embedded FSKit extension so macOS can discover it
   extendInfo:
     NSSystemExtensionUsageDescription: 'Agent Harbor uses a filesystem extension to provide snapshot-based isolated workspaces'
@@ -94,8 +96,19 @@ mac:
       to: cli/ah
       filter:
         - '**/*'
+    # Resident Tier-1 launcher: owns the tray icon and launcher hotkeys;
+    # the app starts it (src/main/background-process.ts). afterPack.cjs moves it
+    # into Contents/Library/LoginItems/Agent Harbor Background Process.app.
+    - from: ../target/aarch64-apple-darwin/release/ah-background
+      to: cli/ah-background
+      filter:
+        - '**/*'
     - from: ../target/x86_64-apple-darwin/release/ah
       to: cli/ah
+      filter:
+        - '**/*'
+    - from: ../target/x86_64-apple-darwin/release/ah-background
+      to: cli/ah-background
       filter:
         - '**/*'
     - from: ../target/aarch64-apple-darwin/release/codex
@@ -252,8 +265,18 @@ win:
       to: cli/ah.exe
       filter:
         - '**/*'
+    # Resident Tier-1 launcher: owns the tray icon and launcher hotkeys;
+    # the app starts it (src/main/background-process.ts).
+    - from: ../target/x86_64-pc-windows-msvc/release/ah-background.exe
+      to: cli/ah-background.exe
+      filter:
+        - '**/*'
     - from: ../target/aarch64-pc-windows-msvc/release/ah.exe
       to: cli/ah.exe
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-pc-windows-msvc/release/ah-background.exe
+      to: cli/ah-background.exe
       filter:
         - '**/*'
     - from: ../target/x86_64-pc-windows-msvc/release/llm-api-proxy.exe
@@ -375,8 +398,19 @@ linux:
       to: cli/ah
       filter:
         - '**/*'
+    # Resident Tier-1 launcher (src/main/background-process.ts).
+    # TODO(linux-background-package): the Linux release stages portable Nix builds
+    # (Justfile `stage-linux-*`); add an ah-background portable derivation there.
+    - from: ../target/x86_64-unknown-linux-gnu/release/ah-background
+      to: cli/ah-background
+      filter:
+        - '**/*'
     - from: ../target/aarch64-unknown-linux-gnu/release/ah
       to: cli/ah
+      filter:
+        - '**/*'
+    - from: ../target/aarch64-unknown-linux-gnu/release/ah-background
+      to: cli/ah-background
       filter:
         - '**/*'
     - from: ../target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon

@@ -75,6 +75,60 @@ SESSION IDENTIFIERS:
 - If the same branch exists in multiple repos, we use `<repo>/<branch_name>` as the session ID where `<repo>` is the VCS root directory name.
 - If still ambiguous (multiple sessions with same `<repo>/<branch_name>`), numeric suffix: `<repo>/<branch_name>.<N>` (N starts at 1).
 - `ah session list` includes repo name and creation time; output is sorted by creation time (most recent first).
+- Every `<SESSION_ID>` argument of the `ah session` commands (and
+  `ah agent monitor --session`) accepts a unique prefix of the id, as git
+  accepts an abbreviated sha — see [Session id prefixes](#session-id-prefixes).
+
+#### Session id prefixes
+
+The WebUI task feed shows the first eight characters of a session id, so a
+session id argument resolves git-style:
+
+- **An id that resolves as given is never rewritten.** The argument is first
+  looked up exactly as typed — the command's REST target is asked for it, the
+  report store for its report, this machine for its session socket — and is
+  expanded only when that lookup definitively says "not found". A server can
+  serve a session it does not list, so a longer listed id that merely starts
+  with the argument must not replace it. When the lookup cannot be answered
+  (no target, an unreachable server, a timeout) the argument is used as given.
+- Otherwise a **unique prefix** resolves to the full id it names.
+- An **ambiguous** prefix fails, listing the matching ids (at most 10, then a
+  count of the rest).
+- A prefix shorter than **4 characters** is refused unless it is an exact id:
+  unique today, it would silently name a different session once another is
+  created.
+- **No match** is the command's ordinary not-found error, naming what it
+  consulted.
+- **Case:** a parent segment spelled only in hex digits and `-` (an abbreviated
+  UUID) matches case-insensitively, as git matches an abbreviated sha. A child
+  suffix and every other id (`ses_1`, a branch name) are case-sensitive.
+- A child id is `<parent>.<suffix>` (an `ah review` reviewer is
+  `<uuid>.corner-cases`). An argument containing `.` matches segment-wise — the
+  head as a prefix of the parent id, the rest as a prefix of the suffix — so
+  `a7342e21.corner-cases` and `a7342e21-62c3.corner` resolve. An argument
+  without `.` prefers top-level sessions, so a parent's short id is not
+  ambiguous with its own children; only when it prefixes no top-level id is it
+  matched against child ids.
+
+Where candidates come from:
+
+- REST-backed commands list the sessions of their REST target, plus the local
+  report store when that target is this machine's daemon (a remote server's
+  sessions are not described by local reports).
+- `ah session report` resolves from the report store first and needs no server
+  or daemon; only when no stored report matches does it consult a configured
+  server or an already-running daemon, never starting one.
+- `ah session view` and `ah session attach` stay local-first: a session socket
+  on this machine for the argument as given is used with no network call.
+- `ah agent monitor --session` resolves against the session records of the
+  authenticated organization only.
+- Every candidate lookup is bounded by a short timeout, so an unreachable server
+  cannot stall a command before its normal path.
+
+An argument that is already a full id (a canonical UUID, optionally with a
+`.<suffix>`) is used as given, with no lookup — so the suffix after a full
+parent UUID is not abbreviated. `ah session join` does not resolve prefixes: its
+`<TARGET>` is classified as a URL, share link or local name first.
 
 ### ah session attach
 
@@ -196,11 +250,30 @@ DESCRIPTION
       difference between "done" and "done, and something of yours is still
       allocated", and the next action names it instead of "nothing".
 
+  A session with NO workers — a direct agent launch such as
+  `ah codex --detach`, or a command that does its work itself — has no worker
+  clause in either line: its outcome is the agent process's exit status, which
+  says nothing about whether the work is done. Its agent-written section is
+  the agent's own FINAL MESSAGE, copied from the detached log when the run
+  settles and framed under the same external banner as a worker's account. It
+  is recovered where the output has a readable boundary — `codex exec`'s last
+  `codex` section, and `claude --print`'s output (plain text, or the `result`
+  object of `--output-format json|stream-json`). An interactive TUI's byte
+  stream, `codex exec --json` and an ACP launch are not read. The next action
+  sends a reader to `--detail` when the final message was recovered, and to
+  the log (`--artifacts`) when it was not. The final message is never carried
+  in `session.finished`. Only the last 256 KiB of the log are read, the
+  message keeps its last 200 lines and 16 KiB, and every escape sequence and
+  control character other than newline and tab is removed from it both when it
+  is stored and when it is rendered, so an agent's words cannot drive the
+  reader's terminal.
+
 ARGS
   ID   The session or run id the notification named
 
 OPTIONS
-  --detail      Include each worker's own account of what it did
+  --detail      Include each worker's own account of what it did, or a
+                worker-less session's agent's final message
   --artifacts   Print the run's artifact paths (debugging; not the advertised
                 interface)
 ```

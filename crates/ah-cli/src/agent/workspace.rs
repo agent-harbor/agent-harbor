@@ -1642,6 +1642,14 @@ struct SnapshotDaemonStartOutput {
 trait SnapshotDaemonController {
     fn ping(&mut self) -> Result<(), String>;
     fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput>;
+
+    /// Why the daemon's socket is out of this process's reach for a reason
+    /// that starting a daemon would not fix -- a permission boundary in front
+    /// of a socket that may well be served -- or `None` when that is not the
+    /// cause.
+    fn access_denied_diagnosis(&self) -> Option<String> {
+        None
+    }
 }
 
 fn fs_snapshots_type_for_snapshot_provider(
@@ -1734,6 +1742,12 @@ impl SnapshotDaemonController for RealSnapshotDaemonController {
             .map_err(|err| err.to_string())
     }
 
+    fn access_denied_diagnosis(&self) -> Option<String> {
+        snapshot_daemon_access_diagnosis(Path::new(
+            ah_fs_snapshots_daemon::client::DaemonClient::new().socket_path(),
+        ))
+    }
+
     fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput> {
         let output = Command::new(script)
             .arg("--skip-mount")
@@ -1795,7 +1809,7 @@ fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController
         return Ok(SnapshotDaemonEnsureOutcome::NotRequired);
     }
 
-    match controller.ping() {
+    let ping_error = match controller.ping() {
         Ok(()) => return Ok(SnapshotDaemonEnsureOutcome::AlreadyRunning),
         Err(err) => {
             tracing::debug!(
@@ -1804,15 +1818,34 @@ fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController
                 error = %err,
                 "filesystem snapshots daemon is not currently reachable"
             );
+            err
         }
+    };
+
+    // Checked before every remedy below, because each of them is about
+    // getting a daemon running, and a permission boundary in front of the
+    // socket defeats all of them -- including the socket-activated system
+    // service, which is usually already listening.
+    if let Some(diagnosis) = controller.access_denied_diagnosis() {
+        let origin = if socket_override.is_some() {
+            " (the socket path comes from AH_FS_SNAPSHOTS_DAEMON_SOCKET)"
+        } else {
+            ""
+        };
+        anyhow::bail!(
+            "Provider '{}' requires the privileged filesystem snapshots daemon, \
+             but {diagnosis}{origin}",
+            fs_snapshots.as_config_str(),
+        );
     }
 
     if let Some(socket) = socket_override {
         anyhow::bail!(
             "Provider '{}' requires the privileged filesystem snapshots daemon, \
-             but AH_FS_SNAPSHOTS_DAEMON_SOCKET points at an unreachable socket: {}. \
-             Start the daemon at that socket, unset the override so Agent Harbor can \
-             use its default daemon path, or enable the ah-fs-snapshots-daemon system service",
+             but AH_FS_SNAPSHOTS_DAEMON_SOCKET points at an unreachable socket: {} \
+             ({ping_error}). Start the daemon at that socket, unset the override so \
+             Agent Harbor can use its default daemon path, or enable the \
+             ah-fs-snapshots-daemon system service",
             fs_snapshots.as_config_str(),
             socket
         );
@@ -1821,9 +1854,9 @@ fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController
     if !autostart_enabled {
         anyhow::bail!(
             "Provider '{}' requires the privileged filesystem snapshots daemon, \
-             but automatic startup is disabled by {}. Start it with \
-             `just start-ah-fs-snapshots-daemon` or enable the \
-             ah-fs-snapshots-daemon system service",
+             which is not reachable ({ping_error}), and automatic startup is \
+             disabled by {}. Start it with `just start-ah-fs-snapshots-daemon` or \
+             enable the ah-fs-snapshots-daemon system service",
             fs_snapshots.as_config_str(),
             FS_SNAPSHOTS_DAEMON_AUTOSTART_ENV
         );
@@ -1832,10 +1865,10 @@ fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController
     let script = start_script.ok_or_else(|| {
         anyhow::anyhow!(
             "Provider '{}' requires the privileged filesystem snapshots daemon, \
-             but this `ah` binary could not locate {} in an Agent Harbor source tree. \
-             Start the daemon manually with `just start-ah-fs-snapshots-daemon` \
-             from the Agent Harbor repository, or install and enable the \
-             ah-fs-snapshots-daemon system service",
+             which is not reachable ({ping_error}), and this `ah` binary could not \
+             locate {} in an Agent Harbor source tree to start one. Start the daemon \
+             manually with `just start-ah-fs-snapshots-daemon` from the Agent Harbor \
+             repository, or install and enable the ah-fs-snapshots-daemon system service",
             fs_snapshots.as_config_str(),
             FS_SNAPSHOTS_DAEMON_START_SCRIPT
         )
@@ -1860,6 +1893,143 @@ fn ensure_privileged_snapshot_daemon_with_controller<C: SnapshotDaemonController
             &err,
         )),
     }
+}
+
+/// Why `socket` cannot be reached when the cause is a permission boundary,
+/// or `None` when it is absent, inspectable, or failing some other way.
+///
+/// The usual case is a system-service socket whose directory admits one
+/// group: `ah` cannot even `stat` the socket, so it cannot tell a served
+/// socket from a missing one, and every daemon-starting remedy is wrong.
+#[cfg(unix)]
+fn snapshot_daemon_access_diagnosis(socket: &Path) -> Option<String> {
+    use nix::unistd::{Gid, Group, User, getuid};
+    use std::os::unix::fs::MetadataExt;
+
+    match std::fs::symlink_metadata(socket) {
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {}
+        _ => return None,
+    }
+    let dir = socket.parent()?;
+    let dir_meta = std::fs::metadata(dir).ok()?;
+    let dir_mode = dir_meta.mode() & 0o7777;
+    let gid = Gid::from_raw(dir_meta.gid());
+    let group = Group::from_gid(gid).ok().flatten();
+    let user = User::from_uid(getuid()).ok().flatten();
+    let membership = match (&user, &group) {
+        (Some(user), Some(group)) => Some(user.gid == gid || group.mem.contains(&user.name)),
+        _ => None,
+    };
+    let access = if dir_mode & 0o010 == 0 {
+        SnapshotDaemonDirAccess::OwnerOnly {
+            uid: dir_meta.uid(),
+        }
+    } else {
+        SnapshotDaemonDirAccess::Group {
+            name: group.map(|group| group.name).unwrap_or_else(|| gid.to_string()),
+            gid: gid.as_raw(),
+            membership,
+            carried_by_process: process_carries_gid(gid.as_raw()),
+        }
+    };
+    Some(describe_snapshot_daemon_access_denial(
+        socket, dir, dir_mode, &access,
+    ))
+}
+
+/// Whether this process runs with `gid` as its effective or a supplementary
+/// group. `libc::getgroups` rather than `nix::unistd::getgroups`, which nix
+/// does not provide on Apple targets.
+#[cfg(unix)]
+fn process_carries_gid(gid: libc::gid_t) -> bool {
+    // SAFETY: getegid has no preconditions.
+    if unsafe { libc::getegid() } == gid {
+        return true;
+    }
+    // SAFETY: a zero-length query writes nothing and returns the count.
+    let count = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
+    if count <= 0 {
+        return false;
+    }
+    let mut groups = vec![0 as libc::gid_t; count as usize];
+    // SAFETY: `groups` holds `count` entries, the size passed in.
+    let written = unsafe { libc::getgroups(count, groups.as_mut_ptr()) };
+    written > 0 && groups[..written as usize].contains(&gid)
+}
+
+/// Who the socket directory's mode bits let through.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SnapshotDaemonDirAccess {
+    /// The group has no search permission, so only the owner gets in and no
+    /// group membership would help.
+    OwnerOnly { uid: u32 },
+    /// The group may search the directory. `membership` is `None` when the
+    /// account or group could not be looked up.
+    Group {
+        name: String,
+        gid: u32,
+        membership: Option<bool>,
+        carried_by_process: bool,
+    },
+}
+
+#[cfg(unix)]
+fn describe_snapshot_daemon_access_denial(
+    socket: &Path,
+    dir: &Path,
+    dir_mode: u32,
+    access: &SnapshotDaemonDirAccess,
+) -> String {
+    let prefix = format!(
+        "this process may not access its socket {} (permission denied): {} is mode {:04o}",
+        socket.display(),
+        dir.display(),
+        dir_mode
+    );
+    let detail = match access {
+        SnapshotDaemonDirAccess::OwnerOnly { uid } => format!(
+            "{prefix} and admits only its owner (uid {uid}). Run the command as that \
+             user, or have the daemon's socket directory opened to a group"
+        ),
+        SnapshotDaemonDirAccess::Group {
+            name,
+            carried_by_process: true,
+            ..
+        } => format!(
+            "{prefix} and admits group '{name}'. This process already carries that \
+             group, so the denial comes from somewhere else -- the socket's own mode, \
+             a parent directory, or a security module"
+        ),
+        SnapshotDaemonDirAccess::Group {
+            name,
+            membership: Some(true),
+            ..
+        } => format!(
+            "{prefix} and admits group '{name}'. Your account is a member of '{name}', \
+             but this login session started before that membership was granted, so its \
+             processes do not carry the group. Log out and back in, or run the command \
+             under `sg {name} -c '<command>'`"
+        ),
+        SnapshotDaemonDirAccess::Group {
+            name,
+            membership: Some(false),
+            ..
+        } => format!(
+            "{prefix} and admits group '{name}'. Add your account to the '{name}' group \
+             (on NixOS, `users.users.<name>.extraGroups`) and log in again"
+        ),
+        SnapshotDaemonDirAccess::Group {
+            name,
+            gid,
+            membership: None,
+            ..
+        } => format!(
+            "{prefix} and admits group '{name}' (gid {gid}). Whether your account is a \
+             member could not be determined; compare `id` with `getent group {gid}`"
+        ),
+    };
+    format!("{detail}. Starting another daemon would not help")
 }
 
 #[cfg(unix)]
@@ -2384,6 +2554,7 @@ mod tests {
         pings: VecDeque<Result<(), String>>,
         starts: Vec<PathBuf>,
         output: SnapshotDaemonStartOutput,
+        access_denied: Option<String>,
     }
 
     #[cfg(unix)]
@@ -2397,6 +2568,7 @@ mod tests {
                     stdout: String::new(),
                     stderr: String::new(),
                 },
+                access_denied: None,
             }
         }
     }
@@ -2410,6 +2582,10 @@ mod tests {
         fn start(&mut self, script: &Path) -> anyhow::Result<SnapshotDaemonStartOutput> {
             self.starts.push(script.to_path_buf());
             Ok(self.output.clone())
+        }
+
+        fn access_denied_diagnosis(&self) -> Option<String> {
+            self.access_denied.clone()
         }
     }
 
@@ -3093,6 +3269,180 @@ mod tests {
             "missing script must not invoke daemon startup; log={}",
             log_path.display()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_daemon_socket_is_reported_instead_of_a_start_attempt() {
+        let mut controller = FakeSnapshotDaemonController::new([Err(
+            "daemon socket cannot be inspected: Permission denied (os error 13)".to_string(),
+        )]);
+        controller.access_denied =
+            Some("this process may not access its socket /run/x/sock (permission denied)".into());
+
+        let err = ensure_privileged_snapshot_daemon_with_controller(
+            FsSnapshotsType::Zfs,
+            WorkingCopyMode::Isolated,
+            None,
+            None,
+            true,
+            || panic!("sudo preflight must not run when the socket is merely inaccessible"),
+            &mut controller,
+        )
+        .expect_err("an inaccessible socket must fail");
+        let message = format!("{err:#}");
+
+        assert!(
+            message.contains("may not access its socket /run/x/sock"),
+            "the access diagnosis must be the error: {message}"
+        );
+        assert!(
+            !message.contains("could not locate"),
+            "a missing start script is not the cause and must not be blamed: {message}"
+        );
+        assert!(controller.starts.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreachable_daemon_errors_carry_the_ping_failure() {
+        let mut controller =
+            FakeSnapshotDaemonController::new([Err("connection refused".to_string())]);
+
+        let err = ensure_privileged_snapshot_daemon_with_controller(
+            FsSnapshotsType::Zfs,
+            WorkingCopyMode::Isolated,
+            None,
+            None,
+            true,
+            || Ok(()),
+            &mut controller,
+        )
+        .expect_err("no start script and no daemon must fail");
+        let message = format!("{err:#}");
+
+        assert!(
+            message.contains("connection refused") && message.contains("could not locate"),
+            "the error must say why the daemon was unreachable: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn access_denial_remedy_depends_on_group_membership() {
+        let socket = Path::new("/run/agentharborfsd/ah-fs-snapshots-daemon");
+        let dir = Path::new("/run/agentharborfsd");
+        let group = |membership, carried_by_process| SnapshotDaemonDirAccess::Group {
+            name: "agent-harbor".to_string(),
+            gid: 968,
+            membership,
+            carried_by_process,
+        };
+
+        let stale =
+            describe_snapshot_daemon_access_denial(socket, dir, 0o750, &group(Some(true), false));
+        assert!(
+            stale.contains("0750")
+                && stale.contains("'agent-harbor'")
+                && stale.contains("before that membership was granted")
+                && stale.contains("sg agent-harbor -c"),
+            "{stale}"
+        );
+
+        let outsider =
+            describe_snapshot_daemon_access_denial(socket, dir, 0o750, &group(Some(false), false));
+        assert!(
+            outsider.contains("Add your account to the 'agent-harbor' group"),
+            "{outsider}"
+        );
+
+        let carried =
+            describe_snapshot_daemon_access_denial(socket, dir, 0o750, &group(Some(true), true));
+        assert!(carried.contains("already carries that group"), "{carried}");
+
+        let unknown =
+            describe_snapshot_daemon_access_denial(socket, dir, 0o750, &group(None, false));
+        assert!(
+            unknown.contains("could not be determined") && unknown.contains("getent group 968"),
+            "{unknown}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owner_only_directory_never_recommends_joining_its_group() {
+        let message = describe_snapshot_daemon_access_denial(
+            Path::new("/var/run/agent-harbor/sock"),
+            Path::new("/var/run/agent-harbor"),
+            0o700,
+            &SnapshotDaemonDirAccess::OwnerOnly { uid: 0 },
+        );
+        assert!(
+            message.contains("admits only its owner (uid 0)"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("group '"),
+            "an owner-only directory has no group remedy: {message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn access_diagnosis_names_the_socket_override() {
+        let mut controller = FakeSnapshotDaemonController::new([Err("denied".to_string())]);
+        controller.access_denied = Some("this process may not access its socket /x/sock".into());
+
+        let err = ensure_privileged_snapshot_daemon_with_controller(
+            FsSnapshotsType::Zfs,
+            WorkingCopyMode::Isolated,
+            None,
+            Some("/x/sock".to_string()),
+            true,
+            || Ok(()),
+            &mut controller,
+        )
+        .expect_err("an inaccessible override socket must fail");
+        assert!(
+            format!("{err:#}").contains("comes from AH_FS_SNAPSHOTS_DAEMON_SOCKET"),
+            "{err:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn access_diagnosis_distinguishes_denied_from_absent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let absent = tmp.path().join("no-daemon-here");
+        assert_eq!(snapshot_daemon_access_diagnosis(&absent), None);
+
+        let locked = tmp.path().join("locked");
+        std::fs::create_dir(&locked).expect("create locked dir");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("lock dir");
+        let behind_lock = locked.join("sock");
+        let diagnosis = snapshot_daemon_access_diagnosis(&behind_lock);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))
+            .expect("unlock dir");
+
+        // Root, or a process holding CAP_DAC_READ_SEARCH, traverses a mode
+        // 000 directory; decide by probing rather than by uid.
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("relock dir");
+        let traversable = std::fs::symlink_metadata(&behind_lock)
+            .map(|_| true)
+            .unwrap_or_else(|err| err.kind() != std::io::ErrorKind::PermissionDenied);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))
+            .expect("unlock dir again");
+        if traversable {
+            assert_eq!(diagnosis, None);
+        } else {
+            let diagnosis = diagnosis.expect("a mode 000 directory must be diagnosed");
+            assert!(diagnosis.contains("0000"), "{diagnosis}");
+            assert!(diagnosis.contains("admits only its owner"), "{diagnosis}");
+        }
     }
 
     #[cfg(unix)]

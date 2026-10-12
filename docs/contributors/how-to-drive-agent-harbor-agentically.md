@@ -1,12 +1,13 @@
 # How to Drive Agent Harbor Agentically
 
 This applies when the operator has asked for Agent Harbor's own CLI to be used for
-a task in this repository. For the interface itself — branches, sessions, roles,
-executors, monitoring — read
-[`ah-lib/skills/Agentic-Development-With-Agent-Harbor.md`](../../ah-lib/skills/Agentic-Development-With-Agent-Harbor.md),
-which is written to be distributed to any project. This document is what
-additionally applies **here**, because here you are also the person who fixes what
-you find.
+a task in this repository. The interface itself — branches, sessions, roles,
+executors, monitoring, observing runs — is the distributable skill
+[`ah-lib/skills/Agentic-Development-With-Agent-Harbor.md`](../../ah-lib/skills/Agentic-Development-With-Agent-Harbor.md)
+and its topic pages under
+[`ah-lib/skills/agentic-development/`](../../ah-lib/skills/agentic-development/).
+Read it first; this document does not repeat it. What follows applies only
+**here**, because here you are also the person who fixes what you find.
 
 ## Issues are expected, and the bar is confusion
 
@@ -35,12 +36,16 @@ for the format. Two rules carry most of the weight:
 
 Before filing, confirm the mechanism is really broken. Two things that look like
 defects and are not: a monitor exiting when a session reaches a terminal status
-(correct — it has nothing left to report), and a slow detector that has not fired
-at a threshold boundary (wait one poll interval).
+(correct — see
+[Notifications](../../ah-lib/skills/agentic-development/Notifications.md#the-invocation)),
+and a slow detector that has not fired at a threshold boundary (wait one poll
+interval).
 
 Gaps already tracked in
 [`milestones/2026-10-01-agentic-ux-improvements.milestones.org`](../../milestones/2026-10-01-agentic-ux-improvements.milestones.org)
-are not new issues; the skill lists the ones a reader will hit. Anything else is.
+or in `issues/` are not new issues; the skill's pages name the ones a reader will
+hit (for example [Remote Executors § Limits](../../ah-lib/skills/agentic-development/Remote-Executors.md#limits)).
+Anything else is.
 
 ## Confirmed issues become minimized tests, proven by mutation
 
@@ -64,34 +69,14 @@ For security review campaigns specifically, see
 
 ## Debugging a session
 
-Start with the interface: `ah session report` is written for a reader, `logs` and
-`timeline` for a debugger, and the `.ahr` recording has the terminal stream when
-both are thin. If the report cannot answer a question it should be able to answer,
-that is itself a finding.
-
-**Ask what a session spawned, and ask the right command.** `ah session children
-<id>` and `ah session tree <id>` read the session DAG — `parentSessionIds`, which
-every spawn records — and both take `--json`. `ah session show` reports the child
-count, so a fan-out is visible without knowing to ask. Do **not** reach for `ah
-session branches`: that is the _branch_ DAG, a session's timeline forks, and it is
-empty for a run that fanned out to six reviewers. Reading its empty output as
-"nothing was spawned" is exactly the confident wrong conclusion this document's bar
-is about, and it happened. The same word splits three ways:
-`ah session branch` forks a **session**, `ah session branches` lists the **branch
-DAG**, `ah branch` manages **filesystem** branches
-([specs/CLI.md](../../specs/CLI.md#two-graphs-and-three-commands-named-branch)).
-
-**Raise the log level in the environment, not with flags.** `AH_LOG_LEVEL` and
-`AH_LOG_DIR` are inherited by child processes; the `--log-level` and `--log-dir`
-flags are not forwarded, so a child runs at the default level.
-
-```
-AH_LOG_LEVEL=debug AH_LOG_DIR=<dir> ah session new --branch <branch>
-```
-
-Debug level is where the substrate explains itself: which provider was chosen, how
-long each snapshot operation took (`duration_ms`), which queue a notification went
-to, and why a recipient could not be resolved.
+Start with the interface the skill describes
+([Observing Runs](../../ah-lib/skills/agentic-development/Observing-Runs.md),
+[Liveness and Failure Modes](../../ah-lib/skills/agentic-development/Liveness-And-Failure-Modes.md)).
+Here, a question the report should answer and cannot is itself a finding, and so
+is a command name that led you to a wrong conclusion — the `ah session branches`
+versus `ah session children` confusion
+([specs/CLI.md](../../specs/CLI.md#two-graphs-and-three-commands-named-branch)) is
+the worked example of that bar.
 
 **Instrumented local builds.** To see inside a failing session, build the CLI from
 this tree and run that binary against a real branch at debug level. Enter the
@@ -109,18 +94,3 @@ snapshot providers are served by a daemon. If branch creation fails with a provi
 error, confirm the daemon is running and that your checkout can reach it
 (`AH_FS_SNAPSHOTS_DAEMON_SOCKET` where that transport applies) before suspecting
 the provider itself.
-
-### Judging whether a session is alive
-
-Prefer the product's own signals — `ah agent monitor`, `ah session show`, and the
-log lines above — over inspecting the process table. Liveness inferred from the
-host is wrong in a specific and expensive way: a multiplexer pane and a process
-tree outlive the work they were doing, so **a dead worker looks exactly like a busy
-one**. Check growth in consumed CPU time if you must check at all; presence proves
-nothing.
-
-On Unix hosts two habits produce false readings. `pgrep -f <pattern>` matches the
-shell that is running it, so it reports departed processes as alive — capture `$!`
-and use `ps -p`, or bracket a character in the pattern. And `/proc/<pid>/io` on a
-pid that has exited reads as zero activity, which is indistinguishable from a
-wedged process; confirm the pid exists first.

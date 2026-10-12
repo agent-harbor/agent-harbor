@@ -679,6 +679,14 @@ pub struct AcpAgentSession {
     /// legacy `AH_CMDTRACE_ALLOWLIST_FILE` file transport was retired in M20).
     /// @spec specs/Proxy-Driven-Command-Routing.md
     allowlist_service: Arc<Option<AllowlistService>>,
+
+    /// What the agent declared in its `initialize` response's
+    /// `agentCapabilities` (`loadSession`, `sessionCapabilities`, …).
+    ///
+    /// `None` until a standalone [`Self::start`] has completed the handshake,
+    /// and always `None` for a shared-process session, whose handshake the
+    /// pool performed.
+    agent_capabilities: Option<crate::agent_init::AcpAgentCapabilities>,
 }
 
 /// The session-owned allowlist service: the shared authoritative allowlist plus
@@ -751,6 +759,7 @@ impl AcpAgentSession {
             terminate_after_turn: Arc::new(AtomicBool::new(false)),
             command_redirect,
             allowlist_service: Arc::new(None),
+            agent_capabilities: None,
         })
     }
 
@@ -821,7 +830,19 @@ impl AcpAgentSession {
             terminate_after_turn: Arc::new(AtomicBool::new(false)),
             command_redirect,
             allowlist_service: Arc::new(None),
+            agent_capabilities: None,
         })
+    }
+
+    /// The capabilities the agent declared in its `initialize` response.
+    ///
+    /// `None` before a standalone [`Self::start`] completes, and for a
+    /// shared-process session. A capability the agent did not advertise may
+    /// still be served (goose serves `session/fork` unadvertised), so a fork
+    /// mechanism is chosen with [`crate::agent_fork::select_fork_mechanism`],
+    /// which probes as well.
+    pub fn agent_capabilities(&self) -> Option<&crate::agent_init::AcpAgentCapabilities> {
+        self.agent_capabilities.as_ref()
     }
 
     /// Check if this session uses a shared process
@@ -1049,9 +1070,9 @@ impl AcpAgentSession {
         let mut init_config = AgentInitConfig::new()
             .protocol_version(self.config.protocol_version as u32)
             .client_capabilities(serde_json::json!({
-                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
-                "mcpCapabilities": {"http": false, "sse": false},
-                "loadSession": false,
+                // Client capabilities only. `loadSession`, `promptCapabilities`
+                // and `mcpCapabilities` are AGENT capabilities, read from the
+                // response below into `agent_capabilities`.
                 // Advertise terminal + fs capabilities so the agent DELEGATES
                 // command exec and file writes to us via `terminal/create` /
                 // `fs/{read,write}_text_file` (served below) instead of
@@ -1089,6 +1110,14 @@ impl AcpAgentSession {
                 ));
             }
         };
+
+        self.agent_capabilities = Some(init_result.agent_capabilities.clone());
+        debug!(
+            session_id = %self.entry.session_id(),
+            load_session = init_result.agent_capabilities.load_session,
+            advertises_session_fork = init_result.agent_capabilities.session.fork,
+            "Read agent capabilities from initialize response"
+        );
 
         debug!(
             session_id = %self.entry.session_id(),

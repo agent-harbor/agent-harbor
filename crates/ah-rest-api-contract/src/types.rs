@@ -623,6 +623,8 @@ pub enum SessionDeliverer {
     Manager,
     /// The system delivered the resuming message (loop driver, automation).
     System,
+    /// The question disappeared without an attributable delivered answer.
+    Unknown,
 }
 
 // ---------------------------------------------------------------------------
@@ -632,7 +634,7 @@ pub enum SessionDeliverer {
 //
 // A `Participant` is any identity that can deliver a message into a session.
 // The session carries a durable, reconstructable roster of participants it has
-// seen, and every delivery names one. The coarse three-way [`SessionDeliverer`]
+// seen, and every delivery names one. The coarse [`SessionDeliverer`]
 // tag on [`SessionResumedEvent`] is the `kind` *projection* of the richer
 // participant (kept for analytics that only need the split); the full
 // `participant_id` rides along on the same event.
@@ -877,13 +879,20 @@ impl Participant {
             SessionDeliverer::Human => (ParticipantKind::Owner, "owner", "Owner"),
             SessionDeliverer::Manager => (ParticipantKind::Manager, "manager", "Manager"),
             SessionDeliverer::System => (ParticipantKind::System, "system", "System"),
+            // Unknown resumes normally have no participant. If a legacy caller
+            // requests a placeholder, do not give it the system's trusted status.
+            SessionDeliverer::Unknown => (ParticipantKind::System, "unknown", "Unknown"),
         };
         Participant {
             participant_id: id.to_string(),
             kind,
             display_name: name.to_string(),
             ah_user_id: None,
-            trust: kind.default_trust(),
+            trust: if deliverer == SessionDeliverer::Unknown {
+                ParticipantTrust::Untrusted
+            } else {
+                kind.default_trust()
+            },
             origin: ParticipantOrigin::default(),
         }
     }

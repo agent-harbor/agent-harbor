@@ -178,6 +178,20 @@ fn load_config(args: &Args) -> Result<FsConfig> {
     // Materialization mode (clap already validated the value)
     config.overlay.materialization = args.overlay_materialization;
 
+    // The synthesized directories (`/`, `/branches/`, each branch root) are
+    // owned like the tree they overlay, so its owner can create files at a
+    // branch root under the kernel's permission checks. (A supervisor that
+    // passes `--config` sets the owner explicitly.)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let overlaid = config.overlay.lower_root.clone().unwrap_or_else(|| workspace.clone());
+        if let Ok(metadata) = fs::metadata(&overlaid) {
+            config.security.default_uid = metadata.uid();
+            config.security.default_gid = metadata.gid();
+        }
+    }
+
     Ok(config)
 }
 

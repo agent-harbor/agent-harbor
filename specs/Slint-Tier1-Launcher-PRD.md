@@ -160,6 +160,20 @@ pipeline.
   microphone listener is enabled, and the active audio overlay appears after
   keyword detection until the transmission has been acknowledged, failed, or
   cancelled.
+- The tray menu's **Listen for "<leader>, please"** check item turns the
+  listener on and off at runtime. The choice is the resident-mode key
+  `background.always-on-voice` in the user's configuration, so it survives
+  restarts; a system-enforced value pins the item (shown as "managed").
+  `--always-on-audio` / `AH_BACKGROUND_ALWAYS_ON_AUDIO` override the saved
+  choice for one run.
+- Detection: voice activity splits the microphone stream into utterances, and
+  each utterance is handed to `ah task create --voice-prompt-file <wav>
+--voice-required-leader "<leader>, please"`, which transcribes it with the
+  shared pipeline and creates a task only when the transcript opens with the
+  phrase. The background process itself loads no ASR model. Matching
+  (`ah_voice::leader`) ignores case and punctuation, skips up to two leading
+  filler words ("Hey", "OK"), and lets a word of five or more letters differ
+  by one edit, so transcription variants such as "Harbour. Please" count.
 - The normal resident Tier-1 memory budget applies with always-on disabled.
   Always-on mode must report its additional RSS, idle CPU, thread, and audio
   device costs separately and must not load ASR/TTS or large semantic-index
@@ -383,7 +397,7 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
   behind it, like Spotlight. Other platforms draw it opaque until their blur
   is wired (Windows acrylic, KDE blur).
 - Dark and light themes that follow the system appearance;
-  `AH_TIER1_THEME=dark|light` pins one.
+  `AH_BACKGROUND_THEME=dark|light` pins one.
 - Compact density suitable for a launcher; near-invisible borders and
   separators.
 - Stable typography hierarchy across both modes; the system UI font.
@@ -423,7 +437,7 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
 ### Not Yet Wired
 
 The composer shows these controls in their final place; the backing behavior
-is still missing and is marked with `TODO` comments in `crates/ah-tier1`:
+is still missing and is marked with `TODO` comments in `crates/ah-background`:
 
 - **Workspace picker** lists only the workspace the launcher started in.
   Enumerating workspaces and routing task prompts to the chosen workspace's
