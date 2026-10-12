@@ -3,7 +3,7 @@
 
 #![cfg(target_os = "linux")]
 
-//! Linux file-isolation integration tests for `ah agent sandbox` with
+//! Linux file-isolation integration tests for `ah sandbox` with
 //! the AgentHarborFS interpose provider.
 //!
 //! Why this file exists
@@ -19,7 +19,7 @@
 //! opens to the AgentHarborFS daemon over a Unix socket using `SCM_RIGHTS`.
 //! This test pins the end-to-end property by:
 //!
-//!   1. Invoking the real `ah agent sandbox` binary as a subprocess.
+//!   1. Invoking the real `ah sandbox` binary as a subprocess.
 //!   2. Writing a uniquely-named file FROM INSIDE the sandbox.
 //!   3. Asserting the file does NOT exist on the host workspace
 //!      afterwards.
@@ -465,7 +465,7 @@ fn fresh_git_workspace() -> tempfile::TempDir {
     dir
 }
 
-/// Run `ah agent sandbox --fs-snapshots <provider> -- bash -c '<cmd>'`
+/// Run `ah sandbox --fs-snapshots <provider> -- bash -c '<cmd>'`
 /// and return (exit_code, stdout, stderr). Inherits the daemon-socket
 /// env var.
 fn sandbox_command(
@@ -480,7 +480,6 @@ fn sandbox_command(
     let mut command = Command::new(ah);
     command
         .args([
-            "agent",
             "sandbox",
             "--fs-snapshots",
             provider,
@@ -509,7 +508,7 @@ fn run_sandbox(
     let interpose_runtime = test_interpose_runtime_dir();
     let output = sandbox_command(ah, cwd, provider, bash_cmd, socket_path, &interpose_runtime)
         .output()
-        .expect("ah agent sandbox spawn");
+        .expect("ah sandbox spawn");
     (
         output.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -711,7 +710,7 @@ fn assert_sandbox_does_not_leak(provider: &str) {
     assert_eq!(
         rc,
         0,
-        "ah agent sandbox --fs-snapshots {provider} exited non-zero ({rc}); log: {}",
+        "ah sandbox --fs-snapshots {provider} exited non-zero ({rc}); log: {}",
         log_path.display()
     );
 
@@ -740,7 +739,7 @@ fn assert_sandbox_does_not_leak(provider: &str) {
 }
 
 /// Linux-side regression detector for the AgentHarborFS interpose mode.
-/// Asserts that `ah agent sandbox --fs-snapshots agentharborfs-interpose --
+/// Asserts that `ah sandbox --fs-snapshots agentharborfs-interpose --
 /// bash -c 'touch <marker>'` does NOT leave `<marker>` on the host
 /// workspace.
 ///
@@ -779,7 +778,7 @@ fn linux_sandbox_agentharborfs_interpose_reaps_daemon_when_command_fails() {
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .spawn()
-    .expect("spawn held failing ah agent sandbox command");
+    .expect("spawn held failing ah sandbox command");
 
     let running = wait_for_running_interpose(
         &mut child,
@@ -788,7 +787,7 @@ fn linux_sandbox_agentharborfs_interpose_reaps_daemon_when_command_fails() {
         workspace.path(),
         daemon.socket_path(),
     );
-    let output = child.wait_with_output().expect("wait for failing ah agent sandbox command");
+    let output = child.wait_with_output().expect("wait for failing ah sandbox command");
     let rc = output.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

@@ -6,7 +6,7 @@
 //! Windows.md` §5.2 (the semantics generalise unchanged to Linux and
 //! macOS).
 //!
-//! Each test invokes `ah agent sandbox` end-to-end with a real bash
+//! Each test invokes `ah sandbox` end-to-end with a real bash
 //! one-liner exercising one class, then asserts on:
 //!
 //! 1. **stdout sentinels** — the bash one-liner emits `WRITE_OK:`,
@@ -257,7 +257,7 @@ fn resolve_test_bash() -> String {
     "bash".to_string()
 }
 
-/// Run `ah agent sandbox --fs-snapshots <provider> [extra-flags] -- bash -c <cmd>`
+/// Run `ah sandbox --fs-snapshots <provider> [extra-flags] -- bash -c <cmd>`
 /// inside `workspace` and return the captured output.
 fn run_sandbox(workspace: &Path, extra_flags: &[(&str, &str)], bash_cmd: &str) -> SandboxOutput {
     let ah = ah_binary();

@@ -114,17 +114,17 @@ plus `branch_id`:
   mirror of the durable ledger obligation, **not** the sole record: a crashed
   caller's branch is still reclaimed by the reaper even if the token is lost.
 
-**Stacking with `ah agent sandbox` and `ah <agent>`.** `ah branch` composes with
+**Stacking with `ah sandbox` and `ah <agent>`.** `ah branch` composes with
 process isolation and agent launchers just as `ah agent branch` does — a branch
 (filesystem isolation) + a sandbox (process isolation) + the agent:
 
 - _Interactively / stacked_: `ah branch enter <BRANCH>`,
   `ah branch exec <BRANCH> -- …` and `ah branch create --exec bash` all export
-  `AH_BRANCH_ID` and `AH_BRANCH_PATH`; a nested `ah agent sandbox -- …` or
+  `AH_BRANCH_ID` and `AH_BRANCH_PATH`; a nested `ah sandbox -- …` or
   `ah <agent>` auto-detects them, runs inside the same branch, and does **not**
   prepare a second nested workspace — no explicit `--branch` needed.
 - _Programmatically_: a task manager reads `exec_path` from `--json`, sets it as
-  the working directory, and launches `ah <agent>` / `ah agent sandbox` there.
+  the working directory, and launches `ah <agent>` / `ah sandbox` there.
 
 This stacking (and the branch's isolation + cleanup obligations) is exercised by
 the Task-Resource-Management **M14** branch isolation + cleanup integration
@@ -216,7 +216,7 @@ editors and the host keep seeing the unchanged repository.
 
 The view is **filesystem** isolation only — not a sandbox. `CMD` keeps the
 caller's devices, network and credentials, because process isolation is the
-separate, composable `ah agent sandbox` layer (see "Stacking" above). Two
+separate, composable `ah sandbox` layer (see "Stacking" above). Two
 consequences of the user namespace it runs in: `setuid` binaries such as `sudo`
 do not work inside it, and the branch is not path-preserved for a git worktree (a
 worktree's `.git` file points back into the repository the bind would cover) or

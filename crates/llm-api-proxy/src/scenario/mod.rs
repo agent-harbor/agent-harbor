@@ -2709,6 +2709,9 @@ fn usage_counts(usage: Option<&TokenUsage>, defaults: (u32, u32)) -> (u32, u32, 
 enum UtilityRequestKind {
     Title,
     SessionTitleTool,
+    /// A title request whose response must be a JSON object, because the
+    /// request pins a strict `json_schema` output format (Codex's task title).
+    StructuredTitle,
     Summary,
     ContinuationPrompt,
     Classification,
@@ -3221,13 +3224,33 @@ impl ScenarioSession {
         // array (e.g. a utility/title request) so reconciliation context is
         // not lost between turns.
         let observed_tools = tool_profiles::DeclaredTools::from_request_payload(&request.payload);
-        if !observed_tools.is_empty() {
+        let observed_tools_present = !observed_tools.is_empty();
+        if observed_tools_present {
             self.declared_tools = observed_tools;
             self.declared_custom_tools = declared_custom_tool_names(&request.payload);
         }
 
         if let Some(kind) = self.classify_non_user_facing_utility_request(request) {
             return self.generate_utility_response(kind, response_format, request.streaming);
+        }
+
+        // Tripwire, not a heuristic. A session that has already shown its tool
+        // catalog and then sends a tool-less request is almost always doing
+        // housekeeping (titling, summarizing, classifying). If no classifier
+        // claimed it, it is about to consume a scripted turn, and the symptom
+        // will appear on a LATER request as "scenario exhausted" or an empty
+        // agent message. Name it here, where the cause is. Deliberately NOT a
+        // "tool-less means utility" rule: each side request earns its own
+        // evidence-keyed classifier.
+        if !observed_tools_present && !self.declared_tools.is_empty() {
+            tracing::warn!(
+                session = %self.session_id,
+                agent = ?self.agent_type,
+                version = %self.agent_version,
+                "unclassified tool-less request is advancing scenario playback in a session \
+                 that already declared tools; if the agent later reports an empty response, \
+                 this request consumed its scripted turn"
+            );
         }
 
         // A scripted question the LIVE agent demonstrably CAN ask must never be
@@ -4676,6 +4699,19 @@ impl ScenarioSession {
             return Some(UtilityRequestKind::SessionTitleTool);
         }
 
+        // Codex 0.154.0 titles the thread with a request issued CONCURRENTLY
+        // with the real turn, not before it. The wrapper embeds the user prompt
+        // verbatim ("...Do not answer the request.\n\nUser prompt:\n<prompt>"),
+        // and `user_input_text_matches` matches with `contains`, so whichever of
+        // the two requests reaches the player first consumes the scripted
+        // answer. When the title request wins, the real turn reads past the
+        // script and Codex reports `task_complete last_agent_message: null`.
+        if request.client_format == crate::converters::ApiFormat::OpenAIResponses
+            && Self::is_codex_task_title_request(&request.payload)
+        {
+            return Some(UtilityRequestKind::StructuredTitle);
+        }
+
         // Checked BEFORE the tool-catalogue guard below, because this shape
         // breaks that guard's assumption.
         //
@@ -4729,6 +4765,68 @@ impl ScenarioSession {
                     && tool.get("name").and_then(|value| value.as_str()) == Some("session_title")
             })
         })
+    }
+
+    /// Codex's own task-title call, recognized from its request shape alone.
+    ///
+    /// All three signals are required, and each is load-bearing:
+    ///
+    /// 1. **No tool surface.** A real Codex turn always declares its catalog
+    ///    (0.154.0 declares 10 tools); the title call declares none.
+    /// 2. **A title-only strict structured output.** `text.format` is a
+    ///    `json_schema` whose object has exactly one property, `title`, and
+    ///    requires exactly that key. The schema NAME (`codex_output_schema`)
+    ///    is deliberately NOT a signal: Codex stamps that name on every
+    ///    `--output-schema` call, so keying on it would swallow a scenario's
+    ///    own structured-output turn.
+    /// 3. **Codex's titling instruction** in the last user `input_text`:
+    ///    "single-line task title" plus one of the two wrappers the 0.154.0
+    ///    binary carries — "User prompt:" (first title) or "Recent
+    ///    conversation messages:" (re-title). This is the analogue of the
+    ///    `<session>` wrapper above: proof that the agent is titling ITSELF,
+    ///    which is never a step a scenario scripted.
+    fn is_codex_task_title_request(payload: &JsonValue) -> bool {
+        if Self::request_declares_tools(payload) {
+            return false;
+        }
+        if !Self::is_single_title_json_schema(payload) {
+            return false;
+        }
+        let Some(last_user_text) = Self::extract_text_messages_for_classification(payload)
+            .into_iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .map(|message| message.text)
+        else {
+            return false;
+        };
+        let normalized = Self::normalize_classification_text(&last_user_text);
+        normalized.contains("single-line task title")
+            && (normalized.contains("user prompt:")
+                || normalized.contains("recent conversation messages:"))
+    }
+
+    /// `text.format` is a strict JSON schema for an object whose only property
+    /// is a required `title`.
+    fn is_single_title_json_schema(payload: &JsonValue) -> bool {
+        let Some(format) = payload.get("text").and_then(|text| text.get("format")) else {
+            return false;
+        };
+        if format.get("type").and_then(|value| value.as_str()) != Some("json_schema") {
+            return false;
+        }
+        let Some(schema) = format.get("schema") else {
+            return false;
+        };
+        let required_is_title_only = schema
+            .get("required")
+            .and_then(|value| value.as_array())
+            .is_some_and(|required| required.len() == 1 && required[0].as_str() == Some("title"));
+        let properties_are_title_only = schema
+            .get("properties")
+            .and_then(|value| value.as_object())
+            .is_some_and(|properties| properties.len() == 1 && properties.contains_key("title"));
+        required_is_title_only && properties_are_title_only
     }
 
     /// A session-title request that carries the session's own conversation
@@ -4937,6 +5035,17 @@ impl ScenarioSession {
             || normalized.contains("generate a short title")
                 && normalized.contains("describes the topic of the user")
                 && normalized.contains("reply with only the title")
+            // goose 1.50.1 titles the session from a request issued ahead of
+            // the real turn, on the same chat endpoint and with no tools. Its
+            // user message embeds the prompt verbatim between
+            // `---BEGIN USER MESSAGES---` markers, so `user_input_text_matches`
+            // (which matches with `contains`) hands it the scripted answer; the
+            // real turn then gets an empty response, and goose persists "The
+            // model returned an empty response. Please resend your message to
+            // continue." and retries. Verbatim from the 1.50.1 wire capture.
+            || normalized.contains("generate a short title")
+                && normalized.contains("for this conversation")
+                && normalized.contains("reply with only the title")
             || normalized.contains("generate a concise")
                 && normalized.contains("title")
                 && normalized.contains("return json")
@@ -5026,6 +5135,9 @@ impl ScenarioSession {
         }
 
         let text = match kind {
+            // The request pins a strict `json_schema`, so plain prose would
+            // trip the agent's own "failed to apply generated title" path.
+            UtilityRequestKind::StructuredTitle => r#"{"title":"Test session"}"#,
             UtilityRequestKind::Title
                 if client_format == crate::converters::ApiFormat::Anthropic =>
             {
@@ -10819,6 +10931,566 @@ timeline:
         );
         assert!(session.scenario_started);
         assert_eq!(session.requests_served, 1);
+    }
+
+    /// Codex's titling instruction, verbatim from the 0.154.0 wire capture
+    /// (`live-codex-current-rollout-captured-in-ahr-2691064-*.log`). The
+    /// wrapper embeds the user prompt UNCHANGED, which is exactly why
+    /// `user_input_text_matches`' `contains` lets it consume the scripted
+    /// answer.
+    fn codex_task_title_instruction(wrapper: &str, prompt: &str) -> String {
+        format!(
+            "Generate a concise, single-line task title of at most 36 characters and under five \
+             words where possible. Start with an imperative verb. Capitalize only the first word \
+             unless the user's language, proper nouns, acronyms, or code terms require otherwise. \
+             Preserve ticket references exactly. Write in the user's language. Do not use quotes, \
+             markdown, or trailing punctuation. Do not answer the request.\n\n{wrapper}\n{prompt}"
+        )
+    }
+
+    /// The `text.format` block Codex pins on its title call: a strict
+    /// `json_schema` with a single required `title` property.
+    fn codex_title_output_format() -> serde_json::Value {
+        serde_json::json!({
+            "verbosity": "low",
+            "format": {
+                "type": "json_schema",
+                "strict": true,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "minLength": 1, "maxLength": 36}
+                    },
+                    "required": ["title"],
+                    "additionalProperties": false
+                },
+                "name": "codex_output_schema"
+            }
+        })
+    }
+
+    /// A tool-less Codex title request for `prompt`, wrapped by `wrapper`.
+    fn codex_title_request(request_id: &str, wrapper: &str, prompt: &str) -> ProxyRequest {
+        ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "gpt-5.2-codex",
+                "instructions": "You are GPT-5.2 running in the Codex CLI, a terminal-based \
+                                 coding assistant.",
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{
+                            "type": "input_text",
+                            "text": "<permissions instructions>\nApproval policy is currently \
+                                     never.\n</permissions instructions>"
+                        }]
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{
+                            "type": "input_text",
+                            "text": codex_task_title_instruction(wrapper, prompt)
+                        }]
+                    }
+                ],
+                "tools": [],
+                "tool_choice": "auto",
+                "stream": true,
+                "text": codex_title_output_format()
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: request_id.to_string(),
+            streaming: true,
+        }
+    }
+
+    /// The 10-tool catalog Codex 0.154.0 declares on a real turn. Only the
+    /// names matter to the proxy's reconciliation.
+    fn codex_0_154_tools() -> serde_json::Value {
+        serde_json::json!([
+            {"type": "function", "name": "exec_command"},
+            {"type": "function", "name": "write_stdin"},
+            {"type": "function", "name": "apply_patch"},
+            {"type": "function", "name": "update_plan"},
+            {"type": "function", "name": "view_image"},
+            {"type": "function", "name": "request_user_input"}
+        ])
+    }
+
+    /// Codex 0.154.0 issues its task-title request CONCURRENTLY with the real
+    /// turn, so under load the title can reach the player FIRST. Because the
+    /// title wrapper embeds the user prompt verbatim and
+    /// `user_input_text_matches` matches with `contains`, the title request
+    /// used to be served the scripted answer; the real turn then found the
+    /// script exhausted and Codex reported `task_complete
+    /// last_agent_message: null`. Process the title first here — the losing
+    /// order — and require the answer to survive for the real turn.
+    #[tokio::test]
+    async fn codex_0_154_task_title_before_turn_preserves_scripted_answer() {
+        let mut log = TestLog::new("codex_0_154_task_title_before_turn_preserves_scripted_answer");
+        let scenario = parse_scenario(
+            r#"
+name: codex_task_title_race
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'What is 2+2?'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The answer is 4.'
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Codex,
+            "0.154.0".to_string(),
+            None,
+        );
+
+        let title_request =
+            codex_title_request("test-codex-title-first", "User prompt:", "What is 2+2?");
+        let title_response = session
+            .process_request(&title_request, &scenario)
+            .await
+            .expect("the task-title call should receive a synthetic response");
+        let title_sse = title_response.sse_data.expect("streaming title response should be SSE");
+        log.record("title_sse", &title_sse);
+        assert_eq!(
+            collect_openai_responses_sse_text(&title_sse),
+            r#"{"title":"Test session"}"#,
+            "the strict json_schema demands a JSON object, not bare prose"
+        );
+        assert_eq!(
+            session.current_event_index, 0,
+            "the title call must not consume scenario events"
+        );
+        assert!(
+            !session.scenario_started,
+            "the title call must not start scenario playback"
+        );
+        assert_eq!(
+            session.requests_served, 0,
+            "utility requests must not count toward loop detection"
+        );
+
+        let turn_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "gpt-5.2-codex",
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "What is 2+2?"}]
+                }],
+                "tools": codex_0_154_tools(),
+                "stream": false
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-codex-real-turn".to_string(),
+            streaming: false,
+        };
+        let turn_response = session
+            .process_request(&turn_request, &scenario)
+            .await
+            .expect("the real turn should receive the scripted answer");
+        let payload = serde_json::to_string(&turn_response.payload).expect("serialize turn");
+        log.record("turn_payload", &payload);
+        assert!(
+            payload.contains("The answer is 4."),
+            "the real turn must still receive the scripted answer, got: {payload}"
+        );
+        assert!(session.scenario_started);
+    }
+
+    /// The #6 shape: the title request arrives while the scripted question is
+    /// parked awaiting the human answer. Previously it was handed the
+    /// post-answer turn through `find_next_sequential_response`, so when the
+    /// answer finally arrived the cursor had already moved past the
+    /// continuation and the `runCmd` was lost (`notes.md` never changed).
+    #[tokio::test]
+    async fn codex_task_title_while_question_parked_preserves_post_answer_turn() {
+        let mut log =
+            TestLog::new("codex_task_title_while_question_parked_preserves_post_answer_turn");
+        let yaml = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/scenarios/e2e/native_tui_request_user_input.yaml"),
+        )
+        .expect("read native_tui_request_user_input.yaml");
+        let scenario = parse_scenario(&yaml);
+        let prompt = "Add authentication to the API — pick the approach you think is best and \
+                      ask me if unsure";
+
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Codex,
+            "0.154.0".to_string(),
+            None,
+        );
+
+        // 1. The real turn: Codex declares its catalog and gets the scripted
+        //    `request_user_input` question.
+        let turn_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "gpt-5.2-codex",
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": prompt}]
+                }],
+                "tools": codex_0_154_tools(),
+                "stream": false
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-codex-question-turn".to_string(),
+            streaming: false,
+        };
+        let question_response = session
+            .process_request(&turn_request, &scenario)
+            .await
+            .expect("the real turn should receive the scripted question");
+        let question_payload =
+            serde_json::to_string(&question_response.payload).expect("serialize question");
+        log.record("question_payload", &question_payload);
+        assert!(
+            question_payload.contains("request_user_input"),
+            "the real turn must receive the scripted question, got: {question_payload}"
+        );
+
+        // 2. The title request lands while the question is parked.
+        let title_request = codex_title_request("test-codex-title-parked", "User prompt:", prompt);
+        let title_response = session
+            .process_request(&title_request, &scenario)
+            .await
+            .expect("the task-title call should receive a synthetic response");
+        let title_sse = title_response.sse_data.expect("streaming title response should be SSE");
+        log.record("title_sse", &title_sse);
+        assert_eq!(
+            collect_openai_responses_sse_text(&title_sse),
+            r#"{"title":"Test session"}"#
+        );
+
+        // 3. The human answer arrives as the question tool's output. The
+        //    post-answer continuation must still be there.
+        let answer_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "gpt-5.2-codex",
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "auth_method",
+                    "output": "{\"auth_method\":\"jwt\"}"
+                }],
+                "tools": codex_0_154_tools(),
+                "stream": false
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-codex-answer".to_string(),
+            streaming: false,
+        };
+        let continuation = session
+            .process_request(&answer_request, &scenario)
+            .await
+            .expect("the answered question should receive the post-answer continuation");
+        let continuation_payload =
+            serde_json::to_string(&continuation.payload).expect("serialize continuation");
+        log.record("continuation_payload", &continuation_payload);
+        assert!(
+            continuation_payload.contains("exec_command"),
+            "the post-answer runCmd must be served as Codex's declared `exec_command` alias, \
+             got: {continuation_payload}"
+        );
+        assert!(
+            continuation_payload.contains("Implementing JWT authentication"),
+            "the post-answer runCmd must carry the scripted command, got: \
+             {continuation_payload}"
+        );
+    }
+
+    /// The 0.154.0 binary carries a SECOND title template, used when Codex
+    /// re-titles an ongoing thread: the same "single-line task title"
+    /// instruction, but wrapped with "Prioritize the current task and latest
+    /// substantive user request.\n\nRecent conversation messages:" instead of
+    /// "User prompt:". It is the same self-titling call and must classify the
+    /// same way.
+    #[tokio::test]
+    async fn codex_retitle_recent_messages_is_utility() {
+        let mut log = TestLog::new("codex_retitle_recent_messages_is_utility");
+        let scenario = parse_scenario(
+            r#"
+name: codex_retitle
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'What is 2+2?'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The answer is 4.'
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Codex,
+            "0.154.0".to_string(),
+            None,
+        );
+
+        let retitle = codex_title_request(
+            "test-codex-retitle",
+            "Prioritize the current task and latest substantive user request.\n\nRecent \
+             conversation messages:",
+            "user: What is 2+2?\nassistant: The answer is 4.",
+        );
+        let response = session
+            .process_request(&retitle, &scenario)
+            .await
+            .expect("the re-title call should receive a synthetic response");
+        let sse = response.sse_data.expect("streaming re-title response should be SSE");
+        log.record("retitle_sse", &sse);
+        assert_eq!(
+            collect_openai_responses_sse_text(&sse),
+            r#"{"title":"Test session"}"#
+        );
+        assert_eq!(session.current_event_index, 0);
+        assert!(!session.scenario_started);
+    }
+
+    /// Each of the three signals is load-bearing on its own.
+    #[test]
+    fn is_codex_task_title_request_requires_all_three_signals() {
+        let mut log = TestLog::new("is_codex_task_title_request_requires_all_three_signals");
+        let title_payload = codex_title_request("sig", "User prompt:", "What is 2+2?").payload;
+        log.record("title_payload", &title_payload);
+        assert!(
+            ScenarioSession::is_codex_task_title_request(&title_payload),
+            "the captured 0.154.0 title request must match"
+        );
+
+        // 1. A tool surface means a real turn, whatever else it carries.
+        let mut with_tools = title_payload.clone();
+        with_tools["tools"] = codex_0_154_tools();
+        assert!(
+            !ScenarioSession::is_codex_task_title_request(&with_tools),
+            "a request that declares tools is a real turn"
+        );
+
+        // 2. A different structured-output schema is the scenario's own, not a
+        //    title. `codex_output_schema` is the name Codex stamps on EVERY
+        //    `--output-schema` call, so the name must not be the signal.
+        let mut answer_schema = title_payload.clone();
+        answer_schema["text"]["format"]["schema"] = serde_json::json!({
+            "type": "object",
+            "properties": {"answer": {"type": "string"}},
+            "required": ["answer"],
+            "additionalProperties": false
+        });
+        assert!(
+            !ScenarioSession::is_codex_task_title_request(&answer_schema),
+            "a scenario's own `codex_output_schema` call must not be swallowed"
+        );
+        let mut extra_property = title_payload.clone();
+        extra_property["text"]["format"]["schema"]["properties"]["summary"] =
+            serde_json::json!({"type": "string"});
+        assert!(
+            !ScenarioSession::is_codex_task_title_request(&extra_property),
+            "a schema with more than `title` is not the title call"
+        );
+        let mut no_format = title_payload.clone();
+        no_format.as_object_mut().expect("payload object").remove("text");
+        assert!(
+            !ScenarioSession::is_codex_task_title_request(&no_format),
+            "a request with no structured output is not the title call"
+        );
+
+        // 3. The title schema alone is not proof: a scenario may legitimately
+        //    ask for a `{title}` object. Codex's own titling instruction is
+        //    what identifies the agent titling ITSELF.
+        let plain_prompt = codex_title_request("sig", "User prompt:", "What is 2+2?").payload;
+        let mut without_instruction = plain_prompt;
+        without_instruction["input"][1]["content"][0]["text"] =
+            serde_json::json!("Give me a title for this release: v2.0");
+        assert!(
+            !ScenarioSession::is_codex_task_title_request(&without_instruction),
+            "without Codex's titling instruction this is a scenario turn"
+        );
+        let mut wrong_wrapper = codex_title_request("sig", "Context:", "What is 2+2?").payload;
+        wrong_wrapper["request_id"] = serde_json::json!("sig");
+        assert!(
+            !ScenarioSession::is_codex_task_title_request(&wrong_wrapper),
+            "the instruction without either known wrapper is not evidence of self-titling"
+        );
+    }
+
+    /// goose 1.50.1's session-title instruction, verbatim from the wire capture
+    /// (`live-goose-direct-pty-send-prompt-projects-events-1577725-*.log`,
+    /// request `req-9ca76bb4`). Trimmed to the rule paragraph the classifier
+    /// reads; the examples that follow carry no signal.
+    const GOOSE_1_50_1_TITLE_SYSTEM: &str = concat!(
+        "Generate a short title (four words or less) for this conversation.\n\n",
+        "Title what the work is ABOUT, not the mechanical activity. Many conversations share ",
+        "the same workflow steps (creating a PR, setting up a worktree, drafting an email, ",
+        "summarizing a document); a good title carries the distinguishing subject instead — ",
+        "a ticket or issue ID, feature name, customer or company, person, document, event, or ",
+        "project.\n\nReply with only the title, nothing else. Do not show your reasoning.",
+    );
+
+    /// goose wraps the conversation it is titling in its own markers, the way
+    /// Claude wraps it in `<session>`.
+    const GOOSE_1_50_1_TITLE_USER: &str = concat!(
+        "---BEGIN HINTS (optional signals like the working folder; use them only when they ",
+        "match the subject of the messages)---\nworking folder: .tmp9R7CHe\n---END HINTS---\n\n",
+        "---BEGIN USER MESSAGES---\nWhat is 2+2?\n---END USER MESSAGES---\n\n",
+        "Generate a short title for the above messages.",
+    );
+
+    /// goose 1.50.1 opens every session with a title request on the SAME chat
+    /// endpoint as the real turn, with no tools and the user prompt embedded
+    /// verbatim between its `---BEGIN USER MESSAGES---` markers. Answering it
+    /// from the timeline consumed the only scripted turn; the real turn then
+    /// received an empty response, goose persisted "The model returned an empty
+    /// response. Please resend your message to continue." and retried four
+    /// times, and the session watcher projected that placeholder instead of the
+    /// scripted answer.
+    #[tokio::test]
+    async fn goose_1_50_1_session_title_preserves_first_scripted_response() {
+        let mut log = TestLog::new("goose_1_50_1_session_title_preserves_first_scripted_response");
+        let scenario = parse_scenario(
+            r#"
+name: goose_session_title
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'What is 2+2?'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'The answer is 4.'
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Goose,
+            "1.50.1".to_string(),
+            None,
+        );
+
+        let title_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {"role": "system", "content": GOOSE_1_50_1_TITLE_SYSTEM},
+                    {"role": "user", "content": GOOSE_1_50_1_TITLE_USER}
+                ],
+                "max_tokens": 16384,
+                "stream": false
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-goose-title".to_string(),
+            streaming: false,
+        };
+        let title_response = session
+            .process_request(&title_request, &scenario)
+            .await
+            .expect("the session-title call should receive a synthetic response");
+        let title_payload = serde_json::to_string(&title_response.payload).expect("serialize");
+        log.record("title_payload", &title_payload);
+        assert!(
+            title_payload.contains("Test session"),
+            "the title call must receive the synthetic title, got: {title_payload}"
+        );
+        assert_eq!(
+            session.current_event_index, 0,
+            "the title call must not consume scenario events"
+        );
+        assert!(!session.scenario_started);
+        assert_eq!(session.requests_served, 0);
+
+        // The real turn carries goose's `<turn-context>` envelope appended to
+        // the prompt inside the SAME user message; `contains` matching already
+        // handles that, and the scripted answer must still be there.
+        let turn_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "model": "gpt-4o",
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": "You are a general-purpose AI agent called goose, created \
+                                    by AAIF (Agentic AI Foundation)."
+                    },
+                    {
+                        "role": "user",
+                        "content": "What is 2+2?\n<turn-context>\n\
+                                    <current-time>2026-10-02 07:05:00 +03:00</current-time>\n\
+                                    <working-directory>/workspace</working-directory>\n\
+                                    </turn-context>"
+                    }
+                ],
+                "stream": false
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-goose-turn".to_string(),
+            streaming: false,
+        };
+        let turn_response = session
+            .process_request(&turn_request, &scenario)
+            .await
+            .expect("the real turn should receive the scripted answer");
+        let turn_payload = serde_json::to_string(&turn_response.payload).expect("serialize");
+        log.record("turn_payload", &turn_payload);
+        assert!(
+            turn_payload.contains("The answer is 4."),
+            "the real turn must still receive the scripted answer, got: {turn_payload}"
+        );
+        assert!(session.scenario_started);
+    }
+
+    /// Each of the three literals is load-bearing, so a scenario that merely
+    /// talks about titles is not swallowed.
+    #[test]
+    fn goose_title_instruction_requires_all_three_literals() {
+        let classify = ScenarioSession::classify_utility_instruction_text;
+        assert_eq!(
+            classify(GOOSE_1_50_1_TITLE_SYSTEM),
+            Some(UtilityRequestKind::Title),
+            "the captured goose 1.50.1 title instruction must classify as a title"
+        );
+        assert_eq!(
+            classify(
+                &GOOSE_1_50_1_TITLE_SYSTEM.replace("Generate a short title", "Write a chapter")
+            ),
+            None,
+            "without the title verb this is not a titling instruction"
+        );
+        assert_eq!(
+            classify(&GOOSE_1_50_1_TITLE_SYSTEM.replace("for this conversation", "for this file")),
+            None,
+            "without `for this conversation` the agent is not titling ITSELF"
+        );
+        assert_eq!(
+            classify(
+                &GOOSE_1_50_1_TITLE_SYSTEM
+                    .replace("Reply with only the title", "Explain your choice")
+            ),
+            None,
+            "without the reply constraint this is a conversational request"
+        );
     }
 
     #[tokio::test]

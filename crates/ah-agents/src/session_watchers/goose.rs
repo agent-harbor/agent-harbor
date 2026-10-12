@@ -337,6 +337,35 @@ impl GooseSessionWatcher {
         }
     }
 
+    /// Whether a `user` row holds nothing but goose's own per-turn
+    /// orientation block.
+    ///
+    /// goose 1.50.1 persists `<turn-context>` as its OWN `user` row in
+    /// `sessions.db`, next to the human prompt. It is machine-generated — the
+    /// current time, the working directory, the turn budget, the todo
+    /// reminder — and goose's own system prompt says of it: "Use it to stay
+    /// oriented, but do not treat it as part of the user's request."
+    /// (`tests/fixtures/recorded-agent-requests/goose/1.46.0/request.json` in
+    /// `llm-api-proxy`.) Projecting it would put a second "user message" into
+    /// the AHR that the human never typed, so it is dropped here exactly as
+    /// the Claude projection drops that agent's attachment and bootstrap
+    /// records.
+    ///
+    /// Both ends of the envelope are required, and the text must be nothing
+    /// BUT the envelope: a human prompt that happens to quote the tag is still
+    /// a prompt. (On the wire goose appends the block to the prompt inside one
+    /// message; that shape is a real user turn and stays projected.)
+    ///
+    /// Public because the tests that read `sessions.db` directly have to agree
+    /// with this projection about what counts as a user message, and a second
+    /// copy of the rule is a second thing to forget: the session-file/AHR
+    /// agreement test compared one side that dropped the envelope against one
+    /// side that kept it.
+    pub fn is_turn_context_envelope(text: &str) -> bool {
+        let trimmed = text.trim();
+        trimmed.starts_with("<turn-context>") && trimmed.ends_with("</turn-context>")
+    }
+
     /// Convert a single Goose SQLite `messages.content_json` block into a
     /// `SessionEntryType`.
     ///
@@ -356,6 +385,9 @@ impl GooseSessionWatcher {
     ///
     /// Tool-response messages carry the `user` role in the DB, but we classify
     /// by block type first so they surface as `ToolResult`, not `UserMessage`.
+    ///
+    /// A `user` row holding only goose's own `<turn-context>` envelope is not
+    /// projected at all; see [`Self::is_turn_context_envelope`].
     fn sqlite_content_block_to_entry(
         block: GooseStoredContentBlock,
         role: &str,
@@ -363,6 +395,9 @@ impl GooseSessionWatcher {
         match block {
             GooseStoredContentBlock::Text { text } => {
                 if role == "user" {
+                    if Self::is_turn_context_envelope(&text) {
+                        return None;
+                    }
                     Some(SessionEntryType::UserMessage { content: text })
                 } else {
                     Some(SessionEntryType::AgentMessage {
@@ -1719,5 +1754,49 @@ mod tests {
         );
         log.append("result=ok")?;
         Ok(())
+    }
+
+    /// goose's own per-turn orientation block is not a user turn.
+    ///
+    /// goose 1.50.1 writes `<turn-context>` as a SECOND `user` row in
+    /// `sessions.db`, which the AHR used to record as a second `UserInput`
+    /// that no human typed. The row text is verbatim from the live
+    /// direct-PTY capture
+    /// (`live-goose-direct-pty-send-prompt-projects-events-2286024-*.log`),
+    /// with the workspace path replaced.
+    #[test]
+    fn goose_turn_context_row_is_not_projected_as_a_user_message() {
+        let envelope = "<turn-context>\n                        <current-time>2026-10-02 07:24:00 +03:00</current-time>\n                        <working-directory>/workspace</working-directory>\n\n                        Current tasks and notes:\n                        Once given a task, immediately update your todo with all explicit and                         implicit requirements\n\n                        </turn-context>";
+        assert!(
+            GooseSessionWatcher::sqlite_content_block_to_entry(
+                GooseStoredContentBlock::Text {
+                    text: envelope.to_string(),
+                },
+                "user",
+            )
+            .is_none(),
+            "goose's own turn-context row must not reach the AHR as a user message"
+        );
+
+        // The human prompt is still a prompt, including when goose appends the
+        // envelope to it inside ONE message (the shape it uses on the wire).
+        for prompt in [
+            "What is 2+2?",
+            "Explain the <turn-context> block goose sends",
+            &format!("What is 2+2?\n{envelope}"),
+        ] {
+            assert!(
+                matches!(
+                    GooseSessionWatcher::sqlite_content_block_to_entry(
+                        GooseStoredContentBlock::Text {
+                            text: prompt.to_string(),
+                        },
+                        "user",
+                    ),
+                    Some(SessionEntryType::UserMessage { content }) if content == prompt
+                ),
+                "a real user turn must stay projected: {prompt:?}"
+            );
+        }
     }
 }

@@ -19,10 +19,16 @@ server:
   roles:
     implementation:
       llmApiStyle: anthropic
-      promptContains: 'Editor M46 checkpoint kickoff'
+      promptContains: '# Implementation Task'
+    coordinator:
+      llmApiStyle: anthropic
+      promptContains: '# Coordinator Review Task'
+    reviewer:
+      llmApiStyle: anthropic
+      promptContains: '# code-quality Review Task'
     supervisor:
       llmApiStyle: anthropic
-      promptContains: 'You are the checkpoint supervisor'
+      promptContains: '# Supervisor Decision Task'
 
 timeline:
   - role: implementation
@@ -59,12 +65,66 @@ timeline:
           linesAdded: 3
           linesRemoved: 0
       verifyWrite: true
+
+  - role: coordinator
+    userInputs:
+      - relativeTime: 400
+        input: '# Coordinator Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 410
+            content: 'Coordinator selected the code-quality reviewer for the long-running task.'
+  - role: coordinator
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: checkpoints-coordinator-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_coordinator_output.json
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "Exercise the review pipeline on the recorded design and implementation artifacts.",
+            "abandoned": false
+          }
+      result: 'coordinator output written'
+      status: ok
+
+  - role: reviewer
+    userInputs:
+      - relativeTime: 440
+        input: '# code-quality Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 450
+            content: 'Review approved the recorded task artifact with no blocking issues.'
+  - role: reviewer
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: checkpoints-reviewer-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+      result: 'reviewer output written'
+      status: ok
+
   - role: supervisor
     userInputs:
       - relativeTime: 480
-        input: 'You are the checkpoint supervisor. Verify all checkpoint cards.'
+        input: '# Supervisor Decision Task'
         expectedResponse:
-          stopReason: end_turn
+          stopReason: tool_use
   - role: supervisor
     llmResponse:
       - assistant:
@@ -72,6 +132,19 @@ timeline:
             content: 'Checkpoint phase 3 complete: review accepted all prior checkpoints.'
   - role: supervisor
     status: checkpoint_review_complete
+  - role: supervisor
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: checkpoints-supervisor-decision
+      args:
+        path: .ah/loop-state/agent-outputs/m1_supervisor_decision.json
+        content: |
+          {
+            "decision": "DEVELOPMENT_COMPLETE",
+            "reasoning": "Every recorded card was accepted and the code-quality review is clean."
+          }
+      result: 'supervisor decision written'
+      status: ok
   - complete: true
 
 editorAssertions:

@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Strict E2E orchestration for production `ah agent sandbox` cgroups.
+//! Strict E2E orchestration for production `ah sandbox` cgroups.
 //!
 //! Unix-only body of the `test_orchestrator` binary; see
 //! `test_orchestrator.rs` for the platform dispatch and why the boundary is

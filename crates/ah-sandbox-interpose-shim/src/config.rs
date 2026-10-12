@@ -16,7 +16,7 @@ pub enum NetPolicy {
     AllowList,
     /// Allow all outbound network access.
     ///
-    /// This is the policy selected by `ah agent sandbox --allow-network true`
+    /// This is the policy selected by `ah sandbox --allow-network true`
     /// (spec `Local-Sandboxing-on-Windows.md` §7.1: "`--allow-network` enables
     /// outbound networking, still subject to policy and auditing").
     ///

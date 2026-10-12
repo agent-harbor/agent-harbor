@@ -310,6 +310,7 @@ fn uses_recorder_screen_gate(agent_type: AgentType) -> bool {
             | AgentType::Qwen
             | AgentType::Copilot
             | AgentType::AntiGravity
+            | AgentType::Goose
     )
 }
 use crate::test_harness::{TestEvent, TestHarness, TestState};
@@ -2486,6 +2487,11 @@ impl NativeTuiHarness {
                     // anything, which is exactly how its "no session events"
                     // failure stayed undiagnosed.
                     | AgentType::OpenCode
+                    // Goose for the same reason, learned the same way: the live
+                    // Goose tests report whatever goose persisted ("The model
+                    // returned an empty response"), which says nothing about
+                    // what goose ASKED for or what the proxy answered.
+                    | AgentType::Goose
             )
         {
             std_cmd
@@ -2667,10 +2673,10 @@ impl NativeTuiHarness {
         // *and* `$PWD`) is pinned inside `build_agent_command`.
         let cmd = self.build_agent_command()?;
 
-        // Direct Codex, Claude, Gemini, Qwen, and Copilot input is readiness-gated
-        // on the rendered composer, so each needs a reader even when callers did
-        // not request general output matching. The captured bytes remain isolated
-        // inside this harness.
+        // Direct Codex, Claude, Gemini, Qwen, Copilot, and Goose input is
+        // readiness-gated on the rendered composer, so each needs a reader even
+        // when callers did not request general output matching. The captured
+        // bytes remain isolated inside this harness.
         let needs_composer_readiness_reader = matches!(
             self.agent_type,
             AgentType::Codex
@@ -2678,6 +2684,7 @@ impl NativeTuiHarness {
                 | AgentType::Gemini
                 | AgentType::Qwen
                 | AgentType::Copilot
+                | AgentType::Goose
         );
         let needs_output_reader = self.capture_terminal_output || needs_composer_readiness_reader;
 
@@ -2742,7 +2749,7 @@ impl NativeTuiHarness {
         } else {
             let startup_wait = if matches!(
                 self.agent_type,
-                AgentType::Codex | AgentType::ClaudeCode | AgentType::Gemini
+                AgentType::Codex | AgentType::ClaudeCode | AgentType::Gemini | AgentType::Goose
             ) {
                 Duration::from_millis(100)
             } else {
@@ -2851,17 +2858,23 @@ impl NativeTuiHarness {
             env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
             env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
         }
-        // RA-Goose: silence the recorder's LD_PRELOAD command-trace shim logging so
+        // Goose: silence the recorder's LD_PRELOAD command-trace shim logging so
         // it does not flood goose's PTY paint with `Socket path configured` /
-        // `Shim Ready` / `self-reported` INFO lines. (`--no-monitoring` is NOT used
-        // for goose: verified first-hand that suppressing the shim injection entirely
-        // also suppresses goose's PTY capture — the recorder then writes a 64-byte
-        // header-only .ahr with no goose output. Keeping monitoring on but silencing
-        // the shim logging preserves capture while cleaning the paint.)
-        if matches!(self.agent_type, AgentType::Goose)
-            && self.use_recorder
-            && self.native_tui_auto_answer
-        {
+        // `Shim Ready` / `self-reported` INFO lines and `stackable-hooks`'
+        // `resolved <sym> -> 0x…` / `dispatch <sym> -> 0x…` pairs. (`--no-monitoring`
+        // is NOT used for goose: verified first-hand that suppressing the shim
+        // injection entirely also suppresses goose's PTY capture — the recorder then
+        // writes a 64-byte header-only .ahr with no goose output. Keeping monitoring
+        // on but silencing the shim logging preserves capture while cleaning the
+        // paint.)
+        //
+        // This used to be gated on `native_tui_auto_answer`, which made it an
+        // RA-Goose-only cleanup. The flood is a property of the RECORDER LAUNCH,
+        // not of auto-answer: with the composer gate reading goose's screen, the
+        // plain recorder path showed `stackable-hooks` lines interleaved into the
+        // banner and written straight over the `> Enter to send` placeholder, so
+        // readiness could never be observed and the gate timed out at 45 s.
+        if matches!(self.agent_type, AgentType::Goose) && self.use_recorder {
             env_vars.push(("AH_CMDTRACE_DISABLE_SHIM".into(), "1".into()));
             env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
             env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
@@ -2988,6 +3001,10 @@ impl NativeTuiHarness {
             // Codex and Claude use live screen gates;
             // no guessed startup sleep participates in correctness.
             AgentType::Codex | AgentType::ClaudeCode => Duration::ZERO,
+            // Goose joins the rendered-screen gate below on every path EXCEPT
+            // RA-Goose, where the prompt is a `goose run --interactive --text`
+            // LAUNCH argument and nothing is injected into a composer at all.
+            AgentType::Goose if !self.native_tui_auto_answer => Duration::ZERO,
             _ => Duration::from_millis(2000),
         };
         tokio::time::sleep(startup_wait).await;
@@ -5676,9 +5693,9 @@ impl NativeTuiHarness {
         if let Some(ref mut writer) = *writer_guard {
             if matches!(
                 self.agent_type,
-                AgentType::Codex | AgentType::ClaudeCode | AgentType::Goose | AgentType::Copilot
+                AgentType::Codex | AgentType::ClaudeCode | AgentType::Copilot
             ) {
-                // Current Codex, Claude, Goose, and Copilot composers distinguish
+                // Current Codex, Claude, and Copilot composers distinguish
                 // Ctrl+J (LF) from terminal Enter (CR). LF inserts a composer
                 // newline without sending an HTTP request; CR submits the turn.
                 // Flush the text as one input event, let the composer render
@@ -5686,7 +5703,13 @@ impl NativeTuiHarness {
                 // 0.144.1 run showed that batching text and CR into the same
                 // flush leaves the prompt parked in the multiline composer;
                 // this mirrors the recorder's established split injection.
-                // https://github.com/block/goose/blob/v1.28.0/crates/goose-cli/src/session/input.rs
+                //
+                // Goose used to be in this list with a blind 500 ms gap between
+                // the text and the CR. It no longer reaches here: every Goose
+                // path now either types through the rendered-composer gate
+                // (`send_screen_gated_prompt`, which performs the same split
+                // write but waits for the ECHO instead of guessing) or, for
+                // RA-Goose, delivers the prompt as a launch argument.
                 write_all_pty(
                     writer.as_mut(),
                     input.as_bytes(),
@@ -6580,6 +6603,60 @@ impl NativeTuiHarness {
             && !lower.contains("error:")
     }
 
+    /// Whether a Goose frame shows a MOUNTED, EMPTY composer.
+    ///
+    /// Captured first-hand from the pinned goose 1.50.1 (`goose-default`) under
+    /// a 120x40 PTY with the harness's own isolated environment. Goose paints
+    /// its startup in four frames, and only the last one accepts input:
+    ///
+    /// ```text
+    ///     __( O)>  ● new session · openai gpt-4o      <- frame 1 (+1.515s)
+    ///    \____)      20261002_1 · <cwd>
+    ///      L L       goose is ready
+    ///   ⏳ loading extensions in background...
+    ///   ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌ 0% 0/128k                 <- frame 2 (+1.578s)
+    ///                                                  <- frame 3: ESC[?2004h
+    /// > Enter to send · Ctrl+J newline                 <- frame 4 (+1.581s)
+    /// ```
+    ///
+    /// All four signals are required, and the composer row is the one that
+    /// matters: the banner alone is painted ~65 ms before the composer exists,
+    /// and bytes typed before frame 4 are lost. The first paint itself lands
+    /// 1.5 s after spawn on an IDLE host, which is why the blind 2 s settle
+    /// this gate replaces failed under load (`.goose-path-root` sessions.db
+    /// created with `messages: []`, zero proxy requests, 60 s event timeout).
+    ///
+    /// `Enter to send` is the empty-composer PLACEHOLDER: the moment anything
+    /// is typed the row becomes `> What is 2+2?` and the placeholder is gone,
+    /// so this predicate cannot mistake a composer that already holds text for
+    /// a fresh one.
+    ///
+    /// The provider/model pair comes from the constants the harness launches
+    /// with, so a drifting launch configuration fails the gate rather than
+    /// silently gating on a model this host never ran.
+    ///
+    /// Goose 1.28.0 (the nixpkgs build this repo drove before `goose-default`
+    /// was honored) painted the same banner but started its extensions in the
+    /// FOREGROUND (`◐ starting 7 extensions: …`) and used a different composer
+    /// glyph. Only the pinned build is described here; a future rewording
+    /// fails this gate loudly instead of silently typing into nothing.
+    fn goose_composer_ready_on_screen(screen: &str) -> bool {
+        let banner_ready = screen.contains("( O)>")
+            && screen.contains("new session")
+            && screen.contains(&format!(
+                "{GOOSE_NATIVE_SMOKE_PROVIDER} {GOOSE_NATIVE_SMOKE_MODEL}"
+            ));
+        if !banner_ready {
+            return false;
+        }
+        screen
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .map(str::trim_start)
+            .is_some_and(|composer| composer.starts_with('>') && composer.contains("Enter to send"))
+    }
+
     fn native_composer_visible(&self) -> bool {
         // Copilot's banner carries its version, so readiness is only decidable
         // once the launch has been resolved. An unresolved version is NOT ready.
@@ -6592,6 +6669,7 @@ impl NativeTuiHarness {
             AgentType::Copilot => copilot_version
                 .as_deref()
                 .is_some_and(|version| Self::copilot_composer_ready_in_output(output, version)),
+            AgentType::Goose => Self::goose_composer_ready_on_screen(output),
             _ => false,
         };
         self.current_terminal_screen_text().as_deref().map(ready).unwrap_or(false)
@@ -6688,9 +6766,9 @@ impl NativeTuiHarness {
         flush_pty(writer.as_mut(), "flush screen-gated prompt submit")
     }
 
-    /// Type into a mounted Codex/Claude/Copilot/AntiGravity composer and submit
-    /// only after the current rendered screen proves the complete prompt was
-    /// accepted.
+    /// Type into a mounted Codex/Claude/Copilot/AntiGravity/Goose composer and
+    /// submit only after the current rendered screen proves the complete prompt
+    /// was accepted.
     async fn send_screen_gated_prompt(&self, input: &str) -> Result<()> {
         self.send_screen_gated_prompt_until(input, Instant::now() + Duration::from_secs(15))
             .await
@@ -6708,6 +6786,7 @@ impl NativeTuiHarness {
                     | AgentType::ClaudeCode
                     | AgentType::Copilot
                     | AgentType::AntiGravity
+                    | AgentType::Goose
             ),
             "rendered prompt gate is unsupported for {:?}",
             self.agent_type
@@ -6717,6 +6796,7 @@ impl NativeTuiHarness {
             AgentType::ClaudeCode => "Claude",
             AgentType::Copilot => "Copilot",
             AgentType::AntiGravity => "AntiGravity",
+            AgentType::Goose => "Goose",
             _ => unreachable!("validated screen-gated prompt agent"),
         };
         self.write_screen_gated_prompt_text(input)?;
@@ -6767,6 +6847,7 @@ impl NativeTuiHarness {
             AgentType::Gemini => "Gemini",
             AgentType::Qwen => "Qwen",
             AgentType::Copilot => "Copilot",
+            AgentType::Goose => "Goose",
             // AntiGravity is screen-gated too, but through its own dedicated
             // wait (`wait_for_antigravity_composer`) rather than this one.
             AgentType::AntiGravity => "AntiGravity",
@@ -7957,6 +8038,16 @@ impl TestHarness for NativeTuiHarness {
                 "RA-Goose: initial prompt delivered via `goose run --interactive --text`; \
                  skipping the redundant PTY inject"
             );
+        } else if matches!(self.agent_type, AgentType::Goose) {
+            // Every non-RA Goose path (direct PTY, and the recorder without
+            // auto-answer) types into goose's own composer. Goose paints its
+            // banner ~65 ms BEFORE that composer exists and its first byte only
+            // ~1.5 s after spawn on an idle host, so the blind settle this
+            // replaces dropped the prompt under load: the session row was
+            // created, `messages` stayed empty, the proxy saw no request at all,
+            // and the test died on its 60 s event timeout.
+            self.wait_for_native_composer().await?;
+            self.send_screen_gated_prompt(prompt).await?;
         } else {
             // Send the prompt to the agent via PTY
             self.send_pty_input(prompt)?;
@@ -8464,7 +8555,7 @@ impl NativeTuiHarnessBuilder {
             || self.agent_type.native_tui_requires_recorder();
 
         // Composer-driven prompt injection is gated on the recorder's live
-        // vt100 screen for Codex, Claude, and AntiGravity.
+        // vt100 screen for Codex, Claude, AntiGravity, and Goose.
         // Always retain an AHR for that gate, including implicit Windows
         // recorder fallback paths whose callers did not request a recording.
         // The generated path is unique and remains inside the isolated test
@@ -10879,6 +10970,188 @@ mod tests {
             log.failure_hint()
         );
         assert_codex_trust_config(&workspace, &log)?;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Goose 1.50.1's startup paint, captured first-hand under a 120x40 PTY
+    /// with the harness's own isolated environment, split at the exact read
+    /// boundaries the capture recorded. Only the workspace path and window
+    /// title are replaced with neutral placeholders; every byte that the
+    /// readiness predicate reads is verbatim.
+    ///
+    /// | frame | offset | at     | adds                                      |
+    /// |-------|--------|--------|-------------------------------------------|
+    /// | 1     | 0      | +1.515 | banner, `goose is ready`, extensions line |
+    /// | 2     | 390    | +1.578 | the context-budget row                    |
+    /// | 3     | 493    | +1.579 | bracketed-paste enable (nothing visible)  |
+    /// | 4     | 501    | +1.581 | the composer row — input is accepted HERE |
+    /// | 5     | 567    | +4.196 | the echo of a typed prompt                |
+    const GOOSE_1_50_1_STARTUP_FRAMES: [&str; 5] = [
+        concat!(
+            "\x1b]0;\u{1fabf} goose-smoke\x07\r\n  \x1b[37m  __( O)>\x1b[0m  \x1b[32m\u{25cf}",
+            "\x1b[0m \x1b[2mnew session\x1b[0m \x1b[2m\u{b7}\x1b[0m \x1b[2mopenai\x1b[0m \x1b",
+            "[36mgpt-4o\x1b[0m\r\n  \x1b[37m \\____)\x1b[0m  \x1b[2m \x1b[0m \x1b[2m20261002_",
+            "1\x1b[0m \x1b[2m\u{b7} /workspace/goose-smoke\x1b[0m\r\n  \x1b[37m   L L\x1b[0m ",
+            " \x1b[37m   goose is ready\x1b[0m\r\n  \x1b[2m\u{23f3} loading extensions in bac",
+            "kground...\x1b[0m\r\n",
+        ),
+        concat!(
+            "  \x1b[32m\x1b[2m\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}",
+            "\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}\u{254c}",
+            "\u{254c}\u{254c}\u{254c}\x1b[0m \x1b[2m0%\x1b[0m \x1b[2m0/128k\x1b[0m\r\n",
+        ),
+        "\x1b[?2004h",
+        concat!(
+            "\x1b[?2026h\r\x1b[K> \x1b[2mEnter to send \u{b7} Ctrl+J newline\x1b[0m\r\x1b[2C",
+            "\x1b[?2026l",
+        ),
+        "\x1b[?2026h\r\x1b[K> W\r\x1b[3C\x1b[?2026lhat is 2+2?",
+    ];
+
+    /// The screen the harness would read after `frames` of the Goose startup
+    /// paint, emulated exactly as `current_terminal_screen_text` does.
+    fn goose_screen_after(frames: usize) -> String {
+        use ah_agents::native_tui_question::ScreenSize;
+        let bytes = GOOSE_1_50_1_STARTUP_FRAMES[..frames].concat().into_bytes();
+        NativeTuiHarness::terminal_screen_text(&bytes, ScreenSize::new(DEFAULT_COLS, DEFAULT_ROWS))
+            .expect("Goose startup bytes render to a screen")
+    }
+
+    /// Goose's banner is painted BEFORE its composer exists, so a banner-only
+    /// frame must not be treated as ready.
+    ///
+    /// This is the whole defect: the harness used to wait a blind 2 s and type,
+    /// and under load the typed bytes arrived before frame 4 and were lost —
+    /// goose created its session row, stored no message, issued no request, and
+    /// the test died on its 60 s event timeout.
+    #[test]
+    fn goose_composer_readiness_accepts_rendered_prompt_and_rejects_startup_frames() -> Result<()> {
+        let log = NativeTuiTestLog::new("goose_composer_readiness_accepts_rendered_prompt")?;
+        for frames in 1..=3 {
+            let screen = goose_screen_after(frames);
+            log.append(format!("frames={frames}\nscreen=\n{screen}"))?;
+            anyhow::ensure!(
+                !NativeTuiHarness::goose_composer_ready_on_screen(&screen),
+                "Goose startup frame {frames} has no composer row yet, but readiness accepted \
+                 it; {}",
+                log.failure_hint()
+            );
+        }
+
+        let ready = goose_screen_after(4);
+        log.append(format!("frames=4\nscreen=\n{ready}"))?;
+        anyhow::ensure!(
+            NativeTuiHarness::goose_composer_ready_on_screen(&ready),
+            "Goose's mounted empty composer was not recognized as ready; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            !NativeTuiHarness::rendered_prompt_visible(&ready, "What is 2+2?"),
+            "the empty composer must not already satisfy the rendered-prompt gate; {}",
+            log.failure_hint()
+        );
+
+        // Once the prompt is typed the placeholder is replaced by the text, so
+        // the submit gate fires and readiness stops claiming an empty composer.
+        let typed = goose_screen_after(5);
+        log.append(format!("frames=5\nscreen=\n{typed}"))?;
+        anyhow::ensure!(
+            NativeTuiHarness::rendered_prompt_visible(&typed, "What is 2+2?"),
+            "Goose's composer echo must satisfy the rendered-prompt submit gate; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            !NativeTuiHarness::goose_composer_ready_on_screen(&typed),
+            "a composer that already holds text is not an EMPTY mounted composer; {}",
+            log.failure_hint()
+        );
+
+        // Each banner signal is load-bearing: a frame missing any of them is a
+        // different build or a different launch configuration, not readiness.
+        for (label, missing) in [
+            ("banner glyph", ready.replace("( O)>", "( o)>")),
+            (
+                "new session",
+                ready.replace("new session", "resumed session"),
+            ),
+            (
+                "pinned provider/model",
+                ready.replace("openai gpt-4o", "anthropic claude"),
+            ),
+        ] {
+            anyhow::ensure!(
+                !NativeTuiHarness::goose_composer_ready_on_screen(&missing),
+                "readiness accepted a frame without its {label}; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Goose's prompt injection now reads a rendered screen, so both of its
+    /// transports must expose one: the recorder path needs a retained AHR even
+    /// when the caller only asked for recorder IPC, and the direct-PTY path
+    /// needs its output reader.
+    #[tokio::test]
+    async fn goose_recorder_allocates_readiness_ahr_and_direct_path_captures_pty() -> Result<()> {
+        let log =
+            NativeTuiTestLog::new("goose_recorder_allocates_readiness_ahr_and_direct_captures")?;
+        let temp_dir = TempDir::new().context("create Goose recorder-readiness workspace")?;
+        let scenario_path = scenarios_dir().join("basic/simple_text_short.yaml");
+
+        let first = NativeTuiHarnessBuilder::new(scenario_path.clone())
+            .agent_type(AgentType::Goose)
+            .working_dir(temp_dir.path().to_path_buf())
+            .use_recorder(true)
+            .build()
+            .await
+            .with_context(|| format!("build first Goose harness; {}", log.failure_hint()))?;
+        let second = NativeTuiHarnessBuilder::new(scenario_path)
+            .agent_type(AgentType::Goose)
+            .working_dir(temp_dir.path().to_path_buf())
+            .use_recorder(true)
+            .build()
+            .await
+            .with_context(|| format!("build second Goose harness; {}", log.failure_hint()))?;
+        let first_ahr = first.ahr_output_file().with_context(|| {
+            format!(
+                "recorder-backed Goose harness omitted its readiness AHR, so the composer gate \
+                 would poll an empty screen forever; {}",
+                log.failure_hint()
+            )
+        })?;
+        let second_ahr = second.ahr_output_file().with_context(|| {
+            format!(
+                "second recorder-backed Goose harness omitted its readiness AHR; {}",
+                log.failure_hint()
+            )
+        })?;
+        log.append(format!(
+            "first_ahr={}\nsecond_ahr={}",
+            first_ahr.display(),
+            second_ahr.display()
+        ))?;
+        anyhow::ensure!(
+            first_ahr.starts_with(temp_dir.path())
+                && second_ahr.starts_with(temp_dir.path())
+                && first_ahr.extension() == Some(std::ffi::OsStr::new("ahr"))
+                && second_ahr != first_ahr,
+            "generated Goose readiness AHRs were not unique workspace-contained files: \
+             first={} second={}; {}",
+            first_ahr.display(),
+            second_ahr.display(),
+            log.failure_hint()
+        );
+
+        // The screen gate and the retained AHR are one decision; see
+        // `uses_recorder_screen_gate`.
+        anyhow::ensure!(
+            uses_recorder_screen_gate(AgentType::Goose),
+            "Goose must be in the recorder screen-gate set; {}",
+            log.failure_hint()
+        );
         log.append("result=ok")?;
         Ok(())
     }

@@ -50,6 +50,7 @@ pub mod caching;
 pub mod devcontainer;
 pub mod fskit;
 pub mod fuse;
+pub mod scoped;
 pub mod zfs_identity;
 
 pub use agentharborfs_branch::{AgentHarborFsBranchProvider, BranchControl, BranchListEntry};
@@ -57,6 +58,7 @@ pub use caching::CachingResourceProvider;
 pub use devcontainer::DevcontainerResourceProvider;
 pub use fskit::FskitResourceProvider;
 pub use fuse::FuseResourceProvider;
+pub use scoped::ScopedInventoryProvider;
 pub use zfs_identity::ZfsResourceProvider;
 
 /// The stable label written into the substrate for the owning AH deployment
@@ -376,6 +378,57 @@ pub trait ResourceProvider: Send + Sync {
     /// carrying enough identity to map back to a branch — independent of any
     /// database row.
     async fn inventory(&self, deployment_id: &str) -> Result<Vec<DiscoveredResource>>;
+
+    /// **R3, restricted.** Like [`inventory`](Self::inventory), but asked only
+    /// about the exact substrate names in `targets`.
+    ///
+    /// This answers "which of *these* resources are up", which is all the
+    /// daemon's **startup** passes need: both the M4 re-establishment pass and
+    /// M3's intent matching consult the inventory per ledger row, never to
+    /// enumerate strangers. A substrate whose full enumeration is expensive
+    /// (ZFS: one whole-pool `zfs list` behind a pool-wide lock) overrides this
+    /// with a genuinely targeted query, which is what keeps that enumeration
+    /// off the path the daemon awaits before writing its PID file.
+    ///
+    /// The default enumerates everything and filters, so every provider is
+    /// correct without changes; only providers that can do better override it.
+    /// An absent target is a normal answer, not an error: it is precisely the
+    /// signal re-establishment looks for, so an implementation must report the
+    /// names that *do* exist rather than failing the whole query.
+    ///
+    /// The result is **not** an inventory: it cannot be used to discover
+    /// resources no caller named, and a caching decorator must never store it
+    /// where a later [`inventory`](Self::inventory) could serve it.
+    async fn inventory_targets(
+        &self,
+        deployment_id: &str,
+        targets: &[String],
+    ) -> Result<Vec<DiscoveredResource>> {
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        let discovered = self.inventory(deployment_id).await?;
+        Ok(discovered
+            .into_iter()
+            .filter(|resource| targets.contains(&resource.identity))
+            .collect())
+    }
+
+    /// The exact substrate names a **startup** inventory may be restricted to
+    /// for `intents` (the ledger's active rows for this provider), or `None`
+    /// when this provider has no cheaper targeted query and should keep
+    /// enumerating everything.
+    ///
+    /// The returned set must cover **every** name each intent's closure can
+    /// occupy, not just its `planned_name`/`identity`: a ZFS workspace closure
+    /// owns both its clone and the private origin snapshot whose name the
+    /// ledger only records implicitly. Under-reporting a name would hide a live
+    /// resource from the pass that must adopt or tear it down, so an
+    /// implementation that cannot derive a complete set returns `None` and
+    /// falls back to the full enumeration.
+    fn startup_inventory_scope(&self, _intents: &[ReestablishTarget]) -> Option<Vec<String>> {
+        None
+    }
 
     /// Destroy one resource. **Idempotent**: safe on an already-gone resource
     /// (returns [`DestroyOutcome::AlreadyGone`]).

@@ -20,12 +20,23 @@ server:
     manager_agent:
       llmApiStyle: anthropic
       promptContains: 'Editor M2 manager kickoff'
+      promptExcludes:
+        - '# Implementation Task'
+        - '# Coordinator Review Task'
+        - '# code-quality Review Task'
+        - '# Supervisor Decision Task'
     implementation:
       llmApiStyle: anthropic
-      promptContains: 'You are an Implementation Agent'
+      promptContains: '# Implementation Task'
+    coordinator:
+      llmApiStyle: anthropic
+      promptContains: '# Coordinator Review Task'
+    reviewer:
+      llmApiStyle: anthropic
+      promptContains: '# code-quality Review Task'
     supervisor:
       llmApiStyle: anthropic
-      promptContains: 'You are the Supervisor Agent'
+      promptContains: '# Supervisor Decision Task'
 
 timeline:
   - role: manager_agent
@@ -43,7 +54,7 @@ timeline:
   - role: implementation
     userInputs:
       - relativeTime: 80
-        input: 'You are an Implementation Agent. Write branch A color state for ide-task-branch-a.'
+        input: '# Implementation Task'
         expectedResponse:
           stopReason: tool_use
   - role: implementation
@@ -65,7 +76,7 @@ timeline:
   - role: implementation
     userInputs:
       - relativeTime: 180
-        input: 'You are an Implementation Agent. Write branch B color state for ide-task-branch-b.'
+        input: '# Implementation Task'
         expectedResponse:
           stopReason: tool_use
   - role: implementation
@@ -87,17 +98,84 @@ timeline:
 
   - log: 'editor-focus-switch branch-switch-a -> branch-switch-b'
   - status: branch_switch
+
+  - role: coordinator
+    userInputs:
+      - relativeTime: 220
+        input: '# Coordinator Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 230
+            content: 'Coordinator selected the code-quality reviewer for both theme branches.'
+  - role: coordinator
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: branch-switch-coordinator-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_coordinator_output.json
+        content: |
+          {
+            "selectedReviewers": ["code-quality"],
+            "reasoning": "Review the overlapping theme edits before the manifest is verified.",
+            "abandoned": false
+          }
+      result: 'coordinator output written'
+      status: ok
+
+  - role: reviewer
+    userInputs:
+      - relativeTime: 250
+        input: '# code-quality Review Task'
+        expectedResponse:
+          stopReason: tool_use
+  - role: reviewer
+    llmResponse:
+      - assistant:
+          - relativeTime: 260
+            content: 'Review approved both theme branch states with no blocking issues.'
+  - role: reviewer
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: branch-switch-reviewer-output
+      args:
+        path: .ah/loop-state/agent-outputs/m1_reviewer_code_quality_output.json
+        content: |
+          {
+            "reviewerType": "code-quality",
+            "fixesApplied": [],
+            "blockingIssues": [],
+            "warnings": []
+          }
+      result: 'reviewer output written'
+      status: ok
+
   - role: supervisor
     userInputs:
       - relativeTime: 280
-        input: 'You are the Supervisor Agent. Verify the branch switch manifest.'
+        input: '# Supervisor Decision Task'
         expectedResponse:
-          stopReason: end_turn
+          stopReason: tool_use
   - role: supervisor
     llmResponse:
       - assistant:
           - relativeTime: 300
             content: 'Supervisor verified modified src/theme.ts and added size metadata in the change manifest.'
+  - role: supervisor
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: branch-switch-supervisor-decision
+      args:
+        path: .ah/loop-state/agent-outputs/m1_supervisor_decision.json
+        content: |
+          {
+            "decision": "DEVELOPMENT_COMPLETE",
+            "reasoning": "Both theme branch states are recorded and the review is clean."
+          }
+      result: 'supervisor decision written'
+      status: ok
   - complete: true
 
 editorAssertions:

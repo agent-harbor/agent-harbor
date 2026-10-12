@@ -1654,23 +1654,11 @@ impl ZfsProvider {
         cleanup_token: &str,
     ) -> anyhow::Result<ResourceIntent> {
         let intent = resolve_zfs_workspace_cleanup_intent(store, cleanup_token).await?;
-        // Delete retained snapshots taken inside the workspace before its
-        // clone: ZFS cannot destroy a dataset with children, and retained
-        // rows are deliberately invisible to async reconciliation, so
-        // without this cascade the teardown fails and the whole workspace
-        // leaks (there is no other deletion path). Each child is deleted
-        // by exact name — through its durable intent when the row is
-        // visible in this ledger, else through an exact-policy daemon
-        // delete verified against the child's own local properties —
-        // never via recursive destroy.
-        // (The sync `cleanup_workspace_exact` below cannot cascade: it has
-        // no store or daemon-listing access. Its callers only roll back
-        // failed provisions, which never hold snapshots.)
         let targets = zfs_cleanup_targets(cleanup_token).map_err(anyhow::Error::from)?;
         let clone = targets
             .first()
-            .ok_or_else(|| anyhow::anyhow!("ZFS cleanup token has no clone target"))?;
-        self.cleanup_workspace_retained_children(store, clone).await?;
+            .ok_or_else(|| anyhow::anyhow!("ZFS cleanup token has no clone target"))?
+            .clone();
         let delete_provider = self.clone();
         let delete_token = cleanup_token.to_string();
         let delete_branch = intent.branch_id.clone();
@@ -1683,6 +1671,31 @@ impl ZfsProvider {
             store,
             &intent,
             move || async move {
+                // Delete retained snapshots taken inside the workspace before
+                // its clone: ZFS cannot destroy a dataset with children, and
+                // retained rows are deliberately invisible to async
+                // reconciliation, so without this cascade the teardown fails
+                // and the whole workspace leaks (there is no other deletion
+                // path). Each child is deleted by exact name — through its
+                // durable intent when the row is visible in this ledger, else
+                // through an exact-policy daemon delete verified against the
+                // child's own local properties — never via recursive destroy.
+                // (The sync `cleanup_workspace_exact` below cannot cascade: it
+                // has no store or daemon-listing access. Its callers only roll
+                // back failed provisions, which never hold snapshots.)
+                //
+                // This cascade lives INSIDE the cleanup step, not ahead of the
+                // state machine: everything that touches the substrate must
+                // happen after `mark_terminating`, because that transition is
+                // the only durable record that teardown was entered. Listing
+                // the clone's children is a daemon round trip and can fail for
+                // reasons that have nothing to do with the decision (no
+                // daemon, a dataset outside the allowlist, a pool that is
+                // gone). Run before the transition, such a failure left the
+                // intent `running` — indistinguishable from "the owner chose
+                // to keep this workspace" — so the obligation was silently
+                // dropped instead of retried.
+                delete_provider.cleanup_workspace_retained_children(store, &clone).await?;
                 tokio::task::spawn_blocking(move || {
                     delete_provider
                         .cleanup_workspace_exact(&delete_token, &delete_branch, &delete_lease)

@@ -195,6 +195,17 @@ node_modules/
 package-lock.json
 webui/package-lock.json
 !scripts/windows-devenv/node-tools/package-lock.json
+# The Windows Appium pin (Computer-Use M4.a): this lockfile IS the pin -- it is
+# the only thing that gives the Appium server and both Windows drivers a version
+# and an integrity hash, and `repro run setup-appium-windows` installs from it.
+# Ignoring it would leave `npm ci` with nothing to install from.
+!scripts/appium-windows/package-lock.json
+# Same for the npm-distributed coding agents: `repro run setup-agent-tools`
+# copies this lockfile next to its install root and runs `npm ci` from it, so
+# ignoring it is what made that task fail in every fresh checkout.
+# scripts/hooks/check-repro-lockfiles.py enforces that every lockfile repro.nim
+# installs from is committed, non-empty and actually hashed.
+!scripts/agent-tools/package-lock.json
 
 # Type coverage reports
 .type-coverage/

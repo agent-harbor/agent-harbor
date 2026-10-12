@@ -43,6 +43,8 @@ local state = {
   selected_stream_session_id = nil,
   accordion_collapsed = false,
   last_error = nil,
+  -- Newest-last ring of sweep-leaf failures; see `record_rest_failure`.
+  rest_errors = {},
   line_map = {},
   render = {
     timeline_cards = {},
@@ -474,7 +476,14 @@ local function task_status(task)
   if is_terminal_status(raw) then
     return raw
   end
-  if event_state then
+  -- A session's own status event may report progress, but it may not finish a
+  -- task the daemon still calls unfinished. `latest_event_status_for_task`
+  -- folds the status events of EVERY session bound to the task, so in the
+  -- window between two loop-driver phases the newest one is the phase that just
+  -- ended — and returning it here reported the whole task completed while its
+  -- supervisor was still blocked on an unanswered feedback request. Failure
+  -- statuses are already handled above and still win.
+  if event_state and event_state ~= "completed" then
     return event_state
   end
   for _, status in ipairs(statuses) do
@@ -482,15 +491,16 @@ local function task_status(task)
       return "running"
     end
   end
-  if #statuses > 0 then
-    local all_completed = true
-    for _, status in ipairs(statuses) do
-      all_completed = all_completed and status == "completed"
-    end
-    if all_completed then
-      return "completed"
-    end
-  end
+  -- A task is NOT promoted to "completed" just because every session this
+  -- panel currently knows about is completed. The daemon owns a task's
+  -- lifecycle, and for a loop-driver task that aggregate is wrong in an
+  -- ordinary, recurring window: the driver runs one phase session at a time, so
+  -- between two phases every session it has started is completed and the next
+  -- one does not exist yet. Reading that as completion reported a finished task
+  -- while its supervisor was still blocked on an unanswered feedback request,
+  -- overriding a daemon that correctly said "running". Trust `raw`; the daemon
+  -- already derives completion from sessions where that is sound. See
+  -- `issues/2026-10-07-a-live-loop-driver-task-is-reported-completed-between-phases.md`.
   if raw == "pending" then
     for _, status in ipairs(statuses) do
       if status == "completed" then
@@ -783,9 +793,38 @@ local function inflight_dec()
   end
 end
 
+-- Keep the reason a sweep leaf failed.
+--
+-- Swallowing a leaf *failure* is deliberate: one slow or missing endpoint must
+-- not strand the whole sweep. Swallowing the leaf's *reason* was not, and it
+-- made a panel that never converges impossible to diagnose — a failing
+-- `scenario_neovim_share_task` dumped a state carrying `tasksLoaded = false`
+-- after fifteen seconds of polling while the daemon's own log proved it had
+-- answered twenty-nine `/tasks` fetches, and nothing anywhere recorded what
+-- those fetches had replied. The ring is bounded and newest-last, so the
+-- timestamps also show the sweep cadence, and it is published in the panel
+-- test state: any assertion that dumps that state now names its own cause.
+local REST_ERROR_RING_LIMIT = 16
+
+local function record_rest_failure(url, err)
+  state.rest_errors = state.rest_errors or {}
+  table.insert(state.rest_errors, {
+    url = tostring(url),
+    error = tostring(err),
+    -- `hrtime`, not `uv.now()`: the loop clock is refreshed once per loop
+    -- iteration, so it does not advance across a blocking call — and a blocked
+    -- main loop is precisely what these timestamps exist to expose.
+    atMs = math.floor((vim.uv or vim.loop).hrtime() / 1e6),
+  })
+  while #state.rest_errors > REST_ERROR_RING_LIMIT do
+    table.remove(state.rest_errors, 1)
+  end
+end
+
 -- Issue an async GET, dispatching the decoded JSON to `on_success`. Failures
 -- are swallowed at the leaf (mirroring the former per-call pcall guards) so a
--- single slow/missing endpoint cannot strand the whole sweep.
+-- single slow/missing endpoint cannot strand the whole sweep, but the reason is
+-- always recorded via `record_rest_failure`.
 local function async_get(url, on_success)
   inflight_inc()
   rest.get_json_async(url, function(ok, value)
@@ -793,7 +832,10 @@ local function async_get(url, on_success)
       local handler_ok, handler_err = pcall(on_success, value)
       if not handler_ok then
         state.last_error = tostring(handler_err)
+        record_rest_failure(url, handler_err)
       end
+    else
+      record_rest_failure(url, value)
     end
     inflight_dec()
   end, { timeout_ms = 5000 })
@@ -1844,6 +1886,17 @@ function M.side_panel_state()
       lastRefreshSecondsAgo = last_refresh_seconds_ago(),
       daemonLine = daemon_progress_line(),
       tasksLoaded = state.tasks_loaded == true,
+      -- Why the sweep is not converging, when it is not. `lastError` is the
+      -- panel's own handler error; `restErrors` is the bounded ring of leaf
+      -- failures recorded by `record_rest_failure`.
+      --
+      -- Both are omitted when empty rather than reported as `nil`/`{}`. The
+      -- editor e2e harnesses print this table through Neovim's message system,
+      -- which drops the trailing newline of a sufficiently long message and so
+      -- runs the payload into the harness's own end marker; a converging panel
+      -- must not pay bytes for a diagnostic that has nothing to say.
+      lastError = state.last_error,
+      restErrors = (state.rest_errors and #state.rest_errors > 0) and state.rest_errors or nil,
       diffLoaded = (selected_id and state.diff_loaded[selected_id]) == true,
       historyLoaded = (selected_session and state.history_loaded[selected_session]) == true,
       submitting = submitting_now(),
