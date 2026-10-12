@@ -176,11 +176,10 @@ async fn probe_agent_models_inner(
         "method": "initialize",
         "params": {
             "protocolVersion": 1,
-            "clientCapabilities": {
-                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
-                "mcpCapabilities": {"http": false, "sse": false},
-                "loadSession": false
-            }
+            // The probe serves nothing to the agent. `loadSession`,
+            // `promptCapabilities` and `mcpCapabilities` are AGENT
+            // capabilities (ACP initialization) and are never sent.
+            "clientCapabilities": {}
         }
     });
     if writer.send(init.to_string()).await.is_err() {

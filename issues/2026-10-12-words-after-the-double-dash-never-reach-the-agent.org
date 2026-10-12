@@ -1,0 +1,65 @@
+#+TITLE: Words after the double dash never reach the agent
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ 56b48ff9f
+  :area: crates/ah-cli/src/agent_launchers.rs (AgentLaunch::run), crates/ah-cli/src/agent/start.rs (AgentStartArgs::agent_flags), crates/ah-agents/src/traits.rs (AgentLaunchConfig)
+  :END:
+
+* Observed
+
+  `ah codex ... -- --no-daemon` launches Codex without `--no-daemon`. The same
+  happens for every direct launcher (`ah claude`, `ah goose`, ...) and for
+  `ah code` and `ah acp`.
+
+  `AgentLaunch::run` joins the words after `--` with spaces into
+  `AgentStartArgs::agent_flags`. The only consumer of `agent_flags`, in
+  `crates/ah-cli/src/agent/start.rs`, splits it on whitespace and turns each
+  `KEY=VALUE` word into an environment variable for the agent. Every other word
+  is dropped without a warning. `AgentLaunchConfig` has no field that carries
+  extra argv, so no `AgentExecutor::prepare_launch` could add the words even if
+  it wanted to. Joining on spaces would also have lost any argument that
+  contains one.
+
+  The help text of `ah agent start --agent-flags` is wrong in the same way:
+  "Additional flags to pass to the agent (space-separated)". Its words are
+  never passed to the agent as flags.
+
+* Expected
+
+  `specs/CLI/direct-launchers.md` § 20: "Options after `--` are passed verbatim
+  to the underlying agent CLI." (`ah <agent> [PROMPT] [OPTIONS] [-- AGENT_ARGS...]`.)
+  The `--agent-flags` help text promises the same.
+
+* Evidence
+
+  Measured from source at the commit above: `grep -rnw agent_flags crates/*/src`
+  finds the writers in `agent_launchers.rs`, `code.rs`, `acp.rs` and `task.rs`,
+  and a single reader, `start.rs`, which reads only `KEY=VALUE` words. Observed
+  on 2026-10-12 while working around interactive `ah codex` dying at startup
+  on the Codex background-server check (fixed since: Agent Harbor now passes
+  `--no-daemon` itself): `-- --no-daemon` had no effect on the Codex argv.
+
+* Suggested direction
+
+  Carry the words as a `Vec<String>` from clap to an
+  `AgentLaunchConfig::extra_args` field, without joining them. Each executor
+  then has to decide where they go. Most agents take them before the prompt.
+  Codex `exec` reads the prompt from stdin (`-`) and has a different flag set
+  from the TUI.
+
+  The `KEY=VALUE` env convention cannot simply be dropped: it is how
+  environment reaches a launched agent today.
+  `crates/ah-core/src/agent_executor.rs` turns every
+  `TaskLaunchParams::environment_variables` entry into
+  `--agent-flags KEY=VALUE` on the `ah agent start` command line. Remote
+  `ah ssh` / `ah task` sessions depend on that: `remote::remote_agent_env`
+  (called from `crates/ah-cli/src/task.rs`) supplies the FS-interpose shim
+  (`LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`) and `AH_REMOTE_COMMAND_EXEC_SOCKET`,
+  and `start.rs` reads them back from the agent config (the doc comments near
+  the remote command-redirect code, around lines 13370 and 13941 at the commit
+  above). Moving the env convention to its own flag means changing that
+  producer in the same change. Fix the help text either way. Regression test: `ah <agent> ... -- --flag
+  "a b"` puts `--flag` and `a b` into the prepared argv as two separate words.

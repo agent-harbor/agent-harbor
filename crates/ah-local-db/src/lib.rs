@@ -25,6 +25,7 @@ pub mod executor_features;
 pub mod executor_gateways;
 pub mod executor_policy;
 pub mod executor_team_authorizations;
+pub mod fork_sessions;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
 pub mod image_gc_reconciliation;

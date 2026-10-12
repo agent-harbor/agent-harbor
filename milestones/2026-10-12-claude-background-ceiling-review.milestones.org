@@ -1,0 +1,70 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: Claude Background Ceiling Review Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: No implementation work remains. Repository-wide spec lint has two existing glossary emphasis errors; do not push this branch.
+  :last_updated: 2026-10-12
+  :executive_summary: All five review findings fixed; focused tests, Rust lint and changed-file hooks pass. Existing glossary lint errors remain.
+  :current_milestone: M1
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Preserve operator wait limits and accurately settle successful detached runs.
+  :related_specs: [[file:../specs/CLI/direct-launchers.md][Direct launchers]]
+  :END:
+  Address the operator's adversarial review of 400e9bf0f according to
+  specs/CLI/direct-launchers.md. Keep successful settlement specific to
+  background termination and preserve operator control of finite waits.
+
+* Milestones
+
+** M1: Correct launch defaults and detached settlement
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] Preserve configured and inherited ceiling values; default to one hour.
+    - [X] Inspect only the final 64 KiB on success; retain error lookup on failure.
+    - [X] Recognize prefixed diagnostics after removing all CSI sequences.
+    - [X] Correct the direct-launcher completion specification.
+
+*** Verification
+    - test_name: test_prepare_launch_print_background_ceiling
+      description: Default and operator override precedence across print modes.
+      status: passing
+    - test_name: detached_terminal_result_ignores_unrelated_error_on_zero_exit
+      description: Ordinary tool errors do not override successful exits.
+      status: passing
+    - test_name: background_ceiling_success_reads_only_bounded_tail
+      description: Success ignores old diagnostics outside the bounded tail.
+      status: passing
+    - test_name: background_ceiling_accepts_prefixes_and_all_csi_sequences
+      description: Prefixes, indentation and terminal control sequences are tolerated.
+      status: passing
+    - test_name: detached_failure_prefers_recorded_error
+      description: Failed exits preserve the deepest recorded error.
+      status: passing
+
+*** Implementation Details
+    One hour allows six times Claude's current 600-second wait while bounding
+    runaway work. Direct launchers have no session timeout. Explicit zero
+    remains an operator choice. Tests use real temporary log files.
+
+*** Key Source Files
+    - crates/ah-agents/src/claude.rs - Launch environment and precedence tests.
+    - crates/ah-cli/src/detach.rs - Settlement and bounded log-tail tests.
+    - specs/CLI/direct-launchers.md - Completion contract.
+
+    Validation: =just test-rust-package-focused ah-agents --lib test_prepare_launch_=
+    passed 68 tests; =just test-rust-package-focused ah-cli --lib detach::tests=
+    passed 19 tests; =just lint-rust= passed.
+
+*** Outstanding Tasks
+    No implementation tasks remain. =just lint-specs= fails on two pre-existing
+    MD049 emphasis errors at specs/Glossary.md:464. Changed-file hooks pass.

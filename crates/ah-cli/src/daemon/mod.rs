@@ -35,6 +35,8 @@ pub use ah_server::pidfile::{
 };
 
 pub mod activate;
+#[cfg(target_os = "linux")]
+pub mod durable_hosts;
 pub mod footprint;
 pub mod modes;
 pub mod runtime;

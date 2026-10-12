@@ -1,0 +1,145 @@
+#+TITLE: A review run's directory dirties the repository it reviews
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ d848d4984 (code); ah 0.6.7 (/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7) (observation)
+  :area: crates/ah-cli/src/review/invocation.rs (review_run_dir), crates/ah-cli/src/review/cleanup.rs (cleanup-orphans default root)
+  :END:
+
+* Observed
+
+  Without =--output-dir=, =ah review= puts its run directory at
+  =<repo-root>/target/ah-review/<uuid>/=, inside the working tree of the
+  repository under review. Nothing tells git to ignore it. In a repository
+  whose =.gitignore= does not cover =target/= (nim-libvterm, runquota and
+  nim-termctl here), the run leaves an untracked directory behind. A gate
+  that refuses to push from a dirty tree then refuses the push. One example is
+  Reprobuild's pre-push publication check.
+
+  Two runs from 2026-10-12, both made with the installed =ah 0.6.7= and both
+  using the default (in-place) working copy, in ZFS branches of =~/m/dev=:
+
+  #+begin_src text
+  # nim-libvterm, run d41de43f-d06a-4057-a9d4-00b3a8b33cef
+  $ git status --short
+  ?? target/
+  $ git check-ignore -v target/ah-review/x || echo "target not ignored"
+  target not ignored
+  $ du -sh --apparent-size target/ah-review/d41de43f-...
+  174M
+  # 508 files: four ah-review-*.json reports, prompts/, and recording-daemon/
+  # holding a 171,338,848-byte static `ah` ELF, daemon.sqlite, state.db,
+  # sandbox-capability.key and a reviewer agent home
+  # (agents/claude/.claude/skills/synced/...)
+
+  # runquota, run f4565c21-2e6f-403f-aa24-0ea7a22eb77f
+  $ git status --short
+   M tests/unit/t_scope_boundary_rules.nim
+  ?? target/
+  $ du -sh --apparent-size target/ah-review/f4565c21-...
+  172M
+  #+end_src
+
+  The same thing happened in nim-termctl. The coordinator reported that the
+  push refused the untracked run directory as dirt, and the push went through
+  only after the directory was removed. That refusal is in the coordinator's
+  log. I did not re-run it.
+
+  *Most of the size is already fixed on =origin/agents=.* f0ab6ab21
+  (2026-10-09, "ah review's reviewers are sessions the loop spawns through the
+  SDK") removed the run's private recording daemon. That daemon is the
+  =recording-daemon/= tree: the copied =ah= binary, the daemon databases, the
+  capability key and the agent home. The installed 0.6.7 predates f0ab6ab21.
+  Its engine binary still contains the literal =review-recording-daemon= (=grep
+  -a -c= prints 1), and no tag contains f0ab6ab21. On
+  =origin/agents=, =review_recording_cleanup.rs= asserts that
+  =<run dir>/recording-daemon= no longer exists.
+
+  *The location is still current.* At d848d4984, =review_run_dir= still
+  returns =repo_root.join("target").join("ah-review").join(<uuid>)= when
+  =--output-dir= is absent. =cleanup-orphans= defaults its =--root= to the same
+  place. Nothing in =crates/ah-cli/src/review/= or
+  =ah-lib/loops/review-fan-out.ts= writes a =.gitignore= or a
+  =.git/info/exclude= entry for that directory. The run directory still holds
+  the reviewer prompts, the =ah-review-*.json= reports, =parallel-reviewers.json=
+  and, for =--detach=, =detached-run.log=. So the untracked directory is
+  smaller now, but every review of a non-Cargo repository still dirties the
+  tree. I inferred this from the code; I have not run a build that includes
+  f0ab6ab21.
+
+  In-place mode adds a further risk, which I inferred and did not observe.
+  The reviewers work in the tree that contains the run directory, and the
+  spec tells them to commit their fixes. A reviewer that stages with
+  =git add -A= commits the run's prompts and reports into the reviewed branch.
+
+* Expected
+
+  Not specified. =specs/CLI/review.md= § "Review (=ah review=)" records the
+  location only indirectly: =cleanup-orphans= walks
+  "=<repo-root>/target/ah-review/=" by default, and the examples use
+  =ah review cleanup target/ah-review/<RUN_ID>=. It does not say whether the
+  run directory may appear in =git status= of the reviewed repository.
+  Proposed: a review run leaves the reviewed repository's =git status= as it
+  found it, unless a reviewer commits a change on purpose. The run's own
+  bookkeeping is never part of what a reviewer can stage.
+
+* Evidence
+
+  - Location at d848d4984: =review_run_dir= in
+    =crates/ah-cli/src/review/invocation.rs=, and the =cleanup-orphans= default
+    root in =crates/ah-cli/src/review/cleanup.rs=. Running
+    =grep -rn 'info/exclude' crates/ah-cli/src/review ah-lib/loops= prints
+    nothing.
+  - The private daemon's removal:
+    =git show f0ab6ab21 -- tests/e2e-tests/review-harness/tests/review_recording_cleanup.rs=
+    (the assertion is in =assert_secret_material_absent=).
+  - Measurements: the ZFS clones
+    =/tmp/ah-zfs-clones/zfs_root_root_home-ah_branch_branch-32400bfd-*/zahary/m/dev/nim-libvterm=
+    and =.../branch-ce2d8349-*/zahary/m/dev/runquota=, with the commands
+    quoted above.
+  - The installed binary:
+    =grep -a -c review-recording-daemon /nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7/libexec/agent-harbor/ah=
+    prints =1=.
+
+* Suggested direction
+
+  1. *Keep the location and ignore it.* When the run directory is created,
+     write a =.gitignore= containing =*= at =target/ah-review/=. Because the
+     pattern matches the ignore file too, nothing in that directory shows in
+     =git status=. This is the smallest change. =cleanup-orphans= and the
+     documented paths stay valid, and the rule travels with every copy of the
+     tree. An entry in =.git/info/exclude= would work as well, but a linked
+     worktree has its own exclude file, so the entry would have to be written
+     wherever the run's =git rev-parse --git-path info/exclude= points. The
+     cost of this option is that the bookkeeping stays inside the tree the
+     reviewers edit.
+  2. *Move the run directory out of the repository*, under Agent Harbor's
+     state, for example =<AH_HOME>/review-runs/<repo-id>/<run-id>=. This is
+     the most robust option, because reviewers can no longer reach the
+     bookkeeping at all. It costs a spec change (the =cleanup-orphans=
+     default, the examples) and makes the artifacts harder to find from the
+     repository. The coordinates the run prints already name the path, so
+     the second cost is small.
+
+  Either way, add a regression test: an in-place review of a fixture
+  repository whose =.gitignore= does not mention =target/= leaves
+  =git status --porcelain= empty.
+
+* Related
+
+  - =issues/2026-09-26-review-working-copy-default-documented-three-ways.org=.
+    In-place is the default, which is why the run directory and the
+    reviewers share a tree.
+  - =milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org=.
+    That milestone moved the agent home and the credential out of the run
+    directory. It does not cover the directory's location.
+
+* Archive search
+
+  I searched =issues/= with =git log -i -S'ah-review/'= and =-S'untracked'=,
+  and searched the milestones and =*.status.md= files for =target/ah-review=,
+  =untracked= and =gitignore=. None of them records this defect. The hits for
+  =ah-review/= are about the coordinator branch =ah-review/<run-id>=, not the
+  run directory.

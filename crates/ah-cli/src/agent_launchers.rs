@@ -522,6 +522,62 @@ fn recording_infrastructure_env_vars_for_session(session_id: &str) -> Vec<String
     env_vars
 }
 
+/// What a detached launch's session row is titled with: the first non-blank
+/// line of the prompt (from `--prompt`, or the start of a `--prompt-file`
+/// that is a regular file) with Markdown heading markers removed and long
+/// lines shortened, else `<agent> session`.
+///
+/// This runs on every launch, foreground included, before the agent reads its
+/// prompt. A pipe, `/dev/stdin` or any other non-regular file is therefore
+/// never opened here — reading it would consume the prompt the agent needs —
+/// and a regular file is read only up to [`DETACH_TITLE_READ_LIMIT`]. A file
+/// that cannot be read falls back to the placeholder: a missing file is the
+/// detached run's failure to report.
+fn detach_summary(prompt: Option<&str>, prompt_file: Option<&Path>, agent: &str) -> String {
+    let file_prompt = match (prompt, prompt_file) {
+        (None, Some(path)) => read_title_prefix(path),
+        _ => None,
+    };
+    prompt
+        .or(file_prompt.as_deref())
+        .and_then(|text| {
+            text.lines()
+                .map(|line| line.trim().trim_start_matches('#').trim())
+                .find(|line| !line.is_empty())
+                .map(shorten_title)
+        })
+        .unwrap_or_else(|| format!("{agent} session"))
+}
+
+/// How much of a `--prompt-file` is read to find its first line.
+const DETACH_TITLE_READ_LIMIT: u64 = 64 * 1024;
+
+/// How many characters of the first line a session title keeps.
+const DETACH_TITLE_MAX_CHARS: usize = 160;
+
+fn read_title_prefix(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    // On macOS, opening /dev/stdin or /dev/fd/N shares the caller's file
+    // offset, so the position is restored for the agent's own read.
+    let start = file.stream_position().ok()?;
+    let mut bytes = Vec::new();
+    let read = (&mut file).take(DETACH_TITLE_READ_LIMIT).read_to_end(&mut bytes);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    read.ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn shorten_title(line: &str) -> String {
+    match line.char_indices().nth(DETACH_TITLE_MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_string(),
+    }
+}
+
 fn recording_task_prompt(prompt: Option<String>) -> Option<String> {
     std::env::var("AH_RECORD_TASK_PROMPT")
         .ok()
@@ -1831,7 +1887,11 @@ impl AgentLaunch {
             // repository for every launching command, or the shared
             // chain is only shared in name.
             repo_root: self.common.cwd.clone().or_else(|| std::env::current_dir().ok()),
-            summary: self.prompt.clone().unwrap_or_else(|| format!("{} session", agent.cli_arg())),
+            summary: detach_summary(
+                self.prompt.as_deref(),
+                self.prompt_file.as_deref(),
+                agent.cli_arg(),
+            ),
             agent: Some(agent),
             // The global `--json`. A per-agent launcher's own output is
             // the agent's, so this is consumed by the detach branch
@@ -3325,6 +3385,63 @@ mod tests {
             "recording path must not fall back to AH_HOME when AH_RECORDINGS_DIR is set; {}",
             log_failure_hint(&log)
         );
+    }
+
+    #[test]
+    fn detach_summary_titles_a_prompt_file_launch_with_its_first_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("task.md");
+        std::fs::write(&file, "\n\n# Task: fix the API-key header\n\nBody text\n")
+            .expect("write prompt file");
+
+        assert_eq!(
+            detach_summary(None, Some(&file), "claude"),
+            "Task: fix the API-key header"
+        );
+        assert_eq!(
+            detach_summary(Some("  inline prompt\nmore"), None, "claude"),
+            "inline prompt"
+        );
+        assert_eq!(
+            detach_summary(None, Some(&dir.path().join("missing.md")), "codex"),
+            "codex session",
+            "an unreadable prompt file falls back instead of failing the launcher"
+        );
+        assert_eq!(detach_summary(None, None, "codex"), "codex session");
+        std::fs::write(&file, "  \n###\n").expect("write blank prompt file");
+        assert_eq!(
+            detach_summary(None, Some(&file), "claude"),
+            "claude session"
+        );
+    }
+
+    #[test]
+    fn detach_summary_shortens_a_long_first_line() {
+        let line = "é".repeat(DETACH_TITLE_MAX_CHARS + 40);
+        let title = detach_summary(Some(&line), None, "claude");
+        assert_eq!(title.chars().count(), DETACH_TITLE_MAX_CHARS + 1);
+        assert!(title.ends_with('…'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detach_summary_never_reads_a_pipe_given_as_the_prompt_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("prompt.fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
+            .expect("mkfifo");
+
+        // Opening a FIFO for reading blocks until a writer appears, so a
+        // title read would hang this test instead of returning.
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(detach_summary(None, Some(&path), "claude"));
+        });
+        let title = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("detach_summary must not open a FIFO prompt file");
+        assert_eq!(title, "claude session");
     }
 
     #[test]

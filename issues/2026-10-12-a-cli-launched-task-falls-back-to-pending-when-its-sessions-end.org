@@ -1,0 +1,89 @@
+#+TITLE: A CLI-launched task's stored status is never advanced, so it reads `pending` (WebUI "Queued") once its sessions end
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ d848d4984 (code); behaviour measured with the installed ah 0.6.7 (/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7)
+  :area: crates/ah-rest-server/src/handlers/tasks.rs (reconcile_task_status_with_session_statuses), crates/ah-rest-server/src/executor.rs (reconcile_parent_task_after_session_terminal)
+  :END:
+
+* Observed
+
+  This is a WebUI dashboard symptom. Completed sessions (`3623e397`, codex) and
+  failed sessions (`c0620b18` and others) were shown as **"Queued"**
+  (`scratchpad/qa-web/dash.png`, `dash.txt`).
+
+  The task API is the cause. Measured on 2026-10-12 at 01:57 UTC against the
+  per-user daemon on `127.0.0.1:3001`, for all 21 tasks created by `ah claude`,
+  `ah codex` and `ah review` that day:
+
+  #+begin_example
+  task      GET /tasks status   its sessions' status
+  3623e397  pending             [completed]
+  28ff5120  pending             [completed]
+  c0620b18  pending             [failed]
+  f4565c21  pending             [failed, failed, cancelled, cancelled]   (ah review)
+  250e3c0a  pending             [stopped]        (read "running" while its session ran)
+  448e715d  running             [running]
+  …         15 pending / 3 running; no task ever completed, failed or cancelled
+  #+end_example
+
+  The stored column never moves (`sqlite3 -readonly daemon.sqlite "select id,
+  status, updated_at from tasks"`): every row is `pending`, and `updated_at`
+  equals `created_at`.
+
+* Expected
+
+  [[file:../specs/WebUI-PRD.md][WebUI PRD]] § "Session Tabs/Pills" and the task
+  status indicators in § "Task Details Page" separate Completed (green), Failed
+  (red) and Queued (gray). A task whose only session has completed is not
+  queued. [[file:../specs/REST-Service/API.md][REST Service API]] § "Get Task"
+  returns `status` without defining how it relates to the sessions. The
+  projection's own doc comment (`reconcile_task_status_with_session_statuses`)
+  is the closest statement of intent: "Project a task's status from the
+  statuses of the sessions bound to it".
+
+* Evidence
+
+  The code path, read from source at d848d4984. The cause below is inferred
+  from it and not traced at runtime.
+
+  - `reconcile_task_status_with_session_statuses` returns `Running` while any
+    session is active. It projects `Completed`, `Failed` or `Cancelled` only
+    from a **stored** `Running`. Any other stored value falls through to the
+    final `else { status }`. A CLI-launched task's stored status is `pending`,
+    so as soon as no session is active, the projection returns `pending`.
+  - The writer that would advance the stored column,
+    `TaskExecutor::reconcile_parent_task_after_session_terminal`, runs only at
+    the end of the REST executor's own session-completion path. A session
+    launched by `ah <agent>` / `ah review` and recorded through the per-user
+    daemon's aggregator never passes through it.
+  - The stored-`Running` gate dates from `65a8ef7ad` (2026-07-05). `18063a6bf`
+    ("let the loop driver, not its sessions, finish its task") added a
+    loop-phase guard on top of it, so that a loop-driver task is not completed
+    between phases. A one-off CLI task has no loop phase, so neither rule was
+    written for it.
+
+* Suggested direction
+
+  There are two options:
+
+  - When the launcher or the aggregator writes a CLI session's terminal
+    status, also write the parent task's status, using the same
+    `final_task_status_from_session_records` rule and the same loop-state
+    guard as the REST path.
+  - Have the projection treat a stored `pending` with all-terminal sessions
+    the way it treats a stored `Running`.
+
+  The first fixes the stored data, so that the `GET /tasks?status=` filter and
+  the SQL rollups agree with the projection. The second is only a read-side
+  fix and leaves the filter wrong. A regression test can run one CLI launch
+  of each outcome and assert that `GET /api/v1/tasks/{id}` reaches the
+  matching terminal status.
+
+* Related
+
+  - `issues/2026-10-07-a-live-loop-driver-task-is-reported-completed-between-phases.md`
+    describes the opposite failure on loop-driver tasks. Its fix must keep
+    holding.

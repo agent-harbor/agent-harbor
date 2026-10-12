@@ -1,0 +1,134 @@
+#+TITLE: A newer ah forward-migrates the shared user database without asking, and the installed release then refuses every command
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ d848d4984 (code); installed ah 0.6.7 plus an unidentified local debug build of agent-harbor (behaviour)
+  :area: crates/ah-db-migrations/src/plan.rs (plan_migrations), crates/ah-db-migrations/src/runner.rs (run_sqlite_migrations), crates/ah-local-db/src/migrations.rs, docs/Database-Migrations.md
+  :END:
+
+* Observed
+
+  On 2026-10-12 a developer ran a locally built, newer =ah= once to check a
+  diagnostic fix. That run used the default state directory and opened the
+  daemon database the installed =ah= uses,
+  =~/.local/share/agent-harbor/daemon.sqlite=. It applied seven migrations in a
+  single run, with no prompt and no message the developer noticed. The
+  =ah_schema_migrations= rows in the backup taken before the repair:
+
+  #+begin_src text
+  (20261011000001, 'workspace catalog',          '2026-10-12 01:09:22')
+  (20261010000002, 'feedback delivery state',    '2026-10-12 01:09:22')
+  (20261010000001, 'task operations',            '2026-10-12 01:09:22')
+  (20261009000004, 'feedback exploration',       '2026-10-12 01:09:22')
+  (20261009000003, 'task sub session launch',    '2026-10-12 01:09:22')
+  (20261009000002, 'feedback relay',             '2026-10-12 01:09:22')
+  (20261009000001, 'feedback channel symmetry',  '2026-10-12 01:09:22')
+  (20261004000001, 'vault storage split',        '2026-10-12 00:20:40')
+  #+end_src
+
+  After that, the installed =ah 0.6.7= refused the database on every command.
+  Its newest embedded migration is =20261004000001=. The next detached launch
+  (=ah review=, run =f1f4fd74-d863-40be-8fad-d595d9075744=, 04:25 local) died.
+  Its =detached-run.log= in full (ANSI stripped):
+
+  #+begin_src text
+  ah review: could not open the session database at sqlite:/home/zahary/.local/share/agent-harbor/daemon.sqlite, so this run registers no session and `ah session show f1f4fd74-d863-40be-8fad-d595d9075744` will not resolve it: Database error: Migration error: migration 20261009000001 was previously applied but is missing in the resolved migrations
+  ah review: could not open the session database at ... (repeated)
+  Error: failed to open resource-intent ledger: Migration error: migration 20261009000001 was previously applied but is missing in the resolved migrations
+  Error: Process exited with non-zero status: 1
+  #+end_src
+
+  0.6.7 offers no way back. It does not embed the newer migrations' =.down.sql=
+  files, so it cannot undo them. The binary that does embed them does not offer
+  to. The developer recovered by applying the seven shipped =.down.sql= files
+  by hand, in one transaction, after taking a backup
+  (=daemon.sqlite.bak-2026-10-12-before-down-migrations=).
+
+* Expected
+
+  The refusal is the designed behaviour. Recorded in
+  =issues/2026-10-10-a-pre-genesis-ah-binary-migrates-a-current-database-it-cannot-read.org=,
+  § "What protects future schema changes": "So 0.6.1 or later opening a
+  database migrated by a newer build fails closed." This issue does not dispute
+  the older binary's side.
+
+  The defect is on the newer binary's side. The specification does not cover
+  it. =docs/Database-Migrations.md= covers an old database meeting a new binary
+  (§ "Legacy databases") and says nothing about a database that two installed
+  binaries share. Not specified. Proposed: a binary must not irreversibly
+  migrate a per-user database past the schema that another installed =ah= on
+  the same account depends on, at least not without saying so, and the user
+  must have a supported way back.
+
+  Two facts make this more than a developer hazard:
+
+  - The seven migrations are on =origin/agents= at d848d4984
+    (=crates/ah-local-db/migrations/20261009000001_…= through
+    =20261011000001_workspace_catalog=). The next packaged release will do the
+    same thing to every user's database. Any user who then runs an older =ah=
+    is locked out in the same way: rolling back a release, a second install on
+    =PATH=, a CI or remote executor image that lags, or a Nix generation
+    rollback.
+  - The two binaries were the same product at different versions, opening the
+    same default path. A default dev build has no notion that a database
+    belongs to an installed release. Inferred from the outcome: nothing marked
+    this database as one the build should leave alone.
+
+* Evidence
+
+  - Migration rows: read-only =SELECT= on a copy of
+    =~/.local/share/agent-harbor/daemon.sqlite.bak-2026-10-12-before-down-migrations=
+    (python =sqlite3=, =mode=ro=).
+  - Refusal: the =f1f4fd74…/detached-run.log= quoted above, produced by the
+    installed =ah 0.6.7=
+    (=/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7=). Its
+    engine (=libexec/agent-harbor/ah=) embeds migration names up to
+    =20261004000001_vault_storage_split= and none from =20261008= on
+    (=grep -a=).
+  - The binary that applied the migrations is *not identified*. A debug build
+    under =~/.cache/ah/cargo-target/3b658fac0eee7ea2/debug/ah= is the likely
+    candidate, but it has been rebuilt since (mtime 04:54 local, after the
+    01:09 UTC migration). The source checkout is not recorded, so its revision
+    is unknown. It embedded at least =20261011000001=, which was added in
+    8cf65c2b5 (2026-10-11).
+  - The recovery (applying the down files by hand) is from the developer's
+    log, not re-run for this filing.
+
+* Suggested direction
+
+  The options have different costs, and they can be combined:
+
+  - *Dev builds use their own state by default.* A binary that is not the
+    packaged build could default to a separate =AH_HOME=, or refuse to migrate
+    the default one without an explicit flag. =ah_lib_loader= already knows
+    whether it is running from a packaged layout (it logs
+    =source="packaged"=). Cost: a developer who means to test against their real
+    state has to opt in, and "dev build" needs a definition that does not
+    misfire inside the Nix package.
+  - *Back up before forward migration.* Copy the database (with its =-wal=)
+    next to itself before applying any pending migration. Then any rollback
+    has a restore path. Cost: disk space and time on every upgrade of a large
+    database. Nothing reaps old copies.
+  - *A supported downgrade.* The newer binary embeds the =.down.sql= files. An
+    =ah db downgrade --to <version>= command, which the older binary's refusal
+    names, would replace hand-applied SQL. Cost: down migrations become
+    product surface that must be tested, and some are lossy.
+  - *Name the remedy in the refusal.* "previously applied but is missing in the
+    resolved migrations" does not tell a user that a newer =ah= did this, or
+    what to run. =plan_migrations= could say "this database was migrated by a
+    newer ah (up to <version>); run that binary's downgrade, restore
+    <backup>, or upgrade".
+
+* Related
+
+  - =issues/2026-10-10-a-pre-genesis-ah-binary-migrates-a-current-database-it-cannot-read.org=:
+    the opposite direction (an old binary writing to a current database), and
+    the measurement that genesis-era binaries fail closed.
+  - =issues/2026-10-10-renumbering-an-applied-migration-on-rebase-strands-developer-databases.org=:
+    another way a dev build leaves the shared database unopenable. Its
+    suggested direction already proposes "never point a dev build at a
+    long-lived database ... (use an isolated =AH_HOME=)" as practice. This
+    issue asks for it as a default.
+  - =docs/Database-Migrations.md= § "Legacy databases", § "Rules"

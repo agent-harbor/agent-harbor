@@ -217,6 +217,26 @@ EXAMPLES
   ah session prompt "$session" "Read the auth crate and summarize it."
 ```
 
+### Claude print-mode completion
+
+Claude launches using print mode (including prompted `--non-interactive`
+launches) MUST preserve an explicit `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`
+from launch configuration, or otherwise from the inherited environment.
+When absent, the explicit launch environment MUST default to `3600000` ms
+(one hour): six times Claude Code's current 600-second default, allowing
+long builds while bounding runaway background work. Direct launchers have
+no Agent Harbor session timeout. An operator can explicitly choose `0`
+to wait indefinitely.
+
+On a successful child exit, a detached run MUST inspect only the final
+64 KiB of its captured log for Claude Code's
+`Background tasks still running after …; terminating.` diagnostic. A match
+MUST settle as failed and include the diagnostic in its report. Matching
+strips all CSI terminal sequences and allows leading prefixes or indentation.
+Unrelated `Error:` lines MUST NOT turn a successful child exit into failure.
+On a failed child exit, the first recorded error remains the preferred
+failure diagnosis, with the child error as fallback.
+
 ### Starting empty
 
 `--non-interactive` with **no prompt** is a supported state and not an error

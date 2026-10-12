@@ -490,3 +490,71 @@ fn sweep_backstore_base_covers_host_and_interpose_sessions() {
         "{log}"
     );
 }
+
+/// A host started without `--backstore-root` gets a leased backstore of its
+/// own under the base, named after its workspace, and its start reclaims
+/// the backstore of a host that was killed before it could clean up.
+#[test]
+fn allocate_host_session_sweeps_then_creates_a_leased_host_backstore() {
+    let mut log = TestLog::new("allocate_host_session_sweeps_then_creates_a_leased_host_backstore");
+    let base = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let leaf = crate::config::backstore_leaf_for_workspace(workspace.path());
+
+    // A previous host, killed: its lease is unlocked but still on disk.
+    let ready = scratch.path().join("owner.ready");
+    let owner = LeaseChild::spawn("create", &[(CHILD_PARENT_ENV, base.path())], &ready);
+    let killed_root = child_root(&ready);
+    owner.kill();
+    log.line(format!(
+        "killed root={} entries={:?}",
+        killed_root.display(),
+        entries(base.path())
+    ));
+
+    // The kernel releases a dead process's locks asynchronously; retry the
+    // allocation's sweep until it has seen the owner gone.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (first, report) = loop {
+        let (session, report) = allocate_host_session_in(base.path(), workspace.path()).unwrap();
+        if killed_root.exists() && Instant::now() < deadline {
+            drop(session);
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        break (session, report);
+    };
+    log.line(format!("first={} sweep={report:?}", first.root().display()));
+    assert!(
+        !killed_root.exists(),
+        "the killed host's backstore was not reclaimed; {log}"
+    );
+
+    let name = first.root().file_name().unwrap().to_str().unwrap().to_string();
+    assert!(
+        name.starts_with(&format!("{leaf}{HOST_SESSION_INFIX}")),
+        "unexpected name {name}; {log}"
+    );
+    assert!(
+        first.root().is_dir() && first.lease_path().is_file(),
+        "{log}"
+    );
+
+    // A second, concurrent host never shares or sweeps the first one's.
+    let (second, report) = allocate_host_session_in(base.path(), workspace.path()).unwrap();
+    assert_ne!(first.root(), second.root(), "{log}");
+    assert!(
+        report.live.contains(&first.root().to_path_buf()),
+        "sweep={report:?}; {log}"
+    );
+    assert!(first.root().is_dir(), "{log}");
+
+    drop(first);
+    drop(second);
+    assert!(
+        entries(base.path()).is_empty(),
+        "{:?}; {log}",
+        entries(base.path())
+    );
+}

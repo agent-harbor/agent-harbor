@@ -35,6 +35,7 @@ dependencies = [
  "ah-extensions",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
+ "ah-fs-snapshots-traits",
  "ah-ipc",
  "ah-lib-loader",
  "ah-local-db",
@@ -2009,6 +2010,7 @@ name = "ah-fs-snapshots"
 version = "0.6.8"
 dependencies = [
  "agentharborfs",
+ "agentharborfs-cas",
  "agentharborfs-client",
  "agentharborfs-core",
  "agentharborfs-daemon",
@@ -2025,6 +2027,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "ci-skip-tracker",
  "dirs 5.0.1",
  "dunce",
  "ethereum_ssz",

@@ -219,13 +219,16 @@ impl AcpAgentPool {
         // Spawn new agent process using shared initialization logic
         info!(command_key = %command_key, "Spawning new agent process");
 
-        let init_config = AgentInitConfig::new().protocol_version(1).client_capabilities(
-            serde_json::json!({
-                "promptCapabilities": {"image": false, "audio": false, "embeddedContext": false},
-                "mcpCapabilities": {"http": false, "sse": false},
-                "loadSession": false
-            }),
-        );
+        // No client capabilities: pooled sessions run in shared mode, where a
+        // session has no handle on the agent's stdin and its replies to `fs/*`
+        // and `terminal/*` requests are dropped (see
+        // `AcpAgentSession::spawn_shared_output_processor`), so advertising
+        // `fs` or `terminal` would leave a delegating agent waiting for an
+        // answer. `loadSession`, `promptCapabilities` and `mcpCapabilities` are
+        // agent capabilities and are never the client's to send.
+        let init_config = AgentInitConfig::new()
+            .protocol_version(1)
+            .client_capabilities(serde_json::json!({}));
 
         let init_result = spawn_and_initialize(agent_command, &init_config)
             .await

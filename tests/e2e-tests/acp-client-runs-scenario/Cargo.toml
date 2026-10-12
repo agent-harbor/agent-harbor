@@ -491,6 +491,7 @@ ah-fs-snapshots-daemon = { workspace = true }
 
 # Filesystem snapshot provider probes for AgentHarborFS overlay launchability
 ah-fs-snapshots = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
 
 # Stuck binaries for anti-halting E2E tests (M33)
 stuck-binaries = { workspace = true }
@@ -560,4 +561,11 @@ harness = true
 [[test]]
 name = "interrupted_subagent_resume"
 path = "tests/interrupted_subagent_resume.rs"
+harness = true
+
+# EP10 (Enabled Practices): short-lived forks of real agents, the fork
+# capability matrix, and the opt-in live cache-read check.
+[[test]]
+name = "agent_fork"
+path = "tests/agent_fork.rs"
 harness = true

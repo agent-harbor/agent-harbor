@@ -49,6 +49,115 @@ pub fn normalize_model_id_for_launch(model_id: &str) -> &str {
     normalized
 }
 
+/// Codex CLI flag that keeps an interactive session in the launched process
+/// instead of routing it through Codex's shared local app-server daemon.
+///
+/// Codex 0.159 runs interactive sessions (`codex`, `codex resume`,
+/// `codex fork`) through that background server. Before it starts or joins the
+/// server it checks for a "complete local package", and the check cannot pass
+/// in Agent Harbor's freshly materialized session `HOME`/`CODEX_HOME`. Codex
+/// then exits at startup and tells the user to rerun with `--no-daemon`.
+/// `codex exec` has no daemon path and rejects the flag.
+///
+/// Agent Harbor supervises the Codex process itself: it records the PTY,
+/// sandboxes the process tree and watches it for completion. A shared server
+/// would be a process Agent Harbor did not launch or sandbox. So every
+/// interactive launch passes the flag when the installed Codex lists it.
+const CODEX_NO_DAEMON_FLAG: &str = "--no-daemon";
+
+/// How long the `codex --help` capability probe may take. `--help` only
+/// prints clap's usage text (about 0.1 s for Codex 0.159.2), so this bound
+/// only matters for a wedged binary. A timeout is not cached, so a binary that
+/// hangs costs this much on every launch; keep it short.
+const CODEX_HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Whether `help` (the output of `codex --help`) lists `flag` as an option.
+///
+/// Clap prints each option at the start of an indented line, optionally after
+/// its short form (`-m, --model <MODEL>`). The check therefore looks for
+/// `flag` as a whole word, so that a longer flag that merely starts with the
+/// same text (`--no-daemon-foo`) does not count as support.
+///
+/// ANSI escape sequences are stripped first. The probe asks for plain output
+/// (`NO_COLOR=1`, no `CLICOLOR_FORCE`), but clap styles option names in bold
+/// (`ESC[1m--no-daemon ESC[0m`) whenever it decides to colour, and a styled
+/// help text must not read as "unsupported": that answer is cached, and every
+/// interactive launch in an isolated HOME would then die at startup again.
+fn codex_help_lists_flag(help: &str, flag: &str) -> bool {
+    let help = crate::output_matchers::strip_ansi_codes(help);
+    help.lines().any(|line| {
+        line.split(|c: char| c.is_whitespace() || c == ',' || c == '=' || c == '[')
+            .any(|word| word == flag)
+    })
+}
+
+/// The arguments an interactive (TUI) Codex launch adds for the background
+/// server, given whether the installed Codex supports `--no-daemon`.
+///
+/// Kept as a pure function of the probe result so the argv is unit-testable
+/// without a Codex binary. A Codex that predates the daemon gets nothing:
+/// passing an unknown flag would make clap refuse the whole command line.
+fn codex_interactive_daemon_args(supports_no_daemon: bool) -> &'static [&'static str] {
+    if supports_no_daemon {
+        &[CODEX_NO_DAEMON_FLAG]
+    } else {
+        &[]
+    }
+}
+
+/// Identity of the Codex executable a probe result belongs to.
+///
+/// One `ah` process can prepare many launches over a long life (the daemon
+/// executor, `ah review` fan-out), and Codex can be upgraded or downgraded
+/// underneath it. The configured path alone (often the bare name `codex`, or a
+/// profile symlink) stays the same across such a change. So the cache key is
+/// the file the path resolves to after `PATH` lookup and symlink resolution,
+/// plus its size and modification time (and inode on Unix). A Nix upgrade
+/// moves the canonical path into a new store path; an in-place reinstall
+/// changes the metadata. Either way the next launch probes again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CodexBinaryIdentity {
+    canonical_path: PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+impl CodexBinaryIdentity {
+    /// Resolves `binary_path` the way the launch will, or `None` when it
+    /// cannot be resolved. An unresolvable binary is never cached.
+    fn resolve(binary_path: &str) -> Option<Self> {
+        let path = Path::new(binary_path);
+        // A bare name is looked up on PATH, as the launch itself does; a name
+        // with a directory component is used as given.
+        let located = if path.components().count() > 1 {
+            path.to_path_buf()
+        } else {
+            which::which(binary_path).ok()?
+        };
+        let canonical_path = std::fs::canonicalize(&located).ok()?;
+        let metadata = std::fs::metadata(&canonical_path).ok()?;
+        Some(Self {
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&metadata),
+            canonical_path,
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })
+    }
+}
+
+/// Process-wide cache of `--no-daemon` probe results, keyed by the identity
+/// of the executable that answered (see [`CodexBinaryIdentity`]).
+fn codex_no_daemon_probe_cache()
+-> &'static std::sync::Mutex<std::collections::HashMap<CodexBinaryIdentity, bool>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<CodexBinaryIdentity, bool>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
 async fn write_prompt_stdin_file(home_dir: &Path, prompt: &str) -> AgentResult<PathBuf> {
     let prompt_dir = home_dir.join(".codex").join("agent-harbor-prompts");
     tokio::fs::create_dir_all(&prompt_dir).await.map_err(|e| {
@@ -1011,6 +1120,74 @@ impl CodexAgent {
         }
     }
 
+    /// Whether the installed Codex accepts [`CODEX_NO_DAEMON_FLAG`] on its
+    /// interactive command line, probed from `codex --help` once per
+    /// executable (see [`CodexBinaryIdentity`]).
+    ///
+    /// Only a probe that ran to completion against an executable whose
+    /// identity did not change during the probe is cached. A spawn failure or
+    /// a timeout answers `false` for this launch (the pre-daemon argv, which is
+    /// what Agent Harbor passed before) and is retried on the next one.
+    async fn supports_no_daemon(&self) -> bool {
+        let cache = codex_no_daemon_probe_cache();
+        let identity = CodexBinaryIdentity::resolve(&self.binary_path);
+        if let Some(identity) = &identity {
+            if let Some(known) = cache.lock().ok().and_then(|map| map.get(identity).copied()) {
+                return known;
+            }
+        }
+
+        let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
+        cmd.arg("--help").stdin(Stdio::null()).kill_on_drop(true);
+        // Ask for plain text: clap honours `NO_COLOR`, and `CLICOLOR_FORCE`
+        // would otherwise wrap option names in escape sequences.
+        // `codex_help_lists_flag` strips those as well, in case a future
+        // release colours regardless.
+        cmd.env_remove("CLICOLOR_FORCE").env("NO_COLOR", "1");
+        let output = match tokio::time::timeout(CODEX_HELP_PROBE_TIMEOUT, cmd.output()).await {
+            Ok(Ok(output)) => output,
+            Ok(Err(error)) => {
+                warn!(
+                    error = %error,
+                    binary = %self.binary_path,
+                    "Failed to probe Codex CLI help; launching without --no-daemon"
+                );
+                return false;
+            }
+            Err(_) => {
+                warn!(
+                    binary = %self.binary_path,
+                    timeout_secs = CODEX_HELP_PROBE_TIMEOUT.as_secs(),
+                    "Codex CLI help probe timed out; launching without --no-daemon"
+                );
+                return false;
+            }
+        };
+
+        let supported = codex_help_lists_flag(
+            &String::from_utf8_lossy(&output.stdout),
+            CODEX_NO_DAEMON_FLAG,
+        ) || codex_help_lists_flag(
+            &String::from_utf8_lossy(&output.stderr),
+            CODEX_NO_DAEMON_FLAG,
+        );
+        debug!(
+            binary = %self.binary_path,
+            supported,
+            "Probed Codex CLI for --no-daemon support"
+        );
+        if let Some(identity) = identity {
+            // Do not attribute the answer to an executable that was replaced
+            // while the probe ran.
+            if CodexBinaryIdentity::resolve(&self.binary_path).as_ref() == Some(&identity) {
+                if let Ok(mut map) = cache.lock() {
+                    map.insert(identity, supported);
+                }
+            }
+        }
+        supported
+    }
+
     fn extract_env_reference(value: &str) -> Option<&str> {
         value.strip_prefix("${").and_then(|inner| inner.strip_suffix('}'))
     }
@@ -1666,6 +1843,12 @@ impl AgentExecutor for CodexAgent {
             // Codex in inline TUI mode preserves tool output as normal PTY lines
             // so snapshot indicators can anchor next to completed operations.
             cmd.arg("--no-alt-screen");
+            // Keep the session in the process Agent Harbor launched and
+            // supervises; see `CODEX_NO_DAEMON_FLAG`. `codex exec` (the other
+            // branch) has no daemon and rejects this flag.
+            cmd.args(codex_interactive_daemon_args(
+                self.supports_no_daemon().await,
+            ));
         }
 
         // Add model specification only when AH was explicitly asked to choose
@@ -2979,6 +3162,380 @@ mod tests {
             "restricted interactive Codex launch did not use the supported 0.144.1 policy; {}",
             log.failure_hint()
         );
+        log.append("result=ok");
+    }
+
+    /// Excerpt of `codex --help` from Codex CLI 0.159.2, the first release
+    /// measured to need `--no-daemon` in an isolated HOME.
+    const CODEX_0_159_HELP_EXCERPT: &str = "\
+Usage: codex [OPTIONS] [PROMPT]
+       codex [OPTIONS] <COMMAND> [ARGS]
+
+Commands:
+  agents            Browse all agent sessions on the shared local app-server daemon
+  exec              Run Codex non-interactively [aliases: e]
+
+Options:
+      --no-alt-screen
+          Disable alternate screen mode
+      --no-daemon
+          Run without the shared background server, even if it is already running
+
+  -h, --help
+          Print help (see a summary with '-h')
+";
+
+    /// The probe parser accepts `--no-daemon` only as a listed option word.
+    #[test]
+    fn codex_help_probe_detects_no_daemon_as_a_whole_word() {
+        assert!(codex_help_lists_flag(
+            CODEX_0_159_HELP_EXCERPT,
+            CODEX_NO_DAEMON_FLAG
+        ));
+        assert!(codex_help_lists_flag(
+            "  -d, --no-daemon  Run without the server",
+            CODEX_NO_DAEMON_FLAG
+        ));
+        // A Codex that predates the daemon does not list it.
+        let pre_daemon_help = CODEX_0_159_HELP_EXCERPT
+            .lines()
+            .filter(|line| !line.contains("--no-daemon"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!codex_help_lists_flag(
+            &pre_daemon_help,
+            CODEX_NO_DAEMON_FLAG
+        ));
+        // A longer flag sharing the prefix is not support for this one.
+        assert!(!codex_help_lists_flag(
+            "      --no-daemon-restart\n",
+            CODEX_NO_DAEMON_FLAG
+        ));
+        assert!(!codex_help_lists_flag("", CODEX_NO_DAEMON_FLAG));
+        // Clap's coloured output (CLICOLOR_FORCE=1) wraps the name in bold.
+        assert!(codex_help_lists_flag(
+            &colourise_help(CODEX_0_159_HELP_EXCERPT),
+            CODEX_NO_DAEMON_FLAG
+        ));
+        assert!(codex_help_lists_flag(
+            "      \x1b[1m--no-daemon\x1b[0m\n          Run without the shared background server",
+            CODEX_NO_DAEMON_FLAG
+        ));
+    }
+
+    /// The interactive argv carries `--no-daemon` exactly when it is supported.
+    #[test]
+    fn codex_interactive_daemon_args_follow_the_probe() {
+        assert_eq!(codex_interactive_daemon_args(true), ["--no-daemon"]);
+        assert!(codex_interactive_daemon_args(false).is_empty());
+    }
+
+    /// `help` as clap prints it when it colours: option names in bold.
+    fn colourise_help(help: &str) -> String {
+        help.lines()
+            .map(|line| match line.trim_start().strip_prefix("--") {
+                Some(rest) if !rest.is_empty() => {
+                    let indent = &line[..line.len() - line.trim_start().len()];
+                    format!("{indent}\x1b[1m--{rest}\x1b[0m")
+                }
+                _ => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Writes an executable stand-in for `codex` whose `--help` prints `help`,
+    /// in bold like clap when `CLICOLOR_FORCE` is set and `NO_COLOR` is not.
+    /// Each `--help` call appends one line to `<dir>/help-probes` recording
+    /// the colour variables it saw. The help text is embedded in the script,
+    /// so rewriting it with different help also changes the executable's
+    /// identity, as an upgrade or downgrade would.
+    #[cfg(unix)]
+    fn write_fake_codex(dir: &Path, help: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let script = dir.join("codex");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 [ \"$1\" = --help ] || exit 0\n\
+                 echo \"NO_COLOR=${{NO_COLOR-unset}} CLICOLOR_FORCE=${{CLICOLOR_FORCE-unset}}\" >> '{probes}'\n\
+                 if [ -n \"${{CLICOLOR_FORCE-}}\" ] && [ -z \"${{NO_COLOR-}}\" ]; then\n\
+                 cat <<'AH_FAKE_HELP'\n{coloured}\nAH_FAKE_HELP\n\
+                 else\n\
+                 cat <<'AH_FAKE_HELP'\n{help}\nAH_FAKE_HELP\n\
+                 fi\n",
+                probes = dir.join("help-probes").display(),
+                coloured = colourise_help(help),
+            ),
+        )
+        .expect("write fake codex script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake codex executable");
+        script
+    }
+
+    #[cfg(unix)]
+    fn help_probe_lines(dir: &Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("help-probes"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    async fn prepare_interactive_args(agent: &CodexAgent, log: &CodexTestLog) -> Vec<String> {
+        use tempfile::TempDir;
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .api_key("test-key")
+            .copy_credentials(false)
+            .unrestricted(true)
+            .interactive(true)
+            .prompt("say hi");
+        match agent.prepare_launch(config).await {
+            Ok(command) => {
+                let args = prepared_args(&command);
+                log.append(format!("args={args:?}"));
+                args
+            }
+            Err(error) => {
+                log.append(format!("prepare_launch_error={error:#}"));
+                panic!(
+                    "prepare interactive Codex launch failed; {}",
+                    log.failure_hint()
+                );
+            }
+        }
+    }
+
+    /// Regression (review finding): with `CLICOLOR_FORCE=1` clap prints
+    /// `ESC[1m--no-daemon ESC[0m`. The probe must ask for plain text, so the
+    /// fake (which colours like clap) sees `NO_COLOR=1` and no
+    /// `CLICOLOR_FORCE`, and the launch still gets the flag.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn no_daemon_probe_asks_for_plain_help_under_clicolor_force() {
+        use tempfile::TempDir;
+
+        let log = CodexTestLog::new("no-daemon-probe-plain-help");
+        let _force = EnvVarGuard::set("CLICOLOR_FORCE", "1");
+        let _no_color = EnvVarGuard::remove("NO_COLOR");
+        let fake_dir = TempDir::new().unwrap();
+        let binary = write_fake_codex(fake_dir.path(), CODEX_0_159_HELP_EXCERPT);
+        let agent = CodexAgent {
+            binary_path: binary.to_string_lossy().into_owned(),
+        };
+
+        let args = prepare_interactive_args(&agent, &log).await;
+        let probes = help_probe_lines(fake_dir.path());
+        log.append(format!("help_probes={probes:?}"));
+        assert_eq!(
+            probes,
+            ["NO_COLOR=1 CLICOLOR_FORCE=unset"],
+            "the probe must request uncoloured help; {}",
+            log.failure_hint()
+        );
+        assert!(
+            args.iter().any(|arg| arg == "--no-daemon"),
+            "interactive launch must pass --no-daemon; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok");
+    }
+
+    /// Regression (review finding): a long-lived `ah` process must notice that
+    /// the Codex behind the same path changed. After a downgrade to a release
+    /// without the flag, a stale cached "supported" would make clap reject
+    /// every launch; after the upgrade back, a stale "unsupported" would bring
+    /// the startup failure back.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn no_daemon_probe_is_redone_when_the_codex_binary_changes() {
+        use tempfile::TempDir;
+
+        let log = CodexTestLog::new("no-daemon-probe-binary-change");
+        let fake_dir = TempDir::new().unwrap();
+        let pre_daemon_help = CODEX_0_159_HELP_EXCERPT
+            .lines()
+            .filter(|line| !line.contains("--no-daemon") && !line.contains("background server"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let binary = write_fake_codex(fake_dir.path(), CODEX_0_159_HELP_EXCERPT);
+        let agent = CodexAgent {
+            binary_path: binary.to_string_lossy().into_owned(),
+        };
+
+        for (step, help, expect_flag) in [
+            ("supporting", CODEX_0_159_HELP_EXCERPT, true),
+            ("supporting-again", CODEX_0_159_HELP_EXCERPT, true),
+            ("downgraded", pre_daemon_help.as_str(), false),
+            ("upgraded", CODEX_0_159_HELP_EXCERPT, true),
+        ] {
+            if step != "supporting-again" {
+                write_fake_codex(fake_dir.path(), help);
+            }
+            log.append(format!("step={step}"));
+            let args = prepare_interactive_args(&agent, &log).await;
+            assert_eq!(
+                args.iter().any(|arg| arg == "--no-daemon"),
+                expect_flag,
+                "{step}: wrong --no-daemon decision; {}",
+                log.failure_hint()
+            );
+        }
+
+        // One probe per distinct executable; the unchanged repeat is cached.
+        let probes = help_probe_lines(fake_dir.path());
+        log.append(format!("help_probes={probes:?}"));
+        assert_eq!(
+            probes.len(),
+            3,
+            "expected a fresh probe after each binary change and none for the repeat; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok");
+    }
+
+    #[cfg(unix)]
+    fn prepared_args(cmd: &Command) -> Vec<String> {
+        cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect()
+    }
+
+    /// Regression: Codex 0.159 exits at startup in an isolated HOME unless the
+    /// interactive command line carries `--no-daemon`. A Codex that lists the
+    /// flag gets it, once, before the prompt; the probe runs once per binary.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn interactive_launch_passes_no_daemon_when_codex_supports_it() {
+        use tempfile::TempDir;
+
+        let log = CodexTestLog::new("interactive-launch-passes-no-daemon");
+        let fake_dir = TempDir::new().unwrap();
+        let binary = write_fake_codex(fake_dir.path(), CODEX_0_159_HELP_EXCERPT);
+        let agent = CodexAgent {
+            binary_path: binary.to_string_lossy().into_owned(),
+        };
+
+        for attempt in 0..2 {
+            let temp_home = TempDir::new().unwrap();
+            let temp_work = TempDir::new().unwrap();
+            let config = AgentLaunchConfig::new(temp_home.path())
+                .working_dir(temp_work.path())
+                .api_key("test-key")
+                .copy_credentials(false)
+                .unrestricted(true)
+                .interactive(true)
+                .prompt("say hi");
+            let cmd = match agent.prepare_launch(config).await {
+                Ok(command) => command,
+                Err(error) => {
+                    log.append(format!("attempt={attempt} prepare_launch_error={error:#}"));
+                    panic!(
+                        "prepare interactive Codex launch failed; {}",
+                        log.failure_hint()
+                    );
+                }
+            };
+            let args = prepared_args(&cmd);
+            log.append(format!("attempt={attempt} args={args:?}"));
+
+            let daemon_flags: Vec<usize> = args
+                .iter()
+                .enumerate()
+                .filter(|(_, arg)| *arg == "--no-daemon")
+                .map(|(index, _)| index)
+                .collect();
+            let prompt_index = args.iter().position(|arg| arg == "say hi");
+            assert!(
+                daemon_flags.len() == 1
+                    && prompt_index.is_some_and(|prompt| daemon_flags[0] < prompt),
+                "interactive Codex launch must pass --no-daemon once, before the prompt; {}",
+                log.failure_hint()
+            );
+        }
+
+        let probes =
+            std::fs::read_to_string(fake_dir.path().join("help-probes")).unwrap_or_default();
+        log.append(format!("help_probes={}", probes.lines().count()));
+        assert_eq!(
+            probes.lines().count(),
+            1,
+            "the --help probe must be cached per binary; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok");
+    }
+
+    /// A Codex that predates the daemon must not receive `--no-daemon`: clap
+    /// would refuse the unknown flag and the launch would fail instead.
+    /// `codex exec` never receives it either, whatever the TUI supports.
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn no_daemon_is_omitted_without_support_and_for_exec() {
+        use tempfile::TempDir;
+
+        let log = CodexTestLog::new("no-daemon-omitted");
+        let pre_daemon_dir = TempDir::new().unwrap();
+        let pre_daemon_help = CODEX_0_159_HELP_EXCERPT
+            .lines()
+            .filter(|line| !line.contains("--no-daemon") && !line.contains("background server"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let pre_daemon = write_fake_codex(pre_daemon_dir.path(), &pre_daemon_help);
+        let supporting_dir = TempDir::new().unwrap();
+        let supporting = write_fake_codex(supporting_dir.path(), CODEX_0_159_HELP_EXCERPT);
+
+        for (label, binary, interactive) in [
+            ("pre-daemon-interactive", &pre_daemon, true),
+            ("supporting-exec", &supporting, false),
+        ] {
+            let agent = CodexAgent {
+                binary_path: binary.to_string_lossy().into_owned(),
+            };
+            let temp_home = TempDir::new().unwrap();
+            let temp_work = TempDir::new().unwrap();
+            let config = AgentLaunchConfig::new(temp_home.path())
+                .working_dir(temp_work.path())
+                .api_key("test-key")
+                .copy_credentials(false)
+                .unrestricted(true)
+                .interactive(interactive)
+                .prompt("say hi");
+            let cmd = match agent.prepare_launch(config).await {
+                Ok(command) => command,
+                Err(error) => {
+                    log.append(format!("{label} prepare_launch_error={error:#}"));
+                    panic!(
+                        "prepare Codex launch failed ({label}); {}",
+                        log.failure_hint()
+                    );
+                }
+            };
+            let args = prepared_args(&cmd);
+            log.append(format!("{label} args={args:?}"));
+            assert!(
+                !args.iter().any(|arg| arg == "--no-daemon"),
+                "{label}: --no-daemon must not be passed; {}",
+                log.failure_hint()
+            );
+            if interactive {
+                assert!(
+                    args.iter().any(|arg| arg == "--no-alt-screen"),
+                    "{label}: expected the interactive argv; {}",
+                    log.failure_hint()
+                );
+            } else {
+                assert!(
+                    args.iter().any(|arg| arg == "exec"),
+                    "{label}: expected the codex exec argv; {}",
+                    log.failure_hint()
+                );
+            }
+        }
         log.append("result=ok");
     }
 

@@ -904,20 +904,7 @@ impl DetachedChildSettlement {
     /// Settle the session the launcher registered, whichever way the work
     /// ended.
     pub async fn settle(self, result: &Result<()>) {
-        let outcome = if result.is_ok() {
-            TerminalOutcome::Succeeded
-        } else {
-            TerminalOutcome::Failed
-        };
-        // The deepest cause the run's log recorded, when it recorded one, and
-        // otherwise this process's own error — `{:#}`, the whole chain on one
-        // line. See `first_recorded_error` for why the log is preferred.
-        let failure = result.as_ref().err().map(|error| {
-            self.run_dir
-                .as_deref()
-                .and_then(|dir| first_recorded_error(&dir.join(DETACHED_LOG_NAME)))
-                .unwrap_or_else(|| format!("{error:#}"))
-        });
+        let (outcome, failure) = detached_terminal_outcome(result, self.run_dir.as_deref());
         publish_terminal_state(
             self.sessions.as_ref(),
             &self.session_id,
@@ -1032,6 +1019,49 @@ async fn publish_terminal_state(
     }
 }
 
+/// Classify the child result together with the fatal diagnosis captured in its log.
+fn detached_terminal_outcome(
+    result: &Result<()>,
+    run_dir: Option<&Path>,
+) -> (TerminalOutcome, Option<String>) {
+    let log = run_dir.map(|dir| dir.join(DETACHED_LOG_NAME));
+    let failure = match result {
+        // Successful runs may contain arbitrary tool errors. Only the specific
+        // print-mode termination diagnostic overrides a zero exit status.
+        Ok(()) => log.as_deref().and_then(background_wait_termination_tail),
+        Err(error) => Some(
+            log.as_deref()
+                .and_then(first_recorded_error)
+                .unwrap_or_else(|| format!("{error:#}")),
+        ),
+    };
+    let outcome = if failure.is_some() {
+        TerminalOutcome::Failed
+    } else {
+        TerminalOutcome::Succeeded
+    };
+    (outcome, failure)
+}
+
+// The diagnostic is emitted near shutdown. Bound both I/O and allocation on
+// normal settlement even when a run has recorded gigabytes of terminal output.
+const TERMINATION_TAIL_BYTES: u64 = 64 * 1024;
+
+fn background_wait_termination_tail(log: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(log).ok()?;
+    let start = file.metadata().ok()?.len().saturating_sub(TERMINATION_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(TERMINATION_TAIL_BYTES).read_to_end(&mut bytes).ok()?;
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .map(strip_ansi)
+        .find(|line| is_background_wait_termination(line))
+        .map(|line| line.trim().to_string())
+}
+
 /// The first fatal error a detached run's log recorded, flattened onto one line
 /// (`headline: cause: cause`), or `None` when it recorded none.
 ///
@@ -1047,7 +1077,8 @@ async fn publish_terminal_state(
 ///
 /// The shape read is the one every `ah` binary prints on a fatal error: an
 /// `Error: <headline>` line, then its causes — indented `N: <cause>` lines, or
-/// a `Caused by:` header followed by indented lines.
+/// a `Caused by:` header followed by indented lines. Claude Code's print-mode
+/// background-wait termination is also fatal, even when it exits with zero.
 fn first_recorded_error(log: &Path) -> Option<String> {
     let contents = std::fs::read(log).ok()?;
     let contents = String::from_utf8_lossy(&contents);
@@ -1056,7 +1087,12 @@ fn first_recorded_error(log: &Path) -> Option<String> {
 
 fn parse_first_error_report(text: &str) -> Option<String> {
     let lines: Vec<String> = text.lines().map(strip_ansi).collect();
-    let start = lines.iter().position(|line| line.starts_with("Error: "))?;
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with("Error: ") || is_background_wait_termination(line))?;
+    if is_background_wait_termination(&lines[start]) {
+        return Some(lines[start].trim().to_string());
+    }
     let mut parts = vec![lines[start]["Error: ".len()..].trim().to_string()];
     for line in &lines[start + 1..] {
         let trimmed = line.trim();
@@ -1078,16 +1114,27 @@ fn parse_first_error_report(text: &str) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(": "))
 }
 
-/// `line` without ANSI SGR escapes (`ESC [ … m`), which a recorded terminal
-/// carries around coloured output.
+/// Match the CLI's diagnostic after terminal escapes have been removed.
+/// The duration and the optional advice belong to Claude Code and may vary.
+fn is_background_wait_termination(line: &str) -> bool {
+    line.split_once("Background tasks still running after ")
+        .map(|(_, rest)| rest)
+        .and_then(|rest| rest.split_once("; terminating."))
+        .is_some_and(|(duration, _)| !duration.trim().is_empty())
+}
+
+/// Remove CSI sequences (including colour, erase-line and cursor movement).
+/// CSI final bytes span `0x40..=0x7e`, including nonalphabetic commands.
 fn strip_ansi(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next();
+        if c == '\u{9b}' || (c == '\u{1b}' && chars.peek() == Some(&'[')) {
+            if c == '\u{1b}' {
+                chars.next();
+            }
             for c in chars.by_ref() {
-                if c.is_ascii_alphabetic() {
+                if ('\u{40}'..='\u{7e}').contains(&c) {
                     break;
                 }
             }
@@ -1151,6 +1198,123 @@ mod tests {
         );
 
         assert_eq!(parse_first_error_report("INFO nothing failed here\n"), None);
+    }
+
+    #[test]
+    fn background_ceiling_log_fails_a_successful_detached_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let line = "Background tasks still running after 600s; terminating. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely.";
+        std::fs::write(
+            dir.path().join(DETACHED_LOG_NAME),
+            format!("{line}\nThe full `just test` matrix and the consumer search are both still running in the background. I'll pick up once they report.\n"),
+        ).unwrap();
+        let (outcome, failure) = detached_terminal_outcome(&Ok(()), Some(dir.path()));
+        assert_eq!(outcome, TerminalOutcome::Failed);
+        assert_eq!(failure.as_deref(), Some(line));
+    }
+
+    #[test]
+    fn detached_terminal_result_preserves_success_and_error_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(DETACHED_LOG_NAME), "Work completed.\n").unwrap();
+        assert_eq!(
+            detached_terminal_outcome(&Ok(()), Some(dir.path())),
+            (TerminalOutcome::Succeeded, None),
+        );
+        assert_eq!(
+            detached_terminal_outcome(&Err(anyhow::anyhow!("launch failed")), Some(dir.path())),
+            (TerminalOutcome::Failed, Some("launch failed".to_string())),
+        );
+    }
+
+    #[test]
+    fn background_ceiling_diagnosis_preserves_order_and_ignores_incomplete_lines() {
+        let line = "Background tasks still running after 42s; terminating.";
+        assert_eq!(
+            parse_first_error_report(&format!("\x1b[31m{line}\x1b[0m\r\nError: outer failure\n")),
+            Some(line.to_string()),
+        );
+        assert_eq!(
+            parse_first_error_report(&format!("Error: earlier failure\n{line}\n")),
+            Some("earlier failure".to_string()),
+        );
+        for text in [
+            "Background tasks still running after 42s",
+            "Background tasks completed.",
+        ] {
+            assert_eq!(parse_first_error_report(text), None);
+        }
+    }
+
+    #[test]
+    fn detached_terminal_result_ignores_unrelated_error_on_zero_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(DETACHED_LOG_NAME),
+            "Error: agent aborted\n    1: connection closed\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detached_terminal_outcome(&Ok(()), Some(dir.path())),
+            (TerminalOutcome::Succeeded, None),
+        );
+    }
+
+    #[test]
+    fn background_ceiling_accepts_prefixes_and_all_csi_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        let diagnostic = "Background tasks still running after 42s; terminating.";
+        for prefix in ["  ", "[claude] ", "\x1b[2K\x1b[1G", "\x1b[2@", "\u{9b}2K"] {
+            let line = format!(
+                "{prefix}Background tasks still running \x1b[3Cafter 42s; terminating.\x1b[0m"
+            );
+            std::fs::write(dir.path().join(DETACHED_LOG_NAME), &line).unwrap();
+            let expected = format!("{}{diagnostic}", strip_ansi(prefix)).trim().to_string();
+            assert_eq!(parse_first_error_report(&line), Some(expected.clone()));
+            assert_eq!(
+                detached_terminal_outcome(&Ok(()), Some(dir.path())),
+                (TerminalOutcome::Failed, Some(expected)),
+            );
+        }
+    }
+
+    #[test]
+    fn background_ceiling_success_reads_only_bounded_tail() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut file = std::fs::File::create(dir.path().join(DETACHED_LOG_NAME)).unwrap();
+        let line = "Background tasks still running after 42s; terminating.";
+        writeln!(file, "{line}").unwrap();
+        // A sparse file exercises a long log without allocating its contents.
+        file.seek(SeekFrom::Start(TERMINATION_TAIL_BYTES * 1024)).unwrap();
+        writeln!(file, "\nWork completed.").unwrap();
+        assert_eq!(
+            detached_terminal_outcome(&Ok(()), Some(dir.path())),
+            (TerminalOutcome::Succeeded, None),
+        );
+        writeln!(file, "{line}").unwrap();
+        assert_eq!(
+            detached_terminal_outcome(&Ok(()), Some(dir.path())),
+            (TerminalOutcome::Failed, Some(line.to_string())),
+        );
+    }
+
+    #[test]
+    fn detached_failure_prefers_recorded_error() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(DETACHED_LOG_NAME),
+            "Error: agent aborted\n    1: connection closed\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detached_terminal_outcome(&Err(anyhow::anyhow!("outer failure")), Some(dir.path())),
+            (
+                TerminalOutcome::Failed,
+                Some("agent aborted: connection closed".to_string())
+            ),
+        );
     }
 
     fn inputs() -> DetachInputs {

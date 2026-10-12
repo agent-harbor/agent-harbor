@@ -1,0 +1,122 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# EP10 (Enabled Practices): short-lived forks of a running agent session.
+#
+# One parent conversation and the forks taken from it, served to real agent
+# binaries by `tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs`.
+# Every request is routed by WHAT IT SAYS or by WHICH KEY SENT IT, never by
+# arrival order, because a fork and its parent are concurrent conversations:
+#
+# - `main_agent`: the parent, sending `test-key-main_agent`.
+# - `fork`: an in-process fork (same process, same key as the parent), told
+#   apart by its question `FORK-QUESTION-<n>:`; each `<n>` is its own instance
+#   with its own cursor, and its answer names it.
+# - `busy_fork`: an in-process fork held for 3 s, so the parent can be shown
+#   to finish a turn while the fork is still answering.
+# - `parent_event`: a delivered event the parent processes while a fork runs,
+#   held for 1.5 s so its request overlaps the fork's.
+# - `parent_long_event`: a delivered event held for 4 s, during which a fork is
+#   taken and answers, so the fork can be shown not to wait for the parent.
+# - `proc_fork_*`, `proc_busy_fork`, `reconstructed_fork`: forks launched as
+#   their own process under their own proxy credential (`test-key-<role>`).
+name: agent_fork
+server:
+  roles:
+    main_agent:
+      matchApiKey: true
+    fork:
+      promptContains: 'FORK-QUESTION-${match:n}:'
+    busy_fork:
+      promptContains: 'BUSY-FORK-${match:n}:'
+      responseDelayMs: 3000
+    parent_event:
+      promptContains: 'PARENT-EVENT'
+      promptExcludes:
+        - 'FORK-QUESTION'
+        - 'BUSY-FORK'
+        - 'PARENT-LONG-EVENT'
+      responseDelayMs: 1500
+    parent_long_event:
+      promptContains: 'PARENT-LONG-EVENT'
+      promptExcludes:
+        - 'FORK-QUESTION'
+        - 'BUSY-FORK'
+      responseDelayMs: 4000
+    proc_fork_1:
+      matchApiKey: true
+    proc_fork_2:
+      matchApiKey: true
+    proc_busy_fork:
+      matchApiKey: true
+      responseDelayMs: 3000
+    reconstructed_fork:
+      matchApiKey: true
+timeline:
+  - role: main_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'PARENT-TURN-1'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'PARENT-ANSWER-1'
+  - role: main_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'PARENT-TURN-2'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'PARENT-ANSWER-2'
+  - role: main_agent
+    userInputs:
+      - relativeTime: 0
+        input: 'PARENT-TURN-3'
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'PARENT-ANSWER-3'
+  - role: fork
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'FORK-ANSWER-${match:n}'
+  - role: busy_fork
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'BUSY-FORK-ANSWER-${match:n}'
+  - role: parent_event
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'PARENT-EVENT-ANSWER'
+  - role: parent_long_event
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'PARENT-LONG-EVENT-ANSWER'
+  - role: proc_fork_1
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'PROC-FORK-ANSWER-1'
+  - role: proc_fork_2
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'PROC-FORK-ANSWER-2'
+  - role: proc_busy_fork
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'PROC-BUSY-FORK-ANSWER'
+  - role: reconstructed_fork
+    llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'RECONSTRUCTED-FORK-ANSWER'

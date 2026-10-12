@@ -1,0 +1,132 @@
+#+TITLE: A sandbox snapshots only its launch directory, so a repository whose git directory lies outside it breaks
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ d848d4984 (behaviour measured with installed ah 0.6.7, /nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7)
+  :area: crates/ah-cli/src/sandbox.rs (the `ah sandbox` run path: `workspace_path = std::env::current_dir()` handed to `prepare_workspace_with_fallback_owned` and `PathPolicyBuilder::workspace`), crates/ah-cli/src/agent/start.rs (`prepare_isolated_workspace`), crates/ah-cli/src/review/subject.rs (`git_repo_root`)
+  :END:
+
+* Observed
+
+  The sandbox treats the current working directory as the whole workspace. It
+  snapshots the dataset that holds it and bind-mounts only that subtree at the
+  original path. Everything outside the launch directory is either missing or
+  the live host copy, depending on where the launch happens. Both cases break a
+  repository whose git directory is not under its working tree. In the
+  repo-tool layout of =~/m/dev=, =runquota/.git= is a symlink to
+  =../.repo/projects/runquota.git=.
+
+  *Inside an existing ZFS branch* (the branch is under =/tmp/ah-zfs-clones=,
+  and the sandbox's private =/tmp= hides everything except the re-attached
+  workspace mount), started from =<branch>/zahary/m/dev/runquota=:
+
+  #+begin_src text
+  fatal: not a git repository (or any parent up to mount point /tmp/ah-zfs-clones/zfs_root_root_home-ah_branch_branch-705aad24-…/zahary/m/dev)
+  Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).
+  ls: cannot access '../nim-shm-lease': No such file or directory
+  ls: cannot access '../.repo': No such file or directory
+  zfs_root/root/home-ah_branch_branch-705aad24-…-ah_branch_branch-daceb491-…[/zahary/m/dev/runquota]  …/zahary/m/dev/runquota
+  #+end_src
+
+  Started from =<branch>/zahary/m/dev= with =cd runquota= inside the sandbox,
+  the same checks succeed: =.git= resolves to =…/zahary/m/dev/.repo/projects/runquota.git=,
+  =git rev-parse --short HEAD= prints =4516229=, and the siblings are there. The
+  nested branch is then =…-ah_branch_branch-a9d1d1db-…[/zahary/m/dev]=.
+
+  *On the live tree*, started from =/home/zahary/m/dev/runquota=: git works,
+  but only because the parts outside the launch directory are the host's own
+  =/home=, writable:
+
+  #+begin_src text
+  /home/zahary/m/dev/.repo/projects/runquota.git
+  zfs_root/root/home rw,noatime,xattr,posixacl,casesensitive                                   <- the git dir
+  zfs_root/root/home-ah_branch_branch-f7bafb49-…[/zahary/m/dev/runquota] rw,noatime,…          <- the worktree
+  gitdir-writable
+  #+end_src
+
+  The worktree is the copy-on-write branch, and its git directory is the
+  user's live repository. A commit, a =git fetch= or a ref update made in the
+  sandbox writes the live =.repo/projects/runquota.git=. Index and HEAD then
+  describe a tree that exists only in the branch. A probe with a
+  throwaway directory pair shows that a write to a sibling of the launch
+  directory reaches the host:
+
+  #+begin_src text
+  $ mkdir -p ~/.cache/ah-issue-probe/{a,b}; cd ~/.cache/ah-issue-probe/a
+  $ sg agent-harbor -c "ah sandbox -- sh -c 'touch ../b/written-from-sandbox; touch ./inside'"
+  host view:  a/: (empty)   b/: written-from-sandbox
+  #+end_src
+
+  Consequences in today's =ah review= run =f4565c21= (reported by the
+  coordinator, not re-measured here). Its reviewers were started from a member
+  repository of a ZFS-branched workspace. Two reviewers reported "not a git
+  repository", so the corner-cases reviewer could not commit its fix. One
+  reviewer concluded instead that =.git= resolved to the user's live
+  repository. In the nested case that conclusion was wrong. On the live tree
+  it would have been right. No reviewer could build, because the sibling
+  repositories the build needs (=../nim-shm-lease=) were missing.
+
+* Expected
+
+  Partly specified. =specs/Workspaces.md= § Definition: the workspace is "the
+  broadest local scope that Agent Harbor uses for resource management", and
+  sessions are workspace-scoped. § Auto-Detection Algorithm resolves "every
+  working directory inside one workspace — its root, any member repository,
+  … a submodule nested in a member — … to the same root". The sandbox does not
+  use that resolution: it uses the raw cwd. =specs/Sandboxing/Local-Sandboxing-on-Linux.md=
+  § 5.1 Baseline makes the "project working directory/ies" writable. It does
+  not say which directory that is.
+
+  Not specified. Proposed: the snapshot and the writable bind cover the
+  detected workspace root (or at least the repository root plus its resolved
+  git directory, =git rev-parse --git-common-dir=). The agent's cwd stays the
+  directory it was launched from, inside that tree. A launch whose git
+  directory would stay outside the snapshot is refused with that reason. It
+  must not run against a git directory that is missing or live.
+
+* Evidence
+
+  Measured 2026-10-12 with the installed =ah 0.6.7= (path above), run as
+  =sg agent-harbor -c "ah --log-level warn sandbox -- sh -c '…'"= with the
+  probe commands =readlink -f .git; git rev-parse --short HEAD; ls -d
+  ../nim-shm-lease ../.repo; findmnt -n -o SOURCE[,OPTIONS] -T .=, in branch
+  =/tmp/ah-zfs-clones/zfs_root_root_home-ah_branch_branch-705aad24-*/zahary/m/dev=
+  and in =/home/zahary/m/dev=. Afterwards the nested datasets had been reclaimed
+  (=zfs list= shows neither =daceb491= nor =a9d1d1db=).
+
+  Code, at d848d4984: the `ah sandbox` path in =sandbox.rs= sets
+  =workspace_path= from =std::env::current_dir()= and passes it unchanged to
+  =PathPolicyBuilder::workspace= and =prepare_workspace_with_fallback_owned=.
+  =AgentStartArgs::prepare_isolated_workspace= passes =self.cwd= (or the
+  current directory) to =ah branch create --cwd=. =ah review= uses
+  =git_repo_root= (=git rev-parse --show-toplevel=), which gives the
+  repository's worktree root. Even that root excludes a git directory reached
+  through a =.git= symlink or gitfile.
+
+  Inferred, not measured: the same failure applies to every layout whose git
+  directory is outside the worktree. That includes =git worktree= checkouts
+  (=.git= file → =<main>/.git/worktrees/<name>=) and submodules (=.git= file →
+  =<super>/.git/modules/<name>=), not only repo-tool workspaces.
+
+* Suggested direction
+
+  Resolve the snapshot root through =ah_core= workspace detection (the
+  algorithm in =specs/Workspaces.md=), then extend it to cover the resolved
+  git common directory. Keep the launch directory as the process cwd. The
+  trade-off: a whole workspace may take longer to snapshot and bind than one
+  member. With ZFS the snapshot is already of the whole dataset, and only the
+  bind is narrowed, so the extra cost there is small. A cheaper partial fix is
+  to refuse, with a clear message, whenever the git common directory is
+  outside the bound subtree. That stops the silent writes to the live
+  repository. It does not make the sibling repositories visible.
+
+* Related
+
+  - =specs/Workspaces.md= § Auto-Detection Algorithm; § Relationship to Repository Selection.
+  - =specs/Sandboxing/Local-Sandboxing-on-Linux.md= § 5.1 Baseline (private =/tmp=
+    hides the workspace's parents, which is why the nested case loses them), and
+    § 5.4.1, closing paragraph (dynamic mode, the default per =specs/CLI/sandbox.md=
+    § Execution Mode & Security, keeps the host view writable where DAC allows, which
+    is why the live-tree case writes the live git dir).
