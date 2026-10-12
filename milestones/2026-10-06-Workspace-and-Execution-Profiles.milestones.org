@@ -183,18 +183,45 @@
       status: passing 2026-10-12
       negative_control: After an explicit import the values resolve with the import's origin.
     - test_name: e2e_wa1_migration_reconciles_reference_families
-      description: Real local database seeded with path-keyed tasks and sessions, integer-keyed sessions and string references (including an unresolvable path and an ambiguous name). Dry run reports every mapping and conflict and writes nothing; the real run preserves all task and session rows.
+      description: Real local database seeded with path-keyed tasks and sessions, integer-keyed sessions and string references (including an unresolvable path and an ambiguous name, and a path whose checkout declares an identity this machine's catalog does not hold). Dry run reports every mapping and conflict and writes nothing; the real run preserves all task and session rows.
       file: crates/ah-cli/tests/wa1_workspace_migrate_e2e.rs
       status: passing 2026-10-12
       vacuity_guard: Seed counts are asserted non-zero for each family.
       negative_control: Rows whose references are unresolvable, ambiguous or in conflict get no identity in the real run, and a second run writes nothing.
-      falsifying_mutation: Writing a row's first mapped identity when its references disagree reports the conflicting session as mapped.
+      falsifying_mutation: Writing a row's first mapped identity when its references disagree reports the conflicting session as mapped. Mapping a path to whatever identity its `.ah-workspace` declares, without checking this machine's catalog, maps the foreign-identity task.
     - test_name: test_workspace_id_high_water_mark_survives_the_catalog_rebuild
       description: Migration =20261012000001_workspace_references= restores the =workspaces= id high-water mark that the rebuild in =20261011000001_workspace_catalog= reset, so an id deleted before the rebuild and still named by a DB workspace configuration key is never issued to a new workspace.
       file: crates/ah-local-db/tests/workspace_catalog_migration.rs
       status: passing 2026-10-12
       vacuity_guard: After the rebuild alone, the next id is the deleted one.
       falsifying_mutation: Removing the =sqlite_sequence= update from the new migration issues the deleted id again.
+    - test_name: e2e_wa1_unreachable_server_does_not_stall_every_command
+      description: Real server, then a blackhole listener on its address (accepts TCP, never answers). While the server answers, =ah config --explain= resolves a DB workspace value from it and this machine keeps the answer. The first command after the server went silent waits for the read's timeout and resolves the value from the kept answer, reported STALE; the next command does not connect to the server at all, finishes at least 1.5 s faster than the first, and still resolves the value as STALE. A machine that kept the answer and then unenrolled the workspace through the server does not use its kept answer.
+      file: crates/ah-cli/tests/wa1_workspace_catalog_e2e.rs
+      status: passing 2026-10-13
+      vacuity_guard: The first command after the switch connected to the blackhole and waited at least 2.5 s; the unenrolling machine resolved the value from the server and holds a cache entry.
+      negative_control: A machine with no kept answer merges nothing from the silent server; with the server named only by the checkout, neither the server nor the kept answer is used.
+      falsifying_mutation: Removing the backoff check in =workspace_db_layer::fetch_cached= makes the second command connect and wait again; dropping the enrollment-in-force check in =workspace_db_layer::stand_in= serves the unenrolling machine its kept answer. Each turns the test red.
+    - test_name: a_kept_answer_stands_in_only_for_an_enrollment_in_force
+      description: A kept answer stands in for an unreachable server only while this machine's enrollment record is in force (enrolled or provisional) and within 24 hours of its confirmation; an unenrolled, missing or unreadable record, or an older answer, is refused with its reason.
+      file: crates/ah-cli/src/workspace_db_layer.rs
+      status: passing 2026-10-13
+      negative_control: The same answer with an enrollment in force, at the same time, stands in.
+    - test_name: the_cache_is_private_to_the_user
+      description: The cache directory is made =0700= whatever its earlier mode, and each entry is =0600=.
+      file: crates/ah-cli/src/workspace_db_layer_cache.rs
+      status: passing 2026-10-13
+    - test_name: test_workspace_config_keys_migration_rekeys_a_populated_database
+      description: Migration =20261012000003_workspace_config_keys= on a populated SQLite database moves every legacy integer key of the DB workspace scope that is exactly the id of a workspace of its organization to that workspace's identity, keeping every other column; a key whose identity already has that entry, another organization's id, an unknown id, a non-canonical spelling and a numeric key of another scope are left unchanged.
+      file: crates/ah-local-db/tests/workspace_catalog_migration.rs
+      status: passing 2026-10-12
+      vacuity_guard: Every shape is seeded and nothing is keyed by the identity before the upgrade.
+    - test_name: workspace_config_keys_migration_rekeys_under_forced_row_security_on_real_postgres
+      description: The PostgreSQL twin, applied by a non-superuser owner to relations under FORCE ROW LEVEL SECURITY with a policy the owner matches nowhere (the converged hosted posture). The same keys move and the same keys stay; FORCE is restored on =config_fragments=, =config_files= and =workspaces=.
+      file: crates/ah-local-db/tests/test_postgres.rs
+      status: passing 2026-10-12
+      vacuity_guard: Before the migration the owner sees no configuration row through the forced policy, while the administrator sees all of them.
+      falsifying_mutation: Dropping the =NO FORCE ROW LEVEL SECURITY= lift from the migration moves no key, which turns the test red.
     - test_name: e2e_wa1_offline_enrollment_reconciles_on_registration
       description: Real server. Offline enrollment registers with its provisional ID. A second team registering the same ID is refused and told to use =--new=; a copy registering with the same team is the same workspace.
       file: crates/ah-cli/tests/wa1_workspace_catalog_e2e.rs
@@ -209,7 +236,7 @@
     - =crates/ah-rest-server/src/config.rs= (DB workspace merge, =workspace_key=); =crates/ah-rest-server/src/handlers/extras_defaults.rs= (the one production selector of the DB workspace scope).
     - =crates/ah-local-db/migrations/20260921000001_genesis.up.sql= and its PostgreSQL twin (=workspaces= with =UNIQUE(name)=, =tasks.workspace_path=, =sessions.workspace_path=, =sessions.workspace_id=).
     - =crates/ah-local-db/src/workspace_references.rs= (=WorkspaceReferences=: the reference sites and their =workspace_uid=, session configuration scope) and migration =20261012000001_workspace_references=; =crates/ah-cli/src/workspace_migrate.rs= (=ah workspace migrate=: the pure =plan()= and the report).
-    - =crates/ah-cli/src/workspace_db_layer.rs= (client-side DB workspace layer: local database, user-named server, refusal of a checkout-named server, enrollment-record refresh) and =crates/ah-rest-server/src/workspace_events.rs= (workspace-deleted events); =DbLayerSelectors::for_session= and =resolve_database_configuration= in =crates/ah-rest-server/src/config.rs=.
+    - =crates/ah-cli/src/workspace_db_layer.rs= (client-side DB workspace layer: local database, user-named server, refusal of a checkout-named server, enrollment-record refresh) with =crates/ah-cli/src/workspace_db_layer_cache.rs= (the kept answer and backoff that bound an unreachable server to one wait), and migration =20261012000003_workspace_config_keys= (legacy integer DB-workspace keys moved on every database, hosted included) and =crates/ah-rest-server/src/workspace_events.rs= (workspace-deleted events); =DbLayerSelectors::for_session= and =resolve_database_configuration= in =crates/ah-rest-server/src/config.rs=.
     - The 2026-10-09 detection issue (a member repository's =.ah/= became the workspace root) is fixed; its issue file was removed with the fix.
 
 ** WA2: Materializer protocol, plain Git adapter and conformance suite

@@ -1682,6 +1682,266 @@ async fn vault_storage_split_migration_moves_personal_rows_on_real_postgres() {
     );
 }
 
+/// Campaign WA1: the PostgreSQL migration `20261012000003_workspace_config_keys`
+/// on a database whose configuration and catalog relations are under the
+/// converged hosted posture — ENABLE and FORCE row-level security with a
+/// policy the unsigned migrating owner matches nowhere — applied by a
+/// non-superuser login that owns the relations, as `ah-migrate` applies it.
+///
+/// Every legacy integer key of the DB workspace scope that is exactly the id
+/// of a workspace of its organization moves to that workspace's identity, with
+/// every other column kept. Left exactly as they were: a key whose workspace
+/// already has an entry of that name under its identity, another
+/// organization's workspace id, an id no workspace has, a non-canonical
+/// spelling, and a numeric key of another scope. Row security is forced again
+/// afterwards on all three relations.
+///
+/// Vacuity guard: before the migration the owner sees no configuration row
+/// at all through the forced policy (so a migration that did not lift FORCE
+/// would silently move nothing), while the administrator sees every seeded
+/// row.
+#[tokio::test]
+async fn workspace_config_keys_migration_rekeys_under_forced_row_security_on_real_postgres() {
+    const CONFIG_KEYS: i64 = 20261012000003;
+    const ORG: &str = "00000000-0000-0000-0000-0000000000a1";
+    const OTHER_ORG: &str = "00000000-0000-0000-0000-0000000000b2";
+    let Some(admin_url) = get_postgres_url() else {
+        panic!("DATABASE_URL must name a real PostgreSQL; refusing a vacuous pass");
+    };
+    sqlx::any::install_default_drivers();
+    let suffix = uniq().replace('-', "_");
+    let role = format!("ahcfgkeys_{suffix}");
+    let database = format!("ahcfgkeys_{suffix}");
+    let admin = sqlx::any::AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(&admin_url)
+        .await
+        .expect("connect as the cluster administrator");
+    sqlx::raw_sql(&format!(
+        "CREATE ROLE {role} LOGIN PASSWORD 'cfgkeys_pw' NOSUPERUSER NOBYPASSRLS"
+    ))
+    .execute(&admin)
+    .await
+    .expect("create the migration owner");
+    sqlx::raw_sql(&format!("CREATE DATABASE {database} OWNER {role}"))
+        .execute(&admin)
+        .await
+        .expect("create the database");
+    let (scheme, rest) = admin_url.split_once("://").expect("url scheme");
+    let host_and_path = rest.split_once('@').map_or(rest, |(_, tail)| tail);
+    let host = host_and_path.split('/').next().expect("url host");
+    let owner_url = format!("{scheme}://{role}:cfgkeys_pw@{host}/{database}");
+    let superuser_url = {
+        let without_query = admin_url.split('?').next().unwrap_or(&admin_url);
+        let (base, _) = without_query.rsplit_once('/').expect("url database");
+        format!("{base}/{database}")
+    };
+    let owner = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&owner_url)
+        .await
+        .expect("connect as the migration owner");
+    let inspect = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&superuser_url)
+        .await
+        .expect("connect as the administrator");
+
+    let mut config_keys = None;
+    for migration in ah_local_db::migrations::POSTGRES_MIGRATOR.iter() {
+        if migration.migration_type.is_down_migration() {
+            continue;
+        }
+        if migration.version >= CONFIG_KEYS {
+            if migration.version == CONFIG_KEYS {
+                config_keys = Some(migration);
+            }
+            continue;
+        }
+        sqlx::raw_sql(migration.sql.as_ref())
+            .execute(&owner)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "apply {} {}: {error}",
+                    migration.version, migration.description
+                )
+            });
+    }
+    let config_keys = config_keys.expect("the config-key migration is embedded");
+
+    sqlx::raw_sql(&format!(
+        "INSERT INTO orgs (id, name, slug) VALUES ('{ORG}', 'a', 'a'), \
+           ('{OTHER_ORG}', 'b', 'b'); \
+         INSERT INTO workspaces (id, name, org_id) VALUES \
+           (11, 'alpha', '{ORG}'), (12, 'beta', '{ORG}'), (13, 'gamma', '{OTHER_ORG}')"
+    ))
+    .execute(&owner)
+    .await
+    .expect("seed workspaces");
+    let uid = |id: i64| {
+        let owner = owner.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT uid FROM workspaces WHERE id = $1")
+                .bind(id)
+                .fetch_one(&owner)
+                .await
+                .expect("workspace identity")
+        }
+    };
+    let alpha = uid(11).await;
+    let beta = uid(12).await;
+    let fragment = |org: &str, scope: &str, key: &str, name: &str, document: &str| {
+        format!(
+            "INSERT INTO config_fragments (org_id, scope, scope_key, fragment_name, document, \
+             enforced, version, updated_by, updated_at) VALUES ('{org}', '{scope}', '{key}', \
+             '{name}', '{document}', '[\"pinned.key\"]', 4, 'admin@example.test', \
+             '2026-01-02T03:04:05Z');"
+        )
+    };
+    let file = |key: &str, content: &str| {
+        format!(
+            "INSERT INTO config_files (org_id, scope, scope_key, name, content, version, \
+             updated_by, updated_at) VALUES ('{ORG}', 'workspace', '{key}', \
+             'prompts/review.md', '{content}', 2, 'admin@example.test', \
+             '2026-01-02T03:04:05Z');"
+        )
+    };
+    let seed = [
+        fragment(ORG, "workspace", "11", "extras", r#"{"a": 1}"#),
+        fragment(ORG, "workspace", "12", "extras", r#"{"legacy": 1}"#),
+        fragment(ORG, "workspace", &beta, "extras", r#"{"current": 1}"#),
+        fragment(ORG, "workspace", "12", "other", r#"{"b": 1}"#),
+        fragment(ORG, "workspace", "13", "extras", r#"{"c": 1}"#),
+        fragment(ORG, "workspace", "999", "extras", r#"{"d": 1}"#),
+        fragment(ORG, "workspace", "011", "spelled", r#"{"e": 1}"#),
+        fragment(ORG, "team", "11", "extras", r#"{"f": 1}"#),
+        file("11", "moves"),
+        file("12", "legacy"),
+        file(&beta, "current"),
+    ]
+    .concat();
+    sqlx::raw_sql(&seed).execute(&owner).await.expect("seed configuration");
+    // The converged hosted posture: row security forced, with a policy the
+    // unsigned owner matches nowhere.
+    sqlx::raw_sql(
+        "ALTER TABLE config_fragments ENABLE ROW LEVEL SECURITY; \
+         ALTER TABLE config_fragments FORCE ROW LEVEL SECURITY; \
+         CREATE POLICY signed_only ON config_fragments USING (false) WITH CHECK (false); \
+         ALTER TABLE config_files ENABLE ROW LEVEL SECURITY; \
+         ALTER TABLE config_files FORCE ROW LEVEL SECURITY; \
+         CREATE POLICY signed_only ON config_files USING (false) WITH CHECK (false); \
+         ALTER TABLE workspaces ENABLE ROW LEVEL SECURITY; \
+         ALTER TABLE workspaces FORCE ROW LEVEL SECURITY; \
+         CREATE POLICY signed_only ON workspaces USING (false) WITH CHECK (false);",
+    )
+    .execute(&owner)
+    .await
+    .expect("force row security");
+
+    let rows = |pool: sqlx::AnyPool| async move {
+        let mut rows = sqlx::query_scalar::<_, String>(
+            "SELECT 'fragment|' || org_id || '|' || scope || '|' || scope_key || '|' \
+                    || fragment_name || '|' || document::text || '|' || enforced::text \
+                    || '|' || version::text || '|' || COALESCE(updated_by, '') || '|' \
+                    || updated_at::text \
+             FROM config_fragments ORDER BY fragment_name, document::text",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read config_fragments");
+        rows.extend(
+            sqlx::query_scalar::<_, String>(
+                "SELECT 'file|' || org_id || '|' || scope || '|' || scope_key || '|' || name \
+                        || '|' || content || '|' || version::text || '|' \
+                        || COALESCE(updated_by, '') || '|' || updated_at::text \
+                 FROM config_files ORDER BY content",
+            )
+            .fetch_all(&pool)
+            .await
+            .expect("read config_files"),
+        );
+        rows
+    };
+    let seen_by_owner = rows(owner.clone()).await;
+    let before = rows(inspect.clone()).await;
+
+    let mut tx = owner.begin().await.expect("begin the migration");
+    sqlx::raw_sql(config_keys.sql.as_ref())
+        .execute(&mut *tx)
+        .await
+        .expect("apply the config-key move as the restricted owner");
+    tx.commit().await.expect("commit the migration");
+
+    let after = rows(inspect.clone()).await;
+    let posture = sqlx::query_scalar::<_, String>(
+        "SELECT relname || ':' || relrowsecurity::text || ':' || relforcerowsecurity::text \
+         FROM pg_class WHERE relname IN ('config_fragments', 'config_files', 'workspaces') \
+           AND relkind = 'r' ORDER BY 1",
+    )
+    .fetch_all(&inspect)
+    .await
+    .expect("read the row-security posture");
+
+    owner.close().await;
+    inspect.close().await;
+    sqlx::raw_sql(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .execute(&admin)
+        .await
+        .expect("drop the database");
+    sqlx::raw_sql(&format!("DROP ROLE {role}"))
+        .execute(&admin)
+        .await
+        .expect("drop the migration owner");
+    admin.close().await;
+
+    assert!(
+        seen_by_owner.is_empty(),
+        "vacuity: the forced policy hides every row from the owner: {seen_by_owner:?}"
+    );
+    assert_eq!(
+        before.len(),
+        11,
+        "vacuity: every shape is seeded: {before:?}"
+    );
+    let expected: Vec<String> = before
+        .iter()
+        .map(|row| {
+            let mut fields: Vec<String> = row.split('|').map(str::to_string).collect();
+            let to = match (
+                fields[0].as_str(),
+                fields[2].as_str(),
+                fields[3].as_str(),
+                fields[4].as_str(),
+                fields[5].as_str(),
+            ) {
+                ("fragment", "workspace", "11", "extras", _) => Some(&alpha),
+                ("fragment", "workspace", "12", "other", _) => Some(&beta),
+                ("file", "workspace", "11", _, "moves") => Some(&alpha),
+                _ => None,
+            };
+            if let Some(uid) = to {
+                fields[3] = uid.clone();
+            }
+            fields.join("|")
+        })
+        .collect();
+    assert_ne!(expected, before, "vacuity: some key is expected to move");
+    assert_eq!(
+        after, expected,
+        "exactly the movable keys move, keeping every other column"
+    );
+    assert_eq!(
+        posture,
+        vec![
+            "config_files:true:true".to_string(),
+            "config_fragments:true:true".to_string(),
+            "workspaces:true:true".to_string(),
+        ],
+        "row security is forced again"
+    );
+}
+
 /// Process-unique suffix so repeated runs against the same Postgres database do
 /// not collide on primary keys (the container is reused across `cargo test`).
 fn uniq() -> String {

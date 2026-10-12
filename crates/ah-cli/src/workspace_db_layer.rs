@@ -34,6 +34,23 @@
 //! the local database's even when a server is configured. A layer that cannot
 //! be read is reported (once per process) and contributes nothing.
 //!
+//! # An unreachable server
+//!
+//! The read runs at the start of every command, so a server that drops packets
+//! must not make every command wait. Connecting is bounded by
+//! [`CONNECT_TIMEOUT`] and the whole read by [`FETCH_TIMEOUT`]. A server that
+//! could not be reached (no connection, no answer in time, or a 5xx) starts a
+//! backoff: for [`crate::workspace_db_layer_cache::BACKOFF`] no command asks it
+//! again. Meanwhile, and on the failed read itself, the layer is this
+//! machine's kept copy of that server's last answer for the workspace, merged
+//! and reported as **stale**; with no kept answer nothing is merged. The kept
+//! answer is used only while this machine's enrollment record is in force and
+//! within [`crate::workspace_db_layer_cache::MAX_STALENESS`] of its
+//! confirmation (`stand_in`). A stale answer never touches the enrollment
+//! record. The kept answer is dropped when
+//! the server answers that it has no such workspace for the caller's team
+//! ([`crate::workspace_db_layer_cache`]).
+//!
 //! The selection runs after a first resolution without any DB workspace layer,
 //! because which server applies is itself configuration.
 
@@ -49,17 +66,24 @@ use config_core::{InjectedLayer, Scope};
 
 use crate::config::{ConfigResult, WorkspaceResolution};
 use crate::rest_cli::{RestTargetArgs, TargetEndpoint, resolve_target_endpoint};
+use crate::workspace_db_layer_cache::{
+    self as layer_cache, CachedFragment, LayerCache, render_time,
+};
 use crate::workspace_enrollment as enrollment;
 
-/// How long a server may take to answer for the layer. Configuration is
-/// resolved at the start of every `ah` command, so a server that does not
-/// answer at all (a dropped connection rather than a refused one) costs every
-/// command in an enrolled workspace this long. A read that times out merges
-/// nothing and leaves this machine's enrollment record as it was, which is the
-/// same outcome as an unreachable server; the bound keeps that outcome cheap
-/// while leaving a healthy server, which answers this small read in
-/// milliseconds, ample room.
+/// How long a server may take to answer for the layer. A healthy server
+/// answers this small read in milliseconds, so the bound leaves it ample room;
+/// a server that does not answer costs one command this long and then starts
+/// a backoff (see the module documentation), so it is paid once per backoff
+/// window, not by every command. A read that times out leaves this machine's
+/// enrollment record as it was.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long connecting to the server may take: an address that silently drops
+/// packets would otherwise hold the connection attempt until the read's whole
+/// [`FETCH_TIMEOUT`]. A reachable server completes the TCP handshake in one
+/// round trip.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Where a resolution's DB workspace layer came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,6 +99,14 @@ pub enum DbLayerSource {
 pub enum DbLayerOutcome {
     /// Read; the names of the fragments merged (none is a valid answer).
     Loaded(Vec<String>),
+    /// The server could not be reached, so this machine's kept copy of its
+    /// last answer was merged instead: the fragments' names, when the server
+    /// last gave that answer, and why it was not asked or did not answer.
+    Stale {
+        fragments: Vec<String>,
+        confirmed_at: String,
+        reason: String,
+    },
     /// Deliberately not read, and why.
     NotRead(String),
     /// Could not be read, and why. Nothing was merged.
@@ -102,7 +134,14 @@ impl DbWorkspaceLayer {
                     self.workspace_id
                 )
             }
-            DbLayerSource::Server(url) => format!("server {url} (workspace {})", self.workspace_id),
+            DbLayerSource::Server(url) => match &self.outcome {
+                DbLayerOutcome::Stale { confirmed_at, .. } => format!(
+                    "server {url} (workspace {}; STALE: this machine's cached copy of its \
+                     answer of {confirmed_at})",
+                    self.workspace_id
+                ),
+                _ => format!("server {url} (workspace {})", self.workspace_id),
+            },
         }
     }
 
@@ -113,6 +152,16 @@ impl DbWorkspaceLayer {
                 "loaded (no fragments)".to_string()
             }
             DbLayerOutcome::Loaded(fragments) => format!("loaded ({})", fragments.join(", ")),
+            DbLayerOutcome::Stale {
+                fragments, reason, ..
+            } => format!(
+                "loaded from the cache ({}) — the server was not reached: {reason}",
+                if fragments.is_empty() {
+                    "no fragments".to_string()
+                } else {
+                    fragments.join(", ")
+                }
+            ),
             DbLayerOutcome::NotRead(reason) => format!("NOT READ — {reason}"),
             DbLayerOutcome::Failed(reason) => format!("NOT LOADED — {reason}"),
         };
@@ -229,7 +278,9 @@ async fn local_fragments(uid: &str) -> Result<Vec<Fragment>> {
 }
 
 /// The layer from a server the user named, refreshing this machine's
-/// enrollment record from the same answer.
+/// enrollment record from the same answer — or, when the server cannot be
+/// reached, this machine's kept copy of its last answer (see the module
+/// documentation).
 fn from_server(
     first: &ConfigResult,
     target: &RestTargetArgs,
@@ -237,14 +288,24 @@ fn from_server(
     root: &Path,
     uid: &str,
 ) -> Selection {
-    let answer = fetch_cached(first, target, server, uid);
+    let cache = match LayerCache::at_default() {
+        Ok(cache) => Some(cache),
+        Err(error) => {
+            warn_once(&format!(
+                "warning: the cache of DB workspace layers is unavailable ({error:#}); an \
+                 unreachable server will be asked by every command"
+            ));
+            None
+        }
+    };
+    let answer = fetch_cached(first, target, server, uid, cache.as_ref());
     let layer = |outcome| DbWorkspaceLayer {
         workspace_id: uid.to_string(),
         source: DbLayerSource::Server(server.to_string()),
         outcome,
     };
     match answer {
-        Ok(Some(configuration)) => {
+        Fetched::Answer(Some(configuration)) => {
             let changed = run_blocking({
                 let uid = uid.to_string();
                 let entry = configuration.workspace.clone();
@@ -272,7 +333,7 @@ fn from_server(
                 workspace: changed.then(|| WorkspaceResolution::detect(root)).flatten(),
             }
         }
-        Ok(None) => {
+        Fetched::Answer(None) => {
             // The server has no such workspace for the caller's team: deleted,
             // never registered there, or another team's. Nothing it vouched
             // for stays trusted here.
@@ -291,7 +352,60 @@ fn from_server(
                 workspace: revoked.then(|| WorkspaceResolution::detect(root)).flatten(),
             }
         }
-        Err(error) => {
+        Fetched::Unavailable(reason) => {
+            let kept = cache.as_ref().and_then(|cache| cache.kept_answer(server, uid));
+            // Only read the record when there is a kept answer to judge.
+            let enrollment = match &kept {
+                None => Ok(None),
+                Some(_) => run_blocking({
+                    let uid = uid.to_string();
+                    move || async move { enrollment::local_record(&uid).await }
+                })
+                .map(|record| record.map(|record| record.enrollment.state)),
+            };
+            match stand_in(kept, enrollment, layer_cache::now()) {
+                Ok(kept) => {
+                    let confirmed_at = render_time(kept.confirmed_at);
+                    warn_once(&format!(
+                        "warning: {server} was not reached for the DB workspace layer of \
+                         workspace {uid} ({reason}); using this machine's cached copy of its \
+                         answer of {confirmed_at}"
+                    ));
+                    let fragments: Vec<Fragment> = kept
+                        .fragments
+                        .into_iter()
+                        .map(|f| (f.name, f.document, f.enforced))
+                        .collect();
+                    Selection {
+                        layer: layer(DbLayerOutcome::Stale {
+                            fragments: fragments.iter().map(|f| f.0.clone()).collect(),
+                            confirmed_at,
+                            reason,
+                        }),
+                        injected: injected_layers(fragments),
+                        // The enrollment record already holds what the server
+                        // last said; a stale answer must not rewrite it.
+                        workspace: None,
+                    }
+                }
+                Err(refused) => {
+                    let reason = match refused {
+                        Some(refused) => format!("{reason}; {refused}"),
+                        None => reason,
+                    };
+                    warn_once(&format!(
+                        "warning: the DB workspace layer of workspace {uid} could not be read \
+                         from {server}: {reason}"
+                    ));
+                    Selection {
+                        layer: layer(DbLayerOutcome::Failed(reason)),
+                        injected: Vec::new(),
+                        workspace: None,
+                    }
+                }
+            }
+        }
+        Fetched::Failed(error) => {
             warn_once(&format!(
                 "warning: the DB workspace layer of workspace {uid} could not be read from \
                  {server}: {error}"
@@ -303,6 +417,52 @@ fn from_server(
             }
         }
     }
+}
+
+/// Whether `kept`, this machine's copy of an unreachable server's last answer,
+/// may stand in for it at `now`, given `enrollment`, this machine's record of
+/// the workspace's enrollment state (`None` when it has no record).
+///
+/// The copy is used only while the record is in force: a workspace this
+/// machine has seen unenrolled or deleted since (through `ah workspace
+/// unenroll`, `delete`, `show`, or another resolution's answer) gets nothing
+/// from a cache the server can no longer confirm. And it is used only within
+/// [`layer_cache::MAX_STALENESS`] of its confirmation
+/// ([`layer_cache::KeptAnswer::usable_at`]).
+///
+/// `Err(None)` when there is no copy; `Err(Some(why))` when there is one and
+/// it may not be used.
+fn stand_in(
+    kept: Option<layer_cache::KeptAnswer>,
+    enrollment: std::result::Result<Option<ah_local_db::EnrollmentState>, String>,
+    now: u64,
+) -> std::result::Result<layer_cache::KeptAnswer, Option<String>> {
+    let kept = kept.ok_or(None)?;
+    match enrollment {
+        Ok(Some(state)) if state.is_active() => {}
+        Ok(Some(state)) => {
+            return Err(Some(format!(
+                "this machine's cached copy of its answer is not used: the workspace's \
+                 enrollment on this machine is {:?}, not in force",
+                state.as_str()
+            )));
+        }
+        Ok(None) => {
+            return Err(Some(
+                "this machine's cached copy of its answer is not used: this machine has no \
+                 enrollment record of the workspace"
+                    .to_string(),
+            ));
+        }
+        Err(error) => {
+            return Err(Some(format!(
+                "this machine's cached copy of its answer is not used: the enrollment record \
+                 could not be read ({error})"
+            )));
+        }
+    }
+    kept.usable_at(now).map_err(Some)?;
+    Ok(kept)
 }
 
 /// Bring this machine's record of `uid` in line with the server's `entry`.
@@ -317,51 +477,141 @@ async fn sync_record(uid: &str, entry: &ah_rest_api_contract::Workspace) -> Resu
     Ok(true)
 }
 
-/// The server's answer for `uid`: `Ok(None)` when it has no such workspace for
-/// the caller's team. One request per server and workspace per process, so the
-/// several resolutions one command performs agree.
+/// What came of asking a server for the layer.
+#[derive(Debug, Clone)]
+enum Fetched {
+    /// The server answered: the configuration, or `None` when it has no such
+    /// workspace for the caller's team.
+    /// Boxed: the configuration is large beside the other variants.
+    Answer(Option<Box<WorkspaceConfiguration>>),
+    /// The server was not reached — no connection, no answer in time, a 5xx,
+    /// or a backoff still running from an earlier such failure — and why.
+    Unavailable(String),
+    /// The server was reached but the read failed otherwise (refused
+    /// credentials, a malformed answer, …), and why.
+    Failed(String),
+}
+
+/// Classify a failed read. Only failures that say nothing about the
+/// workspace — the server was not reached, or could not serve the request
+/// right now — are [`Fetched::Unavailable`] and so may fall back to the kept
+/// answer. A refusal (401, 403, other 4xx) or a malformed answer comes from a
+/// server that is up and is a [`Fetched::Failed`]: falling back to a kept
+/// answer there could serve values the server now declines to give.
+fn classify_error(error: ah_rest_client::RestClientError) -> Fetched {
+    use ah_rest_client::RestClientError;
+    let unreachable = match &error {
+        RestClientError::Http(error) => {
+            error.is_connect() || error.is_timeout() || error.is_request()
+        }
+        RestClientError::Timeout => true,
+        RestClientError::ServerError { status, .. } => status.is_server_error(),
+        _ => false,
+    };
+    // The whole source chain: a transport error's own message is only "error
+    // sending request".
+    let rendered = format!("{:#}", anyhow::Error::new(error));
+    if unreachable {
+        Fetched::Unavailable(rendered)
+    } else {
+        Fetched::Failed(rendered)
+    }
+}
+
+/// Ask `server` for `uid`'s layer, once per server and workspace per process
+/// (so the several resolutions one command performs agree), keeping this
+/// machine's cache in line with what came of it: an answer is kept, a "no such
+/// workspace" drops the kept answer, and a failure to reach the server starts
+/// a backoff. During a backoff the server is not asked at all.
 fn fetch_cached(
     first: &ConfigResult,
     target: &RestTargetArgs,
     server: &str,
     uid: &str,
-) -> std::result::Result<Option<WorkspaceConfiguration>, String> {
-    type Cache = Vec<(
-        (String, String),
-        std::result::Result<Option<WorkspaceConfiguration>, String>,
-    )>;
+    cache: Option<&LayerCache>,
+) -> Fetched {
+    type Cache = Vec<((String, String), Fetched)>;
     static CACHE: Mutex<Cache> = Mutex::new(Vec::new());
     let key = (server.to_string(), uid.to_string());
     if let Some((_, answer)) = lock(&CACHE).iter().find(|(cached, _)| *cached == key) {
         return answer.clone();
     }
-    let answer =
-        match target.client(&first.config) {
-            Ok(client) => run_blocking({
-                let uid = uid.to_string();
-                move || async move {
-                    match tokio::time::timeout(
-                        FETCH_TIMEOUT,
-                        client.rest_client().get_workspace_configuration(&uid),
-                    )
-                    .await
-                    {
-                        Err(_) => Err(anyhow::anyhow!(
-                            "no answer within {} seconds",
-                            FETCH_TIMEOUT.as_secs()
-                        )),
-                        Ok(Ok(configuration)) => Ok(Some(configuration)),
-                        Ok(Err(ah_rest_client::RestClientError::ServerError {
-                            status, ..
-                        })) if status == reqwest::StatusCode::NOT_FOUND => Ok(None),
-                        Ok(Err(error)) => Err(anyhow::Error::new(error)),
-                    }
-                }
-            }),
-            Err(error) => Err(format!("{error:#}")),
-        };
+    let now = layer_cache::now();
+    let answer = match cache.and_then(|cache| cache.backoff(server, uid, now)) {
+        Some(backoff) => Fetched::Unavailable(format!(
+            "it did not answer at {} ({}); it is not asked again until {}",
+            render_time(backoff.since),
+            backoff.reason,
+            render_time(backoff.until)
+        )),
+        None => {
+            let answer = fetch(first, target, uid);
+            let recorded = cache.map_or(Ok(()), |cache| record(cache, server, uid, &answer, now));
+            if let Err(error) = recorded {
+                warn_once(&format!(
+                    "warning: the cache of the DB workspace layer of workspace {uid} could not \
+                     be updated: {error:#}"
+                ));
+            }
+            answer
+        }
+    };
     lock(&CACHE).push((key, answer.clone()));
     answer
+}
+
+/// Keep `cache` in line with what came of asking `server` at `now`.
+fn record(cache: &LayerCache, server: &str, uid: &str, answer: &Fetched, now: u64) -> Result<()> {
+    match answer {
+        Fetched::Answer(Some(configuration)) => {
+            let fragments: Vec<CachedFragment> = configuration
+                .fragments
+                .iter()
+                .map(|f| CachedFragment {
+                    name: f.fragment_name.clone(),
+                    document: f.document.clone(),
+                    enforced: f.enforced.clone(),
+                })
+                .collect();
+            cache.record_answer(server, uid, &fragments, now)
+        }
+        Fetched::Answer(None) => cache.forget(server, uid),
+        Fetched::Unavailable(reason) => cache.record_unreachable(server, uid, reason, now),
+        Fetched::Failed(_) => Ok(()),
+    }
+}
+
+/// One read of the layer from the server, bounded by [`CONNECT_TIMEOUT`] and
+/// [`FETCH_TIMEOUT`].
+fn fetch(first: &ConfigResult, target: &RestTargetArgs, uid: &str) -> Fetched {
+    let client = match target.client(&first.config) {
+        Ok(target) => target.rest_client().clone().with_connect_timeout(CONNECT_TIMEOUT),
+        Err(error) => return Fetched::Failed(format!("{error:#}")),
+    };
+    let client = match client {
+        Ok(client) => client,
+        Err(error) => return Fetched::Failed(format!("{:#}", anyhow::Error::new(error))),
+    };
+    let read = run_blocking({
+        let uid = uid.to_string();
+        move || async move {
+            Ok(tokio::time::timeout(FETCH_TIMEOUT, client.get_workspace_configuration(&uid)).await)
+        }
+    });
+    match read {
+        Err(error) => Fetched::Failed(error),
+        Ok(Err(_elapsed)) => Fetched::Unavailable(format!(
+            "no answer within {} seconds",
+            FETCH_TIMEOUT.as_secs()
+        )),
+        Ok(Ok(Ok(configuration))) => Fetched::Answer(Some(Box::new(configuration))),
+        Ok(Ok(Err(ah_rest_client::RestClientError::ServerError { status, .. })))
+            if status == reqwest::StatusCode::NOT_FOUND =>
+        {
+            Fetched::Answer(None)
+        }
+        Ok(Ok(Err(error))) => classify_error(error),
+    }
 }
 
 /// One [`InjectedLayer`] per fragment, so `--explain` names the owning one.
@@ -421,5 +671,147 @@ fn warn_once(message: &str) {
     };
     if fresh {
         let _ = writeln!(std::io::stderr().lock(), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_rest_client::RestClientError;
+
+    fn server_error(status: u16) -> RestClientError {
+        RestClientError::ServerError {
+            status: reqwest::StatusCode::from_u16(status).expect("status"),
+            details: Box::new(ah_rest_api_contract::ProblemDetails {
+                problem_type: "about:blank".to_string(),
+                title: "t".to_string(),
+                status: Some(status),
+                detail: "d".to_string(),
+                errors: Default::default(),
+            }),
+        }
+    }
+
+    /// A server that is down or overloaded is unavailable, so a kept answer
+    /// may stand in for it; a server that refuses the caller is not.
+    #[test]
+    fn only_failures_to_reach_the_server_are_unavailable() {
+        for status in [500, 502, 503, 504] {
+            assert!(
+                matches!(
+                    classify_error(server_error(status)),
+                    Fetched::Unavailable(_)
+                ),
+                "{status}"
+            );
+        }
+        for status in [400, 401, 403, 409] {
+            assert!(
+                matches!(classify_error(server_error(status)), Fetched::Failed(_)),
+                "{status}"
+            );
+        }
+        assert!(matches!(
+            classify_error(RestClientError::Timeout),
+            Fetched::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_error(RestClientError::UnexpectedResponse("x".to_string())),
+            Fetched::Failed(_)
+        ));
+    }
+
+    /// A refused connection is a real transport error of the client this
+    /// module builds, and it is classified as unavailable, with its cause.
+    #[tokio::test]
+    async fn a_refused_connection_is_unavailable() {
+        // A port that was just free: bind, learn it, release it.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        let client = ah_rest_client::RestClient::from_url(
+            &format!("http://127.0.0.1:{port}"),
+            ah_rest_client::AuthConfig::default(),
+        )
+        .expect("client")
+        .with_connect_timeout(CONNECT_TIMEOUT)
+        .expect("connect timeout");
+        let error = client
+            .get_workspace_configuration("ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6")
+            .await
+            .expect_err("nothing listens there");
+        match classify_error(error) {
+            Fetched::Unavailable(reason) => {
+                assert!(!reason.is_empty());
+            }
+            other => panic!("expected unavailable, got {other:?}"),
+        }
+    }
+
+    /// A kept answer stands in for an unreachable server only while this
+    /// machine's enrollment record is in force and within the staleness
+    /// bound. Negative control: the same answer, record and time otherwise
+    /// stand in.
+    #[test]
+    fn a_kept_answer_stands_in_only_for_an_enrollment_in_force() {
+        use ah_local_db::EnrollmentState;
+        use layer_cache::{KeptAnswer, MAX_STALENESS};
+        let kept = || {
+            Some(KeptAnswer {
+                fragments: Vec::new(),
+                confirmed_at: 1_000_000,
+            })
+        };
+        let now = 1_000_000 + 60;
+        for state in [EnrollmentState::Enrolled, EnrollmentState::Provisional] {
+            assert!(
+                stand_in(kept(), Ok(Some(state)), now).is_ok(),
+                "{state:?} is in force"
+            );
+        }
+        let refused = |result: std::result::Result<KeptAnswer, Option<String>>| match result {
+            Err(Some(why)) => why,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+        assert!(
+            refused(stand_in(kept(), Ok(Some(EnrollmentState::Unenrolled)), now))
+                .contains("not in force")
+        );
+        assert!(refused(stand_in(kept(), Ok(None), now)).contains("no enrollment record"));
+        assert!(refused(stand_in(kept(), Err("locked".to_string()), now)).contains("locked"));
+        assert!(
+            refused(stand_in(
+                kept(),
+                Ok(Some(EnrollmentState::Enrolled)),
+                1_000_000 + MAX_STALENESS.as_secs() + 1
+            ))
+            .contains("no longer used")
+        );
+        assert!(matches!(
+            stand_in(None, Ok(Some(EnrollmentState::Enrolled)), now),
+            Err(None)
+        ));
+    }
+
+    /// A stale layer names itself as such wherever it is reported.
+    #[test]
+    fn a_stale_layer_reports_itself() {
+        let layer = DbWorkspaceLayer {
+            workspace_id: "ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6".to_string(),
+            source: DbLayerSource::Server("http://ah.test".to_string()),
+            outcome: DbLayerOutcome::Stale {
+                fragments: vec!["extras".to_string()],
+                confirmed_at: "2026-10-12T00:00:00+00:00".to_string(),
+                reason: "no answer within 3 seconds".to_string(),
+            },
+        };
+        assert!(layer.origin().contains("STALE"), "{}", layer.origin());
+        assert!(
+            layer.describe().contains("loaded from the cache (extras)")
+                && layer.describe().contains("no answer within 3 seconds"),
+            "{}",
+            layer.describe()
+        );
     }
 }

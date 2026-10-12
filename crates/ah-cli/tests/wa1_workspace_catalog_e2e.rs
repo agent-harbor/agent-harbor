@@ -1796,3 +1796,301 @@ async fn e2e_wa1_unenroll_reaches_other_machines_through_resolution() {
     );
     assert_eq!(c_after, "untrusted");
 }
+
+/// A TCP listener that accepts every connection and never answers: a server
+/// that is up at the transport level and silent at the application level, the
+/// worst case for a client, which can only wait for its own timeout. It counts
+/// the connections it accepted.
+struct Blackhole {
+    accepted: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Blackhole {
+    /// Listen on `address`, retrying briefly while the previous owner of the
+    /// port releases it.
+    fn bind(address: std::net::SocketAddr) -> Self {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let listener = loop {
+            match std::net::TcpListener::bind(address) {
+                Ok(listener) => break listener,
+                Err(error) if std::time::Instant::now() < deadline => {
+                    let _ = error;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!("bind the blackhole on {address}: {error}"),
+            }
+        };
+        listener.set_nonblocking(true).expect("non-blocking blackhole");
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker = std::thread::spawn({
+            let accepted = accepted.clone();
+            let stop = stop.clone();
+            move || {
+                // Held, never read or written, until the blackhole is dropped.
+                let mut held = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            accepted.fetch_add(1, Ordering::Relaxed);
+                            held.push(stream);
+                        }
+                        Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    }
+                }
+            }
+        });
+        Self {
+            accepted,
+            stop,
+            worker: Some(worker),
+        }
+    }
+
+    fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Blackhole {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Real server, then a blackhole on its address. A server the user named that
+/// stops answering — it accepts the connection and never replies — does not
+/// stall every `ah` command in an enrolled workspace
+/// (`specs/Workspaces.md` §"Where enrollment state lives" → "An unreachable
+/// server"):
+///
+/// - while the server answers, `ah config --explain` resolves a DB workspace
+///   value from it, and this machine keeps a copy of the answer;
+/// - the first command after the server went silent waits for the read's
+///   timeout, then resolves the same value from the kept copy, reported as
+///   STALE;
+/// - the next command does not contact the server at all (the blackhole
+///   accepts no further connection), returns well within the read's timeout,
+///   and still resolves the value from the kept copy, reported as STALE;
+/// - a machine that kept a copy and then unenrolled the workspace through the
+///   server (revoking its own record) does not use that copy.
+///
+/// Negative control: a machine with no kept copy merges nothing from the
+/// silent server; and with the server named only by the checkout's own
+/// configuration, neither the server nor the kept copy is used — the value
+/// does not resolve and the layer is NOT READ.
+///
+/// Vacuity guard: the first command after the switch is asserted to have
+/// connected to the blackhole and to have waited at least most of the read's
+/// three-second timeout, so the silence is real and the second command's
+/// speed is the backoff's doing.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_wa1_unreachable_server_does_not_stall_every_command() {
+    let mut log = FailureLog::new(
+        "wa1-catalog",
+        "e2e_wa1_unreachable_server_does_not_stall_every_command",
+    );
+    let server = HostedServer::start(&log_dir()).await;
+    let org = server.create_org("stale-org").await;
+    let team = server.create_team(&org, "team").await;
+    let admin = server.member_with_org_role("admin", &org, &team, "team_admin", "admin").await;
+    let remote = server.base_url.clone();
+    let address: std::net::SocketAddr = remote
+        .trim_start_matches("http://")
+        .parse()
+        .expect("the server's loopback address");
+
+    let fixture = workspace_with(&[("README.md", "stale\n")]);
+    let machine = Machine::new(&fixture.base, "dev");
+    machine.ah_ok(
+        &fixture.root,
+        Some(&admin),
+        &[
+            "workspace",
+            "enroll",
+            "--name",
+            "stale",
+            "--remote-server",
+            &remote,
+        ],
+        &mut log,
+    );
+    let (uid, _) = declared_identity(&fixture.root).expect("identity");
+    server
+        .client(&admin)
+        .set_extra_defaults(&ah_rest_api_contract::SetExtraDefaultsRequest {
+            scope: ah_rest_api_contract::ExtraOptionsScope::Workspace,
+            workspace_id: Some(uid.clone()),
+            repo_id: None,
+            add: vec![ah_rest_api_contract::ExtrasWithEntry {
+                name: "wa1-probe-stale".to_string(),
+                version: None,
+                options: None,
+            }],
+            remove: Vec::new(),
+        })
+        .await
+        .unwrap_or_else(|error| panic!("set the DB workspace value of {uid}: {error}"));
+    let key = "extras.wa1-probe-stale.enabled";
+
+    // One timed `ah config <key> --explain`: stdout, stderr and how long it took.
+    let explain = |machine: &Machine,
+                   checkout: &Path,
+                   env: &[(&str, &str)],
+                   log: &mut FailureLog|
+     -> (String, String, Duration) {
+        let started = std::time::Instant::now();
+        let output = machine.ah_with_env(
+            checkout,
+            Some(&admin),
+            &["config", key, "--explain"],
+            env,
+            log,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            output.status.success(),
+            "ah config {key} --explain: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+            elapsed,
+        )
+    };
+    let user_named = [("AH_REMOTE_SERVER", remote.as_str())];
+    let (answered, _, _) = explain(&machine, &fixture.root, &user_named, &mut log);
+
+    // A copy of the checkout that names the server itself.
+    let named_by_checkout = fixture.base.join("named-by-checkout");
+    let copied = Command::new("cp")
+        .arg("-a")
+        .arg(&fixture.root)
+        .arg(&named_by_checkout)
+        .status()
+        .expect("copy the checkout");
+    assert!(copied.success(), "cp -a failed");
+    std::fs::create_dir_all(named_by_checkout.join(".agents")).expect(".agents");
+    std::fs::write(
+        named_by_checkout.join(".agents/config.toml"),
+        format!("remote-server = \"{remote}\"\n"),
+    )
+    .expect("the checkout names the server");
+
+    // A machine that keeps the server's answer, and then unenrolls the
+    // workspace through the server, which revokes its own record too. Its
+    // kept answer must not outlive that.
+    let revoked = Machine::new(&fixture.base, "revoked");
+    let (revoked_answered, _, _) = explain(&revoked, &fixture.root, &user_named, &mut log);
+    revoked.ah_ok(
+        &fixture.root,
+        Some(&admin),
+        &["workspace", "unenroll", "--remote-server", &remote],
+        &mut log,
+    );
+    let revoked_kept = std::fs::read_dir(revoked.home.join("ah/workspace-db-layer-cache"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+
+    // The server goes silent: it still accepts connections, and never answers.
+    server.stop().await;
+    let blackhole = Blackhole::bind(address);
+    let (first, first_warning, first_elapsed) =
+        explain(&machine, &fixture.root, &user_named, &mut log);
+    let contacts_after_first = blackhole.accepted();
+    let (second, _, second_elapsed) = explain(&machine, &fixture.root, &user_named, &mut log);
+    let contacts_after_second = blackhole.accepted();
+    let layers = machine.ah_with_env(
+        &fixture.root,
+        Some(&admin),
+        &["config", "--explain"],
+        &user_named,
+        &mut log,
+    );
+    let layers = String::from_utf8_lossy(&layers.stdout).into_owned();
+    // Negative controls.
+    let (named, _, _) = explain(&machine, &named_by_checkout, &[], &mut log);
+    let fresh_machine = Machine::new(&fixture.base, "fresh");
+    let (uncached, _, _) = explain(&fresh_machine, &fixture.root, &user_named, &mut log);
+    let (revoked_after, revoked_warning, _) =
+        explain(&revoked, &fixture.root, &user_named, &mut log);
+    drop(blackhole);
+
+    let resolved_from_server = |explain: &str| {
+        explain.contains("Winning scope: db-workspace")
+            && explain.contains(&format!("server {remote}"))
+    };
+    assert!(
+        resolved_from_server(&answered) && !answered.contains("STALE"),
+        "while the server answers, the value resolves from it:\n{answered}"
+    );
+
+    // Vacuity guard.
+    assert!(
+        contacts_after_first >= 1,
+        "vacuity: the first command after the switch connected to the silent server"
+    );
+    assert!(
+        first_elapsed >= Duration::from_millis(2500),
+        "vacuity: the silent server stalls a read until its timeout ({first_elapsed:?})"
+    );
+
+    // The first command waited once, and fell back to the kept answer.
+    assert!(
+        resolved_from_server(&first) && first.contains("STALE"),
+        "the kept answer resolves the value, reported as stale:\n{first}"
+    );
+    assert!(
+        first_warning.contains("was not reached") && first_warning.contains("cached copy"),
+        "a warning names the failure:\n{first_warning}"
+    );
+    // The next one does not ask the server at all, and does not wait.
+    assert_eq!(
+        contacts_after_second, contacts_after_first,
+        "within the backoff the silent server is not contacted again"
+    );
+    // Timing is a corollary of the contact count above, measured relative to
+    // the first command (both pay the same process start-up, which a loaded
+    // host slows alike): the first waited out the three-second read, the
+    // second did not wait at all.
+    assert!(
+        second_elapsed + Duration::from_millis(1500) < first_elapsed,
+        "the second command must not wait for the silent server ({second_elapsed:?}, the \
+         first took {first_elapsed:?})"
+    );
+    assert!(
+        resolved_from_server(&second) && second.contains("STALE"),
+        "the second command still resolves the value from the kept answer:\n{second}"
+    );
+    assert!(
+        layers.contains("STALE") && layers.contains("loaded from the cache (extras)"),
+        "the layer listing reports the stale layer:\n{layers}"
+    );
+
+    // Negative controls.
+    assert!(
+        named.contains(&format!("Configuration key '{key}' not found")),
+        "a server the checkout names is neither asked nor served from the cache:\n{named}"
+    );
+    assert!(
+        uncached.contains(&format!("Configuration key '{key}' not found")),
+        "a machine with no kept answer merges nothing from the silent server:\n{uncached}"
+    );
+    assert!(
+        resolved_from_server(&revoked_answered) && revoked_kept >= 1,
+        "vacuity: the revoking machine resolved the value from the server and kept the \
+         answer ({revoked_kept} cache entries):\n{revoked_answered}"
+    );
+    assert!(
+        revoked_after.contains(&format!("Configuration key '{key}' not found"))
+            && revoked_warning.contains("not in force"),
+        "a kept answer is not used once this machine's enrollment is revoked:\n\
+         {revoked_after}\n{revoked_warning}"
+    );
+}

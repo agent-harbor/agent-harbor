@@ -108,7 +108,12 @@ not exist:
    paths keep their path and are reported, never guessed. `channels.workspace_path`
    and the `workspace_path` of a scheduled task's task payload are paths too and map
    the same way. A path maps only to an enrolled identity: a workspace detected there
-   without one is reported, because its path-derived ID changes when it moves.
+   without one is reported, because its path-derived ID changes when it moves. The
+   identity is the one the checkout's `.ah-workspace` declares, which anyone who can
+   write the checkout can set, so it counts only when this machine's catalog holds it,
+   in the reference's organization, with its enrollment in force (provisional or
+   enrolled); an identity the catalog does not hold, or whose enrollment was revoked,
+   is reported as unresolved.
 3. ✓ Map free-form string workspace references (chat bindings, RBAC, delegated
    agents) by exact name match within the owning team, or by an exact `ws_` identity
    of the catalog; report every unmatched or ambiguous reference instead of creating
@@ -119,7 +124,15 @@ not exist:
 
 The integer `sessions.workspace_id` maps exactly through the catalog, and the keys of
 the DB workspace configuration scope that are the integer id move to the identity,
-which is how the scope is keyed. A row whose references map to different
+which is how the scope is keyed. Because that mapping needs no judgement (the integer is
+the catalog row's key), the schema migration `20261012000003_workspace_config_keys`
+also makes it, on SQLite and on PostgreSQL alike, so hosted databases — where nobody
+runs `ah workspace migrate` — are migrated too: a key moves only when it is exactly the
+decimal id of a workspace of the same organization whose identity has no entry of that
+name yet. Every other key (an id no workspace has, another organization's id, a
+non-canonical spelling, an entry whose identity already has one of that name) is left
+unchanged and unread; `ah workspace migrate` reports each with its reason, and the
+PostgreSQL migration reports their count as a warning in the migration log. A row whose references map to different
 identities, or elsewhere than the identity it already records, is a conflict:
 reported, not written. `delegated_agent_sessions.workspace_path` is not a reference:
 it is the working directory a delegated agent session was materialized into.

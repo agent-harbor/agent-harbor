@@ -128,16 +128,31 @@ pub struct RestClient {
 impl RestClient {
     /// Create a new REST client
     pub fn new(base_url: Url, auth: AuthConfig) -> Self {
-        let http_client = HttpClient::builder()
-            .user_agent("ah-tui/1.0")
-            .build()
-            .expect("Failed to create HTTP client");
+        let http_client =
+            Self::http_client_builder().build().expect("Failed to create HTTP client");
 
         Self {
             http_client,
             base_url,
             auth,
         }
+    }
+
+    /// The HTTP client settings every [`RestClient`] shares.
+    fn http_client_builder() -> reqwest::ClientBuilder {
+        HttpClient::builder().user_agent("ah-tui/1.0")
+    }
+
+    /// Bound how long establishing a connection to the server may take
+    /// ([`reqwest::ClientBuilder::connect_timeout`]). Without it, connecting to
+    /// an address that silently drops packets waits for the operating system's
+    /// TCP connect timeout, which is minutes. A caller on a latency-sensitive
+    /// path sets it. The bound covers connecting only: a server that accepted
+    /// the connection but never answers is bounded by the caller's own request
+    /// timeout.
+    pub fn with_connect_timeout(mut self, timeout: std::time::Duration) -> RestClientResult<Self> {
+        self.http_client = Self::http_client_builder().connect_timeout(timeout).build()?;
+        Ok(self)
     }
 
     /// Create a client from a base URL string
