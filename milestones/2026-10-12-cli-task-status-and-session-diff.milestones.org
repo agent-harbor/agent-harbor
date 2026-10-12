@@ -7,7 +7,7 @@
   :PROPERTIES:
   :next_steps: Resolve overlapping in-place attribution; review follow-up fixes and wire integration targets into PR CI. Do not push.
   :last_updated: 2026-10-12
-  :executive_summary: Adversarial review reopened M1. Follow-up implements per-repository failures, repository discovery, cached filtered captures, state cleanup, tenant settlement and conditional task updates. Overlapping in-place attribution remains open. Validation has 84 distinct passing tests, four caught mutations and explicit Clippy success; one socket test is environment-blocked.
+  :executive_summary: Second re-review fixes pass 30 focused tests and explicit Clippy: filter-free native capture, explicit incomplete endpoints, session-scoped capture locks, workspace-owned state and ref cleanup, and conditional recorder status publication. The original security and incomplete-endpoint regressions both failed against d657a60ea production code. Overlapping in-place attribution remains open.
   :current_milestone: M1
   :END:
 
@@ -273,3 +273,134 @@
     The Clippy hook skips under NIX_BUILD_TOP; the explicit Clippy success
     above is the actual lint evidence. Built ah invocations used temporary
     AH_HOME directories. No remote push was performed.
+
+
+*** Second Re-review Implementation
+    Review run 07107ea6 identified two blockers and related lifecycle defects.
+    This section supersedes the d657a60ea behavior described above.
+
+    Capture never calls =git add= or executes clean/process filters. It reads
+    attributes as data, hashes ordinary bytes with =hash-object --no-filters=,
+    and streams LFS content into a SHA-256 pointer without storing the content
+    in Git. Valid existing pointers (including extensions and empty files)
+    are preserved. Tracked paths come from Git's real index, including split
+    indexes; a new temporary index has no assume-unchanged or skip-worktree bits.
+
+    Terminal validation runs before repository iteration, including an empty
+    manifest. Failed captures retain a repository-specific error instead of
+    substituting the starting tree; HTTP inspection reports that error. The
+    removed-member tests now assert explicit failure and still verify that
+    healthy members' frozen content survives.
+
+    Live capture locks belong to a workspace/session pair; the process-wide
+    map is held only for lookup and expiry. Manifests are workspace-owned and
+    private ref keys also include the workspace, protecting linked worktrees.
+    Database-level deletion releases refs, manifests and owner metadata, while
+    stable lock inodes remain. Registration reaps old orphan captures, using
+    the recorded owner for tenant-scoped queries. A test runs launch and finish
+    in separate processes with different temporary AH_HOME directories.
+
+    Recorder publication has its own status-only conditional SQL update and
+    updates only lifecycle fields in the cache. It emits no synthetic event;
+    ordinary update_session no longer scans event history to suppress one.
+    A real SQLite trigger tests an intervening unrelated field write.
+
+*** Second Re-review Baseline Evidence
+    Base commit: =c0b8cd3b5=, whose production Rust source is =d657a60ea=.
+    New real-Git regression tests were added before the fixes and run with:
+    #+begin_src sh
+    AH_HOME=$(mktemp -d /tmp/ah-review-two.XXXXXX) just test-rust-package-focused ah-rest-server --lib '-E "test(session_git_rejects_repository_filter_execution) | test(session_git_terminal_requires_finalized_manifest)"'
+    #+end_src
+    Result: 2 tests run, 0 passed, 2 failed (exit 100).
+    =session_git_rejects_repository_filter_execution= observed the shell
+    marker and failed with "inspection executed agent-selected code".
+    =session_git_terminal_requires_finalized_manifest= failed with
+    "unfinished terminal capture must not report no changes".
+    Log: /tmp/ah-review-two-before.log. These are the two required negative
+    controls: the assertions fail with the fixes absent, not on setup errors.
+
+    The Nix development environment and Just recipe both evaluated successfully.
+    GitHub fetch again failed because HTTPS credentials are unavailable. Work
+    uses =fix/session-diff-review-two= from the local reviewed task branch,
+    preserving all three task commits; cached origin/agents remains 65cd9e60a.
+    Both pinned submodules initialized successfully. No push was performed.
+
+    Three additional tests in =tests/complete_rest_m11_session_files.rs= exercise
+    the HTTP files/diff handlers and terminal settlement. They are integration
+    targets and need explicit CI wiring; the real-Git boundary tests in the
+    =session_git= library module run in the existing library-only CI selection.
+
+*** Second Re-review Additional Negative Controls
+    The cleanup normalization test failed before the fix with "retained ref
+    leaked": cleanup must use the workspace spelling recorded at capture,
+    because canonicalization APIs differ on Windows. Log:
+    /tmp/ah-review-two-ref-mutant.log (1 run, 1 failed).
+
+    A combined focused run passed 28 of 29 tests, with the new nested workspace
+    metadata regression failing as intended before its fix. Reserved
+    =.ah/session-git= directories must be excluded at every repository depth.
+    Log: /tmp/ah-review-two-green.log.
+
+*** Owned-root Recorder Test Runner
+    This COW environment has uid 65534 on =/= and =/var=, which the existing
+    socket ownership validator rejects. The following runner creates an owned
+    root in a private user/mount namespace without changing host ownership or
+    weakening the validator. Only the test binary runs inside it; the normal
+    Just recipe still builds and starts PostgreSQL as the invoking user.
+    Save this as =/tmp/ah-owned-root-runner.sh= and make it executable:
+    #+begin_src bash
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Mounts exist only in the child namespace. The parent cleanup sees ordinary,
+    # empty mountpoint directories, never the bound host filesystems.
+    ah_test_root=$(mktemp -d /var/tmp/ah-owned-root.XXXXXX)
+    trap 'rm -rf -- "$ah_test_root"' EXIT
+    unshare --user --map-root-user --mount --propagation private \
+      bash -euo pipefail -c '
+        task_root=$1
+        task_cwd=$2
+        shift 2
+        for entry in bin dev etc home lib lib64 nix proc run sbin sys tmp usr; do
+          if [[ -d /$entry ]]; then
+            mkdir -p "$task_root/$entry"
+            mount --rbind "/$entry" "$task_root/$entry"
+          fi
+        done
+        mkdir -p "$task_root/var/tmp"
+        if [[ ${TMPDIR:-} == /var/tmp/* && -d $TMPDIR ]]; then
+          mkdir -p "$task_root$TMPDIR"
+          mount --rbind "$TMPDIR" "$task_root$TMPDIR"
+        fi
+        chroot "$task_root" "$BASH" -euo pipefail -c '\''cd "$1"; shift; exec "$@"'\'' bash "$task_cwd" "$@"
+      ' bash "$ah_test_root" "$PWD" "$@"
+    #+end_src
+
+*** Second Re-review Focused Verification
+    The final implementation passed the following command: 29 tests run,
+    29 passed, 1405 skipped (exit 0). Log: /tmp/ah-review-two-final.log.
+    #+begin_src sh
+    AH_HOME=$(mktemp -d /tmp/ah-review-two-final.XXXXXX) just test-rust-package-focused ah-rest-server -p ah-local-db --lib --test complete_rest_m11_session_files '-E "test(session_git) | test(error::tests) | test(recorder_terminal_publication_preserves_intervening_fields) | test(legacy_terminal_event) | test(truncated_recorder_stream) | test(terminal_status_persistence_failure) | binary(complete_rest_m11_session_files)"'
+    #+end_src
+    The invocation ran inside =./scripts/nix-env.sh -c= after formatting the
+    changed capture module with the pinned rustfmt. No production code was
+    changed after this successful run before the implementation commit.
+
+    =just lint-specs= still fails on the two existing MD049 errors in
+    =specs/Glossary.md:464= (columns 27 and 32). The edited specifications pass
+    =prek run markdownlint-fix --files specs/CLI/session.md specs/REST-Service/API.md=
+    and =prek run cspell --files specs/CLI/session.md specs/REST-Service/API.md=.
+
+    The previously environment-blocked recorder teardown regression now passes
+    with the owned-root runner above, without changing its assertions or the
+    socket security validator: 1 run, 1 passed, 1433 skipped (exit 0).
+    Log: /tmp/ah-review-two-recorder.log.
+    #+begin_src sh
+    AH_HOME=$(mktemp -d /tmp/ah-review-two-recorder.XXXXXX) CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER=/tmp/ah-owned-root-runner.sh just test-rust-package-focused ah-rest-server -p ah-local-db --lib --test complete_rest_m11_session_files '-E "test(rest_executor_publishes_terminal_status_before_prompt_subscriber_teardown)"'
+    #+end_src
+
+    Explicit Clippy passed (exit 0); =NIX_BUILD_TOP= was removed because the
+    repository's Clippy hook otherwise reports success without checking code.
+    Log: /tmp/ah-review-two-clippy.log.
+    #+begin_src sh
+    AH_HOME=$(mktemp -d /tmp/ah-review-two-clippy.XXXXXX) ./scripts/nix-env.sh -c 'env -u NIX_BUILD_TOP CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 cargo clippy --locked -p ah-local-db -p ah-rest-server --lib --tests --no-deps -- -D warnings'
+    #+end_src

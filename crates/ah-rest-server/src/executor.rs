@@ -6978,17 +6978,16 @@ async fn publish_terminal_recorder_status(
         return Ok(());
     }
 
-    let mut session = session;
-    session.session.status = status.clone();
-    session.session.ended_at = Some(chrono::Utc::now());
-    session_store.update_session(session_id, &session).await?;
+    session_store
+        .publish_recorder_terminal_status(session_id, status.clone())
+        .await?;
 
     let refreshed = session_store
         .get_session(session_id)
         .await?
         .ok_or_else(|| anyhow::anyhow!("terminal session {session_id} disappeared after update"))?;
     anyhow::ensure!(
-        refreshed.session.status == status,
+        refreshed.session.status.is_terminal(),
         "terminal session {session_id} remained {:?} after publishing {status:?}",
         refreshed.session.status
     );
@@ -14241,6 +14240,43 @@ mod tests {
             "failed durable publication must not be acknowledged"
         );
         assert_eq!(persisted.session.status, SessionStatus::Running);
+        result_log.complete();
+        Ok(())
+    }
+
+    /// Real SQLite trigger places a concurrent field change at the UPDATE
+    /// boundary. A whole-record write overwrites it; a status-only write cannot.
+    #[tokio::test]
+    async fn recorder_terminal_publication_preserves_intervening_fields() -> anyhow::Result<()> {
+        let mut log = ExecutorFailureLog::new("recorder-status-only-update");
+        let mut result_log = ExecutorResultLog::new(&log);
+        let db = Arc::new(Database::open_in_memory().await?);
+        let concrete = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let session_id = concrete.create_session(&make_request()).await?.pop().unwrap();
+        sqlx::query("CREATE TRIGGER concurrent_session_field BEFORE UPDATE OF status ON sessions WHEN NEW.status = 'completed' BEGIN UPDATE sessions SET log_path = 'intervening-writer.ahr' WHERE id = NEW.id; END")
+            .execute(db.pool()).await?;
+        let store: Arc<dyn SessionStore> = concrete;
+        publish_terminal_recorder_status(&store, &session_id, SessionStatus::Completed).await?;
+        let log_path: String = sqlx::query_scalar("SELECT log_path FROM sessions WHERE id = ?")
+            .bind(&session_id)
+            .fetch_one(db.pool())
+            .await?;
+        writeln!(log.file, "persisted log_path: {log_path}")?;
+        assert_eq!(log_path, "intervening-writer.ahr");
+        let owner = ah_local_db::SessionStore::tenant_id_for_session(db.pool(), &session_id)
+            .await?
+            .unwrap();
+        let tenant = ah_local_db::TenantContext::new(ah_local_db::TenantId::new(owner)?);
+        assert!(
+            !ah_local_db::SessionStore::new(db.pool(), &tenant)
+                .publish_terminal_status(&session_id, "failed", &chrono::Utc::now().to_rfc3339())
+                .await?
+        );
+        publish_terminal_recorder_status(&store, &session_id, SessionStatus::Failed).await?;
+        assert_eq!(
+            store.get_session(&session_id).await?.unwrap().session.status,
+            SessionStatus::Completed
+        );
         result_log.complete();
         Ok(())
     }

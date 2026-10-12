@@ -651,9 +651,25 @@ server unified diffs; split and HTML renderers remain planned UI work.
 
 For local Git fallback inspection, each session records its working-tree baseline
 at launch and freezes its endpoint before terminal status publication. Repositories
-created during the session contribute all their files as additions. An unavailable
-repository is omitted with a server warning; it does not prevent inspection of the
-other repositories. Live responses may reuse a capture for up to two seconds.
+created during the session contribute all their files as additions. A terminal
+session without a finalized manifest returns an explicit inspection error. An
+unavailable repository is reported as "capture failed at end" with its path; inspection never substitutes the launch tree for a failed end capture.
+Live responses may reuse a capture for up to two seconds, with capture locks scoped
+to the workspace and session.
+
+Inspection runs outside the agent sandbox and must never execute repository-selected
+clean or process filters. It hashes ordinary worktree bytes without filters and
+reads Git attributes as data. LFS-tracked content is represented by its SHA-256 OID
+and size in a native LFS pointer; full LFS content is never written to Git's object
+database. Existing valid LFS pointers are preserved. Index flags and split indexes
+must not hide worktree changes, and inspection must not modify the user's index.
+
+Git manifests live in the workspace's `.ah/session-git/` directory, independently
+of `AH_HOME`, and are excluded from capture. Session deletion removes the manifest,
+ownership metadata and private Git refs. Empty lock files keep stable lock inodes.
+Orphaned captures older than an hour are reaped when the workspace next registers
+a session. Tenant-scoped database absence is used only for captures owned by that
+tenant; unowned captures require a database with unscoped visibility.
 
 Concurrent in-place sessions share attribution: both include changes made during
 their overlapping interval, regardless of which session wrote them. A session

@@ -1826,6 +1826,19 @@ impl SessionStore {
             ));
         }
         tx.commit().await?;
+        if let Some(workspace) = record.workspace_path.as_deref() {
+            let workspace = std::path::Path::new(workspace);
+            if let Err(error) =
+                crate::session_git_state::register_owner(workspace, &record.id, &self.tenant)
+            {
+                tracing::warn!(%error, "could not register Git inspection owner");
+            }
+            if let Err(error) =
+                crate::session_git_state::reap(&self.pool, workspace, &self.tenant).await
+            {
+                tracing::warn!(%error, "could not reap orphaned Git inspection state");
+            }
+        }
         Ok(())
     }
 
@@ -1926,6 +1939,38 @@ impl SessionStore {
             starting_point_artifact_identity: row.try_get("starting_point_artifact_identity")?,
             starting_point_fallback_reason: row.try_get("starting_point_fallback_reason")?,
         })
+    }
+
+    /// Publish a terminal outcome without overwriting other session fields or
+    /// an outcome already published by another lifecycle owner.
+    pub async fn publish_terminal_status(
+        &self,
+        session_id: &str,
+        status: &str,
+        ended_at: &str,
+    ) -> crate::Result<bool> {
+        if !matches!(
+            status,
+            "completed" | "failed" | "cancelled" | "stopped" | "finished" | "reclaimed"
+        ) {
+            return Err(crate::Error::generic(
+                "terminal publication requires terminal status",
+            ));
+        }
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET status = ?, ended_at = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? AND status NOT IN ('completed', 'failed', 'cancelled', 'stopped', 'finished', 'reclaimed')",
+        );
+        let result = sqlx::query(&sql)
+            .bind(status)
+            .bind(ended_at)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn update_status(
@@ -2078,6 +2123,7 @@ impl SessionStore {
     ///
     /// Only deletes the session if it belongs to the current tenant.
     pub async fn delete(&self, session_id: &str) -> crate::Result<()> {
+        let removed = self.get(session_id).await?;
         let mut tx = self.begin_operation().await?;
         let sql = portable_conn(
             tx.as_mut(),
@@ -2089,6 +2135,12 @@ impl SessionStore {
             .execute(tx.as_mut())
             .await?;
         tx.commit().await?;
+        if let Some(record) = removed {
+            if let Some(workspace) = record.workspace_path {
+                crate::session_git_state::remove(std::path::Path::new(&workspace), session_id)
+                    .map_err(|error| crate::Error::Generic(error.to_string()))?;
+            }
+        }
         Ok(())
     }
 

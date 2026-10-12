@@ -573,3 +573,158 @@ async fn test_session_files_include_member_commits_without_prior_session_changes
     server.stop().await;
     Ok(())
 }
+
+/// Real REST, SQLite and Git; emulate a crash/reaper terminal row by removing
+/// finalization from its otherwise valid manifest. No lifecycle adapter is mocked.
+#[tokio::test]
+async fn test_terminal_session_without_end_snapshot_returns_error() -> anyhow::Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut log = TestLog::new("terminal-missing-end");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    run_git(&workspace, &["init", "-q"])?;
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client.create_task(&sample_task_request(&workspace, "missing end")).await?;
+    let session = &task.session_ids[0];
+    let http = reqwest::Client::new();
+    http.post(format!(
+        "{}/api/v1/sessions/{session}/stop",
+        server.base_url
+    ))
+    .send()
+    .await?
+    .error_for_status()?;
+    let filename = format!("{:x}.json", Sha256::digest(session.as_bytes()));
+    let shared = workspace.join(".ah/session-git").join(&filename);
+    let manifest = if shared.exists() {
+        shared
+    } else {
+        ah_core::user_home::ah_base_config_dir()
+            .unwrap()
+            .join("session-git")
+            .join(filename)
+    };
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    saved["finalized"] = false.into();
+    for repo in saved["repositories"].as_array_mut().unwrap() {
+        repo["end"] = serde_json::Value::Null;
+    }
+    fs::write(manifest, serde_json::to_vec(&saved)?)?;
+    for endpoint in ["files", "diff"] {
+        let response = http
+            .get(format!(
+                "{}/api/v1/sessions/{session}/{endpoint}",
+                server.base_url
+            ))
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        log.record(format!("{endpoint}: {status} {body}"));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("ending snapshot"), "{body}");
+    }
+    server.stop().await;
+    Ok(())
+}
+
+/// Agent-selected shell commands must stay inert across live HTTP inspection
+/// and terminal settlement. The marker would be created by either Git filter.
+#[tokio::test]
+async fn test_session_inspection_never_executes_repository_filters() -> anyhow::Result<()> {
+    let mut log = TestLog::new("repository-filter-security");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    run_git(&workspace, &["init", "-q"])?;
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client.create_task(&sample_task_request(&workspace, "unsafe filter")).await?;
+    let session = &task.session_ids[0];
+    run_git(
+        &workspace,
+        &["config", "filter.attack.clean", "touch executed-clean; cat"],
+    )?;
+    run_git(
+        &workspace,
+        &[
+            "config",
+            "filter.process.process",
+            "touch executed-process; exit 1",
+        ],
+    )?;
+    fs::write(
+        workspace.join(".gitattributes"),
+        "*.clean filter=attack\n*.process filter=process\n",
+    )?;
+    fs::write(workspace.join("file.clean"), "clean bytes\n")?;
+    fs::write(workspace.join("file.process"), "process bytes\n")?;
+    let http = reqwest::Client::new();
+    for endpoint in ["files", "diff"] {
+        let response = http
+            .get(format!(
+                "{}/api/v1/sessions/{session}/{endpoint}",
+                server.base_url
+            ))
+            .send()
+            .await?;
+        log.record(format!("{endpoint}: {}", response.status()));
+        response.error_for_status()?;
+    }
+    http.post(format!(
+        "{}/api/v1/sessions/{session}/stop",
+        server.base_url
+    ))
+    .send()
+    .await?
+    .error_for_status()?;
+    assert!(!workspace.join("executed-clean").exists());
+    assert!(!workspace.join("executed-process").exists());
+    server.stop().await;
+    Ok(())
+}
+
+/// The API must name an omitted repository, even though its end capture cannot
+/// be recovered after settlement. Uses real Git deletion and terminal capture.
+#[tokio::test]
+async fn test_session_files_report_repository_capture_failure() -> anyhow::Result<()> {
+    let mut log = TestLog::new("repository-capture-failure");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    let member = workspace.join("removed");
+    fs::create_dir_all(&member)?;
+    run_git(&member, &["init", "-q"])?;
+    let server = create_m11_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client
+        .create_task(&sample_task_request(&workspace, "removed repository"))
+        .await?;
+    let session = &task.session_ids[0];
+    fs::remove_dir_all(member)?;
+    let http = reqwest::Client::new();
+    http.post(format!(
+        "{}/api/v1/sessions/{session}/stop",
+        server.base_url
+    ))
+    .send()
+    .await?
+    .error_for_status()?;
+    for endpoint in ["files", "diff"] {
+        let response = http
+            .get(format!(
+                "{}/api/v1/sessions/{session}/{endpoint}",
+                server.base_url
+            ))
+            .send()
+            .await?;
+        let status = response.status();
+        let body = response.text().await?;
+        log.record(format!("{endpoint}: {status} {body}"));
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(body.contains("removed: capture failed at end"), "{body}");
+    }
+    server.stop().await;
+    Ok(())
+}

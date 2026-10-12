@@ -6261,9 +6261,12 @@ fn git_worktree_session_diff(session: &Session) -> ServerResult<GitWorktreeDiff>
         .ok_or_else(|| ServerError::NotFound(format!(
             "session '{}' has no recorded Git launch baseline; its changes cannot be reconstructed from the current HEAD", session.id
         )))?;
-    let captured = inspection
-        .diff(&workspace, session.status.is_terminal())
-        .map_err(|error| ServerError::Internal(error.to_string()))?;
+    let captured = inspection.diff(&workspace, session.status.is_terminal()).map_err(|error| {
+        match error.downcast_ref::<crate::session_git::IncompleteInspection>() {
+            Some(reason) => ServerError::SessionInspectionIncomplete(reason.to_string()),
+            None => ServerError::Internal(error.to_string()),
+        }
+    })?;
     Ok(GitWorktreeDiff {
         inspection,
         base_snapshot: git_worktree_reference(&format!("{}:start", session.id)),

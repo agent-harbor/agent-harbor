@@ -606,6 +606,15 @@ pub trait SessionStore: Send + Sync {
             .await?
             .filter(|session| session_matches_tenant(&session.session, org_id, allow_unscoped)))
     }
+    /// The recorder has already persisted its event. Publish only lifecycle
+    /// fields, conditionally, without synthesizing a second event.
+    async fn publish_recorder_terminal_status(
+        &self,
+        _session_id: &str,
+        _status: SessionStatus,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("store does not support conditional recorder publication")
+    }
     async fn update_session(
         &self,
         session_id: &str,
@@ -1144,6 +1153,36 @@ impl SessionStore for InMemorySessionStore {
         Ok(sessions.get(session_id).cloned())
     }
 
+    async fn publish_recorder_terminal_status(
+        &self,
+        session_id: &str,
+        status: SessionStatus,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            status.is_terminal(),
+            "recorder publication requires terminal status"
+        );
+        let snapshot = self
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("unknown session {session_id}"))?;
+        if !snapshot.session.status.is_terminal() {
+            let mut terminal = snapshot.session;
+            terminal.status = status.clone();
+            crate::session_git::record_session(&terminal).await;
+        }
+        let mut sessions = self.sessions.write().await;
+        let session = sessions
+            .get_mut(session_id)
+            .ok_or_else(|| anyhow::anyhow!("unknown session {session_id}"))?;
+        if !session.session.status.is_terminal() {
+            session.session.status = status;
+            session.session.ended_at = Some(Utc::now());
+            session.touch();
+        }
+        Ok(())
+    }
+
     async fn update_session(
         &self,
         session_id: &str,
@@ -1178,7 +1217,12 @@ impl SessionStore for InMemorySessionStore {
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()> {
         {
             let mut sessions = self.sessions.write().await;
-            sessions.remove(session_id);
+            if let Some(removed) = sessions.remove(session_id) {
+                crate::session_git::remove(
+                    std::path::Path::new(&removed.session.workspace.mount_path),
+                    session_id,
+                )?;
+            }
         }
         self.broadcasters.write().await.remove(session_id);
         self.parent_registry.write().await.retain(|child_id, parent_ids| {
@@ -3250,6 +3294,45 @@ impl SessionStore for DatabaseSessionStore {
             })
     }
 
+    async fn publish_recorder_terminal_status(
+        &self,
+        session_id: &str,
+        status: SessionStatus,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            status.is_terminal(),
+            "recorder publication requires terminal status"
+        );
+        let snapshot = self
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("unknown session {session_id}"))?;
+        if snapshot.session.status.is_terminal() {
+            return Ok(());
+        }
+        let tenant = self.tenant_context_for_session_record(session_id, Some(&snapshot)).await?;
+        let mut terminal = snapshot.session;
+        terminal.status = status.clone();
+        crate::session_git::record_session(&terminal).await;
+        let ended_at = Utc::now();
+        let changed = self
+            .db_session_store(&tenant)
+            .publish_terminal_status(
+                session_id,
+                &Self::session_status_to_string(status.clone()),
+                &ended_at.to_rfc3339(),
+            )
+            .await?;
+        if changed {
+            if let Some(cached) = self.sessions.write().await.get_mut(session_id) {
+                cached.session.status = status;
+                cached.session.ended_at = Some(ended_at);
+                cached.touch();
+            }
+        }
+        Ok(())
+    }
+
     async fn update_session(
         &self,
         session_id: &str,
@@ -3363,24 +3446,15 @@ impl SessionStore for DatabaseSessionStore {
             session_store.update(&record).await?;
         }
 
-        // Recorder publication has already persisted its terminal event. Use
-        // the same lifecycle hooks without synthesizing a duplicate event.
         if previous_status
             .as_ref()
             .is_some_and(|previous| previous != &session.session.status)
         {
-            let events = self.get_session_events(session_id).await?;
-            let last_status = events.iter().rev().find_map(|event| match event {
-                SessionEvent::Status(event) => Some(&event.status),
-                _ => None,
-            });
-            if last_status != Some(&session.session.status) {
-                let evt = SessionEvent::status(
-                    session.session.status.clone(),
-                    Utc::now().timestamp_millis() as u64,
-                );
-                self.push_event(session_id, evt).await?;
-            }
+            let evt = SessionEvent::status(
+                session.session.status.clone(),
+                Utc::now().timestamp_millis() as u64,
+            );
+            self.push_event(session_id, evt).await?;
         }
 
         Ok(())
@@ -3408,7 +3482,12 @@ impl SessionStore for DatabaseSessionStore {
             .await?;
         let session_store = self.db_session_store(&tenant);
         session_store.delete(session_id).await?;
-        crate::session_git::remove(session_id)?;
+        if let Some(removed) = removed_session {
+            crate::session_git::remove(
+                std::path::Path::new(&removed.session.workspace.mount_path),
+                session_id,
+            )?;
+        }
         Ok(())
     }
 

@@ -45,6 +45,7 @@ pub mod schema;
 pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
+pub mod session_git_state;
 pub mod session_obligations;
 pub mod session_parentage;
 pub mod session_suggestions;

@@ -3346,6 +3346,14 @@ Endpoints for querying a workspace's semantic index (hybrid BM25 + vector search
 
 > **Status: Implemented through M11 for snapshot-backed session diffs and file browsing, with durable terminal executor capture.** The session-scoped multi-file diff endpoint `GET /api/v1/sessions/{id}/diff` is implemented on AgentHarborFS snapshot anchors for Task Details. M11 adds session file listing, modified-file metadata, ranged raw file content, and per-path diff chunks. The file browsing endpoints read from the session's selected/head snapshot by default, or an explicit `snapshotId` query when supplied; they do not read from an unrelated host workspace. VM/devcontainer sessions whose workspace is executor-resident are pulled while live and are captured into the bounded server-owned bundle specified above before terminal teardown, so these same surfaces and their `ah session` CLI clients remain available after route removal and server restart. Workspace tree browsing endpoints remain planned.
 
+For local Git fallback, an incomplete terminal capture must not be reported as a
+successful empty diff. Files and diff requests return HTTP 500 with problem type
+`https://docs.example.com/errors/session-inspection-incomplete` when the ending
+manifest is not finalized or a repository capture failed. The public detail names
+the missing ending snapshot or reports `repository <path>: capture failed at end`;
+Git stderr remains in server diagnostics. Capture and retention rules are specified
+in [Session CLI](../CLI/session.md#ah-session-filesfilediff).
+
 Endpoints for TaskDetails page file browsing and diff viewing:
 
 - `GET /api/v1/sessions/{id}/files` → List all files modified during the session.
