@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 import { isTerminalStatus } from '@agent-harbor/sse-client';
-import type { SessionEvent } from '../../../api.js';
+import type { SessionEvent, SessionAgentQuestionEvent } from '../../../api.js';
 import type { ActivityTimelineVM } from '../../../viewmodel/activity-timeline-vm.js';
 
 /**
@@ -68,7 +68,7 @@ export class AgentQuestionLifecycle {
     this.undatedSequence = 0;
   }
 
-  apply(timeline: ActivityTimelineVM): boolean {
+  private reconcile() {
     const events = [...this.events.values()].sort((a, b) => {
       const left = a.order;
       const right = b.order;
@@ -77,14 +77,14 @@ export class AgentQuestionLifecycle {
       if (right === null) return 1;
       return left < right ? -1 : 1;
     });
-    const pending = new Set<string>();
+    const pending = new Map<string, SessionAgentQuestionEvent>();
     const resolved = new Set<string>();
     const confirmed = new Set<string>();
     for (const { event } of events) {
       if (event.type === 'agent_question') {
-        pending.add(event.request);
+        pending.set(event.request, event);
       } else {
-        for (const request of pending) {
+        for (const request of pending.keys()) {
           resolved.add(request);
           if (event.type === 'session_resumed' && event.deliverer === 'human')
             confirmed.add(request);
@@ -92,6 +92,15 @@ export class AgentQuestionLifecycle {
         pending.clear();
       }
     }
+    return { pending, resolved, confirmed };
+  }
+
+  pendingQuestions(): SessionAgentQuestionEvent[] {
+    return [...this.reconcile().pending.values()];
+  }
+
+  apply(timeline: ActivityTimelineVM): boolean {
+    const { resolved, confirmed } = this.reconcile();
     let changed = false;
     for (const card of timeline.cards) {
       if (card.type !== 'agent-question') continue;

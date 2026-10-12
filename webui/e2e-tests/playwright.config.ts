@@ -188,8 +188,7 @@ export default defineConfig({
         // stopped on an unanswered blocking question surfaces in the
         // Input-Required inbox blocked bucket, answerable from there). Both
         // specs are ENV-GATED on AH_E2E_WEBUI_LIVE=1 (they need the SSR app +
-        // mock control API); the load-bearing coverage is the Vitest store
-        // tests in webui/app/src/test/__tests__/agent-question-m6-*.test.ts.
+        // mock control API). The WebUI E2E CI job explicitly sets the flag.
         '**/agent-question-m6-inline-card.spec.ts',
         '**/agent-question-m6-inbox-on-stop.spec.ts',
         '**/session-analytics-m5-navigation.spec.ts',

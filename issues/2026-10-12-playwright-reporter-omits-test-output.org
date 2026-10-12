@@ -1,0 +1,35 @@
+#+TITLE: Playwright minimal reporter creates logs without test output or errors
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ a8b573186
+  :area: webui/e2e-tests/reporters/minimal-reporter.ts
+  :END:
+
+* Observed
+
+  During the agent-question inbox regression run, the reporter advertised
+  test-results/logs/2026-10-12T13-30-53-166Z-1.log as the failure log. It
+  contained only TEST_START, file/line metadata, LOG_FILE, and TEST_END.
+  The failed assertion and browser output were absent. The Playwright trace
+  and error-context.md did contain the assertion: the modal said
+  "CloseNo input required" instead of "Blocked-on-question task".
+
+  onStdOut, onStdErr, and onTestEnd call the test's _logToFile callback when
+  present, but onTestBegin never installs it. This predates the all-skipped
+  run check added in the same reporter during this fix session.
+
+* Expected
+
+  AGENTS.md, "Test writing guidelines": "Each test MUST create a unique log
+  file capturing its full output." WebUI-Testing-Architecture.md does not
+  currently specify the reporter's file format. The advertised failure log
+  should contain the failure and captured output, not only its metadata.
+
+* Suggested fix
+
+  Install the per-test logging callback and exercise it with a real Playwright
+  subprocess fixture that emits stdout/stderr and fails with a unique marker.
+  Assert that the advertised log contains those markers and the failure.
