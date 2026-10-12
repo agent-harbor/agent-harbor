@@ -185,19 +185,106 @@ fn build_no_record_command_from_args_at(
         .map(|(index, arg)| recorder_utf8_argument(arg, &format!("argument {index}")))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
-    // Insert --no-record right after the subcommand path.
-    // env_args[0..subcommand_words] is the subcommand (e.g., "claude", or
-    // "session" "new"), so the flag goes at `subcommand_words` — clamped,
-    // because an argv shorter than its own subcommand path can only mean the
-    // caller's argv is not the one this command was parsed from.
-    let at = subcommand_words.clamp(1, env_args.len());
-    if env_args.is_empty() {
-        env_args.push("--no-record".to_string());
-    } else {
-        env_args.insert(at, "--no-record".to_string());
-    }
+    // Insert --no-record right after the subcommand path, located by walking
+    // the argv the way clap parsed it rather than by position: any top-level
+    // flag before the subcommand (`--config <path>`, `--log-dir <dir>`, …)
+    // shifts the subcommand right, and a position-based insertion lands
+    // between such a flag and its value, which clap then rejects
+    // (`error: unexpected argument '--no-record' found`).
+    //
+    // The fallback — the subcommand path as the leading words, clamped —
+    // only applies to an argv this command was not parsed from (e.g. a
+    // unit test's synthetic argv), where there is nothing better to go on.
+    let at = subcommand_path_end(&<crate::Cli as clap::CommandFactory>::command(), &env_args, subcommand_words)
+        .unwrap_or_else(|| subcommand_words.clamp(1, env_args.len().max(1)));
+    let at = at.min(env_args.len());
+    env_args.insert(at, "--no-record".to_string());
 
     Ok((program, env_args))
+}
+
+/// The index in `args` (an argv without its `argv[0]`) just past the first
+/// `depth` subcommand words, as `command` would parse them.
+///
+/// Options before and between the subcommand words are skipped together with
+/// their values: `--opt=value` is one token, `--opt value` is two when `--opt`
+/// takes a value, and a short cluster (`-abc`, `-ovalue`, `-o value`) consumes
+/// the next token only when its last character is a value-taking short option.
+/// Which options take values is read from `command` itself, so a newly added
+/// global flag cannot make this stale.
+///
+/// Returns `None` when the argv does not contain that subcommand path — a
+/// token that is neither an option nor a known subcommand, a `--` separator,
+/// or an argv that ends first.
+///
+/// An option declared with a variable number of values (`num_args = 1..`) is
+/// treated as consuming only its minimum, which matches the comma-delimited
+/// spelling such options are documented with (`--experimental-features a,b`).
+fn subcommand_path_end(command: &clap::Command, args: &[String], depth: usize) -> Option<usize> {
+    if depth == 0 {
+        return None;
+    }
+    // `build` propagates global arguments into every subcommand, so a global
+    // given between subcommand words is recognised at the level it appears.
+    let mut command = command.clone();
+    command.build();
+    let mut current = &command;
+    let mut consumed_words = 0;
+    let mut index = 0;
+    while index < args.len() {
+        let token = args[index].as_str();
+        index += 1;
+        if token == "--" {
+            return None;
+        }
+        if let Some(long) = token.strip_prefix("--") {
+            if !long.contains('=') {
+                let argument = current.get_arguments().find(|argument| {
+                    argument.get_long() == Some(long)
+                        || argument
+                            .get_all_aliases()
+                            .is_some_and(|aliases| aliases.contains(&long))
+                });
+                index += argument.map_or(0, separate_values_taken);
+            }
+            continue;
+        }
+        if let Some(cluster) = token.strip_prefix('-').filter(|cluster| !cluster.is_empty()) {
+            for (offset, short) in cluster.char_indices() {
+                let Some(argument) = current.get_arguments().find(|argument| {
+                    argument.get_short() == Some(short)
+                        || argument
+                            .get_all_short_aliases()
+                            .is_some_and(|aliases| aliases.contains(&short))
+                }) else {
+                    break;
+                };
+                if argument.get_action().takes_values() {
+                    // `-ovalue` carries its value inline; `-o value` does not.
+                    if offset + short.len_utf8() == cluster.len() {
+                        index += separate_values_taken(argument);
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        current = current.find_subcommand(token)?;
+        consumed_words += 1;
+        if consumed_words == depth {
+            return Some(index);
+        }
+    }
+    None
+}
+
+/// How many following argv tokens a long or short option written without an
+/// inline `=value` consumes.
+fn separate_values_taken(argument: &clap::Arg) -> usize {
+    if !argument.get_action().takes_values() {
+        return 0;
+    }
+    argument.get_num_args().map_or(1, |range| range.min_values())
 }
 
 fn recorder_utf8_argument(value: OsString, description: &str) -> anyhow::Result<String> {
@@ -2648,6 +2735,73 @@ mod tests {
         )
         .expect("clamped");
         assert_eq!(args, vec!["claude".to_string(), "--no-record".to_string()]);
+    }
+
+    /// Rebuild the recorder's `--no-record` re-exec argv for `argv` (with its
+    /// `argv[0]`), and prove clap accepts the result as the real `ah` would.
+    fn rebuilt_no_record_argv(argv: &[&str], subcommand_words: usize) -> Vec<String> {
+        let (_program, args) = build_no_record_command_from_args_at(
+            argv.iter().map(OsString::from).collect(),
+            Some(OsString::from("/tmp/ah")),
+            subcommand_words,
+        )
+        .expect("rebuild the no-record argv");
+        let reparsed = std::iter::once("ah".to_string()).chain(args.iter().cloned());
+        if let Err(error) = <crate::Cli as clap::Parser>::try_parse_from(reparsed) {
+            panic!("clap must accept the rebuilt argv {args:?}: {error}");
+        }
+        args
+    }
+
+    /// `--no-record` lands after the subcommand token itself, whatever
+    /// top-level flags precede it.
+    ///
+    /// The recorder used to insert it at position 1 on the assumption that
+    /// `argv[1]` is the subcommand, so any global flag before the subcommand —
+    /// `--config <path>`, and `--log-dir <dir>`, which
+    /// `ah-lib/guides/Driving-The-AH-CLI.md` tells agent callers to put there —
+    /// separated a flag from its value and the recorded child died with
+    /// `error: unexpected argument '--no-record' found`. On a `--detach` launch
+    /// that failure was visible only in the detached run's log.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    fn test_the_no_record_reexec_lands_after_the_subcommand_behind_global_flags() {
+        let tail = ["--branch", "ws-a1", "--non-interactive", "--prompt-file", "p.md"];
+        let cases: &[(&[&str], &[&str])] = &[
+            (&[], &["codex", "--no-record"]),
+            (&["--config", "/tmp/empty.toml"], &["--config", "/tmp/empty.toml", "codex", "--no-record"]),
+            (&["--log-dir", "/tmp/x"], &["--log-dir", "/tmp/x", "codex", "--no-record"]),
+            (&["--log-dir=/tmp/x"], &["--log-dir=/tmp/x", "codex", "--no-record"]),
+            (
+                &["--config", "/tmp/empty.toml", "--log-dir", "/tmp/x", "--json"],
+                &["--config", "/tmp/empty.toml", "--log-dir", "/tmp/x", "--json", "codex", "--no-record"],
+            ),
+            // A flag value spelled like the subcommand must not be mistaken
+            // for it.
+            (&["--log-dir", "codex"], &["--log-dir", "codex", "codex", "--no-record"]),
+        ];
+        for (globals, expected_head) in cases {
+            let argv: Vec<&str> =
+                std::iter::once("ah").chain(globals.iter().copied()).chain(["codex"]).chain(tail).collect();
+            let expected: Vec<String> =
+                expected_head.iter().chain(tail.iter()).map(|arg| arg.to_string()).collect();
+            assert_eq!(rebuilt_no_record_argv(&argv, 1), expected, "for {argv:?}");
+        }
+
+        // A two-word subcommand behind a global flag, with a propagated global
+        // between its words.
+        assert_eq!(
+            rebuilt_no_record_argv(
+                &["ah", "--log-dir", "/tmp/x", "session", "--json", "new", "--non-interactive"],
+                2,
+            ),
+            ["--log-dir", "/tmp/x", "session", "--json", "new", "--no-record", "--non-interactive"]
+                .map(String::from)
+                .to_vec(),
+        );
     }
     #[cfg(unix)]
     use std::process::Stdio;
