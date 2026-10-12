@@ -6742,6 +6742,11 @@ impl AgentStartArgs {
         if let Some(token) = Self::json_string_at(credentials, &["claudeAiOauth", "accessToken"]) {
             return Some(AgentCredentialInfo::oauth_subscription(token));
         }
+        // An `ah credentials mint` setup-token account (CM1): the token is a
+        // subscription OAuth token carried under its environment-variable name.
+        if let Some(token) = Self::claude_setup_token(credentials) {
+            return Some(AgentCredentialInfo::oauth_subscription(token));
+        }
 
         let token = Self::json_string_at(credentials, &["api_key"])
             .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
@@ -7068,6 +7073,56 @@ impl AgentStartArgs {
             "openrouter" => Some(ProxyProviderKind::OpenRouter),
             _ => None,
         }
+    }
+
+    /// The `CLAUDE_CODE_OAUTH_TOKEN` of a setup-token account payload
+    /// (`ah_credentials::setup_token_credential_json`), if this is one.
+    fn claude_setup_token(credentials: &serde_json::Value) -> Option<String> {
+        Self::json_string_at(
+            credentials,
+            &[ah_credentials::login_driver::CLAUDE_SETUP_TOKEN_ENV],
+        )
+    }
+
+    /// Write a stored Gemini OAuth account (the `{"oauth_creds.json": …,
+    /// "google_accounts.json": …, "settings.json": …}` map that `ah credentials
+    /// add/import/mint gemini` capture) back out as the files the Gemini CLI
+    /// reads from `$HOME/.gemini/`. Returns whether anything was projected.
+    ///
+    /// The generic projection target for Gemini (`.credentials/gemini.json`) is
+    /// not a path the Gemini CLI reads, so without this an OAuth account was
+    /// stored but never usable at launch. `settings.json` is only written when
+    /// the home has none, so per-home settings (e.g. onboarding skips) survive.
+    async fn project_gemini_oauth_files(
+        agent_home: &Path,
+        credentials: &serde_json::Value,
+    ) -> anyhow::Result<bool> {
+        let Some(map) = credentials.as_object() else {
+            return Ok(false);
+        };
+        if !map.get("oauth_creds.json").is_some_and(serde_json::Value::is_object) {
+            return Ok(false);
+        }
+        let gemini_dir = agent_home.join(".gemini");
+        tokio::fs::create_dir_all(&gemini_dir)
+            .await
+            .with_context(|| format!("Failed to create {}", gemini_dir.display()))?;
+        for file_name in ["oauth_creds.json", "google_accounts.json", "settings.json"] {
+            let Some(content) = map.get(file_name) else {
+                continue;
+            };
+            let target = gemini_dir.join(file_name);
+            if file_name == "settings.json" && target.exists() {
+                continue;
+            }
+            let json = serde_json::to_string_pretty(content)
+                .context("Failed to serialize Gemini credential file")?;
+            tokio::fs::write(&target, json)
+                .await
+                .with_context(|| format!("Failed to write {}", target.display()))?;
+            Self::set_owner_read_write_permissions(&target).await?;
+        }
+        Ok(true)
     }
 
     fn json_string_at(credentials: &serde_json::Value, path: &[&str]) -> Option<String> {
@@ -8117,7 +8172,22 @@ impl AgentStartArgs {
 
                             // Disable default credential copying since we've already set them up
                             config = config.copy_credentials(false);
-                            if account.agent == AgentSoftware::Claude {
+                            let claude_setup_token = (account.agent == AgentSoftware::Claude)
+                                .then(|| Self::claude_setup_token(&projection.credentials))
+                                .flatten();
+                            if let Some(token) = claude_setup_token {
+                                // A minted setup-token account authenticates through
+                                // the environment. An ambient ANTHROPIC_API_KEY takes
+                                // precedence over the setup-token in Claude Code, so it
+                                // is blanked: the pinned account must win. The
+                                // projected-credentials-file variable is NOT set — the
+                                // file holds no OAuth JSON, and on macOS that variable
+                                // would make the agent fall back to the Keychain login.
+                                for (name, value) in ah_credentials::setup_token_projection(&token)
+                                {
+                                    config = config.env(name, value.unwrap_or_default());
+                                }
+                            } else if account.agent == AgentSoftware::Claude {
                                 config = config.env(
                                     CLAUDE_PROJECTED_CREDENTIAL_PATH_ENV,
                                     credential_path.to_string_lossy().to_string(),
@@ -9530,9 +9600,19 @@ impl AgentStartArgs {
                 }
                 _ => material.credentials.clone(),
             }
+        } else if account.agent == AgentSoftware::Claude
+            && Self::claude_setup_token(&material.credentials).is_some()
+        {
+            // A setup-token is delivered as `CLAUDE_CODE_OAUTH_TOKEN` in the
+            // launch environment, not as `.claude/.credentials.json` (whose
+            // OAuth shape it does not have); never write the bare token there.
+            serde_json::json!({})
         } else {
             material.credentials.clone()
         };
+        if account.agent == AgentSoftware::Gemini {
+            Self::project_gemini_oauth_files(agent_home, &material.credentials).await?;
+        }
 
         match material.origin {
             StoredAccountCredentialOrigin::AgentHome(path)
@@ -15241,6 +15321,84 @@ mod tests {
         assert_eq!(disabled["llm_request_capture"], false);
         assert_eq!(disabled["snapshot_indicators"], false);
         assert_eq!(disabled["event_fusion"], "session-files-only");
+    }
+
+    /// A `ah credentials mint --provider claude` account stores the setup-token
+    /// under its env-var name; launch must recognize it as a subscription token
+    /// (proxy path) and as a setup-token (env projection path).
+    #[test]
+    fn minted_claude_setup_token_account_is_a_subscription_credential() {
+        let log = create_test_log("minted-setup-token-proxy");
+        let _failure = FailureLog(log.clone());
+        let credentials = serde_json::json!({
+            "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-minted",
+            "token_kind": "setup-token",
+            "expires_at": "2027-10-12T00:00:00Z",
+        });
+        let (provider_kind, credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
+            AgentSoftware::Claude,
+            &credentials,
+        )
+        .expect("setup-token account should yield a proxy credential");
+        assert_eq!(provider_kind, ProxyProviderKind::Anthropic);
+        assert_eq!(credential.token, "sk-ant-oat01-minted");
+        assert_eq!(credential.auth_mode, AgentAuthMode::OAuthSubscription);
+        assert_eq!(
+            AgentStartArgs::claude_setup_token(&credentials).as_deref(),
+            Some("sk-ant-oat01-minted")
+        );
+        assert!(
+            AgentStartArgs::claude_setup_token(
+                &serde_json::json!({"claudeAiOauth": {"accessToken": "a"}})
+            )
+            .is_none()
+        );
+    }
+
+    /// A stored Gemini OAuth account is written back out as the files the
+    /// Gemini CLI reads, and an existing per-home settings.json survives.
+    #[tokio::test]
+    async fn gemini_oauth_account_projects_cli_files() {
+        let log = create_test_log("gemini-oauth-projection");
+        let _failure = FailureLog(log.clone());
+        let home = tempfile::tempdir().expect("agent home");
+        let credentials = serde_json::json!({
+            "oauth_creds.json": {"refresh_token": "1//r", "access_token": "ya29.a"},
+            "google_accounts.json": {"active": "me@example.com"},
+            "settings.json": {"selectedAuthType": "oauth-personal"},
+        });
+        let gemini_dir = home.path().join(".gemini");
+        std::fs::create_dir_all(&gemini_dir).expect("mkdir");
+        std::fs::write(gemini_dir.join("settings.json"), r#"{"keep":"me"}"#).expect("settings");
+
+        assert!(
+            AgentStartArgs::project_gemini_oauth_files(home.path(), &credentials)
+                .await
+                .expect("project")
+        );
+        let read = |name: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(gemini_dir.join(name)).expect("read"))
+                .expect("json")
+        };
+        assert_eq!(read("oauth_creds.json")["refresh_token"], "1//r");
+        assert_eq!(read("google_accounts.json")["active"], "me@example.com");
+        assert_eq!(
+            read("settings.json")["keep"],
+            "me",
+            "existing settings kept"
+        );
+
+        // An API-key account is not an OAuth file map: nothing is projected.
+        let other = tempfile::tempdir().expect("other home");
+        assert!(
+            !AgentStartArgs::project_gemini_oauth_files(
+                other.path(),
+                &serde_json::json!({"GEMINI_API_KEY": "k"})
+            )
+            .await
+            .expect("no-op")
+        );
+        assert!(!other.path().join(".gemini").exists());
     }
 
     #[test]
