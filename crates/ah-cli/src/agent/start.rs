@@ -3245,40 +3245,40 @@ impl AgentStartArgs {
         // `WorkspacePrepared` event) is handed to it. Ownership is not: this
         // process removes the clone.
         hand_prepared_workspace_to_rerun(&workspace);
+        // Held until this process exits: a second termination signal while the
+        // leftovers are stopped or the clone is removed must not kill it
+        // halfway (which would leave the clone held, or half removed).
+        let hold = crate::branch_context::hold_termination_signals();
         let rerun = self
-            .rerun_in_bound_view(&branch_id, exec_path, source_path, delegated_scope)
+            .rerun_in_bound_view(&branch_id, exec_path, source_path, delegated_scope, &hold)
             .await;
         // This process prepared the clone, so it removes it, however the re-run
         // ended — a launch that could not start must not leave a dataset behind.
         // The re-run has returned only once nothing is left running in the
         // view, so the clone is no longer held by it.
         let cleanup = cleanup_prepared_workspace(&workspace).await;
-        let status = match (rerun, cleanup) {
-            (Ok(status), Err(cleanup_error)) => {
-                // The agent's status is the launch's status: a clone that could
-                // not be destroyed is a separate problem, reported as one. Its
-                // ZFS intent was moved to `terminating` before the delete was
-                // attempted, which is the resource reaper's authority to retry.
-                tracing::warn!(
-                    error = %format!("{cleanup_error:#}"),
-                    clone = %workspace.exec_path.display(),
-                    "the launch's workspace could not be removed; left to the resource reaper"
+        let ended = launch_status_after_workspace_cleanup(rerun, cleanup)?;
+        if let Some(cleanup_error) = &ended.unremoved_workspace {
+            // The clone's ZFS intent was moved to `terminating` before the
+            // delete was attempted, which is the resource reaper's authority
+            // to retry it.
+            tracing::warn!(
+                error = %cleanup_error,
+                clone = %workspace.exec_path.display(),
+                "the launch's workspace could not be removed; left to the resource reaper"
+            );
+            // The user's report of the problem, not log noise: the
+            // "CLI user interface output" escape hatch of
+            // `specs/Logging-Guidelines.md`.
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!(
+                    "warning: the workspace this launch prepared could not be removed and is \
+                     left to the resource reaper: {cleanup_error}"
                 );
-                // The user's report of the problem, not log noise: the
-                // "CLI user interface output" escape hatch of
-                // `specs/Logging-Guidelines.md`.
-                #[allow(clippy::disallowed_methods)]
-                {
-                    eprintln!(
-                        "warning: the workspace this launch prepared could not be removed and is \
-                         left to the resource reaper: {cleanup_error:#}"
-                    );
-                }
-                status
             }
-            (rerun, cleanup) => combine_agent_execution_and_workspace_cleanup(rerun, cleanup)?,
-        };
-        crate::branch_context::exit_like(status)
+        }
+        crate::branch_context::exit_like(ended.status)
     }
 
     /// Make sure this process runs inside `view`, re-running the launch inside
@@ -3317,8 +3317,9 @@ impl AgentStartArgs {
                 else {
                     unreachable!("a branch at its provider path is never reported outside");
                 };
+                let hold = crate::branch_context::hold_termination_signals();
                 let status = self
-                    .rerun_in_bound_view(branch_id, exec_path, source_path, delegated_scope)
+                    .rerun_in_bound_view(branch_id, exec_path, source_path, delegated_scope, &hold)
                     .await?;
                 crate::branch_context::exit_like(status)
             }
@@ -3355,6 +3356,7 @@ impl AgentStartArgs {
         exec_path: &Path,
         source_path: &Path,
         delegated_scope: Option<&Path>,
+        hold: &crate::branch_context::TerminationHold,
     ) -> anyhow::Result<std::process::ExitStatus> {
         #[cfg(target_os = "linux")]
         if let Some(root) = delegated_scope {
@@ -3366,7 +3368,8 @@ impl AgentStartArgs {
             ensure_agent_live_directories(executor.as_ref());
         }
         let args = rerun_arguments(std::env::args_os().skip(1).collect(), self.cwd.as_deref());
-        crate::branch_context::reexec_in_bound_view(branch_id, exec_path, source_path, args).await
+        crate::branch_context::reexec_in_bound_view(branch_id, exec_path, source_path, args, hold)
+            .await
     }
 
     fn skips_host_workspace_prep_for_remote_sandbox(&self) -> bool {
@@ -13118,6 +13121,36 @@ async fn cleanup_prepared_workspace(workspace: &PreparedWorkspace) -> anyhow::Re
     Ok(())
 }
 
+/// How a launch that removed the workspace it prepared ends.
+#[derive(Debug)]
+struct LaunchEnd {
+    /// The status the launcher exits with: the agent's.
+    status: std::process::ExitStatus,
+    /// Why the workspace could not be removed, when it could not.
+    unremoved_workspace: Option<String>,
+}
+
+/// The agent's status is the launch's status, signal deaths included: a
+/// workspace that could not be removed after the agent ran is a separate
+/// problem, reported as one (and left to the resource reaper), not turned into
+/// the launcher's exit status. A re-run that never produced a status fails the
+/// launch as before.
+fn launch_status_after_workspace_cleanup(
+    rerun: anyhow::Result<std::process::ExitStatus>,
+    cleanup: anyhow::Result<()>,
+) -> anyhow::Result<LaunchEnd> {
+    match (rerun, cleanup) {
+        (Ok(status), Err(cleanup_error)) => Ok(LaunchEnd {
+            status,
+            unremoved_workspace: Some(format!("{cleanup_error:#}")),
+        }),
+        (rerun, cleanup) => Ok(LaunchEnd {
+            status: combine_agent_execution_and_workspace_cleanup(rerun, cleanup)?,
+            unremoved_workspace: None,
+        }),
+    }
+}
+
 fn combine_agent_execution_and_workspace_cleanup<T>(
     execution: anyhow::Result<T>,
     cleanup: anyhow::Result<()>,
@@ -14956,6 +14989,63 @@ mod tests {
         std::fs::write(
             &log,
             format!("combined_error={rendered}\ncleanup_only={cleanup_only:#}\n"),
+        )
+        .expect("write test log");
+    }
+
+    /// A launch that removed the clone it prepared exits with the agent's
+    /// status — an exit code verbatim, a signal death as that signal — even
+    /// when the clone could not be removed; the removal failure is handed
+    /// back for the user's warning instead. A re-run that produced no status
+    /// still fails the launch, with both failures visible.
+    #[cfg(unix)]
+    #[test]
+    fn a_launch_ends_with_the_agents_status_even_when_its_workspace_stays() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let log = create_test_log("launch-ends-with-agent-status-when-workspace-stays");
+        let _failure_log = FailureLog(log.clone());
+        let busy = || anyhow::anyhow!("cannot destroy 'pool/ws-ah_branch_x': dataset is busy");
+
+        let exited = launch_status_after_workspace_cleanup(
+            Ok(std::process::ExitStatus::from_raw(7 << 8)),
+            Err(busy()),
+        )
+        .expect("the agent's status survives a failed removal");
+        assert_eq!(exited.status.code(), Some(7));
+        assert!(
+            exited
+                .unremoved_workspace
+                .as_deref()
+                .is_some_and(|why| why.contains("dataset is busy")),
+            "{exited:?}"
+        );
+
+        let killed = launch_status_after_workspace_cleanup(
+            Ok(std::process::ExitStatus::from_raw(libc::SIGTERM)),
+            Err(busy()),
+        )
+        .expect("a signal death survives a failed removal");
+        assert_eq!(killed.status.signal(), Some(libc::SIGTERM));
+        assert!(killed.unremoved_workspace.is_some());
+
+        let clean = launch_status_after_workspace_cleanup(
+            Ok(std::process::ExitStatus::from_raw(0)),
+            Ok(()),
+        )
+        .expect("a clean launch");
+        assert!(clean.status.success() && clean.unremoved_workspace.is_none());
+
+        let failed = launch_status_after_workspace_cleanup(
+            Err(anyhow::anyhow!("the view could not be entered")),
+            Err(busy()),
+        )
+        .expect_err("a launch that produced no status fails");
+        let rendered = format!("{failed:#}");
+        assert!(rendered.contains("the view could not be entered") && rendered.contains("busy"));
+        std::fs::write(
+            &log,
+            format!("exited={exited:?}\nkilled={killed:?}\nfailed={rendered}\n"),
         )
         .expect("write test log");
     }

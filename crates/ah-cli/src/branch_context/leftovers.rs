@@ -7,200 +7,171 @@
 //! MCP server, a `git gc --auto` that detached itself all outlive it. Each of
 //! them lives in the view's mount namespace, and while any process does, the
 //! namespace — and the bind of the clone in it — stays alive. ZFS then refuses
-//! to destroy the clone ("dataset is busy"), so a finished session leaks the
-//! clone it prepared (`specs/Task-Resource-Management.md`: nothing a finished
-//! session owned may remain).
+//! to destroy the clone ("dataset is busy"), so a finished session would leak
+//! the clone it prepared. The rule this implements is
+//! `specs/Task-Resource-Management.md`, "Processes a session leaves behind".
 //!
-//! The launcher therefore makes itself a child subreaper before it starts the
-//! view ([`adopt_orphans`]), so that whatever the agent leaves behind is
-//! re-parented to it rather than to `init`, and once the agent has exited it
-//! stops every descendant still inside the view ([`stop_processes_left_in_view`]):
-//! `SIGTERM`, a grace period, then `SIGKILL`.
-//! See <https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html>.
+//! The mechanism is `ah_proc_contain::linux::process_tree`; this module only
+//! decides what belongs to the session — every descendant of the launcher in a
+//! mount namespace other than the launcher's own (the view's, or one nested
+//! below it) — and when:
+//!
+//! - [`SessionLeftovers::adopt`], before the view starts: the launcher becomes
+//!   a child subreaper, so whatever the agent leaves behind is re-parented to
+//!   it rather than to `init`, and starts reaping those orphans as they exit,
+//!   leaving alone the one child `sandbox-core` waits for
+//!   ([`SessionLeftovers::session_started`]);
+//! - [`SessionLeftovers::stop`], once the agent has exited: `SIGTERM` (with
+//!   `SIGCONT`), 5 s, `SIGKILL`, 5 s — cut short by a termination signal the
+//!   launcher receives meanwhile, which [`TerminationHold`] records instead of
+//!   dying of it.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// How long the leftovers get to exit after `SIGTERM`.
-pub(super) const TERM_GRACE: Duration = Duration::from_secs(5);
-/// How long the kernel gets to finish them after `SIGKILL`.
-pub(super) const KILL_GRACE: Duration = Duration::from_secs(5);
+use ah_proc_contain::linux::process_tree::{
+    self, DeferralWatch, Escalation, MountNamespace, OrphanReaper, ProcessTree, TerminationDeferral,
+};
 
-const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// The launcher's termination signals (`SIGHUP`, `SIGINT`, `SIGTERM`),
+/// recorded instead of acted on for as long as this lives — from before the
+/// agent starts until the launcher exits. While the agent runs, `sandbox-core`
+/// forwards them to it instead (its handler nests over this one); before and
+/// after, a signal only makes the teardown hurry, so the launcher cannot be
+/// killed halfway through stopping the agent's leftovers or removing the clone.
+pub struct TerminationHold(Option<TerminationDeferral>);
 
-/// Make processes orphaned below this one re-parent to it instead of `init`.
-///
-/// Must happen before the view is started: a process is re-parented when its
-/// parent dies, and one re-parented to `init` can no longer be told apart from
-/// anybody else's.
-pub(super) fn adopt_orphans() {
-    // SAFETY: prctl(2) with integer arguments only.
-    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
-        tracing::warn!(
-            error = %std::io::Error::last_os_error(),
-            "cannot become a child subreaper: processes the agent leaves behind in its branch \
-             view cannot be found and stopped"
-        );
+impl TerminationHold {
+    pub(super) fn install() -> Self {
+        match TerminationDeferral::install() {
+            Ok(deferral) => Self(Some(deferral)),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "cannot defer termination signals: one that arrives while the launcher \
+                     tears down its branch view kills it with the default action"
+                );
+                Self(None)
+            }
+        }
+    }
+
+    /// The first termination signal received while held (and not forwarded
+    /// to the agent), if any.
+    pub(super) fn requested(&self) -> Option<libc::c_int> {
+        self.0.as_ref().and_then(TerminationDeferral::requested)
+    }
+
+    fn watch(&self) -> Option<DeferralWatch> {
+        self.0.as_ref().map(TerminationDeferral::watch)
     }
 }
 
-/// Stop every descendant of this process that is still inside the view, and
-/// return the PIDs that outlived both grace periods (empty when none did).
-///
-/// "Inside" is "not in this process's mount namespace": everything the view
-/// started is in the view's namespace or in one nested below it, and it is
-/// exactly those namespaces that keep the clone busy. A descendant whose
-/// namespace cannot be read is counted as inside.
-///
-/// Dead processes are not reaped: a zombie holds no mounts, and this process
-/// exits right after the teardown, handing any zombies to `init`.
-pub(super) fn stop_processes_left_in_view(term_grace: Duration, kill_grace: Duration) -> Vec<i32> {
-    let own_namespace = mount_namespace("self");
-    let inside = || living_descendants_inside_view(std::process::id() as i32, &own_namespace);
-    if inside().is_empty() {
-        return Vec::new();
+/// Finding and stopping what one agent session leaves in its view.
+pub(super) struct SessionLeftovers {
+    /// The launcher's own mount namespace; `None` when it cannot be read, in
+    /// which case nothing can be told apart and nothing is stopped.
+    own_namespace: Option<MountNamespace>,
+    reaper: Option<OrphanReaper>,
+}
+
+impl SessionLeftovers {
+    /// Adopt the orphans of the session about to start, and reap them as they
+    /// exit. Must be called before the view is started.
+    pub(super) fn adopt() -> Self {
+        if let Err(error) = process_tree::become_subreaper() {
+            tracing::warn!(
+                %error,
+                "cannot become a child subreaper: processes the agent leaves behind in its \
+                 branch view cannot be found and stopped"
+            );
+        }
+        let own_namespace = match MountNamespace::of_this_process() {
+            Ok(namespace) => Some(namespace),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "cannot read this process's mount namespace: processes the agent leaves \
+                     behind in its branch view cannot be told apart and are not stopped"
+                );
+                None
+            }
+        };
+        let reaper = own_namespace.clone().and_then(|own| {
+            OrphanReaper::start(
+                process_tree::outside_mount_namespace(own),
+                process_tree::REAP_INTERVAL,
+            )
+            .map_err(|error| {
+                tracing::warn!(%error, "cannot start reaping the orphans the agent leaves behind");
+            })
+            .ok()
+        });
+        Self {
+            own_namespace,
+            reaper,
+        }
     }
-    for (signal, grace) in [(libc::SIGTERM, term_grace), (libc::SIGKILL, kill_grace)] {
-        if signal_until_gone(&inside, signal, grace) {
+
+    /// The view's first child, which `sandbox-core` waits for itself, is
+    /// running as `pid`; orphans are reaped from now on, never it.
+    pub(super) fn session_started(&self, pid: u32) {
+        if let Some(reaper) = &self.reaper {
+            reaper.own_child(pid);
+        }
+    }
+
+    /// Stop every descendant still inside the view, and return the PIDs that
+    /// outlived both grace periods (empty when none did). Runs on a blocking
+    /// thread: it can take both grace periods.
+    pub(super) async fn stop(self, hold: &TerminationHold) -> Vec<u32> {
+        let watch = hold.watch();
+        let Self {
+            own_namespace,
+            reaper,
+        } = self;
+        let Some(own) = own_namespace else {
             return Vec::new();
-        }
-    }
-    let remaining = inside();
-    tracing::warn!(
-        pids = ?remaining,
-        "processes the agent left in its branch view are still running after SIGKILL"
-    );
-    remaining
-}
-
-/// Send `signal` to every process `inside` reports — including ones that
-/// appear while waiting — until none is left or `grace` runs out. Whether none
-/// is left.
-fn signal_until_gone(inside: &dyn Fn() -> Vec<i32>, signal: libc::c_int, grace: Duration) -> bool {
-    let deadline = Instant::now() + grace;
-    let mut signalled = HashSet::new();
-    loop {
-        let left = inside();
-        if left.is_empty() {
-            return true;
-        }
-        for pid in left {
-            if signalled.insert(pid) {
-                tracing::debug!(pid, signal, "stopping a process left in the branch view");
-                // SAFETY: plain kill(2). `pid` was a living descendant of this
-                // process a moment ago.
-                unsafe { libc::kill(pid, signal) };
-            }
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
-}
-
-fn living_descendants_inside_view(root: i32, own_namespace: &Option<PathBuf>) -> Vec<i32> {
-    living_descendants(root, &process_table())
-        .into_iter()
-        .filter(|pid| {
-            own_namespace.is_none() || mount_namespace(&pid.to_string()) != *own_namespace
+        };
+        let stopped = tokio::task::spawn_blocking(move || {
+            let report = ProcessTree::of_this_process().stop(
+                &process_tree::outside_mount_namespace(own),
+                &escalation(),
+                &|| watch.as_ref().is_some_and(|watch| watch.requested().is_some()),
+            );
+            // Dropped here, on the blocking thread: it joins the reaper's.
+            drop(reaper);
+            report
         })
-        .collect()
-}
-
-/// `/proc/<pid>/ns/mnt` (`mnt:[<inode>]`), or `None` when it cannot be read.
-fn mount_namespace(pid: &str) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/ns/mnt")).ok()
-}
-
-/// What `/proc/<pid>/stat` says about one process.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ProcessEntry {
-    pid: i32,
-    parent: i32,
-    state: char,
-}
-
-fn process_table() -> Vec<ProcessEntry> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Vec::new();
-    };
-    entries
-        .filter_map(|entry| {
-            let pid = entry.ok()?.file_name().to_str()?.parse::<i32>().ok()?;
-            let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-            parse_stat(pid, &stat)
-        })
-        .collect()
-}
-
-/// Parse the state and parent PID out of `/proc/<pid>/stat`. The command name
-/// is in parentheses and may itself contain spaces and parentheses, so the
-/// fields are counted from the *last* `)`.
-fn parse_stat(pid: i32, stat: &[u8]) -> Option<ProcessEntry> {
-    let close = stat.iter().rposition(|&byte| byte == b')')?;
-    let rest = std::str::from_utf8(&stat[close + 1..]).ok()?;
-    let mut fields = rest.split_ascii_whitespace();
-    let state = fields.next()?.chars().next()?;
-    let parent = fields.next()?.parse().ok()?;
-    Some(ProcessEntry { pid, parent, state })
-}
-
-/// Every descendant of `root` in `table` that has not exited (zombies and dead
-/// tasks hold no mounts), in no particular order.
-fn living_descendants(root: i32, table: &[ProcessEntry]) -> Vec<i32> {
-    let mut children: HashMap<i32, Vec<&ProcessEntry>> = HashMap::new();
-    for entry in table {
-        children.entry(entry.parent).or_default().push(entry);
-    }
-    let mut living = Vec::new();
-    let mut pending = vec![root];
-    let mut seen = HashSet::from([root]);
-    while let Some(parent) = pending.pop() {
-        for child in children.get(&parent).into_iter().flatten() {
-            if !seen.insert(child.pid) {
-                continue;
+        .await;
+        let report = match stopped {
+            Ok(report) => report,
+            Err(error) => {
+                tracing::warn!(%error, "stopping the processes left in the branch view failed");
+                return Vec::new();
             }
-            if !matches!(child.state, 'Z' | 'X' | 'x') {
-                living.push(child.pid);
-            }
-            pending.push(child.pid);
+        };
+        if !report.terminated.is_empty() {
+            tracing::info!(
+                terminated = ?report.terminated,
+                killed = ?report.killed,
+                hurried = report.hurried,
+                "stopped the processes the agent left in its branch view"
+            );
         }
+        if !report.remaining.is_empty() {
+            tracing::warn!(
+                pids = ?report.remaining,
+                "processes the agent left in its branch view are still running after SIGKILL"
+            );
+        }
+        report.remaining
     }
-    living
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn entry(pid: i32, parent: i32, state: char) -> ProcessEntry {
-        ProcessEntry { pid, parent, state }
-    }
-
-    #[test]
-    fn stat_fields_are_counted_from_the_last_parenthesis() {
-        let stat = b"4242 (we ird) (name)) S 17 4242 4242 0 -1 4194304";
-        assert_eq!(parse_stat(4242, stat), Some(entry(4242, 17, 'S')));
-        assert_eq!(parse_stat(1, b"garbage"), None);
-    }
-
-    /// Grandchildren count, zombies do not (but their children still do), and
-    /// nothing outside the subtree is touched.
-    #[test]
-    fn living_descendants_cover_the_whole_subtree_and_skip_the_dead() {
-        let table = [
-            entry(10, 1, 'S'),
-            entry(11, 10, 'S'),
-            entry(12, 11, 'R'),
-            entry(13, 10, 'Z'),
-            entry(14, 13, 'S'),
-            entry(20, 1, 'S'),
-            entry(21, 20, 'S'),
-        ];
-        let mut found = living_descendants(10, &table);
-        found.sort_unstable();
-        assert_eq!(found, vec![11, 12, 14]);
+fn escalation() -> Escalation {
+    Escalation {
+        term_grace: Duration::from_secs(5),
+        kill_grace: Duration::from_secs(5),
+        poll_interval: Duration::from_millis(50),
     }
 }

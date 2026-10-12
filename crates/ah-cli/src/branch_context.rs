@@ -90,6 +90,28 @@ use anyhow::{Context, Result};
 #[cfg(target_os = "linux")]
 mod leftovers;
 
+#[cfg(target_os = "linux")]
+pub use leftovers::TerminationHold;
+
+/// See the Linux definition; elsewhere there is no branch view to tear down.
+#[cfg(not(target_os = "linux"))]
+pub struct TerminationHold;
+
+/// Hold this process's termination signals from now until it exits, so that a
+/// second `SIGTERM` or Ctrl-C cannot kill an agent launcher halfway through
+/// tearing down its branch view ([`reexec_in_bound_view`]). The caller keeps
+/// the hold alive until [`exit_like`].
+pub fn hold_termination_signals() -> TerminationHold {
+    #[cfg(target_os = "linux")]
+    {
+        TerminationHold::install()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        TerminationHold
+    }
+}
+
 /// `AH_BRANCH_ID` — the provider-agnostic branch id (spec).
 pub const ENV_BRANCH_ID: &str = "AH_BRANCH_ID";
 /// `AH_BRANCH_PATH` — where the branch working copy is visible (spec).
@@ -931,7 +953,8 @@ pub async fn run_in_branch(
             exec_path,
             source_path,
         } => {
-            let status = run_in_bound_view(ctx.branch_id, exec_path, source_path, argv).await?;
+            let status =
+                run_in_bound_view(ctx.branch_id, exec_path, source_path, argv, &mut |_| {}).await?;
             exit_like(status)
         }
     }
@@ -1024,13 +1047,21 @@ impl std::error::Error for SpawnFailure {
 /// The agent's session ends when the agent does: whatever it left running in
 /// the view (a backgrounded child, a detached helper) is stopped before this
 /// returns, because it would keep the view — and the clone bound in it — alive
-/// (see `leftovers`). `ah branch exec` does not do this; what a user command
+/// (see `leftovers`; `specs/Task-Resource-Management.md`, "Processes a session
+/// leaves behind"). `ah branch exec` does not do this; what a user command
 /// leaves running in a branch is the user's.
+///
+/// `hold` ([`hold_termination_signals`]) must already be in place: a
+/// termination signal that arrived before the view was started means the
+/// launch is not started at all and is reported as killed by that signal, and
+/// one that arrives after the agent exited cuts the leftovers' `SIGTERM` grace
+/// short instead of killing this process.
 pub async fn reexec_in_bound_view(
     branch_id: &str,
     exec_path: &Path,
     source_path: &Path,
     args: Vec<OsString>,
+    hold: &TerminationHold,
 ) -> Result<std::process::ExitStatus> {
     let mut argv: Vec<OsString> = vec![OsString::from("/proc/self/exe")];
     argv.extend(args);
@@ -1046,12 +1077,30 @@ pub async fn reexec_in_bound_view(
         )
     };
     #[cfg(target_os = "linux")]
-    leftovers::adopt_orphans();
-    let status = run_in_bound_view(branch_id, exec_path, source_path, &argv).await;
-    #[cfg(target_os = "linux")]
     {
-        let remaining =
-            leftovers::stop_processes_left_in_view(leftovers::TERM_GRACE, leftovers::KILL_GRACE);
+        if let Some(signal) = hold.requested() {
+            // The caller asked this process to terminate before the agent
+            // could be started: it is not started, and the launch ends as the
+            // agent would have, killed by that signal.
+            tracing::info!(
+                signal,
+                "termination requested before the branch view started"
+            );
+            return Ok(std::os::unix::process::ExitStatusExt::from_raw(signal));
+        }
+        let leftovers = leftovers::SessionLeftovers::adopt();
+        let status = run_in_bound_view(branch_id, exec_path, source_path, &argv, &mut |pid| {
+            leftovers.session_started(pid);
+            // `sandbox-core` forwards termination signals to the agent from
+            // now on. One that arrived between the check above and that point
+            // was only recorded: hand it over, so it is not lost.
+            if let Some(signal) = hold.requested() {
+                // SAFETY: kill(2) on our own unreaped child.
+                unsafe { libc::kill(pid as libc::pid_t, signal) };
+            }
+        })
+        .await;
+        let remaining = leftovers.stop(hold).await;
         if !remaining.is_empty() {
             // A user-facing report (`specs/Logging-Guidelines.md`, "CLI user
             // interface output"); `leftovers` has already logged it.
@@ -1063,8 +1112,13 @@ pub async fn reexec_in_bound_view(
                 );
             }
         }
+        status
     }
-    status
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = hold;
+        run_in_bound_view(branch_id, exec_path, source_path, &argv, &mut |_| {}).await
+    }
 }
 
 /// Run `argv` with the branch bound over its source, cwd `source_path`.
@@ -1091,6 +1145,7 @@ async fn run_in_bound_view(
     exec_path: &Path,
     source_path: &Path,
     argv: &[OsString],
+    started: &mut (dyn FnMut(u32) + Send),
 ) -> Result<std::process::ExitStatus> {
     use sandbox_core::namespaces::NamespaceConfig;
     use sandbox_core::{MountNamespaceScope, ProcessConfig, Sandbox};
@@ -1188,7 +1243,7 @@ async fn run_in_bound_view(
         .with_mount_namespace_scope(MountNamespaceScope::PathPreservingViewOnly)
         .with_launcher_lifecycle();
 
-    sandbox.exec_process_status().await.map_err(|error| {
+    sandbox.exec_process_status_observed(started).await.map_err(|error| {
         anyhow::anyhow!(
             "failed to run the command with the branch working copy {} bound over {}: {error}",
             exec_path.display(),
@@ -1203,6 +1258,7 @@ async fn run_in_bound_view(
     exec_path: &Path,
     source_path: &Path,
     _argv: &[OsString],
+    _started: &mut (dyn FnMut(u32) + Send),
 ) -> Result<std::process::ExitStatus> {
     // [`plan_branch_view`] never asks for a bound view off Linux, so reaching
     // here is a programming error rather than a user-facing limitation.

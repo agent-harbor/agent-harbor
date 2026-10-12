@@ -352,6 +352,40 @@ fn branch_exec_propagates_exit_status_and_signals() {
     );
 }
 
+/// `ah branch exec` stops nothing the command leaves running: the command is
+/// the user's, and so is its background process
+/// (`specs/Task-Resource-Management.md`, "Processes a session leaves behind" —
+/// unlike an agent launch, which stops what it left in its view; see
+/// `a_finished_launch_leaves_no_process_holding_the_branch_view`).
+#[test]
+fn branch_exec_leaves_the_commands_background_processes_running() {
+    let mut log = FailureLog::new(SUITE, "leaves-background-processes-running");
+    let repo = create_temp_git_repo();
+    let name = unique_name("background");
+    let (_json, guard) = create_git_branch(repo.path(), &name, &mut log);
+    let pid_file = repo.path().join("background.pid");
+    let script = format!(
+        "sleep 30 </dev/null >/dev/null 2>&1 & echo $! > '{}'",
+        pid_file.display()
+    );
+    let out = run_ah(&["branch", "exec", &guard.id, "--", "sh", "-c", &script]);
+    log.output("sh -c 'sleep 30 &'", &out);
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_of(&out));
+    let pid: i32 = std::fs::read_to_string(&pid_file)
+        .expect("the command wrote its background pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+    // SAFETY: signal 0 only checks that the process exists.
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    // SAFETY: clean up the process this test started.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert!(
+        alive,
+        "the command's background process was stopped with it"
+    );
+}
+
 /// The command is executed directly, so shell metacharacters in its arguments
 /// are literal text. Anything else would make `ah branch exec` unsafe to build
 /// commands with.
@@ -1651,6 +1685,102 @@ done
         host.get("view_holders").map(String::as_str),
         Some("none"),
         "no process still holds the clone's filesystem ({host:?})"
+    );
+    Ok(())
+}
+
+/// **A second termination signal while the launcher stops what the agent left
+/// behind hurries the stop; it does not abandon it.**
+///
+/// The launcher passes its termination signals on to the agent only while the
+/// agent runs. Afterwards they were back to their default action, so a second
+/// Ctrl-C or a supervisor's repeated `SIGTERM` during the leftovers' `SIGTERM`
+/// grace killed the launcher (status 143). The process it was stopping lived
+/// on, re-parented to `init`, holding the clone for good.
+///
+/// The leftover here traps `SIGTERM` and keeps running. The flag file it writes
+/// from its trap is the synchronization: once it exists, the agent has exited
+/// and the launcher is in the grace period. Only then is the second `SIGTERM`
+/// sent.
+///
+/// @tag ah-cli
+/// @tag integration
+#[test]
+fn a_second_sigterm_while_stopping_leftovers_does_not_abandon_them() -> anyhow::Result<()> {
+    require_unshare!();
+    let mut log = FailureLog::new(SUITE, "second-sigterm-while-stopping-leftovers");
+    let root = TempDir::new().expect("temp root");
+    let base = root.path().canonicalize().expect("canonical root");
+    let observed = base.join("observed.txt");
+    let agent = fake_agent(
+        &base,
+        &observed,
+        r#"trap 'exit 7' TERM
+sh -c 'trap "touch \"$BASE/leftover-termed\"" TERM
+echo $$ > "$BASE/leftover-pid.tmp" && mv "$BASE/leftover-pid.tmp" "$BASE/leftover-pid"
+while :; do sleep 0.1; done' &
+wait"#,
+    );
+    let out = staged_branch_launch(
+        &base,
+        &agent,
+        r#"
+cd "$ws/repo"
+launch_in_background "observe where you run" </dev/null
+pid=$!
+i=0
+while [ ! -e "$BASE/leftover-pid" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+leftover=$(cat "$BASE/leftover-pid" 2>/dev/null || echo none)
+kill -TERM "$pid"
+# The leftover's trap ran: the launcher has started stopping it.
+i=0
+while [ ! -e "$BASE/leftover-termed" ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done
+termed=no
+[ -e "$BASE/leftover-termed" ] && termed=yes
+kill -TERM "$pid" 2>/dev/null || true
+status=0
+wait "$pid" || status=$?
+running() {
+  state=$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' "/proc/$1/status" 2>/dev/null || true)
+  [ -n "$state" ] && [ "$state" != Z ] && [ "$state" != X ]
+}
+alive=no
+if [ "$leftover" != none ] && running "$leftover"; then alive=yes; kill -KILL "$leftover"; fi
+{
+  echo "leftover_pid=$leftover"
+  echo "leftover_termed=$termed"
+  echo "ah_status=$status"
+  echo "leftover_alive=$alive"
+} > "$AFTER"
+"#,
+    );
+    log.output(
+        "ah claude, SIGTERM, SIGTERM again while stopping leftovers",
+        &out,
+    );
+    let host = observations(&base.join("after.txt"));
+    assert!(
+        host.get("leftover_pid").is_some_and(|pid| pid != "none"),
+        "the agent never started ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("leftover_termed").map(String::as_str),
+        Some("yes"),
+        "the launcher started stopping the leftover ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("ah_status").map(String::as_str),
+        Some("7"),
+        "the second SIGTERM does not kill the launcher; it exits with the agent's status \
+         ({host:?}):\n{}",
+        stderr_of(&out)
+    );
+    assert_eq!(
+        host.get("leftover_alive").map(String::as_str),
+        Some("no"),
+        "the leftover is still stopped ({host:?})"
     );
     Ok(())
 }
