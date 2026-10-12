@@ -1,0 +1,150 @@
+#+TITLE: A sandboxed Codex signed in with ChatGPT is allowlisted for api.openai.com, a host it never calls
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ d848d4984 (code); behaviour measured with the installed ah 0.6.7
+  :area: crates/ah-cli/src/agent/start.rs (llm_endpoint_egress_hosts, ProxyProviderKind::default_for_agent, sandbox_agent_execution_context), specs/Sandboxing/Egress-Broker.md
+  :END:
+
+* Observed
+
+  =ah codex --non-interactive= with the default sandbox and no
+  =--allow-network= (detached session =c0620b18-6a92-4fce-989f-343a65e6acbc=,
+  2026-10-12 00:29 UTC) never reached the model. Every request Codex made went
+  to =chatgpt.com= and failed. From its =detached-run.log= (ANSI stripped):
+
+  #+begin_src text
+  ERROR codex_models_manager::manager: failed to refresh available models: Connection failed: error sending request
+  ERROR rmcp::transport::worker: worker quit with fatal: Transport channel closed, when Client(HttpRequest(HttpRequest("http/request failed: error sending request for url (https://chatgpt.com/backend-api/ps/mcp)")))
+  ERROR: Reconnecting... 5/5
+  warning: Falling back from WebSockets to HTTPS transport. workspace routing discovery failed
+  ERROR: workspace routing discovery failed
+  Error: Failed to execute agent in sandbox
+
+  Caused by:
+      Process execution failed: Child process exited with code 1
+  #+end_src
+
+  The log has 6 =error sending request for url (https://chatgpt.com/backend-api/ps/mcp)=
+  lines and 3 =workspace routing discovery failed= lines. Codex's banner reads
+  =provider: openai=, =sandbox: danger-full-access= (Agent Harbor's sandbox is
+  the only confinement).
+
+  Two comparisons, both from the session operator's log of the same day, same
+  host, same binary, not re-run for this filing:
+
+  - The same =ah codex= launch with =--allow-network yes= worked (session
+    =3623e397=, two commits in =runquota=).
+  - =ah claude= with the same default network setting worked.
+
+  The failure was reported only as Codex's reconnect spam and the headline
+  "Failed to execute agent in sandbox ... Child process exited with code 1".
+  The headline carries no egress note, so nothing told the caller that egress
+  had been restricted to one host and that the agent's traffic was going to a
+  different one.
+
+* Expected
+
+  =specs/Sandboxing/Egress-Broker.md= § "Base allowlist: the agent's own LLM
+  endpoint is always included (EG3)": "The deny-by-default egress firewall must
+  not break the very agent it protects", and the launcher "always seeds the base
+  egress allowlist ... with the agent's own LLM endpoint host". The same
+  section's Security considerations call it "the agent's OWN LLM endpoint (so a
+  sandboxed agent can function)".
+
+  For Codex signed in with a ChatGPT subscription, its own endpoint is
+  =chatgpt.com= (=/backend-api/codex/responses=, plus the =/backend-api/ps/mcp=
+  and workspace-routing calls seen above), not =api.openai.com=. Agent Harbor
+  knows this. =crates/ah-agents/src/codex.rs= detects the subscription auth
+  mode (=auth_mode_is_chatgpt_subscription=) and, on its no-WebSocket path,
+  configures a provider with =base_url = "https://chatgpt.com/backend-api/codex"=.
+  =crates/llm-api-proxy/src/subscription_mode.rs= documents the same routing
+  (=CHATGPT_BACKEND_API_URL=).
+
+  The spec itself is incomplete here. Its step 3 lists "=api.openai.com= for
+  Codex" as the default endpoint and says nothing about the auth mode. It should
+  say that the default depends on how the agent authenticates.
+
+  For the headline, the deleted issue
+  =2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress.md=
+  (closed by 35ed83a3c) quoted
+  =docs/contributors/how-to-drive-agent-harbor-agentically.md=: "If output was
+  literally accurate and you still drew a confident wrong conclusion from it,
+  that is a defect." For a restricted launch, which hosts were allowed is the
+  fact a reader needs. Not specified beyond that. Proposed: the headline names
+  the allowlist when the plan was restricted.
+
+* Evidence
+
+  Measured: the log lines above, from
+  =~/.local/share/agent-harbor/detached-runs/c0620b18-6a92-4fce-989f-343a65e6acbc/detached-run.log=.
+  The launch used the installed =ah 0.6.7=
+  (=/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7=). Its
+  engine (=libexec/agent-harbor/ah=) contains the strings
+  =EG3: base egress allowlist seeded= and
+  =this sandbox had no network egress= (=grep -a -c=, 1 each), so it has the EG3
+  planner and the egress-plan-based headline described below.
+
+  Inferred from code at d848d4984, not observed directly. The inner launcher's
+  logs do not leave the sandbox, so no =EG3:= line was recorded for this run.
+
+  1. A native =ah codex= launch reaches the planner as =AgentSoftware::Codex=.
+     With no =--llm-api= and no base-URL variable in =LLM_BASE_URL_ENV_NAMES=,
+     =llm_endpoint_egress_hosts= falls back to
+     =ProxyProviderKind::default_for_agent(Codex)= = =OpenAi=, whose =base_url()=
+     is =https://api.openai.com/v1=. The allowlist is therefore
+     =["api.openai.com"]=, and the in-netns resolver answers NXDOMAIN for
+     =chatgpt.com=. Neither the planner nor its inputs look at Codex's auth mode.
+  2. With =allow_network= false and a non-empty LLM host list,
+     =sandbox_egress_plan= returns =allow_internet: true= (a restricted uplink).
+     =sandbox_agent_execution_context= adds its note only when
+     =allow_internet= is false, so the headline is the bare "Failed to execute
+     agent in sandbox". That matches the observed output.
+  3. =ah claude= works under the same default because
+     =default_for_agent(Claude)= = =Anthropic= → =api.anthropic.com=, which is
+     the host Claude Code uses with either an API key or an OAuth login.
+
+  Not a regression of b84ce1c29 ("allowlist an ACP agent's own provider for
+  egress"). That commit added =egress_agent_software=, which maps an
+  =AgentSoftware::Acp= launch back to the agent behind the adapter. A native
+  Codex launch never had the =Acp= type, so the commit does not touch this
+  path. The defect is a sibling: the agent is identified correctly, and
+  =default_for_agent= still picks the API-key endpoint for a
+  subscription-authenticated agent. Inferred: this has been wrong since EG3
+  started seeding =api.openai.com= for Codex.
+
+  The cause is not the one recorded in
+  =issues/2026-09-26-sandboxed-reviewers-have-no-network-despite-allow-network-true.org=.
+  There, =--allow-network true= gave no egress at all. Here
+  =--allow-network yes= works, and the default restricted plan admits the
+  wrong host.
+
+* Suggested direction
+
+  - Make the EG3 default auth-aware. When the launch's Codex credentials are a
+    ChatGPT subscription (=auth_mode_is_chatgpt_subscription=), seed
+    =chatgpt.com= instead of =api.openai.com=, or as well as it. Codex also calls
+    =chatgpt.com/backend-api/ps/mcp=, so the whole host is needed, not only the
+    responses path. Admitting both hosts widens the allowlist by one
+    first-party OpenAI host. Choosing by auth mode keeps the allowlist minimal,
+    but it has to read the credentials before the sandbox is planned. Other
+    subscription-login agents (Gemini's Google login, Copilot) may have the same
+    problem and should be checked.
+  - Name the allowlist in the failure headline of a restricted launch
+    (=sandbox_agent_execution_context= has the plan), e.g. "egress was limited
+    to api.openai.com". The reader can then see that the agent's traffic went
+    elsewhere.
+  - Regression test next to =eg3_acp_launch_allowlists_the_adapters_own_provider=:
+    a Codex launch with ChatGPT-subscription credentials allowlists
+    =chatgpt.com=.
+  - Update the step-3 list in =specs/Sandboxing/Egress-Broker.md= to match.
+
+* Related
+
+  - =issues/2026-09-26-sandboxed-reviewers-have-no-network-despite-allow-network-true.org=:
+    a different sandbox-egress failure that looks the same from outside
+    (reconnect spam, no model).
+  - b84ce1c29: the ACP half of "the agent's own provider", fixed 2026-10-08.
+  - =issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org=
