@@ -95,7 +95,7 @@ impl ProfileCreateArgs {
         let profile_id = format!(
             "{}-{}",
             engine_dir_name(&browser),
-            &session_id[..8.min(session_id.len())]
+            crate::session_id_resolve::short_session_id(&session_id)
         );
         let profile_dir = format!("{}/{}/{}", base, session_id, engine_dir_name(&browser));
 
@@ -157,7 +157,7 @@ impl ProfileLoginArgs {
             format!(
                 "{}-{}",
                 engine_dir_name(&browser),
-                &session_id[..8.min(session_id.len())]
+                crate::session_id_resolve::short_session_id(&session_id)
             )
         });
 

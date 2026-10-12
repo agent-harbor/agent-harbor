@@ -363,6 +363,26 @@ pub async fn list_rest_target(target: &RestTarget) -> Vec<String> {
     }
 }
 
+/// Number of leading characters of a session id that name per-session
+/// runtime paths (socket directories, browser profiles) and that the WebUI
+/// prints as the short form.
+pub const SHORT_SESSION_ID_CHARS: usize = 8;
+
+/// The short form of `session_id`: its first [`SHORT_SESSION_ID_CHARS`]
+/// characters, or the whole id when it is shorter.
+///
+/// Counted in characters, not bytes, so an id with a multi-byte character in
+/// its head yields a prefix instead of panicking on a char boundary. For the
+/// ASCII ids Agent Harbor issues this equals the first eight bytes, so paths
+/// derived from it do not move.
+#[must_use]
+pub fn short_session_id(session_id: &str) -> &str {
+    match session_id.char_indices().nth(SHORT_SESSION_ID_CHARS) {
+        Some((end, _)) => &session_id[..end],
+        None => session_id,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,5 +646,15 @@ mod tests {
         std::fs::write(dir.path().join(".json"), "").expect("write");
         assert_eq!(stored_report_ids(dir.path()), vec![OTHER.to_string()]);
         assert!(stored_report_ids(&dir.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn the_short_form_counts_characters_and_never_splits_one() {
+        assert_eq!(short_session_id("22996810-4865-47c2"), "22996810");
+        assert_eq!(short_session_id("abc"), "abc");
+        assert_eq!(short_session_id(""), "");
+        // A byte slice at 8 would split `é` (bytes 7..9) and panic.
+        assert_eq!(short_session_id("abcdefgé-rest"), "abcdefgé");
+        assert_eq!(short_session_id("abcdefgé"), "abcdefgé");
     }
 }

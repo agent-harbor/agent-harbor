@@ -2495,7 +2495,7 @@ pub async fn run_session_view_follower(
 /// is `None`, pick the single socket, or the most-recently-modified one if
 /// several executions are present.
 pub fn discover_session_socket(session_id: &str, execution_id: Option<&str>) -> Result<PathBuf> {
-    let short = &session_id[..8.min(session_id.len())];
+    let short = crate::session_id_resolve::short_session_id(session_id);
     let runtime_base = std::env::var("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/tmp"));

@@ -679,7 +679,7 @@ impl SessionEntry {
         // Platform-specific runtime directories:
         // - Linux: $XDG_RUNTIME_DIR (typically /run/user/<uid>/)
         // - macOS: /tmp (short, cleared on reboot)
-        let short_session_id = &session_id[..8.min(session_id.len())];
+        let short_session_id = crate::session_id_resolve::short_session_id(&session_id);
         let session_socket_dir = if workspace_dir.is_some() {
             let runtime_base = get_runtime_dir();
             let dir = runtime_base.join("ah-sess").join(short_session_id);
