@@ -1064,8 +1064,8 @@ the session it belongs to from the environment its launch gave it.
 **Nothing starts it.** `specs/Agent-Notification-Channel.md` § Lifecycle assigns that to the
 session bootstrap and the same document's § "Implementation gap" still lists the hook as
 unshipped, so an agent that wants the channel runs this command itself, once, at session
-start — see [Driving-The-AH-CLI.md](../../ah-lib/guides/Driving-The-AH-CLI.md) § "Let the
-substrate tell you" for the shape of facility to run it under. A command that spawns work
+start — see [Notifications.md](../../ah-lib/skills/agentic-development/Notifications.md)
+§ "Run it under a stream-watching facility" for the shape of facility to run it under. A command that spawns work
 therefore advertises the channel **conditionally** (`if ah agent monitor is running, you
 will be notified when this finishes`): a caller with no reader attached must not be told to
 wait for a message that will never arrive.

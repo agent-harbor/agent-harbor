@@ -1,0 +1,78 @@
+#+TITLE: `session.slow` is detected only for `ah review`, so a launched session's silence does not mean healthy
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ 96f3e01d3 (code read; not measured at runtime)
+  :area: crates/ah-cli/src/review/run.rs (the only `ProgressChannel::note_slow` caller); crates/ah-cli/src/review/mod.rs (the only `--slow-threshold` flag); crates/ah-cli/src/session_progress.rs (`slow_threshold_for`); crates/ah-cli/src/detach.rs (`DetachedChildSettlement`, which publishes `session.finished` but never `session.slow`)
+  :END:
+
+* Observed
+
+  A session started by `ah session new` or a direct launcher (`ah claude`, …) —
+  detached or not, empty-start or with a prompt — never produces `session.slow`,
+  however long it runs; only an `ah review` run does. Its detached settlement
+  publishes `session.finished` when the session ends and nothing before that. An
+  empty-start session waits for its next prompt indefinitely, so a caller watching
+  it with `ah agent monitor` can see no event at all for the life of the
+  conversation, including after a failed turn
+  (`issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org`).
+
+* Expected
+
+  `specs/Agent-Notification-Channel.md` § "Delivery policy — what is admitted",
+  subsection "2. Progress from sessions this agent spawned", defines the kind for
+  sessions in general, detected by "elapsed wall time passing a per-command soft
+  threshold", and argues for it as general:
+
+  #+begin_quote
+  That modesty is what makes it general, and it is also why the speculative
+  categories above are unnecessary — a session blocked on an approval, wedged on a
+  network call, or waiting for a credential all present as "taking too long" […]
+  One cheap detector covers the whole class of things we cannot specifically
+  detect.
+  #+end_quote
+
+  and, later in the same section:
+
+  #+begin_quote
+  A session that is progressing normally produces **no** events. Silence means
+  healthy, and class 1 plus `session.slow` are what make that silence trustworthy
+  #+end_quote
+
+  With the detector present only for `ah review`, that silence is trustworthy for
+  review runs and for nothing else a caller launches.
+
+* Evidence
+
+  Read from the code at 96f3e01d3, not measured at runtime:
+
+  - The only producer of `session.slow` is the review run's event loop:
+    `crates/ah-cli/src/review/run.rs` calls
+    `channel.note_slow("review", &self.run_id, elapsed, slow_threshold)` once the
+    elapsed time passes the threshold. `git grep note_slow -- crates/ah-cli/src`
+    names no other caller.
+  - `--slow-threshold` is declared only on the review arguments
+    (`crates/ah-cli/src/review/mod.rs`).
+  - `crates/ah-cli/src/detach.rs` (`DetachedChildSettlement`) attaches a
+    `ProgressChannel` only to call `publish_finished` after the child exits.
+
+* Suggested direction
+
+  - Run the soft-threshold detector for every launching command, not only the
+    review loop — the natural home is the detached settlement, which already
+    holds the session's registration and the progress channel, plus the
+    foreground launch path. Cost: one timer per launched session.
+  - Define what "elapsed" means for a conversation started empty, which is idle by
+    design between prompts: measure from the last delivered prompt to the end of
+    its turn rather than from launch, or a long, healthy conversation trips the
+    threshold forever.
+  - Until then, the agent-facing documentation
+    (`ah-lib/skills/agentic-development/Notifications.md`) states the gap, so an
+    agent does not read a quiet monitor on a launched session as healthy.
+
+* Related
+
+  - `issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org`
+  - `specs/Agent-Notification-Channel.md` § "Implementation gap"

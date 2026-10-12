@@ -195,8 +195,12 @@ fn build_no_record_command_from_args_at(
     // The fallback — the subcommand path as the leading words, clamped —
     // only applies to an argv this command was not parsed from (e.g. a
     // unit test's synthetic argv), where there is nothing better to go on.
-    let at = subcommand_path_end(&<crate::Cli as clap::CommandFactory>::command(), &env_args, subcommand_words)
-        .unwrap_or_else(|| subcommand_words.clamp(1, env_args.len().max(1)));
+    let at = subcommand_path_end(
+        &<crate::Cli as clap::CommandFactory>::command(),
+        &env_args,
+        subcommand_words,
+    )
+    .unwrap_or_else(|| subcommand_words.clamp(1, env_args.len().max(1)));
     let at = at.min(env_args.len());
     env_args.insert(at, "--no-record".to_string());
 
@@ -241,9 +245,7 @@ fn subcommand_path_end(command: &clap::Command, args: &[String], depth: usize) -
             if !long.contains('=') {
                 let argument = current.get_arguments().find(|argument| {
                     argument.get_long() == Some(long)
-                        || argument
-                            .get_all_aliases()
-                            .is_some_and(|aliases| aliases.contains(&long))
+                        || argument.get_all_aliases().is_some_and(|aliases| aliases.contains(&long))
                 });
                 index += argument.map_or(0, separate_values_taken);
             }
@@ -2759,7 +2761,8 @@ mod tests {
     /// The recorder used to insert it at position 1 on the assumption that
     /// `argv[1]` is the subcommand, so any global flag before the subcommand —
     /// `--config <path>`, and `--log-dir <dir>`, which
-    /// `ah-lib/guides/Driving-The-AH-CLI.md` tells agent callers to put there —
+    /// `ah-lib/skills/agentic-development/Observing-Runs.md` tells agent
+    /// callers to put there —
     /// separated a flag from its value and the recorded child died with
     /// `error: unexpected argument '--no-record' found`. On a `--detach` launch
     /// that failure was visible only in the detached run's log.
@@ -2769,23 +2772,58 @@ mod tests {
     /// @tag unit
     #[test]
     fn test_the_no_record_reexec_lands_after_the_subcommand_behind_global_flags() {
-        let tail = ["--branch", "ws-a1", "--non-interactive", "--prompt-file", "p.md"];
+        let tail = [
+            "--branch",
+            "ws-a1",
+            "--non-interactive",
+            "--prompt-file",
+            "p.md",
+        ];
         let cases: &[(&[&str], &[&str])] = &[
             (&[], &["codex", "--no-record"]),
-            (&["--config", "/tmp/empty.toml"], &["--config", "/tmp/empty.toml", "codex", "--no-record"]),
-            (&["--log-dir", "/tmp/x"], &["--log-dir", "/tmp/x", "codex", "--no-record"]),
-            (&["--log-dir=/tmp/x"], &["--log-dir=/tmp/x", "codex", "--no-record"]),
             (
-                &["--config", "/tmp/empty.toml", "--log-dir", "/tmp/x", "--json"],
-                &["--config", "/tmp/empty.toml", "--log-dir", "/tmp/x", "--json", "codex", "--no-record"],
+                &["--config", "/tmp/empty.toml"],
+                &["--config", "/tmp/empty.toml", "codex", "--no-record"],
+            ),
+            (
+                &["--log-dir", "/tmp/x"],
+                &["--log-dir", "/tmp/x", "codex", "--no-record"],
+            ),
+            (
+                &["--log-dir=/tmp/x"],
+                &["--log-dir=/tmp/x", "codex", "--no-record"],
+            ),
+            (
+                &[
+                    "--config",
+                    "/tmp/empty.toml",
+                    "--log-dir",
+                    "/tmp/x",
+                    "--json",
+                ],
+                &[
+                    "--config",
+                    "/tmp/empty.toml",
+                    "--log-dir",
+                    "/tmp/x",
+                    "--json",
+                    "codex",
+                    "--no-record",
+                ],
             ),
             // A flag value spelled like the subcommand must not be mistaken
             // for it.
-            (&["--log-dir", "codex"], &["--log-dir", "codex", "codex", "--no-record"]),
+            (
+                &["--log-dir", "codex"],
+                &["--log-dir", "codex", "codex", "--no-record"],
+            ),
         ];
         for (globals, expected_head) in cases {
-            let argv: Vec<&str> =
-                std::iter::once("ah").chain(globals.iter().copied()).chain(["codex"]).chain(tail).collect();
+            let argv: Vec<&str> = std::iter::once("ah")
+                .chain(globals.iter().copied())
+                .chain(["codex"])
+                .chain(tail)
+                .collect();
             let expected: Vec<String> =
                 expected_head.iter().chain(tail.iter()).map(|arg| arg.to_string()).collect();
             assert_eq!(rebuilt_no_record_argv(&argv, 1), expected, "for {argv:?}");
@@ -2795,12 +2833,28 @@ mod tests {
         // between its words.
         assert_eq!(
             rebuilt_no_record_argv(
-                &["ah", "--log-dir", "/tmp/x", "session", "--json", "new", "--non-interactive"],
+                &[
+                    "ah",
+                    "--log-dir",
+                    "/tmp/x",
+                    "session",
+                    "--json",
+                    "new",
+                    "--non-interactive"
+                ],
                 2,
             ),
-            ["--log-dir", "/tmp/x", "session", "--json", "new", "--no-record", "--non-interactive"]
-                .map(String::from)
-                .to_vec(),
+            [
+                "--log-dir",
+                "/tmp/x",
+                "session",
+                "--json",
+                "new",
+                "--no-record",
+                "--non-interactive"
+            ]
+            .map(String::from)
+            .to_vec(),
         );
     }
     #[cfg(unix)]

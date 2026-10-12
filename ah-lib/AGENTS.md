@@ -46,6 +46,8 @@ These assets are consumed directly by AI agents working on software implementati
 - **Skills (`skills/`)**:
   - Operational instructions and tool-use guidelines for specific capabilities (e.g. `Desktop-Automation.md`, `Figma-Wireframing.md`).
   - Injected into agent configurations via `ah start --use-<skill>`.
+  - A skill whose subject needs more than one page keeps a single entry file (`skills/<Name>.md`, with the `name`/`description` front matter) that routes to topic pages in a sibling directory. Links stay inside `ah-lib/` so the skill works wherever ah-lib is shipped:
+    - `Agentic-Development-With-Agent-Harbor.md`: The only entry point for driving `ah` from an agent — the core loop, the rules that are expensive to break, and a topic map. Each topic (phase workflows, sessions, forking and fan-out, notifications, confirmed issues, observing runs, liveness and failure modes, remote executors, cleanup) has exactly one page under `skills/agentic-development/`.
 - **Guides (`guides/`)**:
   - Architectural, testing, and engineering methodology:
     - `Spec-Driven-Development.md`: Spec vs milestone separation, Karpathy wiki layout, glossary files, repository layout docs, and greppable milestone IDs.
@@ -54,7 +56,6 @@ These assets are consumed directly by AI agents working on software implementati
     - `Testing-Architecture.md`: Integration test architecture and mock policies.
     - `Recording-Issues.md`: Where a defect found while doing other work goes — search before filing, ground the expectation in a spec, do not duplicate a plan, and closing an issue is deleting its file.
     - `Configuring-Issue-Filing.md`: Making a workspace's issue-filing process persistent — the supported backends, inferring a proposal from workspace evidence, and writing a house guide pointed at by path. Cited by `ah agent issue new`'s unconfigured error.
-    - `Driving-The-AH-CLI.md`: Operating long-running `ah` commands from another agent's session — coordinates, progress signals vs mere liveness, provider/credential failure modes, resource reaping.
 - **Specifications (`specs/`)**:
   - Formal machine-parseable format specifications (e.g. `Milestones-Files.md`, `Feature-Catalog.md`).
 

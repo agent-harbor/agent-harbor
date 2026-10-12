@@ -5,7 +5,7 @@
   :status: open
   :recorded: 2026-10-12
   :observed_in: agent-harbor @ 65cd9e60a (spec and code); behaviour measured with the installed ah 0.6.7 (/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7)
-  :area: specs/CLI/direct-launchers.md (§ "Starting empty"); ah-lib/skills/Agentic-Development-With-Agent-Harbor.md (§ "Current gaps"); crates/ah-cli/src/common_agent_flags.rs (EmptyStart, empty_start_refusal, LaunchingCommand::agent_launcher_empty_start)
+  :area: specs/CLI/direct-launchers.md (§ "Starting empty"); ah-lib/skills/agentic-development/Sessions.md (§ "Launching a session"); crates/ah-cli/src/common_agent_flags.rs (EmptyStart, empty_start_refusal, LaunchingCommand::agent_launcher_empty_start)
   :END:
 
 * Observed
@@ -74,8 +74,9 @@
      injection route) — in progress on `fix/recorder-daemon-channel`.
   2. Make an empty start launch the native agent and deliver `ah session prompt`
      through the recorder. Keep `--acp` as an explicit choice.
-  3. Rewrite direct-launchers.md § "Starting empty" and the skill's
-     "Current gaps" accordingly, and drop the ACP-only refusal for agents
+  3. Rewrite direct-launchers.md § "Starting empty" and
+     `ah-lib/skills/agentic-development/Sessions.md` § "Launching a session"
+     accordingly, and drop the ACP-only refusal for agents
      without an ACP flavour.
 
   Model selection for explicit `--acp` launches is a separate defect (the bridge

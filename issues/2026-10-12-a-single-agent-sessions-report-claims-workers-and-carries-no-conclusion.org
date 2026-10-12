@@ -60,7 +60,8 @@
 
   `specs/CLI/session.md` § "ah session report": "The single advertised report
   for a finished run *or session*", and `--detail` "Include[s] each worker's
-  own account of what it did". `ah-lib/guides/Driving-The-AH-CLI.md` says
+  own account of what it did". `ah-lib/guides/Driving-The-AH-CLI.md` (now
+  `ah-lib/skills/agentic-development/Observing-Runs.md`) said
   "`ah session report <id>` is the whole retrieval interface for a run or a
   session". `specs/Agent-Notification-Channel.md` § "The final report" says the
   default output is "the verdict and the next action".

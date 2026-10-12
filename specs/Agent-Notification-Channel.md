@@ -578,8 +578,9 @@ to discover a path.
 > wired into dispatch and invoked only by tests. Until the hook exists, **an agent
 > must start its own monitor**, which is why every producer's advertisement is
 > phrased conditionally ("if `ah agent monitor` is running, you will be notified
-> when this finishes") rather than as a promise. `ah-lib/guides/Driving-The-AH-CLI.md`
-> carries the instruction. An earlier revision of that guide read the present tense
+> when this finishes") rather than as a promise.
+> [`ah-lib/skills/agentic-development/Notifications.md`](../ah-lib/skills/agentic-development/Notifications.md)
+> carries the instruction. An earlier revision of the agent-facing guide read the present tense
 > here as a statement of fact and told agents the bootstrap had already attached
 > one, so every agent that read it believed it was being notified when nothing was
 > listening.
@@ -763,7 +764,7 @@ conversation while the agent keeps working; other agents can read the stream
 directly or tail the same events from the inbox.
 
 The agent-facing guide
-([`ah-lib/guides/Driving-The-AH-CLI.md`](../ah-lib/guides/Driving-The-AH-CLI.md))
+([`ah-lib/skills/agentic-development/Notifications.md`](../ah-lib/skills/agentic-development/Notifications.md))
 documents this as the channel for **system messages from the Agent Harbor
 substrate**, explicitly including events from across the fleet of executors — the
 class of information an agent cannot obtain by looking at its own machine.

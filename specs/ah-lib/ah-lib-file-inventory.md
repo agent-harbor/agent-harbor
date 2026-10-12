@@ -79,19 +79,35 @@ The Manager Agent uses prompt fragments injected dynamically based on operationa
 
 Skills provide specialized procedural workflows and capability instructions that agents read on demand when tasked with domain-specific activities:
 
-| Skill File                                        | Capability Domain       | Trigger / Use Cases                                                                                                                                              |
-| :------------------------------------------------ | :---------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `skills/Accounting-Operations.md`                 | Financial & Accounting  | Invoicing, ledger reconciliation, margin calculation, and subscription billing operations.                                                                       |
-| `skills/Agentic-Development-With-Agent-Harbor.md` | Substrate Orchestration | Driving `ah` from outside; explains phase workflows (`ah research`, `ah spec`, `ah plan`, `ah implement`) vs raw session primitives (`ah branch`, `ah session`). |
-| `skills/Blind-Persona-Testing.md`                 | UX Verification         | Running unprimed user persona simulations to detect confusing workflows, broken UI states, and documentation gaps.                                               |
-| `skills/Commercialization-Research.md`            | Commercial Strategy     | Market sizing, competitor pricing tiers, willingness-to-pay surveys, and enterprise packaging analysis.                                                          |
-| `skills/Design-First-Product-Development.md`      | Product Design          | Visual-first iterative development; wireframing and prototyping before backend implementation.                                                                   |
-| `skills/Desktop-Automation.md`                    | OS & GUI Control        | Driving graphical interfaces, synthetic keyboard/mouse interaction, screen captures, and accessibility node inspection.                                          |
-| `skills/Figma-Wireframing.md`                     | Design Systems          | Inspecting Figma design files via MCP tools, extracting frame metadata, and validating UI fidelity.                                                              |
-| `skills/Logo-Design.md`                           | Graphic Design          | Vector logo creation, typography selection, palette harmonization, and SVG asset generation.                                                                     |
-| `skills/Marketing-Operations.md`                  | Marketing Campaigns     | Content calendar management, launch announcement drafting, and marketing funnel optimization.                                                                    |
-| `skills/Onboard-Project-VM.md`                    | Infrastructure          | Automated VM bootstrapping, dependency toolchain installation, and isolated build configuration.                                                                 |
-| `skills/Website-Prototyping.md`                   | Web Frontend            | Rapid static and interactive web page prototyping with HTML, Tailwind CSS, and lightweight scripts.                                                              |
+| Skill File                                        | Capability Domain       | Trigger / Use Cases                                                                                                                                                          |
+| :------------------------------------------------ | :---------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `skills/Accounting-Operations.md`                 | Financial & Accounting  | Invoicing, ledger reconciliation, margin calculation, and subscription billing operations.                                                                                   |
+| `skills/Agentic-Development-With-Agent-Harbor.md` | Substrate Orchestration | **Sole entry point** for driving `ah` from an agent: the core loop, the rules most costly to break, and a router to its single-topic pages in `skills/agentic-development/`. |
+| `skills/Blind-Persona-Testing.md`                 | UX Verification         | Running unprimed user persona simulations to detect confusing workflows, broken UI states, and documentation gaps.                                                           |
+| `skills/Commercialization-Research.md`            | Commercial Strategy     | Market sizing, competitor pricing tiers, willingness-to-pay surveys, and enterprise packaging analysis.                                                                      |
+| `skills/Design-First-Product-Development.md`      | Product Design          | Visual-first iterative development; wireframing and prototyping before backend implementation.                                                                               |
+| `skills/Desktop-Automation.md`                    | OS & GUI Control        | Driving graphical interfaces, synthetic keyboard/mouse interaction, screen captures, and accessibility node inspection.                                                      |
+| `skills/Figma-Wireframing.md`                     | Design Systems          | Inspecting Figma design files via MCP tools, extracting frame metadata, and validating UI fidelity.                                                                          |
+| `skills/Logo-Design.md`                           | Graphic Design          | Vector logo creation, typography selection, palette harmonization, and SVG asset generation.                                                                                 |
+| `skills/Marketing-Operations.md`                  | Marketing Campaigns     | Content calendar management, launch announcement drafting, and marketing funnel optimization.                                                                                |
+| `skills/Onboard-Project-VM.md`                    | Infrastructure          | Automated VM bootstrapping, dependency toolchain installation, and isolated build configuration.                                                                             |
+| `skills/Website-Prototyping.md`                   | Web Frontend            | Rapid static and interactive web page prototyping with HTML, Tailwind CSS, and lightweight scripts.                                                                          |
+
+### Topic pages of `Agentic-Development-With-Agent-Harbor.md` (`skills/agentic-development/`)
+
+Each topic of driving `ah` from an agent lives in exactly one page; the entry file links to them and repeats none of them. Links stay inside `ah-lib/`, so the skill works wherever ah-lib ships.
+
+| Page                            | Governs                                                                                                                         |
+| :------------------------------ | :------------------------------------------------------------------------------------------------------------------------------ |
+| `Phase-Workflows.md`            | `ah research` / `spec` / `plan` / `implement` versus raw sessions; artifacts, gates, `--loop` modes                             |
+| `Sessions.md`                   | Workspaces; launching a session (empty start, `--non-interactive`, `--detach`, `--role`, launcher choice); the driving commands |
+| `Forking-And-Fan-Out.md`        | Forking from outside (`ah session moment`/`branch`) and from inside (`ah agent command fork`); `ah session children`/`tree`     |
+| `Notifications.md`              | `ah agent monitor`: starting it, event kinds, end of stream, `--since`, trust, slow threshold, answers after compaction         |
+| `Confirmed-Issues.md`           | `ah agent issue confirmed`/`withdrawn`/`show`, from inside a session                                                            |
+| `Observing-Runs.md`             | `ah session report` and its signals, logs, `ah review` panes, recordings                                                        |
+| `Liveness-And-Failure-Modes.md` | Progress versus liveness signals; rate-limit, credential and network faults                                                     |
+| `Remote-Executors.md`           | `ah executor` discovery, capability matching, entitlement, remote launch and its limits                                         |
+| `Cleanup-And-Resources.md`      | Stopping sessions, releasing branches, reaping leftover substrate, the private tmux socket                                      |
 
 ---
 
@@ -104,7 +120,6 @@ Guides define standard operating procedures, architectural doctrine, and enginee
 | `guides/AI-Development-Guide.md`                     | Development Lifecycle     | The 5-stage engineering lifecycle: Research → Spec → Plan → Implement → Review. Prescribes convergence gates between phases.     |
 | `guides/Authoring-Prose-For-Agents.md`               | Communication & Prompts   | Token efficiency, associative density, and unambiguous instructions optimized for LLM comprehension and KV-cache reuse.          |
 | `guides/Commercialization-And-Marketing-Playbook.md` | Product Commercialization | Tiered packaging, pricing governance, commercial terms quotes, and SLA framing.                                                  |
-| `guides/Driving-The-AH-CLI.md`                       | CLI Operations            | Practical command reference for agent sessions driving `ah` subcommands inside sandboxes.                                        |
 | `guides/Iterative-Planning-Pattern.md`               | Milestone Decomposition   | Slicing complex systems into small, verifiable, topological milestones with explicit verification commands.                      |
 | `guides/Recording-Issues.md`                         | Defect Tracking           | Structured protocols for documenting bugs, reproduction commands, and root-cause analysis in `issues/`.                          |
 | `guides/Spec-Driven-Development.md`                  | Core Engineering Doctrine | Code follows specifications. Specifications are living ground truth; code changes without spec updates are rejected.             |

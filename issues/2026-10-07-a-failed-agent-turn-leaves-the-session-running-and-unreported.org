@@ -21,7 +21,9 @@
 
 * Expected
 
-  `ah-lib/skills/Agentic-Development-With-Agent-Harbor.md` § "Do not poll": the
+  `ah-lib/skills/Agentic-Development-With-Agent-Harbor.md` § "Do not poll" (now split
+  between that skill's "Rules that cost the most when broken" and
+  `ah-lib/skills/agentic-development/Notifications.md`): the
   monitor "delivers … a session finished, a session stopped progressing", and the
   caller should "learn when something happens, without polling". A turn that failed is
   such an event.
