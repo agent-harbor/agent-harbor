@@ -4195,7 +4195,8 @@ async fn create_session_branch_from_request(
         id: 0,
         session_id: child_session_id.clone(),
         prompt,
-        repo_url: parent.session.vcs.repo_url.clone(),
+        // Launch records keep repository identity, never URL credentials.
+        repo_url: parent.session.vcs.repo_url.as_deref().and_then(redact_remote_url),
         branch: parent.session.vcs.branch.clone(),
         commit: parent.session.vcs.commit.clone(),
         delivery: None,

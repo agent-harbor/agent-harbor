@@ -3148,7 +3148,21 @@ pub struct DevcontainerInfo {
 /// parsed. Git's scp-style SSH remotes carry a username but no password.
 pub fn redact_remote_url(remote: &str) -> Option<String> {
     if !remote.contains("://") {
-        return Some(remote.to_owned());
+        // scp-like (`user@host:path`), bare `host/path` or a local path. Drop
+        // a query/fragment and any password; `git@` names an account, not a
+        // secret.
+        let remote = remote.split(['?', '#']).next().unwrap_or_default();
+        return Some(match remote.split_once('@') {
+            Some((userinfo, host)) if !userinfo.contains('/') => {
+                let user = userinfo.split(':').next().unwrap_or_default();
+                if user.is_empty() {
+                    host.to_owned()
+                } else {
+                    format!("{user}@{host}")
+                }
+            }
+            _ => remote.to_owned(),
+        });
     }
     let mut url = url::Url::parse(remote).ok()?;
     if url.password().is_some() {
@@ -12997,6 +13011,36 @@ mod participant_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// Credentials are removed from scheme-less remotes too; account names
+    /// such as `git@` and local paths are repository identity.
+    #[test]
+    fn scheme_less_remotes_are_redacted() {
+        for (remote, expected) in [
+            ("example.invalid/x?access_token=secret", "example.invalid/x"),
+            ("example.invalid/x#token=secret", "example.invalid/x"),
+            (
+                "user:secret@example.invalid:repo.git",
+                "user@example.invalid:repo.git",
+            ),
+            (
+                ":secret@example.invalid:repo.git",
+                "example.invalid:repo.git",
+            ),
+            (
+                "git@example.invalid:org/repo.git",
+                "git@example.invalid:org/repo.git",
+            ),
+            ("/srv/repos/project", "/srv/repos/project"),
+            ("../relative/a@b", "../relative/a@b"),
+        ] {
+            assert_eq!(
+                redact_remote_url(remote).as_deref(),
+                Some(expected),
+                "{remote}"
+            );
+        }
+    }
     use super::*;
     use serde_json::json;
 

@@ -447,3 +447,64 @@ async fn e2e_complete_rest_m10_session_forking() -> anyhow::Result<()> {
     server.stop().await;
     Ok(())
 }
+
+/// specs/Session-Analytics.md: "Launch VCS metadata must remove URL credentials
+/// before storage." A branch child's launch record is copied from its parent's
+/// in-memory session, which still carries the URL the task was created with.
+#[tokio::test]
+async fn branch_child_launch_record_stores_a_redacted_repo_url() -> anyhow::Result<()> {
+    let mut log = TestLog::new("branch-redacted-repo-url");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("story.txt"), "base\n")?;
+
+    let server = create_m10_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let mut request = sample_task_request(&workspace, "branch with credentialed remote");
+    request.repo.url =
+        Some("https://user:secret-token@example.invalid/project.git?access_token=secret".parse()?);
+    let task = client.create_task(&request).await?;
+    let parent_session_id = task.session_ids.first().expect("session id").clone();
+    client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(parent_session_id.clone()),
+            branch_id: None,
+            name: Some("moment-one".to_string()),
+        })
+        .await?;
+    let branch = client
+        .branch_session(
+            &parent_session_id,
+            &SessionBranchRequest {
+                moment_id: Some("moment-one".to_string()),
+                name: Some("redacted-child".to_string()),
+                ..SessionBranchRequest::default()
+            },
+        )
+        .await?;
+    server.stop().await;
+
+    let db = ah_local_db::Database::open_sqlite_path(
+        &temp.path().join("rest.sqlite"),
+        &ah_local_db::PoolConfig::default(),
+    )
+    .await?;
+    let tenant = ah_local_db::TenantContext::default();
+    let record = ah_local_db::TaskLaunchParamsStore::new(db.pool(), &tenant)
+        .get_by_session(&branch.id)
+        .await?
+        .expect("child launch record");
+    log.record(format!(
+        "child {} repo_url {:?}",
+        branch.id, record.repo_url
+    ));
+    assert_eq!(
+        record.repo_url.as_deref(),
+        Some("https://example.invalid/project.git"),
+        "log={}",
+        log.path.display()
+    );
+    Ok(())
+}

@@ -1191,7 +1191,11 @@ pub(crate) async fn create_sub_session(
         id: 0,
         session_id: session_id.clone(),
         prompt: prompt.clone(),
-        repo_url: session.vcs.repo_url.clone(),
+        repo_url: session
+            .vcs
+            .repo_url
+            .as_deref()
+            .and_then(ah_rest_api_contract::redact_remote_url),
         branch: session.vcs.branch.clone(),
         commit: session.vcs.commit.clone(),
         delivery: None,
@@ -2711,7 +2715,11 @@ async fn record_ask_session(
         id: 0,
         session_id: session_id.clone(),
         prompt: request.prompt.clone(),
-        repo_url: session.vcs.repo_url.clone(),
+        repo_url: session
+            .vcs
+            .repo_url
+            .as_deref()
+            .and_then(ah_rest_api_contract::redact_remote_url),
         branch: session.vcs.branch.clone(),
         commit: session.vcs.commit.clone(),
         delivery: None,
