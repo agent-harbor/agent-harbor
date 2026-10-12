@@ -1,0 +1,25 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[project]
+name = "voice-poc-livekit"
+version = "0.0.0"
+description = "Agent Harbor voice-mode prototype: LiveKit Agents with local STT/TTS"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "livekit-agents[openai,silero,turn-detector]>=1.8.6",
+  "mlx-whisper>=0.4",
+  "soundfile>=0.12",
+  "numpy",
+  "mlx-audio>=0.5.8",
+  "misaki[en]>=0.9.4",
+  "en-core-web-sm",
+  "phonemizer-fork>=3.3.2",
+  "espeakng-loader>=0.2.4",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+en-core-web-sm = { url = "https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl" }

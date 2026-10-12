@@ -23,9 +23,6 @@ tmp/
 # Third-party agent local runtime state
 .opencode/
 
-# Proof-of-concept experiments (not part of main codebase)
-PoC/
-
 # Debugger temp files
 .rdbgrc.breakpoints
 
