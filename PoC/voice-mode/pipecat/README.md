@@ -20,10 +20,11 @@ leaves the machine except the brain request.
 ./run.sh --stt turbo              # whisper-large-v3-turbo instead of whisper-small (more accurate, slower)
 ./run.sh --half-duplex            # ignore the mic while the bot talks (speakers without headphones)
 ./run.sh --help-bot               # all bot.py options
+./run.sh setup                    # only install and download the models
 ```
 
-The first run downloads about 1 GB of models (Whisper small, Pocket TTS, Kokoro)
-into `~/.cache/agent-harbor/voice-poc/pipecat/`, which also holds the uv-managed
+`./run.sh setup` (or the first run) downloads about 1 GB of models (Whisper
+small, Pocket TTS, Kokoro) into `~/.cache/agent-harbor/voice-poc/pipecat/`, which also holds the uv-managed
 Python 3.12 and the venv. `run.sh` enters `nix shell nixpkgs#uv`, builds
 PyAudio against Nix's PortAudio (and keeps that PortAudio alive with a GC
 root), and needs nothing else installed.

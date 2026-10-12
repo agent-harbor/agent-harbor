@@ -9,6 +9,7 @@
 #   ./run.sh --fake-brain --test  silent end-to-end check with generated WAVs (no sound)
 #   ./run.sh [--fake-brain] --file in.wav [--file in2.wav] [--out reply.wav] [--barge-in-after 1.5]
 #   ./run.sh --list-devices
+#   ./run.sh setup                create the venv and download every default model
 #   Any other flag goes to bot.py (./run.sh --help-bot lists them).
 #
 # Everything heavy lives under ~/.cache/agent-harbor/voice-poc/pipecat/:
@@ -65,6 +66,24 @@ for f in kokoro-v1.0.onnx voices-v1.0.bin; do
     mv "$KOKORO/$f.part" "$KOKORO/$f"
   fi
 done
+
+if [[ "${1:-}" == setup ]]; then
+  # Silero VAD and Smart Turn ship inside the pipecat package; Kokoro was
+  # fetched above. The default MLX Whisper and Pocket TTS weights come from
+  # Hugging Face; load them once so the first conversation starts warm.
+  "$PY" - <<'PY'
+from huggingface_hub import snapshot_download
+from pipecat.services.pocket_tts.tts import PocketTTSService
+
+import bot
+
+print("Whisper:", snapshot_download(bot.STT_MODELS["small"]))
+PocketTTSService(settings=PocketTTSService.Settings(voice="alba"))
+print("Pocket TTS: ready")
+PY
+  echo "Models are in $CACHE (other Whisper sizes download on first use)."
+  exit 0
+fi
 
 FAKE_BRAIN=0
 TEST=0
