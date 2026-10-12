@@ -122,3 +122,49 @@
   This is the first file in `issues/` in this repository, so the archive search
   (`git log -S` over `issues/`) had nothing to match; the step is recorded as run
   and empty, not skipped.
+
+* Additional evidence (2026-10-12): an in-place reviewer edits the tree under review
+
+  Measured with the installed =ah 0.6.7=
+  (=/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7=), with
+  the code checked at agent-harbor @ d848d4984. I am recording this here, not
+  in a new issue, because the behaviour conforms to the spec. The cost is the
+  one this issue already describes: in-place is the silent default.
+
+  - The coordinator ran =ah review= with the default working copy in a ZFS
+    branch of nim-termctl. The coordinator's log says that one reviewer
+    changed the reviewed test file and left the change uncommitted. Nobody
+    asked for that change. The run's prompts never mention it, and the run's
+    report did not mention it either. In runquota (review run
+    =f4565c21=), =git status --short= in that branch still shows
+    =M tests/unit/t_scope_boundary_rules.nim= next to =?? target/=. The
+    corner-cases reviewer's report says it could not commit its fix because
+    the workspace was "not a git repository" inside the sandbox. That cause
+    is the sandbox's subdirectory branch, and it is recorded separately.
+  - The nim-termctl commit 846a958 ("review(corner-cases): test that a real
+    pty resize delivers SIGWINCH") is not a reviewer commit. Its reflog entry
+    in branch =13f80b34= is a plain =commit:= at 04:25:36, and its author and
+    =Co-Authored-By= trailer match the coordinator's own commits. The
+    coordinator's log records that it kept the reviewer's edit as a
+    follow-up commit after running it. Do not cite 846a958 as a reviewer
+    committing to the reviewed branch.
+  - The edit itself conforms to the spec. =specs/CLI/review.md= § "Review
+    (=ah review=)" says: "In-place reviews run sequentially by default so
+    reviewers see fixes from earlier reviewers in the same working copy". The
+    template section adds that reviewers "apply focused fixes, commit
+    reviewer-workspace changes". With in-place as the default
+    (=resolve_review_execution=, =unwrap_or(WorkingCopyMode::InPlace)=;
+    =ah-lib/loops/review-fan-out.ts= falls back to ='in-place'=), a user who
+    does not pass =--working-copy= has their working tree edited by
+    reviewers. Nothing in the run's output says this will happen.
+  - The rationale recorded in =milestones/ah-workflow-commands.milestones.org=
+    ("safe only because none of them edits the tree") is about the reviewer
+    fan-out inside =ah implement= (=ah-lib/loops/milestone-execution.ts=). It
+    is not about =ah review=, whose reviewers are expected to edit. A reader
+    of this issue should not take that sentence as a promise that =ah review=
+    reviewers leave the tree alone.
+  - A reviewer that edits but does not commit leaves the edit unattributed in
+    the user's tree. Nothing in the loop checks =git status= after an
+    in-place reviewer finishes. I inferred this from reading
+    =review-fan-out.ts= and did not test it. A post-reviewer check that
+    reports leftover uncommitted changes would make this visible.
