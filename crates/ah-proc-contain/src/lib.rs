@@ -78,6 +78,14 @@
 //! tier-vocabulary argument, and `specs/Agent-Anti-Halting.md`,
 //! "macOS: Process-Tree Snapshot Termination", for the normative description.
 //!
+//! # Unix process-tree supervision
+//!
+//! The Unix-only `walk` module provides the pidfd-pinned identity/ancestry
+//! guard and descendant walker; `command_supervisor` is the private re-exec
+//! that runs one recorded command under a dedicated subreaper. Plugin reapers,
+//! recorded commands and branch launchers share them without depending on
+//! `ah-plugin-host`.
+//!
 //! # Usage
 //!
 //! ```
@@ -175,3 +183,10 @@ mod tests {
         assert!(error.is_retryable());
     }
 }
+
+#[cfg(unix)]
+pub mod command_supervisor;
+#[cfg(all(test, unix))]
+mod test_log;
+#[cfg(unix)]
+pub mod walk;

@@ -1,14 +1,14 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The only code in this crate that signals a process: the [`Guard`] every
+//! Shared descendant signal delivery: the [`Guard`] every
 //! signal passes through, and the process-tree walk that uses it.
 //!
 //! # The guard
 //!
 //! A guard is armed for one tree: every live descendant of an *anchor*
-//! process (the per-generation reaper, which is the plugin root's parent; see
-//! the [reaper](super::reaper)). It refuses — whatever list a caller hands it
+//! process (a dedicated command supervisor, plugin reaper or branch launcher).
+//! It refuses — whatever list a caller hands it
 //! — to signal:
 //!
 //! * PID 1 or anything at or below it (`kill(0, …)` and `kill(-1, …)` are
@@ -153,7 +153,7 @@ fn room_for_one<T>(vec: &mut Vec<T>, limit: usize) -> bool {
 
 /// How a listing of the process table went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Listing {
+pub enum Listing {
     /// The process table could not be read at all.
     Unavailable,
     /// Some processes are missing from it: a buffer could not grow, a
@@ -166,7 +166,7 @@ pub(super) enum Listing {
 
 /// What reading one process's state showed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Probe {
+pub enum Probe {
     /// It exists (possibly as a zombie).
     Live(Stat),
     /// No process has that PID.
@@ -198,7 +198,7 @@ impl Probe {
 
 /// One listed process.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Entry {
+pub struct Entry {
     pid: i32,
     ppid: i32,
     start: u64,
@@ -208,7 +208,7 @@ pub(super) struct Entry {
 
 impl Entry {
     /// A process named by PID and start time.
-    pub(super) fn identified(pid: i32, start: u64) -> Self {
+    pub fn identified(pid: i32, start: u64) -> Self {
         Self {
             pid,
             start,
@@ -217,15 +217,14 @@ impl Entry {
     }
 
     /// The PID.
-    #[cfg(test)]
-    pub(super) fn pid(&self) -> i32 {
+    pub fn pid(&self) -> i32 {
         self.pid
     }
 }
 
 /// Why the guard refused a signal (or could not deliver it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Refusal {
+pub enum Refusal {
     /// The guard is not armed (its anchor was not the expected process).
     Unarmed,
     /// PID or group 1 or below: `init`, "every process" or "my group".
@@ -247,7 +246,7 @@ pub(super) enum Refusal {
 
 /// The safety boundary of every signal (see the module docs). Created with
 /// [`Guard::unarmed`], then armed for one anchor.
-pub(super) struct Guard {
+pub struct Guard {
     anchor: i32,
     anchor_start: u64,
     excluded: [i32; MAX_EXCLUDED],
@@ -265,13 +264,13 @@ pub(super) struct Guard {
 
 impl Guard {
     /// A guard that refuses everything until [`Guard::arm`]ed.
-    pub(super) fn unarmed() -> Box<Self> {
+    pub fn unarmed() -> Box<Self> {
         Self::unarmed_with_member_limit(usize::MAX)
     }
 
     /// [`Guard::unarmed`] that can remember at most `limit` members (tests:
     /// a set that cannot grow, as when memory runs out).
-    pub(super) fn unarmed_with_member_limit(limit: usize) -> Box<Self> {
+    pub fn unarmed_with_member_limit(limit: usize) -> Box<Self> {
         Box::new(Self {
             anchor: 0,
             anchor_start: 0,
@@ -286,8 +285,7 @@ impl Guard {
 
     /// A guard armed for the tree below `anchor` (whose start time is
     /// `anchor_start`), or `None` if that process is not (any more) there.
-    #[cfg(test)]
-    pub(super) fn new(anchor: i32, anchor_start: u64) -> Option<Box<Self>> {
+    pub fn new(anchor: i32, anchor_start: u64) -> Option<Box<Self>> {
         let mut guard = Self::unarmed();
         guard.arm(anchor, anchor_start).then_some(guard)
     }
@@ -297,7 +295,7 @@ impl Guard {
     /// guard refusing everything — if `/proc` is not this process's own (see
     /// [`proc_is_own`]), or `anchor` is reserved or is not that process (a
     /// recycled PID). Async-signal-safe.
-    pub(super) fn arm(&mut self, anchor: i32, anchor_start: u64) -> bool {
+    pub fn arm(&mut self, anchor: i32, anchor_start: u64) -> bool {
         self.anchor = 0;
         self.anchor_start = 0;
         self.excluded_len = 0;
@@ -335,12 +333,12 @@ impl Guard {
     }
 
     /// Whether the guard is armed.
-    pub(super) fn armed(&self) -> bool {
+    pub fn armed(&self) -> bool {
         self.anchor > 1
     }
 
     /// The anchor process.
-    pub(super) fn anchor(&self) -> i32 {
+    pub fn anchor(&self) -> i32 {
         self.anchor
     }
 
@@ -369,13 +367,13 @@ impl Guard {
 
     /// Whether every member proven so far is remembered (see
     /// [`Guard::members_have_exited`]).
-    pub(super) fn members_complete(&self) -> bool {
+    pub fn members_complete(&self) -> bool {
         !self.members_lost
     }
 
     /// Whether every remembered member is known to have exited (gone, a
     /// zombie, or its PID reused). Unknown state counts as alive.
-    pub(super) fn members_have_exited(&self) -> bool {
+    pub fn members_have_exited(&self) -> bool {
         self.members.iter().all(|(pid, start)| probe(*pid).exited(*start))
     }
 
@@ -446,7 +444,7 @@ impl Guard {
 
     /// Send `signal` to `entry` if the guard admits it.
     #[cfg(target_os = "linux")]
-    pub(super) fn send(&mut self, entry: &Entry, signal: libc::c_int) -> Result<(), Refusal> {
+    pub fn send(&mut self, entry: &Entry, signal: libc::c_int) -> Result<(), Refusal> {
         if entry.pid <= 1 {
             return Err(Refusal::Reserved);
         }
@@ -488,7 +486,7 @@ impl Guard {
 
     /// Send `signal` to `entry` if the guard admits it.
     #[cfg(target_os = "macos")]
-    pub(super) fn send(&mut self, entry: &Entry, signal: libc::c_int) -> Result<(), Refusal> {
+    pub fn send(&mut self, entry: &Entry, signal: libc::c_int) -> Result<(), Refusal> {
         self.admit(entry)?;
         // SAFETY: plain syscall, issued right after the identity check.
         if unsafe { libc::kill(entry.pid, signal) } == 0 {
@@ -501,22 +499,39 @@ impl Guard {
     /// Send `signal` to every remembered member (descendants recorded before a
     /// graceful shutdown request, and every process already proven). Returns
     /// how many were signalled.
-    pub(super) fn signal_members(&mut self, signal: libc::c_int) -> usize {
+    pub fn signal_members(&mut self, signal: libc::c_int) -> usize {
+        self.signal_members_where(signal, |_| true)
+    }
+
+    /// Recheck an eligibility predicate immediately before each guarded signal.
+    pub fn signal_members_where(
+        &mut self,
+        signal: libc::c_int,
+        mut include: impl FnMut(i32) -> bool,
+    ) -> usize {
         let mut signalled = 0usize;
         for index in 0..self.members.len() {
             let Some((pid, start)) = self.members.get(index).copied() else {
                 break;
             };
-            if self.send(&Entry::identified(pid, start), signal).is_ok() {
+            if include(pid) && self.send(&Entry::identified(pid, start), signal).is_ok() {
                 signalled = signalled.saturating_add(1);
             }
         }
         signalled
     }
 
+    /// Remembered identities not proven exited (including unreadable members).
+    pub fn survivors(&self) -> Vec<i32> {
+        self.members
+            .iter()
+            .filter_map(|&(pid, start)| (!probe(pid).exited(start)).then_some(pid))
+            .collect()
+    }
+
     /// Signal the process group led by `leader` — only the group of the
     /// caller's own unreaped child that is the anchor or descends from it.
-    pub(super) fn signal_group(&self, leader: i32, signal: libc::c_int) -> Result<(), Refusal> {
+    pub fn signal_group(&self, leader: i32, signal: libc::c_int) -> Result<(), Refusal> {
         if leader <= 1 {
             return Err(Refusal::Reserved);
         }
@@ -570,7 +585,7 @@ impl Guard {
     /// plain `kill` — the caller's own unreaped child cannot be recycled, and
     /// only the caller reaps it.
     #[cfg(target_os = "linux")]
-    pub(super) fn signal_child(&self, pid: i32, signal: libc::c_int) -> Result<(), Refusal> {
+    pub fn signal_child(&self, pid: i32, signal: libc::c_int) -> Result<(), Refusal> {
         if pid <= 1 {
             return Err(Refusal::Reserved);
         }
@@ -680,7 +695,7 @@ fn child_state(kind: libc::idtype_t, id: libc::id_t) -> ChildState {
 
 /// The walk's buffers: they start at a given capacity and grow (fallibly)
 /// as far as the process table needs (see the module docs).
-pub(super) struct Walker {
+pub struct Walker {
     entries: Vec<Entry>,
     signalled: Vec<Entry>,
     #[cfg(target_os = "macos")]
@@ -696,13 +711,13 @@ pub(super) struct Walker {
 
 impl Walker {
     /// Buffers with room for `capacity` processes before they grow.
-    pub(super) fn with_capacity(capacity: usize) -> Self {
+    pub fn with_capacity(capacity: usize) -> Self {
         Self::with_limit(capacity, usize::MAX)
     }
 
     /// [`Walker::with_capacity`] that never holds more than `limit`
     /// processes (tests: a process table that outgrows the memory available).
-    pub(super) fn with_limit(capacity: usize, limit: usize) -> Self {
+    pub fn with_limit(capacity: usize, limit: usize) -> Self {
         Self {
             entries: Vec::with_capacity(capacity.min(limit)),
             signalled: Vec::with_capacity(capacity.min(limit)),
@@ -719,7 +734,18 @@ impl Walker {
     /// killed. A walk that cannot see or hold everything (a partial listing,
     /// a buffer that cannot grow) kills what it can; whether anything is left
     /// is for [`Walker::verify_dead`] to prove.
-    pub(super) fn kill_tree(&mut self, guard: &mut Guard) -> usize {
+    pub fn kill_tree(&mut self, guard: &mut Guard) -> usize {
+        self.kill_tree_where(guard, |_| true)
+    }
+
+    /// Stop and kill only eligible descendants, using the same guarded,
+    /// bounded-pass walk as [`Self::kill_tree`]. Rechecks eligibility at every
+    /// signal. The predicate must be nonblocking and stable during retirement.
+    pub fn kill_tree_where(
+        &mut self,
+        guard: &mut Guard,
+        mut include: impl FnMut(i32) -> bool,
+    ) -> usize {
         self.signalled.clear();
         if !guard.armed() {
             return 0;
@@ -729,7 +755,7 @@ impl Walker {
                 break;
             }
             self.mark_descendants(guard.anchor());
-            if self.signal_marked(guard, libc::SIGSTOP) == 0 {
+            if self.signal_marked_where(guard, libc::SIGSTOP, &mut include) == 0 {
                 break;
             }
         }
@@ -738,7 +764,7 @@ impl Walker {
             let Some(entry) = self.signalled.get(index).copied() else {
                 break;
             };
-            if guard.send(&entry, libc::SIGKILL).is_ok() {
+            if include(entry.pid) && guard.send(&entry, libc::SIGKILL).is_ok() {
                 killed = killed.saturating_add(1);
             }
         }
@@ -749,13 +775,23 @@ impl Walker {
     /// walk, through the guard; record the ones it reached. Returns how many.
     /// An entry is signalled only once there is room to record it, so nothing
     /// is stopped that this walk would not kill.
+    #[cfg(test)]
     fn signal_marked(&mut self, guard: &mut Guard, signal: libc::c_int) -> usize {
+        self.signal_marked_where(guard, signal, &mut |_| true)
+    }
+
+    fn signal_marked_where(
+        &mut self,
+        guard: &mut Guard,
+        signal: libc::c_int,
+        include: &mut impl FnMut(i32) -> bool,
+    ) -> usize {
         let mut reached = 0usize;
         for index in 0..self.entries.len() {
             let Some(entry) = self.entries.get(index).copied() else {
                 break;
             };
-            if !entry.marked || entry.zombie || self.was_signalled(&entry) {
+            if !entry.marked || entry.zombie || self.was_signalled(&entry) || !include(entry.pid) {
                 continue;
             }
             if !room_for_one(&mut self.signalled, self.limit) {
@@ -773,7 +809,18 @@ impl Walker {
     /// the root is asked to exit, which orphans them). Returns how many are
     /// remembered. A listing that is not complete marks the guard's set
     /// incomplete (see [`Guard::members_complete`]).
-    pub(super) fn remember(&mut self, guard: &mut Guard) -> usize {
+    pub fn remember(&mut self, guard: &mut Guard) -> usize {
+        self.remember_where(guard, |_| true)
+    }
+
+    /// Remember only descendants accepted by `include`. The predicate is an
+    /// additional restriction, never a substitute for the identity and ancestry
+    /// checks. It may inspect `/proc/<pid>/ns/mnt` for a branch namespace.
+    pub fn remember_where(
+        &mut self,
+        guard: &mut Guard,
+        mut include: impl FnMut(i32) -> bool,
+    ) -> usize {
         if !guard.armed() {
             return 0;
         }
@@ -791,24 +838,22 @@ impl Walker {
             let Some(entry) = self.entries.get(index).copied() else {
                 break;
             };
-            if entry.marked && !entry.zombie && guard.admit(&entry).is_ok() {
+            if entry.marked && !entry.zombie && include(entry.pid) && guard.admit(&entry).is_ok() {
                 remembered = remembered.saturating_add(1);
             }
         }
         remembered
     }
 
-    /// How a fresh listing of the process table went (Linux tests only: the
-    /// namespace tests compare a plain and a `hidepid` `/proc`).
-    #[cfg(all(test, target_os = "linux"))]
-    pub(super) fn listing(&mut self) -> Listing {
+    /// How a fresh listing of the process table went (the namespace tests
+    /// compare a plain and a `hidepid` `/proc`).
+    pub fn listing(&mut self) -> Listing {
         self.list()
     }
 
-    /// The live descendants of `root` right now (tests only: the result is a
-    /// fresh allocation).
-    #[cfg(test)]
-    pub(super) fn descendants(&mut self, root: i32) -> Vec<Entry> {
+    /// The live descendants of `root` right now (a fresh allocation: not for
+    /// the reaper's allocation-bounded paths).
+    pub fn descendants(&mut self, root: i32) -> Vec<Entry> {
         if self.list() == Listing::Unavailable {
             return Vec::new();
         }
@@ -823,7 +868,7 @@ impl Walker {
     /// Whether every process the last [`Walker::kill_tree`] signalled is
     /// known to have exited (gone, a zombie, or its PID names another process
     /// now). Unknown state counts as alive.
-    pub(super) fn signalled_have_exited(&self) -> bool {
+    pub fn signalled_have_exited(&self) -> bool {
         self.signalled.iter().all(|entry| probe(entry.pid).exited(entry.start))
     }
 
@@ -834,7 +879,7 @@ impl Walker {
     /// unreadable process state, a lost member — means "not proven". A
     /// complete listing holds no [`Probe::Hidden`] process, on macOS as on
     /// Linux (see the module docs).
-    pub(super) fn verify_dead(&mut self, guard: &Guard) -> bool {
+    pub fn verify_dead(&mut self, guard: &Guard) -> bool {
         if !guard.armed() || !guard.members_complete() || self.list() != Listing::Complete {
             return false;
         }
@@ -853,7 +898,7 @@ impl Walker {
     /// `pid_max`, so repeated calls cover the whole space. Returns how many
     /// were signalled.
     #[cfg(target_os = "linux")]
-    pub(super) fn kill_children(&mut self, guard: &Guard, signal: libc::c_int) -> usize {
+    pub fn kill_children(&mut self, guard: &Guard, signal: libc::c_int) -> usize {
         if !guard.armed() {
             return 0;
         }
@@ -876,7 +921,7 @@ impl Walker {
     /// are); the sweep wraps at `pid_max` to 2, so repeated calls cover the
     /// whole PID space. Returns how many were signalled.
     #[cfg(target_os = "linux")]
-    pub(super) fn sweep_children(&mut self, guard: &Guard, signal: libc::c_int) -> usize {
+    pub fn sweep_children(&mut self, guard: &Guard, signal: libc::c_int) -> usize {
         let mut signalled = 0usize;
         let max = pid_max();
         // SAFETY: plain syscall.
@@ -1084,14 +1129,14 @@ impl Walker {
 
 /// The parent, start time and zombie state of one process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stat {
-    pub(super) ppid: i32,
-    pub(super) start: u64,
-    pub(super) zombie: bool,
+pub struct Stat {
+    pub ppid: i32,
+    pub start: u64,
+    pub zombie: bool,
 }
 
 /// The start time of `pid` (an identity component), if it exists.
-pub(super) fn start_time(pid: i32) -> Option<u64> {
+pub fn start_time(pid: i32) -> Option<u64> {
     read_stat(pid).map(|stat| stat.start)
 }
 
@@ -1099,7 +1144,7 @@ pub(super) fn start_time(pid: i32) -> Option<u64> {
 /// there it is always [`ProcCheck::Own`].)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) enum ProcCheck {
+pub enum ProcCheck {
     /// `/proc` describes this process's PID namespace.
     Own,
     /// It does not: it belongs to another PID namespace, or there is no
@@ -1114,7 +1159,7 @@ pub(super) enum ProcCheck {
 
 /// Whether `/proc` describes this process's own PID namespace (see
 /// [`proc_check`]).
-pub(super) fn proc_is_own() -> bool {
+pub fn proc_is_own() -> bool {
     proc_check() == ProcCheck::Own
 }
 
@@ -1128,7 +1173,7 @@ pub(super) fn proc_is_own() -> bool {
 /// that exists but cannot be read is [`ProcCheck::Unreadable`], never taken
 /// for a foreign `/proc`.
 #[cfg(target_os = "linux")]
-pub(super) fn proc_check() -> ProcCheck {
+pub fn proc_check() -> ProcCheck {
     // SAFETY: plain syscall.
     let me = unsafe { libc::getpid() };
     let mut status = [0u8; 8192];
@@ -1174,7 +1219,7 @@ pub(super) fn proc_check() -> ProcCheck {
 
 /// macOS has no PID namespaces: the process table is always the caller's.
 #[cfg(target_os = "macos")]
-pub(super) fn proc_check() -> ProcCheck {
+pub fn proc_check() -> ProcCheck {
     ProcCheck::Own
 }
 
@@ -1186,7 +1231,7 @@ fn errno() -> i32 {
 /// The decision of [`proc_is_own`] from the contents of `/proc/self/status`,
 /// the target of the `/proc/self` link and `getpid()`.
 #[cfg(target_os = "linux")]
-pub(super) fn own_namespace(status: &[u8], link: Option<&[u8]>, me: i32) -> bool {
+pub(crate) fn own_namespace(status: &[u8], link: Option<&[u8]>, me: i32) -> bool {
     if link.and_then(parse_pid) != Some(me) {
         return false;
     }
@@ -1211,7 +1256,7 @@ pub(super) fn own_namespace(status: &[u8], link: Option<&[u8]>, me: i32) -> bool
 /// `/proc` mount is too long to judge. Reads `/proc/self/mountinfo`, which
 /// `hidepid` never hides from the process itself; allocates nothing.
 #[cfg(target_os = "linux")]
-pub(super) fn proc_restricted() -> bool {
+pub fn proc_restricted() -> bool {
     // SAFETY: NUL-terminated literal path.
     let fd = unsafe {
         libc::open(
@@ -1269,7 +1314,7 @@ pub(super) fn proc_restricted() -> bool {
 /// options, a line too long to read whole, or a file system other than `proc`
 /// mounted there.
 #[cfg(target_os = "linux")]
-pub(super) fn mount_restricts(line: &[u8], truncated: bool) -> bool {
+pub(crate) fn mount_restricts(line: &[u8], truncated: bool) -> bool {
     let mut fields = line.split(|byte| *byte == b' ');
     if fields.nth(4) != Some(b"/proc".as_slice()) {
         return false;
@@ -1474,7 +1519,7 @@ fn parse_pid(name: &[u8]) -> Option<i32> {
 /// Read `/proc/<pid>/stat` without allocating; `None` unless it shows a
 /// process (see [`probe`] for why it may not).
 #[cfg(target_os = "linux")]
-pub(super) fn read_stat(pid: i32) -> Option<Stat> {
+pub fn read_stat(pid: i32) -> Option<Stat> {
     match probe(pid) {
         Probe::Live(stat) => Some(stat),
         Probe::Gone | Probe::Hidden | Probe::Unknown => None,
@@ -1484,7 +1529,7 @@ pub(super) fn read_stat(pid: i32) -> Option<Stat> {
 /// Read `/proc/<pid>/stat` without allocating, telling a process that is
 /// gone (`ENOENT` / `ESRCH`) from one whose state could not be read.
 #[cfg(target_os = "linux")]
-pub(super) fn probe(pid: i32) -> Probe {
+pub fn probe(pid: i32) -> Probe {
     let mut path = [0u8; 32];
     let mut length = 0usize;
     let mut push = |bytes: &[u8]| {
@@ -1554,7 +1599,7 @@ pub(super) fn probe(pid: i32) -> Probe {
 /// `comm` may contain spaces and parentheses, so fields are counted after the
 /// last `)`.
 #[cfg(target_os = "linux")]
-pub(super) fn parse_stat(line: &[u8]) -> Option<Stat> {
+pub(crate) fn parse_stat(line: &[u8]) -> Option<Stat> {
     let close = line.iter().rposition(|byte| *byte == b')')?;
     let rest = line.get(close + 1..)?;
     let mut state = None;
@@ -1606,7 +1651,7 @@ fn parse_signed(token: &[u8]) -> Option<i32> {
 /// Read one process's parent, start time and state (see [`probe`]); `None`
 /// unless it shows a process.
 #[cfg(target_os = "macos")]
-pub(super) fn read_stat(pid: i32) -> Option<Stat> {
+pub fn read_stat(pid: i32) -> Option<Stat> {
     match probe(pid) {
         Probe::Live(stat) => Some(stat),
         Probe::Gone | Probe::Hidden | Probe::Unknown => None,
@@ -1637,7 +1682,7 @@ pub(super) fn read_stat(pid: i32) -> Option<Stat> {
 /// kernel refuses to describe even through `sysctl` (a sandbox or other MAC
 /// policy) is [`Probe::Hidden`]. The decision is [`decide_probe`].
 #[cfg(target_os = "macos")]
-pub(super) fn probe(pid: i32) -> Probe {
+pub fn probe(pid: i32) -> Probe {
     decide_probe(bsd_info(pid), || kinfo(pid))
 }
 
@@ -1714,7 +1759,7 @@ fn kinfo(pid: i32) -> StateRead {
 /// tested on Linux too.
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum StateRead {
+pub(crate) enum StateRead {
     /// A complete record.
     Read(Stat),
     /// The call succeeded and returned no record (`sysctl`: no such process,
@@ -1731,7 +1776,7 @@ pub(super) enum StateRead {
 /// by both is [`Probe::Hidden`]; one neither read can describe for another
 /// reason is [`Probe::Unknown`]. Either makes a listing partial.
 #[cfg(any(target_os = "macos", test))]
-pub(super) fn decide_probe(bsd_info: StateRead, kinfo: impl FnOnce() -> StateRead) -> Probe {
+pub(crate) fn decide_probe(bsd_info: StateRead, kinfo: impl FnOnce() -> StateRead) -> Probe {
     match bsd_info {
         StateRead::Read(stat) => Probe::Live(stat),
         StateRead::Failed(libc::ESRCH) => Probe::Gone,
@@ -1765,21 +1810,21 @@ const _: () = assert!(SZOMB as u32 == libc::SZOMB);
 /// `golang.org/x/sys/unix`'s cgo-generated `SizeofKinfoProc = 0x288`.
 #[cfg(any(target_os = "macos", test))]
 #[repr(C)]
-pub(super) struct KinfoProc {
+pub(crate) struct KinfoProc {
     /// `kp_proc.p_starttime.tv_sec`.
-    pub(super) start_sec: i64,
+    pub start_sec: i64,
     /// `kp_proc.p_starttime.tv_usec`.
-    pub(super) start_usec: i32,
+    pub start_usec: i32,
     /// Padding, `p_vmspace`, `p_sigacts`, `p_flag`.
-    pub(super) before_stat: [u8; 24],
+    pub before_stat: [u8; 24],
     /// `kp_proc.p_stat` (`SIDL`, `SRUN`, `SSLEEP`, `SSTOP` or `SZOMB`).
-    pub(super) stat: i8,
+    pub stat: i8,
     /// The rest of `kp_proc`, then `kp_eproc` up to `e_ppid`.
-    pub(super) before_ppid: [u8; 523],
+    pub before_ppid: [u8; 523],
     /// `kp_eproc.e_ppid`.
-    pub(super) ppid: i32,
+    pub ppid: i32,
     /// The rest of `kp_eproc`.
-    pub(super) after_ppid: [u8; 84],
+    pub after_ppid: [u8; 84],
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1795,7 +1840,7 @@ const _: () = {
 /// `PROC_PIDTBSDINFO`'s is read (`None` for a negative one, which no process
 /// has).
 #[cfg(any(target_os = "macos", test))]
-pub(super) fn kinfo_stat(info: &KinfoProc) -> Option<Stat> {
+pub(crate) fn kinfo_stat(info: &KinfoProc) -> Option<Stat> {
     let seconds = u64::try_from(info.start_sec).ok()?;
     let micros = u64::try_from(info.start_usec).ok()?;
     Some(Stat {

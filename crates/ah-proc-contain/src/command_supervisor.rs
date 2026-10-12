@@ -11,7 +11,7 @@
 //! that double-forks between observations can escape discovery. This is the
 //! documented snapshot-containment limitation, not evidence of full isolation.
 
-use super::walk::{Guard, Walker, start_time};
+use crate::walk::{Guard, Walker, start_time};
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::process::CommandExt;

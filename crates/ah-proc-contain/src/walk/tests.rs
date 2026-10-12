@@ -1275,7 +1275,7 @@ fn the_children_sweep_kills_own_children_only_and_wraps() {
         if std::env::var(SWEEP_ROLE).as_deref() == Ok("sweeper") {
             return sweeper(log);
         }
-        let (status, output) = crate::test_reaper::rerun(
+        let (status, output) = crate::test_log::rerun(
             module_path!(),
             name,
             &[(SWEEP_ROLE, std::ffi::OsStr::new("sweeper"))],

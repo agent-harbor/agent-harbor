@@ -121,7 +121,7 @@ fn terminate_for_broken_stdout() -> ! {
 /// about scheduling changes; only the stack under it does.
 fn main() -> Result<()> {
     #[cfg(unix)]
-    if let Some(code) = ah_plugin_host::process::command_supervisor::run_if_requested()? {
+    if let Some(code) = ah_proc_contain::command_supervisor::run_if_requested()? {
         std::process::exit(code);
     }
     // The built-in plain Git project materializer: `ah` re-executes itself to

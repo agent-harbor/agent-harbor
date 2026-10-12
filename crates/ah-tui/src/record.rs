@@ -6655,7 +6655,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             .into_os_string()
             .into_string()
             .map_err(|_| anyhow::anyhow!("supervisor executable path is not UTF-8"))?,
-        std::iter::once(ah_plugin_host::process::command_supervisor::ARGUMENT.to_owned())
+        std::iter::once(ah_proc_contain::command_supervisor::ARGUMENT.to_owned())
             .chain(std::iter::once(spawn_command))
             .chain(spawn_args)
             .collect::<Vec<_>>(),
