@@ -48,12 +48,8 @@ pub fn question_agent_from_software(
     {
         return None;
     }
-    if agent == QuestionAgent::Codex {
+    if agent == QuestionAgent::Codex && base != "ah" {
         let mut args = args.into_iter();
-        if base == "ah" {
-            // Skip the wrapper's agent name, just as in the identity sniff above.
-            let _ = args.by_ref().find(|arg| !arg.starts_with('-'));
-        }
         while let Some(arg) = args.next() {
             match arg {
                 // Skip values of Codex's global options so e.g. a model or

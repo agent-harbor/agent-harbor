@@ -1,0 +1,9 @@
+1. The tests fail
+2. Lint fails
+
+Which auth method?
+
+  1. JWT (Recommended)
+› 2. Session cookies
+
+Press ↑/↓ to move · Enter to select · Esc to cancel

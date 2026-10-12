@@ -46,3 +46,12 @@ transcript, not a new raw PTY capture. The other `codex_negative_*` fixtures
 are deliberate mutations of the source-verified positive layout: missing or
 duplicate focus, out-of-order or skipped numbering, and diagnostic punctuation.
 All must produce no question from the same vt100 boundary as the positive screens.
+
+## Adversarial mixed-screen regressions
+
+`codex_menu_*` compose the source-verified `codex_single_choice` menu with
+review-reported transcript rows before/after it; these are not new PTY captures.
+`codex_upstream_options` preserves the rendered text from the checked-out
+Codex `request_user_input_options.snap` (bottom_pane/request_user_input/snapshots).
+`codex_scrolled_options` models a clipped consecutive window starting at 3,
+as required by the question model's scrolling robustness contract.

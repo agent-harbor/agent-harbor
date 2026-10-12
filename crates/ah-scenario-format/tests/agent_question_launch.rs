@@ -14,7 +14,6 @@ mod question_launch_tests {
             (Some("codex"), "/bin/codex", vec!["exec", "fix tests"]),
             (Some("codex"), "codex", vec!["e", "fix tests"]),
             (None, "codex", vec!["--model", "gpt", "exec", "fix tests"]),
-            (None, "ah", vec!["codex", "exec", "fix tests"]),
             (
                 Some("codex"),
                 "ah",
@@ -38,6 +37,9 @@ mod question_launch_tests {
             ("codex", vec!["fix tests"]),
             ("claude", vec!["fix tests"]),
             ("ah", vec!["codex", "fix tests"]),
+            ("ah", vec!["codex", "exec"]),
+            ("ah", vec!["codex", "e"]),
+            ("ah", vec!["codex", "--cwd", "exec", "e"]),
             ("codex", vec!["--", "exec"]),
             ("codex", vec!["--model", "exec", "fix tests"]),
             ("claude", vec!["--", "-p"]),
