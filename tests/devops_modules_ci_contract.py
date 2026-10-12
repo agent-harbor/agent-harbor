@@ -70,11 +70,11 @@ EXPECTED_PLATFORM_ORIGINAL_IDENTITY = {
     "type": "github",
 }
 EXPECTED_LOCKED_IDENTITY = {
-    "lastModified": 1780549582,
-    "narHash": "sha256-u6tlcTJ8h8mygg8lrjMby22qIgjnJYvYGOa8hdm3Bb0=",
+    "lastModified": 1791708017,
+    "narHash": "sha256-s4penoPeF3ue7CYvkZErsBLencaUdApfAK2ml/mHgW8=",
     "owner": "metacraft-labs",
     "repo": "devops-modules",
-    "rev": "d78fb213e44a742c3c13f9a67203c15d354ebaf4",
+    "rev": "43536112b2ac7d4eced68a8104fd6f5cd7915dd9",
     "type": "github",
 }
 EXPECTED_ORIGINAL_IDENTITY = {
