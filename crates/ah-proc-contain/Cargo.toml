@@ -26,6 +26,11 @@ libc = { workspace = true }
 nix = { workspace = true, features = ["process", "signal", "user"] }
 tracing = { workspace = true }
 
+# `process_tree`'s namespace test skips (recorded) where unprivileged user
+# namespaces cannot be created.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+ci-skip-tracker = { workspace = true }
+
 # macOS containment is a PPID-tree walk (see `src/macos/mod.rs` for why it is
 # not a process-group walk). `sysinfo` supplies the parent links and start
 # times; `nix` supplies identity-checked signal delivery.

@@ -7,6 +7,9 @@
 //!
 //! - [`cgroup`]: cgroup v2-based containment with atomic freeze/kill support
 //! - [`pidfd`]: Race-free process signaling via pidfd syscalls (kernel 5.3+)
+//! - [`process_tree`]: Ending the process tree a session leaves behind
+//!   (subreaper adoption, orphan reaping, deferred termination signals,
+//!   `SIGTERM` → `SIGKILL` escalation)
 //!
 //! # Usage
 //!
@@ -50,6 +53,7 @@
 
 pub mod cgroup;
 pub mod pidfd;
+pub mod process_tree;
 
 // Re-export main types at the linux module level for convenience
 pub use cgroup::{
