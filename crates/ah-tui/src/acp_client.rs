@@ -801,6 +801,35 @@ fn new_tui_acp_session_id() -> String {
 /// A terminal viewer and the task-manager's structured prompt socket are the
 /// two supported follow-up sources. Without either source, retaining the ACP
 /// process after `end_turn` only leaves a headless recorder waiting forever.
+/// The error a failed ACP run exits with: the one logged before the session
+/// first reported `Failed`, not shutdown diagnostics logged after it.
+#[derive(Debug, Default)]
+struct CausalError {
+    latest: Option<String>,
+    cause: Option<String>,
+}
+
+impl CausalError {
+    fn observe(&mut self, event: &CoreSessionEvent) {
+        match event {
+            CoreSessionEvent::Log {
+                level: LogLevel::Error,
+                message,
+                ..
+            } => self.latest = Some(message.clone()),
+            CoreSessionEvent::Status {
+                status: TaskState::Failed,
+                ..
+            } if self.cause.is_none() => self.cause = self.latest.clone(),
+            _ => {}
+        }
+    }
+
+    fn into_message(self) -> Option<String> {
+        self.cause.or(self.latest)
+    }
+}
+
 fn terminate_after_first_turn(
     one_turn: bool,
     run_viewer: bool,
@@ -2972,7 +3001,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Writer for basic-text mode that handles streaming output
     let mut basic_text_writer = BasicTextWriter::new();
     let mut final_status = None;
-    let mut provider_error = None;
+    let mut provider_error = CausalError::default();
     let mut prompt_dispatch_error = None;
 
     // Event processing loop
@@ -3014,9 +3043,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 
                 // Poll all available events
                 while let Some(event) = session.poll_event() {
-                    if let CoreSessionEvent::Log { level: LogLevel::Error, message, .. } = &event {
-                        provider_error = Some(message.clone());
-                    }
+                    provider_error.observe(&event);
                     // Forward to task manager socket if recording
                     if let Some(tx) = socket_forwarder.as_ref() {
                         let _ = tx.send(event.clone());
@@ -3240,7 +3267,9 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     if final_status == Some(TaskState::Failed) {
         anyhow::bail!(
             "{}",
-            provider_error.unwrap_or_else(|| "ACP agent turn failed".to_string())
+            provider_error
+                .into_message()
+                .unwrap_or_else(|| "ACP agent turn failed".to_string())
         );
     }
 
@@ -3257,6 +3286,35 @@ mod tests {
     use ah_server::recorder::{DaemonSessionClient, RecordingAggregator};
     use chrono::Utc;
     use std::time::Duration;
+
+    /// A failed run exits with the provider error that failed it, not with
+    /// whatever was logged while the bridge shut down afterwards.
+    #[test]
+    fn failed_run_reports_the_error_that_failed_it() {
+        let log = |message: &str| CoreSessionEvent::Log {
+            level: LogLevel::Error,
+            message: message.into(),
+            tool_execution_id: None,
+            ts: Utc::now(),
+        };
+        let failed = CoreSessionEvent::Status {
+            status: TaskState::Failed,
+            ts: Utc::now(),
+        };
+        let mut error = CausalError::default();
+        for event in [
+            log("You've hit your usage limit"),
+            failed.clone(),
+            log("bridge exited with status 1"),
+            failed,
+        ] {
+            error.observe(&event);
+        }
+        assert_eq!(
+            error.into_message().as_deref(),
+            Some("You've hit your usage limit")
+        );
+    }
 
     struct FailureLog {
         path: PathBuf,
