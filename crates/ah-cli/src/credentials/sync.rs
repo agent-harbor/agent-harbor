@@ -78,16 +78,27 @@ pub async fn run_sync_command(
         );
     }
 
-    // Resolve the platform server + the bearer token stored by `ah login`.
-    let server = crate::login::resolve_server(args.server.as_deref(), config)?;
-    let session_path = SessionStore::path_in(&credentials_dir);
-    let store = SessionStore::load(&session_path)?;
-    let entry = store.get(&server).ok_or_else(|| {
-        anyhow::anyhow!("no platform session for {server}; run `ah login --server {server}` first")
-    })?;
-
-    let transport = VaultSyncTransport::from_url(&server, entry.access_token.clone())
-        .with_context(|| format!("invalid platform server url: {server}"))?;
+    // Resolve the sync target. A `[servers.<name>]` catalog entry wins: an OSS
+    // `api_key` entry authenticates with `Authorization: ApiKey <key>` (no
+    // `ah login` session needed); otherwise fall back to the platform JWT that
+    // `ah login` stored in the SessionStore.
+    let (server, api_key) = resolve_sync_target(args.server.as_deref(), config)?;
+    let transport = match &api_key {
+        Some(key) => VaultSyncTransport::from_url_api_key(&server, key.clone())
+            .with_context(|| format!("invalid server url: {server}"))?,
+        None => {
+            let session_path = SessionStore::path_in(&credentials_dir);
+            let store = SessionStore::load(&session_path)?;
+            let entry = store.get(&server).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no session for {server}; run `ah login --server {server}` first, or \
+                     register an OSS server with `ah servers add <name> <url> --api-key <key>`"
+                )
+            })?;
+            VaultSyncTransport::from_url(&server, entry.access_token.clone())
+                .with_context(|| format!("invalid platform server url: {server}"))?
+        }
+    };
     let client = VaultSyncClient::new(transport);
 
     // --status: read-only report against the current local/remote versions.
@@ -125,6 +136,32 @@ pub async fn run_sync_command(
 }
 
 /// Resolve the vault passphrase: explicit flag → `AH_VAULT_PASSPHRASE` → prompt.
+/// Resolve the sync target to `(base_url, api_key)`.
+///
+/// A `[servers.<name>]` catalog entry (written by `ah servers add`) takes
+/// precedence: an `api_key` entry returns its key so the transport uses the OSS
+/// `Authorization: ApiKey <key>` scheme; an `oauth2`/`header` entry returns its
+/// URL with no key (the SessionStore JWT path). A raw URL or an unknown name
+/// falls through to [`crate::login::resolve_server`].
+fn resolve_sync_target(
+    server_arg: Option<&str>,
+    config: &ConfigResult,
+) -> Result<(String, Option<String>)> {
+    use ah_config_types::server::ServerAuthMode;
+    if let Some(name) = server_arg {
+        let catalog = crate::server_catalog::load_catalog(&config.paths.user).unwrap_or_default();
+        if let Some(entry) = catalog.get(name) {
+            let api_key = match entry.auth_mode {
+                ServerAuthMode::ApiKey => entry.api_key.clone(),
+                _ => None,
+            };
+            return Ok((entry.url.clone(), api_key));
+        }
+    }
+    let url = crate::login::resolve_server(server_arg, config)?;
+    Ok((url, None))
+}
+
 fn resolve_vault_passphrase(provided: Option<String>) -> Result<String> {
     if let Some(p) = provided {
         return Ok(p);
