@@ -2,7 +2,7 @@
 
 |             |                                                                     |
 | ----------- | ------------------------------------------------------------------- |
-| Status      | open                                                                |
+| Status      | resolved for the ephemeral runners; open for bare-metal             |
 | Recorded    | 2026-10-12                                                          |
 | Observed in | agent-harbor `e2ca99699` (`docs/zfs-namespace-delegation-research`) |
 | Area        | CI runner configuration, FUSE harness, fs-tests.yml                 |
@@ -88,19 +88,58 @@ left enabled it would fail on every pull request into `dev`. Local evidence from
 a developer shell does not transfer to these runners, because the shell is not
 inside the service sandbox.
 
-## Possible resolutions
+## Resolution: the ephemeral Incus runners can mount FUSE
 
-1. **Relax the sandbox for runners that need FUSE** — drop
-   `ProtectSystem=strict` (or carve out what FUSE needs) in the NixOS
-   `github-runner` module for these hosts. Host configuration, outside this
-   repository.
-2. **Move the job to the ephemeral Incus runners.** Those do not run the test
-   inside this systemd sandbox, which makes them the more promising target and
-   lines up with the standing goal of decommissioning the systemd runners. Not
-   yet measured: an unprivileged container also needs `/dev/fuse` and
-   `user_allow_other`.
-3. **Give FUSE its own runner class** with the sandbox relaxed, keeping the
-   stricter configuration for everything else.
+Measured, and the jobs were moved there. A container was launched from the live
+runner image (`vmh-linux-runner`, Debian bookworm) with the same configuration
+the GARM guests carry (`security.nesting`,
+`security.syscalls.intercept.mknod`), then exercised as the guests' real
+`runner` user:
 
-Until one of these lands, the harnesses are only runnable by hand, where they
-pass.
+| fact                                  | ephemeral guest                                            |
+| ------------------------------------- | ---------------------------------------------------------- |
+| `/dev/fuse`                           | present, `crw-rw-rw-`                                      |
+| `fusermount3`                         | setuid root, mode 4755 (Debian, not a wrapper)             |
+| in-guest runner service               | `User=runner`, **no** ProtectSystem/PrivateTmp/ProtectHome |
+| `runner` sudo                         | `(ALL) NOPASSWD: ALL`                                      |
+| mount as `runner`, no `allow_other`   | **rc=0 — mounts**                                          |
+| mount as `runner`, with `allow_other` | rc=1, `user_allow_other` not set                           |
+
+The in-guest runner is an ordinary unhardened service, which is precisely what
+the bare-metal runners are not. The only gap is `user_allow_other` being
+commented out in the image's `/etc/fuse.conf`. The harnesses need it, because
+several mount as the unprivileged user and then reach the mount through `sudo`
+(the control-plane harness runs the control CLI with `sudo -E`, pjdfstest runs
+`prove` under sudo), and without `allow_other` a FUSE mount is reachable only by
+the mounting user — root included.
+
+`scripts/check-fuse-prereqs.sh --provision` adds that line using the runner's
+own passwordless sudo and then **proves the mount works** before any harness
+runs, so a runner that cannot mount fails with one line rather than inside a
+harness. Enabling `user_allow_other` in the image recipe would be the better
+long-term home for it.
+
+Verified to classify all three environments correctly:
+
+| environment                                | result                                     |
+| ------------------------------------------ | ------------------------------------------ |
+| NixOS dev shell                            | 4/4 ok, exit 0                             |
+| ephemeral image as `runner`, fresh         | `user_allow_other` + mount MISSING, exit 1 |
+| ephemeral image as `runner`, `--provision` | 4/4 ok, exit 0                             |
+| bare-metal systemd sandbox, `--provision`  | mount MISSING (EACCES), exit 1             |
+
+`fs-tests.yml` now runs on `[self-hosted, linux, x64, ephemeral]` with that
+prerequisite step, and its old comment — which justified `bare-metal` by
+claiming FUSE "is not possible in an ephemeral container" — is corrected: the
+ephemeral guests are the only place it is possible today. Timeouts were raised
+to 180 minutes, matching ci.yml's ephemeral job, because a fresh guest builds
+the closure cold.
+
+### Still open for the bare-metal runners
+
+Nothing here fixes them. If they ever need to run FUSE, the sandbox has to
+change — drop `ProtectSystem=strict` in the NixOS `github-runner` module for
+those hosts, or give FUSE its own runner class with the sandbox relaxed. Both
+are host configuration, outside this repository. Since the direction is to
+decommission the systemd runners, the ephemeral route is preferred and this may
+never be worth doing.
