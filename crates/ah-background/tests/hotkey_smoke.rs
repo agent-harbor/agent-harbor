@@ -10,14 +10,14 @@ use std::{
     time::Duration,
 };
 
-use ah_core::task_manager::TaskLaunchParams;
-use ah_domain_types::AgentSoftware;
-use ah_tier1::{
+use ah_background::{
     AudioEntryCommand, AudioEntryController, AudioEntryEvent, DEFAULT_WINDOW_WIDTH,
     DesktopScreenContextMode, HIDE_ANIMATION_DURATION, LauncherAnimationPhase, LauncherController,
     LauncherMode, MAX_WINDOW_HEIGHT, MIN_WINDOW_HEIGHT, SHOW_ANIMATION_DURATION, Tier1LaunchClient,
     TrayAudioState, default_launcher_font_family, launcher_visual_config,
 };
+use ah_core::task_manager::TaskLaunchParams;
+use ah_domain_types::AgentSoftware;
 use slint::platform::{Key, WindowEvent};
 
 #[derive(Debug)]
@@ -65,7 +65,8 @@ struct TestLog {
 
 impl TestLog {
     fn new(name: &str) -> Self {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-tier1");
+        let dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-background");
         fs::create_dir_all(&dir).expect("create test log directory");
         let path = dir.join(format!("{}-{}.log", name, std::process::id()));
         let file = fs::File::create(&path).expect("create test log");
@@ -280,7 +281,7 @@ fn desktop_disclosure_ui_syncs_audio_events_and_stop_command_callback() {
     controller
         .apply_audio_entry_event_for_test(AudioEntryEvent::State(TrayAudioState::Transmitting));
     controller.apply_audio_entry_event_for_test(AudioEntryEvent::State(TrayAudioState::Sent));
-    let wav_path = PathBuf::from("/tmp/ah-tier1-ui-disclosure.wav");
+    let wav_path = PathBuf::from("/tmp/ah-background-ui-disclosure.wav");
     controller.apply_audio_entry_event_for_test(AudioEntryEvent::Sent {
         wav_path: wav_path.clone(),
     });
@@ -483,15 +484,15 @@ fn autocomplete_callback_wires_file_rows_and_ghost_text() {
     assert!(controller.autocomplete_visible_for_test());
     assert_eq!(
         controller.autocomplete_row_replacements_for_test()[0],
-        "@crates/ah-tier1/src/view_model.rs"
+        "@crates/ah-background/src/view_model.rs"
     );
     assert_eq!(
         controller.autocomplete_ghost_text_for_test(),
-        "@crates/ah-tier1/src/view_model.rs"
+        "@crates/ah-background/src/view_model.rs"
     );
 
     let accepted = controller.invoke_autocomplete_accept_for_test("open @view");
-    assert_eq!(accepted, "open @crates/ah-tier1/src/view_model.rs ");
+    assert_eq!(accepted, "open @crates/ah-background/src/view_model.rs ");
 }
 
 #[test]
@@ -590,14 +591,20 @@ fn options_panel_callbacks_refresh_advanced_options() {
     controller.invoke_panel_activate_for_test("containers");
 
     let options = controller.advanced_options_for_test();
-    assert_eq!(options.split_mode, ah_tier1::AdvancedSplitMode::Horizontal);
+    assert_eq!(
+        options.split_mode,
+        ah_background::AdvancedSplitMode::Horizontal
+    );
     assert_eq!(
         options.workspace_mode,
-        ah_tier1::AdvancedWorkspaceMode::CowOverlay
+        ah_background::AdvancedWorkspaceMode::CowOverlay
     );
     assert_eq!(options.timeout_minutes, 90);
     assert!(!options.record_mode);
-    assert_eq!(options.delivery, ah_tier1::AdvancedDelivery::NotifyOnly);
+    assert_eq!(
+        options.delivery,
+        ah_background::AdvancedDelivery::NotifyOnly
+    );
     assert!(options.allow_web_search);
     assert!(!options.allow_network);
     assert!(options.allow_containers);

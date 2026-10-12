@@ -60,17 +60,17 @@ pub use audio::{
     VOICE_LEADER_SUFFIX_ENV_VAR, VOICE_MAX_CAPTURE_SECONDS_ENV_VAR,
     VOICE_MICROPHONE_DEVICE_ENV_VAR, VOICE_SAVE_AUDIO_ENV_VAR, VOICE_SILENCE_TIMEOUT_MS_ENV_VAR,
     VoiceDesktopConfig, always_on_memory_reservation_bytes, default_hold_to_talk_hotkey_string,
-    parse_audio_device_selection, strip_leader_phrase, wav_data_is_effectively_empty_or_silent,
+    parse_audio_device_selection, wav_data_is_effectively_empty_or_silent,
 };
 pub use autostart::{
     APP_ID, APP_NAME, AutostartAction, AutostartError, AutostartOutcome, AutostartPaths,
-    AutostartState, AutostartStatus, CommandOutput, CommandRunner, CommandSpec, LingerState,
-    SYSTEMD_UNIT_NAME, StartScope, SystemCommandRunner, TIER1_APP, WINDOWS_RUN_KEY_PATH,
-    WINDOWS_RUN_VALUE_NAME, install_for_current_platform, install_linux, install_macos,
-    install_windows, render_linux_systemd_unit, render_macos_launchd_plist,
-    render_windows_run_value, status_for_current_platform, tier1_spec, tier1_spec_for_current_exe,
-    uninstall_for_current_platform, uninstall_linux, uninstall_macos, uninstall_windows,
-    windows_install_command, windows_uninstall_command,
+    AutostartState, AutostartStatus, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec,
+    LingerState, SYSTEMD_UNIT_NAME, StartScope, SystemCommandRunner, WINDOWS_RUN_KEY_PATH,
+    WINDOWS_RUN_VALUE_NAME, background_spec, background_spec_for_current_exe,
+    install_for_current_platform, install_linux, install_macos, install_windows,
+    render_linux_systemd_unit, render_macos_launchd_plist, render_windows_run_value,
+    status_for_current_platform, uninstall_for_current_platform, uninstall_linux, uninstall_macos,
+    uninstall_windows, windows_install_command, windows_uninstall_command,
 };
 pub use tray::{
     RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_NEW_CHAT_ID, TRAY_MENU_NEW_TASK_ID, TRAY_MENU_OPEN_APP_ID,
@@ -154,11 +154,11 @@ pub fn default_launcher_font_family() -> &'static str {
 }
 
 /// Compatibility environment variable used to configure the coding-task hotkey.
-pub const HOTKEY_ENV_VAR: &str = "AH_TIER1_HOTKEY";
+pub const HOTKEY_ENV_VAR: &str = "AH_BACKGROUND_HOTKEY";
 /// Environment variable used to configure the coding-task launcher hotkey.
-pub const CODING_HOTKEY_ENV_VAR: &str = "AH_TIER1_CODING_HOTKEY";
+pub const CODING_HOTKEY_ENV_VAR: &str = "AH_BACKGROUND_CODING_HOTKEY";
 /// Environment variable used to configure the web-chat launcher hotkey.
-pub const CHAT_HOTKEY_ENV_VAR: &str = "AH_TIER1_CHAT_HOTKEY";
+pub const CHAT_HOTKEY_ENV_VAR: &str = "AH_BACKGROUND_CHAT_HOTKEY";
 
 /// Diagnostic label for the global hotkey backend selected by this build.
 ///
@@ -307,8 +307,8 @@ impl Default for Tier1Config {
     }
 }
 
-/// Tray settings from `AH_TIER1_TRAY_ANIMATION` and
-/// `AH_TIER1_TRAY_TARGET_TOKENS_PER_SEC`.
+/// Tray settings from `AH_BACKGROUND_TRAY_ANIMATION` and
+/// `AH_BACKGROUND_TRAY_TARGET_TOKENS_PER_SEC`.
 fn tray_settings_from_env() -> anyhow::Result<tray_activity::TraySettings> {
     tray_settings_from_env_values(|key| env::var(key).ok())
 }
@@ -335,7 +335,7 @@ fn tray_settings_from_env_values(
 
 impl Tier1Config {
     /// Build launcher configuration from command-line arguments and the
-    /// `AH_TIER1_HOTKEY` environment variable.
+    /// `AH_BACKGROUND_HOTKEY` environment variable.
     pub fn from_args_and_env<I, S>(args: I) -> anyhow::Result<Self>
     where
         I: IntoIterator<Item = S>,
@@ -1525,9 +1525,9 @@ fn place_launcher_window(window: &slint::Window) {
 fn configure_launcher_visuals(ui: &LauncherWindow) {
     let visual_config = launcher_visual_config();
     ui.set_launcher_font_family(visual_config.font_family.into());
-    // The window follows the system appearance; AH_TIER1_THEME=dark|light
+    // The window follows the system appearance; AH_BACKGROUND_THEME=dark|light
     // pins it.
-    if let Ok(theme) = env::var("AH_TIER1_THEME") {
+    if let Ok(theme) = env::var("AH_BACKGROUND_THEME") {
         ui.global::<Theme>().set_override(theme.into());
     }
 }
@@ -1682,7 +1682,7 @@ fn session_launch_result_to_submission_result(result: TaskLaunchResult) -> Resul
 async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
     let pid_file_path = tier1_daemon_pid_file_path();
     let control_sock_path = tier1_daemon_control_socket_path();
-    let ah_bin = env::var_os("AH_TIER1_AH_BIN").unwrap_or_else(|| OsString::from("ah"));
+    let ah_bin = env::var_os("AH_BACKGROUND_AH_BIN").unwrap_or_else(|| OsString::from("ah"));
     let log_file = pid_file_path.with_extension("log");
     let mut spawn_env: Vec<(OsString, OsString)> = env::vars_os().collect();
     spawn_env.push((
@@ -1845,7 +1845,7 @@ fn hide_launcher(
     let effect = animation.lock().expect("launcher animation mutex poisoned").hide();
     if let Err(err) = apply_launcher_animation_effect(ui, visible, animation, effect, false) {
         write_diagnostic(format_args!(
-            "ah-tier1 failed to hide launcher window: {err:#}"
+            "ah-background failed to hide launcher window: {err:#}"
         ));
     }
 }
@@ -1858,7 +1858,7 @@ fn hide_launcher_immediately(
     let effect = animation.lock().expect("launcher animation mutex poisoned").complete_hide_now();
     if let Err(err) = apply_launcher_animation_effect(ui, visible, animation, effect, false) {
         write_diagnostic(format_args!(
-            "ah-tier1 failed to hide launcher window: {err:#}"
+            "ah-background failed to hide launcher window: {err:#}"
         ));
     }
 }
@@ -1995,7 +1995,7 @@ fn recover_hidden_after_animation_error(
     let recovery = animation.lock().expect("launcher animation mutex poisoned").complete_hide_now();
     if let Err(err) = apply_launcher_animation_effect(ui, visible, animation, recovery, false) {
         write_diagnostic(format_args!(
-            "ah-tier1 failed to recover hidden launcher state: {err:#}"
+            "ah-background failed to recover hidden launcher state: {err:#}"
         ));
     }
 }
@@ -2104,12 +2104,12 @@ fn select_resident_launcher_backend() -> anyhow::Result<()> {
 }
 
 /// Where the resident launcher records that an instance is running: next
-/// to the daemon's PID file, or `AH_TIER1_INSTANCE_LOCK`.
+/// to the daemon's PID file, or `AH_BACKGROUND_INSTANCE_LOCK`.
 fn tier1_instance_lock_path() -> PathBuf {
-    env::var_os("AH_TIER1_INSTANCE_LOCK")
+    env::var_os("AH_BACKGROUND_INSTANCE_LOCK")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| tier1_daemon_pid_file_path().with_file_name("tier1.lock"))
+        .unwrap_or_else(|| tier1_daemon_pid_file_path().with_file_name("ah-background.lock"))
 }
 
 /// Take the resident launcher's instance lock, or `None` when another
@@ -2139,7 +2139,7 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     let lock_path = tier1_instance_lock_path();
     let Some(_instance_lock) = acquire_tier1_instance_lock(&lock_path)? else {
         write_diagnostic(format_args!(
-            "ah-tier1 is already running (instance lock {})",
+            "ah-background is already running (instance lock {})",
             lock_path.display()
         ));
         return Ok(());
@@ -2228,7 +2228,7 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
             ) {
                 Ok(tray) => *installed.borrow_mut() = Some(tray),
                 Err(err) => write_diagnostic(format_args!(
-                    "ah-tier1 failed to install the tray icon: {err:#}"
+                    "ah-background failed to install the tray icon: {err:#}"
                 )),
             }
         });
@@ -2336,11 +2336,14 @@ fn capture_visuals(output_dir: PathBuf) -> anyhow::Result<()> {
     }
 
     write_diagnostic(format_args!(
-        "ah-tier1 capture-visuals: wrote {} screenshots",
+        "ah-background capture-visuals: wrote {} screenshots",
         captured_paths.len()
     ));
     for path in captured_paths {
-        write_diagnostic(format_args!("ah-tier1 capture-visuals: {}", path.display()));
+        write_diagnostic(format_args!(
+            "ah-background capture-visuals: {}",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -2437,7 +2440,10 @@ fn capture_tray_gallery(output: &std::path::Path) -> anyhow::Result<()> {
     sheet
         .save(output)
         .with_context(|| format!("writing tray gallery {}", output.display()))?;
-    write_diagnostic(format_args!("ah-tier1 tray gallery: {}", output.display()));
+    write_diagnostic(format_args!(
+        "ah-background tray gallery: {}",
+        output.display()
+    ));
     Ok(())
 }
 
@@ -2484,9 +2490,9 @@ fn preview_scenario(slug: &str) -> anyhow::Result<()> {
         let result =
             shown.show().and_then(|()| apply_visual_capture_scenario(&shown, scenario.kind));
         match result {
-            Ok(()) => write_diagnostic(format_args!("ah-tier1 preview: showing {slug}")),
+            Ok(()) => write_diagnostic(format_args!("ah-background preview: showing {slug}")),
             Err(err) => {
-                write_diagnostic(format_args!("ah-tier1 preview failed: {err:#}"));
+                write_diagnostic(format_args!("ah-background preview failed: {err:#}"));
                 let _ = slint::quit_event_loop();
             }
         }
@@ -2513,7 +2519,7 @@ fn preview_notification(link: String) -> anyhow::Result<()> {
         };
         let notification = tray_feedback::feedback_notification(&entry, "Click to open it.");
         notifications::post(&notification.title, &notification.body, Some(link));
-        write_diagnostic(format_args!("ah-tier1 preview: notification posted"));
+        write_diagnostic(format_args!("ah-background preview: notification posted"));
     });
     slint::run_event_loop_until_quit().context("Slint event loop failed")?;
     drop(controller);
@@ -2571,7 +2577,7 @@ fn apply_visual_capture_scenario(
     kind: VisualCaptureScenarioKind,
 ) -> anyhow::Result<()> {
     use VisualCaptureScenarioKind as Kind;
-    let filled_task = "Refactor the Tier-1 launcher capture path in @agent-harbor with @codex*3. Start from @crates/ah-tier1/src/lib.rs, then /test-rust";
+    let filled_task = "Refactor the Tier-1 launcher capture path in @agent-harbor with @codex*3. Start from @crates/ah-background/src/lib.rs, then /test-rust";
     let filled_chat = "@claude @chatgpt /research Which Rust GUI automation approach is safest for reviewing native Slint windows?";
     let prompt = match kind {
         Kind::CodingEmpty | Kind::ChatEmpty | Kind::CodingHoldToTalk => "",
@@ -2585,7 +2591,7 @@ fn apply_visual_capture_scenario(
         Kind::CodingAgentAutocomplete => "Refactor the launcher capture path with @c",
         Kind::CodingFileAutocomplete => "Refactor the launcher capture path, start from @lib",
         Kind::CodingLongPrompt => {
-            "Refactor the Tier-1 launcher visual capture path with deterministic headless screenshots, capture both shortcuts in dark and light themes, preserve keyboard-first behavior everywhere, document the review loop in the visual design guide, make sure the composer grows with the prompt but scrolls after a comfortable height, and keep all Rust tests passing before handoff. Use @claude*2 and start from @crates/ah-tier1/ui/launcher.slint"
+            "Refactor the Tier-1 launcher visual capture path with deterministic headless screenshots, capture both shortcuts in dark and light themes, preserve keyboard-first behavior everywhere, document the review loop in the visual design guide, make sure the composer grows with the prompt but scrolls after a comfortable height, and keep all Rust tests passing before handoff. Use @claude*2 and start from @crates/ah-background/ui/launcher.slint"
         }
         Kind::ChatFilled
         | Kind::ChatServicesPanel
@@ -2737,12 +2743,12 @@ fn visual_capture_backend_label() -> &'static str {
 
 fn install_autostart(binary_path: Option<PathBuf>) -> anyhow::Result<()> {
     let spec = match binary_path {
-        Some(path) => autostart::tier1_spec(path),
-        None => autostart::tier1_spec_for_current_exe()?,
+        Some(path) => autostart::background_spec(path),
+        None => autostart::background_spec_for_current_exe()?,
     };
     let outcome = install_for_current_platform(&spec)?;
     write_diagnostic(format_args!(
-        "ah-tier1 install: {} — {}",
+        "ah-background install: {} — {}",
         outcome.action.as_str(),
         outcome.status.summary()
     ));
@@ -2752,7 +2758,7 @@ fn install_autostart(binary_path: Option<PathBuf>) -> anyhow::Result<()> {
 fn uninstall_autostart() -> anyhow::Result<()> {
     let outcome = uninstall_for_current_platform()?;
     write_diagnostic(format_args!(
-        "ah-tier1 uninstall: {} — {}",
+        "ah-background uninstall: {} — {}",
         outcome.action.as_str(),
         outcome.status.summary()
     ));
@@ -2788,29 +2794,32 @@ fn spawn_audio_event_dispatcher(
     animation: Arc<Mutex<LauncherAnimationController>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
-        .name("ah-tier1-audio-events".to_owned())
+        .name("ah-background-audio-events".to_owned())
         .spawn(move || {
             while let Ok(event) = rx.recv() {
                 match &event {
                     AudioEntryEvent::State(state) => {
                         let _ = tray_update_tx.send(tray::TrayUpdate::Audio(*state));
-                        write_diagnostic(format_args!("ah-tier1 audio: state={}", state.label()));
+                        write_diagnostic(format_args!(
+                            "ah-background audio: state={}",
+                            state.label()
+                        ));
                     }
                     AudioEntryEvent::Error(error) => {
-                        write_diagnostic(format_args!("ah-tier1 audio: error={error}"));
+                        write_diagnostic(format_args!("ah-background audio: error={error}"));
                     }
                     AudioEntryEvent::Sent { wav_path } => {
                         write_diagnostic(format_args!(
-                            "ah-tier1 audio: sent wav={}",
+                            "ah-background audio: sent wav={}",
                             wav_path.display()
                         ));
                     }
                     AudioEntryEvent::DictationStarted => {
-                        write_diagnostic(format_args!("ah-tier1 audio: dictation started"));
+                        write_diagnostic(format_args!("ah-background audio: dictation started"));
                     }
                     AudioEntryEvent::Transcript { text } => {
                         write_diagnostic(format_args!(
-                            "ah-tier1 audio: transcript chars={}",
+                            "ah-background audio: transcript chars={}",
                             text.chars().count()
                         ));
                     }
@@ -2861,7 +2870,7 @@ fn apply_audio_event_to_launcher(
         if !visible.load(Ordering::SeqCst) {
             if let Err(err) = show_launcher(ui, visible, animation, configure_native_window) {
                 write_diagnostic(format_args!(
-                    "ah-tier1 failed to show launcher for dictation: {err:#}"
+                    "ah-background failed to show launcher for dictation: {err:#}"
                 ));
             }
         }
@@ -2881,11 +2890,13 @@ fn queue_launcher_action(
             return;
         };
         if let Err(err) = apply_launcher_action(&ui, &view_model, &visible, &animation, action) {
-            write_diagnostic(format_args!("ah-tier1 launcher action failed: {err:#}"));
+            write_diagnostic(format_args!(
+                "ah-background launcher action failed: {err:#}"
+            ));
         }
     }) {
         write_diagnostic(format_args!(
-            "ah-tier1 failed to queue launcher action: {err:#}"
+            "ah-background failed to queue launcher action: {err:#}"
         ));
     }
 }
@@ -3013,13 +3024,13 @@ const FULL_APP_ID: &str = "com.agentharbor.AgentHarbor";
 
 fn open_clicked_link(link: &str) {
     if let Err(err) = open_link(link) {
-        write_diagnostic(format_args!("ah-tier1 could not open {link}: {err:#}"));
+        write_diagnostic(format_args!("ah-background could not open {link}: {err:#}"));
     }
 }
 
 /// The Agent Harbor app that ships this process:
 /// `Agent Harbor.app/Contents/Library/LoginItems/`
-/// `Agent Harbor Background Process.app/Contents/MacOS/ah-tier1`.
+/// `Agent Harbor Background Process.app/Contents/MacOS/ah-background`.
 #[cfg(target_os = "macos")]
 fn enclosing_full_app() -> Option<PathBuf> {
     enclosing_full_app_of(&env::current_exe().ok()?)
@@ -3058,7 +3069,7 @@ fn open_full_app() -> anyhow::Result<()> {
         // the running window forward.
         let Some(binary) = full_app_binary() else {
             write_diagnostic(format_args!(
-                "ah-tier1: the Agent Harbor app has not told Tier 1 where it is installed yet; \
+                "ah-background: the Agent Harbor app has not told Tier 1 where it is installed yet; \
                  start it once from the desktop"
             ));
             return Ok(());
@@ -3071,13 +3082,13 @@ fn open_full_app() -> anyhow::Result<()> {
 }
 
 /// Environment variable through which the app tells Tier 1 its own
-/// executable (src/main/tier1-launcher.ts), for "Open Agent Harbor".
-pub const APP_BIN_ENV_VAR: &str = "AH_TIER1_APP_BIN";
+/// executable (src/main/background-process.ts), for "Open Agent Harbor".
+pub const APP_BIN_ENV_VAR: &str = "AH_BACKGROUND_APP_BIN";
 
 /// Where the app executable is remembered, so a Tier 1 started at login
 /// (without the app's environment) can still open the app.
 fn full_app_record_path() -> PathBuf {
-    tier1_daemon_pid_file_path().with_file_name("tier1-app-path")
+    tier1_daemon_pid_file_path().with_file_name("ah-background-app-path")
 }
 
 fn record_full_app_binary() {
@@ -3087,7 +3098,7 @@ fn record_full_app_binary() {
     if let Err(err) = write_full_app_record(&full_app_record_path(), std::path::Path::new(&binary))
     {
         write_diagnostic(format_args!(
-            "ah-tier1 could not remember the app location: {err:#}"
+            "ah-background could not remember the app location: {err:#}"
         ));
     }
 }
@@ -3131,7 +3142,7 @@ fn verify_hotkey_x11(config: Tier1Config, timeout: Duration) -> anyhow::Result<(
     )?;
 
     write_diagnostic(format_args!(
-        "ah-tier1 verify-hotkey-x11: registered hotkey={} hidden=true width={}",
+        "ah-background verify-hotkey-x11: registered hotkey={} hidden=true width={}",
         hotkey, DEFAULT_WINDOW_WIDTH
     ));
 
@@ -3162,7 +3173,9 @@ fn verify_hotkey_x11(config: Tier1Config, timeout: Duration) -> anyhow::Result<(
         ));
     }
 
-    write_diagnostic(format_args!("ah-tier1 verify-hotkey-x11: visible=true"));
+    write_diagnostic(format_args!(
+        "ah-background verify-hotkey-x11: visible=true"
+    ));
     Ok(())
 }
 
@@ -3181,7 +3194,7 @@ fn measure_idle_cpu(config: Tier1Config, duration: Duration) -> anyhow::Result<(
     let start = platform::CpuSample::read().context("failed to read initial CPU sample")?;
 
     write_diagnostic(format_args!(
-        "ah-tier1 measure-idle-cpu: registered hotkey={} hidden=true duration_s={:.3}",
+        "ah-background measure-idle-cpu: registered hotkey={} hidden=true duration_s={:.3}",
         hotkey,
         duration.as_secs_f64()
     ));
@@ -3192,7 +3205,7 @@ fn measure_idle_cpu(config: Tier1Config, duration: Duration) -> anyhow::Result<(
         .context("failed to read final CPU sample")?;
 
     write_diagnostic(format_args!(
-        "ah-tier1 measure-idle-cpu: elapsed_s={:.3} process_cpu_s={:.6} cpu_percent={:.4}",
+        "ah-background measure-idle-cpu: elapsed_s={:.3} process_cpu_s={:.6} cpu_percent={:.4}",
         measurement.elapsed.as_secs_f64(),
         measurement.process_cpu_seconds,
         measurement.cpu_percent
@@ -3266,7 +3279,7 @@ fn measure_audio_footprint(config: Tier1Config, duration: Duration) -> anyhow::R
     );
 
     write_diagnostic(format_args!(
-        "ah-tier1 measure-audio-footprint: duration_s={:.3} hold_to_talk_hotkey={} always_on_leader={:?}",
+        "ah-background measure-audio-footprint: duration_s={:.3} hold_to_talk_hotkey={} always_on_leader={:?}",
         duration.as_secs_f64(),
         config.voice.hold_to_talk_hotkey,
         config.voice.leader_phrase()
@@ -3379,11 +3392,11 @@ impl AudioFootprintReport {
     fn diagnostic_lines(&self) -> Vec<String> {
         vec![
             format!(
-                "ah-tier1 measure-audio-footprint: baseline rss_bytes={} threads={} fds={}",
+                "ah-background measure-audio-footprint: baseline rss_bytes={} threads={} fds={}",
                 self.baseline.rss_bytes, self.baseline.threads, self.baseline.fds
             ),
             format!(
-                "ah-tier1 measure-audio-footprint: hold_to_talk_idle rss_bytes={} delta_bytes={} threads={} delta_threads={} fds={} delta_fds={} cpu_percent={:.4}",
+                "ah-background measure-audio-footprint: hold_to_talk_idle rss_bytes={} delta_bytes={} threads={} delta_threads={} fds={} delta_fds={} cpu_percent={:.4}",
                 self.hold_to_talk_idle.sample.rss_bytes,
                 self.hold_to_talk_idle.rss_delta_bytes,
                 self.hold_to_talk_idle.sample.threads,
@@ -3393,7 +3406,7 @@ impl AudioFootprintReport {
                 self.hold_to_talk_idle.cpu_percent
             ),
             format!(
-                "ah-tier1 measure-audio-footprint: always_on_enabled rss_bytes={} delta_bytes={} reserved_bytes={} threads={} delta_threads={} fds={} delta_fds={} cpu_percent={:.4}",
+                "ah-background measure-audio-footprint: always_on_enabled rss_bytes={} delta_bytes={} reserved_bytes={} threads={} delta_threads={} fds={} delta_fds={} cpu_percent={:.4}",
                 self.always_on.sample.rss_bytes,
                 self.always_on.rss_delta_bytes,
                 self.always_on.reserved_bytes.unwrap_or(0),
@@ -3628,7 +3641,7 @@ fn measure_ttfp(config: Tier1Config, cycles: usize, timeout: Duration) -> anyhow
         })?;
 
     write_diagnostic(format_args!(
-        "ah-tier1 measure-ttfp: registered hotkey={} backend={} hidden=true cycles={} timeout_ms={} timestamp={}",
+        "ah-background measure-ttfp: registered hotkey={} backend={} hidden=true cycles={} timeout_ms={} timestamp={}",
         hotkey,
         measurement_hotkey.backend_name(),
         cycles,
@@ -3636,11 +3649,11 @@ fn measure_ttfp(config: Tier1Config, cycles: usize, timeout: Duration) -> anyhow
         measurement_hotkey.timestamp_label()
     ));
     write_diagnostic(format_args!(
-        "ah-tier1 measure-ttfp: limitation=Slint 1.13.1 exposes Window::set_rendering_notifier AfterRendering, which timestamps after scene rendering but before presentation/swap completion"
+        "ah-background measure-ttfp: limitation=Slint 1.13.1 exposes Window::set_rendering_notifier AfterRendering, which timestamps after scene rendering but before presentation/swap completion"
     ));
     if measurement_hotkey.needs_manual_trigger() {
         write_diagnostic(format_args!(
-            "ah-tier1 measure-ttfp: manual_trigger_required=true limitation=macOS synthetic key events would require Accessibility permission, so this diagnostic waits for real user hotkey presses"
+            "ah-background measure-ttfp: manual_trigger_required=true limitation=macOS synthetic key events would require Accessibility permission, so this diagnostic waits for real user hotkey presses"
         ));
     }
 
@@ -3701,7 +3714,7 @@ fn run_ttfp_driver(driver: TtfpDriver) -> anyhow::Result<()> {
     for cycle in 1..=driver.cycles {
         if driver.needs_manual_trigger {
             write_diagnostic(format_args!(
-                "ah-tier1 measure-ttfp: cycle={cycle} waiting_for_manual_hotkey=true"
+                "ah-background measure-ttfp: cycle={cycle} waiting_for_manual_hotkey=true"
             ));
         }
         (driver.trigger)().context("failed to trigger registered global hotkey")?;
@@ -3737,7 +3750,7 @@ fn run_ttfp_driver(driver: TtfpDriver) -> anyhow::Result<()> {
 
         let elapsed = frame.elapsed();
         write_diagnostic(format_args!(
-            "ah-tier1 measure-ttfp: cycle={cycle} hotkey_to_first_frame_us={}",
+            "ah-background measure-ttfp: cycle={cycle} hotkey_to_first_frame_us={}",
             elapsed.as_micros()
         ));
         samples.push(elapsed);
@@ -3754,7 +3767,7 @@ fn run_ttfp_driver(driver: TtfpDriver) -> anyhow::Result<()> {
 
     let stats = TtfpStats::from_samples(&samples)?;
     write_diagnostic(format_args!(
-        "ah-tier1 measure-ttfp: cycles={} median_us={} p95_us={} p99_us={}",
+        "ah-background measure-ttfp: cycles={} median_us={} p95_us={} p99_us={}",
         stats.cycles, stats.median_us, stats.p95_us, stats.p99_us
     ));
 
@@ -3876,7 +3889,7 @@ impl RegisteredLauncherShortcuts {
                 Ok(portal) => return Ok(Self::Portal(portal)),
                 Err(err) => {
                     write_diagnostic(format_args!(
-                        "ah-tier1 wayland global shortcuts portal unavailable: {err:#}; falling back to global-hotkey"
+                        "ah-background wayland global shortcuts portal unavailable: {err:#}; falling back to global-hotkey"
                     ));
                 }
             }
@@ -3965,7 +3978,7 @@ impl RegisteredLauncherHotKeys {
                             true,
                         ) {
                             write_diagnostic(format_args!(
-                                "ah-tier1 direct hotkey activation failed: {err:#}"
+                                "ah-background direct hotkey activation failed: {err:#}"
                             ));
                         }
                     }
@@ -4006,7 +4019,7 @@ impl LinuxPortalLauncherHotKeys {
     ) -> anyhow::Result<Self> {
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
-            .name("ah-tier1-wayland-global-shortcuts".to_owned())
+            .name("ah-background-wayland-global-shortcuts".to_owned())
             .spawn(move || {
                 let runtime =
                     match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -4028,7 +4041,7 @@ impl LinuxPortalLauncherHotKeys {
                 ));
                 if let Err(err) = result {
                     write_diagnostic(format_args!(
-                        "ah-tier1 wayland global shortcuts portal stopped: {err:#}"
+                        "ah-background wayland global shortcuts portal stopped: {err:#}"
                     ));
                 }
             })
@@ -4078,7 +4091,7 @@ async fn run_linux_global_shortcuts_portal(
         .context("binding XDG global shortcuts")?;
     let response = request.response().context("XDG global shortcuts bind response")?;
     write_diagnostic(format_args!(
-        "ah-tier1 wayland global shortcuts portal: version={} shortcuts={}",
+        "ah-background wayland global shortcuts portal: version={} shortcuts={}",
         proxy.version(),
         response.shortcuts().len()
     ));
@@ -4164,7 +4177,7 @@ fn queue_direct_entry_activation(
                 apply_launcher_hotkey_activation(&ui, &view_model, &visible, &animation, mode, true)
             {
                 write_diagnostic(format_args!(
-                    "ah-tier1 portal hotkey activation failed: {err:#}"
+                    "ah-background portal hotkey activation failed: {err:#}"
                 ));
             }
         }
@@ -4411,8 +4424,8 @@ impl KwinWaylandMeasurementHotKey {
         hidden_hotkey_tx: mpsc::Sender<HotkeyActivation>,
     ) -> anyhow::Result<Self> {
         let process_id = std::process::id();
-        let action_name = format!("ah-tier1-measure-ttfp-{process_id}");
-        let plugin_name = format!("ah-tier1-ttfp-{process_id}");
+        let action_name = format!("ah-background-measure-ttfp-{process_id}");
+        let plugin_name = format!("ah-background-ttfp-{process_id}");
         let script_path = env::temp_dir().join(format!("{plugin_name}.js"));
         std::fs::write(
             &script_path,
@@ -4466,11 +4479,11 @@ impl KwinWaylandMeasurementHotKey {
             .context("timed out waiting for dbus-monitor to attach to KGlobalAccel")?;
 
         write_diagnostic(format_args!(
-            "ah-tier1 measure-ttfp: kwin_wayland_shortcut={} activation=org.kde.kglobalaccel.Component.invokeShortcut",
+            "ah-background measure-ttfp: kwin_wayland_shortcut={} activation=org.kde.kglobalaccel.Component.invokeShortcut",
             action_name
         ));
         write_diagnostic(format_args!(
-            "ah-tier1 measure-ttfp: diagnostic_only=true limitation=KGlobalAccel invokeShortcut bypasses compositor key-event matching and is not an M12b L2c validation"
+            "ah-background measure-ttfp: diagnostic_only=true limitation=KGlobalAccel invokeShortcut bypasses compositor key-event matching and is not an M12b L2c validation"
         ));
 
         Ok(Self {
@@ -5153,8 +5166,9 @@ mod tests {
 
     #[test]
     fn parses_cli_hotkey_override() {
-        let config = Tier1Config::from_args_and_env(["ah-tier1", "--hotkey", "Ctrl+Shift+Space"])
-            .expect("valid hotkey");
+        let config =
+            Tier1Config::from_args_and_env(["ah-background", "--hotkey", "Ctrl+Shift+Space"])
+                .expect("valid hotkey");
 
         assert_eq!(config.coding_hotkey, "Ctrl+Shift+Space");
         assert_eq!(config.chat_hotkey, default_chat_hotkey_string());
@@ -5167,13 +5181,13 @@ mod tests {
             app_handles_url("https://example.com/"),
             "a browser opens web links"
         );
-        assert!(!app_handles_url("ah-tier1-no-such-scheme://x"));
+        assert!(!app_handles_url("ah-background-no-such-scheme://x"));
     }
 
     #[test]
     fn remembers_the_app_location_for_later_launches() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let record = dir.path().join("state").join("tier1-app-path");
+        let record = dir.path().join("state").join("ah-background-app-path");
         let app = dir.path().join("agent-harbor");
         std::fs::write(&app, b"").expect("fake app");
 
@@ -5190,16 +5204,16 @@ mod tests {
     fn finds_the_app_bundle_that_ships_the_launcher() {
         let exe = std::path::Path::new(
             "/Applications/Agent Harbor.app/Contents/Library/LoginItems/\
-             Agent Harbor Background Process.app/Contents/MacOS/ah-tier1",
+             Agent Harbor Background Process.app/Contents/MacOS/ah-background",
         );
         assert_eq!(
             enclosing_full_app_of(exe),
             Some(PathBuf::from("/Applications/Agent Harbor.app"))
         );
         for elsewhere in [
-            "/Users/me/target/debug/ah-tier1",
-            "/Applications/Agent Harbor.app/Contents/Resources/cli/ah-tier1",
-            "/tmp/Agent Harbor Background Process.app/Contents/MacOS/ah-tier1",
+            "/Users/me/target/debug/ah-background",
+            "/Applications/Agent Harbor.app/Contents/Resources/cli/ah-background",
+            "/tmp/Agent Harbor Background Process.app/Contents/MacOS/ah-background",
         ] {
             assert_eq!(
                 enclosing_full_app_of(std::path::Path::new(elsewhere)),
@@ -5212,7 +5226,7 @@ mod tests {
     #[test]
     fn parses_tray_settings() {
         let config = Tier1Config::from_args_and_env([
-            "ah-tier1",
+            "ah-background",
             "--no-tray-animation",
             "--tray-target-tokens-per-sec",
             "250",
@@ -5222,7 +5236,7 @@ mod tests {
         assert_eq!(config.tray.target_tokens_per_sec, Some(250.0));
 
         let config = Tier1Config::from_args_and_env([
-            "ah-tier1",
+            "ah-background",
             "--tray-animation=on",
             "--tray-target-tokens-per-sec=0",
         ])
@@ -5231,7 +5245,7 @@ mod tests {
         assert_eq!(config.tray.target_tokens_per_sec, Some(0.0));
 
         for bad in ["-1", "NaN", "inf", "fast"] {
-            Tier1Config::from_args_and_env(["ah-tier1", "--tray-target-tokens-per-sec", bad])
+            Tier1Config::from_args_and_env(["ah-background", "--tray-target-tokens-per-sec", bad])
                 .expect_err("invalid target rate");
         }
     }
@@ -5239,8 +5253,8 @@ mod tests {
     #[test]
     fn reads_tray_settings_from_env() {
         let settings = tray_settings_from_env_values(|key| match key {
-            "AH_TIER1_TRAY_ANIMATION" => Some("false".to_owned()),
-            "AH_TIER1_TRAY_TARGET_TOKENS_PER_SEC" => Some("120.5".to_owned()),
+            "AH_BACKGROUND_TRAY_ANIMATION" => Some("false".to_owned()),
+            "AH_BACKGROUND_TRAY_TARGET_TOKENS_PER_SEC" => Some("120.5".to_owned()),
             _ => None,
         })
         .expect("valid env");
@@ -5254,7 +5268,7 @@ mod tests {
     #[test]
     fn parses_direct_entry_hotkey_overrides() {
         let config = Tier1Config::from_args_and_env([
-            "ah-tier1",
+            "ah-background",
             "--coding-hotkey",
             "Ctrl+Shift+Space",
             "--chat-hotkey=Ctrl+Alt+Shift+Space",
@@ -5270,7 +5284,7 @@ mod tests {
     #[test]
     fn rejects_duplicate_direct_entry_hotkeys() {
         let err = Tier1Config::from_args_and_env([
-            "ah-tier1",
+            "ah-background",
             "--coding-hotkey",
             "Ctrl+Shift+Space",
             "--chat-hotkey",
@@ -5284,7 +5298,7 @@ mod tests {
     #[test]
     fn rejects_duplicate_hold_to_talk_hotkey() {
         let err = Tier1Config::from_args_and_env([
-            "ah-tier1",
+            "ah-background",
             "--coding-hotkey",
             "Ctrl+Shift+Space",
             "--chat-hotkey",
@@ -5300,7 +5314,7 @@ mod tests {
     #[test]
     fn parses_audio_options() {
         let config = Tier1Config::from_args_and_env([
-            "ah-tier1",
+            "ah-background",
             "--always-on-audio",
             "--voice-leader",
             "Jarvis",
@@ -5327,7 +5341,7 @@ mod tests {
     #[test]
     fn rejects_ambiguous_voice_microphone_device() {
         let err = Tier1Config::from_args_and_env([
-            "ah-tier1",
+            "ah-background",
             "--voice-microphone-device",
             "Desk Microphone",
         ])
@@ -5339,7 +5353,7 @@ mod tests {
     #[test]
     fn a_second_resident_launcher_finds_the_instance_lock_taken() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("nested").join("tier1.lock");
+        let path = dir.path().join("nested").join("ah-background.lock");
         let first = acquire_tier1_instance_lock(&path).expect("lock").expect("first instance");
         assert!(acquire_tier1_instance_lock(&path).expect("lock").is_none());
         drop(first);
@@ -5353,7 +5367,7 @@ mod tests {
             .expect("system time after epoch")
             .as_nanos();
         let log_path = std::env::temp_dir().join(format!(
-            "ah-tier1-resident-idle-does-not-load-asr-or-tts-models-{}-{timestamp}.log",
+            "ah-background-resident-idle-does-not-load-asr-or-tts-models-{}-{timestamp}.log",
             std::process::id()
         ));
         std::fs::write(
@@ -5381,7 +5395,7 @@ mod tests {
     #[test]
     fn parses_measure_ttfp_options() {
         let config = Tier1Config::from_args_and_env([
-            "ah-tier1",
+            "ah-background",
             "--measure-ttfp",
             "--measure-ttfp-cycles",
             "7",
@@ -5401,9 +5415,12 @@ mod tests {
 
     #[test]
     fn parses_measure_audio_footprint_options() {
-        let config =
-            Tier1Config::from_args_and_env(["ah-tier1", "--measure-audio-footprint-seconds", "3"])
-                .expect("valid audio footprint options");
+        let config = Tier1Config::from_args_and_env([
+            "ah-background",
+            "--measure-audio-footprint-seconds",
+            "3",
+        ])
+        .expect("valid audio footprint options");
 
         assert_eq!(
             config.mode,
@@ -5597,9 +5614,12 @@ mod tests {
 
     #[test]
     fn parses_capture_visuals_options() {
-        let config =
-            Tier1Config::from_args_and_env(["ah-tier1", "--capture-visuals", "target/captures"])
-                .expect("valid capture options");
+        let config = Tier1Config::from_args_and_env([
+            "ah-background",
+            "--capture-visuals",
+            "target/captures",
+        ])
+        .expect("valid capture options");
 
         assert_eq!(
             config.mode,
@@ -5668,7 +5688,7 @@ mod tests {
             .expect("system time after epoch")
             .as_nanos();
         let log_path = std::env::temp_dir().join(format!(
-            "ah-tier1-{test_name}-{}-{timestamp}.log",
+            "ah-background-{test_name}-{}-{timestamp}.log",
             std::process::id()
         ));
         std::fs::write(&log_path, format!("test={test_name}\n"))

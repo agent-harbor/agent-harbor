@@ -33,9 +33,9 @@ use serde::{Deserialize, Serialize};
 pub use autostart::{
     AUTOSTART_ENV_DENYLIST, AUTOSTART_HEALABLE_ENV, AutostartAction, AutostartApp, AutostartEngine,
     AutostartError, AutostartOutcome, AutostartPaths, AutostartPlatform, AutostartSpec,
-    AutostartState, AutostartStatus, CommandOutput, CommandRunner, CommandSpec, DAEMON_APP,
-    DAEMON_IDENTITY_ENV, DAEMON_PROFILE_ENV, LingerState, SYSTEM_COMMAND_RUNNER, StartScope,
-    SystemCommandRunner, TIER1_APP, WINDOWS_RUN_KEY_PATH, daemon_identity_environment,
+    AutostartState, AutostartStatus, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec,
+    DAEMON_APP, DAEMON_IDENTITY_ENV, DAEMON_PROFILE_ENV, LingerState, SYSTEM_COMMAND_RUNNER,
+    StartScope, SystemCommandRunner, WINDOWS_RUN_KEY_PATH, daemon_identity_environment,
     daemon_identity_environment_from, daemon_profile_environment, elevation_reason,
     render_linux_systemd_unit, render_macos_launchd_plist, render_windows_run_value,
 };
@@ -87,8 +87,8 @@ impl ResidentMode {
         match self {
             Self::Autostart => "daemon.autostart",
             Self::AcceptRemoteTasks => "daemon.accept-remote-tasks",
-            Self::QuickLaunchShortcuts => "tier1.quick-launch-shortcuts",
-            Self::AlwaysOnVoice => "tier1.always-on-voice",
+            Self::QuickLaunchShortcuts => "background.quick-launch-shortcuts",
+            Self::AlwaysOnVoice => "background.always-on-voice",
         }
     }
 

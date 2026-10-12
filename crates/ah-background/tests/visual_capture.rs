@@ -7,16 +7,18 @@ use std::{
     process::Command,
 };
 
-use ah_tier1::{DEFAULT_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, MIN_WINDOW_HEIGHT, VISUAL_CAPTURE_SLUGS};
+use ah_background::{
+    DEFAULT_WINDOW_WIDTH, MAX_WINDOW_HEIGHT, MIN_WINDOW_HEIGHT, VISUAL_CAPTURE_SLUGS,
+};
 
 const THEMES: &[&str] = &["dark", "light"];
 
 #[test]
 fn capture_visuals_writes_complete_nonblank_png_matrix() {
     let temp = tempfile::tempdir().expect("temp capture dir");
-    let output_dir = temp.path().join("slint-tier1");
+    let output_dir = temp.path().join("launcher");
     let log_path = temp.path().join("capture-visuals.log");
-    let binary = PathBuf::from(env!("CARGO_BIN_EXE_ah-tier1"));
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_ah-background"));
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
 
     let output = capture_command(&repo_root, &binary, &output_dir)
@@ -128,7 +130,7 @@ fn tray_gallery_renders_every_state() {
     let temp = tempfile::tempdir().expect("temp gallery dir");
     let output = temp.path().join("tray-gallery.png");
     let log_path = temp.path().join("tray-gallery.log");
-    let binary = PathBuf::from(env!("CARGO_BIN_EXE_ah-tier1"));
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_ah-background"));
     let result = Command::new(binary)
         .arg("--capture-tray-gallery")
         .arg(&output)

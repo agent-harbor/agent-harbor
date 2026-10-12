@@ -56,8 +56,8 @@ exports.default = async function afterPack(context) {
   await fixupOnnxRuntimeDylibs(appPath);
 
   // Tier 1 runs from its own app bundle inside this one; see
-  // assembleTier1BackgroundApp. Independent of the FSKit extension below.
-  assembleTier1BackgroundApp(appPath, context.packager.appInfo.version);
+  // assembleBackgroundProcessApp. Independent of the FSKit extension below.
+  assembleBackgroundProcessApp(appPath, context.packager.appInfo.version);
 
   const extensionPath = path.join(
     appPath,
@@ -297,29 +297,29 @@ async function fixupOnnxRuntimeDylibs(appPath) {
 }
 
 /**
- * Move the resident Tier-1 launcher (`ah-tier1`, staged by extraResources at
+ * Move the resident Tier-1 launcher (`ah-background`, staged by extraResources at
  * Contents/Resources/cli) into its own bundle,
  * Contents/Library/LoginItems/Agent Harbor Background Process.app, and sign it.
  *
  * The bundle gives Tier 1 a notification identity (UNUserNotificationCenter
  * refuses unbundled processes), its own microphone prompt for hold-to-talk,
  * and no Dock icon (LSUIElement). It is signed here with its own entitlements
- * (crates/ah-tier1/macos/entitlements.plist) and excluded from
+ * (crates/ah-background/macos/entitlements.plist) and excluded from
  * electron-builder's pass by signIgnore, like the FSKit extension; the host
  * signature then seals it. See specs/Auto-Daemonization.md § "Tier 1".
  */
-function assembleTier1BackgroundApp(appPath, version) {
-  const staged = path.join(appPath, 'Contents', 'Resources', 'cli', 'ah-tier1');
+function assembleBackgroundProcessApp(appPath, version) {
+  const staged = path.join(appPath, 'Contents', 'Resources', 'cli', 'ah-background');
   if (!fs.existsSync(staged)) {
-    console.log('  No ah-tier1 in the bundle, skipping Agent Harbor Background Process.app');
+    console.log('  No ah-background in the bundle, skipping Agent Harbor Background Process.app');
     return;
   }
   const projectRoot = path.resolve(__dirname, '..', '..');
-  const tier1Dir = path.join(projectRoot, 'crates', 'ah-tier1', 'macos');
+  const bundleSourceDir = path.join(projectRoot, 'crates', 'ah-background', 'macos');
   const loginItems = path.join(appPath, 'Contents', 'Library', 'LoginItems');
   fs.mkdirSync(loginItems, { recursive: true });
   execFileSync(
-    path.join(tier1Dir, 'make-app-bundle.sh'),
+    path.join(bundleSourceDir, 'make-app-bundle.sh'),
     [staged, loginItems, version, path.join(__dirname, '..', 'assets', 'icon.icns')],
     { stdio: 'inherit' },
   );
@@ -343,7 +343,7 @@ function assembleTier1BackgroundApp(appPath, version) {
     'codesign',
     codesignArgs(identity, keychain, [
       '--entitlements',
-      path.join(tier1Dir, 'entitlements.plist'),
+      path.join(bundleSourceDir, 'entitlements.plist'),
       '--options',
       'runtime',
       '--timestamp',

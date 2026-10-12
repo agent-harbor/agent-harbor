@@ -15,7 +15,7 @@ fn main() {
     // main-thread stack to match the Unix default. `/STACK` is understood by
     // both `link.exe` and `lld-link`.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        emit_cargo_directive("cargo:rustc-link-arg-bin=ah-tier1=/STACK:8388608");
+        emit_cargo_directive("cargo:rustc-link-arg-bin=ah-background=/STACK:8388608");
     }
 
     #[cfg(target_os = "linux")]

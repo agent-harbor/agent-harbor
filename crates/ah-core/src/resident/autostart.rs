@@ -4,7 +4,7 @@
 //! The per-user login registration that backs the "Start Agent Harbor
 //! automatically when this computer starts" mode.
 //!
-//! This is the generalization of the backend `crates/ah-tier1/src/autostart.rs`
+//! This is the generalization of the backend `crates/ah-background/src/autostart.rs`
 //! grew for the Tier-1 launcher. There is exactly **one** template per platform;
 //! the app that gets registered (Tier-1 launcher, per-user daemon, …) is a
 //! parameter — see [`AutostartApp`]. Fleet Connect M4 needs a *daemon*
@@ -72,8 +72,19 @@ pub struct AutostartApp {
     pub systemd_unit_name: &'static str,
 }
 
-/// The Tier-1 launcher's identity — the registration that already existed.
-pub const TIER1_APP: AutostartApp = AutostartApp {
+/// The background process's identity (`ah-background`: the Tier-1 tray,
+/// launcher hotkeys and voice entry).
+pub const BACKGROUND_APP: AutostartApp = AutostartApp {
+    app_id: "com.agent-harbor.background",
+    display_name: "Agent Harbor Background Process",
+    description: "Agent Harbor background process",
+    systemd_unit_name: "agent-harbor-background.service",
+};
+
+/// The identity the background process registered under while it was named
+/// `ah-tier1`. Installing or removing the current registration also removes
+/// this one, so an upgraded login never starts two copies.
+pub const LEGACY_TIER1_APP: AutostartApp = AutostartApp {
     app_id: "com.agent-harbor.tier1",
     display_name: "Agent Harbor Tier1",
     description: "Agent Harbor Tier-1 launcher",
@@ -82,7 +93,7 @@ pub const TIER1_APP: AutostartApp = AutostartApp {
 
 /// The per-user daemon's identity — what `ah server autostart` registers.
 ///
-/// Deliberately distinct from [`TIER1_APP`]: the two are independent
+/// Deliberately distinct from [`BACKGROUND_APP`]: the two are independent
 /// registrations for two independent programs, and collapsing them onto one
 /// label would make disabling either one disable both.
 pub const DAEMON_APP: AutostartApp = AutostartApp {

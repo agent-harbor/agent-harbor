@@ -1007,6 +1007,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-background"
+version = "0.6.8"
+dependencies = [
+ "ah-core",
+ "ah-domain-types",
+ "ah-mux",
+ "ah-mux-core",
+ "ah-repo",
+ "ah-rest-api-contract",
+ "ah-server",
+ "ah-tui-multiplexer",
+ "ah-voice",
+ "ah-workflows",
+ "anyhow",
+ "ashpd",
+ "async-trait",
+ "block2 0.6.2",
+ "dirs 5.0.1",
+ "futures",
+ "global-hotkey",
+ "gtk",
+ "i-slint-backend-testing",
+ "image",
+ "libc",
+ "notify-rust",
+ "objc",
+ "objc2 0.6.4",
+ "objc2-foundation 0.3.2",
+ "objc2-user-notifications 0.3.2",
+ "pkg-config",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "slint",
+ "slint-build",
+ "tempfile",
+ "tokio",
+ "tray-icon",
+ "x11rb",
+]
+
+[[package]]
 name = "ah-background-proc"
 version = "0.6.8"
 dependencies = [
@@ -2651,7 +2693,6 @@ dependencies = [
  "ah-config-types",
  "ah-hosted-catalog",
  "ah-local-db",
- "ah-mcp-egress",
  "ah-transparency-log",
  "ah-vault-sync",
  "async-trait",
@@ -3524,48 +3565,6 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 1.0.69",
-]
-
-[[package]]
-name = "ah-tier1"
-version = "0.6.8"
-dependencies = [
- "ah-core",
- "ah-domain-types",
- "ah-mux",
- "ah-mux-core",
- "ah-repo",
- "ah-rest-api-contract",
- "ah-server",
- "ah-tui-multiplexer",
- "ah-voice",
- "ah-workflows",
- "anyhow",
- "ashpd",
- "async-trait",
- "block2 0.6.2",
- "dirs 5.0.1",
- "futures",
- "global-hotkey",
- "gtk",
- "i-slint-backend-testing",
- "image",
- "libc",
- "notify-rust",
- "objc",
- "objc2 0.6.4",
- "objc2-foundation 0.3.2",
- "objc2-user-notifications 0.3.2",
- "pkg-config",
- "raw-window-handle",
- "serde",
- "serde_json",
- "slint",
- "slint-build",
- "tempfile",
- "tokio",
- "tray-icon",
- "x11rb",
 ]
 
 [[package]]

@@ -20,6 +20,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use ah_background::{Tier1LaunchClient, submit_task_via_session_launcher};
 use ah_core::{
     TaskManager, WorkingCopyMode,
     task_manager::{
@@ -34,7 +35,6 @@ use ah_mux_core::{
     CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
 };
 use ah_server::{rpc::client::RpcTaskManager, rpc::server::serve_control_socket};
-use ah_tier1::{Tier1LaunchClient, submit_task_via_session_launcher};
 use ah_tui_multiplexer::SessionLauncher;
 use async_trait::async_trait;
 use tokio::{
@@ -51,7 +51,7 @@ struct TestLog {
 impl TestLog {
     fn new(test_name: &str) -> Self {
         let mut dir = std::env::temp_dir();
-        dir.push("ah_tier1_m12f_logs");
+        dir.push("ah_background_m12f_logs");
         std::fs::create_dir_all(&dir).expect("create log directory");
 
         let timestamp =
@@ -147,7 +147,7 @@ impl TaskManager for RecordingTaskManager {
                 OsString::from("-c"),
                 OsString::from("printf tier1-m12f-rpc-marker"),
             ],
-            env: vec![("AH_TIER1_M12F_TEST".to_string(), "1".to_string())],
+            env: vec![("AH_BACKGROUND_M12F_TEST".to_string(), "1".to_string())],
             working_dir: self.working_dir.clone(),
             workspace_path: None,
         })

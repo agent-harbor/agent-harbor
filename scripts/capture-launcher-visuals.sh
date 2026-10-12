@@ -4,14 +4,14 @@
 
 set -euo pipefail
 
-output_dir="${1:-target/visual-captures/slint-tier1}"
+output_dir="${1:-target/visual-captures/launcher}"
 shift || true
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root_dir"
 
 if [[ "$(uname -s)" == "Linux" && -z "${DISPLAY:-}" && -x "$root_dir/scripts/xvfb-run-test.sh" ]]; then
-  exec "$root_dir/scripts/xvfb-run-test.sh" cargo run -p ah-tier1 -- --capture-visuals "$output_dir" "$@"
+  exec "$root_dir/scripts/xvfb-run-test.sh" cargo run -p ah-background -- --capture-visuals "$output_dir" "$@"
 fi
 
-exec cargo run -p ah-tier1 -- --capture-visuals "$output_dir" "$@"
+exec cargo run -p ah-background -- --capture-visuals "$output_dir" "$@"

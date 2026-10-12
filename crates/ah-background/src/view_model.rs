@@ -1157,11 +1157,11 @@ impl LauncherViewModel {
         AutocompleteSnapshot::new(
             vec![
                 FileAutocompleteDefinition {
-                    path: "crates/ah-tier1/src/lib.rs".to_owned(),
+                    path: "crates/ah-background/src/lib.rs".to_owned(),
                     detail: "Tracked file".to_owned(),
                 },
                 FileAutocompleteDefinition {
-                    path: "crates/ah-tier1/src/view_model.rs".to_owned(),
+                    path: "crates/ah-background/src/view_model.rs".to_owned(),
                     detail: "Tracked file".to_owned(),
                 },
                 FileAutocompleteDefinition {
@@ -3646,8 +3646,8 @@ mod tests {
 
     impl TestLog {
         fn new(name: &str) -> Self {
-            let dir =
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-tier1");
+            let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../target/test-logs/ah-background");
             fs::create_dir_all(&dir).expect("create test log directory");
             let path = dir.join(format!("{}-{}.log", name, std::process::id()));
             let file = File::create(&path).expect("create test log");
@@ -3941,7 +3941,7 @@ kind = "fixture"
         let mut log =
             TestLog::new("desktop_audio_disclosure_tracks_audio_events_and_retained_wav_artifact");
         let mut model = LauncherViewModel::fixture();
-        let wav_path = PathBuf::from("/tmp/ah-tier1-disclosure-test.wav");
+        let wav_path = PathBuf::from("/tmp/ah-background-disclosure-test.wav");
 
         model.apply_audio_entry_event(&AudioEntryEvent::State(TrayAudioState::Capturing));
         model.apply_audio_entry_event(&AudioEntryEvent::State(TrayAudioState::Processing));
@@ -3982,7 +3982,7 @@ kind = "fixture"
             model.desktop_capture_artifacts(),
             vec![DesktopCaptureArtifactView {
                 id: format!("audio:{}", wav_path.display()),
-                label: "ah-tier1-disclosure-test.wav".to_owned(),
+                label: "ah-background-disclosure-test.wav".to_owned(),
                 detail: "Saved microphone WAV".to_owned(),
                 retention_label: "delete allowed".to_owned(),
                 delete_eligible: true,
@@ -4001,7 +4001,7 @@ kind = "fixture"
         model.apply_audio_entry_event(&AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
         model.set_desktop_screen_context_for_visual_capture(
             DesktopScreenContextMode::ScreenshotOcr,
-            "Code - crates/ah-tier1/src/lib.rs",
+            "Code - crates/ah-background/src/lib.rs",
         );
         model.stop_desktop_audio_capture();
         model.stop_desktop_screen_context();
@@ -4184,7 +4184,7 @@ kind = "fixture"
     fn agent_and_repository_mentions_override_defaults_and_leave_the_prompt() {
         let mut model = LauncherViewModel::fixture();
         assert!(model.select_branch("main"));
-        let prompt = "@claude*2, refactor @dotfiles with @codex and check @crates/ah-tier1/src/lib.rs /test-rust";
+        let prompt = "@claude*2, refactor @dotfiles with @codex and check @crates/ah-background/src/lib.rs /test-rust";
         model.update_prompt_autocomplete(prompt);
 
         assert_eq!(
@@ -4209,7 +4209,7 @@ kind = "fixture"
         let params = model.build_task_launch_params(prompt).expect("launch params");
         assert_eq!(
             params.description(),
-            "refactor with and check @crates/ah-tier1/src/lib.rs /test-rust"
+            "refactor with and check @crates/ah-background/src/lib.rs /test-rust"
         );
         // The mentioned repository has its own branches; the selected branch
         // belongs to the default repository.
@@ -4335,7 +4335,7 @@ kind = "fixture"
             snapshot
                 .files
                 .iter()
-                .any(|file| file.path == "crates/ah-tier1/src/view_model.rs")
+                .any(|file| file.path == "crates/ah-background/src/view_model.rs")
         );
         assert!(
             snapshot
@@ -4353,11 +4353,14 @@ kind = "fixture"
         let options = model.autocomplete_options();
 
         assert!(model.autocomplete_visible());
-        assert_eq!(options[0].replacement, "@crates/ah-tier1/src/view_model.rs");
+        assert_eq!(
+            options[0].replacement,
+            "@crates/ah-background/src/view_model.rs"
+        );
         assert_eq!(options[0].kind, AutocompleteKind::File);
 
         let prompt = model.accept_autocomplete("inspect @view").expect("accepted file");
-        assert_eq!(prompt, "inspect @crates/ah-tier1/src/view_model.rs ");
+        assert_eq!(prompt, "inspect @crates/ah-background/src/view_model.rs ");
     }
 
     #[test]
@@ -4386,7 +4389,7 @@ kind = "fixture"
         model.update_prompt_autocomplete("open @view");
         assert_eq!(
             model.autocomplete_ghost_text("open @view"),
-            "@crates/ah-tier1/src/view_model.rs"
+            "@crates/ah-background/src/view_model.rs"
         );
     }
 

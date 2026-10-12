@@ -957,7 +957,7 @@ ah server remote-tasks enable|disable|status     # accept remote tasks
 ```
 
 Per-platform registration for `autostart`, reusing the three backends that
-`crates/ah-tier1/src/autostart.rs` already implements for the Tier-1 launcher
+`crates/ah-background/src/autostart.rs` already implements for the Tier-1 launcher
 rather than growing a fourth:
 
 | Platform | Mechanism                                                                                                                                                                                         |
@@ -1104,8 +1104,8 @@ A minimal long-lived process whose only jobs are:
   element app with no Dock icon). The bundle is Tier 1's identity for
   notifications (UNUserNotificationCenter only serves bundled
   processes) and for the microphone permission hold-to-talk needs, and
-  it is signed with its own entitlements (`crates/ah-tier1/macos/`;
-  assembled by the packager's `afterPack` hook, or `just tier1-app` for
+  it is signed with its own entitlements (`crates/ah-background/macos/`;
+  assembled by the packager's `afterPack` hook, or `just background-app` for
   development). A bare development binary runs without notifications.
   The name is what users read in permission prompts, System Settings →
   Notifications and Login Items; it follows macOS's own "background

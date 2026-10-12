@@ -116,7 +116,7 @@ pub fn spawn_activity_feed(
     updates: mpsc::Sender<TrayUpdate>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
-        .name("ah-tier1-activity-feed".to_owned())
+        .name("ah-background-activity-feed".to_owned())
         .spawn(move || run_activity_feed(&pid_file, &updates))
 }
 
@@ -134,14 +134,14 @@ fn run_activity_feed(pid_file: &Path, updates: &mpsc::Sender<TrayUpdate>) {
                     Ok(()) => RECONNECT_DELAY,
                     Err(FeedError::Refused(reason)) => {
                         crate::write_diagnostic(format_args!(
-                            "ah-tier1 tray feed unavailable: {reason}"
+                            "ah-background tray feed unavailable: {reason}"
                         ));
                         REFUSED_DELAY
                     }
                     Err(FeedError::Io(err)) => {
                         if showing_activity {
                             crate::write_diagnostic(format_args!(
-                                "ah-tier1 tray feed disconnected: {err:#}"
+                                "ah-background tray feed disconnected: {err:#}"
                             ));
                         }
                         RECONNECT_DELAY
@@ -282,7 +282,7 @@ pub fn spawn_feedback_feed(
     notify: impl Fn(&FeedbackEntry) + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
-        .name("ah-tier1-feedback-feed".to_owned())
+        .name("ah-background-feedback-feed".to_owned())
         .spawn(move || {
             let mut entries: Vec<FeedbackEntry> = Vec::new();
             loop {
@@ -292,7 +292,7 @@ pub fn spawn_feedback_feed(
                         Ok(next) => Some(next),
                         Err(FeedError::Refused(reason)) => {
                             crate::write_diagnostic(format_args!(
-                                "ah-tier1 tray feedback feed unavailable: {reason}"
+                                "ah-background tray feedback feed unavailable: {reason}"
                             ));
                             None
                         }

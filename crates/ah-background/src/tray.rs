@@ -16,15 +16,15 @@ use crate::{
 #[cfg(feature = "tray")]
 use anyhow::Context;
 
-pub const TRAY_MENU_SHOW_ID: &str = "ah-tier1-show-window";
-pub const TRAY_MENU_NEW_TASK_ID: &str = "ah-tier1-new-task";
-pub const TRAY_MENU_NEW_CHAT_ID: &str = "ah-tier1-new-chat";
-pub const TRAY_MENU_OPEN_APP_ID: &str = "ah-tier1-open-app";
-pub const TRAY_MENU_QUIT_ID: &str = "ah-tier1-quit";
+pub const TRAY_MENU_SHOW_ID: &str = "ah-background-show-window";
+pub const TRAY_MENU_NEW_TASK_ID: &str = "ah-background-new-task";
+pub const TRAY_MENU_NEW_CHAT_ID: &str = "ah-background-new-chat";
+pub const TRAY_MENU_OPEN_APP_ID: &str = "ah-background-open-app";
+pub const TRAY_MENU_QUIT_ID: &str = "ah-background-quit";
 /// Menu ids of rows that open a link: this prefix plus the URL.
-pub const TRAY_MENU_OPEN_LINK_PREFIX: &str = "ah-tier1-open-link:";
+pub const TRAY_MENU_OPEN_LINK_PREFIX: &str = "ah-background-open-link:";
 /// Menu ids of fleet machine rows: this prefix plus the device name.
-pub const TRAY_MENU_FLEET_PREFIX: &str = "ah-tier1-fleet:";
+pub const TRAY_MENU_FLEET_PREFIX: &str = "ah-background-fleet:";
 pub const TRAY_ICON_SIZE: u32 = 22;
 
 const AH_DOT_RADIUS_RATIO: f64 = 23.5 / 130.5;
@@ -652,7 +652,7 @@ impl SystemTray {
     ) -> anyhow::Result<Self> {
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
-            .name("ah-tier1-tray-gtk".to_owned())
+            .name("ah-background-tray-gtk".to_owned())
             .spawn(move || {
                 let init_result = gtk::init().map_err(|err| anyhow::anyhow!("{err}"));
                 if let Err(err) = init_result {
@@ -682,7 +682,7 @@ impl SystemTray {
                     // are scheduled by `redraw_gtk_tray` while the icon moves.
                     let context = gtk::glib::MainContext::default();
                     let forwarder = std::thread::Builder::new()
-                        .name("ah-tier1-tray-updates".to_owned())
+                        .name("ah-background-tray-updates".to_owned())
                         .spawn(move || {
                             while let Ok(update) = updates_rx.recv() {
                                 context.invoke(move || {
@@ -847,7 +847,7 @@ impl SystemTray {
             // The icon is main-thread state, so each update is forwarded into
             // the event loop as it arrives.
             std::thread::Builder::new()
-                .name("ah-tier1-tray-updates".to_owned())
+                .name("ah-background-tray-updates".to_owned())
                 .spawn(move || {
                     while let Ok(update) = updates_rx.recv() {
                         let _ = slint::invoke_from_event_loop(move || {
@@ -894,7 +894,7 @@ fn build_tray_components(
         .with_icon(icon)
         .with_icon_as_template(initial.template);
     let tray_id = builder.id().clone();
-    let tray_icon = builder.build().context("failed to register ah-tier1 tray icon")?;
+    let tray_icon = builder.build().context("failed to register ah-background tray icon")?;
 
     let tray_action_tx = action_tx.clone();
     TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
@@ -956,13 +956,13 @@ fn build_tray_menu(
     let menu = Menu::new();
     let mut items = Vec::new();
     let mut append = |item: MenuItem| -> anyhow::Result<()> {
-        menu.append(&item).context("failed to build ah-tier1 tray menu")?;
+        menu.append(&item).context("failed to build ah-background tray menu")?;
         items.push(item);
         Ok(())
     };
     let separator = |menu: &Menu| {
         menu.append(&PredefinedMenuItem::separator())
-            .context("failed to build ah-tier1 tray menu")
+            .context("failed to build ah-background tray menu")
     };
 
     append(MenuItem::with_id(
@@ -1027,7 +1027,7 @@ fn refresh_tray_menu(components: &mut TrayComponents, sections: TrayMenuSections
             components._items = items;
             components.sections = sections;
         }
-        Err(err) => crate::write_diagnostic(format_args!("ah-tier1 tray menu: {err:#}")),
+        Err(err) => crate::write_diagnostic(format_args!("ah-background tray menu: {err:#}")),
     }
 }
 

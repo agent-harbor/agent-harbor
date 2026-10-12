@@ -18,29 +18,29 @@ use ah_core::resident::autostart::{AutostartEngine, AutostartPlatform, Autostart
 
 pub use ah_core::resident::autostart::{
     AutostartAction, AutostartApp, AutostartError, AutostartOutcome, AutostartPaths,
-    AutostartState, AutostartStatus, CommandOutput, CommandRunner, CommandSpec, LingerState,
-    StartScope, SystemCommandRunner, TIER1_APP, WINDOWS_RUN_KEY_PATH, render_linux_systemd_unit,
-    render_macos_launchd_plist, render_windows_run_value,
+    AutostartState, AutostartStatus, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec,
+    LEGACY_TIER1_APP, LingerState, StartScope, SystemCommandRunner, WINDOWS_RUN_KEY_PATH,
+    render_linux_systemd_unit, render_macos_launchd_plist, render_windows_run_value,
 };
 
 /// The Tier-1 launcher's launchd label and plist stem.
-pub const APP_ID: &str = TIER1_APP.app_id;
+pub const APP_ID: &str = BACKGROUND_APP.app_id;
 /// The Tier-1 launcher's Windows `Run` value name.
-pub const APP_NAME: &str = TIER1_APP.display_name;
+pub const APP_NAME: &str = BACKGROUND_APP.display_name;
 /// The Tier-1 launcher's `systemd --user` unit file name.
-pub const SYSTEMD_UNIT_NAME: &str = TIER1_APP.systemd_unit_name;
+pub const SYSTEMD_UNIT_NAME: &str = BACKGROUND_APP.systemd_unit_name;
 /// Retained spelling of [`APP_NAME`]: the Run value name is what the user sees
 /// in Task Manager's Startup tab, and it is a distinct concept from the label.
-pub const WINDOWS_RUN_VALUE_NAME: &str = TIER1_APP.display_name;
+pub const WINDOWS_RUN_VALUE_NAME: &str = BACKGROUND_APP.display_name;
 
 /// The Tier-1 launcher's registration, pointing at `binary_path`.
-pub fn tier1_spec(binary_path: impl Into<PathBuf>) -> AutostartSpec {
-    AutostartSpec::new(TIER1_APP, binary_path)
+pub fn background_spec(binary_path: impl Into<PathBuf>) -> AutostartSpec {
+    AutostartSpec::new(BACKGROUND_APP, binary_path)
 }
 
 /// The Tier-1 launcher's registration, pointing at the running executable.
-pub fn tier1_spec_for_current_exe() -> anyhow::Result<AutostartSpec> {
-    AutostartSpec::current_exe(TIER1_APP)
+pub fn background_spec_for_current_exe() -> anyhow::Result<AutostartSpec> {
+    AutostartSpec::current_exe(BACKGROUND_APP)
 }
 
 /// An engine bound to the Tier-1 launcher on an explicit platform and path root.
@@ -49,28 +49,43 @@ pub fn engine<'r>(
     paths: AutostartPaths,
     runner: &'r dyn CommandRunner,
 ) -> AutostartEngine<'r> {
-    AutostartEngine::new(platform, paths, TIER1_APP, runner)
+    AutostartEngine::new(platform, paths, BACKGROUND_APP, runner)
 }
 
 /// Install the Tier-1 login registration on this host.
 pub fn install_for_current_platform(spec: &AutostartSpec) -> anyhow::Result<AutostartOutcome> {
-    let engine = AutostartEngine::for_current_host(TIER1_APP)?;
-    Ok(engine.enable(spec)?)
+    let engine = AutostartEngine::for_current_host(BACKGROUND_APP)?;
+    let outcome = engine.enable(spec)?;
+    remove_legacy_registration();
+    Ok(outcome)
+}
+
+/// Remove the registration left from when this program was `ah-tier1`.
+/// Best effort: a missing legacy registration is the common case.
+fn remove_legacy_registration() {
+    let Ok(engine) = AutostartEngine::for_current_host(LEGACY_TIER1_APP) else {
+        return;
+    };
+    if let Ok(spec) = AutostartSpec::current_exe(LEGACY_TIER1_APP) {
+        let _ = engine.disable(&spec);
+    }
 }
 
 /// Remove the Tier-1 login registration on this host.
 pub fn uninstall_for_current_platform() -> anyhow::Result<AutostartOutcome> {
-    let engine = AutostartEngine::for_current_host(TIER1_APP)?;
+    let engine = AutostartEngine::for_current_host(BACKGROUND_APP)?;
     // `disable` needs a spec only to describe what *would* be registered, which
     // the removal path never writes.
-    let spec = AutostartSpec::current_exe(TIER1_APP)?;
-    Ok(engine.disable(&spec)?)
+    let spec = AutostartSpec::current_exe(BACKGROUND_APP)?;
+    let outcome = engine.disable(&spec)?;
+    remove_legacy_registration();
+    Ok(outcome)
 }
 
 /// What the platform supervisor says about the Tier-1 registration.
 pub fn status_for_current_platform() -> anyhow::Result<AutostartStatus> {
-    let engine = AutostartEngine::for_current_host(TIER1_APP)?;
-    let spec = AutostartSpec::current_exe(TIER1_APP)?;
+    let engine = AutostartEngine::for_current_host(BACKGROUND_APP)?;
+    let spec = AutostartSpec::current_exe(BACKGROUND_APP)?;
     Ok(engine.status(&spec))
 }
 

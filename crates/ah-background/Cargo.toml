@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
 [package]
-name = "ah-tier1"
+name = "ah-background"
 description = "Tier-1 native launcher daemon with Slint UI"
 version.workspace = true
 edition.workspace = true
@@ -12,11 +12,11 @@ repository.workspace = true
 build = "build.rs"
 
 [lib]
-name = "ah_tier1"
+name = "ah_background"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ah-tier1"
+name = "ah-background"
 path = "src/main.rs"
 
 [features]

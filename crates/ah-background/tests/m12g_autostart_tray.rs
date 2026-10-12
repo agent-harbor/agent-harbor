@@ -3,20 +3,20 @@
 
 use std::{fs, io::Write, path::PathBuf, sync::Mutex};
 
-use ah_tier1::{
-    AutostartAction, AutostartPaths, CommandOutput, CommandRunner, CommandSpec, RgbaColor,
-    TIER1_APP, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, Tier1Config, Tier1Mode,
+use ah_background::{
+    AutostartAction, AutostartPaths, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec,
+    RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, Tier1Config, Tier1Mode,
     TrayAction, TrayAudioState, TrayInput, TrayMouseButton, TrayMouseButtonState,
-    action_for_tray_input, install_macos, install_windows, render_constellation_icon,
-    render_macos_launchd_plist, render_tray_icon, render_windows_run_value, tier1_spec,
-    uninstall_macos, uninstall_windows, windows_install_command,
+    action_for_tray_input, background_spec, install_macos, install_windows,
+    render_constellation_icon, render_macos_launchd_plist, render_tray_icon,
+    render_windows_run_value, uninstall_macos, uninstall_windows, windows_install_command,
 };
 // The linux install/uninstall helpers plus `AutostartPlatform` are only used
 // from the `#[cfg(unix)]` `linux_install_writes_unit_and_enable_symlink_then_uninstalls`
 // test below, so gate the import to match — otherwise Windows clippy sees them
 // as dead.
 #[cfg(unix)]
-use ah_tier1::{AutostartPlatform, install_linux, uninstall_linux};
+use ah_background::{AutostartPlatform, install_linux, uninstall_linux};
 
 struct TestLog {
     path: PathBuf,
@@ -25,7 +25,8 @@ struct TestLog {
 
 impl TestLog {
     fn new(name: &str) -> Self {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-tier1");
+        let dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/ah-background");
         fs::create_dir_all(&dir).expect("create test log directory");
         let path = dir.join(format!("{}-{}.log", name, std::process::id()));
         let file = fs::File::create(&path).expect("create test log");
@@ -46,9 +47,9 @@ impl TestLog {
 #[test]
 fn cli_parses_install_and_uninstall_commands() {
     let mut log = TestLog::new("cli_parses_install_and_uninstall_commands");
-    let binary = "/tmp/Agent Harbor/ah-tier1";
+    let binary = "/tmp/Agent Harbor/ah-background";
 
-    let install = Tier1Config::from_args_and_env(["ah-tier1", "install", "--binary", binary])
+    let install = Tier1Config::from_args_and_env(["ah-background", "install", "--binary", binary])
         .expect("parse install command");
     log.record(format!("install={install:?}"));
     assert_eq!(
@@ -60,12 +61,12 @@ fn cli_parses_install_and_uninstall_commands() {
         log.hint()
     );
 
-    let uninstall =
-        Tier1Config::from_args_and_env(["ah-tier1", "uninstall"]).expect("parse uninstall command");
+    let uninstall = Tier1Config::from_args_and_env(["ah-background", "uninstall"])
+        .expect("parse uninstall command");
     log.record(format!("uninstall={uninstall:?}"));
     assert_eq!(uninstall.mode, Tier1Mode::Uninstall, "{}", log.hint());
 
-    let err = Tier1Config::from_args_and_env(["ah-tier1", "install", "--unknown"])
+    let err = Tier1Config::from_args_and_env(["ah-background", "install", "--unknown"])
         .expect_err("unknown install flag is rejected");
     log.record(format!("error={err:#}"));
     assert!(
@@ -80,7 +81,7 @@ fn cli_parses_install_and_uninstall_commands() {
 fn linux_install_writes_unit_and_enable_symlink_then_uninstalls() {
     let mut log = TestLog::new("linux_install_writes_unit_and_enable_symlink_then_uninstalls");
     let temp = tempfile::tempdir().expect("tempdir");
-    let binary = temp.path().join("Agent Harbor").join("ah-tier1");
+    let binary = temp.path().join("Agent Harbor").join("ah-background");
     fs::create_dir_all(binary.parent().expect("binary parent")).expect("create binary parent");
     fs::write(&binary, b"#!/bin/sh\n").expect("write fake binary");
     let paths = AutostartPaths::for_test(
@@ -88,7 +89,7 @@ fn linux_install_writes_unit_and_enable_symlink_then_uninstalls() {
         Some(temp.path().join("xdg-config")),
     );
 
-    let spec = tier1_spec(&binary);
+    let spec = background_spec(&binary);
     let runner = RecordingRunner::default();
 
     let report = install_linux(&spec, &paths, &runner).expect("install linux");
@@ -101,7 +102,7 @@ fn linux_install_writes_unit_and_enable_symlink_then_uninstalls() {
     );
     assert_eq!(report.action, AutostartAction::Installed, "{}", log.hint());
 
-    let unit = fs::read_to_string(paths.linux_unit_path(&TIER1_APP)).expect("read unit");
+    let unit = fs::read_to_string(paths.linux_unit_path(&BACKGROUND_APP)).expect("read unit");
     log.record(unit.clone());
     assert!(unit.contains("[Service]"), "{}", log.hint());
     assert!(
@@ -111,8 +112,8 @@ fn linux_install_writes_unit_and_enable_symlink_then_uninstalls() {
     );
     assert!(unit.contains("WantedBy=default.target"), "{}", log.hint());
     assert_eq!(
-        fs::read_link(paths.linux_wants_symlink_path(&TIER1_APP)).expect("read wants symlink"),
-        paths.linux_unit_path(&TIER1_APP),
+        fs::read_link(paths.linux_wants_symlink_path(&BACKGROUND_APP)).expect("read wants symlink"),
+        paths.linux_unit_path(&BACKGROUND_APP),
         "{}",
         log.hint()
     );
@@ -120,12 +121,12 @@ fn linux_install_writes_unit_and_enable_symlink_then_uninstalls() {
     let uninstall = uninstall_linux(&spec, &paths, &runner).expect("uninstall linux");
     log.record(format!("uninstall_report={uninstall:?}"));
     assert!(
-        !paths.linux_unit_path(&TIER1_APP).exists(),
+        !paths.linux_unit_path(&BACKGROUND_APP).exists(),
         "{}",
         log.hint()
     );
     assert!(
-        !paths.linux_wants_symlink_path(&TIER1_APP).exists(),
+        !paths.linux_wants_symlink_path(&BACKGROUND_APP).exists(),
         "{}",
         log.hint()
     );
@@ -135,16 +136,16 @@ fn linux_install_writes_unit_and_enable_symlink_then_uninstalls() {
 fn macos_plist_render_and_file_install_are_deterministic() {
     let mut log = TestLog::new("macos_plist_render_and_file_install_are_deterministic");
     let temp = tempfile::tempdir().expect("tempdir");
-    let binary = temp.path().join("Agent & Harbor").join("ah-tier1");
+    let binary = temp.path().join("Agent & Harbor").join("ah-background");
     fs::create_dir_all(binary.parent().expect("binary parent")).expect("create binary parent");
     fs::write(&binary, b"#!/bin/sh\n").expect("write fake binary");
-    let spec = tier1_spec(&binary);
+    let spec = background_spec(&binary);
 
     let rendered = render_macos_launchd_plist(&spec).expect("render plist");
     log.record(rendered.clone());
     assert!(rendered.contains("<key>Label</key>"), "{}", log.hint());
     assert!(
-        rendered.contains("com.agent-harbor.tier1"),
+        rendered.contains("com.agent-harbor.background"),
         "{}",
         log.hint()
     );
@@ -156,13 +157,13 @@ fn macos_plist_render_and_file_install_are_deterministic() {
     let report = install_macos(&spec, &paths, &runner).expect("install macos");
     log.record(format!("install_report={report:?}"));
     assert!(
-        paths.macos_plist_path(&TIER1_APP).exists(),
+        paths.macos_plist_path(&BACKGROUND_APP).exists(),
         "{}",
         log.hint()
     );
     uninstall_macos(&spec, &paths, &runner).expect("uninstall macos");
     assert!(
-        !paths.macos_plist_path(&TIER1_APP).exists(),
+        !paths.macos_plist_path(&BACKGROUND_APP).exists(),
         "{}",
         log.hint()
     );
@@ -172,10 +173,10 @@ fn macos_plist_render_and_file_install_are_deterministic() {
 fn windows_run_key_install_and_uninstall_use_injected_runner() {
     let mut log = TestLog::new("windows_run_key_install_and_uninstall_use_injected_runner");
     let temp = tempfile::tempdir().expect("tempdir");
-    let binary = temp.path().join("Agent Harbor").join("ah-tier1.exe");
+    let binary = temp.path().join("Agent Harbor").join("ah-background.exe");
     fs::create_dir_all(binary.parent().expect("binary parent")).expect("create binary parent");
     fs::write(&binary, b"fake").expect("write fake binary");
-    let spec = tier1_spec(&binary);
+    let spec = background_spec(&binary);
     let paths = AutostartPaths::for_test(temp.path().join("home"), None);
     let runner = RecordingRunner::default();
 
@@ -279,7 +280,7 @@ impl CommandRunner for RecordingRunner {
                     code: Some(0),
                     stdout: format!(
                         "{}\n    {name}    REG_SZ    {data}\n",
-                        ah_tier1::WINDOWS_RUN_KEY_PATH
+                        ah_background::WINDOWS_RUN_KEY_PATH
                     ),
                     stderr: String::new(),
                 }),
@@ -423,13 +424,13 @@ fn alpha_at(rgba: &[u8], width: u32, x: u32, y: u32) -> u8 {
     rgba[((y * width + x) * 4 + 3) as usize]
 }
 
-fn opaque_pixel_count(image: &ah_tier1::TrayIconImage) -> usize {
+fn opaque_pixel_count(image: &ah_background::TrayIconImage) -> usize {
     image.rgba.chunks_exact(4).filter(|pixel| pixel[3] > 0).count()
 }
 
 #[test]
 fn tray_menu_items_map_to_entry_modes_and_the_full_app() {
-    use ah_tier1::{TRAY_MENU_NEW_CHAT_ID, TRAY_MENU_NEW_TASK_ID, TRAY_MENU_OPEN_APP_ID};
+    use ah_background::{TRAY_MENU_NEW_CHAT_ID, TRAY_MENU_NEW_TASK_ID, TRAY_MENU_OPEN_APP_ID};
     let action = |id: &str| action_for_tray_input(&TrayInput::MenuItem { id: id.to_owned() });
     assert_eq!(action(TRAY_MENU_NEW_TASK_ID), Some(TrayAction::NewTask));
     assert_eq!(action(TRAY_MENU_NEW_CHAT_ID), Some(TrayAction::NewChat));

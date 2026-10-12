@@ -3,7 +3,7 @@
 <!-- Copyright 2026 Schelling Point Labs Inc
      SPDX-License-Identifier: AGPL-3.0-only
 
-     Agent Harbor Background Process.app: the resident Tier-1 launcher (ah-tier1),
+     Agent Harbor Background Process.app: the resident Tier-1 launcher (ah-background),
      embedded in Agent Harbor.app/Contents/Library/LoginItems. Its own bundle
      gives it a notification identity, a microphone prompt of its own, and no
      Dock icon (specs/Auto-Daemonization.md, "Tier 1"). Assembled by
@@ -15,7 +15,7 @@
 	<key>CFBundleDisplayName</key>
 	<string>Agent Harbor Background Process</string>
 	<key>CFBundleExecutable</key>
-	<string>ah-tier1</string>
+	<string>ah-background</string>
 	<key>CFBundleIconFile</key>
 	<string>icon</string>
 	<key>CFBundleIdentifier</key>

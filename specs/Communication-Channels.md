@@ -205,7 +205,7 @@ The keyboard-shortcut prompt box ([Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Laun
 
 ### Tray Channel
 
-The Agent Harbor tray icon, owned by the resident Tier-1 launcher (`crates/ah-tier1/src/tray.rs`, [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_).
+The Agent Harbor tray icon, owned by the resident Tier-1 launcher (`crates/ah-background/src/tray.rs`, [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_).
 
 | Capability   | Value                                 |
 | ------------ | ------------------------------------- |
@@ -216,7 +216,7 @@ The Agent Harbor tray icon, owned by the resident Tier-1 launcher (`crates/ah-ti
 | Annotation   | No                                    |
 | Inline reply | No (a menu cannot take an answer)     |
 
-**Behavior**: The tray can show a short label and open a link, nothing more, so every feedback request delivered to it is an **announcement**: the question, what it needs that the tray cannot show, and a link that opens the Agent Harbor app at the request. New announcements also raise an OS notification that opens the request in the app; a withdrawn request leaves the menu. The tray reads `GET /api/v1/feedback-deliveries?channel=tray` from the running daemon (`crates/ah-tier1/src/activity_feed.rs`; rendering in `tray_feedback.rs`). A link of the form `<origin>/tasks/<task>?feedback=<id>` opens as the deep link `agent-harbor://task/<task>?feedback=<id>` when the app is installed to handle the scheme ([Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md)), and on the WebUI page in the browser otherwise. It refuses to show a delivery without an http(s) link, and shows even a delivery recorded as served in full as an announcement, because the tray cannot take an answer in place. A request about a mockup derived from the user's own product is listed on the feed with its disclaimer (`derived`, [Agent-Feedback.md §Derived mockups](Agent-Feedback.md#derived-mockups)); the tray marks the row `[Mockup]`, shows both halves of the disclaimer on the rows beneath it and in the notification, and refuses a feed whose marker arrived without its disclaimer.
+**Behavior**: The tray can show a short label and open a link, nothing more, so every feedback request delivered to it is an **announcement**: the question, what it needs that the tray cannot show, and a link that opens the Agent Harbor app at the request. New announcements also raise an OS notification that opens the request in the app; a withdrawn request leaves the menu. The tray reads `GET /api/v1/feedback-deliveries?channel=tray` from the running daemon (`crates/ah-background/src/activity_feed.rs`; rendering in `tray_feedback.rs`). A link of the form `<origin>/tasks/<task>?feedback=<id>` opens as the deep link `agent-harbor://task/<task>?feedback=<id>` when the app is installed to handle the scheme ([Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md)), and on the WebUI page in the browser otherwise. It refuses to show a delivery without an http(s) link, and shows even a delivery recorded as served in full as an announcement, because the tray cannot take an answer in place. A request about a mockup derived from the user's own product is listed on the feed with its disclaimer (`derived`, [Agent-Feedback.md §Derived mockups](Agent-Feedback.md#derived-mockups)); the tray marks the row `[Mockup]`, shows both halves of the disclaimer on the rows beneath it and in the notification, and refuses a feed whose marker arrived without its disclaimer.
 
 ## Future Channels
 

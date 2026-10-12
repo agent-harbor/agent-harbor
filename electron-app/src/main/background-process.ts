@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * The resident Tier-1 launcher (`ah-tier1`) owns the Agent Harbor tray icon,
+ * The resident Tier-1 launcher (`ah-background`) owns the Agent Harbor tray icon,
  * the launcher hotkeys and voice entry (specs/Auto-Daemonization.md § "Tier
  * 1"). This app therefore creates no tray of its own: it makes sure Tier 1 is
  * registered to start at login and is running, so there is always exactly one
@@ -21,15 +21,15 @@ import { join } from 'path';
 type Logger = Pick<Console, 'log' | 'warn' | 'error'>;
 
 /**
- * Resolve the `ah-tier1` binary.
+ * Resolve the `ah-background` binary.
  *
  * Packaged apps ship it next to `ah` in `resources/cli/`, except on macOS,
  * where it runs from its own bundle, `Contents/Library/LoginItems/Agent Harbor
  * Launcher.app` (build-resources/afterPack.cjs). During development
- * `AH_TIER1_BIN` overrides, then the cargo target directory is searched.
+ * `AH_BACKGROUND_BIN` overrides, then the cargo target directory is searched.
  */
-export function getTier1BinaryPath(): string | null {
-  const binaryName = process.platform === 'win32' ? 'ah-tier1.exe' : 'ah-tier1';
+export function getBackgroundProcessBinaryPath(): string | null {
+  const binaryName = process.platform === 'win32' ? 'ah-background.exe' : 'ah-background';
   if (app.isPackaged) {
     if (process.platform === 'darwin') {
       return join(
@@ -45,8 +45,8 @@ export function getTier1BinaryPath(): string | null {
     }
     return join(process.resourcesPath, 'cli', binaryName);
   }
-  if (process.env.AH_TIER1_BIN) {
-    return process.env.AH_TIER1_BIN;
+  if (process.env.AH_BACKGROUND_BIN) {
+    return process.env.AH_BACKGROUND_BIN;
   }
   const targetDir =
     process.env['CARGO_TARGET_DIR'] ?? join(__dirname, '..', '..', '..', '..', 'target');
@@ -59,7 +59,7 @@ export function getTier1BinaryPath(): string | null {
   return null;
 }
 
-export interface EnsureTier1Options {
+export interface EnsureBackgroundProcessOptions {
   /** The `ah` CLI Tier 1 hands voice prompts and daemon spawns to. */
   ahBinary: string;
   /**
@@ -81,15 +81,18 @@ export interface EnsureTier1Options {
 }
 
 /** Register Tier 1 for login (when asked) and start it if it is not running. */
-export function ensureTier1Running(options: EnsureTier1Options): void {
+export function ensureBackgroundProcessRunning(options: EnsureBackgroundProcessOptions): void {
   const logger = options.logger ?? console;
-  const binary = options.binaryPath === undefined ? getTier1BinaryPath() : options.binaryPath;
+  const binary =
+    options.binaryPath === undefined ? getBackgroundProcessBinaryPath() : options.binaryPath;
   if (!binary || !existsSync(binary)) {
-    logger.warn('[tier1] ah-tier1 not found; the tray icon and launcher hotkeys are unavailable');
+    logger.warn(
+      '[background] ah-background not found; the tray icon and launcher hotkeys are unavailable',
+    );
     return;
   }
-  const env: NodeJS.ProcessEnv = { ...process.env, AH_TIER1_AH_BIN: options.ahBinary };
-  if (options.appBinary) env['AH_TIER1_APP_BIN'] = options.appBinary;
+  const env: NodeJS.ProcessEnv = { ...process.env, AH_BACKGROUND_AH_BIN: options.ahBinary };
+  if (options.appBinary) env['AH_BACKGROUND_APP_BIN'] = options.appBinary;
 
   if (options.registerAutostart) {
     // Idempotent: reports "unchanged" when the login item already points here.
@@ -99,9 +102,9 @@ export function ensureTier1Running(options: EnsureTier1Options): void {
       { env },
       (error, stdout, stderr) => {
         if (error) {
-          logger.warn('[tier1] could not register ah-tier1 to start at login:', error);
+          logger.warn('[background] could not register ah-background to start at login:', error);
         } else {
-          logger.log(`[tier1] ${`${stdout}${stderr}`.trim()}`);
+          logger.log(`[background] ${`${stdout}${stderr}`.trim()}`);
         }
       },
     );
@@ -112,6 +115,6 @@ export function ensureTier1Running(options: EnsureTier1Options): void {
     stdio: 'ignore',
     env,
   });
-  child.on('error', error => logger.warn('[tier1] could not start ah-tier1:', error));
+  child.on('error', error => logger.warn('[background] could not start ah-background:', error));
   child.unref();
 }

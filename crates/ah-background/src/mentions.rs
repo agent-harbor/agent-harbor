@@ -139,10 +139,10 @@ mod tests {
     #[test]
     fn scans_mentions_with_counts_and_trailing_punctuation() {
         assert_eq!(
-            names("@codex*3, refactor (@crates/ah-tier1/src/lib.rs) then /test-rust."),
+            names("@codex*3, refactor (@crates/ah-background/src/lib.rs) then /test-rust."),
             vec![
                 ('@', "codex".to_owned(), 3),
-                ('@', "crates/ah-tier1/src/lib.rs".to_owned(), 1),
+                ('@', "crates/ah-background/src/lib.rs".to_owned(), 1),
                 ('/', "test-rust".to_owned(), 1),
             ]
         );

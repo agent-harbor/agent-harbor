@@ -28,14 +28,14 @@ use anyhow::{Context, anyhow};
 
 use crate::tray::TrayAudioState;
 
-pub const HOLD_TO_TALK_HOTKEY_ENV_VAR: &str = "AH_TIER1_HOLD_TO_TALK_HOTKEY";
-pub const ALWAYS_ON_AUDIO_ENV_VAR: &str = "AH_TIER1_ALWAYS_ON_AUDIO";
-pub const VOICE_LEADER_ENV_VAR: &str = "AH_TIER1_VOICE_LEADER";
-pub const VOICE_LEADER_SUFFIX_ENV_VAR: &str = "AH_TIER1_VOICE_LEADER_SUFFIX";
-pub const VOICE_SILENCE_TIMEOUT_MS_ENV_VAR: &str = "AH_TIER1_VOICE_SILENCE_TIMEOUT_MS";
-pub const VOICE_MAX_CAPTURE_SECONDS_ENV_VAR: &str = "AH_TIER1_VOICE_MAX_CAPTURE_SECONDS";
-pub const VOICE_MICROPHONE_DEVICE_ENV_VAR: &str = "AH_TIER1_VOICE_MICROPHONE_DEVICE";
-pub const VOICE_SAVE_AUDIO_ENV_VAR: &str = "AH_TIER1_VOICE_SAVE_AUDIO";
+pub const HOLD_TO_TALK_HOTKEY_ENV_VAR: &str = "AH_BACKGROUND_HOLD_TO_TALK_HOTKEY";
+pub const ALWAYS_ON_AUDIO_ENV_VAR: &str = "AH_BACKGROUND_ALWAYS_ON_AUDIO";
+pub const VOICE_LEADER_ENV_VAR: &str = "AH_BACKGROUND_VOICE_LEADER";
+pub const VOICE_LEADER_SUFFIX_ENV_VAR: &str = "AH_BACKGROUND_VOICE_LEADER_SUFFIX";
+pub const VOICE_SILENCE_TIMEOUT_MS_ENV_VAR: &str = "AH_BACKGROUND_VOICE_SILENCE_TIMEOUT_MS";
+pub const VOICE_MAX_CAPTURE_SECONDS_ENV_VAR: &str = "AH_BACKGROUND_VOICE_MAX_CAPTURE_SECONDS";
+pub const VOICE_MICROPHONE_DEVICE_ENV_VAR: &str = "AH_BACKGROUND_VOICE_MICROPHONE_DEVICE";
+pub const VOICE_SAVE_AUDIO_ENV_VAR: &str = "AH_BACKGROUND_VOICE_SAVE_AUDIO";
 
 const DEFAULT_SILENCE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const DEFAULT_MAX_CAPTURE_DURATION: Duration = Duration::from_secs(120);
@@ -234,7 +234,8 @@ pub struct AhCliAudioCommandRunner {
 impl AhCliAudioCommandRunner {
     pub fn from_env() -> Self {
         Self {
-            ah_bin: std::env::var_os("AH_TIER1_AH_BIN").unwrap_or_else(|| OsString::from("ah")),
+            ah_bin: std::env::var_os("AH_BACKGROUND_AH_BIN")
+                .unwrap_or_else(|| OsString::from("ah")),
         }
     }
 }
@@ -356,7 +357,7 @@ impl AudioEntryController {
         let (tx, rx) = mpsc::channel();
         let active_hold_to_talk = Arc::new(Mutex::new(None));
         let handle = thread::Builder::new()
-            .name("ah-tier1-audio-entry".to_owned())
+            .name("ah-background-audio-entry".to_owned())
             .spawn({
                 let active_hold_to_talk = Arc::clone(&active_hold_to_talk);
                 move || {
@@ -615,7 +616,7 @@ fn spawn_hold_to_talk_capture_with_control(
     before_handoff: Option<BeforeHandoffHook>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
-        .name("ah-tier1-hold-to-talk".to_owned())
+        .name("ah-background-hold-to-talk".to_owned())
         .spawn(move || {
             let _ = event_tx.send(AudioEntryEvent::DictationStarted);
             let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Capturing));
@@ -703,7 +704,7 @@ fn spawn_always_on_listener_with_capture(
     capture: Arc<dyn DesktopAudioCapture>,
 ) -> thread::JoinHandle<()> {
     thread::Builder::new()
-        .name("ah-tier1-always-on-audio".to_owned())
+        .name("ah-background-always-on-audio".to_owned())
         .spawn(move || {
             let vad_options = always_on_vad_options(&config);
             let leader_phrase = config.leader_phrase();
@@ -846,24 +847,6 @@ fn audio_capture_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("agent-harbor")
         .join("voice-captures")
-}
-
-pub fn strip_leader_phrase<'a>(transcript: &'a str, leader: &str, suffix: &str) -> Option<&'a str> {
-    let normalized = transcript.trim_start();
-    let lower = normalized.to_ascii_lowercase();
-    let phrase = format!("{}, {}", leader.trim(), suffix.trim()).to_ascii_lowercase();
-    let alt_phrase = format!("{} {}", leader.trim(), suffix.trim()).to_ascii_lowercase();
-
-    for candidate in [phrase.as_str(), alt_phrase.as_str()] {
-        if lower.starts_with(candidate) {
-            let remainder = normalized[candidate.len()..]
-                .trim_start_matches(|c: char| c == ',' || c == ':' || c == '-' || c.is_whitespace())
-                .trim();
-            return Some(remainder);
-        }
-    }
-
-    None
 }
 
 pub fn always_on_memory_reservation_bytes(config: &VoiceDesktopConfig) -> usize {
@@ -1137,7 +1120,7 @@ mod tests {
 
     impl TestLog {
         fn new(test_name: &str) -> Self {
-            let dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-tier1-audio");
+            let dir = std::env::temp_dir().join("agent-harbor-test-logs/ah-background-audio");
             fs::create_dir_all(&dir).expect("create Tier-1 audio test log directory");
             let timestamp =
                 SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -1342,22 +1325,6 @@ mod tests {
     fn failure_status() -> ExitStatus {
         use std::os::windows::process::ExitStatusExt;
         ExitStatus::from_raw(1)
-    }
-
-    #[test]
-    fn strips_configurable_leader_phrase() {
-        assert_eq!(
-            strip_leader_phrase("Harbor, please check the build", "Harbor", "please"),
-            Some("check the build")
-        );
-        assert_eq!(
-            strip_leader_phrase("Jarvis please run tests", "Jarvis", "please"),
-            Some("run tests")
-        );
-        assert_eq!(
-            strip_leader_phrase("Computer, deploy", "Harbor", "please"),
-            None
-        );
     }
 
     #[test]

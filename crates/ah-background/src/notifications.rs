@@ -135,7 +135,7 @@ mod macos {
         let status = unsafe { LSRegisterURL(Retained::as_ptr(&url).cast(), 1) };
         if status != 0 {
             write_diagnostic(format_args!(
-                "ah-tier1 could not register its bundle with Launch Services ({status})"
+                "ah-background could not register its bundle with Launch Services ({status})"
             ));
         }
     }
@@ -143,7 +143,7 @@ mod macos {
     pub(super) fn install() {
         if !bundled() {
             write_diagnostic(format_args!(
-                "ah-tier1 is not running from Agent Harbor Background Process.app; \
+                "ah-background is not running from Agent Harbor Background Process.app; \
                  notifications are off"
             ));
             return;
@@ -171,7 +171,7 @@ mod macos {
                     .map(|error| error.localizedDescription().to_string())
                     .unwrap_or_else(|| "turned off in System Settings".to_owned());
                 write_diagnostic(format_args!(
-                    "ah-tier1 notifications are not allowed: {reason}"
+                    "ah-background notifications are not allowed: {reason}"
                 ));
                 return;
             }
@@ -209,7 +209,7 @@ mod macos {
             // SAFETY: the framework passes nil or a valid NSError.
             if let Some(error) = unsafe { error.as_ref() } {
                 write_diagnostic(format_args!(
-                    "ah-tier1 could not post a notification: {}",
+                    "ah-background could not post a notification: {}",
                     error.localizedDescription()
                 ));
             }
@@ -242,24 +242,23 @@ mod portable {
 
         // Waiting for the click blocks (on D-Bus or the toast's events), so
         // each notification gets its own thread.
-        let spawned =
-            std::thread::Builder::new()
-                .name("ah-tier1-notification".to_owned())
-                .spawn(move || match notification.show() {
-                    Ok(handle) => handle.wait_for_action(|action| {
-                        if action == "default" {
-                            if let Some(link) = link.as_deref() {
-                                super::open_clicked(link);
-                            }
+        let spawned = std::thread::Builder::new()
+            .name("ah-background-notification".to_owned())
+            .spawn(move || match notification.show() {
+                Ok(handle) => handle.wait_for_action(|action| {
+                    if action == "default" {
+                        if let Some(link) = link.as_deref() {
+                            super::open_clicked(link);
                         }
-                    }),
-                    Err(err) => write_diagnostic(format_args!(
-                        "ah-tier1 could not post a notification: {err}"
-                    )),
-                });
+                    }
+                }),
+                Err(err) => write_diagnostic(format_args!(
+                    "ah-background could not post a notification: {err}"
+                )),
+            });
         if let Err(err) = spawned {
             write_diagnostic(format_args!(
-                "ah-tier1 could not post a notification: {err}"
+                "ah-background could not post a notification: {err}"
             ));
         }
     }

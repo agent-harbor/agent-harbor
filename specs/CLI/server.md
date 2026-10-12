@@ -435,7 +435,7 @@ ah server autostart
   a degraded mode.
 
   Registration per platform, through the same three backends
-  `crates/ah-tier1/src/autostart.rs` already implements:
+  `crates/ah-background/src/autostart.rs` already implements:
     macOS    ~/Library/LaunchAgents/<label>.plist + launchctl bootstrap gui/<uid>
     Linux    $XDG_CONFIG_HOME/systemd/user/<unit> + systemctl --user enable --now
     Windows  HKCU\Software\Microsoft\Windows\CurrentVersion\Run

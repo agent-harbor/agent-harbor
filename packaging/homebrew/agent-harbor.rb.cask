@@ -42,7 +42,7 @@ cask "agent-harbor" do
   # Packaging.md "Installed Services vs. Activated Modes": uninstall MUST remove
   # the uninstalling user's per-user login registration, because nothing else
   # will. These three LaunchAgents are the only login items Agent Harbor ever
-  # writes — `ah daemon autostart enable`, `ah-tier1 install`, and
+  # writes — `ah daemon autostart enable`, `ah-background install`, and
   # `ah server install --launch-at-login` — and all three live under the user's
   # own ~/Library/LaunchAgents, which is why no install step ever created them.
   zap trash:     [
@@ -50,11 +50,13 @@ cask "agent-harbor" do
         "~/Library/Preferences/com.agentharbor.AgentHarbor.plist",
         "~/Library/Caches/com.agentharbor.AgentHarbor",
         "~/Library/LaunchAgents/com.agent-harbor.daemon.plist",
+        "~/Library/LaunchAgents/com.agent-harbor.background.plist",
         "~/Library/LaunchAgents/com.agent-harbor.tier1.plist",
         "~/Library/LaunchAgents/com.agent-harbor.server.plist",
       ],
       launchctl: [
         "com.agent-harbor.daemon",
+        "com.agent-harbor.background",
         "com.agent-harbor.tier1",
         "com.agent-harbor.server",
       ]

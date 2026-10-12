@@ -383,7 +383,7 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
   behind it, like Spotlight. Other platforms draw it opaque until their blur
   is wired (Windows acrylic, KDE blur).
 - Dark and light themes that follow the system appearance;
-  `AH_TIER1_THEME=dark|light` pins one.
+  `AH_BACKGROUND_THEME=dark|light` pins one.
 - Compact density suitable for a launcher; near-invisible borders and
   separators.
 - Stable typography hierarchy across both modes; the system UI font.
@@ -423,7 +423,7 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
 ### Not Yet Wired
 
 The composer shows these controls in their final place; the backing behavior
-is still missing and is marked with `TODO` comments in `crates/ah-tier1`:
+is still missing and is marked with `TODO` comments in `crates/ah-background`:
 
 - **Workspace picker** lists only the workspace the launcher started in.
   Enumerating workspaces and routing task prompts to the chosen workspace's

@@ -607,9 +607,9 @@ fn glyph_strokes(ch: char) -> Option<Vec<Vec<(f64, f64)>>> {
 }
 
 /// Environment variable for `tray.animationEnabled`.
-pub const TRAY_ANIMATION_ENV_VAR: &str = "AH_TIER1_TRAY_ANIMATION";
+pub const TRAY_ANIMATION_ENV_VAR: &str = "AH_BACKGROUND_TRAY_ANIMATION";
 /// Environment variable for `tray.targetTokensPerSec`.
-pub const TRAY_TARGET_TOKENS_PER_SEC_ENV_VAR: &str = "AH_TIER1_TRAY_TARGET_TOKENS_PER_SEC";
+pub const TRAY_TARGET_TOKENS_PER_SEC_ENV_VAR: &str = "AH_BACKGROUND_TRAY_TARGET_TOKENS_PER_SEC";
 
 /// The user's tray settings (specs/Agent-Harbor-GUI.md, Animated Tray Icon
 /// "Configuration").

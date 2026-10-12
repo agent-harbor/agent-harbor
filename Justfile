@@ -3589,29 +3589,29 @@ webui-screenshot-stories *args:
     cd webui/app && npx tsx scripts/capture-storybook-screenshots.ts {{args}}
 
 # Capture Slint Tier-1 launcher screenshots for visual design review
-slint-tier1-screenshot-stories output="target/visual-captures/slint-tier1":
-    ./scripts/capture-slint-tier1-visuals.sh "{{output}}"
+launcher-screenshot-stories output="target/visual-captures/launcher":
+    ./scripts/capture-launcher-visuals.sh "{{output}}"
 
 # Build "Agent Harbor Background Process.app" (Tier 1 in its macOS app bundle, ad hoc
 # signed) for development: notifications and the microphone prompt need the
 # bundle identity. Releases assemble it in electron-app/build-resources/afterPack.cjs.
-# Output: target/tier1-app/<profile>/Agent Harbor Background Process.app
-tier1-app profile="debug":
+# Output: target/background-app/<profile>/Agent Harbor Background Process.app
+background-app profile="debug":
     #!/usr/bin/env bash
     set -euo pipefail
-    if [[ "$(uname)" != Darwin ]]; then echo "tier1-app is macOS-only" >&2; exit 1; fi
+    if [[ "$(uname)" != Darwin ]]; then echo "background-app is macOS-only" >&2; exit 1; fi
     flag=()
     if [[ "{{profile}}" == release ]]; then flag=(--release); fi
-    cargo build "${flag[@]}" --package ah-tier1
+    cargo build "${flag[@]}" --package ah-background
     meta=$(cargo metadata --format-version 1 --no-deps)
     target_dir=$(jq -r .target_directory <<<"$meta")
-    version=$(jq -r '.packages[] | select(.name == "ah-tier1") | .version' <<<"$meta")
-    app=$(crates/ah-tier1/macos/make-app-bundle.sh "$target_dir/{{profile}}/ah-tier1" \
-      "target/tier1-app/{{profile}}" "$version" electron-app/assets/icon.icns)
+    version=$(jq -r '.packages[] | select(.name == "ah-background") | .version' <<<"$meta")
+    app=$(crates/ah-background/macos/make-app-bundle.sh "$target_dir/{{profile}}/ah-background" \
+      "target/background-app/{{profile}}" "$version" electron-app/assets/icon.icns)
     # No hardened runtime: its library validation rejects the Nix-store
     # dylibs a development build links (release builds are portable).
     codesign --force --sign - \
-      --entitlements crates/ah-tier1/macos/entitlements.plist "$app"
+      --entitlements crates/ah-background/macos/entitlements.plist "$app"
     echo "$app"
 
 # Build Storybook as a static site for deployment preview
@@ -7060,10 +7060,10 @@ build-cli-darwin-universal:
         exit 1; \
     fi
     @echo "Building CLI binaries for macOS arm64..."
-    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-tier1 --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy
     ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
     @echo "Building CLI binaries for macOS x64..."
-    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-tier1 --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy
     ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
 
 # Build CLI binaries for macOS arm64 only
@@ -7072,7 +7072,7 @@ build-cli-darwin-arm64:
         echo "Error: build-cli-darwin-arm64 requires macOS"; \
         exit 1; \
     fi
-    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-tier1 --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target aarch64-apple-darwin --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy
     ./scripts/stage-darwin-cli-binaries.sh aarch64-apple-darwin
 
 # Build CLI binaries for macOS x64 only
@@ -7081,7 +7081,7 @@ build-cli-darwin-x64:
         echo "Error: build-cli-darwin-x64 requires macOS"; \
         exit 1; \
     fi
-    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-tier1 --package ah-fs-snapshots-daemon --package llm-api-proxy
+    cargo build --release --target x86_64-apple-darwin --package ah-cli --package ah-background --package ah-fs-snapshots-daemon --package llm-api-proxy
     ./scripts/stage-darwin-cli-binaries.sh x86_64-apple-darwin
 
 # Build AI agent binaries for macOS Electron packaging
@@ -7189,7 +7189,7 @@ build-cli-linux-arm64:
 # `--features` only applies to ah-cli; the other three packages have no such
 # feature, and cargo applies the flag to the package that defines it.
 build-cli-windows-x64:
-    env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-tier1 --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    env {{ggml-portable-env-x64}} CC_x86_64_pc_windows_msvc=clang-cl CXX_x86_64_pc_windows_msvc=clang-cl CFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CXXFLAGS_x86_64_pc_windows_msvc=--target=x86_64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target x86_64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
 
 # Build CLI binaries for Windows arm64
 # Output: target/aarch64-pc-windows-msvc/release/
@@ -7198,7 +7198,7 @@ build-cli-windows-x64:
 #   - llm-api-proxy.exe                (LLM API proxy)
 #   - ah_sandbox_interpose_shim.dll    (sandbox interpose DLL — cdylib)
 build-cli-windows-arm64:
-    env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-tier1 --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
+    env {{ggml-portable-env-arm64}} CC_aarch64_pc_windows_msvc=clang-cl CXX_aarch64_pc_windows_msvc=clang-cl CFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CXXFLAGS_aarch64_pc_windows_msvc=--target=aarch64-pc-windows-msvc CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}" cargo build --release --target aarch64-pc-windows-msvc --package ah-cli --features ah-cli/voice --package ah-background --package agentharborfs-winfsp-host --package llm-api-proxy --package ah-sandbox-interpose-shim
 
 # ============================================================================
 # Electron Windows Desktop Application

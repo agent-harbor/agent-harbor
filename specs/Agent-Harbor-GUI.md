@@ -264,7 +264,7 @@ entirely by `ah webui` which writes the chosen port to the PID file.
 
 ### Native OS Integration
 
-- System tray presence with quick actions (see [Animated Tray Icon](#animated-tray-icon) below). The tray icon is owned by the resident Tier-1 launcher (`ah-tier1`, see [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_), not by this app, so a running GUI never adds a second icon; the GUI ensures Tier 1 is installed and running, and passes its own executable (`AH_TIER1_APP_BIN`; the AppImage path for an AppImage) so the tray's "Open Agent Harbor" can start it on Linux and Windows. Tier 1 remembers the path for its login launches; on macOS it opens the bundle by identifier.
+- System tray presence with quick actions (see [Animated Tray Icon](#animated-tray-icon) below). The tray icon is owned by the resident Tier-1 launcher (`ah-background`, see [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_), not by this app, so a running GUI never adds a second icon; the GUI ensures Tier 1 is installed and running, and passes its own executable (`AH_BACKGROUND_APP_BIN`; the AppImage path for an AppImage) so the tray's "Open Agent Harbor" can start it on Linux and Windows. Tier 1 remembers the path for its login launches; on macOS it opens the bundle by identifier.
 - Native OS notifications for task completion
 - Global keyboard shortcuts for common operations
 - Platform-specific protocol association (registry, launch services, MIME types)
@@ -272,7 +272,7 @@ entirely by `ah webui` which writes the chosen port to the PID file.
 #### Animated Tray Icon
 
 > **Ownership.** This section specifies the tray icon's behavior. The icon is
-> rendered by the Tier-1 launcher (`crates/ah-tier1`), which is the only process
+> rendered by the Tier-1 launcher (`crates/ah-background`), which is the only process
 > that creates an Agent Harbor tray icon. The Electron implementation referenced
 > below (`electron-app/src/main/tray*.ts`) is the reference being ported to Tier
 > 1 and is retired once the port is complete; "WebUI ready" below reads as "the
@@ -456,10 +456,10 @@ Until the feed is wired, the tray module accepts manual `updateTrayActivity()` c
 Tray settings belong to Tier 1, which owns the icon. Like its hotkey and voice
 settings they are read from the command line and the environment at startup:
 
-| Setting                   | Type    | Default | Tier-1 flag / environment                                                    | Description                                                                                                              |
-| ------------------------- | ------- | ------- | ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
-| `tray.targetTokensPerSec` | number  | unset   | `--tray-target-tokens-per-sec <n>` / `AH_TIER1_TRAY_TARGET_TOKENS_PER_SEC`   | Target rate against which to grade the current consumption. Unset keeps the target the daemon reports; `0` = no grading. |
-| `tray.animationEnabled`   | boolean | true    | `--tray-animation=<bool>`, `--no-tray-animation` / `AH_TIER1_TRAY_ANIMATION` | Master switch for the breathing animation. When false, all states render static.                                         |
+| Setting                   | Type    | Default | Tier-1 flag / environment                                                         | Description                                                                                                              |
+| ------------------------- | ------- | ------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| `tray.targetTokensPerSec` | number  | unset   | `--tray-target-tokens-per-sec <n>` / `AH_BACKGROUND_TRAY_TARGET_TOKENS_PER_SEC`   | Target rate against which to grade the current consumption. Unset keeps the target the daemon reports; `0` = no grading. |
+| `tray.animationEnabled`   | boolean | true    | `--tray-animation=<bool>`, `--no-tray-animation` / `AH_BACKGROUND_TRAY_ANIMATION` | Master switch for the breathing animation. When false, all states render static.                                         |
 
 ##### Testing
 

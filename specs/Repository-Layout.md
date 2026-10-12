@@ -183,7 +183,7 @@ The workspace contains **194 crates** under `crates/` (its members there, as `ca
 - `ah-tui-test` — **Bin** test driver for TUI scenarios. Not a workspace member: commented out of `[workspace] members` until it is updated for the new TUI architecture.
 - `tui-testing` — TUI testing framework with ZeroMQ IPC for screenshot capture.
 - `ah-client-api` — Client API trait shared between the TUI and `ah-rest-client`.
-- `ah-tier1` — **Bin** Tier-1 native launcher daemon (Slint UI) — M12 launcher window/hotkey/tray plumbing.
+- `ah-background` — **Bin** Tier-1 native launcher daemon (Slint UI) — M12 launcher window/hotkey/tray plumbing.
 - `ah-macos-launcher` — **Lib + Bin** macOS sandbox launcher.
 
 #### 2. Core domain, configuration, and shared types
