@@ -108,6 +108,14 @@ pub trait StorageBackend: Send + Sync + std::any::Any {
     fn allocate_from_reflink(&self, _src_path: &std::path::Path) -> FsResult<ContentId> {
         Err(FsError::Unsupported)
     }
+    /// Make every blob written since the last call durable, so a metadata
+    /// commit that follows never references content that is not on disk
+    /// (`AgentHarborFS-Persistence.md` § Transactions). Backends without
+    /// durable storage have nothing to do.
+    fn sync_written(&self) -> FsResult<()> {
+        Ok(())
+    }
+
     fn sync(&self, _id: ContentId, _data_only: bool) -> FsResult<()> {
         Ok(())
     }
@@ -564,6 +572,14 @@ fn handle_cache_cap_from_env() -> Option<usize> {
 
 pub struct HostFsBackend {
     root: std::path::PathBuf,
+    /// Blobs written since the last `sync_written`.
+    written: Mutex<std::collections::HashSet<ContentId>>,
+    /// Blobs handed out for writing through a passthrough descriptor: the
+    /// kernel writes them without the core seeing it, so every
+    /// `sync_written` flushes them.
+    passthrough_written: Mutex<std::collections::HashSet<ContentId>>,
+    /// Blob directories that gained an entry since the last `sync_written`.
+    new_dirs: Mutex<std::collections::HashSet<std::path::PathBuf>>,
     refcounts: Mutex<HashMap<ContentId, usize>>,
     sealed: Mutex<HashMap<ContentId, bool>>,
     /// Bounded LRU of recently-touched open file handles.  Replaces the
@@ -589,6 +605,9 @@ impl HostFsBackend {
         let cache = NonZeroUsize::new(cap).map(LruCache::new);
         Ok(Self {
             root,
+            written: Mutex::new(std::collections::HashSet::new()),
+            passthrough_written: Mutex::new(std::collections::HashSet::new()),
+            new_dirs: Mutex::new(std::collections::HashSet::new()),
             refcounts: Mutex::new(HashMap::new()),
             sealed: Mutex::new(HashMap::new()),
             file_handles: Mutex::new(cache),
@@ -617,11 +636,62 @@ impl HostFsBackend {
                 fs::create_dir_all(parent)?;
             }
             match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
-                Ok(file) => return Ok((id, path, file)),
+                Ok(file) => {
+                    if let Some(parent) = path.parent() {
+                        self.new_dirs.lock().unwrap().insert(parent.to_path_buf());
+                    }
+                    self.mark_written(id);
+                    return Ok((id, path, file));
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(io_to_fs_error(e)),
             }
         }
+    }
+
+    fn mark_written(&self, id: ContentId) {
+        self.written.lock().unwrap().insert(id);
+    }
+
+    /// Every blob in the backstore, by id.
+    pub(crate) fn blob_ids(&self) -> FsResult<Vec<ContentId>> {
+        let mut ids = Vec::new();
+        let blobs = self.root.join("blobs");
+        let shards = match fs::read_dir(&blobs) {
+            Ok(shards) => shards,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ids),
+            Err(e) => return Err(e.into()),
+        };
+        for shard in shards {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(shard.path())? {
+                let name = entry?.file_name();
+                if let Some(id) = name.to_str().and_then(|n| u64::from_str_radix(n, 16).ok()) {
+                    ids.push(ContentId::new(id));
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Remove a blob nothing references any more.
+    pub(crate) fn remove_blob(&self, id: ContentId) -> FsResult<()> {
+        if let Some(cache) = self.file_handles.lock().unwrap().as_mut() {
+            cache.pop(&id);
+        }
+        match fs::remove_file(self.content_path(id)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The length of a blob on disk.
+    pub(crate) fn blob_len(&self, id: ContentId) -> Option<u64> {
+        fs::metadata(self.content_path(id)).ok().map(|m| m.len())
     }
 
     /// Blobs live under `blobs/`, apart from everything else a backstore
@@ -861,6 +931,7 @@ impl StorageBackend for HostFsBackend {
         // require an O_APPEND fd the LRU cache (opened R+W without
         // O_APPEND) can't represent.
         if write_intent || append {
+            self.passthrough_written.lock().unwrap().insert(id);
             let path = self.content_path(id);
             let mut options = OpenOptions::new();
             options.read(true);
@@ -889,6 +960,7 @@ impl StorageBackend for HostFsBackend {
     }
 
     fn write(&self, id: ContentId, offset: u64, data: &[u8]) -> FsResult<usize> {
+        self.mark_written(id);
         let handle = self.get_or_open_handle(id)?;
         let mut file = handle.lock().unwrap();
         file.seek(SeekFrom::Start(offset))?;
@@ -918,9 +990,44 @@ impl StorageBackend for HostFsBackend {
     }
 
     fn truncate(&self, id: ContentId, new_len: u64) -> FsResult<()> {
+        self.mark_written(id);
         let handle = self.get_or_open_handle(id)?;
         let file = handle.lock().unwrap();
         file.set_len(new_len)?;
+        Ok(())
+    }
+
+    fn sync_written(&self) -> FsResult<()> {
+        let written: Vec<ContentId> = {
+            let mut set = self.written.lock().unwrap();
+            set.drain().collect()
+        };
+        let passthrough: Vec<ContentId> =
+            self.passthrough_written.lock().unwrap().iter().copied().collect();
+        for id in written.iter().chain(passthrough.iter()) {
+            match File::open(self.content_path(*id)) {
+                Ok(file) => file.sync_data()?,
+                // Removed since (a clone replaced it): nothing to flush.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let dirs: Vec<std::path::PathBuf> = self.new_dirs.lock().unwrap().drain().collect();
+        for dir in dirs {
+            // A new file is durable only once its directory entry is.
+            #[cfg(unix)]
+            File::open(&dir)?.sync_all()?;
+            #[cfg(not(unix))]
+            let _ = dir;
+        }
+        #[cfg(unix)]
+        File::open(self.root.join("blobs")).and_then(|f| f.sync_all()).or_else(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })?;
         Ok(())
     }
 
@@ -985,6 +1092,7 @@ impl StorageBackend for HostFsBackend {
     }
 
     fn fallocate(&self, id: ContentId, mode: FallocateMode, offset: u64, len: u64) -> FsResult<()> {
+        self.mark_written(id);
         let handle = self.get_or_open_handle(id)?;
         let mut file = handle.lock().unwrap();
         match mode {
@@ -1013,6 +1121,7 @@ impl StorageBackend for HostFsBackend {
         if len == 0 {
             return Ok(0);
         }
+        self.mark_written(dst);
         if src == dst {
             let handle = self.get_or_open_handle(src)?;
             let mut file = handle.lock().unwrap();

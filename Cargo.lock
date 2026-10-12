@@ -409,6 +409,7 @@ dependencies = [
  "lru",
  "memmap2",
  "mockall 0.13.1",
+ "rusqlite",
  "serde",
  "serde_json",
  "tar",

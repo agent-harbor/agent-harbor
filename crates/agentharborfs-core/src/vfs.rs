@@ -500,6 +500,9 @@ pub(crate) struct Snapshot {
     pub whiteouts: HashSet<PathBuf>,
     pub opaque_dirs: HashSet<PathBuf>,
     pub sealed_from_lower: bool,
+    /// Taken by `branch_create_from_current` to share the source branch's
+    /// state with the new one; not listed.
+    pub implicit: bool,
 }
 
 /// Branch state containing a tree of nodes (writable clone of a snapshot)
@@ -631,15 +634,18 @@ pub struct FsCore {
     backstore: Option<Box<dyn Backstore>>, // Backstore for overlay operations
     lower_fs: Option<Box<dyn LowerFs>>,    // Lower filesystem provider for overlay
     overlay_visible_subdir: Option<PathBuf>,
-    nodes: Mutex<crate::node_tables::NodeTables>,
-    pub(crate) snapshots: Mutex<HashMap<SnapshotId, Snapshot>>,
-    pub(crate) branches: Mutex<HashMap<BranchId, Branch>>,
+    nodes: Arc<Mutex<crate::node_tables::NodeTables>>,
+    pub(crate) snapshots: Arc<Mutex<HashMap<SnapshotId, Snapshot>>>,
+    pub(crate) branches: Arc<Mutex<HashMap<BranchId, Branch>>>,
     handles: Mutex<HashMap<HandleId, Handle>>,
     // Monotonic counters; never contended for read+modify because every
     // path that bumps them already holds an unrelated mutable lock, so
     // a relaxed atomic suffices and we drop the per-call mutex acquisition.
-    next_node_id: std::sync::atomic::AtomicU64,
+    next_node_id: Arc<std::sync::atomic::AtomicU64>,
     next_handle_id: std::sync::atomic::AtomicU64,
+    /// The persistent store this core commits to, for a core opened with
+    /// [`FsCore::open_persistent`] (`AgentHarborFS-Persistence.md`).
+    persistence: Option<Arc<crate::persistence::Persistence>>,
     #[cfg(feature = "events")]
     next_subscription_id: Mutex<u64>,
     pub(crate) process_branches: Mutex<HashMap<u32, BranchId>>, // Process ID -> Branch ID mapping
@@ -692,6 +698,16 @@ pub struct FsCore {
     /// every other directory's copy; this does, once, when the session's
     /// first process registers.
     root_copy_up: std::sync::Once,
+}
+
+impl Drop for FsCore {
+    fn drop(&mut self) {
+        if let Some(persistence) = self.persistence.take() {
+            if let Err(error) = persistence.shutdown() {
+                warn!(%error, "final AgentHarborFS commit failed");
+            }
+        }
+    }
 }
 
 /// [`std::fs::create_dir_all`] that never asks the file system to create a
@@ -780,11 +796,12 @@ impl FsCore {
             storage,
             backstore,
             lower_fs,
-            nodes: Mutex::new(crate::node_tables::NodeTables::default()),
-            snapshots: Mutex::new(HashMap::new()),
-            branches: Mutex::new(HashMap::new()),
+            nodes: Arc::new(Mutex::new(crate::node_tables::NodeTables::default())),
+            snapshots: Arc::new(Mutex::new(HashMap::new())),
+            branches: Arc::new(Mutex::new(HashMap::new())),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: std::sync::atomic::AtomicU64::new(3),
+            next_node_id: Arc::new(std::sync::atomic::AtomicU64::new(3)),
+            persistence: None,
             next_handle_id: std::sync::atomic::AtomicU64::new(1),
             link_nodes_exist: std::sync::atomic::AtomicBool::new(false),
             lower_plain_dirs: Mutex::new(std::collections::HashSet::new()),
@@ -843,7 +860,158 @@ impl FsCore {
     ///
     /// let core = FsCore::new_with_storage(FsConfig::default(), mock).unwrap();
     /// ```
-    #[cfg(test)]
+    /// Open the persistent filesystem stored at `config`'s HostFs backstore
+    /// root, creating it there if it does not exist yet
+    /// (`specs/AgentHarborFS/AgentHarborFS-Persistence.md`).
+    ///
+    /// Every snapshot and branch committed by a previous owner of the store
+    /// comes back with the same identifiers and contents. The store is
+    /// owned exclusively while the returned core lives; changes are
+    /// committed at the latest after [`crate::persistence::COMMIT_INTERVAL`],
+    /// and immediately on `fsync`, on snapshot and branch operations, and
+    /// when the core is dropped.
+    pub fn open_persistent(config: FsConfig) -> FsResult<Self> {
+        let crate::config::BackstoreMode::HostFs { root, .. } = &config.backstore else {
+            return Err(FsError::InvalidArgument);
+        };
+        // Interpose sessions still keep file content in a path-mirrored
+        // directory rather than in the store's blobs.
+        if config.interpose.enabled {
+            return Err(FsError::Unsupported);
+        }
+        let root = root.clone();
+        let fingerprint = format!(
+            "case={:?};lower={:?};visible={:?}",
+            config.case_sensitivity, config.overlay.lower_root, config.overlay.visible_subdir,
+        );
+        let backend = Arc::new(crate::storage::HostFsBackend::new(root.clone())?);
+        let storage: Arc<dyn StorageBackend> = backend.clone();
+        let mut core = Self::new_with_storage(config, storage)?;
+        let (store, loaded) = crate::persist::Store::open(&root, &fingerprint)?;
+
+        match loaded {
+            Some(loaded) => {
+                {
+                    let mut nodes = core.nodes.lock().unwrap();
+                    *nodes = crate::node_tables::NodeTables::default();
+                    for (scope, table) in loaded.tables {
+                        nodes.install_table(scope, table);
+                    }
+                    nodes.track_changes();
+                }
+                *core.branches.lock().unwrap() =
+                    loaded.branches.into_iter().map(|b| (b.id, b)).collect();
+                *core.snapshots.lock().unwrap() =
+                    loaded.snapshots.into_iter().map(|sn| (sn.id, sn)).collect();
+                core.next_node_id
+                    .store(loaded.next_node_id, std::sync::atomic::Ordering::Relaxed);
+                core.recover(&store, &backend)?;
+            }
+            None => {
+                let mut store = store;
+                let mut nodes = core.nodes.lock().unwrap();
+                nodes.track_changes();
+                // The default branch and its root directory are the store's
+                // first contents.
+                let root_id = core.branches.lock().unwrap()[&BranchId::DEFAULT].root_id;
+                let root_node =
+                    nodes.get(BranchId::DEFAULT, &root_id).cloned().ok_or(FsError::NotFound)?;
+                nodes.insert(BranchId::DEFAULT, root_id, root_node);
+                drop(nodes);
+                let default_branch = core.branches.lock().unwrap()[&BranchId::DEFAULT].clone();
+                store.create_branch(
+                    &default_branch,
+                    None,
+                    core.next_node_id.load(std::sync::atomic::Ordering::Relaxed),
+                )?;
+                core.persistence = Some(crate::persistence::Persistence::new(
+                    store,
+                    core.nodes.clone(),
+                    core.branches.clone(),
+                    core.next_node_id.clone(),
+                    core.storage.clone(),
+                ));
+                core.persistence.as_ref().unwrap().commit()?;
+                return Ok(core);
+            }
+        }
+        core.persistence = Some(crate::persistence::Persistence::new(
+            store,
+            core.nodes.clone(),
+            core.branches.clone(),
+            core.next_node_id.clone(),
+            core.storage.clone(),
+        ));
+        Ok(core)
+    }
+
+    /// After reopening a store: drop the blobs nothing references (those of
+    /// a transaction that never committed, of deleted branches and
+    /// snapshots), take each branch stream's size from its blob (the kernel
+    /// may have written past the last committed size through a passthrough
+    /// descriptor), and note whether any link exists.
+    fn recover(
+        &self,
+        store: &crate::persist::Store,
+        backend: &crate::storage::HostFsBackend,
+    ) -> FsResult<()> {
+        let referenced = store.referenced_blobs()?;
+        let mut removed = 0usize;
+        for id in backend.blob_ids()? {
+            if !referenced.contains(&id.0) {
+                backend.remove_blob(id)?;
+                removed += 1;
+            }
+        }
+        let branch_ids: Vec<BranchId> = self.branches.lock().unwrap().keys().copied().collect();
+        let mut nodes = self.nodes.lock().unwrap();
+        let mut resized: Vec<(BranchId, NodeId, String, u64)> = Vec::new();
+        let mut links = false;
+        for branch in &branch_ids {
+            let Some(table) = nodes.table(*branch) else {
+                continue;
+            };
+            for (id, node) in table.iter() {
+                match &node.kind {
+                    NodeKind::File { streams } => {
+                        for (name, stream) in streams {
+                            if let Some(len) = backend.blob_len(stream.content_id) {
+                                if len != stream.size {
+                                    resized.push((*branch, *id, name.clone(), len));
+                                }
+                            }
+                        }
+                    }
+                    NodeKind::Symlink { .. } => links = true,
+                    NodeKind::Directory { .. } => {}
+                }
+            }
+        }
+        for (branch, id, name, len) in resized {
+            if let Some(node) = nodes.get_mut(branch, &id) {
+                if let NodeKind::File { streams } = &mut node.kind {
+                    if let Some(stream) = streams.get_mut(&name) {
+                        stream.size = len;
+                    }
+                }
+            }
+        }
+        if links {
+            self.link_nodes_exist.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        info!(removed_blobs = removed, "reopened AgentHarborFS store");
+        Ok(())
+    }
+
+    /// Commit every pending change of a persistent core now. A no-op for a
+    /// scratch core.
+    pub fn commit(&self) -> FsResult<()> {
+        match &self.persistence {
+            Some(p) => p.commit(),
+            None => Ok(()),
+        }
+    }
+
     pub fn new_with_storage(config: FsConfig, storage: Arc<dyn StorageBackend>) -> FsResult<Self> {
         // Initialize backstore for overlay operations or standalone backstore modes
         let backstore = if config.overlay.enabled
@@ -873,11 +1041,12 @@ impl FsCore {
             storage,
             backstore,
             lower_fs,
-            nodes: Mutex::new(crate::node_tables::NodeTables::default()),
-            snapshots: Mutex::new(HashMap::new()),
-            branches: Mutex::new(HashMap::new()),
+            nodes: Arc::new(Mutex::new(crate::node_tables::NodeTables::default())),
+            snapshots: Arc::new(Mutex::new(HashMap::new())),
+            branches: Arc::new(Mutex::new(HashMap::new())),
             handles: Mutex::new(HashMap::new()),
-            next_node_id: std::sync::atomic::AtomicU64::new(3),
+            next_node_id: Arc::new(std::sync::atomic::AtomicU64::new(3)),
+            persistence: None,
             next_handle_id: std::sync::atomic::AtomicU64::new(1),
             link_nodes_exist: std::sync::atomic::AtomicBool::new(false),
             lower_plain_dirs: Mutex::new(std::collections::HashSet::new()),
@@ -5408,6 +5577,22 @@ impl FsCore {
         branch_id: BranchId,
         name: Option<&str>,
     ) -> FsResult<SnapshotId> {
+        self.snapshot_create_inner(branch_id, name, false)
+    }
+
+    /// Snapshot `branch_id`. An `implicit` snapshot is one
+    /// `branch_create_from_current` takes to share the source branch's state:
+    /// it is not listed and costs no backstore materialization.
+    fn snapshot_create_inner(
+        &self,
+        branch_id: BranchId,
+        name: Option<&str>,
+        implicit: bool,
+    ) -> FsResult<SnapshotId> {
+        // A persistent core holds its store for the whole operation, so no
+        // commit interleaves between taking the branch's pending changes and
+        // moving them to the snapshot (`crate::persist`).
+        let mut store = self.persistence.as_ref().map(|p| p.lock_store());
         let snapshot_id = SnapshotId::new();
         let name_owned = name.map(|s| s.to_string());
         let snapshot_name = name_owned
@@ -5429,7 +5614,11 @@ impl FsCore {
         };
 
         // If we have a backstore that supports native snapshots, delegate to it
-        if let Some(backstore) = &self.backstore {
+        // A persistent core's snapshots are immutable through its object
+        // tables and copy-on-write blobs; they need no materialized copy.
+        if let Some(backstore) =
+            self.backstore.as_ref().filter(|_| !implicit && self.persistence.is_none())
+        {
             if backstore.supports_native_snapshots() {
                 backstore.snapshot_native(&snapshot_name)?;
             } else if backstore.supports_native_reflink() {
@@ -5445,9 +5634,18 @@ impl FsCore {
         // The snapshot's object table is the branch's, by reference (O(1)).
         // From now on every change in the branch replaces versions in the
         // branch's table only, so the snapshot never changes.
-        if !self.nodes.lock().unwrap().fork(branch_id, snapshot_id) {
-            return Err(FsError::NotFound);
-        }
+        let pending = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let pending = if store.is_some() {
+                nodes.drain_changes(Some(branch_id))
+            } else {
+                Vec::new()
+            };
+            if !nodes.fork(branch_id, snapshot_id) {
+                return Err(FsError::NotFound);
+            }
+            pending
+        };
 
         let snapshot = Snapshot {
             id: snapshot_id,
@@ -5457,8 +5655,14 @@ impl FsCore {
             whiteouts,
             opaque_dirs,
             sealed_from_lower,
+            implicit,
         };
+        if let Some(store) = store.as_mut() {
+            self.storage.sync_written()?;
+            store.snapshot_branch(branch_id, &pending, &snapshot)?;
+        }
         self.snapshots.lock().unwrap().insert(snapshot_id, snapshot);
+        drop(store);
         info!(%branch_id, %snapshot_id, ?name, "snapshot created");
 
         #[cfg(feature = "events")]
@@ -5472,7 +5676,11 @@ impl FsCore {
 
     pub fn snapshot_list(&self) -> Vec<(SnapshotId, Option<String>)> {
         let snapshots = self.snapshots.lock().unwrap();
-        snapshots.values().map(|s| (s.id, s.name.clone())).collect()
+        snapshots
+            .values()
+            .filter(|s| !s.implicit)
+            .map(|s| (s.id, s.name.clone()))
+            .collect()
     }
 
     /// Return verifiable metadata for a snapshot.
@@ -6160,6 +6368,7 @@ impl FsCore {
     }
 
     pub fn snapshot_delete(&self, snapshot_id: SnapshotId) -> FsResult<()> {
+        let mut store = self.persistence.as_ref().map(|p| p.lock_store());
         let mut snapshots = self.snapshots.lock().unwrap();
         let branches = self.branches.lock().unwrap();
 
@@ -6170,6 +6379,12 @@ impl FsCore {
             return Err(FsError::Busy); // Cannot delete snapshot with dependent branches
         }
 
+        if !snapshots.contains_key(&snapshot_id) {
+            return Ok(());
+        }
+        if let Some(store) = store.as_mut() {
+            store.delete_snapshot(snapshot_id)?;
+        }
         snapshots.remove(&snapshot_id);
         drop(branches);
         drop(snapshots);
@@ -6214,6 +6429,9 @@ impl FsCore {
         workspace_prefix: Option<String>,
         path_policy: Option<crate::config::PathPolicyConfig>,
     ) -> FsResult<BranchId> {
+        // Held until the branch is registered, so no commit writes the new
+        // branch's objects before the store knows the branch.
+        let mut store = self.persistence.as_ref().map(|p| p.lock_store());
         let snapshots = self.snapshots.lock().unwrap();
         let snapshot = snapshots.get(&snapshot_id).ok_or_else(|| {
             warn!(
@@ -6318,7 +6536,15 @@ impl FsCore {
             path_policy,
         };
 
+        if let Some(store) = store.as_mut() {
+            store.create_branch(
+                &branch,
+                Some(snapshot_id.into()),
+                self.next_node_id.load(std::sync::atomic::Ordering::Relaxed),
+            )?;
+        }
         self.branches.lock().unwrap().insert(branch_id, branch);
+        drop(store);
 
         // Emit event
         #[cfg(feature = "events")]
@@ -6421,6 +6647,7 @@ impl FsCore {
         name: Option<&str>,
         path_policy: Option<crate::config::PathPolicyConfig>,
     ) -> FsResult<BranchId> {
+        let mut store = self.persistence.as_ref().map(|p| p.lock_store());
         let root_node_id = self.allocate_node_id();
         let (now_sec, now_nsec) = Self::current_time_components();
         let root_node = Node {
@@ -6466,7 +6693,15 @@ impl FsCore {
             workspace_prefix: None,
             path_policy,
         };
+        if let Some(store) = store.as_mut() {
+            store.create_branch(
+                &branch,
+                None,
+                self.next_node_id.load(std::sync::atomic::Ordering::Relaxed),
+            )?;
+        }
         self.branches.lock().unwrap().insert(branch_id, branch);
+        drop(store);
 
         #[cfg(feature = "events")]
         self.emit_event(EventKind::BranchCreated {
@@ -6478,62 +6713,13 @@ impl FsCore {
     }
 
     pub fn branch_create_from_current(&self, name: Option<&str>) -> FsResult<BranchId> {
+        // The new branch starts from the current branch's state, through an
+        // implicit (unlisted) snapshot both share: the two then diverge
+        // independently, and a persistent store records both as deltas over
+        // it (`AgentHarborFS-Persistence.md` § Copy-on-write model).
         let current_branch = self.branch_for_process(&PID::new(Self::current_process_id()));
-        let (root_id, whiteouts, opaque_dirs, source_sealed) = {
-            let branches = self.branches.lock().unwrap();
-            let branch = branches.get(&current_branch).ok_or(FsError::NotFound)?;
-            (
-                branch.root_id,
-                branch.whiteouts.clone(),
-                branch.opaque_dirs.clone(),
-                branch.sealed_from_lower,
-            )
-        };
-
-        // The new branch's object table is the current branch's, by
-        // reference (O(1)); from here the two diverge independently.
-        let branch_id = BranchId::new();
-        if !self.nodes.lock().unwrap().fork(current_branch, branch_id) {
-            return Err(FsError::NotFound);
-        }
-
-        let materialization_mode = self.config.overlay.materialization;
-        let start_time = std::time::Instant::now();
-        let (materialized_count, used_reflink) = if source_sealed {
-            (0, false)
-        } else {
-            self.apply_materialization(branch_id, root_id, materialization_mode)?
-        };
-        let elapsed = start_time.elapsed();
-        if materialized_count > 0 {
-            debug!(
-                "Branch materialization complete: mode={:?}, files={}, reflink={}, elapsed={:?}",
-                materialization_mode, materialized_count, used_reflink, elapsed
-            );
-        }
-
-        // Eager mode seals the branch from lower-layer visibility,
-        // providing ZFS-like point-in-time isolation semantics.
-        let sealed_from_lower = source_sealed
-            || matches!(
-                materialization_mode,
-                crate::config::MaterializationMode::Eager
-            );
-        let new_branch = Branch {
-            id: branch_id,
-            root_id,
-            parent_snapshot: None,
-            name: name.map(|s| s.to_string()),
-            materialization_mode,
-            sealed_from_lower,
-            whiteouts,
-            opaque_dirs,
-            workspace_prefix: None,
-            path_policy: None,
-        };
-
-        self.branches.lock().unwrap().insert(branch_id, new_branch);
-        Ok(branch_id)
+        let snapshot = self.snapshot_create_inner(current_branch, None, true)?;
+        self.branch_create_from_snapshot(snapshot, name)
     }
 
     /// Return the root node ID of the given branch.
@@ -6544,12 +6730,23 @@ impl FsCore {
     }
 
     pub fn branch_list(&self) -> Vec<BranchInfo> {
+        // A branch made from another branch's current state reports no
+        // parent: the implicit snapshot it shares with that branch is an
+        // implementation detail (`branch_create_from_current`).
+        let implicit: HashSet<SnapshotId> = self
+            .snapshots
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.implicit)
+            .map(|s| s.id)
+            .collect();
         let branches = self.branches.lock().unwrap();
         branches
             .values()
             .map(|b| BranchInfo {
                 id: b.id,
-                parent: b.parent_snapshot,
+                parent: b.parent_snapshot.filter(|s| !implicit.contains(s)),
                 name: b.name.clone(),
                 materialization_mode: b.materialization_mode,
                 sealed_from_lower: b.sealed_from_lower,
@@ -6616,6 +6813,9 @@ impl FsCore {
         // Remove the branch and its object table. Versions no other table
         // holds are freed with it; their content is reclaimed by the store's
         // reclamation pass (AgentHarborFS-Persistence.md).
+        if let Some(persistence) = &self.persistence {
+            persistence.lock_store().delete_branch(branch_id)?;
+        }
         let mut branches = self.branches.lock().unwrap();
         branches.remove(&branch_id);
         drop(branches);
@@ -6906,6 +7106,9 @@ impl FsCore {
 
         // Drop the branch's object table: versions no other table holds
         // are freed with it.
+        if let Some(persistence) = &self.persistence {
+            persistence.lock_store().delete_branch(branch_id)?;
+        }
         self.nodes.lock().unwrap().drop_table(branch_id);
 
         self.remove_exclusive_interpose_backstore_paths(exclusive_interpose_paths);
@@ -10972,7 +11175,13 @@ impl FsCore {
             }
         };
 
-        self.storage.sync(content_id, data_only)
+        self.storage.sync(content_id, data_only)?;
+        // On a persistent core an fsync also commits the metadata, so the
+        // file's size and name survive a crash too.
+        if let Some(persistence) = &self.persistence {
+            persistence.commit()?;
+        }
+        Ok(())
     }
 
     /// Check if a stream is currently shared (clean) and requires CoW before writing.
