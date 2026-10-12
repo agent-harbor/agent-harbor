@@ -111,34 +111,34 @@ fn resolve_acp_file_path(workspace_dir: &Option<PathBuf>, path_str: &str) -> Pat
     }
 }
 
-/// ACP bridges wrap provider status codes in either message or data. Unknown
-/// failures remain terminal; only recognizable transient/cancel diagnostics
-/// leave an interactive session available for a deliberate retry.
+/// ACP's `$/cancel_request` answer: the turn was cancelled, not failed.
+const ACP_REQUEST_CANCELLED: i64 = -32800;
+
+/// Whether a failed prompt only ends the turn of an interactive session.
+///
+/// Decided from structured fields only: ACP's request-cancelled code, or the
+/// categorical `data.errorKind` the Claude bridge forwards from the Claude
+/// Agent SDK (`rate_limit`, `server_error`). Message text is never trusted to
+/// make an error retryable ("205429 tokens" is not an HTTP 429), so unknown
+/// failures stay terminal. A usage limit is terminal even when the SDK files it
+/// under `rate_limit`: its reset is hours or days away, and the session must
+/// end with that message as its failure reason rather than wait unreported.
 fn retryable_prompt_error(value: &Value) -> bool {
-    let error = value.get("error").map(Value::to_string).unwrap_or_default().to_lowercase();
-    [
-        "429",
-        "529",
-        "503",
-        "rate limit",
-        "rate_limit",
-        "overloaded",
-        "temporarily unavailable",
-        "network",
-        "connection reset",
-        "econnreset",
-        "econnrefused",
-        "enotfound",
-        "fetch failed",
-        "socket hang up",
-        "connection closed",
-        "timed out",
-        "timeout",
-        "cancelled",
-        "canceled",
-    ]
-    .iter()
-    .any(|marker| error.contains(marker))
+    let Some(error) = value.get("error") else {
+        return false;
+    };
+    if error.get("code").and_then(Value::as_i64) == Some(ACP_REQUEST_CANCELLED) {
+        return true;
+    }
+    let transient = matches!(
+        error.pointer("/data/errorKind").and_then(Value::as_str),
+        Some("rate_limit" | "server_error")
+    );
+    let usage_limit = error
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|message| message.to_lowercase().contains("usage limit"));
+    transient && !usage_limit
 }
 
 fn jsonrpc_error_summary(value: &Value) -> Option<String> {
@@ -4153,6 +4153,78 @@ mod tests {
         );
     }
 
+    /// Retryability comes from the bridge's structured fields, not from digits
+    /// or words that happen to appear in a message. A usage limit is permanent
+    /// for the session even when the SDK files it under `rate_limit`.
+    #[test]
+    fn prompt_error_retryability_uses_structured_codes() {
+        let error = |code: i64, message: &str, data: Option<Value>| {
+            let mut error = json!({"code": code, "message": message});
+            if let Some(data) = data {
+                error["data"] = data;
+            }
+            json!({"jsonrpc": "2.0", "id": 4, "error": error})
+        };
+        let kind = |kind: &str| Some(json!({"errorKind": kind}));
+        for (case, value, retryable) in [
+            (
+                "rate limit",
+                error(-32603, "Rate limited", kind("rate_limit")),
+                true,
+            ),
+            (
+                "server error",
+                error(-32603, "Overloaded", kind("server_error")),
+                true,
+            ),
+            (
+                "ACP request cancelled",
+                error(-32800, "Request cancelled", None),
+                true,
+            ),
+            (
+                "billing",
+                error(-32603, "Credit balance is too low", kind("billing_error")),
+                false,
+            ),
+            (
+                "auth",
+                error(-32603, "Invalid API key", kind("authentication_failed")),
+                false,
+            ),
+            (
+                "token count",
+                error(
+                    -32603,
+                    "prompt is 205429 tokens long",
+                    kind("invalid_request"),
+                ),
+                false,
+            ),
+            (
+                "bare 429 text",
+                error(-32000, "429 rate limit", None),
+                false,
+            ),
+            (
+                "network text",
+                error(-32603, "network unreachable", None),
+                false,
+            ),
+            (
+                "usage limit",
+                error(
+                    -32603,
+                    "You've hit your usage limit \u{b7} try again at Oct 18th",
+                    kind("rate_limit"),
+                ),
+                false,
+            ),
+        ] {
+            assert_eq!(retryable_prompt_error(&value), retryable, "{case}: {value}");
+        }
+    }
+
     #[test]
     fn headless_auth_selection_requires_known_method_and_matching_credential() {
         let log_path = unique_acp_test_log("acp-headless-auth-selection");
@@ -5553,7 +5625,7 @@ for line in sys.stdin:
     elif method == 'session/prompt':
         turn += 1
         if turn == 1:
-            reply['error'] = {'code': -32000, 'message': '429 rate limit'}
+            reply['error'] = {'code': -32603, 'message': 'Rate limited', 'data': {'errorKind': 'rate_limit'}}
         else:
             reply['result'] = {'stopReason': 'end_turn'}
     else:

@@ -2650,6 +2650,10 @@ config-option interface.
 A rejected model selection preserves the provider's error message and fails the
 session. A retryable prompt failure ends only the interactive turn; a successful
 retry clears the failure. Process exit or a non-retryable error ends the session.
+Whether a failure is retryable is read from structured fields only: ACP's request-cancelled code
+(`-32800`) or a bridge-reported `data.errorKind` of `rate_limit` or
+`server_error`. Message text never makes an error retryable, and a usage limit is
+never retryable — the session fails with the provider's message as its reason.
 An implicit policy selection may defer to a bridge returning method-not-found;
 an explicit choice cannot. Model selection has a 15-second timeout.
 The source audit test `default_model_ids_have_one_source_of_truth`
