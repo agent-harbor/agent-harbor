@@ -49,7 +49,31 @@ jobs:
     timeout-minutes: 180
 
     steps:
-      - uses: actions/checkout@v5
+      # The workspace has a private `platform` submodule, and `cargo` refuses to
+      # load the workspace manifest without it:
+      #   error: failed to load manifest for dependency `ah-platform-api`
+      #   failed to read .../platform/crates/ah-platform-api/Cargo.toml
+      # A plain checkout therefore cannot even build the FUSE host. Same
+      # short-lived, read-scoped app token ci.yml uses.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -131,7 +155,31 @@ jobs:
       - name: Test passwordless `sudo`
         run: sudo true
 
-      - uses: actions/checkout@v5
+      # The workspace has a private `platform` submodule, and `cargo` refuses to
+      # load the workspace manifest without it:
+      #   error: failed to load manifest for dependency `ah-platform-api`
+      #   failed to read .../platform/crates/ah-platform-api/Cargo.toml
+      # A plain checkout therefore cannot even build the FUSE host. Same
+      # short-lived, read-scoped app token ci.yml uses.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev

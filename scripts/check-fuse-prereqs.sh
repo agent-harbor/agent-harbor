@@ -85,7 +85,13 @@ fi
 # the systemd sandbox on the persistent NixOS runners (ProtectSystem=strict)
 # denies it with EACCES no matter where the mountpoint lives. See
 # issues/2026-10-12-fuse-mounts-are-impossible-inside-the-systemd-runners-sandbox.md
-if [[ -c /dev/fuse && -n "$fm" ]] && command -v python3 >/dev/null 2>&1; then
+if ! command -v python3 >/dev/null 2>&1; then
+  # Never skip the decisive check silently: a green report that never tried to
+  # mount is exactly the vacuous pass this script exists to prevent.
+  report MISSING "mount probe" "python3 not on PATH, cannot run the mount probe"
+elif [[ ! -c /dev/fuse || -z "$fm" ]]; then
+  report MISSING "mount probe" "not attempted: /dev/fuse or fusermount3 missing (see above)"
+else
   probe_out="$(
     python3 - "$fm" <<'PY' 2>&1
 import os, socket, subprocess, sys, tempfile
