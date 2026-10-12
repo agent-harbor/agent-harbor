@@ -58,6 +58,7 @@ pub mod team_membership;
 pub mod tenant;
 pub mod vault_storage;
 pub mod vm_lifecycle;
+pub mod workspace_catalog;
 
 /// Result type for database operations.
 pub type Result<T> = std::result::Result<T, Error>;
@@ -218,6 +219,10 @@ pub use task_operations::{
     DispatchClaim, HOSTED_SWEEP_POLICY, HOSTED_SWEEP_POLICY_PREDICATE, InsertOutcome,
     LabelledSession, TaskOperationFilter, TaskOperationRow, TaskOperationStore,
     TaskOperationSweepReader,
+};
+pub use workspace_catalog::{
+    AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,
+    EnrollmentRecord, EnrollmentState, SourceKind, UnenrollOutcome, WorkspaceCatalog,
 };
 
 /// Independent safety-action store (Durable-Execution-State-and-HA M8 §4):
@@ -548,7 +553,8 @@ pub use tenant::{
 };
 
 pub use active_team::{
-    TeamMembershipRow, first_active_team_in_org, resolve_active_team, verify_team_membership,
+    TeamMembershipRow, first_active_team_in_org, resolve_active_team, team_role_on,
+    verify_team_membership,
 };
 
 /// VM lifecycle persistence (Cloud-VM-Adapters CV14).

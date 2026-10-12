@@ -37,11 +37,14 @@ use global_hotkey::hotkey::{Code, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState, hotkey::HotKey};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, VecModel};
 
+mod activity_feed;
 mod animation;
 mod audio;
 pub mod autostart;
 mod mentions;
 pub mod tray;
+pub mod tray_activity;
+pub mod tray_feedback;
 mod view_model;
 
 pub use ah_core::resident::autostart::{AutostartPlatform, AutostartSpec, SYSTEM_COMMAND_RUNNER};
@@ -69,9 +72,10 @@ pub use autostart::{
     windows_install_command, windows_uninstall_command,
 };
 pub use tray::{
-    RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, TrayAction, TrayAudioState,
-    TrayIconImage, TrayInput, TrayMouseButton, TrayMouseButtonState, action_for_tray_input,
-    render_constellation_icon, render_tray_icon,
+    RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_NEW_CHAT_ID, TRAY_MENU_NEW_TASK_ID, TRAY_MENU_OPEN_APP_ID,
+    TRAY_MENU_QUIT_ID, TRAY_MENU_SHOW_ID, TrayAction, TrayAudioState, TrayIconImage, TrayInput,
+    TrayMouseButton, TrayMouseButtonState, action_for_tray_input, render_constellation_icon,
+    render_tray_icon,
 };
 pub use view_model::{
     AdvancedDelivery, AdvancedOptions, AdvancedSplitMode, AdvancedWorkspaceMode, AgentDefinition,
@@ -224,6 +228,8 @@ pub enum Tier1Mode {
     /// Show the real launcher window with one visual-review scenario applied
     /// and keep it on screen, for checking it on the actual desktop.
     Preview { scenario: String },
+    /// Render every tray activity state into one PNG sprite sheet.
+    CaptureTrayGallery { output: PathBuf },
     /// Install per-user login autostart for this Tier-1 binary.
     Install { binary_path: Option<PathBuf> },
     /// Remove per-user login autostart for this Tier-1 binary.
@@ -489,6 +495,13 @@ impl Tier1Config {
                     Duration::from_millis(1),
                 )?;
                 config.set_measure_ttfp_timeout(timeout)?;
+            } else if arg == "--capture-tray-gallery" {
+                let value = args
+                    .next()
+                    .ok_or_else(|| anyhow!("--capture-tray-gallery requires an output PNG path"))?;
+                config.set_mode(Tier1Mode::CaptureTrayGallery {
+                    output: PathBuf::from(value),
+                })?;
             } else if arg == "--preview" {
                 let value = args
                     .next()
@@ -1326,11 +1339,14 @@ impl LauncherController {
 
     #[doc(hidden)]
     pub fn apply_audio_entry_event_for_test(&self, event: AudioEntryEvent) {
-        {
-            let mut view_model = lock_view_model(&self.view_model);
-            view_model.apply_audio_entry_event(&event);
-            sync_view_model_to_ui(&self.ui, &view_model);
-        }
+        apply_audio_event_to_launcher(
+            &self.ui,
+            &self.view_model,
+            &self.visible,
+            &self.animation,
+            self.configure_native_window,
+            &event,
+        );
     }
 
     #[doc(hidden)]
@@ -1621,6 +1637,11 @@ async fn submit_task_to_daemon(params: TaskLaunchParams) -> Result<(), String> {
             ah_bin,
             OsString::from("--log-file"),
             log_file.into_os_string(),
+            // TODO(daemon-spawn-command): `ah daemon serve` now prints a
+            // deprecation pointing at `ah server start`, but that command is the
+            // access-point server and refuses to start without ACP agents. Move
+            // once the CLI offers a drop-in local-daemon command
+            // (specs/Auto-Daemonization.md, "On-demand spawn").
             OsString::from("daemon"),
             OsString::from("serve"),
             OsString::from("--daemon-child"),
@@ -1974,15 +1995,88 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::MeasureTtfp { cycles, timeout } => measure_ttfp(config, cycles, timeout),
         Tier1Mode::CaptureVisuals { output_dir } => capture_visuals(output_dir),
         Tier1Mode::Preview { scenario } => preview_scenario(&scenario),
+        Tier1Mode::CaptureTrayGallery { output } => capture_tray_gallery(&output),
         Tier1Mode::Install { binary_path } => install_autostart(binary_path),
         Tier1Mode::Uninstall => uninstall_autostart(),
     }
 }
 
+#[cfg(feature = "tray")]
+fn installed_dark_appearance(launcher: &slint::Weak<LauncherWindow>) -> bool {
+    launcher.upgrade().is_some_and(|ui| ui.get_system_dark())
+}
+
+/// Run as a menu-bar app on macOS: the tray icon is the only presence, with
+/// no Dock icon, app switcher entry, or app menu (and so no stray Cmd-Q).
+/// Must run before the first window is created.
+fn select_resident_launcher_backend() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use slint::winit_030::{
+            SlintEvent,
+            winit::{
+                event_loop::EventLoop,
+                platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS},
+            },
+        };
+        let mut event_loop = EventLoop::<SlintEvent>::with_user_event();
+        event_loop
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_default_menu(false);
+        slint::BackendSelector::new()
+            .backend_name("winit".into())
+            .with_winit_event_loop_builder(event_loop)
+            .select()
+            .map_err(|err| anyhow!("failed to select the Slint winit backend: {err}"))?;
+    }
+    Ok(())
+}
+
+/// Where the resident launcher records that an instance is running: next
+/// to the daemon's PID file, or `AH_TIER1_INSTANCE_LOCK`.
+fn tier1_instance_lock_path() -> PathBuf {
+    env::var_os("AH_TIER1_INSTANCE_LOCK")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| tier1_daemon_pid_file_path().with_file_name("tier1.lock"))
+}
+
+/// Take the resident launcher's instance lock, or `None` when another
+/// instance holds it. One instance owns the hotkeys and the only tray icon,
+/// so the GUI, login autostart and a terminal can all start Tier 1 safely.
+fn acquire_tier1_instance_lock(path: &std::path::Path) -> anyhow::Result<Option<std::fs::File>> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("opening the instance lock {}", path.display()))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => {
+            Err(err).with_context(|| format!("locking {}", path.display()))
+        }
+    }
+}
+
 fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
+    let lock_path = tier1_instance_lock_path();
+    let Some(_instance_lock) = acquire_tier1_instance_lock(&lock_path)? else {
+        write_diagnostic(format_args!(
+            "ah-tier1 is already running (instance lock {})",
+            lock_path.display()
+        ));
+        return Ok(());
+    };
+    select_resident_launcher_backend()?;
     let controller = LauncherController::new()?;
     let (audio_event_tx, audio_event_rx) = mpsc::channel();
-    let (audio_state_tx, audio_state_rx) = mpsc::channel();
+    let (tray_update_tx, tray_update_rx) = mpsc::channel::<tray::TrayUpdate>();
     let audio_controller = AudioEntryController::spawn(
         config.voice.clone(),
         audio_event_tx,
@@ -1991,9 +2085,11 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     controller.set_audio_controller(audio_controller.clone());
     let _audio_event_thread = spawn_audio_event_dispatcher(
         audio_event_rx,
-        audio_state_tx.clone(),
+        tray_update_tx.clone(),
         controller.weak(),
         controller.view_model_state(),
+        controller.visible_state(),
+        controller.animation_state(),
     );
 
     let _hotkeys = RegisteredLauncherShortcuts::new(
@@ -2013,18 +2109,55 @@ fn run_until_quit(config: Tier1Config) -> anyhow::Result<()> {
     let _tray_action_thread = spawn_tray_action_dispatcher(
         tray_action_rx,
         controller.weak(),
+        controller.view_model_state(),
         controller.visible_state(),
         controller.animation_state(),
     );
 
+    // The tray follows the system appearance (macOS draws the constellation
+    // black or white, as the menu bar does).
+    let appearance_tx = tray_update_tx.clone();
+    controller.ui.on_system_appearance_changed(move |dark| {
+        let _ = appearance_tx.send(tray::TrayUpdate::DarkAppearance(dark));
+    });
+    // The animated icon follows the daemon's activity feed while the daemon
+    // runs; Tier 1 never starts it for the tray.
+    let _activity_feed =
+        activity_feed::spawn_activity_feed(tier1_daemon_pid_file_path(), tray_update_tx.clone())
+            .context("failed to start the tray activity feed")?;
+    // Feedback requests delivered to the tray channel: listed in the menu and
+    // announced with a notification.
+    let _feedback_feed =
+        activity_feed::spawn_feedback_feed(tier1_daemon_pid_file_path(), tray_update_tx, |entry| {
+            let notification =
+                tray_feedback::feedback_notification(entry, "Open it from the tray.");
+            post_notification(&notification.title, &notification.body);
+        })
+        .context("failed to start the tray feedback feed")?;
+
+    // Status items only appear when created after the application has
+    // finished launching, so the tray is installed from inside the loop.
     #[cfg(feature = "tray")]
-    let _system_tray =
-        tray::SystemTray::install_with_audio_state(tray_action_tx, Some(audio_state_rx))?;
+    let _system_tray = {
+        let launcher_for_tray = controller.weak();
+        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let installed = std::rc::Rc::clone(&slot);
+        slint::Timer::single_shot(Duration::ZERO, move || {
+            let dark = installed_dark_appearance(&launcher_for_tray);
+            match tray::SystemTray::install(tray_action_tx, Some(tray_update_rx), dark) {
+                Ok(tray) => *installed.borrow_mut() = Some(tray),
+                Err(err) => write_diagnostic(format_args!(
+                    "ah-tier1 failed to install the tray icon: {err:#}"
+                )),
+            }
+        });
+        slot
+    };
 
     #[cfg(not(feature = "tray"))]
     let _system_tray = {
         let _ = tray_action_tx;
-        let _ = audio_state_rx;
+        let _ = tray_update_rx;
         None::<()>
     };
 
@@ -2131,7 +2264,122 @@ fn capture_visuals(output_dir: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Representative snapshot for each activity state in the tray gallery.
+fn tray_gallery_activity(
+    state: tray_activity::ActivityState,
+    now_ms: u64,
+) -> tray_activity::TrayActivity {
+    use tray_activity::{ActivityState, TrayActivity};
+    let idle = |seconds: u64| TrayActivity {
+        idle_since_ms: Some(now_ms - seconds * 1000),
+        target_tokens_per_sec: 100.0,
+        ..TrayActivity::default()
+    };
+    let active = |rate: f64| TrayActivity {
+        active_agents: 3,
+        tokens_per_sec: rate,
+        target_tokens_per_sec: 100.0,
+        ..TrayActivity::default()
+    };
+    match state {
+        ActivityState::IdleFresh => idle(10),
+        ActivityState::IdleSettling => idle(5 * 60),
+        ActivityState::IdleCalm => idle(20 * 60),
+        ActivityState::Stalled => active(0.2),
+        ActivityState::Low => active(15.0),
+        ActivityState::BelowTarget => active(50.0),
+        ActivityState::NearTarget => active(100.0),
+        ActivityState::AboveTarget => active(200.0),
+    }
+}
+
+/// specs/Agent-Harbor-GUI.md "Testing": every state × animation phase ×
+/// agent-count variant, plus the macOS monochrome rows, on a split light and
+/// dark background, rendered at the Retina size.
+fn capture_tray_gallery(output: &std::path::Path) -> anyhow::Result<()> {
+    use tray_activity::{ActivityState, RenderOptions, render_activity_icon};
+
+    const ICON: u32 = 44;
+    const CELL: u32 = 60;
+    const PHASES: [f64; 4] = [0.0, 0.25, 0.5, 0.75];
+    const COUNTS: [u32; 3] = [1, 9, 12];
+    let now_ms = 1_800_000_000_000;
+    let columns = (PHASES.len() + COUNTS.len()) as u32;
+    let rows = ActivityState::ALL.len() as u32 * 2;
+    let panel_width = columns * CELL;
+    let mut sheet = image::RgbaImage::new(panel_width * 2, rows * CELL);
+    for (x, _, pixel) in sheet.enumerate_pixels_mut() {
+        *pixel = if x < panel_width {
+            image::Rgba([0xf5, 0xf5, 0xf7, 0xff])
+        } else {
+            image::Rgba([0x1e, 0x1e, 0x22, 0xff])
+        };
+    }
+
+    for (panel, ink) in [(0, RgbaColor::BLACK), (1, RgbaColor::WHITE)] {
+        for (state_index, state) in ActivityState::ALL.into_iter().enumerate() {
+            for monochrome in [false, true] {
+                let row = state_index as u32
+                    + if monochrome {
+                        ActivityState::ALL.len() as u32
+                    } else {
+                        0
+                    };
+                let base = tray_gallery_activity(state, now_ms);
+                let mut cells =
+                    PHASES.iter().map(|phase| (base.clone(), *phase)).collect::<Vec<_>>();
+                if base.active_agents > 0 {
+                    cells.extend(COUNTS.iter().map(|count| {
+                        let mut activity = base.clone();
+                        activity.active_agents = *count;
+                        (activity, 0.0)
+                    }));
+                }
+                for (column, (activity, phase)) in cells.into_iter().enumerate() {
+                    let icon = render_activity_icon(
+                        &activity,
+                        state,
+                        RenderOptions {
+                            size: ICON,
+                            phase,
+                            monochrome: monochrome.then_some(ink),
+                        },
+                    );
+                    let left = panel * panel_width + column as u32 * CELL + (CELL - ICON) / 2;
+                    let top = row * CELL + (CELL - ICON) / 2;
+                    blend_icon_into(&mut sheet, &icon, left, top);
+                }
+            }
+        }
+    }
+
+    sheet
+        .save(output)
+        .with_context(|| format!("writing tray gallery {}", output.display()))?;
+    write_diagnostic(format_args!("ah-tier1 tray gallery: {}", output.display()));
+    Ok(())
+}
+
+fn blend_icon_into(sheet: &mut image::RgbaImage, icon: &TrayIconImage, left: u32, top: u32) {
+    for y in 0..icon.height {
+        for x in 0..icon.width {
+            let offset = ((y * icon.width + x) * 4) as usize;
+            let alpha = f32::from(icon.rgba[offset + 3]) / 255.0;
+            if alpha <= 0.0 {
+                continue;
+            }
+            let dst = sheet.get_pixel_mut(left + x, top + y);
+            for channel in 0..3 {
+                let src = f32::from(icon.rgba[offset + channel]);
+                let under = f32::from(dst[channel]);
+                dst[channel] = (src * alpha + under * (1.0 - alpha)).round() as u8;
+            }
+        }
+    }
+}
+
 fn preview_scenario(slug: &str) -> anyhow::Result<()> {
+    select_resident_launcher_backend()?;
     let scenario = visual_capture_scenarios()
         .into_iter()
         .find(|scenario| scenario.slug == slug)
@@ -2409,6 +2657,7 @@ fn uninstall_autostart() -> anyhow::Result<()> {
 fn spawn_tray_action_dispatcher(
     rx: mpsc::Receiver<TrayAction>,
     launcher: slint::Weak<LauncherWindow>,
+    view_model: Arc<Mutex<LauncherViewModel>>,
     visible: Arc<AtomicBool>,
     animation: Arc<Mutex<LauncherAnimationController>>,
 ) -> std::thread::JoinHandle<()> {
@@ -2417,6 +2666,7 @@ fn spawn_tray_action_dispatcher(
             queue_launcher_action(
                 action,
                 launcher.clone(),
+                Arc::clone(&view_model),
                 Arc::clone(&visible),
                 Arc::clone(&animation),
             );
@@ -2426,9 +2676,11 @@ fn spawn_tray_action_dispatcher(
 
 fn spawn_audio_event_dispatcher(
     rx: mpsc::Receiver<AudioEntryEvent>,
-    tray_state_tx: mpsc::Sender<TrayAudioState>,
+    tray_update_tx: mpsc::Sender<tray::TrayUpdate>,
     launcher: slint::Weak<LauncherWindow>,
     view_model: Arc<Mutex<LauncherViewModel>>,
+    visible: Arc<AtomicBool>,
+    animation: Arc<Mutex<LauncherAnimationController>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("ah-tier1-audio-events".to_owned())
@@ -2436,7 +2688,7 @@ fn spawn_audio_event_dispatcher(
             while let Ok(event) = rx.recv() {
                 match &event {
                     AudioEntryEvent::State(state) => {
-                        let _ = tray_state_tx.send(*state);
+                        let _ = tray_update_tx.send(tray::TrayUpdate::Audio(*state));
                         write_diagnostic(format_args!("ah-tier1 audio: state={}", state.label()));
                     }
                     AudioEntryEvent::Error(error) => {
@@ -2448,14 +2700,30 @@ fn spawn_audio_event_dispatcher(
                             wav_path.display()
                         ));
                     }
+                    AudioEntryEvent::DictationStarted => {
+                        write_diagnostic(format_args!("ah-tier1 audio: dictation started"));
+                    }
+                    AudioEntryEvent::Transcript { text } => {
+                        write_diagnostic(format_args!(
+                            "ah-tier1 audio: transcript chars={}",
+                            text.chars().count()
+                        ));
+                    }
                 }
                 let launcher = launcher.clone();
                 let view_model = Arc::clone(&view_model);
+                let visible = Arc::clone(&visible);
+                let animation = Arc::clone(&animation);
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(ui) = launcher.upgrade() {
-                        let mut view_model = lock_view_model(&view_model);
-                        view_model.apply_audio_entry_event(&event);
-                        sync_view_model_to_ui(&ui, &view_model);
+                        apply_audio_event_to_launcher(
+                            &ui,
+                            &view_model,
+                            &visible,
+                            &animation,
+                            true,
+                            &event,
+                        );
                     }
                 });
             }
@@ -2463,9 +2731,43 @@ fn spawn_audio_event_dispatcher(
         .expect("spawn Tier-1 audio event dispatcher")
 }
 
+/// Apply an audio event; dictation shows the launcher and fills its prompt.
+fn apply_audio_event_to_launcher(
+    ui: &LauncherWindow,
+    view_model: &Arc<Mutex<LauncherViewModel>>,
+    visible: &Arc<AtomicBool>,
+    animation: &Arc<Mutex<LauncherAnimationController>>,
+    configure_native_window: bool,
+    event: &AudioEntryEvent,
+) {
+    let dictation = matches!(
+        event,
+        AudioEntryEvent::DictationStarted | AudioEntryEvent::Transcript { .. }
+    );
+    {
+        let mut view_model = lock_view_model(view_model);
+        view_model.apply_audio_entry_event(event);
+        if matches!(event, AudioEntryEvent::Transcript { .. }) {
+            ui.set_prompt_text(view_model.prompt().into());
+        }
+        sync_view_model_to_ui(ui, &view_model);
+    }
+    if dictation {
+        if !visible.load(Ordering::SeqCst) {
+            if let Err(err) = show_launcher(ui, visible, animation, configure_native_window) {
+                write_diagnostic(format_args!(
+                    "ah-tier1 failed to show launcher for dictation: {err:#}"
+                ));
+            }
+        }
+        ui.invoke_focus_prompt_for_test();
+    }
+}
+
 fn queue_launcher_action(
     action: TrayAction,
     launcher: slint::Weak<LauncherWindow>,
+    view_model: Arc<Mutex<LauncherViewModel>>,
     visible: Arc<AtomicBool>,
     animation: Arc<Mutex<LauncherAnimationController>>,
 ) {
@@ -2473,7 +2775,7 @@ fn queue_launcher_action(
         let Some(ui) = launcher.upgrade() else {
             return;
         };
-        if let Err(err) = apply_launcher_action(&ui, &visible, &animation, action) {
+        if let Err(err) = apply_launcher_action(&ui, &view_model, &visible, &animation, action) {
             write_diagnostic(format_args!("ah-tier1 launcher action failed: {err:#}"));
         }
     }) {
@@ -2485,6 +2787,7 @@ fn queue_launcher_action(
 
 fn apply_launcher_action(
     ui: &LauncherWindow,
+    view_model: &Arc<Mutex<LauncherViewModel>>,
     visible: &AtomicBool,
     animation: &Arc<Mutex<LauncherAnimationController>>,
     action: TrayAction,
@@ -2492,10 +2795,108 @@ fn apply_launcher_action(
     match action {
         TrayAction::ShowWindow => show_launcher(ui, visible, animation, true),
         TrayAction::ToggleWindow => toggle_launcher(ui, visible, animation, true),
+        TrayAction::NewTask | TrayAction::NewChat => {
+            let mode = if action == TrayAction::NewTask {
+                LauncherMode::CodingTask
+            } else {
+                LauncherMode::WebChat
+            };
+            set_launcher_mode_and_focus_prompt(ui, view_model, mode);
+            if visible.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                show_launcher(ui, visible, animation, true)
+            }
+        }
+        TrayAction::OpenApp => open_full_app(),
+        TrayAction::OpenLink(url) => open_link(&url),
         TrayAction::Quit => {
             hide_launcher_immediately(ui, visible, animation);
             slint::quit_event_loop().context("failed to quit Slint event loop")
         }
+    }
+}
+
+/// Bundle identifier of the Electron app (electron-app/electron-builder.yml).
+#[cfg(target_os = "macos")]
+const FULL_APP_BUNDLE_ID: &str = "com.agentharbor.AgentHarbor";
+
+/// Open a feedback request's page in the browser.
+// TODO(tray-open-in-app): route the link into a running Agent Harbor app
+// window instead (specs/Communication-Channels.md "Tray Channel" says the
+// app serves the request in full); the WebUI page in the browser serves it
+// meanwhile.
+fn open_link(url: &str) -> anyhow::Result<()> {
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err(anyhow!(
+            "refusing to open a non-web link from the tray: {url}"
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = Command::new("open");
+    #[cfg(target_os = "linux")]
+    let mut command = Command::new("xdg-open");
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "start", ""]);
+        command
+    };
+    command.arg(url).spawn().with_context(|| format!("failed to open {url}"))?;
+    Ok(())
+}
+
+/// Show an OS notification for a newly announced feedback request.
+// TODO(tray-notifications): post through the platform notification center
+// (UNUserNotificationCenter on macOS needs the app bundle Tier 1 ships in;
+// a toast on Windows) instead of these command-line fallbacks.
+fn post_notification(title: &str, body: &str) {
+    #[cfg(target_os = "macos")]
+    let result = {
+        let quote = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+        Command::new("osascript")
+            .arg("-e")
+            .arg(format!(
+                "display notification \"{}\" with title \"{}\"",
+                quote(body),
+                quote(title)
+            ))
+            .spawn()
+            .map(|_| ())
+    };
+    #[cfg(target_os = "linux")]
+    let result = Command::new("notify-send").arg(title).arg(body).spawn().map(|_| ());
+    #[cfg(windows)]
+    let result: std::io::Result<()> = {
+        let _ = (title, body);
+        Ok(())
+    };
+    if let Err(err) = result {
+        write_diagnostic(format_args!(
+            "ah-tier1 could not post a notification: {err}"
+        ));
+    }
+}
+
+/// Open (or bring forward) the full Agent Harbor app.
+fn open_full_app() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-b", FULL_APP_BUNDLE_ID])
+            .spawn()
+            .context("failed to open the Agent Harbor app")?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // TODO(tray-open-app): launch the installed GUI on Linux (its .desktop
+        // entry) and Windows (its Start-menu shortcut); see
+        // specs/Agent-Harbor-GUI.md "Packaging Strategy".
+        write_diagnostic(format_args!(
+            "ah-tier1: opening the Agent Harbor app is not wired on this platform yet"
+        ));
+        Ok(())
     }
 }
 
@@ -2929,6 +3330,10 @@ impl AudioCommandRunner for FootprintAudioRunner {
         Command::new("true")
             .status()
             .context("failed to run footprint no-op audio command")
+    }
+
+    fn transcribe_voice_prompt_file(&self, _wav_path: &std::path::Path) -> anyhow::Result<String> {
+        Ok("footprint measurement".to_owned())
     }
 }
 
@@ -4624,6 +5029,16 @@ mod tests {
     }
 
     #[test]
+    fn a_second_resident_launcher_finds_the_instance_lock_taken() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("tier1.lock");
+        let first = acquire_tier1_instance_lock(&path).expect("lock").expect("first instance");
+        assert!(acquire_tier1_instance_lock(&path).expect("lock").is_none());
+        drop(first);
+        assert!(acquire_tier1_instance_lock(&path).expect("lock").is_some());
+    }
+
+    #[test]
     fn resident_idle_does_not_load_asr_or_tts_models() {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -4644,6 +5059,7 @@ mod tests {
             audio::idle_voice_handoff_command(&wav_path, Some("Harbor, please")),
             vec![
                 OsString::from("task"),
+                OsString::from("create"),
                 OsString::from("--voice-prompt-file"),
                 wav_path.into_os_string(),
                 OsString::from("--voice-required-leader"),

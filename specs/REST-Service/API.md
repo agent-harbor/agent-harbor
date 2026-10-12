@@ -1,5 +1,7 @@
 ## Agent Harbor REST Service — Purpose and Specification
 
+<!-- cspell:words unenroll -->
+
 ### Purpose
 
 - **Central orchestration**: Provide a network API to create and manage isolated agent coding sessions on demand, aligned with the filesystem snapshot model described in [FS-Snapshots-Overview](../FS-Snapshots/FS-Snapshots-Overview.md).
@@ -4318,8 +4320,14 @@ The endpoints require a `StartingPointProvider` to be configured on the server; 
 
 #### Workspaces
 
-- `GET /api/v1/workspaces` → List provisioned workspaces. The current handler returns an empty array until the workspace catalog is populated.
-- `GET /api/v1/workspaces/{id}` → Get a workspace by id. The current handler returns `400 Bad Request` when no workspace record exists.
+The workspace catalog ([Workspace Repositories → Identity](../Workspace-Repositories.md#identity)). Each workspace has a `ws_<ULID>` identity (`id`), a name unique within its owning team, exactly one owning team (`teamId`; absent for an organization-level workspace, which is what every workspace of a local, single-user server is), and an enrollment (`state`: `none` | `provisional` | `enrolled` | `unenrolled`, the accepted `source` and `revision`, who enrolled and revoked it, and when). The caller's team is its active team, re-verified against live membership; a request without one addresses organization-level workspaces and needs an organization owner or operator. Another team's workspace answers `404`.
+
+- `GET /api/v1/workspaces` → The workspaces of the caller's team (any team member).
+- `GET /api/v1/workspaces/{id}` → One workspace of the caller's team; `404` otherwise.
+- `POST /api/v1/workspaces` (`CreateWorkspaceRequest { name }`) → `201` with a new, unenrolled workspace owned by the caller's team; the server mints its identity. Needs `ManageTeamResources` (team member). A name the team already uses is `409`.
+- `PUT /api/v1/workspaces/{id}/enrollment` (`EnrollWorkspaceRequest { name, source { kind, repository?, path? }, revision? }`) → Enroll the workspace for the caller's team at the given source and full commit revision, registering the identity when the catalog does not have it (an offline enrollment's provisional ID is adopted unchanged; an existing workspace keeps its name). Needs `AdministerWorkspaces` (team administrator); otherwise `403`. An identity another team holds — in this organization or another — is `409` and the message tells the client to enroll a new identity (`ah workspace enroll --new`).
+- `DELETE /api/v1/workspaces/{id}/enrollment` → Revoke the enrollment; the workspace, its accepted source and revision (as history), and every task and session that references it remain. Needs `AdministerWorkspaces`. A workspace that is not enrolled is `409`.
+- Deleting a workspace (`DELETE /api/v1/workspaces/{id}`, with a workspace-deleted event) is planned (campaign WA1).
 - `POST /api/v1/workspaces/prepare` → Prepare a writable workspace on this REST server's executor side. The request/response bodies reuse `ah_core::workspace_prep` (`repoPath`, `startingPoint`, `workingCopyMode`, optional `fsSnapshots`, optional `taskId`) and return a prepared workspace with a remote host handle.
 - `POST /api/v1/workspaces/cleanup` → Clean up a workspace prepared by the REST endpoint using its cleanup token and execution path.
 
@@ -4421,18 +4429,18 @@ fail closed with a server error; they are never projected as empty-agent drafts.
   - `GET /api/v1/repositories/{id}/branches` → List branches for a specific repository. Returns branch information including names, default branch status, and last commit info.
   - `GET /api/v1/repositories/{id}/files` → List files tracked by VCS for a specific repository. Returns file paths and metadata.
   - `GET /api/v1/repositories/{id}/autocomplete?q=<query>&types=<types>&limit=<n>` → Unified autocomplete for files, workflows, workspace terms, absolute paths, and shell commands. Supports all TUI/WebUI autocomplete contexts in a single endpoint.
-  - `GET /api/v1/workspaces?status=active` → Lists provisioned workspaces with metadata.
-  - `GET /api/v1/workspaces/{id}` → Detailed view including workspace repository URLs, storage usage, task history, etc.
+  - `GET /api/v1/workspaces` → The workspace catalog of the caller's team (see [Workspaces](#workspaces)).
+  - `GET /api/v1/workspaces/{id}` → One catalog workspace with its enrollment.
 
 CLI parity:
 
 ```
 ah remote repos [--tenant <id>] [--project <id>] [--json]
-ah remote workspaces [--status <state>] [--json]
-ah remote workspace show <WORKSPACE_ID>
+ah workspace list [--format json] [--remote-server <URL>]
+ah workspace show [PATH] [--remote-server <URL>]
 ```
 
-The `ah remote` subcommands call the endpoints above and surface consistent column layouts (name, provider, branch for repos; workspace state, executor, age for workspaces). They support `--json` for scripting and respect the CLI’s existing pager/formatting options.
+The `ah remote` subcommands call the endpoints above and surface consistent column layouts (name, provider, branch for repos). The workspace catalog is reached through `ah workspace` ([CLI → workspace](../CLI/workspace.md)): `list` prints identity, name, enrollment state and team, and `--format json` prints the catalog entries.
 
 #### Followers and Multi‑OS Execution
 
@@ -5174,8 +5182,9 @@ Capability and infrastructure commands:
 
 - `ah remote agents|runtimes|executors` → `GET /api/v1/agents`,
   `GET /api/v1/runtimes`, `GET /api/v1/executors`.
-- `ah remote repos|workspaces` → `GET /api/v1/repos`,
-  `GET /api/v1/workspaces` (and `GET /api/v1/workspaces/{id}`).
+- `ah remote repos` → `GET /api/v1/repos`; `ah workspace list|show|enroll|register|unenroll`
+  → `GET /api/v1/workspaces`, `GET /api/v1/workspaces/{id}`,
+  `PUT|DELETE /api/v1/workspaces/{id}/enrollment`.
 - `ah remote starting-points list|show|delete` →
   `GET/DELETE /api/v1/starting-points[...]`.
 - `ah agent followers list` → QUIC `SessionFollowers` stream for

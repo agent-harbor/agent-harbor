@@ -840,15 +840,15 @@ Computer use functionality is split into **bundled components** (shipped with Ag
 
 These components are npm packages managed as part of Agent Harbor's Electron app. Their versions are pinned for consistency across installations.
 
-| Component                                                                     | License      | Purpose                              |
-| ----------------------------------------------------------------------------- | ------------ | ------------------------------------ |
-| [Appium](https://github.com/appium/appium) server                             | Apache-2.0   | Core automation engine               |
-| [Appium mac2 driver](https://github.com/appium/appium-mac2-driver)            | Apache-2.0   | macOS desktop automation             |
-| [NovaWindows Appium driver](https://github.com/nicedash/nova-windows-driver)  | Apache-2.0   | Windows desktop automation (default) |
-| [Appium windows driver](https://github.com/appium/appium-windows-driver)      | Apache-2.0   | Windows desktop automation (compat)  |
-| [selenium-webdriver-at-spi](https://github.com/KDE/selenium-webdriver-at-spi) | BSD-3-Clause | Linux desktop automation via AT-SPI  |
-| [wlrctl](https://git.sr.ht/~brocellous/wlrctl)                                | MIT          | Managed Sway virtual-pointer input   |
-| Node.js runtime                                                               | MIT          | Bundled via Electron                 |
+| Component                                                                                   | License      | Purpose                              |
+| ------------------------------------------------------------------------------------------- | ------------ | ------------------------------------ |
+| [Appium](https://github.com/appium/appium) server                                           | Apache-2.0   | Core automation engine               |
+| [Appium mac2 driver](https://github.com/appium/appium-mac2-driver)                          | Apache-2.0   | macOS desktop automation             |
+| [NovaWindows Appium driver](https://github.com/AutomateThePlanet/appium-novawindows-driver) | Apache-2.0   | Windows desktop automation (default) |
+| [Appium windows driver](https://github.com/appium/appium-windows-driver)                    | Apache-2.0   | Windows desktop automation (compat)  |
+| [selenium-webdriver-at-spi](https://github.com/KDE/selenium-webdriver-at-spi)               | BSD-3-Clause | Linux desktop automation via AT-SPI  |
+| [wlrctl](https://git.sr.ht/~brocellous/wlrctl)                                              | MIT          | Managed Sway virtual-pointer input   |
+| Node.js runtime                                                                             | MIT          | Bundled via Electron                 |
 
 All are permissively licensed (Apache-2.0, BSD-3-Clause, MIT) — no restrictions on commercial redistribution. Appium and its drivers run via Electron's bundled Node.js (`ELECTRON_RUN_AS_NODE=1`), so no separate Node.js installation is needed.
 

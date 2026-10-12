@@ -218,6 +218,24 @@ pub struct ListFilter {
     pub tags: std::collections::BTreeMap<String, String>,
 }
 
+/// A plain user-data launch ([`CloudOrchestrator::create_vm_with_user_data`]):
+/// the instance boots a stock image whose first-boot agent (cloud-init) runs
+/// `user_data` verbatim. Used by substrates that deliver their own payload
+/// rather than the Agent Harbor enrollment bootstrap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserDataLaunch {
+    /// The user-data document (for cloud-init: a `#!` script or a
+    /// `#cloud-config` document), unencoded.
+    pub user_data: String,
+    /// Provider instance type / flavor; `None` = the adapter's default.
+    pub flavor: Option<String>,
+    /// When `true`, a power-off initiated from inside the guest TERMINATES the
+    /// instance instead of merely stopping it (EC2
+    /// `InstanceInitiatedShutdownBehavior=terminate`). A stopped instance can
+    /// still bill (storage), so payloads that power off when done require it.
+    pub terminate_on_guest_shutdown: bool,
+}
+
 /// One substrate operation kind the idempotency descriptor is queried for
 /// (Durable-Execution-State-and-HA M4 §4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -439,6 +457,28 @@ pub trait CloudOrchestrator: VmOrchestrator {
             ..opts.clone()
         };
         self.create_vm_with_bootstrap(&opts_det, bootstrap, tags)
+    }
+
+    /// **Create from a plain user-data document** (no Agent Harbor bootstrap),
+    /// idempotent under `idempotency_token` exactly like
+    /// [`Self::create_vm_with_idempotency`], stamping `tags` onto the instance
+    /// AND its volumes. The `cloud-vm` sandbox-job substrate uses this to run a
+    /// caller command on a stock image
+    /// (`specs/REST-Service/Direct-Sandbox-Launch.md` § The `cloud-vm`
+    /// substrate).
+    ///
+    /// Default: [`VmError::NotAvailable`] — an adapter that has not wired a raw
+    /// user-data launch must not silently fall back to the enrollment
+    /// bootstrap, which would run something other than the caller's payload.
+    fn create_vm_with_user_data(
+        &self,
+        opts: &VmCreateOptions,
+        launch: &UserDataLaunch,
+        tags: &std::collections::BTreeMap<String, String>,
+        idempotency_token: &str,
+    ) -> Result<VmId, VmError> {
+        let _ = (opts, launch, tags, idempotency_token);
+        Err(VmError::NotAvailable(self.cloud_id()))
     }
 
     /// Advertise this adapter's idempotency capability for `op`

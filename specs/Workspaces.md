@@ -6,15 +6,17 @@ last_updated: 2026-10-11
 
 # Workspaces
 
+<!-- cspell:words unenroll -->
+
 ## Summary
 
-A workspace is a directory containing one or more VCS repositories. It is the organizational unit for Agent Harbor: tasks, search, memory, and the Manager Agent are scoped to a workspace. Workspaces auto-register with the active server and are the primary navigation entity in the TUI and WebUI.
+A workspace is a directory containing one or more VCS repositories. It is the organizational unit for Agent Harbor: tasks, search, memory, and the Manager Agent are scoped to a workspace. An enrolled workspace has an identity in a team's workspace catalog, and workspaces are the primary navigation entity in the TUI and WebUI.
 
 ## Goals
 
 - Provide a clear organizational boundary for multi-repo projects so that agents, tasks, and indexes operate on the right scope.
 - Auto-detect workspace boundaries with sensible defaults, while allowing explicit configuration for complex layouts.
-- Register workspaces with the AH server so that server-side features (task management, agent coordination, team scoping) operate at the workspace level.
+- Enroll workspaces in a team's catalog on the AH server so that server-side features (task management, agent coordination, team scoping) operate at the workspace level.
 - Serve as the anchor for the Manager Agent's external state (memory, semantic index, configuration).
 - Present workspaces as the primary navigation entity in both TUI and WebUI.
 
@@ -90,6 +92,7 @@ A workspace can be explicitly configured by placing an `.ah-workspace` file (TOM
 
 ```toml
 id = "ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6"      # enrolled identity (optional)
+provisional = true                        # offline enrollment, not yet registered
 name = "my-project"
 repos = ["frontend", "backend", "infra"]  # optional, overrides auto-discovery
 server = "https://ah.example.com"         # optional, overrides global config
@@ -98,31 +101,82 @@ server = "https://ah.example.com"         # optional, overrides global config
 kind = "root"                             # "root" | "dedicated" | "db-only"
 ```
 
-| Field    | Type     | Required | Description                                                                                                                                                              |
-| -------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `id`     | string   | No       | Enrolled workspace identity, `ws_<ULID>`. Absent for an unenrolled workspace.                                                                                            |
-| `name`   | string   | No       | Human-readable workspace name. Defaults to the directory name.                                                                                                           |
-| `repos`  | string[] | No       | Explicit list of repository directory names. When set, only these are used.                                                                                              |
-| `server` | string   | No       | AH server URL for this workspace. Overrides the global `server` setting.                                                                                                 |
-| `source` | table    | No       | The workspace's configuration source; see [Workspace Repositories → Configuration source and precedence](Workspace-Repositories.md#configuration-source-and-precedence). |
+| Field         | Type     | Required | Description                                                                                                                                                              |
+| ------------- | -------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `id`          | string   | No       | Enrolled workspace identity, `ws_<ULID>`. Absent for an unenrolled workspace.                                                                                            |
+| `provisional` | bool     | No       | `true` while `id` comes from an offline enrollment not yet registered with a server. Written and cleared by `ah workspace enroll` / `register`.                          |
+| `name`        | string   | No       | Human-readable workspace name. Defaults to the directory name.                                                                                                           |
+| `repos`       | string[] | No       | Explicit list of repository directory names. When set, only these are used.                                                                                              |
+| `server`      | string   | No       | AH server URL for this workspace. Reported by `ah workspace show`; enrollment and trust never use it, because a server the checkout names could vouch for any revision.  |
+| `source`      | table    | No       | The workspace's configuration source; see [Workspace Repositories → Configuration source and precedence](Workspace-Repositories.md#configuration-source-and-precedence). |
 
 When `repos` is specified, AH validates that each listed directory exists and contains a recognized VCS root. Missing or non-VCS directories produce a warning at workspace load time.
 
-## Server Registration
+## Enrollment and the Workspace Catalog
 
-When a workspace is detected and an AH server is active, the workspace registers itself with the server automatically.
+Checking out a repository never enrolls it, and nothing registers a workspace
+implicitly: an earlier revision of this document had detected workspaces
+register themselves under an ID hashed from their remote URLs and queue
+registrations in `.ah/pending-sync.json`; none of that was built, and explicit
+enrollment replaces it ([Workspace Repositories → Identity](Workspace-Repositories.md#identity)).
 
-### Registration flow
+### Enrollment
 
-1. AH computes a stable workspace ID from the list of repository remote URLs (order-independent hash).
-2. A `PUT /api/v1/workspaces/{id}` request sends workspace metadata to the server:
-   - **Name**: Human-readable workspace name.
-   - **Repos**: For each repository, the relative path from the workspace root and the list of VCS remote URLs (e.g., `{"path": "backend", "remotes": [{"name": "origin", "url": "git@github.com:org/backend.git"}]}`).
-   - This is the minimum information the server needs to recreate the local directory layout on any executor: clone each repo at its relative path.
-3. The server creates or updates the workspace record.
-4. Subsequent commands include the workspace ID in API calls so that tasks, sessions, and events are associated with the correct workspace.
+`ah workspace enroll` gives the workspace its `ws_<ULID>` identity (keeping the
+one `.ah-workspace` already carries, unless `--new` asks for a fresh one),
+binds it to the caller's team, and accepts the workspace's configuration source
+at the revision its workspace file was loaded from. Only a committed workspace
+file can be accepted: an uncommitted edit has no revision, and enrolling it is
+refused. The accepted revision of that source then carries the configured trust
+tier ([Configuration](Configuration.md)); any other revision is untrusted.
+
+- **With a server** (`--remote-server`, the `remote-server` setting or
+  `AH_REMOTE_SERVER`), the server enrolls it. Enrolling needs
+  workspace-administration permission on the owning team (a team
+  administrator); a team member is refused. The identity is written to
+  `.ah-workspace` only after the server accepted it.
+- **Without a server, or with `--offline`**, the enrollment is recorded on the
+  local machine and `.ah-workspace` gets the identity with `provisional = true`.
+  `ah workspace register` later registers it with a server, which adopts the
+  provisional ID unchanged and clears the flag. A copy of the workspace that
+  registers with the same team is the same workspace. If another team — in the
+  same organization or another one — already holds the ID, registration is
+  refused and the user is told to run `ah workspace enroll --new`; two teams'
+  workspaces are never merged.
+- `ah workspace unenroll` revokes the enrollment: the identity stays in
+  `.ah-workspace`, the catalog row keeps the accepted source and revision as
+  history, and every task and session that references the workspace remains;
+  the accepted revision is untrusted again.
+
+### Where enrollment state lives
+
+- **On a server** the workspace catalog (the `workspaces` table) is the
+  authority, written only through its REST API
+  ([REST API → Workspaces](REST-Service/API.md#workspaces)).
+- **On a developer machine** the same catalog table in the local database
+  (the daemon database) holds the machine's record of every workspace enrolled
+  there: an offline enrollment as `provisional`, and a server enrollment as the
+  server answered it. `ah workspace enroll`, `register` and `unenroll` write it
+  after the server (when there is one) accepted the change, recording the
+  source and revision they asked for (an answer that differs is refused), and
+  `ah workspace show` refreshes it from the server, so a revocation made
+  elsewhere reaches the machine the next time the workspace is shown.
+- A server named by the checkout's own configuration (the untrusted
+  `.agents/config.toml` / `config.user.toml` scopes, or a workspace file that is
+  not the enrolled revision) is never used for this: `enroll`, `register` and
+  `unenroll` refuse it, and `show` does not ask it. The user names the server
+  with `--remote-server`, `AH_REMOTE_SERVER` or their own configuration.
+
+Configuration resolution reads only the local record, keyed by the identity in
+`.ah-workspace`; it never contacts a server, because it runs before the
+configuration that names a server is known, and a server named by the checkout
+could vouch for any revision. The record lives outside the checkout, so a
+repository cannot enroll itself by committing a file.
 
 ### Workspace reproduction on executors
+
+☐ Planned: preparation is the project-materializer protocol of
+[Workspace Repositories](Workspace-Repositories.md#project-materializer-protocol).
 
 When the server dispatches a task to an executor, it sends the workspace's repo-layout descriptor. The executor recreates the directory structure by cloning (or updating) each repository at its declared relative path under a local workspace root. This ensures the executor's filesystem matches the originating user's layout, so that cross-repo references, build scripts, and workspace-relative paths work identically.
 
@@ -132,16 +186,18 @@ The REST API endpoints (`POST /api/v1/tasks`, executor task-assignment messages)
 
 On multi-tenant servers, workspaces and executors are team resources. A team is a group of users with shared access to a set of workspaces and executors. The team is determined by the authenticated user's membership.
 
-- Each workspace belongs to exactly one team.
+- Each workspace belongs to exactly one team: the caller's team when it was created or registered. Listing returns the caller's team's workspaces, and another team's workspace is not found.
 - Each executor can be shared across multiple teams and runs tasks for any team's workspaces it is authorized to serve.
-- Two users on different teams can have workspaces with the same name without conflict.
+- Workspace names are unique within a team; two teams can have workspaces with the same name without conflict.
 - Workspace IDs are globally unique regardless of team.
 
 Agent Harbor maintains a public multi-tenant server where users can create teams, register workspaces, and configure Manager Agents connected to third-party communication services (Slack, Telegram, email) without running their own server infrastructure.
 
 ### Offline behavior
 
-If the server is unreachable, registration is deferred. AH stores the pending registration locally in `.ah/pending-sync.json` and retries on the next command that contacts the server.
+Enrollment without a server is the offline enrollment above: the identity is
+provisional until `ah workspace register` registers it. Nothing is queued or
+retried implicitly.
 
 ## Manager Binding
 
@@ -166,7 +222,7 @@ The Semantic Index database is stored per repository (in each repo's `.ah/semant
 
 ### Manager lifecycle
 
-The Manager Agent is created the first time `ah manager` is invoked within a workspace. It is destroyed when the workspace is deleted from the server or when `ah workspace delete` is run locally.
+The Manager Agent is created the first time `ah manager` is invoked within a workspace. It is destroyed when the workspace is deleted from the server's catalog (planned: `ah workspace delete`).
 
 ## Relationship to Repository Selection
 
@@ -193,8 +249,7 @@ my-workspace/
 ├── .agents/
 │   └── workspace.toml      # workspace configuration (root source; committed)
 ├── .ah/
-│   ├── memory/             # Agent Memory files (markdown)
-│   └── pending-sync.json   # deferred server registrations (transient)
+│   └── memory/             # Agent Memory files (markdown)
 ├── frontend/
 │   ├── .git/
 │   └── .ah/
@@ -227,9 +282,16 @@ In both cases, the `.ah/` directory is the home for all workspace-scoped AH runt
 
 ## CLI Commands
 
+The full synopsis is [CLI → workspace](CLI/workspace.md). Commands that reach
+the catalog use the server when one is configured (`--remote-server`, the
+`remote-server` setting, `AH_REMOTE_SERVER`), and this machine's local catalog
+otherwise.
+
 ### `ah workspace list`
 
-Lists all workspaces known to the local AH state database. Output includes name, root path, number of repositories, and server registration status.
+Lists the workspace catalog: the caller's team's workspaces on the server, or
+the workspaces enrolled on this machine. Each entry shows the identity, name,
+enrollment state and owning team; `--format json` prints the catalog entries.
 
 ```bash
 ah workspace list
@@ -237,7 +299,9 @@ ah workspace list
 
 ### `ah workspace create <DIR>`
 
-Explicitly creates a workspace at `<DIR>`. This places an `.ah-workspace` marker and initializes the `.ah/` directory. If `<DIR>` already contains repositories, they are auto-discovered.
+Explicitly creates a workspace at `<DIR>` by placing an `.ah-workspace` marker.
+It refuses a directory that already has one, because overwriting it would
+discard the workspace's enrolled identity and configuration-source declaration.
 
 ```bash
 ah workspace create /home/user/projects/my-workspace
@@ -245,7 +309,7 @@ ah workspace create /home/user/projects/my-workspace
 
 ### `ah workspace show`
 
-Displays details for the current workspace (resolved via auto-detection or `--workspace`). Output includes the root path, the workspace ID and whether it is enrolled or path-derived, the detection method, the configuration source (kind, origin, repository, revision, path, and the workspace file's load outcome and trust tier), any unread legacy `.ah/config.toml`, the name, the list of repositories, and Manager Agent state.
+Displays details for the current workspace (resolved via auto-detection or a path argument). Output includes the root path, the workspace ID and whether it is enrolled or path-derived, the detection method, the configuration source (kind, origin, repository, revision, path, and the workspace file's load outcome and trust tier), the enrollment (state, accepted source and revision, who enrolled or revoked it and when — refreshed from the server first when one is configured), any unread legacy `.ah/config.toml`, the name, the list of repositories, and Manager Agent state.
 
 ```bash
 ah workspace show
@@ -253,10 +317,20 @@ ah workspace show
 
 ### `ah workspace repos`
 
-Lists all repositories within the current workspace, including their VCS type, current branch, and remote URLs.
+Lists all repositories within the workspace, including their VCS type, current branch, and remote URLs (`--format json` for scripting).
 
 ```bash
 ah workspace repos
+```
+
+### `ah workspace enroll`, `register`, `unenroll`
+
+See [Enrollment](#enrollment).
+
+```bash
+ah workspace enroll [--new] [--offline] [--name <NAME>]
+ah workspace register
+ah workspace unenroll
 ```
 
 ### `ah workspace import-legacy-config`
@@ -269,7 +343,10 @@ ah workspace import-legacy-config [--from <PATH>] [--dry-run]
 
 ### `ah workspace delete`
 
-Removes the workspace from the local state database and, if registered, from the server. Does not delete any files on disk. The `.ah/` directory and `.ah-workspace` marker are left in place; pass `--clean` to remove them.
+☐ Planned with the catalog's delete endpoint (campaign WA1): removes a
+registered workspace from the server's catalog, which emits a workspace-deleted
+event, and this machine's record of it. It does not delete any files on disk;
+`--clean` also removes the `.ah/` directory and the `.ah-workspace` marker.
 
 ```bash
 ah workspace delete
@@ -283,17 +360,15 @@ Workspace behavior is controlled by settings in the AH configuration hierarchy (
 ```toml
 [workspace]
 auto_detect = true       # enable auto-detection algorithm (default: true)
-auto_register = true     # register with server on detection (default: true)
 ```
 
-| Key                       | Type | Default | Description                                             |
-| ------------------------- | ---- | ------- | ------------------------------------------------------- |
-| `workspace.auto_detect`   | bool | `true`  | Enable workspace auto-detection from CWD.               |
-| `workspace.auto_register` | bool | `true`  | Automatically register detected workspaces with server. |
+| Key                     | Type | Default | Description                               |
+| ----------------------- | ---- | ------- | ----------------------------------------- |
+| `workspace.auto_detect` | bool | `true`  | Enable workspace auto-detection from CWD. |
 
 When `auto_detect` is `false`, AH only recognizes workspaces that have an explicit `.ah-workspace` marker or are specified via `--workspace`.
 
-When `auto_register` is `false`, workspaces are tracked locally but not sent to the server until `ah workspace register` is run manually.
+There is no `workspace.auto_register`: a workspace enters a server's catalog only through an explicit `ah workspace enroll` or `register` ([Enrollment](#enrollment)).
 
 ## Cross-References
 
@@ -318,11 +393,12 @@ implemented, and the proposal replaces them; see
 [Workspace Repositories → Current State](Workspace-Repositories.md#current-state):
 
 - **Server Registration.** The remote-URL-derived ID, `PUT /api/v1/workspaces/{id}`
-  and `pending-sync.json` were never built; the implemented ID hashes the root
-  path. The enrolled `ws_<ULID>` identity replaces both.
+  and `pending-sync.json` were never built; explicit enrollment into the
+  workspace catalog replaced them (see [Enrollment and the Workspace
+  Catalog](#enrollment-and-the-workspace-catalog)).
 - **Non-Goals.** "Managing repository cloning" and "a single rooted directory" no
   longer hold once project materialization and dedicated configuration repositories exist.
 
-The auto-detection algorithm, workspace identity, `.ah-workspace` format and the
-`.ah/config.toml` treatment above already reflect the implemented part of the
-proposal.
+The auto-detection algorithm, workspace identity, `.ah-workspace` format, the
+`.ah/config.toml` treatment, enrollment and the workspace catalog (apart from
+deletion) above already reflect the implemented part of the proposal.

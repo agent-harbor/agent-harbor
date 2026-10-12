@@ -1214,6 +1214,16 @@ impl CloudOrchestrator for AsyncSafeCloudOrchestratorDrop {
             .create_vm_with_idempotency(opts, bootstrap, tags, idempotency_token)
     }
 
+    fn create_vm_with_user_data(
+        &self,
+        opts: &VmCreateOptions,
+        launch: &ah_cloud_vm::UserDataLaunch,
+        tags: &std::collections::BTreeMap<String, String>,
+        idempotency_token: &str,
+    ) -> Result<VmId, VmError> {
+        self.inner().create_vm_with_user_data(opts, launch, tags, idempotency_token)
+    }
+
     fn idempotency_capability(&self, op: OpKind) -> IdempotencyCapability {
         self.inner().idempotency_capability(op)
     }

@@ -20,7 +20,9 @@ name = "ah-tier1"
 path = "src/main.rs"
 
 [features]
-default = []
+# Tier-1 owns the Agent Harbor tray icon (specs/Auto-Daemonization.md,
+# "Tier 1"); the feature exists so headless builds can drop GTK on Linux.
+default = ["tray"]
 tray = ["dep:gtk", "dep:tray-icon", "tray-icon/gtk"]
 
 [dependencies]
@@ -29,6 +31,7 @@ ah-domain-types = { workspace = true }
 ah-mux = { workspace = true, features = ["tmux"] }
 ah-mux-core = { workspace = true }
 ah-repo = { workspace = true }
+ah-rest-api-contract = { workspace = true }
 ah-server = { workspace = true }
 ah-tui-multiplexer = { workspace = true, features = ["tmux"] }
 ah-voice = { workspace = true }
@@ -38,6 +41,8 @@ dirs = { workspace = true }
 futures = { workspace = true }
 global-hotkey = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
 slint = { workspace = true, default-features = false, features = [
   "std",
   "backend-winit",

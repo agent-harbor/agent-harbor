@@ -57,6 +57,20 @@ pub struct SpawnSpec {
     pub stdin: Option<String>,
     /// Final environment (server base ⊕ request env ⊕ job owner tags).
     pub env: BTreeMap<String, String>,
+    /// The caller's environment plus the job identification variables, WITHOUT
+    /// the server's allow-listed base. Substrates that run the job on another
+    /// machine (`cloud-vm`) export this, never the host's `PATH`/`HOME`.
+    pub request_env: BTreeMap<String, String>,
+    /// Owning tenant (org id).
+    pub tenant: String,
+    /// The issuing server's id (owner tag `ah-server-id`).
+    pub server_id: String,
+    /// When the job's TTL expires (`expiresAt`).
+    pub expires_at: chrono::DateTime<Utc>,
+    /// Substrate image (`vm`/`cloud-vm`); `None` = the substrate's default.
+    pub image: Option<String>,
+    /// Substrate instance type (`vm`/`cloud-vm`); `None` = the default.
+    pub flavor: Option<String>,
     pub working_directory: PathBuf,
     pub options: SandboxJobOptions,
     pub labels: BTreeMap<String, String>,
@@ -504,6 +518,16 @@ impl SandboxJobManager {
             .max_by_key(|e| (!e.record.job.state.is_tombstone(), e.record.job.created_at))
     }
 
+    /// Whether a job is still live (non-terminal) in this server's ledger:
+    /// `Some(true)` live, `Some(false)` ended (exited/failed/destroyed), `None`
+    /// unknown to this ledger (never created here, tombstone expired, or the
+    /// ledger was lost). Resource reconcilers treat anything but `Some(true)`
+    /// as "no live owner" (spec § The `cloud-vm` substrate, Reconcile).
+    pub fn job_liveness(&self, job_id: &str) -> Option<bool> {
+        let inner = self.inner.lock().expect("sandbox job lock poisoned");
+        inner.jobs.get(job_id).map(|e| !e.record.job.state.is_terminal())
+    }
+
     /// `GET /sandbox-jobs/{job}`.
     pub fn get(&self, tenant: &str, key: &str) -> Result<SandboxJob, SandboxJobError> {
         let inner = self.inner.lock().expect("sandbox job lock poisoned");
@@ -732,16 +756,23 @@ impl SandboxJobManager {
             if owns_wd {
                 std::fs::create_dir_all(&working_directory)?;
             }
+            let mut request_env = req.env.clone();
+            request_env.insert(JOB_ID_ENV.into(), job_id.clone());
+            request_env.insert(JOB_NAME_ENV.into(), req.name.clone());
             let mut env = self.config.base_env.clone();
-            env.extend(req.env.clone());
-            env.insert(JOB_ID_ENV.into(), job_id.clone());
-            env.insert(JOB_NAME_ENV.into(), req.name.clone());
+            env.extend(request_env.clone());
             Ok(SpawnSpec {
                 job_id: job_id.clone(),
                 name: req.name.clone(),
                 command: req.command.clone(),
                 stdin: req.stdin.clone(),
                 env,
+                request_env,
+                tenant: tenant.to_string(),
+                server_id: self.server_id(),
+                expires_at: record.job.expires_at,
+                image: req.image.clone(),
+                flavor: req.flavor.clone(),
                 working_directory: working_directory.clone(),
                 options: req.sandbox.clone(),
                 labels: req.labels.clone(),

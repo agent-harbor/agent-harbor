@@ -6071,21 +6071,121 @@ pub struct AutocompleteResponse {
     pub commands: Option<Vec<AutocompleteCommand>>,
 }
 
-/// Workspace summary
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A workspace in the catalog (`specs/Workspace-Repositories.md` "Identity").
+///
+/// Each workspace belongs to exactly one team (`teamId`; absent for an
+/// organization-level workspace, which is what every workspace of a local,
+/// single-user server is). Its name is unique within that team; its `id` is
+/// unique everywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
 pub struct Workspace {
+    /// The workspace identity: `ws_` followed by a ULID. Opaque; it never
+    /// changes when a checkout moves or its membership changes.
     pub id: String,
-    pub status: String,
-    #[serde(rename = "executorId")]
-    pub executor_id: String,
-    pub age: String,
-    #[serde(rename = "lastActivity")]
-    pub last_activity: DateTime<Utc>,
-    #[serde(rename = "storageUsed")]
-    pub storage_used: Option<String>,
-    #[serde(rename = "taskHistory")]
-    pub task_history: Vec<String>,
+    /// Human-readable name, unique within the owning team.
+    pub name: String,
+    /// The owning team, or absent for an organization-level workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_id: Option<String>,
+    /// When the workspace entered the catalog.
+    pub created_at: String,
+    /// The workspace's enrollment.
+    pub enrollment: WorkspaceEnrollment,
+}
+
+/// How far a workspace's enrollment has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum WorkspaceEnrollmentState {
+    /// Never enrolled.
+    None,
+    /// Enrolled offline on a developer machine, not yet registered with a
+    /// server. Reported only by a local, single-user server.
+    Provisional,
+    /// Enrolled: the accepted revision of the accepted source carries the
+    /// configured trust tier.
+    Enrolled,
+    /// The enrollment was revoked. The workspace and its history remain.
+    Unenrolled,
+}
+
+/// A workspace's configuration source, as an enrollment accepted it
+/// (`specs/Workspace-Repositories.md` "Configuration source and precedence").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSourceRef {
+    /// `root`, `dedicated` or `db-only`.
+    pub kind: String,
+    /// The repository holding the workspace file, relative to the workspace
+    /// root (`.` for the root checkout). Absent for a `db-only` source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    /// The workspace file, relative to that repository. Absent for a
+    /// `db-only` source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// A workspace's enrollment record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceEnrollment {
+    pub state: WorkspaceEnrollmentState,
+    /// The accepted source. Kept after unenrollment, as history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<WorkspaceSourceRef>,
+    /// The accepted revision: a full commit id. Absent when the source had no
+    /// committed workspace file (always, for a `db-only` source).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    /// The principal that enrolled the workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolled_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enrolled_at: Option<String>,
+    /// The principal that revoked the enrollment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unenrolled_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unenrolled_at: Option<String>,
+}
+
+/// `POST /api/v1/workspaces`: create an unenrolled workspace owned by the
+/// caller's team. The server mints its identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct CreateWorkspaceRequest {
+    /// The name, unique within the caller's team.
+    pub name: String,
+}
+
+/// `PUT /api/v1/workspaces/{id}/enrollment`: enroll workspace `id` for the
+/// caller's team, registering the identity when the catalog does not have it
+/// (an offline enrollment's provisional ID is adopted unchanged).
+///
+/// Requires workspace-administration permission on the team. An identity
+/// another team holds is refused with `409 Conflict`; the client enrolls a new
+/// identity instead (`ah workspace enroll --new`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct EnrollWorkspaceRequest {
+    /// The name a newly registered identity gets. An existing workspace keeps
+    /// its name.
+    pub name: String,
+    /// The configuration source the enrollment accepts.
+    pub source: WorkspaceSourceRef,
+    /// The accepted revision of that source: a full 40- or 64-hex commit id.
+    /// Absent when the source has no committed workspace file, and always for a
+    /// `db-only` source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 
 /// Session info response

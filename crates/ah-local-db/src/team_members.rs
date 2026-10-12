@@ -126,6 +126,13 @@ pub enum TeamPermission {
     ManageTeamMembers,
     /// Destructive team-level operations (delete/rename the team).
     AdminTeam,
+    /// Administer the team's workspaces: enroll one (which makes its accepted
+    /// configuration revision trusted and lets it install server-side
+    /// contributions) and revoke that enrollment
+    /// (`specs/Workspace-Repositories.md` §"Identity"). Creating, listing and
+    /// reading a workspace need only [`Self::ManageTeamResources`] /
+    /// [`Self::ViewTeam`].
+    AdministerWorkspaces,
 }
 
 /// Does team `role` grant `perm`? The single team permission matrix — the team
@@ -137,7 +144,8 @@ pub fn team_role_grants(role: &str, perm: TeamPermission) -> bool {
     match role {
         // team_admin has every team permission (the strict superset).
         "team_admin" => true,
-        // member: read the team + manage its resources, but not membership/admin.
+        // member: read the team + manage its resources, but not membership,
+        // admin or workspace administration.
         "member" => matches!(perm, ViewTeam | ManageTeamResources),
         // viewer: read-only.
         "viewer" => matches!(perm, ViewTeam),
@@ -488,15 +496,24 @@ mod tests {
     fn team_matrix_is_strict_containment() {
         use TeamPermission::*;
         // team_admin ⊃ member ⊃ viewer.
-        for perm in [ViewTeam, ManageTeamResources, ManageTeamMembers, AdminTeam] {
+        for perm in [
+            ViewTeam,
+            ManageTeamResources,
+            ManageTeamMembers,
+            AdminTeam,
+            AdministerWorkspaces,
+        ] {
             assert!(team_role_grants("team_admin", perm));
         }
         assert!(team_role_grants("member", ViewTeam));
         assert!(team_role_grants("member", ManageTeamResources));
         assert!(!team_role_grants("member", ManageTeamMembers));
         assert!(!team_role_grants("member", AdminTeam));
+        // Enrolling a workspace trusts its configuration: administrators only.
+        assert!(!team_role_grants("member", AdministerWorkspaces));
         assert!(team_role_grants("viewer", ViewTeam));
         assert!(!team_role_grants("viewer", ManageTeamResources));
+        assert!(!team_role_grants("viewer", AdministerWorkspaces));
         // Unknown role grants nothing.
         assert!(!team_role_grants("owner", ViewTeam));
     }

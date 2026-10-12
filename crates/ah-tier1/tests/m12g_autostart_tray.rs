@@ -426,3 +426,12 @@ fn alpha_at(rgba: &[u8], width: u32, x: u32, y: u32) -> u8 {
 fn opaque_pixel_count(image: &ah_tier1::TrayIconImage) -> usize {
     image.rgba.chunks_exact(4).filter(|pixel| pixel[3] > 0).count()
 }
+
+#[test]
+fn tray_menu_items_map_to_entry_modes_and_the_full_app() {
+    use ah_tier1::{TRAY_MENU_NEW_CHAT_ID, TRAY_MENU_NEW_TASK_ID, TRAY_MENU_OPEN_APP_ID};
+    let action = |id: &str| action_for_tray_input(&TrayInput::MenuItem { id: id.to_owned() });
+    assert_eq!(action(TRAY_MENU_NEW_TASK_ID), Some(TrayAction::NewTask));
+    assert_eq!(action(TRAY_MENU_NEW_CHAT_ID), Some(TrayAction::NewChat));
+    assert_eq!(action(TRAY_MENU_OPEN_APP_ID), Some(TrayAction::OpenApp));
+}

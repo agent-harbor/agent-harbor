@@ -2037,20 +2037,41 @@ impl RestClient {
         self.get(url.as_ref()).await
     }
 
-    /// List workspaces
-    pub async fn list_workspaces(&self, status: Option<&str>) -> RestClientResult<Vec<Workspace>> {
-        let mut url = "/api/v1/workspaces".to_string();
-        if let Some(status) = status {
-            url.push('?');
-            url.push_str(&format!("status={}", status));
-        }
-        self.get(&url).await
+    /// List the workspaces of the caller's team (`GET /api/v1/workspaces`).
+    pub async fn list_workspaces(&self) -> RestClientResult<Vec<Workspace>> {
+        self.get("/api/v1/workspaces").await
     }
 
-    /// Get workspace details
+    /// Read one workspace by its `ws_<ULID>` identity.
     pub async fn get_workspace(&self, workspace_id: &str) -> RestClientResult<Workspace> {
-        let url = format!("/api/v1/workspaces/{}", workspace_id);
-        self.get(&url).await
+        self.get(&format!("/api/v1/workspaces/{workspace_id}")).await
+    }
+
+    /// Create an unenrolled workspace owned by the caller's team.
+    pub async fn create_workspace(
+        &self,
+        request: &ah_rest_api_contract::CreateWorkspaceRequest,
+    ) -> RestClientResult<Workspace> {
+        self.post("/api/v1/workspaces", request).await
+    }
+
+    /// Enroll workspace `workspace_id` for the caller's team, registering the
+    /// identity when the catalog does not have it.
+    pub async fn enroll_workspace(
+        &self,
+        workspace_id: &str,
+        request: &ah_rest_api_contract::EnrollWorkspaceRequest,
+    ) -> RestClientResult<Workspace> {
+        self.put(
+            &format!("/api/v1/workspaces/{workspace_id}/enrollment"),
+            request,
+        )
+        .await
+    }
+
+    /// Revoke the enrollment of workspace `workspace_id`.
+    pub async fn unenroll_workspace(&self, workspace_id: &str) -> RestClientResult<Workspace> {
+        self.delete(&format!("/api/v1/workspaces/{workspace_id}/enrollment")).await
     }
 
     /// Save a draft task

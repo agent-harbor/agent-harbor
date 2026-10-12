@@ -151,11 +151,25 @@ pub enum AudioEntryCommand {
 pub enum AudioEntryEvent {
     State(TrayAudioState),
     Error(String),
-    Sent { wav_path: PathBuf },
+    Sent {
+        wav_path: PathBuf,
+    },
+    /// Hold-to-talk started; the launcher shows itself so the user sees the
+    /// capture while speaking.
+    DictationStarted,
+    /// Hold-to-talk finished: the transcript goes into the launcher composer
+    /// for editing instead of being sent.
+    Transcript {
+        text: String,
+    },
 }
 
 pub trait AudioCommandRunner: Send + Sync {
     fn run_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<ExitStatus>;
+
+    /// Transcribe a clip with the same pipeline `ah task create
+    /// --voice-prompt-file` uses, without creating a task.
+    fn transcribe_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<String>;
 
     fn run_voice_prompt_file_with_required_leader(
         &self,
@@ -226,6 +240,34 @@ impl AhCliAudioCommandRunner {
 }
 
 impl AudioCommandRunner for AhCliAudioCommandRunner {
+    fn transcribe_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<String> {
+        let mut args = voice_prompt_file_args(wav_path, None);
+        args.push(OsString::from("--print-voice-prompt"));
+        let output = Command::new(&self.ah_bin)
+            .args(&args)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to run `{} task create --voice-prompt-file {} --print-voice-prompt`",
+                    self.ah_bin.to_string_lossy(),
+                    wav_path.display()
+                )
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let reason = stderr
+                .lines()
+                .rev()
+                .find(|line| line.trim_start().starts_with("Error"))
+                .unwrap_or_else(|| stderr.lines().last().unwrap_or_default())
+                .trim()
+                .to_owned();
+            anyhow::bail!("transcription failed ({}): {reason}", output.status);
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    }
+
     fn run_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<ExitStatus> {
         Command::new(&self.ah_bin)
             .args(voice_prompt_file_args(wav_path, None))
@@ -233,7 +275,7 @@ impl AudioCommandRunner for AhCliAudioCommandRunner {
             .status()
             .with_context(|| {
                 format!(
-                    "failed to run `{} task --voice-prompt-file {}`",
+                    "failed to run `{} task create --voice-prompt-file {}`",
                     self.ah_bin.to_string_lossy(),
                     wav_path.display()
                 )
@@ -251,7 +293,7 @@ impl AudioCommandRunner for AhCliAudioCommandRunner {
             .status()
             .with_context(|| {
                 format!(
-                    "failed to run `{} task --voice-prompt-file {} --voice-required-leader {:?}`",
+                    "failed to run `{} task create --voice-prompt-file {} --voice-required-leader {:?}`",
                     self.ah_bin.to_string_lossy(),
                     wav_path.display(),
                     leader_phrase
@@ -263,6 +305,7 @@ impl AudioCommandRunner for AhCliAudioCommandRunner {
 fn voice_prompt_file_args(wav_path: &Path, required_leader: Option<&str>) -> Vec<OsString> {
     let mut args = vec![
         OsString::from("task"),
+        OsString::from("create"),
         OsString::from("--voice-prompt-file"),
         wav_path.as_os_str().to_owned(),
     ];
@@ -574,6 +617,7 @@ fn spawn_hold_to_talk_capture_with_control(
     thread::Builder::new()
         .name("ah-tier1-hold-to-talk".to_owned())
         .spawn(move || {
+            let _ = event_tx.send(AudioEntryEvent::DictationStarted);
             let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Capturing));
             let stop_requested = || control.stop_requested();
             let capture_result = capture.record_until_stopped(
@@ -624,24 +668,25 @@ fn spawn_hold_to_talk_capture_with_control(
                 return;
             }
 
-            let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Transmitting));
-            match runner.run_voice_prompt_file(&wav_path) {
-                Ok(status) if status.success() => {
-                    let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Sent));
-                    let _ = event_tx.send(AudioEntryEvent::Sent {
-                        wav_path: wav_path.clone(),
-                    });
+            // Hold-to-talk is dictation: the transcript lands in the launcher
+            // composer, where the user can edit it before sending.
+            match runner.transcribe_voice_prompt_file(&wav_path) {
+                Ok(text) if !text.trim().is_empty() => {
+                    let _ = event_tx.send(AudioEntryEvent::Transcript { text });
+                    let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Idle));
                     if !config.save_audio {
                         let _ = fs::remove_file(&wav_path);
                     }
                 }
-                Ok(status) => {
-                    let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Failed));
-                    let _ = event_tx.send(AudioEntryEvent::Error(format!(
-                        "`ah task --voice-prompt-file` exited with {status}"
-                    )));
+                Ok(_) => {
+                    let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Cancelled));
+                    let _ = event_tx.send(AudioEntryEvent::Error(
+                        "no speech was recognized".to_owned(),
+                    ));
+                    let _ = fs::remove_file(&wav_path);
                 }
                 Err(err) => {
+                    // The clip stays on disk so the failure can be retried.
                     let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::Failed));
                     let _ = event_tx.send(AudioEntryEvent::Error(format!("{err:#}")));
                 }
@@ -1060,9 +1105,20 @@ mod tests {
         }
     }
 
+    const DICTATED_TEXT: &str = "refactor the launcher";
+
     impl AudioCommandRunner for RecordingCommandRunner {
         fn run_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<ExitStatus> {
             self.record_call(wav_path, None)
+        }
+
+        fn transcribe_voice_prompt_file(&self, wav_path: &Path) -> anyhow::Result<String> {
+            let status = self.record_call(wav_path, None)?;
+            if status.success() {
+                Ok(DICTATED_TEXT.to_owned())
+            } else {
+                Err(anyhow!("transcription exited with {status}"))
+            }
         }
 
         fn run_voice_prompt_file_with_required_leader(
@@ -1248,7 +1304,7 @@ mod tests {
             .iter()
             .filter_map(|event| match event {
                 AudioEntryEvent::State(state) => Some(*state),
-                AudioEntryEvent::Error(_) | AudioEntryEvent::Sent { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -1425,8 +1481,9 @@ mod tests {
     }
 
     #[test]
-    fn controller_press_release_sends_audible_capture_through_runner() {
-        let mut log = TestLog::new("controller_press_release_sends_audible_capture_through_runner");
+    fn controller_press_release_dictates_audible_capture_into_transcript() {
+        let mut log =
+            TestLog::new("controller_press_release_dictates_audible_capture_into_transcript");
         let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_until_stop());
         let runner = Arc::new(RecordingCommandRunner::default());
         let (event_tx, event_rx) = mpsc::channel();
@@ -1440,13 +1497,14 @@ mod tests {
         controller.send(AudioEntryCommand::HoldToTalkPressed);
         let mut events = wait_for_state(&event_rx, TrayAudioState::Capturing);
         assert_eq!(runner.calls().len(), 0);
+        assert!(matches!(
+            events.first(),
+            Some(AudioEntryEvent::DictationStarted)
+        ));
         log.write(format!("after_press_events={events:?}"));
 
         controller.send(AudioEntryCommand::HoldToTalkReleased);
-        events.extend(wait_for_state(&event_rx, TrayAudioState::Sent));
-        events.extend(wait_for_event(&event_rx, "sent artifact", |event| {
-            matches!(event, AudioEntryEvent::Sent { .. })
-        }));
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Idle));
         log.write(format!("after_release_events={events:?}"));
 
         assert_eq!(
@@ -1454,22 +1512,20 @@ mod tests {
             vec![
                 TrayAudioState::Capturing,
                 TrayAudioState::Processing,
-                TrayAudioState::Transmitting,
-                TrayAudioState::Sent,
+                TrayAudioState::Idle,
             ]
         );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            AudioEntryEvent::Transcript { text } if text == DICTATED_TEXT
+        )));
+        assert!(!events.iter().any(|event| matches!(event, AudioEntryEvent::Sent { .. })));
         assert_eq!(capture.calls(), 1);
-        assert_eq!(runner.calls().len(), 1);
-        assert_eq!(runner.calls()[0].1, None);
-        let sent_path = events
-            .iter()
-            .find_map(|event| match event {
-                AudioEntryEvent::Sent { wav_path } => Some(wav_path.clone()),
-                AudioEntryEvent::State(_) | AudioEntryEvent::Error(_) => None,
-            })
-            .expect("sent event carries capture artifact path");
-        wait_until("successful capture artifact discard", || {
-            !sent_path.exists()
+        let calls = runner.calls();
+        assert_eq!(calls.len(), 1);
+        let dictated_path = calls[0].0.clone();
+        wait_until("dictated capture artifact discard", || {
+            !dictated_path.exists()
         });
     }
 
@@ -1643,15 +1699,13 @@ mod tests {
     }
 
     #[test]
-    fn controller_daemon_route_failure_retains_failed_artifact_and_next_retry_discards_success() {
+    fn controller_transcription_failure_retains_failed_artifact_and_next_retry_discards_success() {
         let mut log = TestLog::new(
-            "controller_daemon_route_failure_retains_failed_artifact_and_next_retry_discards_success",
+            "controller_transcription_failure_retains_failed_artifact_and_next_retry_discards_success",
         );
         let capture = Arc::new(RecordingAudioCapture::new(audible_wav()).block_until_stop());
         let runner = Arc::new(RecordingCommandRunner::with_outcomes([
-            RunnerOutcome::CommandError(
-                "failed to connect to daemon control socket for voice task routing".to_owned(),
-            ),
+            RunnerOutcome::CommandError("Whisper model not available".to_owned()),
             RunnerOutcome::Exit(success_status()),
         ]));
         let (event_tx, event_rx) = mpsc::channel();
@@ -1666,27 +1720,25 @@ mod tests {
         let mut events = wait_for_state(&event_rx, TrayAudioState::Capturing);
         controller.send(AudioEntryCommand::HoldToTalkReleased);
         events.extend(wait_for_state(&event_rx, TrayAudioState::Failed));
-        events.extend(wait_for_event(&event_rx, "daemon route failure", |event| {
-            matches!(event, AudioEntryEvent::Error(error) if error.contains("daemon control socket"))
+        events.extend(wait_for_event(&event_rx, "transcription failure", |event| {
+            matches!(event, AudioEntryEvent::Error(error) if error.contains("Whisper model"))
         }));
         let first_artifact = runner
             .calls()
             .first()
             .map(|(path, _)| path.clone())
-            .expect("failed route attempt calls runner with artifact");
+            .expect("failed transcription attempt calls runner with artifact");
         assert!(
             first_artifact.exists(),
-            "failed route artifact must remain retryable at {}",
+            "failed transcription artifact must remain retryable at {}",
             first_artifact.display()
         );
 
         controller.send(AudioEntryCommand::HoldToTalkPressed);
         events.extend(wait_for_state(&event_rx, TrayAudioState::Capturing));
         controller.send(AudioEntryCommand::HoldToTalkReleased);
-        events.extend(wait_for_state(&event_rx, TrayAudioState::Sent));
-        events.extend(wait_for_event(&event_rx, "retry sent artifact", |event| {
-            matches!(event, AudioEntryEvent::Sent { .. })
-        }));
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Idle));
+        assert!(events.iter().any(|event| matches!(event, AudioEntryEvent::Transcript { .. })));
         log.write(format!("retry_events={events:?}"));
 
         let calls = runner.calls();
@@ -1701,12 +1753,10 @@ mod tests {
             vec![
                 TrayAudioState::Capturing,
                 TrayAudioState::Processing,
-                TrayAudioState::Transmitting,
                 TrayAudioState::Failed,
                 TrayAudioState::Capturing,
                 TrayAudioState::Processing,
-                TrayAudioState::Transmitting,
-                TrayAudioState::Sent,
+                TrayAudioState::Idle,
             ]
         );
     }
@@ -1728,15 +1778,14 @@ mod tests {
         controller.send(AudioEntryCommand::HoldToTalkPressed);
         events.extend(wait_for_state(&event_rx, TrayAudioState::Capturing));
         controller.send(AudioEntryCommand::HoldToTalkReleased);
-        events.extend(wait_for_state(&event_rx, TrayAudioState::Sent));
+        events.extend(wait_for_state(&event_rx, TrayAudioState::Idle));
         events.extend(wait_for_state(&event_rx, TrayAudioState::ListeningEnabled));
         log.write(format!("always_on_release_events={events:?}"));
 
         assert_eq!(runner.calls().len(), 1);
         assert!(states(&events).ends_with(&[
             TrayAudioState::Processing,
-            TrayAudioState::Transmitting,
-            TrayAudioState::Sent,
+            TrayAudioState::Idle,
             TrayAudioState::ListeningEnabled,
         ]));
 
@@ -1809,7 +1858,11 @@ mod tests {
             vec![AudioDeviceSelection::Id("fixture-mic".to_string())]
         );
         assert_eq!(runner.calls().len(), 1);
-        assert!(event_rx.try_iter().any(|event| matches!(event, AudioEntryEvent::Sent { .. })));
+        assert!(
+            event_rx
+                .try_iter()
+                .any(|event| matches!(event, AudioEntryEvent::Transcript { .. }))
+        );
     }
 
     #[test]

@@ -65,7 +65,35 @@ jobs:
     # most of 10 min substituting the devshell in Setup Nix and was cancelled
     # there (Deploy Docs site, twice on 2026-09-27). Wide margin per
     # ci-workflow-standards.md "Choosing runs-on labels" step 5.
-    timeout-minutes: 30
+    #
+    # 30 was outrun by the same mechanism the note above describes, because the
+    # devshell has grown since. Measured on Deploy WebUI for #648 (run
+    # 37603716648, job 112734016493):
+    #
+    #   09:57:30  "Building Nix DevShell" starts
+    #   10:25:02  devshell ready -- 27.5 MINUTES
+    #   10:26:07  yarn install
+    #   10:27:08  killed by the 30-minute budget
+    #
+    # So ~2 minutes were left for yarn, the site build and the Cloudflare
+    # upload. This job backs three REQUIRED status checks (Deploy Docs site,
+    # Deploy WebUI, Deploy Website), so when the devshell is cold none of them
+    # can pass and nothing in the repository merges.
+    #
+    # Raising it is a treadmill, though: the note above is the previous lap. The
+    # standing cost is `devshell: default` in Setup Nix below, which pulls the
+    # full test environment -- terminal emulators, video tools, GUI test tools --
+    # into a job that only runs `yarn install`, a site build and an upload. The
+    # flake already exposes `lean` (nix/devshell.nix:934), which is exactly
+    # `allPackages` minus those three test-only sets, so it should cut the 27.5
+    # minutes to the substitution this job actually needs, and it IS taken now
+    # (see `devshell: lean` in Setup Nix below). It was held back for one round
+    # on the grounds that two of the three required checks here were green and
+    # the swap wanted a CI run rather than a reviewer's trust -- but 60 was then
+    # measured to be insufficient too, and that green was luck of the runner
+    # draw rather than evidence, so leaving `default` in place was protecting
+    # nothing. The budget stays at 60 as the backstop for a cold draw.
+    timeout-minutes: 60
     outputs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
       pages-deployment-id: ${{ steps.deploy-site.outputs.pages-deployment-id }}
@@ -110,13 +138,31 @@ jobs:
           token: ${{ steps.submodule-token.outputs.token }}
           persist-credentials: false
 
+      # `devshell: lean` below, not `default`. This job runs `yarn install`, a
+      # site build and a Cloudflare upload; it never runs a test. `default` is
+      # `corePackages ++ terminalTestTools ++ videoToolsOverride ++ guiTestTools`
+      # (nix/devshell.nix:432) and `lean` is `corePackages` alone (:934), so this
+      # drops terminal emulators, video recorders and GUI test tools -- none of
+      # which this job can reach.
+      #
+      # Substituting `default` is what the budget above was losing to. Each
+      # deploy job draws its own runner, so warmth is per-runner luck: in run
+      # 37725990836 three of the four deploy jobs finished in 1m32s, 2m33s and
+      # 4m17s on warm runners while Deploy WebUI drew a cold one and spent 40
+      # minutes here (10:05:45 -> 10:45:40) before dying at the 60-minute budget
+      # with the build itself needing only ~12.
+      #
+      # Keep this note here, not in the `with:` mapping:
+      # tests/attic_workflow_contract.py parses that mapping line by line and
+      # requires every line to be `key: value`, so a comment inside it fails the
+      # contract with "invalid setup input".
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
         with:
           attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: lean
 
       - name: Install JS deps
         run: yarn install

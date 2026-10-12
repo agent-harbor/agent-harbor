@@ -17,16 +17,10 @@ import {
   getWebuiStatus,
   getWebuiUrl,
   requestRestartAhWebui,
+  getAhBinaryPath,
 } from './ah-webui-subprocess';
-import {
-  createTray,
-  updateTrayStatus,
-  updateTrayActivity,
-  updateTrayFeedback,
-  destroyTray,
-} from './tray';
-import { createTrayMetricsFeed } from './tray-metrics-feed';
 import { createTrayFeedbackFeed } from './tray-feedback-feed';
+import { ensureTier1Running } from './tier1-launcher';
 import { appFeedbackEntries, feedbackNotification, LAUNCHER_CHANNEL } from './tray-activity';
 import {
   getWebuiConfig,
@@ -258,22 +252,10 @@ if (!isAutomationMode) {
 
 // Keep a global reference of the window object
 let mainWindow: BrowserWindow | null = null;
-const trayMetricsFeed = !isAutomationMode ? createTrayMetricsFeed(updateTrayActivity) : null;
-// Feedback requests from tasks that arrived on the tray come back to the tray
-// as announcements (specs/Communication-Channels.md § "Tray Channel"). New
-// ones also raise an OS notification that opens the request; withdrawn ones
-// leave the menu.
-const trayFeedbackFeed = !isAutomationMode
-  ? createTrayFeedbackFeed((entries, change) => {
-      updateTrayFeedback(entries);
-      for (const entry of change.announced) {
-        showNotification({
-          ...feedbackNotification(entry, 'Open it from the tray.'),
-          onClick: () => openFeedbackInApp(entry.link),
-        });
-      }
-    })
-  : null;
+// The tray icon, its activity feed and the tray channel's feedback
+// announcements belong to the resident Tier-1 launcher (`ah-tier1`), which
+// this app starts (see `ensureTier1Running`); a second tray here would put
+// two Agent Harbor icons in the menu bar.
 // Feedback requests from tasks the launcher submitted come back to the
 // launcher, and this app is the surface that serves them in full
 // (specs/Communication-Channels.md § "Launcher Channel"): a new one raises a
@@ -420,8 +402,6 @@ function createMainWindow(): void {
 
     // Load the WebUI URL
     if (webuiUrl) {
-      trayMetricsFeed?.start(webuiUrl);
-      trayFeedbackFeed?.start(webuiUrl);
       launcherFeedbackFeed?.start(webuiUrl);
       mainWindow
         ?.loadURL(webuiUrl)
@@ -572,8 +552,8 @@ function navigateToRoute(route: string): void {
  *
  * `link` is the request's link as the daemon minted it (on its public
  * origin, `/tasks/<task>?feedback=<id>`); the same route is opened in this
- * app's window, whose WebUI serves the request in full. Used by the tray's
- * feedback rows and by feedback notifications.
+ * app's window, whose WebUI serves the request in full. Used by feedback
+ * notifications.
  */
 function openFeedbackInApp(link: string): void {
   let route: string;
@@ -837,7 +817,7 @@ setupNotificationIpcHandlers(ipcMain);
 
 /**
  * Subscribe to webui status updates and forward them to all renderer windows.
- * Also updates the system tray icon based on status and shows OS notifications.
+ * Also shows OS notifications for significant status changes.
  * This is set up once at module load time (skip in automation mode).
  */
 let previousWebuiStatus: string | null = null;
@@ -851,18 +831,12 @@ if (!isAutomationMode) {
       }
     }
 
-    // Update system tray icon based on status
-    updateTrayStatus(update.status);
     if (update.status === 'ready') {
       const webuiUrl = process.env.WEBUI_URL ?? getWebuiUrl();
       if (webuiUrl) {
-        trayMetricsFeed?.start(webuiUrl);
-        trayFeedbackFeed?.start(webuiUrl);
         launcherFeedbackFeed?.start(webuiUrl);
       }
     } else {
-      trayMetricsFeed?.stop();
-      trayFeedbackFeed?.stop();
       launcherFeedbackFeed?.stop();
     }
 
@@ -917,41 +891,9 @@ app.whenReady().then(async () => {
     createApplicationMenu();
     console.log('[main] Application menu initialized');
 
-    // Initialize system tray (M5)
-    // The tray provides quick access to show window, start/stop WebUI, and quit
-    const initialStatus = getWebuiStatus();
-    createTray(
-      {
-        onStartWebui: async () => {
-          console.log('[main] Tray: Start WebUI requested');
-          await requestRestartAhWebui();
-        },
-        onStopWebui: () => {
-          console.log('[main] Tray: Stop WebUI requested');
-          stopAhWebui();
-        },
-        onShowWindow: () => {
-          console.log('[main] Tray: Show window requested');
-          if (mainWindow) {
-            if (mainWindow.isMinimized()) {
-              mainWindow.restore();
-            }
-            mainWindow.show();
-            mainWindow.focus();
-          } else {
-            // Window was closed, recreate it
-            createMainWindow();
-          }
-        },
-        onQuitApp: () => {
-          console.log('[main] Tray: Quit requested');
-          app.quit();
-        },
-        onOpenFeedback: openFeedbackInApp,
-      },
-      initialStatus.status,
-    );
-    console.log('[main] System tray initialized');
+    // The tray icon and launcher hotkeys live in the resident Tier-1
+    // launcher; make sure it is registered for login and running.
+    ensureTier1Running({ ahBinary: getAhBinaryPath(), registerAutostart: app.isPackaged });
 
     // Initialize global keyboard shortcuts (M7)
     // These work even when the app is not focused
@@ -1062,11 +1004,7 @@ app.on('window-all-closed', () => {
 // Clean up resources before quitting
 app.on('before-quit', () => {
   console.log('[main] App quitting, cleaning up resources...');
-  trayMetricsFeed?.stop();
-  trayFeedbackFeed?.stop();
   launcherFeedbackFeed?.stop();
-  // Destroy system tray
-  destroyTray();
   // Stop ah webui subprocess
   stopAhWebui();
 });
@@ -1075,8 +1013,6 @@ app.on('before-quit', () => {
 app.on('will-quit', () => {
   // Unregister global shortcuts to avoid orphaned shortcut registrations
   unregisterGlobalShortcuts();
-  trayMetricsFeed?.stop();
-  trayFeedbackFeed?.stop();
   launcherFeedbackFeed?.stop();
   stopAhWebui();
 });

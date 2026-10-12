@@ -83,6 +83,7 @@ pub mod role_prompt;
 pub mod run_sessions;
 pub mod sandbox;
 pub mod sandbox_jobs;
+pub mod sandbox_jobs_cloud_vm;
 pub mod scheduled_task;
 pub mod search;
 pub mod secret_source_consent;
@@ -122,6 +123,7 @@ pub mod vm;
 pub mod voice;
 pub mod webui;
 pub mod workspace_cmd;
+pub mod workspace_enrollment;
 
 pub trait SubcommandOverrides {
     fn config_path(&self) -> &'static str;

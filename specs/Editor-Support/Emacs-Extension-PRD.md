@@ -640,9 +640,67 @@ A short `test/manual-checklist.org` covers items the automated suites cannot —
 
 ## Packaging and Distribution
 
-- **MELPA**: `agent-harbor` on MELPA stable + MELPA. [status:proposed]
-- **Bundled with `ah`**: `ah editor install emacs` drops a recipe into the user's MELPA pinned set (or installs from source if the user is not on `package.el` / `straight.el`). Mirrors the `ah editor install vscode` workflow. [status:proposed]
-- **Doom**: a published module under `:tools agent-harbor`. [status:proposed]
+The package is published to **`agent-harbor/agent-harbor.el`**, a generated
+mirror of `ide-plugins/emacs/` in this monorepo. A MELPA recipe's `:files`
+glob can reach into a subdirectory, and ours did, but `package-build` clones
+the whole repository on every build and MELPA's contributing guide asks for a
+dedicated repository in this situation — as does every `straight.el` or
+`package-vc` user, who would otherwise clone hundreds of megabytes to install
+a few tens of kilobytes of Elisp. So the mirror is the delivery artifact and
+the monorepo stays the single source of truth. See [`ide-plugins/mirrors/README.md`](../../ide-plugins/mirrors/README.md)
+for the mechanism and `scripts/ide-publish-editor-mirrors.cjs` for the
+publisher.
+
+- **Mirror**: published and tagged on every `v*` release tag; `straight.el`,
+  `package-vc-install` and Doom's `package!` install from it today.
+  [status:implemented]
+- **MELPA**: the recipe to submit lives at `packaging/melpa/agent-harbor` and
+  now points at the mirror rather than at `ide-plugins/emacs/*.el` in the
+  monorepo. Adding a package to MELPA is a one-time pull request against
+  `melpa/melpa` and cannot be automated; once merged, MELPA
+  builds from the mirror's default branch and MELPA Stable from its version
+  tags, which the release workflow pushes, so nothing is needed per release.
+  [status:proposed]
+- **MELPA conventions**: the header and footer rules MELPA enforces — the
+  `;;; <file> --- <summary>` first line, `lexical-binding`, Commentary and
+  Code sections, `provide`, the `ends here` footer, and `Version:`,
+  `Package-Requires:`, `URL:`, `Keywords:` on the main file — are checked over
+  the whole tree by the publisher, so a new file cannot reach a MELPA build
+  without them. [status:implemented]
+- **Nix**: `nix build .#agent-harbor-emacs` builds the package with
+  `emacsPackages.trivialBuild` from the same fileset the publisher copies, for
+  `programs.emacs.extraPackages` in a home-manager configuration.
+  [status:implemented]
+- **Bundled with `ah`**: `ah editor install emacs` drops a recipe into the
+  user's MELPA pinned set (or installs from source if the user is not on
+  `package.el` / `straight.el`). Mirrors the `ah editor install vscode`
+  workflow. [status:proposed]
+- **Doom**: a published module under `:tools agent-harbor`. The module source
+  ships in the mirror at `doom/modules/tools/agent-harbor/`.
+  [status:proposed]
+
+### Version coupling
+
+The package and `ah` are published from one tag and carry the same version,
+but a user installs them separately — package from MELPA or `straight.el`,
+`ah` through Homebrew, a tarball or Nix — so they drift. The failure drift
+produces is silent: `/`, `~` and `@` completion in a task prompt returns
+nothing because `ah autocomplete --json` is missing or too old.
+
+- `agent-harbor-version` — the published version, or `0.0.0-dev` in a monorepo
+  checkout, kept in step with the `Version:` header `package.el` reads. A
+  dev-channel publish uses a `snapshot` suffix rather than `-dev`, because
+  `version-to-list` rejects an unknown suffix and `package.el` calls it on
+  that header. [status:implemented]
+- `agent-harbor-ah-minimum-version` — the oldest `ah` release providing every
+  CLI surface the package calls. Maintained by hand, with the reason recorded
+  beside it. [status:implemented]
+- `M-x agent-harbor-doctor` reports the Emacs version against the floor, the
+  package version, whether `ah` is present and new enough, whether
+  `ah autocomplete` exists, and the daemon state. The Emacs counterpart of
+  `:checkhealth agent-harbor`. [status:implemented]
+- The publisher refuses to publish a version below the declared floor, a
+  combination no `ah` release can satisfy. [status:implemented]
 
 ## Milestones (initial)
 
@@ -656,7 +714,7 @@ A short `test/manual-checklist.org` covers items the automated suites cannot —
 | 6   | Workspace re-rooting (frame focus + buffer refresh).       | Most subtle deliverable; needs the dialog flow for modified buffers. |
 | 7   | Magit / vc integration.                                    | Custom Magit section.                                                |
 | 8   | URI handler + Org-link integration.                        | Round-tripped with the OS-level `ah://` handler.                     |
-| 9   | MELPA submission.                                          | Phase 2.                                                             |
+| 9   | MELPA submission.                                          | Mirror and recipe landed; the `melpa/melpa` pull request is manual.  |
 
 ## Risks
 

@@ -1661,6 +1661,7 @@
     "nodev",
     "noexec",
     "NOFILE",
+    "nofork",
     "nographic",
     "nogroup",
     "nohup",
@@ -2755,6 +2756,7 @@
     "UDZO",
     "UEFI",
     "uiautomation",
+    "uidmap",
     "uids",
     "UILIMIT",
     "uinput",
@@ -2888,6 +2890,7 @@
     "utimes",
     "utoipa",
     "uuid",
+    "uuidgen",
     "uvarint",
     "UVWX",
     "vaapi",
@@ -3135,6 +3138,12 @@
     "zulip",
     "Zulip",
     "zulipchat",
-    "zwlr"
+    "zwlr",
+    "checkhealth",
+    "elisp",
+    "luarocks",
+    "rockspec",
+    "rockspecs",
+    "vimdoc"
   ]
 }

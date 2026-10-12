@@ -1,0 +1,74 @@
+#+TITLE: A resolved agent question still renders as pending and answerable, even on a finished session's read-only share
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ d848d4984 (code); behaviour measured with the installed ah 0.6.7 WebUI
+  :area: webui/shared/src/components/task-details/ActivityTimeline.tsx (the `agent-question` case of the card renderer), webui/shared/src/components/task-details/cards/AgentQuestionCard.tsx (AgentQuestionCardProps.answered, SubmitButton)
+  :END:
+
+* Observed
+
+  `ah session share 3623e397-... --mode view` minted a read-only link to a
+  *completed* session. The `/shared/<id>?st=…` page showed:
+
+  #+begin_example
+  Viewing a shared session · read-only
+  ⚠ AGENT-QUESTION · AGENT QUESTION 03:33:45
+  Agent has stopped and is waiting for your answer
+  /zahary/m/dev/runquota/tests/integration/t_shared_endpoint_second_uid.nim(290, 2
+  : Check failed: report.hasKey("uid")
+  : Check failed: false
+  Submit Answer
+  #+end_example
+
+  The session's event stream already held a `session_resumed` and then a
+  `status: completed` after that `agent_question`. The card ignores both.
+  (Whether the question was real is a separate defect. This one was not; see
+  Related.) In the `agent-question` case of `ActivityTimeline.tsx` the card is
+  built from `request`, `kind`, `prompt`, `options` and `timestamp`, and
+  nothing else. `AgentQuestionCardProps.answered` exists, and the code
+  documents it as "Whether the question has already been answered (renders
+  read-only)". No caller sets it. So every `agent_question` ever recorded
+  renders with the amber "Agent has stopped" banner and a `Submit Answer`
+  button. That holds after it was answered, after the session ended, and in a
+  view-mode share. In a view-mode share `onAnswerQuestion` is not wired, so the
+  button does nothing.
+
+  The QA pass also measured that the owner's task-detail page for the same
+  session (`/tasks/3623…`) showed one metadata card and no question card. Two
+  views of one session therefore disagree. The cause of the owner-side
+  omission was not established.
+
+* Expected
+
+  `specs/Session-Sharing.md` § "CLI/TUI — `ah session join`", paragraph "Mode → affordance": "**view** — read-only. A
+  passive 'viewing …' banner, no composer". An answer form is a composer.
+
+  `specs/Agent-Question-Automation.md` § "Human Fallback: Inline Card +
+  Inbox-on-Stop" describes the inline card as a fallback for a question that is
+  *parked*. A question followed by `session_resumed`, or by a terminal status,
+  is not parked.
+
+  Not specified: how the card should present a resolved question. Proposed:
+  - Set `answered` once a later `session_resumed` or terminal status exists for
+    the session, or once an answer for the same `request` exists.
+  - Drop the "waiting for your answer" banner in that case.
+  - Never render `Submit Answer` when no answer handler is wired.
+
+* Evidence
+
+  - The page text and screenshot are `qa-web/shared.txt` and `qa-web/shared.png`,
+    captured 2026-10-12 against the 0.6.7 daemon at `127.0.0.1:3001`
+    (`/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7`).
+  - The event order is in `qa-web/s_3623e397__events_history_limit_50.out`.
+  - The code is read at d848d4984: `git grep -n answered -- webui/shared/src`
+    finds no caller that passes it to `AgentQuestionCard`.
+    `ActivityTimeline.tsx` was last changed in `ed92cd967` (2026-07-16), so
+    0.6.7 serves the same component.
+
+* Related
+
+  - `issues/2026-10-12-the-codex-question-recognizer-parks-wrapped-tool-output-as-an-agent-question.org`:
+    the false question this card displayed.

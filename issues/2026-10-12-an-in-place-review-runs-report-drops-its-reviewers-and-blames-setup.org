@@ -1,0 +1,134 @@
+#+TITLE: An in-place review run's report drops its reviewers and blames "review setup" for a reviewer's failure
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ d848d4984 (code); behaviour measured with the installed ah 0.6.7
+  :area: crates/ah-cli/src/review/run.rs (ReviewRun::settle_from, ReviewRun::settle), ah-lib/loops/review-fan-out.ts (runDirect), crates/ah-cli/src/session_report.rs (SessionReport::next_action), crates/ah-cli/src/review/invocation.rs (review_artifact_coordinate_paths)
+  :END:
+
+* Observed
+
+  Review run `f4565c21-2e6f-403f-aa24-0ea7a22eb77f`: `ah review` of runquota
+  `c5a7f37..4e61bfc`, three reviewers, concurrency 1, the default
+  `--working-copy in-place`. The first reviewer (`corner-cases`) returned
+  verdict `fail` with one blocking issue. The run stopped there and cancelled
+  the other two. The run's own console said so:
+
+  #+begin_example
+  corner-cases reviewer verdict: fail (.../target/ah-review/f4565c21-.../ah-review-corner-cases.json)
+  Error: corner-cases reviewer failed: 1 blocking issue(s), report .../ah-review-corner-cases.json
+  #+end_example
+
+  `ah session tree` agrees: `corner-cases failed`, `goal-adherence cancelled`,
+  `test-integrity cancelled`. The report, which the spec calls the whole
+  retrieval interface, says something else:
+
+  #+begin_example
+  $ ah session report f4565c21-2e6f-403f-aa24-0ea7a22eb77f --detail
+  review f4565c21-... failed; review setup failed after 2m44s
+  next: every worker passed, but the run's own review setup step did not — ah session report f4565c21-... --artifacts has the paths
+  ...
+  (no worker left an account)
+  #+end_example
+
+  The stored report (`session-reports/f4565c21-....json`) shows why. It has
+  `"tally":{"workers":0,...}`, `"workers":[]`, `"runSteps":[{"id":"review setup","outcome":"failed"}]`
+  and no `failure`. It names `corner-cases` only under `attempts`. Four things
+  are wrong:
+
+  1. *The reviewers are missing.* Three reviewers ran or were cancelled, and
+     the tally holds none of them.
+  2. *A reviewer's failure is blamed on setup.* Setup succeeded and the
+     reviewers started. "every worker passed" is false: one failed and two were
+     cancelled.
+  3. *The reviewer's account is lost.* `ah-review-corner-cases.json` existed in
+     the run directory, with a `summary` and a `blocking_issues` entry. It was
+     the most useful finding of the run (the second-uid fix still does not run
+     on Linux). `--detail` printed "(no worker left an account)".
+  4. *The artifacts list advertises paths that do not exist.* `--artifacts`
+     lists `plan` (`parallel-reviewers.json`) and `archived reports`
+     (`reports/`). Neither was in the run directory. The reviewer JSON that
+     was there is not listed.
+
+  At d848d4984 the same result follows from the code. This is read from
+  source, not measured, because 0.6.7 predates the move of `ah review` to the
+  ah-lib loop (`26654a5f3`, `f0ab6ab21`). Today's path:
+  - `runDirect` in `review-fan-out.ts` is the default in-place shape. It emits
+    one `reviewer … finished` event per reviewer, then
+    `{event: 'settled', failed, attempts}`. That event carries no verdicts, no
+    report paths and no error text.
+  - `ReviewRun::settle_from` sends a `Settled` event to `ReviewRun::settle`.
+    That builds `FinishedRun::session(...)` with no workers. When `failed` is
+    true it adds `RunStep::failed("review setup")` and records `failure: None`.
+    The doc comment says this path is for "an in-place run … or a run that
+    failed before its reviewers' resources existed". It treats both cases as a
+    setup failure.
+  - `SessionReport::next_action` reaches the `unresolved_run_step_names`
+    branch, because `tally.failed + tally.cancelled == 0`. That branch prints
+    "every worker passed, but the run's own … step did not".
+
+  The 0.6.7 Rust loop had the same `RunStep::failed("review setup")` on its
+  in-place error path (added in `4a4320756`). The defect therefore survived the
+  rewrite. It is not a regression.
+
+* Expected
+
+  `specs/Agent-Notification-Channel.md` § "What a run's terminal state is
+  derived from, and what the report states": "A fan-out has parts that can fail
+  with every worker reporting success, which is why the report names the part
+  that failed rather than only the verdict." Here the report names the wrong
+  part.
+
+  `specs/CLI/session.md` § "ah session report" lists what the concise output
+  states. One item is "which of the run's own PHASES did not succeed, *when
+  every worker passed* and the run failed anyway". A worker did not pass in
+  this run. Under OPTIONS: "`--detail` Include each worker's own account of
+  what it did."
+
+  § "The final report": "The report must survive its workspace. It is
+  assembled on the caller's side before any worker workspace is torn down."
+  For an in-place run the reviewer report sits in the run directory, so the
+  assembler can read it.
+
+  The in-place shape is the default. The milestone that moved it noted the
+  missing tally and kept it unchanged (see Related). It is not planned work.
+
+* Evidence
+
+  - Binary: `/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7/bin/ah`,
+    run as `sg agent-harbor -c "ah --log-level warn session report <id> --detail"`
+    on 2026-10-12. Exit 0. The output is quoted above.
+  - The stored report is `~/.local/share/agent-harbor/session-reports/f4565c21-2e6f-403f-aa24-0ea7a22eb77f.json`.
+  - The run directory is `<zfs clone>/zahary/m/dev/runquota/target/ah-review/f4565c21-.../`.
+    It holds `ah-review-corner-cases.json`, `prompts/` and `recording-daemon/`,
+    and nothing else.
+  - The run console, with the reviewer's verdict and the `Error:` line, is in
+    the coordinator's captured `review-a1.log`.
+  - The d848d4984 analysis is inferred from the symbols named in `:area:`.
+    It has not been re-run on a build of that commit.
+
+* Suggested direction
+
+  Have the dispatcher build the in-place run's `FinishedRun` from the
+  `reviewer … finished` events it already reads, and harvest each reviewer's
+  narrative from the report file with `harvest_narrative`, the way the prepared
+  shape does. Carry the loop's error string in `Settled` so it lands in
+  `failure`. Use `RunStep::failed("review setup")` only when no reviewer
+  started. A second option is for `runDirect` to emit a `finished` event shaped
+  like the prepared run's. That puts the in-place and prepared shapes on one
+  settlement path, but the loop would then have to produce the per-worker
+  verdict structure itself. Either way, `review_artifact_coordinate_paths`
+  should list only paths the run's shape produces.
+
+* Related
+
+  - `milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org` M1:
+    "Observed and pinned as-is rather than invented: an in-place run's
+    `ah session report` verdict states the outcome but no per-reviewer tally".
+    That note is an observation, not a plan.
+  - `issues/2026-09-28-session-finished-reports-success-when-the-coordinator-merge-failed.org`:
+    the converse case, where every worker passed and a run-owned step failed.
+  - `issues/2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion.org`:
+    the same "(no worker left an account)" from a different path.

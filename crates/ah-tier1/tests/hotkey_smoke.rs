@@ -811,3 +811,29 @@ fn pressing_empty_composer_space_starts_a_window_drag() {
     assert_eq!(controller.window_drag_requests_for_test(), 2);
     assert_eq!(controller.launcher_mode_for_test(), LauncherMode::WebChat);
 }
+
+#[test]
+fn dictation_shows_the_launcher_and_appends_the_transcript_to_the_prompt() {
+    i_slint_backend_testing::init_no_event_loop();
+
+    let controller = LauncherController::new_for_test().expect("create launcher");
+    assert!(!controller.is_visible());
+
+    controller.apply_audio_entry_event_for_test(AudioEntryEvent::DictationStarted);
+    assert!(controller.is_visible());
+    controller.apply_audio_entry_event_for_test(AudioEntryEvent::State(TrayAudioState::Capturing));
+
+    controller.set_prompt_text_for_test("@codex");
+    controller.apply_audio_entry_event_for_test(AudioEntryEvent::Transcript {
+        text: " refactor the launcher ".to_owned(),
+    });
+    assert_eq!(
+        controller.prompt_text_for_test(),
+        "@codex refactor the launcher"
+    );
+    assert_eq!(
+        controller.mention_chips_for_test(),
+        vec![("agent".to_owned(), "Codex CLI".to_owned())]
+    );
+    assert_eq!(controller.submit_count_for_test(), 0);
+}

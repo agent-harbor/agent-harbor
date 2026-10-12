@@ -2201,18 +2201,26 @@ async fn hosted_server_refuses_drifted_org_resource_ledger_clear_function() {
     );
 }
 
-/// `workspaces` (the Org-Team named groupings) is forced-RLS by ah-migrate
-/// convergence only, keyed by `org_id`, with request SELECT and UPDATE of
-/// `team_id` alone and nothing on its id sequence, so the product boot posture
-/// check is the only thing that notices drift. Independent drifts, one at a
-/// time, each reverted exactly: RLS no longer FORCED, RLS disabled, a request
-/// INSERT, a request DELETE, table-wide request UPDATE, the `team_id` UPDATE
-/// taken away, an extra request column UPDATE (rename), the `team_id` UPDATE
-/// made grantable, a platform worker SELECT, request USAGE on the id
-/// sequence, the tenant policy widened to org-level rows of every org, and an
-/// extra worker policy. Each must refuse the real hosted boot naming the
-/// relation; the reverted catalog must boot again, so the refusals are
-/// attributable to the drift.
+/// `workspaces` (the workspace catalog) is forced-RLS by ah-migrate
+/// convergence only, keyed by `org_id`, with request SELECT and INSERT, UPDATE
+/// of `team_id` and the enrollment columns alone, and exactly USAGE on its id
+/// sequence, so the product boot posture check is the only thing that notices
+/// drift. Independent drifts, one at a time, each reverted exactly: RLS no
+/// longer FORCED, RLS disabled, the request INSERT taken away, a request
+/// DELETE, table-wide request UPDATE, the `team_id` UPDATE taken away, an
+/// enrollment-column UPDATE taken away, an extra request column UPDATE (a
+/// rename, an identity change), the `team_id` UPDATE made grantable, a
+/// platform worker SELECT, the request's sequence USAGE taken away, request
+/// SELECT on the id sequence, the tenant policy widened to org-level rows of
+/// every org, and an extra worker policy. Each must refuse the real hosted
+/// boot naming the relation; the reverted catalog must boot again, so the
+/// refusals are attributable to the drift.
+/// The request role's converged column UPDATE grant on `workspaces`
+/// (`WORKSPACES_REQUEST_COLUMN_PRIVILEGES` in `crates/ah-migrate/src/lib.rs`).
+const WORKSPACE_COLUMN_UPDATES: &str = "UPDATE (team_id, enrollment_state, source_kind, \
+     source_repository, source_path, source_revision, enrolled_by, enrolled_at, unenrolled_by, \
+     unenrolled_at)";
+
 #[tokio::test]
 async fn hosted_server_refuses_drifted_workspaces_relation() {
     let mut log = FailureLog::new("workspaces-relation-drift-refusal");
@@ -2248,8 +2256,8 @@ async fn hosted_server_refuses_drifted_workspaces_relation() {
             format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY"),
         ),
         (
-            format!("GRANT INSERT ON TABLE {table} TO {request}"),
             format!("REVOKE INSERT ON TABLE {table} FROM {request}"),
+            format!("GRANT INSERT ON TABLE {table} TO {request}"),
         ),
         (
             format!("GRANT DELETE ON TABLE {table} TO {request}"),
@@ -2261,7 +2269,7 @@ async fn hosted_server_refuses_drifted_workspaces_relation() {
             // exact revert re-grants it.
             format!(
                 "REVOKE UPDATE ON TABLE {table} FROM {request}; \
-                 GRANT UPDATE (team_id) ON TABLE {table} TO {request}"
+                 GRANT {WORKSPACE_COLUMN_UPDATES} ON TABLE {table} TO {request}"
             ),
         ),
         (
@@ -2269,8 +2277,16 @@ async fn hosted_server_refuses_drifted_workspaces_relation() {
             format!("GRANT UPDATE (team_id) ON TABLE {table} TO {request}"),
         ),
         (
+            format!("REVOKE UPDATE (source_revision) ON TABLE {table} FROM {request}"),
+            format!("GRANT UPDATE (source_revision) ON TABLE {table} TO {request}"),
+        ),
+        (
             format!("GRANT UPDATE (name) ON TABLE {table} TO {request}"),
             format!("REVOKE UPDATE (name) ON TABLE {table} FROM {request}"),
+        ),
+        (
+            format!("GRANT UPDATE (uid) ON TABLE {table} TO {request}"),
+            format!("REVOKE UPDATE (uid) ON TABLE {table} FROM {request}"),
         ),
         (
             format!("GRANT UPDATE (team_id) ON TABLE {table} TO {request} WITH GRANT OPTION"),
@@ -2281,8 +2297,12 @@ async fn hosted_server_refuses_drifted_workspaces_relation() {
             format!("REVOKE SELECT ON TABLE {table} FROM {worker}"),
         ),
         (
-            format!("GRANT USAGE ON SEQUENCE public.workspaces_id_seq TO {request}"),
             format!("REVOKE USAGE ON SEQUENCE public.workspaces_id_seq FROM {request}"),
+            format!("GRANT USAGE ON SEQUENCE public.workspaces_id_seq TO {request}"),
+        ),
+        (
+            format!("GRANT SELECT ON SEQUENCE public.workspaces_id_seq TO {request}"),
+            format!("REVOKE SELECT ON SEQUENCE public.workspaces_id_seq FROM {request}"),
         ),
         (
             format!(

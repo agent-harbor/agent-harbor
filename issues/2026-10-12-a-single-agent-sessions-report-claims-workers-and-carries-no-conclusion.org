@@ -1,0 +1,112 @@
+#+TITLE: A single-agent session's report says "every worker passed" and never carries the agent's own conclusion
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ d848d4984 (code); behaviour measured with the installed ah 0.6.7
+  :area: crates/ah-cli/src/detach.rs (DetachedChildSettlement::settle, publish_terminal_state), crates/ah-cli/src/session_report.rs (SessionReport::next_action, render), crates/ah-notification-routing/src/agent_session_producers.rs (FinishedRun::session)
+  :END:
+
+* Observed
+
+  Session `3623e397-f8d9-475b-9441-f748584a777a` was a detached
+  `ah codex --non-interactive`. It made two runquota commits and ended with a
+  partial result. Its final message, the last block of `detached-run.log`
+  after the `codex` marker, reads:
+
+  #+begin_example
+  Committed on `agents`, without pushing:
+  - `7eef5e6`: resolve and stat foreign-owned regular-file candidates; ...
+  - `4e61bfc`: use host-appropriate shared temporary paths throughout the second-uid fixture.
+  ...
+  The second-uid test passed probe compilation and tool-placement preflight, then exited 1:
+  Nix's sandbox cannot see the generated `/tmp/rqnix…/build.sh` ... This separate
+  sandbox-visibility limitation remains unfixed
+  #+end_example
+
+  The report:
+
+  #+begin_example
+  $ ah session report 3623e397-... --detail
+  codex 3623e397-... succeeded after 3m6s
+  next: nothing — every worker passed
+  ...
+  (no worker left an account)
+  #+end_example
+
+  The stored report has `"tally":{"workers":0,...}`, `"workers":[]`, and one
+  artifact, the detached log. Two defects:
+
+  1. *"every worker passed" is vacuous.* The session has no workers.
+     `FinishedRun::session` builds a run with an empty `workers` list and
+     `worker_noun: "workers"`. `SessionReport::next_action` then reaches its
+     last success branch and prints `next: nothing — every {worker} passed`
+     whatever the count. A reader is told there is nothing to do. The agent's
+     own last line says something remains unfixed.
+  2. *The report never holds the agent's account.* `DetachedChildSettlement::settle`
+     passes `&[]` workers to `publish_terminal_state`. Nothing reads the agent's
+     final message, so `--detail` always prints "(no worker left an account)"
+     for a direct launch. The message is plain text in the detached log for
+     Codex. For Claude Code it is a raw TUI byte stream. The failure path
+     already reads the log: `first_recorded_error` extracts a failed run's
+     cause from it (added by `2466217bd`). The success path reads nothing.
+
+  The outcome word `succeeded` is not the defect. It is the agent process's
+  exit status, and Codex exited 0. What is missing is the conclusion that would
+  qualify it.
+
+* Expected
+
+  `specs/CLI/session.md` § "ah session report": "The single advertised report
+  for a finished run *or session*", and `--detail` "Include[s] each worker's
+  own account of what it did". `ah-lib/guides/Driving-The-AH-CLI.md` says
+  "`ah session report <id>` is the whole retrieval interface for a run or a
+  session". `specs/Agent-Notification-Channel.md` § "The final report" says the
+  default output is "the verdict and the next action".
+
+  Not specified: what a session with no fan-out puts in its agent-written
+  section, and what its next action says. Proposed:
+  - A session with no workers says "nothing" without a worker clause.
+  - Its `--detail` section is the agent's final message, harvested at
+    settlement and framed under `EXTERNAL_SECTION_BANNER` like a worker
+    narrative.
+  - When no final message can be recovered, the next action points at the
+    log artifact rather than at a `--detail` that is empty.
+
+* Evidence
+
+  - Binary: `/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7/bin/ah`,
+    `sg agent-harbor -c "ah --log-level warn session report 3623e397-... --detail"`,
+    on 2026-10-12. Output quoted above.
+  - The stored report is `~/.local/share/agent-harbor/session-reports/3623e397-f8d9-475b-9441-f748584a777a.json`.
+  - The final message is in `~/.local/share/agent-harbor/detached-runs/3623e397-.../detached-run.log`
+    (last ~25 lines).
+  - Interactive Claude sessions `b3bc201f` and `250e3c0a` were later stopped,
+    and their stored reports read `cancelled` with an empty `workers` list.
+    That much was measured. That their `--detail` would also read "(no worker
+    left an account)" is inferred from `render`.
+  - The code path is read at d848d4984. Neither `detach.rs` nor
+    `session_report.rs` harvests a direct launch's final message.
+
+* Suggested direction
+
+  The cheapest fix is the rendering: drop the worker clause when
+  `tally.workers == 0`. Harvesting the conclusion is harder, and each option
+  has a cost:
+  - Codex `exec`: `--output-last-message <file>` gives the final message as a
+    file. That is reliable, but it is specific to Codex.
+  - An ACP-driven agent: the last agent message from the session's events. But
+    `ah session logs` / `conversation` are empty for these sessions today (see
+    Related).
+  - Native TUIs: VT-decode the tail of the recording. This is the most general
+    option and the least exact.
+
+* Related
+
+  - `issues/2026-10-12-an-in-place-review-runs-report-drops-its-reviewers-and-blames-setup.org`:
+    the same false "every worker passed" from the review path.
+  - Deleted `issues/2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log.md`,
+    fixed by `2466217bd`: the failure half of the same gap. That fix reads the
+    log for a failed run's cause, but nothing reads it for a successful run's
+    conclusion.

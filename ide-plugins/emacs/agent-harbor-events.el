@@ -3,6 +3,12 @@
 ;; Copyright 2026 Schelling Point Labs Inc
 ;; SPDX-License-Identifier: AGPL-3.0-only
 
+;;; Commentary:
+
+;; A small fan-out sink: callers register callbacks under an event name and
+;; emit by name, so the daemon, SSE and REST layers can notify the sidebar and
+;; the timeline without any of them holding a reference to the others.
+
 ;;; Code:
 
 (require 'cl-lib)

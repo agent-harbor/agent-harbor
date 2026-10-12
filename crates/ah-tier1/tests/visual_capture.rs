@@ -122,3 +122,29 @@ fn panic_with_log(message: &str, log_path: &Path) -> ! {
     let size = fs::metadata(log_path).map(|metadata| metadata.len()).unwrap_or(0);
     panic!("{message}; log={} size={} bytes", log_path.display(), size);
 }
+
+#[test]
+fn tray_gallery_renders_every_state() {
+    let temp = tempfile::tempdir().expect("temp gallery dir");
+    let output = temp.path().join("tray-gallery.png");
+    let log_path = temp.path().join("tray-gallery.log");
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_ah-tier1"));
+    let result = Command::new(binary)
+        .arg("--capture-tray-gallery")
+        .arg(&output)
+        .output()
+        .expect("run tray gallery");
+    write_command_log(&log_path, &result.stdout, &result.stderr);
+    if !result.status.success() {
+        panic_with_log("tray gallery command failed", &log_path);
+    }
+    let image = image::open(&output).expect("decode tray gallery").to_rgba8();
+    // 7 columns × 60px per panel, two panels; 8 states × 2 rendering modes.
+    assert_eq!((image.width(), image.height()), (840, 960));
+    let background = *image.get_pixel(0, 0);
+    let drawn = image.pixels().filter(|pixel| **pixel != background).count();
+    assert!(
+        drawn > 10_000,
+        "gallery has too little drawn content: {drawn}"
+    );
+}

@@ -1458,6 +1458,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         state.config.deployment_mode,
                         Duration::from_secs(interval_secs.max(1)),
                         Some(db_budget.clone()),
+                        state.sandbox_jobs.clone(),
                     )
                     .await;
                     tracing::info!(

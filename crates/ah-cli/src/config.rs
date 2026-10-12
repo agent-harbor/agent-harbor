@@ -414,13 +414,15 @@ impl WorkspaceResolution {
 
 /// The enrolled source recorded for `workspace`.
 ///
-/// This is the one place configuration resolution learns about enrollment. No
-/// enrollment store exists yet — recording and registering enrollments is a
-/// separate WA1 deliverable — so no workspace has an enrollment record and the
-/// answer is `None`: every workspace-file revision is untrusted, which is what
-/// an unenrolled workspace is. When the store lands, this reads it.
-fn enrollment_record(_workspace: &Workspace) -> Option<EnrolledSource> {
-    None
+/// This is the one place configuration resolution learns about enrollment: the
+/// local enrollment record of the workspace's `.ah-workspace` identity
+/// ([`crate::workspace_enrollment::local_enrollment`]), written by
+/// `ah workspace enroll`/`register`/`unenroll` and never by anything inside the
+/// checkout. A workspace without a record — unenrolled, revoked, or one whose
+/// record cannot be read — gets `None`, and every workspace-file revision of it
+/// is untrusted.
+fn enrollment_record(workspace: &Workspace) -> Option<EnrolledSource> {
+    crate::workspace_enrollment::local_enrollment(workspace)
 }
 
 /// Report, once per process per message, a workspace configuration source

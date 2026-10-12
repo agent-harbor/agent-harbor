@@ -1151,7 +1151,7 @@ impl<'a> RepoStore<'a> {
 /// Parameters for creating a workspace row.
 #[derive(Debug, Clone, Default)]
 pub struct CreateWorkspaceParams {
-    /// Human-readable workspace name (unique within an org).
+    /// Human-readable workspace name (unique within the owning team).
     pub name: String,
     /// Optional external identifier.
     pub external_id: Option<String>,

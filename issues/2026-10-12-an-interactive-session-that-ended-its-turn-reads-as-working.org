@@ -1,0 +1,113 @@
+#+TITLE: An interactive session that has ended its turn reads as working on every surface
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-12
+  :observed_in: agent-harbor @ d848d4984 (code); behaviour measured with the installed ah 0.6.7 (/nix/store/ss7hbc2j4amc7x7gm7cdlhqs2qhb1w18-agent-harbor-0.6.7)
+  :area: crates/ah-tui/src/record.rs (the recorder's lifecycle events), crates/ah-agents/src/claude.rs (snapshot_hook_settings), session status projection
+  :END:
+
+* Observed
+
+  Session `b3bc201f-1247-48a4-b129-a07edf81d758` was launched as an interactive
+  detached Claude Code session:
+
+  #+begin_src sh
+  ah claude --branch ws-b1 --detach --no-viewer --prompt-file b1.full.md
+  #+end_src
+
+  Its raw terminal log shows that it finished its turn at 00:36 UTC (the host
+  clock is UTC+3), wrote its final summary and then waited for input:
+
+  #+begin_example
+  Baked for 9m 1s · done 3:36 AM
+  #+end_example
+
+  About 9 minutes later (timeline `durationSec: 1068.7`, so 00:44:54 UTC), every
+  Agent Harbor surface still said that the session was working:
+
+  #+begin_example
+  GET /api/v1/sessions/b3bc201f-…   "status":"running", "liveness":"live",
+                                    "updatedAt":"2026-10-12T00:27:06Z"   (the launch time)
+  GET /api/v1/sessions/b3bc201f-…/timeline
+      moments: "Orchestration session_metadata", "Status: running"     (nothing else)
+  #+end_example
+
+  `ah session show`, `ah session list --status running` and the WebUI agreed.
+  `ah agent monitor` published nothing. The QA pass recorded the same for a
+  second interactive session, `250e3c0a-…`. An interactive session that has
+  ended its turn therefore looks exactly like one that is still working. A
+  caller running several agents can only find the idle one by reading each
+  raw `detached-run.log`.
+
+  `liveness: live` is correct. The Claude Code process was still alive, and
+  [[file:../specs/Session-Lifecycle.md][Session Lifecycle]] § Session State
+  defines `Live` as "an agent process currently backs the session". The missing
+  information is that the session stopped working and is waiting for a person.
+
+* Expected
+
+  [[file:../specs/Session-Analytics.md][Session Analytics]] § "Session Activity
+  Model (idle, non-idle, turn)" defines this state: a session "is idle whenever
+  it has stopped making progress and requires user action to continue —
+  whether because it asked a question … or because it ended its turn and
+  would just sit there until the user tells it to continue". A turn "closes at
+  the next moment the session would await user action".
+  [[file:../specs/Agent-Session-Supervision.md][Agent Session Supervision]]
+  § 2 "State model" gives the desired state `awaiting_input` for it. The
+  WebUI's Input Required states ([[file:../specs/WebUI-PRD.md][WebUI PRD]])
+  depend on the same signal.
+
+  The same spec records the gap but gives it no milestone. Session Analytics
+  § "Current Reality and Feasibility" rates the Session Activity Model as "New
+  instrumentation — no idle/resume/turn-boundary events". The completed
+  Session-Analytics M0 consumes `SessionAwaitingInput` events. The only
+  producers of that event on the native-TUI path are the question parks
+  (`RecorderQuestionPipe` in `crates/ah-tui/src/native_tui_question_pipe.rs`
+  and its call sites in `record.rs`). A turn that ends without a question
+  emits nothing.
+
+  The Agent Notification Channel's admitted kinds (`session.finished`,
+  `session.slow`, `workflow.milestone_landed`) do not include an
+  awaiting-input kind. The monitor's silence is therefore spec-conformant
+  ([[file:../specs/Agent-Notification-Channel.md][Agent Notification Channel]]).
+  It is listed here only as a consequence of the missing signal.
+
+* Evidence
+
+  - Measured: the `b3bc201f` responses quoted above come from the QA capture at
+    `scratchpad/qa-web/s_b3bc201f_.out` and `s_b3bc201f__timeline.out`. The
+    "done 3:36 AM" line comes from
+    `~/.local/share/agent-harbor/detached-runs/b3bc201f-…/detached-run.log`,
+    with ANSI stripped.
+  - Read from source at d848d4984: the only hook Agent Harbor installs into
+    Claude Code is `PostToolUse`, which takes snapshots (`snapshot_hook_settings`).
+    No `Stop` (turn-end) hook is installed. `record.rs` emits
+    `SessionAwaitingInput` only on the question-park path.
+  - Not measured: whether the other agents' native TUIs expose a turn-end
+    signal that Agent Harbor could read the same way.
+
+* Suggested direction
+
+  Claude Code has a `Stop` hook that fires when a turn ends. Installing it next
+  to the existing `PostToolUse` hook, and having it emit `SessionAwaitingInput`
+  through the recorder, would cover Claude exactly. Agents without such a hook
+  need a heuristic, such as the recorder's settle detection, the debounced
+  quiet-screen check the question pipe already uses. A heuristic produces
+  false positives, so it should be labelled as inferred, not as a turn
+  boundary. Either way the signal should project onto the session row, for
+  example as an `awaiting_input` reason next to `running`, so that `show`,
+  `list`, REST and the WebUI read it from one place. Whether the notification
+  channel should admit a `session.awaiting_input` kind is a separate decision
+  that the spec has to take.
+
+* Related
+
+  - `issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org`
+    has the same symptom: a turn's outcome is not reflected in the session
+    status. It has a different cause: a recorder status event that was
+    emitted but never projected. In this issue no event is emitted at all.
+  - `issues/2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted.org`
+    is the other half of the same experience: the idle session also cannot be
+    told to continue.

@@ -249,6 +249,11 @@ export type {
   Workspace,
   WorkspaceDetail,
   CreateWorkspaceRequest,
+  CatalogWorkspace,
+  EnrollWorkspaceRequest,
+  WorkspaceEnrollment,
+  WorkspaceEnrollmentState,
+  WorkspaceSourceRef,
   // Memory types
   MemoryType,
   MemoryFile,

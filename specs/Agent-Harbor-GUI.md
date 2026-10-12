@@ -264,12 +264,19 @@ entirely by `ah webui` which writes the chosen port to the PID file.
 
 ### Native OS Integration
 
-- System tray presence with quick actions (see [Animated Tray Icon](#animated-tray-icon) below)
+- System tray presence with quick actions (see [Animated Tray Icon](#animated-tray-icon) below). The tray icon is owned by the resident Tier-1 launcher (`ah-tier1`, see [Auto-Daemonization.md](Auto-Daemonization.md) §_Tier 1_), not by this app, so a running GUI never adds a second icon; the GUI ensures Tier 1 is installed and running
 - Native OS notifications for task completion
 - Global keyboard shortcuts for common operations
 - Platform-specific protocol association (registry, launch services, MIME types)
 
 #### Animated Tray Icon
+
+> **Ownership.** This section specifies the tray icon's behavior. The icon is
+> rendered by the Tier-1 launcher (`crates/ah-tier1`), which is the only process
+> that creates an Agent Harbor tray icon. The Electron implementation referenced
+> below (`electron-app/src/main/tray*.ts`) is the reference being ported to Tier
+> 1 and is retired once the port is complete; "WebUI ready" below reads as "the
+> full daemon is awake" for Tier 1.
 
 The tray/menu-bar icon doubles as a live productivity indicator. At a glance it conveys:
 
