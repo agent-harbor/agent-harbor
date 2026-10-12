@@ -1337,10 +1337,17 @@ impl AgentExecutor for ClaudeAgent {
             || !config.interactive;
         if uses_print_mode {
             cmd.arg("--print");
-            // Let Agent Harbor's session timeout govern background work instead
-            // of Claude Code's independent print-mode ceiling. Explicit command
-            // env survives the sandbox's filtering of ambient CLAUDE_CODE_* vars.
-            cmd.env("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0");
+            // Direct launchers have no session timeout. One hour (six times
+            // Claude's 600s default) allows long builds but bounds runaway work.
+            // Preserve operator choices, including an explicit unbounded 0.
+            // Copy inherited values into command env to survive sandbox filtering.
+            const CEILING_ENV: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+            if !config.env_vars.iter().any(|(key, _)| key == CEILING_ENV) {
+                cmd.env(
+                    CEILING_ENV,
+                    std::env::var_os(CEILING_ENV).unwrap_or_else(|| "3600000".into()),
+                );
+            }
         }
 
         if config.unrestricted {
@@ -2325,7 +2332,12 @@ mod tests {
         let cmd = agent.prepare_launch(config).await.unwrap();
         assert!(cmd.as_std().get_envs().any(|(key, value)| {
             key == "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
-                && value == Some(std::ffi::OsStr::new("0"))
+                && value
+                    == Some(
+                        std::env::var_os("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
+                            .unwrap_or_else(|| "3600000".into())
+                            .as_os_str(),
+                    )
         }));
 
         assert_eq!(
@@ -2626,16 +2638,29 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_print_background_ceiling() {
+        let _ceiling =
+            crate::test_support::EnvVarGuard::remove("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS");
         let agent = ClaudeAgent {
             binary_path: "true".to_string(),
         };
         let home = tempfile::tempdir().unwrap();
-        for (interactive, non_interactive, format, expected) in [
-            (false, false, OutputFormat::Text, Some("0")),
-            (true, true, OutputFormat::Text, Some("0")),
-            (true, false, OutputFormat::BasicText, Some("0")),
-            (true, false, OutputFormat::Text, Some("123")),
+        for (interactive, non_interactive, format, configured, expected) in [
+            (false, false, OutputFormat::Text, None, Some("3600000")),
+            (true, true, OutputFormat::Text, None, Some("3600000")),
+            (true, false, OutputFormat::BasicText, None, Some("3600000")),
+            (true, false, OutputFormat::Text, None, None),
+            (false, false, OutputFormat::Text, Some("123"), Some("123")),
+            (true, true, OutputFormat::Text, Some("0"), Some("0")),
+            (
+                true,
+                false,
+                OutputFormat::BasicText,
+                Some("123"),
+                Some("123"),
+            ),
+            (true, false, OutputFormat::Text, Some("123"), Some("123")),
         ] {
             let config = AgentLaunchConfig {
                 home_dir: home.path().to_path_buf(),
@@ -2649,7 +2674,10 @@ mod tests {
                 unrestricted: false,
                 web_search: false,
                 copy_credentials: false,
-                env_vars: vec![("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), "123".into())],
+                env_vars: configured
+                    .into_iter()
+                    .map(|value| ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS".into(), value.into()))
+                    .collect(),
                 snapshot_cmd: None,
                 mcp_servers: vec![],
                 acp_binary: None,
@@ -2663,6 +2691,7 @@ mod tests {
                 skill_files: vec![],
                 system_prompt: None,
             };
+            let inherited_config = config.clone();
             let cmd = agent.prepare_launch(config).await.unwrap();
             let value = cmd
                 .as_std()
@@ -2671,6 +2700,19 @@ mod tests {
                 .and_then(|(_, value)| value)
                 .and_then(|value| value.to_str());
             assert_eq!(value, expected);
+
+            let _inherited = crate::test_support::EnvVarGuard::set(
+                "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
+                "456",
+            );
+            let cmd = agent.prepare_launch(inherited_config).await.unwrap();
+            let value = cmd
+                .as_std()
+                .get_envs()
+                .find(|(key, _)| *key == "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS")
+                .and_then(|(_, value)| value)
+                .and_then(|value| value.to_str());
+            assert_eq!(value, configured.or(expected.map(|_| "456")));
         }
     }
 
